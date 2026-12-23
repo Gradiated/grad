@@ -415,9 +415,11 @@ grad ui
 grad artifacts download demo@latest --output ./adapter
 ```
 
-Local projects, versioned records, runs, events and artifact metadata live in SQLite. Files such as model weights and artifact bundles stay on disk. Training starts Python on demand. The dashboard and SDK share the API. Run `grad ui --stop` to stop it once jobs finish. Direct file training with `grad train --local` and local inference work independently.
+Local projects, versioned records, runs, events and artifact metadata live in SQLite. Files such as model weights and artifact bundles stay on disk. Training starts Python on demand. The dashboard and SDK share the API. Run `grad ui --stop` to stop it once jobs finish. It refuses to stop with queued or active jobs. Use `grad ui --stop --force` only if you accept interrupting the active job. Direct file training with `grad train --local` and local inference work independently.
 
 Existing PostgreSQL workspaces stay in their original directory. See the [upgrade notes](docs/SELF_HOSTING.md#local-workspace) before switching. Interactive trainer sessions, hosted evals and connected imports need a hosted endpoint.
+
+Save a run with `grad runs get NAME --yaml > replay.yaml`. New exports pin the dataset ID and version so `grad train -f replay.yaml` uses the original rows after an append. Use `--dataset NAME` to explicitly choose the latest version. Older files without a snapshot still resolve by name. Export a copy with `grad datasets download NAME --output backup.jsonl` before moving to another workspace.
 
 For a source build, build the dashboard with `pnpm -C server/ui install --frozen-lockfile` and `pnpm -C server/ui exec vite build`, then run `cargo build --bin grad --bin grad-server`. A CLI-only installation needs a matching `grad-server` beside it or `GRAD_SERVER_BIN` set to its path for the workspace API.
 

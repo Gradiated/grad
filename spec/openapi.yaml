@@ -2905,6 +2905,17 @@ components:
           pattern: '^[a-z0-9]+(-[a-z0-9]+)*$'
       required: [project]
       additionalProperties: false
+    DatasetSnapshot:
+      type: object
+      additionalProperties: false
+      required: [id, version]
+      properties:
+        id:
+          type: string
+          minLength: 1
+        version:
+          type: integer
+          minimum: 1
     PlanRunRequest:
       type: object
       properties:
@@ -2921,7 +2932,9 @@ components:
           minLength: 1
           maxLength: 64
           pattern: ^[a-z0-9][a-z0-9._-]{0,63}$
-          description: Dataset to train on. The run pins its current version.
+          description: Dataset to train on. Defaults to its current version.
+        dataset_snapshot:
+          $ref: "#/components/schemas/DatasetSnapshot"
         name:
           type: string
           minLength: 1

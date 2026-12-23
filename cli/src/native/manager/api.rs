@@ -39,6 +39,13 @@ pub(super) fn api(state: Shared, public: bool) -> Router {
             post(
                 move |State(state): State<Shared>, Json(input): Json<Value>| async move {
                     let model = input["model"].as_str().unwrap_or_default();
+                    if Manager::recover(&state, model, public).await.is_err() {
+                        return protocol::error(
+                            path,
+                            503,
+                            "Model recovery failed. Check grad ps and restart the model.",
+                        );
+                    }
                     let handle = {
                         let mut m = state.lock().await;
                         let Some(worker) =

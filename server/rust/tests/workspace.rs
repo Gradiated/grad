@@ -383,3 +383,129 @@ async fn committed_uploads_replay_after_expiry_without_reparsing_the_file() {
     }
     api.stop().await;
 }
+
+#[tokio::test]
+async fn cursors_and_replays_keep_the_original_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let api = Api::start(dir.path()).await;
+    let push = |rows: Value| {
+        api.request(Method::POST, "datasets/tiny/records")
+            .json(&json!({"records":rows}))
+    };
+    let row = |id: &str, answer: &str| json!({"id":id,"prompt":"Hello","completion":answer});
+    let tiny = json_response(push(json!([row("a", "first"), row("b", "old")]))).await;
+    let page = api.get("datasets/tiny/records?limit=1").await;
+    let cursor = page["next_cursor"].as_str().unwrap();
+    json_response(push(json!([row("b", "new"), row("c", "last")]))).await;
+    let next = api
+        .get(&format!("datasets/tiny/records?cursor={cursor}"))
+        .await;
+    assert_eq!(next["version"], 1);
+    assert_eq!(next["total"], 2);
+    assert_eq!(next["data"][0]["completion"], "old");
+    let latest = api.get("datasets/tiny/records").await;
+    assert_eq!(latest["total"], 3);
+    assert_eq!(latest["data"][1]["completion"], "new");
+    let rejected = |request: RequestBuilder| async move {
+        assert_eq!(
+            request.send().await.unwrap().status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+    };
+    rejected(api.request(
+        Method::GET,
+        &format!("datasets/tiny/records?cursor={cursor}&version=2"),
+    ))
+    .await;
+    let mut run = json!({"dataset":"tiny","name":"pinned","recipe":{"kind":"sft","model":"test/tiny-qwen3"},
+        "dataset_snapshot":{"id":tiny["id"],"version":1}});
+    let plan = || api.request(Method::POST, "runs/plan");
+    assert_eq!(json_response(plan().json(&run)).await["dataset_version"], 1);
+    run["dataset_snapshot"]["id"] = json!("another-dataset");
+    rejected(plan().json(&run)).await;
+    run["dataset_snapshot"]["id"] = tiny["id"].clone();
+    assert_eq!(
+        json_response(api.request(Method::POST, "runs").json(&run)).await["dataset_version"],
+        1
+    );
+    json_response(
+        api.request(Method::POST, "projects")
+            .json(&json!({"name":"second"})),
+    )
+    .await;
+    rejected(plan().json(&run)).await;
+    api.stop().await;
+    let db = rusqlite::Connection::open(dir.path().join("workspace.sqlite3")).unwrap();
+    db.execute(
+        "UPDATE runs SET body=json_set(body,'$.status','completed')",
+        [],
+    )
+    .unwrap();
+    drop(db);
+    let api = Api::start(dir.path()).await;
+    rejected(api.request(Method::DELETE, "datasets/tiny")).await;
+    api.stop().await;
+}
+
+#[tokio::test]
+async fn workspace_exports_and_views_use_the_requested_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let api = Api::start(dir.path()).await;
+    for text in ["first", "second"] {
+        json_response(
+            api.request(Method::POST, "datasets/tiny/records")
+                .json(&json!({"records":[{"prompt":text,"completion":"Hi!"}]})),
+        )
+        .await;
+    }
+    let filter = || {
+        api.request(Method::POST, "datasets/tiny/filter")
+            .json(&json!({"version":1,"sample":{"size":1},"name":"subset"}))
+    };
+    let subset = json_response(filter()).await;
+    assert_eq!(subset["record_count"], 1);
+    assert_eq!(json_response(filter()).await["id"], subset["id"]);
+    let render = json_response(
+        api.request(Method::POST, "datasets/tiny/render")
+            .json(&json!({})),
+    )
+    .await;
+    assert_eq!(render["examples"].as_array().unwrap().len(), 2);
+    for format in ["jsonl", "parquet"] {
+        let job = json_response(
+            api.request(Method::POST, "datasets/tiny/exports")
+                .json(&json!({"format":format,"version":1})),
+        )
+        .await;
+        let id = job["id"].as_str().unwrap();
+        let manifest = api.get(&format!("datasets/tiny/exports/{id}")).await;
+        let file = &manifest["files"][0];
+        assert_eq!(file["rows"], 1);
+        let bytes = api
+            .client
+            .get(file["url"].as_str().unwrap())
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        assert_eq!(file["bytes"], bytes.len());
+        assert!(if format == "jsonl" {
+            bytes.starts_with(&[0x1f, 0x8b])
+        } else {
+            bytes.starts_with(b"PAR1")
+        });
+        assert_eq!(
+            api.request(Method::GET, &format!("datasets/subset/exports/{id}"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+    api.stop().await;
+}

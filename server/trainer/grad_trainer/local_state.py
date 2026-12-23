@@ -2,14 +2,31 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
+import fcntl
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import shutil
 
 from .runner_types import ResumeState
+
+
+@contextmanager
+def run_lock(directory: Path):
+    """Hold the run directory itself, including while opening a resume snapshot."""
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise ValueError("This run is still in use. Stop the active trainer before resuming.") from error
+        yield
+    finally:
+        os.close(fd)
 
 
 @dataclass

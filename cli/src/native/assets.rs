@@ -153,6 +153,16 @@ pub fn cleanup(model: Option<&str>, yes: bool) -> CliResult<Vec<PathBuf>> {
         }
         if yes {
             let _guard = cache::lock(&p)?;
+            let weights = fs::File::open(&p)?;
+            weights.try_lock().map_err(|_| {
+                CliError::general(
+                    "model_busy",
+                    format!(
+                        "Weights are in use. Run grad stop {} before removing them.",
+                        owner.unwrap_or("--all")
+                    ),
+                )
+            })?;
             fs::remove_file(&p)?;
             let _ = fs::remove_file(p.with_extension("verified"));
         }

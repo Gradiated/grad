@@ -67,6 +67,7 @@ async fn prepare(ctx: &Ctx, args: &mut Value, dir: &Path) -> CliResult<Runtime> 
         serde_json::to_writer(&mut writer, &records).map_err(std::io::Error::other)?;
         writer.flush()?;
         args["records_path"] = json!(path);
+        args["watch_cli"] = json!(true);
     }
     Ok(if args["plan"] != true {
         Runtime::Standard
@@ -280,6 +281,15 @@ pub async fn run(ctx: &Ctx, mut request: Value) -> CliResult {
         prepare(ctx, &mut request, snapshot.path()).await?
     } else {
         Runtime::Standard
+    };
+    // uv may outlive this process and keep pipes open. The kernel releases
+    // this private lock even if Grad is killed during an optimizer step.
+    let _lease = if request["watch_cli"] == true {
+        let file = File::open(request["records_path"].as_str().expect("prepared records"))?;
+        file.lock()?;
+        Some(file)
+    } else {
+        None
     };
     let Some(data) = invoke(ctx, &request, mode).await? else {
         return Ok(());

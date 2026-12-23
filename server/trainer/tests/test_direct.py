@@ -1,5 +1,6 @@
 """Contract checks for the CLI's direct runtime and artifact exports."""
 
+import fcntl
 import io
 import json
 import os
@@ -20,6 +21,27 @@ from grad_trainer.devices import Device as Hardware
 
 
 class DirectTests(TempDirCase):
+    def test_trainer_exits_when_cli_releases_its_records_lock(self):
+        path = self.tmpdir() / "records.json"
+        with path.open("wb") as lease:
+            fcntl.flock(lease, fcntl.LOCK_EX)
+            script = """
+import sys
+from grad_trainer.direct import _watch_cli
+print('ready', flush=True)
+_watch_cli(sys.argv[1])
+"""
+            with subprocess.Popen([sys.executable, "-c", script, str(path)], stdout=subprocess.PIPE) as child:
+                try:
+                    self.assertEqual(child.stdout.readline(), b"ready\n")
+                    with self.assertRaises(subprocess.TimeoutExpired):
+                        child.wait(timeout=0.1)
+                    fcntl.flock(lease, fcntl.LOCK_UN)
+                    self.assertEqual(child.wait(timeout=5), 1)
+                finally:
+                    if child.poll() is None:
+                        child.kill()
+
     def setUp(self):
         self.root = self.tmpdir()
         self.bundle = self.root / "artifact.grad.tar.gz"

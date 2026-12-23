@@ -69,16 +69,7 @@ pub(in crate::native) fn event(
         );
         return;
     }
-    if mode == Mode::Tty && kind == "progress" {
-        let n = (done * 24 / total.max(1)).min(24) as usize;
-        eprint!(
-            "\r\x1b[2K{}{}  {:.2} / {:.2} GB",
-            "█".repeat(n),
-            "░".repeat(24 - n),
-            done as f64 / 1e9,
-            total as f64 / 1e9
-        );
-    } else if kind != "progress" {
+    if kind != "progress" {
         if mode == Mode::Tty {
             eprint!("\r\x1b[2K")
         }
@@ -165,6 +156,9 @@ pub(super) async fn fetch(
         }
     }
     report("started", done);
+    if mode == Mode::Tty && done < total {
+        eprintln!("Ctrl+C to pause. Repeat the command to resume.");
+    }
     if done < total {
         let client = reqwest::Client::builder()
             .https_only(true)
@@ -203,7 +197,9 @@ pub(super) async fn fetch(
             .create(true)
             .append(true)
             .open(&part)?;
-        let mut last = Instant::now();
+        let initial = done;
+        let start = Instant::now();
+        let mut last = start;
         while let Some(bytes) = response.chunk().await.map_err(|e| err(e.without_url()))? {
             done += bytes.len() as u64;
             if done > total {
@@ -211,7 +207,18 @@ pub(super) async fn fetch(
             }
             out.write_all(&bytes)?;
             if last.elapsed() >= Duration::from_millis(if mode == Mode::Tty { 150 } else { 1000 }) {
-                report("progress", done);
+                if mode == Mode::Tty {
+                    let rate = ((done - initial) as f64 / start.elapsed().as_secs_f64()) as u64;
+                    crate::download::progress(
+                        mode,
+                        done as f64 / 1e9,
+                        total as f64 / 1e9,
+                        rate,
+                        Some((total - done).div_ceil(rate.max(1))),
+                    );
+                } else {
+                    report("progress", done);
+                }
                 last = Instant::now()
             }
         }

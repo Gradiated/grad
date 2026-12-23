@@ -9,6 +9,15 @@ from grad_trainer.local_state import LocalRun
 
 
 class LocalRunTest(unittest.TestCase):
+    def test_writer_blocks_resume_only_while_active(self):
+        from grad_trainer.local_state import run_lock
+
+        with run_lock(self.root):
+            with self.assertRaisesRegex(ValueError, "still in use"), run_lock(self.root):
+                pass
+        with run_lock(self.root):
+            pass
+
     def setUp(self):
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)

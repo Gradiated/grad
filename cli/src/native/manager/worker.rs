@@ -33,7 +33,9 @@ impl Revision {
     }
 }
 pub(super) struct Worker {
-    revision: Revision,
+    pub(super) revision: Revision,
+    pub(super) worker_env: BTreeMap<String, String>,
+    _weights: fs::File,
     child: Child,
     handle: Arc<Handle>,
     pub(super) spec: Spec,
@@ -107,10 +109,17 @@ impl Worker {
     pub(super) fn in_use(&self) -> bool {
         self.public() || self.active() || !self.sessions.is_empty()
     }
+    pub(super) fn exited(&mut self) -> bool {
+        self.child.try_wait().ok().flatten().is_some()
+    }
+
+    pub(super) fn inherit_owners(&mut self, old: &mut Self) {
+        self.owners = std::mem::take(&mut old.owners);
+        self.sessions = std::mem::take(&mut old.sessions);
+        self.detached = old.detached;
+    }
+
     pub(super) fn retain(&mut self) -> bool {
-        if self.child.try_wait().ok().flatten().is_some() {
-            return false;
-        }
         let alive = |pid: &u32| {
             rustix::process::Pid::from_raw(*pid as i32)
                 .is_some_and(|p| rustix::process::test_kill_process(p).is_ok())
@@ -120,13 +129,18 @@ impl Worker {
         if self.active() || !self.sessions.is_empty() {
             self.last = Instant::now()
         }
-        self.public() || self.last.elapsed() < Duration::from_secs(300)
+        let exited = self.exited();
+        self.in_use() || (!exited && self.last.elapsed() < Duration::from_secs(300))
     }
     pub(super) async fn spawn(
         spec: Spec,
         revision: Revision,
         worker_env: BTreeMap<String, String>,
     ) -> CliResult<Self> {
+        let weights = fs::File::open(&spec.path)?;
+        weights
+            .try_lock_shared()
+            .map_err(|_| err("Model weights are being removed. Retry the load."))?;
         let directory = tempfile::Builder::new()
             .prefix("grad-model-")
             .tempdir_in(socket()?.parent().unwrap())?;
@@ -204,6 +218,8 @@ impl Worker {
         record(&spec.model, "loaded");
         Ok(Self {
             child,
+            worker_env,
+            _weights: weights,
             revision,
             spec,
             handle: Arc::new(Handle {

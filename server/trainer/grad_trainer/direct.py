@@ -16,6 +16,7 @@ import warnings
 
 from .errors import GPUOutOfMemoryError
 from .gpu import ALLOC_CONF, release_gpu_memory
+from .local_state import LocalRun, run_lock
 from .placement import Device, preview_metal, resolve_device
 
 
@@ -68,6 +69,13 @@ def _step_summary(metric: dict, total: int | None) -> str:
 
 
 def train(args: dict, device: Device, stdout) -> dict:
+    with contextlib.ExitStack() as locks:
+        if args["action"] == "train" and args.get("resume"):
+            locks.enter_context(run_lock(Path(args["resume"])))
+        return _train(args, device, stdout, locks)
+
+
+def _train(args: dict, device: Device, stdout, locks: contextlib.ExitStack) -> dict:
     queued = args["action"] == "execute"
     if queued:
         config = args["config"]
@@ -80,9 +88,8 @@ def train(args: dict, device: Device, stdout) -> dict:
         config = resolved["resolved_config"]
         run_id = "run_" + uuid4().hex
         directory = Path(".grad/runs") / run_id
-        from .local_state import LocalRun
-
         local = LocalRun.create(directory, resolved, Path(args["records_path"]), args.get("resume"))
+        locks.enter_context(run_lock(directory))
         print(f"Run directory: {directory}", file=sys.stderr)
 
     from .bundles import bundle_run
@@ -172,9 +179,23 @@ def main():
         _run(stdout)
 
 
+def _watch_cli(records_path: str) -> None:
+    # Rust holds the only other lock until this process exits. No PID reuse
+    # race, polling or dependence on how uv forwards signals and pipes.
+    import fcntl
+
+    with open(records_path, "rb") as records:
+        fcntl.flock(records, fcntl.LOCK_SH)
+    os._exit(1)
+
+
 def _run(stdout):
     os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", ALLOC_CONF)
     args = json.load(sys.stdin)
+    if args.get("watch_cli"):
+        import threading
+
+        threading.Thread(target=_watch_cli, args=(args["records_path"],), daemon=True).start()
     # This process runs one CLI request. Torch imports distributed logging even
     # for single-device training, and PEFT still probes the old property name.
     if sys.platform == "darwin":

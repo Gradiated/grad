@@ -54,6 +54,41 @@ struct Event {
     destination: Option<String>,
 }
 
+/// Render cached and received bytes together. Rate only covers this transfer.
+pub(crate) fn progress(
+    mode: Mode,
+    done: f64,
+    total: f64,
+    bytes_per_second: u64,
+    eta_seconds: Option<u64>,
+) {
+    let speed = bytes_per_second as f64 / 1e6;
+    let eta = eta_seconds
+        .map(|t| format!(" · {t}s left"))
+        .unwrap_or_default();
+    let pct = (done / total).clamp(0., 1.);
+    let stats = format!(
+        "{:3.0}%  {done:.2}/{total:.2} GB  {speed:.1} MB/s{eta}",
+        pct * 100.
+    );
+    if mode != Mode::Tty {
+        eprintln!("{stats}");
+        return;
+    }
+    let cols = crossterm::terminal::size().unwrap_or((80, 24)).0 as usize;
+    let width = cols.saturating_sub(stats.len() + 5).min(32);
+    let n = (pct * width as f64) as usize;
+    if width == 0 {
+        eprint!("\r\x1b[2K{:3.0}%  {done:.2} GB", pct * 100.);
+    } else {
+        eprint!(
+            "\r\x1b[2K{}{}  {stats}",
+            "█".repeat(n),
+            "░".repeat(width - n)
+        );
+    }
+}
+
 pub async fn listen(stderr: tokio::process::ChildStderr, mode: Mode) -> Option<&'static str> {
     let mut diagnostic = None;
     let mut lines = BufReader::new(stderr).lines();
@@ -121,33 +156,14 @@ pub async fn listen(stderr: tokio::process::ChildStderr, mode: Mode) -> Option<&
                 }
             }
             State::Progress if total > 0. => {
-                let speed = event.bytes_per_second.unwrap_or_default() as f64 / 1e6;
-                let eta = event
-                    .eta_seconds
-                    .map(|t| format!(" · {t}s left"))
-                    .unwrap_or_default();
-                let pct = (done / total).clamp(0., 1.);
-                let stats = format!(
-                    "{:3.0}%  {done:.2}/{total:.2} GB  {speed:.1} MB/s{eta}",
-                    pct * 100.
+                progress(
+                    mode,
+                    done,
+                    total,
+                    event.bytes_per_second.unwrap_or_default(),
+                    event.eta_seconds,
                 );
-                if mode == Mode::Tty {
-                    let cols = crossterm::terminal::size().unwrap_or((80, 24)).0 as usize;
-                    let width = cols.saturating_sub(stats.len() + 5).min(32);
-                    let n = (pct * width as f64) as usize;
-                    if width == 0 {
-                        eprint!("\r\x1b[2K{:3.0}%  {done:.2} GB", pct * 100.);
-                    } else {
-                        eprint!(
-                            "\r\x1b[2K{}{}  {stats}",
-                            "█".repeat(n),
-                            "░".repeat(width - n)
-                        );
-                    }
-                    bar = true;
-                } else {
-                    eprintln!("{stats}")
-                }
+                bar = mode == Mode::Tty;
             }
             State::Verifying if done == total => eprintln!("Verifying model…"),
             State::Cached => eprintln!("Local · {model} cached"),

@@ -17,8 +17,31 @@ use std::{
 pub(super) struct Store(Arc<Mutex<Connection>>);
 
 impl From<rusqlite::Error> for Problem {
-    fn from(_: rusqlite::Error) -> Self {
-        Self::internal()
+    fn from(error: rusqlite::Error) -> Self {
+        use axum::http::StatusCode;
+        use rusqlite::ErrorCode::*;
+        match error.sqlite_error_code() {
+            Some(DatabaseBusy | DatabaseLocked) => Self::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "workspace_busy",
+                "Workspace busy",
+                "SQLite is locked. Finish other writes and retry.",
+            )
+            .retry_after(Some(1)),
+            Some(DiskFull) => Self::new(
+                StatusCode::INSUFFICIENT_STORAGE,
+                "workspace_full",
+                "Workspace storage full",
+                "Free disk space or increase the workspace quota and retry.",
+            ),
+            Some(SystemIoFailure) => Self::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "workspace_io",
+                "Workspace I/O error",
+                "Check available storage, file limits and filesystem permissions.",
+            ),
+            _ => Self::internal(),
+        }
     }
 }
 

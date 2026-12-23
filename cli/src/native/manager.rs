@@ -76,7 +76,65 @@ impl Manager {
         json!(rows)
     }
 
+    // A worker can exit between sweeps. Restart on demand, retaining the
+    // listener and owners. Never replay a generation that already started.
+    async fn recover(state: &Shared, id: &str, public: bool) -> CliResult {
+        let startup = {
+            let mut m = state.lock().await;
+            let Some(worker) = m.workers.get_mut(id) else {
+                return Ok(());
+            };
+            if (public && !worker.public()) || !worker.exited() {
+                return Ok(());
+            }
+            m.startup.clone()
+        };
+        let _guard = startup.lock().await;
+        let mut m = state.lock().await;
+        let Some(old) = m.workers.get_mut(id) else {
+            return Ok(());
+        };
+        if !old.exited() || (public && !old.public()) {
+            return Ok(());
+        }
+        let spec = old.spec.clone();
+        let revision = Revision::read(&spec.path)?;
+        if revision != old.revision {
+            return Err(err(
+                "Model weights changed. Stop the model and serve it again.",
+            ));
+        }
+        let env = old.worker_env.clone();
+        let mut cancelled = m.cancel_loads.subscribe();
+        let reserved = m
+            .workers
+            .iter()
+            .filter(|(k, _)| k.as_str() != id)
+            .map(|(_, w)| w.reserved())
+            .fold(0, u64::saturating_add);
+        drop(m);
+        memory::check(
+            memory::estimate(revision.bytes, spec.context),
+            memory::available_memory(reserved),
+        )?;
+        let mut worker = tokio::select! {
+            _=cancelled.changed()=>return Err(err("Model stopped during recovery")),
+            result=Worker::spawn(spec,revision,env)=>result?,
+        };
+        let mut m = state.lock().await;
+        let old = m
+            .workers
+            .get_mut(id)
+            .ok_or_else(|| err("Model stopped during recovery"))?;
+        worker.inherit_owners(old);
+        *old = worker;
+        Ok(())
+    }
+
     async fn apply(state: Shared, op: Control) -> CliResult<Value> {
+        if let Control::Load { spec, .. } = &op {
+            Self::recover(&state, &spec.model, false).await?;
+        }
         let mut m = state.lock().await;
         match op {
             Control::Plan => {

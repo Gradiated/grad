@@ -42,7 +42,7 @@ async fn empty() -> Json<Value> {
     Json(json!({"data":[],"next_cursor":null}))
 }
 
-pub(super) fn project(db: &Connection, name: Option<&Value>) -> Result<String> {
+fn select_project(db: &Connection, name: Option<&Value>) -> Result<Option<String>> {
     if let Some(name) = name.filter(|v| !v.is_null()) {
         let name = name
             .as_str()
@@ -50,6 +50,7 @@ pub(super) fn project(db: &Connection, name: Option<&Value>) -> Result<String> {
         return db
             .query_row("SELECT id FROM projects WHERE name=?", [name], |r| r.get(0))
             .optional()?
+            .map(Some)
             .ok_or_else(|| Problem::invalid("Unknown project. Check grad projects list."));
     }
     let mut stmt = db.prepare("SELECT id FROM projects LIMIT 2")?;
@@ -57,24 +58,39 @@ pub(super) fn project(db: &Connection, name: Option<&Value>) -> Result<String> {
         .query_map([], |r| r.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     match ids.as_slice() {
-        [id] => Ok(id.clone()),
-        [] => {
-            let id = store::id("prj");
-            db.execute("INSERT INTO projects VALUES(?,'default-project')", [&id])?;
-            Ok(id)
-        }
+        [id] => Ok(Some(id.clone())),
+        [] => Ok(None),
         _ => Err(Problem::invalid(
             "Specify a project when the workspace has more than one.",
         )),
     }
 }
 
+pub(super) fn project(db: &Connection, name: Option<&Value>) -> Result<String> {
+    if let Some(id) = select_project(db, name)? {
+        return Ok(id);
+    }
+    let id = store::id("prj");
+    db.execute("INSERT INTO projects VALUES(?,'default-project')", [&id])?;
+    Ok(id)
+}
+
 fn resolve(db: &Connection, mut req: Value) -> Result<(Value, Value)> {
+    let pin = crate::runs::DatasetSnapshot::take(&mut req)?;
     let name = req["dataset"]
         .as_str()
         .ok_or_else(|| Problem::invalid("A dataset name is required."))?;
     let data = datasets::dataset(db, name)?;
-    let version = data["version"].as_u64().ok_or_else(Problem::internal)?;
+    let latest = data["version"].as_u64().ok_or_else(Problem::internal)?;
+    let version = if let Some(pin) = pin {
+        if pin.version > latest {
+            return Err(Problem::invalid("Unknown dataset snapshot version."));
+        }
+        pin.check_id(data["id"].as_str().ok_or_else(Problem::internal)?)?;
+        pin.version
+    } else {
+        latest
+    };
     let rows = datasets::snapshot(db, name, version)?;
     req.as_object_mut()
         .ok_or_else(Problem::internal)?
@@ -88,8 +104,11 @@ fn resolve(db: &Connection, mut req: Value) -> Result<(Value, Value)> {
 }
 
 async fn plan(State(s): State<Workspace>, Json(req): Json<Value>) -> Result<Json<Value>> {
-    s.db.transaction(move |db| Ok(Json(resolve(db, req)?.1)))
-        .await
+    s.db.transaction(move |db| {
+        select_project(db, req.get("project"))?;
+        Ok(Json(resolve(db, req)?.1))
+    })
+    .await
 }
 
 async fn create(
@@ -115,7 +134,7 @@ fn enqueue(db: &Connection, req: Value) -> Result<Value> {
     let id = store::id("run");
     let now = store::now();
     let run = json!({"id":id,"workspace_id":"local","name":config["name"],"project_id":project_id,
-            "dataset_name":data["name"],"dataset_id":data["id"],"dataset_version":data["version"],
+            "dataset_name":data["name"],"dataset_id":data["id"],"dataset_version":plan["dataset_version"],
             "recipe_kind":config["recipe_kind"],"resolved_config":config,"created_at":now,"updated_at":now,
             "status":"queued","phase":"queued","phase_since":now,"attempt":0,"max_attempts":1,
             "max_cost_usd":max_cost,"last_interruption":null,"workers_online":null,

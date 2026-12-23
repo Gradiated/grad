@@ -956,6 +956,10 @@ pub struct UiArgs {
     #[arg(long, conflicts_with_all=["resource","no_open"])]
     pub stop: bool,
 
+    /// Interrupt running workspace training. Its progress cannot be resumed
+    #[arg(long, requires = "stop")]
+    pub force: bool,
+
     /// No longer takes a resource: `grad <resource> view` opens one
     #[arg(hide = true)]
     pub resource: Option<String>,

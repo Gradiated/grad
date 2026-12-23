@@ -18,6 +18,39 @@ const DATASET: &str = "SELECT jsonb_build_object(
     'record_count', record_count, 'metadata', metadata, 'created_at',created_at, 'updated_at',updated_at
 ) FROM grad_datasets j WHERE true";
 
+pub async fn encode_export(
+    mut records: Vec<Value>,
+    format: &str,
+    include_raw: bool,
+) -> Result<Vec<u8>, StoreError> {
+    use std::io::Write;
+    let parquet = match format {
+        "parquet" => true,
+        "jsonl" => false,
+        _ => return Err(StoreError::InvalidRecord),
+    };
+    tokio::task::spawn_blocking(move || {
+        if !include_raw {
+            for record in &mut records {
+                if let Some(m) = record.as_object_mut() {
+                    m.remove("raw");
+                }
+            }
+        }
+        if parquet {
+            return segments::encode(&records, true);
+        }
+        let mut writer = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        for record in &records {
+            serde_json::to_writer(&mut writer, record).map_err(|_| StoreError::Storage)?;
+            writer.write_all(b"\n")?;
+        }
+        Ok(writer.finish()?)
+    })
+    .await
+    .map_err(|_| StoreError::Storage)?
+}
+
 impl Store {
     pub async fn dataset(
         &self,
@@ -719,37 +752,12 @@ impl Store {
     pub async fn create_export(
         &self,
         ws: &str,
-        mut ds: DatasetRecords,
+        ds: DatasetRecords,
         format: &str,
         include_raw: bool,
     ) -> Result<Value, StoreError> {
-        use std::io::Write;
-        let parquet = match format {
-            "parquet" => true,
-            "jsonl" => false,
-            _ => return Err(StoreError::InvalidRecord),
-        };
         let rows = ds.records.len();
-        let data = tokio::task::spawn_blocking(move || {
-            if !include_raw {
-                for record in &mut ds.records {
-                    if let Some(m) = record.as_object_mut() {
-                        m.remove("raw");
-                    }
-                }
-            }
-            if parquet {
-                return segments::encode(&ds.records, true);
-            }
-            let mut writer = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
-            for record in &ds.records {
-                serde_json::to_writer(&mut writer, record).map_err(|_| StoreError::Storage)?;
-                writer.write_all(b"\n")?;
-            }
-            Ok(writer.finish()?)
-        })
-        .await
-        .map_err(|_| StoreError::Storage)??;
+        let data = encode_export(ds.records, format, include_raw).await?;
         let id = new_id("djob");
         let key = crate::queue::job_blob(ws, &id, 1, &hash(&data));
         let payload = json!({"op":"export","dataset_id":ds.id,"params":{"source_dataset_id":ds.id,

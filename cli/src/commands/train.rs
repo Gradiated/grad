@@ -36,8 +36,11 @@ pub fn build_request(a: &RunSpecArgs) -> CliResult<PlanRunRequest> {
     };
     if a.dataset.is_some() {
         rf.dataset = a.dataset.clone();
-    } else if let (Some(p), Some(d)) = (&a.file, &rf.dataset) {
-        rf.dataset = Some(run_file_dataset(p, d));
+        rf.dataset_snapshot = None;
+    } else if rf.dataset_snapshot.is_none() {
+        if let (Some(p), Some(d)) = (&a.file, &rf.dataset) {
+            rf.dataset = Some(run_file_dataset(p, d));
+        }
     }
     if a.name.is_some() {
         rf.name = a.name.clone();
@@ -216,10 +219,15 @@ struct DatasetFile {
 /// push command instead of a prompt.
 fn dataset_file(
     ctx: &Ctx,
-    dataset: &str,
+    request: &PlanRunRequest,
     run_file: Option<&std::path::Path>,
     may_prompt: bool,
 ) -> CliResult<Option<DatasetFile>> {
+    // A snapshot always names server data, even if a local file has the same name.
+    if request.dataset_snapshot.is_some() {
+        return Ok(None);
+    }
+    let dataset = request.dataset.as_str();
     if let Some(repo) = dataset.strip_prefix("hf://") {
         return Err(CliError::usage(format!(
             "Only `grad train --local` reads hf:// datasets directly. To train on a server, import it first:\n  {}\nthen pass --dataset with that name{}",
@@ -624,7 +632,7 @@ fn format_recipe_params(params: &std::collections::BTreeMap<String, Value>) -> S
 async fn plan(ctx: &Ctx, spec: RunSpecArgs, from_flag: bool) -> CliResult {
     let mut req = build_request(&spec)?;
     let run_file = spec.file.as_deref().filter(|_| spec.dataset.is_none());
-    let file = dataset_file(ctx, &req.dataset, run_file, true)?;
+    let file = dataset_file(ctx, &req, run_file, true)?;
     let c = ctx.client().await?;
     req.project = super::projects::submission(ctx, &c, spec.project, spec.file.as_deref()).await?;
     if let Some(file) = file {
@@ -652,6 +660,9 @@ pub async fn train(ctx: &Ctx, a: TrainArgs) -> CliResult {
     }
     if a.direct {
         let request = build_request(&a.spec)?;
+        if request.dataset_snapshot.is_some() {
+            return Err(CliError::usage("Use a workspace for the pinned dataset or override it with --dataset FILE for direct training."));
+        }
         let d = &request.dataset;
         if !d.starts_with("hf://") && !std::path::Path::new(d).is_file() {
             return Err(CliError::usage(
@@ -676,7 +687,7 @@ pub async fn train(ctx: &Ctx, a: TrainArgs) -> CliResult {
     }
     let mut req = build_request(&a.spec)?;
     let run_file = a.spec.file.as_deref().filter(|_| a.spec.dataset.is_none());
-    let file = dataset_file(ctx, &req.dataset, run_file, !a.progress_jsonl)?;
+    let file = dataset_file(ctx, &req, run_file, !a.progress_jsonl)?;
     let c = ctx.client().await?;
     req.project =
         super::projects::submission(ctx, &c, a.spec.project, a.spec.file.as_deref()).await?;
