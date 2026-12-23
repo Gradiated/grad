@@ -256,6 +256,77 @@ pub(crate) fn time(f: impl FnOnce(&mut JobTimings)) {
     f(&mut TIMINGS.lock().unwrap_or_else(PoisonError::into_inner));
 }
 
+/// The ops whose 404 counts: neither can miss a key.
+pub(crate) const PUT: &str = "put";
+pub(crate) const LIST_OLDER: &str = "listOlder";
+
+/// Every grad_storage_operation_* `op`, named as the TypeScript server named
+/// them. The presigners come last: only an S3 bucket has them.
+pub const STORAGE_OPS: [&str; 10] = [
+    PUT,
+    "get",
+    "getRange",
+    "getStream",
+    "head",
+    LIST_OLDER,
+    "delete",
+    "copy",
+    "presignUpload",
+    "presignDownload",
+];
+
+/// grad_storage_operation_duration_seconds buckets, as the TypeScript server's.
+pub const STORAGE_DURATION_BUCKETS: &[f64] = &[
+    0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1., 2.5, 5., 10., 30.,
+];
+
+/// Object storage calls by `op`: their durations and unexpected failures.
+#[derive(Clone, Debug, Default)]
+pub struct StorageOps {
+    pub durations: BTreeMap<&'static str, Histogram>,
+    pub errors: BTreeMap<&'static str, u64>,
+    /// Calls whose caller stopped waiting before they finished.
+    pub cancelled: BTreeMap<&'static str, u64>,
+}
+
+static STORAGE: Mutex<StorageOps> = Mutex::new(StorageOps {
+    durations: BTreeMap::new(),
+    errors: BTreeMap::new(),
+    cancelled: BTreeMap::new(),
+});
+
+/// The object storage calls this process has made since it started.
+pub fn storage_ops() -> StorageOps {
+    STORAGE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+}
+
+/// One call's duration, and its failure, under one lock, so a scrape sees
+/// both or neither.
+pub(crate) fn observe_storage(op: &'static str, seconds: f64, failed: bool) {
+    let mut ops = STORAGE.lock().unwrap_or_else(PoisonError::into_inner);
+    ops.durations
+        .entry(op)
+        .or_insert_with(|| Histogram::new(STORAGE_DURATION_BUCKETS))
+        .observe(seconds);
+    if failed {
+        *ops.errors.entry(op).or_default() += 1;
+    }
+}
+
+pub(crate) fn count_storage_error(op: &'static str) {
+    let mut ops = STORAGE.lock().unwrap_or_else(PoisonError::into_inner);
+    *ops.errors.entry(op).or_default() += 1;
+}
+
+/// A call its caller stopped waiting for: no outcome, so no duration either.
+pub(crate) fn cancel_storage(op: &'static str) {
+    let mut ops = STORAGE.lock().unwrap_or_else(PoisonError::into_inner);
+    *ops.cancelled.entry(op).or_default() += 1;
+}
+
 pub const KINDS: [&str; 6] = ["train", "trainer", "import", "sync", "dataset", "eval"];
 pub const STATES: [&str; 7] = [
     "queued",

@@ -1405,6 +1405,24 @@ pub struct EvalReport {
     /// Written by: grpo.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub clip_high: Option<f64>,
+    /// Image prompts left out at encoding because they exceed the context minus max_tokens (never truncated). Written by: grpo.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skipped_media_over_context: Option<i64>,
+    /// Training image prompts skipped because the active sampler context shrank below their length. Written by: grpo.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rollout_media_skips: Option<i64>,
+    /// Training prompts not sampled because they no longer fit the active sampler. Written by: grpo.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_skipped_prompts: Option<i64>,
+    /// Training batches attempted, including batches that made no update. Written by: grpo.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attempted_steps: Option<i64>,
+    /// Training steps that applied an optimizer update. Written by: grpo.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub optimizer_updates: Option<i64>,
+    /// Rollout groups left out of training because a completion generated an image or audio placeholder token. Written by: grpo.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub media_token_groups_skipped: Option<i64>,
     /// Members not declared in the schema (round-tripped verbatim).
     #[serde(flatten)]
     pub additional_properties: BTreeMap<String, Value>,

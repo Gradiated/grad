@@ -1,7 +1,6 @@
 use crate::db::Transaction;
 use crate::{Store, StoreError};
-use futures_util::{stream::BoxStream, StreamExt};
-use object_store::{path::Path, ObjectMeta};
+use futures_util::StreamExt;
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy)]
@@ -66,7 +65,7 @@ impl Store {
 /// would permanently hide orphans behind long-lived releases.
 #[derive(Default)]
 pub struct Sweep {
-    listing: Option<BoxStream<'static, object_store::Result<ObjectMeta>>>,
+    listing: Option<crate::objects::Listing>,
     next_pass: Option<Instant>,
 }
 
@@ -119,10 +118,7 @@ impl Store {
             return Ok(());
         }
         if sweep.listing.is_none() {
-            let client = objects.client()?;
-            let listing =
-                ["uploads", "ws", "artifacts"].map(|prefix| client.list(Some(&Path::from(prefix))));
-            sweep.listing = Some(futures_util::stream::iter(listing).flatten().boxed());
+            sweep.listing = Some(objects.list(&["uploads", "ws", "artifacts"])?);
         }
         let cutoff = time::OffsetDateTime::now_utc().unix_timestamp()
             - i64::from(self.policy.orphan_days) * 86400;
@@ -169,11 +165,11 @@ impl Store {
             let objects = self.objects()?;
             // A new PUT may have reused the same digest while listing was in progress.
             if let Some(cutoff) = before {
-                match objects.client()?.head(&crate::Objects::path(key)?).await {
+                match objects.head_meta(key).await {
                     Ok(meta) if meta.last_modified.timestamp() >= cutoff => return Ok(()),
                     Ok(_) => (),
-                    Err(object_store::Error::NotFound { .. }) => return Ok(()),
-                    Err(_) => return Err(StoreError::Storage),
+                    Err(StoreError::NotFound) => return Ok(()),
+                    Err(e) => return Err(e),
                 }
             }
             match objects.delete(key).await {
