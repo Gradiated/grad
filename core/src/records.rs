@@ -626,9 +626,9 @@ pub fn measure(
             uncertain.usable, records.len()
         ));
     }
-    if counts.image_over + counts.image_over_eval > 0 {
-        let (over, held) = (counts.image_over, counts.image_over_eval);
-        let basis = if counts.items == 0 && over > 0 {
+    if counts.image_over > 0 {
+        let over = counts.image_over;
+        let basis = if counts.items == 0 {
             counts.items = over;
             counts.tokens += counts.image_over_tokens;
             counts.trained += counts.image_over_trained;
@@ -636,13 +636,14 @@ pub fn measure(
         } else {
             "Step and token estimates exclude them."
         };
-        let held = if held > 0 {
-            format!(" {held} held-out image records are also estimated not to fit and would be left out of evaluation.")
-        } else {
-            String::new()
-        };
         warnings.push(format!(
-            "{over} training image records are estimated to exceed {limit} tokens including max_tokens. GRPO skips an image prompt that does not fit instead of truncating it, so usable records, steps and tokens may be lower. {basis}{held} The trainer checks the actual image token counts."
+            "{over} training image records are estimated to exceed {limit} tokens including max_tokens. GRPO skips an image prompt that does not fit instead of truncating it, so usable records, steps and tokens may be lower. {basis} The trainer checks the actual image token counts."
+        ));
+    }
+    if counts.image_over_eval > 0 {
+        warnings.push(format!(
+            "{} held-out image records are estimated to exceed {limit} tokens including max_tokens and would be left out of evaluation. The trainer checks the actual image token counts.",
+            counts.image_over_eval
         ));
     }
     if empty_answers > 0 {

@@ -822,6 +822,33 @@ fn grpo_warns_that_oversized_image_prompts_are_skipped_not_truncated() {
         "{}",
         words(&split)
     );
+
+    // Only held-out records oversized: no training-records sentence.
+    let rows: Vec<Value> = (0..12)
+        .map(|i| {
+            let mut r = if i < 6 {
+                short.clone()
+            } else {
+                long_image.clone()
+            };
+            r["id"] = json!(format!("r{i}"));
+            r
+        })
+        .collect();
+    let plans: Vec<Value> = (0..40)
+        .filter_map(|seed| {
+            req["split"] = json!({"eval_fraction":0.5,"seed":seed});
+            catalog.plan(&req, &rows, 1).ok()
+        })
+        .collect();
+    let eval_only = plans.iter().find(|p| {
+        !words(p).contains("training image records") && words(p).contains("held-out image records")
+    });
+    assert!(
+        eval_only.is_some(),
+        "no split put every oversized record in held-out"
+    );
+    assert!(!words(eval_only.unwrap()).contains("0 training image records"));
 }
 
 #[test]

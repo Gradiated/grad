@@ -248,17 +248,24 @@ class GRPOTask(TorchTask):
         self.observed_modalities: set[str] = {"text"}
         with setup_step("tokenize"):
             self.train_items = self._encode_items(train)
+            train_media_skips, train_other_skips = self.skipped_media_over_context, self.skipped_records
+            self.observed_modalities = {"text"} | {m.kind for it in self.train_items for m in it["media"]}
             self.eval_items = self._encode_items(held_out)
         if not self.train_items:
             self.engine.close()
-            if self.skipped_media_over_context:
+            if train_media_skips and not train_other_skips:
                 raise RecipeDataError(
-                    f"All {self.skipped_media_over_context} usable GRPO training image prompts exceed "
+                    f"All {train_media_skips} usable GRPO training image prompts exceed "
                     f"max_seq_len - max_tokens ({self.max_len - self.settings.max_tokens} tokens) once their images "
                     "are expanded, so none can be sampled. Use a smaller max_tokens or smaller images."
                 )
+            also = (
+                f" {train_media_skips} training image prompts were also too long for max_seq_len - max_tokens."
+                if train_media_skips
+                else ""
+            )
             raise RecipeDataError(
-                "GRPO needs prompts with a user turn (and a verifiable expected_output for reference validators)."
+                "GRPO needs prompts with a user turn (and a verifiable expected_output for reference validators)." + also
             )
 
         self.reference_model = (
@@ -314,7 +321,6 @@ class GRPOTask(TorchTask):
                 if len(prompt_ids) > budget:
                     self.skipped_media_over_context += 1
                     continue
-                self.observed_modalities.update(m.kind for m in tok.media)
                 out.append({"prompt_ids": prompt_ids, "media": tok.media, "reference": ref, "in_reasoning": in_reasoning})
                 continue
             prompt_ids = self.tokenize(rendered, None).input_ids.tolist()
@@ -436,11 +442,11 @@ class GRPOTask(TorchTask):
         adv[:1] = 0.0
         return Datum(tokens=tokens, weights=weights, sampling_logprobs=slp, advantages=adv, media=media)
 
-    def _rollout_prompts(self, items: Sequence[dict[str, Any]]) -> list[list[int] | None]:
+    def _rollout_prompts(self, items: Sequence[dict[str, Any]], *, training: bool = True) -> list[list[int] | None]:
         """Re-check the active sampler's context limit before sampling so a strict vLLM
         worker restart with a smaller profiled KV cache clips text prompts instead of raising.
         An image prompt is never clipped (that could cut its image tokens): one that no longer
-        fits is returned as ``None`` and counted in ``rollout_media_skips``."""
+        fits is returned as ``None`` (counted in ``rollout_media_skips`` for training rollouts)."""
         current_max_len = self.engine.sample_max_len()
         if current_max_len >= self.max_len:
             return [it["prompt_ids"] for it in items]
@@ -455,19 +461,19 @@ class GRPOTask(TorchTask):
             if len(ids) <= budget:
                 out.append(ids)
             elif it.get("media"):
-                self.rollout_media_skips += 1
+                self.rollout_media_skips += int(training)
                 out.append(None)
             else:
                 out.append(ids[-budget:])
         return out
 
     def _sample(
-        self, items: Sequence[dict[str, Any]], **kwargs: Any
+        self, items: Sequence[dict[str, Any]], *, training: bool = True, **kwargs: Any
     ) -> list[tuple[list[int], list[dict[str, Any]]] | None]:
         """Sample each item with its own images. Returns, per item, the prompt tokens actually
         sampled from (possibly left-truncated text) with its group, or ``None`` when the item no
         longer fits. Callers score and train on exactly those tokens."""
-        prompts = self._rollout_prompts(items)
+        prompts = self._rollout_prompts(items, training=training)
         keep = [i for i, p in enumerate(prompts) if p is not None]
         out: list[tuple[list[int], list[dict[str, Any]]] | None] = [None] * len(items)
         if keep:
@@ -514,18 +520,16 @@ class GRPOTask(TorchTask):
         metered_tokens = 0
 
         for item, prompt_ids, group in rollouts:
+            metered_tokens += sum(len(prompt_ids) + len(s["tokens"]) for s in group)
+            if self._media_token_ids and any(not self._media_token_ids.isdisjoint(s["tokens"]) for s in group):
+                media_token_groups += 1  # sampled (and metered) but neither scored nor trained
+                continue
             rewards: list[float] = []
             for sample in group:
-                comp_tokens = sample["tokens"]
-                all_lengths.append(len(comp_tokens))
-                metered_tokens += len(prompt_ids) + len(comp_tokens)
+                all_lengths.append(len(sample["tokens"]))
                 r = self._reward(item, sample)
                 rewards.append(r)
                 all_rewards.append(r)
-
-            if self._media_token_ids and any(not self._media_token_ids.isdisjoint(s["tokens"]) for s in group):
-                media_token_groups += 1
-                continue
             advs, std = compute_group_advantages(rewards, self.settings.advantage)
             if self.settings.skip_zero_var and std < ZERO_VAR_EPS:
                 skipped_groups += 1
@@ -536,7 +540,8 @@ class GRPOTask(TorchTask):
                     continue
                 datums.append(self._build_datum(prompt_ids, comp_tokens, sample["logprobs"], adv, item["media"]))
 
-        self._total_groups += len(rollouts)
+        scored_groups = len(rollouts) - media_token_groups
+        self._total_groups += scored_groups
         self._skipped_groups += skipped_groups
         self._media_token_groups += media_token_groups
         mean_reward = sum(all_rewards) / len(all_rewards) if all_rewards else 0.0
@@ -544,7 +549,8 @@ class GRPOTask(TorchTask):
         self._train_reward_sum += sum(all_rewards)
         self._train_completions += len(all_rewards)
         self._train_completion_tokens += sum(all_lengths)
-        self._last_train_reward = mean_reward
+        if all_rewards:
+            self._last_train_reward = mean_reward
 
         loss_val = 0.0
         kl_ref = 0.0
@@ -597,25 +603,26 @@ class GRPOTask(TorchTask):
             self._kl_ref_steps += 1
             self._optimizer_updates += 1
 
-        return {
+        stats = {
             "loss": loss_val,
-            "reward": mean_reward,
             "kl_ref": kl_ref,
-            "zero_var_skipped": skipped_groups / len(rollouts),
             "context_skipped": float(context_skipped),
             "media_token_groups_skipped": float(media_token_groups),
             "optimizer_step": 1.0 if datums else 0.0,
-            "mean_tokens": mean_tokens,
             "clip_fraction": clip_fraction,
             "grad_norm": grad_norm,
             "metered_tokens": float(metered_tokens),
         }
+        if all_rewards:  # observations only when something was scored
+            stats.update(reward=mean_reward, zero_var_skipped=skipped_groups / scored_groups, mean_tokens=mean_tokens)
+        return stats
 
     def evaluate(self) -> EvalResult | None:
         if not self.eval_items:
             return None
         groups = self._sample(
             self.eval_items,
+            training=False,
             num_samples=1,
             max_tokens=self.settings.max_tokens,
             temperature=0.0,
@@ -706,8 +713,8 @@ class GRPOTask(TorchTask):
             )
         if self.rollout_media_skips:
             warnings.append(
-                f"Image prompts were skipped {self.rollout_media_skips} times because the active sampler's context "
-                "shrank below their length; skipped held-out prompts scored 0."
+                f"Training image prompts were skipped {self.rollout_media_skips} times because the active sampler's "
+                "context shrank below their length."
             )
         return {
             "eval_reward": None if result is None else result.score,

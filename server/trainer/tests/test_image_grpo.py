@@ -262,6 +262,24 @@ class ImageGRPOTests(TorchCase):
         self.assertEqual(out.eval_report["media_token_groups_skipped"], poisoned["n"])
         self.assertTrue(any("placeholder token" in w for w in out.eval_report["warnings"]))
 
+        # When every group is dropped, nothing was scored: no reward observation, no update.
+        def _all(engine: LoraEngine, prompts: Any, **kw: Any) -> Any:
+            out = real(engine, prompts, **kw)
+            if kw.get("num_samples", 1) > 1:
+                for group in out:
+                    group[0] = {**group[0], "tokens": [image_pad, *group[0]["tokens"]], "logprobs": [-1.0, *group[0]["logprobs"]]}
+            return out
+
+        with mock.patch.object(LoraEngine, "sample", _all):
+            out, rec = self._run([_image_record(i) for i in range(4)], {**_config(max_steps=1), "batch_size": 4})
+        m = rec.metrics[0]
+        self.assertEqual(m["media_token_groups_skipped"], 4.0)
+        self.assertNotIn("reward", m)
+        self.assertNotIn("zero_var_skipped", m)
+        self.assertEqual(m["optimizer_step"], 0.0)
+        self.assertIsNone(out.eval_report["final_train_reward"])
+        self.assertEqual(out.eval_report["zero_var_skip_rate"], 0.0)
+
     def test_when_every_image_prompt_is_too_long_the_error_says_so(self) -> None:
         from grad_trainer.errors import RecipeDataError
 
@@ -269,6 +287,24 @@ class ImageGRPOTests(TorchCase):
         records = [_image_record(i, text=f"Describe image {i} {filler}") for i in range(3)]
         with self.assertRaisesRegex(RecipeDataError, r"All 3 usable GRPO training image prompts exceed max_seq_len - max_tokens"):
             self._run(records, {**_config(max_steps=1), "max_seq_len": 64})
+        # Records unusable for another reason get the general message, which still names the images.
+        no_reference = [{"id": f"nr{i}", "prompt": "Describe text"} for i in range(2)]
+        with self.assertRaisesRegex(RecipeDataError, r"needs prompts with a user turn.*3 training image prompts were also too long"):
+            self._run(records + no_reference, {**_config(max_steps=1), "max_seq_len": 64})
+
+    def test_manifest_modalities_describe_the_training_data(self) -> None:
+        records = [_image_record(0)] + [_text_record(i) for i in range(5)]
+        seen = set()
+        for seed in range(8):
+            out, _ = self._run(records, {**_config(max_steps=1), "batch_size": 2, "split": {"eval_fraction": 0.2, "seed": seed}})
+            seen.add((tuple(out.manifest["modalities"]), out.manifest["packing"]))
+            if len(seen) == 2:
+                break
+        # The image record lands in training for some seeds and in held-out for others; only
+        # the former may report images, and held-out images do not change training packing.
+        text_only, _ = self._run([_text_record(i) for i in range(4)], {**_config(max_steps=1), "batch_size": 2})
+        self.assertIn((("text",), text_only.manifest["packing"]), seen)
+        self.assertIn((("text", "image"), "padded"), seen)
 
     def test_a_smaller_sampler_context_skips_image_prompts_and_scores_them_as_failures(self) -> None:
         records = [_image_record(i, size=64) for i in range(3)] + [_text_record(i) for i in range(3)]
