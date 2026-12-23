@@ -1580,10 +1580,10 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        // A store that sends an object's first byte, 1.4 s late for
+        // A store that sends an object's first byte, 2.8 s late for
         // ws/slow, and never the rest. For ws/reset it closes the connection
-        // after 1 s, and answers the range retry with two more bytes, 0.7 s
-        // apart.
+        // after 2 s, and answers the range retry with two more bytes, 1.4 s
+        // apart. Times are against a 4 s request timeout.
         tokio::spawn(async move {
             while let Ok((mut socket, _)) = listener.accept().await {
                 tokio::spawn(async move {
@@ -1602,7 +1602,7 @@ mod tests {
                             Content-Range: bytes 1-9/10\r\n{modified}\r\n\r\ny"
                         );
                         let _ = socket.write_all(head.as_bytes()).await;
-                        tokio::time::sleep(Duration::from_millis(700)).await;
+                        tokio::time::sleep(Duration::from_millis(1400)).await;
                         let _ = socket.write_all(b"z").await;
                         std::future::pending::<()>().await;
                     }
@@ -1610,11 +1610,11 @@ mod tests {
                         format!("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n{modified}\r\n\r\n");
                     let _ = socket.write_all(head.as_bytes()).await;
                     if got.contains("/slow ") {
-                        tokio::time::sleep(Duration::from_millis(1400)).await;
+                        tokio::time::sleep(Duration::from_millis(2800)).await;
                     }
                     let _ = socket.write_all(b"x").await;
                     if got.contains("/reset ") {
-                        tokio::time::sleep(Duration::from_millis(1000)).await;
+                        tokio::time::sleep(Duration::from_millis(2000)).await;
                         return;
                     }
                     std::future::pending::<()>().await;
@@ -1628,7 +1628,7 @@ mod tests {
             .with_bucket_name("grad")
             .with_allow_http(true)
             .with_endpoint(format!("http://{addr}"))
-            .with_config(AmazonS3ConfigKey::Client(ClientConfigKey::Timeout), "2s");
+            .with_config(AmazonS3ConfigKey::Client(ClientConfigKey::Timeout), "4s");
         let retries = |max_retries| {
             let retry = object_store::RetryConfig {
                 max_retries,
@@ -1655,14 +1655,14 @@ mod tests {
         // The reader was away for most of it: cancelled.
         let mut away = read("test-timeout-away", "ws/a").await;
         assert!(away.next().await.unwrap().is_ok());
-        tokio::time::sleep(Duration::from_millis(1400)).await;
+        tokio::time::sleep(Duration::from_millis(2800)).await;
         assert!(away.next().await.unwrap().is_err());
         assert_eq!(outcome("test-timeout-away"), (0, 1));
         // The store held most of it, and the deadline passed once the reader
-        // had left: the store's failure, though the reader saw it 1 s late.
+        // had left: the store's failure, though the reader saw it 2 s late.
         let mut slow = read("test-timeout-slow", "ws/slow").await;
         assert!(slow.next().await.unwrap().is_ok());
-        tokio::time::sleep(Duration::from_millis(1600)).await;
+        tokio::time::sleep(Duration::from_millis(3200)).await;
         assert!(slow.next().await.unwrap().is_err());
         assert_eq!(outcome("test-timeout-slow"), (1, 0));
         // A read cut off by the store goes on, on object_store's retry, a
@@ -1676,7 +1676,7 @@ mod tests {
         for _ in ["x", "y", "z"] {
             assert!(reset.next().await.unwrap().is_ok());
         }
-        tokio::time::sleep(Duration::from_millis(1750)).await;
+        tokio::time::sleep(Duration::from_millis(3500)).await;
         assert!(reset.next().await.unwrap().is_err());
         assert_eq!(outcome("test-timeout-reset"), (0, 1));
     }
