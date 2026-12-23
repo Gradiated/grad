@@ -127,7 +127,11 @@ impl Worker {
         self.owners = std::mem::take(&mut old.owners);
         self.sessions = std::mem::take(&mut old.sessions);
         self.detached = old.detached;
-        std::mem::swap(&mut self.lifetime, &mut old.lifetime);
+        // Owners keep the listener, but queued requests belong to the exact
+        // weights and settings they saw when they subscribed.
+        if self.matches(&old.spec, &old.revision) {
+            std::mem::swap(&mut self.lifetime, &mut old.lifetime);
+        }
     }
 
     pub(super) fn retain(&mut self) -> bool {

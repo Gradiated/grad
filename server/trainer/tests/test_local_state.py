@@ -38,6 +38,16 @@ class LocalRunTest(unittest.TestCase):
     def resume(self):
         return LocalRun.create(self.root / "next", self.plan, self.records, str(self.run.directory))
 
+    def test_lockless_run_without_a_checkpoint_explains_why(self):
+        from grad_trainer.local_state import run_lock
+
+        prior = self.run.directory
+        for reason in ("no complete checkpoint", "already finished"):
+            with self.assertRaisesRegex(ValueError, reason), run_lock(prior, resume=True):
+                self.resume()
+            self.assertFalse((prior / ".run.lock").exists())
+            (prior / "artifact.grad.tar.gz").touch()
+
     def test_legacy_resume_does_not_write_to_the_archive(self):
         from grad_trainer.local_state import run_lock
 

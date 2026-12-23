@@ -264,7 +264,11 @@ pub(super) async fn filter(
     // generated name. Only reuse them if their original snapshot still exists.
     let legacy = json!({"source":name,"version":view["version"],"filter":view["filter"]});
     let prior = requested.unwrap_or_else(|| filter_name(&name, &legacy));
-    if let Some(saved) = s.store.legacy_view(ws, &prior, &source_id, &legacy).await? {
+    if let Some(saved) = s
+        .store
+        .legacy_view(ws, &prior, &source_id, &legacy, &rows)
+        .await?
+    {
         return Ok((StatusCode::OK, Json(saved)));
     }
     let (created, view) = s.store.save_view(ws, &target, &view, &rows).await?;

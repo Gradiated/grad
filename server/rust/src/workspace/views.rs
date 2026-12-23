@@ -149,7 +149,12 @@ impl ExportFile {
         let name = self.dataset.clone();
         let dataset_id = self.dataset_id.clone();
         s.db.transaction(move |db| {
-            if datasets::dataset(db, &name)?["id"] != dataset_id {
+            let original: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM datasets WHERE name=?1 AND body->>'id'=?2)",
+                [&name, &dataset_id],
+                |r| r.get(0),
+            )?;
+            if !original {
                 return Err(Problem::new(
                     StatusCode::GONE,
                     "dataset_deleted",
@@ -164,6 +169,15 @@ impl ExportFile {
 }
 
 async fn grant(s: &Workspace, mut manifest: Value) -> Result<Json<Value>> {
+    // A name alone cannot identify the original dataset after deletion.
+    if manifest.get("dataset_id").is_none() {
+        return Err(Problem::new(
+            StatusCode::GONE,
+            "export_expired",
+            "Export expired",
+            "The original dataset cannot be verified. Create a new export.",
+        ));
+    }
     let file = ExportFile::deserialize(&manifest).map_err(|_| Problem::internal())?;
     file.check(s).await?;
     manifest

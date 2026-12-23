@@ -14,15 +14,25 @@ import shutil
 from .runner_types import ResumeState
 
 
+def _check_unfinished(directory: Path) -> None:
+    if (directory / "artifact.grad.tar.gz").exists():
+        raise ValueError("This run has already finished.")
+
+
 @contextmanager
 def run_lock(directory: Path, *, resume: bool = False):
     """Resumes only read the source. Writers need a writable descriptor on NFS."""
     path = directory / ".run.lock"
     # Older archives predate locks. New writers acquire theirs before
     # publishing the first checkpoint, so check for the checkpoint first.
-    if resume and (directory / "latest").is_file() and not path.exists():
-        yield
-        return
+    if resume:
+        published = (directory / "latest").is_file()
+        if not path.exists():
+            if not published:
+                _check_unfinished(directory)
+                raise ValueError("This run has no complete checkpoint yet.")
+            yield
+            return
     with path.open("rb" if resume else "ab") as lock:
         try:
             mode = fcntl.LOCK_SH if resume else fcntl.LOCK_EX
@@ -47,8 +57,7 @@ class LocalRun:
         resume = None
         if previous:
             prior = Path(previous)
-            if (prior / "artifact.grad.tar.gz").exists():
-                raise ValueError("This run has already finished.")
+            _check_unfinished(prior)
             saved = json.loads((prior / "plan.json").read_text())
             before, after = saved["resolved_config"], plan["resolved_config"]
             changed = sorted(key for key in before.keys() | after.keys()

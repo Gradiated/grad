@@ -424,7 +424,26 @@ async fn legacy_filter_retries(api: &Api, store: &Store) {
         let (_, saved) = store.save_view(ws, name, &legacy, &[]).await.unwrap();
         assert_eq!(api.post(path, body, 200).await["id"], saved["id"]);
     }
+    // Once the ID disappears the same URL can resolve to a different dataset by name.
+    let alias = source["id"].as_str().unwrap();
+    let other = json!({"records":[{"prompt":"other","completion":"different"}]});
+    api.post(&format!("/v1/datasets/{alias}/records"), &other, 200)
+        .await;
+    let legacy = json!({"source":alias,"version":1,"filter":{}});
+    let original = store
+        .preview_records(ws, alias, Some(1))
+        .await
+        .unwrap()
+        .unwrap();
+    let (_, saved) = store
+        .save_view(ws, "collision", &legacy, &original.records)
+        .await
+        .unwrap();
+    let route = format!("/v1/datasets/{alias}/filter");
+    let body = json!({"name":"collision"});
+    assert_eq!(api.post(&route, &body, 200).await["id"], saved["id"]);
     assert!(store.delete_dataset(ws, "source").await.unwrap());
+    api.post(&route, &body, 409).await;
     api.post("/v1/datasets/source/records", &records, 200).await;
     api.post(path, &named, 409).await;
     assert_ne!(api.post(path, &filter, 201).await["name"], generated);

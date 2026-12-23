@@ -985,7 +985,6 @@ async fn dead_worker_uses_new_weights_only_on_explicit_load() {
             .unwrap()
             .success());
         std::fs::write(&model, value).unwrap();
-        row["model"].clone()
     };
     std::fs::write(&model, "first").unwrap();
     serve();
@@ -1000,23 +999,45 @@ async fn dead_worker_uses_new_weights_only_on_explicit_load() {
         run(&["ps"])["data"][0]["endpoint"],
         format!("http://127.0.0.1:{port}/v1")
     );
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let generate = || {
+        client
+            .post(format!("http://127.0.0.1:{port}/v1/chat/completions"))
+            .json(&serde_json::json!({"model":id,"messages":[{"role":"user","content":"test"}]}))
+            .send()
+    };
+    // Hold the replacement in startup while a request queues for the old weights.
+    let pause = model.with_extension("pause");
+    let waiting = model.with_extension("waiting");
     std::fs::write(&model, "replacement").unwrap();
-    serve();
+    std::fs::write(&pause, "").unwrap();
+    let mut reload = grad(&home)
+        .env("GRAD_LLAMA_SERVER", &worker)
+        .args(["serve", id, "--detach", "--offline", "--port", &port])
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !waiting.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "replacement did not start"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let (queued, ()) = tokio::join!(generate(), async {
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        std::fs::remove_file(waiting).unwrap();
+    });
+    assert!(reload.wait().unwrap().success());
+    assert_eq!(queued.unwrap().status(), 503);
     assert_eq!(
         run(&["infer", id, "test", "--local", "--offline"])["data"]["text"],
         "replacement"
     );
-    let served = replace("changed again");
+    replace("changed again");
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    let response = reqwest::Client::builder()
-        .no_proxy()
-        .build()
-        .unwrap()
-        .post(format!("http://127.0.0.1:{port}/v1/chat/completions"))
-        .json(&serde_json::json!({"model":served,"messages":[{"role":"user","content":"test"}]}))
-        .send()
-        .await
-        .unwrap();
+    let response = generate().await.unwrap();
     assert_eq!(response.status(), 503);
     assert!(response.text().await.unwrap().contains("weights changed"));
     assert_eq!(run(&["ps"])["data"], serde_json::json!([]));

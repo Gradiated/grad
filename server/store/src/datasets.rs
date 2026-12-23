@@ -666,6 +666,7 @@ impl Store {
         name: &str,
         source_id: &str,
         view: &Value,
+        records: &[Value],
     ) -> Result<Option<Value>, StoreError> {
         let sql = format!(
             "{DATASET} AND workspace_id=$1 AND name=$2 AND metadata->'view'=$4::jsonb
@@ -673,12 +674,25 @@ impl Store {
                          WHERE src.workspace_id=j.workspace_id AND src.id=$3
                          AND src.created_at <= j.created_at)"
         );
-        let row = self
-            .db()
-            .await?
+        let client = self.db().await?;
+        let Some(row) = client
             .query_opt(&sql, &[&ws, &name, &source_id, &view])
+            .await?
+        else {
+            return Ok(None);
+        };
+        // A route can resolve by ID or by name. When an ID also names another
+        // dataset, only the saved view's original rows disambiguate the two.
+        let saved: Value = row.try_get(0)?;
+        let part = client
+            .query_opt(
+                "SELECT sha256 FROM grad_dataset_parts WHERE dataset_id=$1 AND version=1",
+                &[&text(&saved, "id")?],
+            )
             .await?;
-        Ok(row.map(|r| r.try_get(0)).transpose()?)
+        let Some(part) = part else { return Ok(None) };
+        let digest: String = part.try_get(0)?;
+        Ok((digest == records_sha(records)).then_some(saved))
     }
 
     pub async fn save_view(

@@ -624,6 +624,14 @@ async fn export_retry_keeps_snapshot_and_refreshes_download_after_restart() {
         .unwrap()
         .error_for_status()
         .unwrap();
+    assert_eq!(
+        api.request(Method::GET, &path)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::GONE
+    );
     json_response(push(&api, "replacement")).await;
     for request in [
         export(&api, "jsonl"),
@@ -640,6 +648,25 @@ async fn export_retry_keeps_snapshot_and_refreshes_download_after_restart() {
     )
     .await;
     assert_ne!(fresh["id"], retry["id"]);
+    // A manifest without a source ID cannot be safely issued a new grant.
+    let key = fresh["id"].as_str().unwrap();
+    let mut legacy = fresh.clone();
+    legacy["files"][0].as_object_mut().unwrap().remove("url");
+    std::fs::write(
+        dir.path().join("exports").join(format!("{key}.json")),
+        legacy.to_string(),
+    )
+    .unwrap();
+    let response = api
+        .request(Method::GET, &format!("datasets/tiny/exports/{key}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::GONE);
+    assert_eq!(
+        response.json::<Value>().await.unwrap()["code"],
+        "export_expired"
+    );
     api.stop().await;
 }
 
