@@ -1045,6 +1045,12 @@ impl Objects {
         use tokio::io::AsyncReadExt;
         let mut reader = tokio::fs::File::open(file).await.map_err(Failure::local)?;
         let store = self.open()?;
+        // The caller gets a bare Storage, so the store's own error is logged.
+        let key = path.to_string();
+        let failed = |error: &dyn std::fmt::Display| {
+            eprintln!("Multipart PUT {key} failed: {error}");
+            StoreError::Storage
+        };
         let mut writer =
             object_store::buffered::BufWriter::with_capacity(store, path, MULTIPART_AFTER);
         let mut buf = vec![0; 1024 * 1024];
@@ -1059,12 +1065,12 @@ impl Objects {
             writer
                 .put(bytes::Bytes::copy_from_slice(&buf[..count]))
                 .await
-                .map_err(|_| StoreError::Storage)?;
+                .map_err(|e| failed(&e))?;
         }
         // Shutting the writer down completes the upload in the store.
         tokio::io::AsyncWriteExt::shutdown(&mut writer)
             .await
-            .map_err(|_| StoreError::Storage)?;
+            .map_err(|e| failed(&e))?;
         Ok(())
     }
 
