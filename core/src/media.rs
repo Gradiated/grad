@@ -8,9 +8,27 @@ const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
 const MAX_IMAGES: usize = 8;
 pub const IMAGE: &str = "<|vision_start|><|image_pad|><|vision_end|>";
 
-/// Qwen3.5/3.6/3.8 use the Qwen2-VL smart resize with 16px patches
-/// merged 2x2. The processor's shortest/longest edges are *areas*.
-pub fn qwen_image_tokens(part: &Value) -> Option<usize> {
+/// Parse an inline header once, even when an eval uses multiple models.
+pub struct ImageEstimate(Option<imagesize::ImageSize>);
+
+impl ImageEstimate {
+    pub fn from_part(part: &Value) -> Self {
+        Self(dimensions(part))
+    }
+
+    pub fn tokens(&self, template: &str) -> usize {
+        let Some(imagesize::ImageSize { width, height }) = self.0 else {
+            return 512;
+        };
+        match template {
+            "qwen3.5@1" | "qwen3.6@1" | "qwen3.8@1" => qwen_grid(width, height).unwrap_or(512),
+            "gemma4@1" | "gemma4-e@1" => gemma_grid(width, height),
+            _ => 512,
+        }
+    }
+}
+
+fn dimensions(part: &Value) -> Option<imagesize::ImageSize> {
     let (_, data) = part["image_url"]["url"].as_str()?.split_once(";base64,")?;
     // Most headers fit in 96 bytes. JPEG metadata may precede the frame
     // dimensions, so retry with a larger bounded prefix when needed.
@@ -20,10 +38,27 @@ pub fn qwen_image_tokens(part: &Value) -> Option<usize> {
             .ok()?;
         imagesize::blob_size(&header).ok()
     };
-    let imagesize::ImageSize { width, height } = probe(128).or_else(|| probe(256 * 1024))?;
-    qwen_grid(width, height)
+    let size = probe(128).or_else(|| probe(256 * 1024))?;
+    (1..=16_777_216)
+        .contains(&size.width.checked_mul(size.height)?)
+        .then_some(size)
 }
 
+// Gemma4 and Gemma4Unified scale to a 280-token budget, then round
+// each side down to a multiple of 3 pooled patches of 16 pixels.
+fn gemma_grid(width: usize, height: usize) -> usize {
+    let factor = (280. * 48. * 48. / (width * height) as f64).sqrt();
+    let w = (width as f64 * factor / 48.).floor() as usize;
+    let h = (height as f64 * factor / 48.).floor() as usize;
+    if w == 0 || h == 0 {
+        280
+    } else {
+        w * h
+    }
+}
+
+// Qwen3.5/3.6/3.8 use the Qwen2-VL smart resize with 16px patches
+// merged 2x2. The processor's shortest/longest edges are *areas*.
 fn qwen_grid(width: usize, height: usize) -> Option<usize> {
     const FACTOR: f64 = 32.0;
     const MIN_PIXELS: f64 = 65_536.0;
@@ -68,7 +103,7 @@ fn image_uri(url: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn validate(record: &Value, recipe: &Recipe, model: &Value) -> Result<()> {
+pub fn validate(record: &Value, recipe: &Recipe, model: &Value) -> Result<bool> {
     let mut images = 0;
     for field in [
         &record["messages"],
@@ -116,7 +151,7 @@ pub fn validate(record: &Value, recipe: &Recipe, model: &Value) -> Result<()> {
     if images > MAX_IMAGES {
         return Err(invalid("A training example may include at most 8 images"));
     }
-    Ok(())
+    Ok(images > 0)
 }
 
 #[cfg(test)]
@@ -127,6 +162,8 @@ mod tests {
     fn qwen_resize_matches_processor_grid() {
         assert_eq!(qwen_grid(1280, 2240), Some(2800));
         assert_eq!(qwen_grid(2240, 1280), Some(2800));
+        // Transformers 5.25.1 smart_resize rounds before the minimum-area test.
+        assert_eq!(qwen_grid(16, 2048), Some(91));
         assert_eq!(qwen_grid(256, 128), Some(12 * 6));
         assert_eq!(qwen_grid(336, 368), Some(10 * 12)); // round ties to even
         assert_eq!(qwen_grid(4096, 4096), Some(16_384));

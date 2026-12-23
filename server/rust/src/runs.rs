@@ -181,7 +181,12 @@ async fn resolve(
     let saved_rule = legacy.map(|(_, rule)| rule);
     let (dataset, plan) = tokio::task::spawn_blocking(move || {
         let plan = if labelled {
-            catalog.plan_with_labels(request, &dataset.records, dataset.version)
+            catalog.plan_with_labels_and_rule(
+                request,
+                &dataset.records,
+                dataset.version,
+                saved_rule.as_deref(),
+            )
         } else {
             catalog.plan_with_rule(
                 &request,

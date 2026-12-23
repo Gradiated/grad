@@ -5,6 +5,7 @@ pub use catalog::Catalog;
 mod decision;
 mod distill;
 mod media;
+pub use media::ImageEstimate;
 mod records;
 mod render;
 mod request;
@@ -149,7 +150,7 @@ impl Catalog {
             Request::parse(&json!({"recipe":recipe,"dataset":"preview","name":"preview"}))?;
         req.recipe.sft_v3 = req.recipe.kind == "sft";
         let model = self.model_for(&req)?;
-        media::validate(record, &req.recipe, model)?;
+        req.recipe.image_grid = media::validate(record, &req.recipe, model)?;
         let recipe = &req.recipe;
         // A preview is bounded by the requested number of rows. Do not infer
         // folds, candidate sets, or training schedules from that prefix.
@@ -222,8 +223,9 @@ impl Catalog {
     ) -> Result<Value> {
         let mut req = Request::parse(request)?;
         req.recipe.sft_v3 = match (req.recipe.kind.as_str(), saved_rule) {
-            ("sft", None | Some("auto@3")) => true,
-            (_, None | Some("auto@2")) => false,
+            ("sft", Some("auto@3")) => true,
+            (_, Some("auto@2")) => false,
+            (kind, None | Some("auto@4")) => kind == "sft",
             (kind, Some(rule)) => {
                 return Err(invalid(format!(
                     "Unsupported saved {} rule '{rule}'. Use the original Grad version and recipe to reproduce this plan.",
@@ -236,17 +238,30 @@ impl Catalog {
                 "Off-policy distillation requires an inference endpoint and labeling eval",
             ));
         }
-        self.plan_inner(req, records, dataset_version)
+        self.plan_inner(req, records, dataset_version, saved_rule)
     }
 
     /// Plan student training against the pinned prompts of a server-side labeling
     /// evaluation. The server prices and schedules that evaluation separately.
     pub fn plan_with_labels(
         &self,
-        mut request: Value,
+        request: Value,
         records: &[Value],
         dataset_version: u64,
     ) -> Result<Value> {
+        self.plan_with_labels_and_rule(request, records, dataset_version, None)
+    }
+
+    pub fn plan_with_labels_and_rule(
+        &self,
+        mut request: Value,
+        records: &[Value],
+        dataset_version: u64,
+        saved_rule: Option<&str>,
+    ) -> Result<Value> {
+        if !matches!(saved_rule, None | Some("auto@2" | "auto@4")) {
+            return Err(invalid("Unsupported saved labeling rule"));
+        }
         let router =
             request["recipe"]["kind"] == "router" && request["recipe"]["rubric"].is_array();
         if router {
@@ -257,14 +272,32 @@ impl Catalog {
         if !router && !req.recipe.off_policy() {
             return Err(invalid("Expected an off-policy teacher or router rubric"));
         }
-        self.plan_inner(req, records, dataset_version)
+        self.plan_inner(req, records, dataset_version, saved_rule)
     }
 
-    fn plan_inner(&self, req: Request, records: &[Value], dataset_version: u64) -> Result<Value> {
+    fn plan_inner(
+        &self,
+        mut req: Request,
+        records: &[Value],
+        dataset_version: u64,
+        saved_rule: Option<&str>,
+    ) -> Result<Value> {
         if records.is_empty() {
             return Err(invalid("Dataset has no records"));
         }
         let model = self.model_for(&req)?;
+        // Keep both the original schedule and the original media counts on replay.
+        let mut has_images = false;
+        for record in records {
+            has_images |= media::validate(record, &req.recipe, model)?;
+        }
+        req.recipe.image_grid = has_images && matches!(saved_rule, None | Some("auto@4"));
+        if saved_rule == Some("auto@4") && !has_images {
+            return Err(invalid(format!(
+                "Unsupported saved {} rule 'auto@4' without image records",
+                req.recipe.kind.to_ascii_uppercase()
+            )));
+        }
         let recipe = &req.recipe;
         let adapter = recipe.adapter(model)?;
         let mut params = recipe.params(model)?;
@@ -273,9 +306,6 @@ impl Catalog {
             .as_ref()
             .unwrap_or(&request::Optimizer::default())
             .resolve()?;
-        for record in records {
-            media::validate(record, recipe, model)?;
-        }
         let split = records::Split::new(&req, records);
         let mut warnings = Vec::new();
         let mut counts = match recipe.kind.as_str() {

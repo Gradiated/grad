@@ -2233,7 +2233,7 @@
     ],
     "expected": {
       "resolved_config": {
-        "rule_version": "auto@3",
+        "rule_version": "auto@4",
         "dataset": "local",
         "dataset_version": 1,
         "name": "trial",
@@ -2248,7 +2248,7 @@
           "train_multimodal_projector": true
         },
         "lr": 0.000175,
-        "lr_source": "auto@3: calibrated for qwen/qwen3.5-2b at batch 128, sqrt batch scaling",
+        "lr_source": "auto@4: calibrated for qwen/qwen3.5-2b at batch 128, sqrt batch scaling",
         "batch_size": 8,
         "epochs": 1,
         "schedule": "linear",

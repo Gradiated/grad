@@ -152,7 +152,7 @@ fn sft_counts_only_trainable_rows_and_replays_the_old_schedule() {
 
 #[test]
 fn saved_rules_must_be_supported_by_the_recipe() {
-    for rule in ["auto@1", "auto@4"] {
+    for rule in ["auto@1", "auto@4", "auto@5"] {
         let req = request(json!({"kind":"sft"}));
         let err = grad_core::plan_with_rule(&req, &[record()], 1, Some(rule)).unwrap_err();
         assert!(err.to_string().contains("Unsupported saved SFT rule"));
@@ -1072,6 +1072,14 @@ fn qwen_inline_image_grid_drives_preview_and_plan_cost() {
         let view = preview(&invoice, model).unwrap();
         let p = plan(&req, &[invoice], 1).unwrap();
         assert_eq!(view["estimated_tokens"], p["estimated_tokens"]);
+        assert_eq!(p["resolved_config"]["rule_version"], "auto@4");
+        assert_eq!(
+            p,
+            grad_core::plan_with_rule(&req, &[row(header)], 1, Some("auto@4")).unwrap()
+        );
+        let old = grad_core::plan_with_rule(&req, &[row(header)], 1, Some("auto@3")).unwrap();
+        assert_eq!(old["resolved_config"]["rule_version"], "auto@3");
+        assert_eq!(old["estimated_tokens"], fallback["estimated_tokens"]);
         assert_eq!(
             p["estimated_tokens"].as_u64().unwrap(),
             fallback["estimated_tokens"].as_u64().unwrap() + 2800 - 512,
@@ -1097,5 +1105,72 @@ fn qwen_grid_counts_each_image_and_preserves_legacy_replay() {
             .plan_with_rule(&req, std::slice::from_ref(&invoice), 1, Some("auto@2"))
             .unwrap();
         assert!((1024..1124).contains(&saved["estimated_tokens"].as_u64().unwrap()));
+    }
+}
+
+#[test]
+fn image_grid_reaches_preference_rollout_and_distillation_estimates() {
+    let model = "qwen/qwen3.5-2b";
+    let row = |data: &str| {
+        json!({"prompt":[{"role":"user","content":[
+        {"type":"image_url","image_url":{"url":format!("data:image/png;base64,{data}")}}
+    ]}],"chosen":"yes","rejected":"no","expected_output":"yes"})
+    };
+    let invoice = [row("iVBORw0KGgoAAAANSUhEUgAABQAAAAjACAIAAADnuRfUAAAg")];
+    let fallback = [row("ABCD")];
+    for (recipe, repeats) in [
+        (json!({"kind":"dpo","model":model}), 2),
+        (json!({"kind":"reward","model":model}), 2),
+        (
+            json!({"kind":"grpo","model":model,"group_size":4,"max_tokens":16,"kl_coef":0.0}),
+            8,
+        ),
+        (
+            json!({"kind":"distill","model":model,"teacher":"external/teacher","rollout":{"kind":"off_policy","max_new_tokens":8}}),
+            1,
+        ),
+    ] {
+        let req = request(recipe);
+        let catalog = grad_core::Catalog::configured(true, None).unwrap();
+        let run = |rows: &[Value], rule: Option<&str>| {
+            if req["recipe"]["kind"] == "distill" {
+                catalog.plan_with_labels_and_rule(req.clone(), rows, 1, rule)
+            } else {
+                catalog.plan_with_rule(&req, rows, 1, rule)
+            }
+            .unwrap()
+        };
+        let current = run(&invoice, None);
+        let old = run(&invoice, Some("auto@2"));
+        assert_eq!(current, run(&invoice, Some("auto@4")));
+        assert_eq!(
+            old["estimated_tokens"],
+            run(&fallback, None)["estimated_tokens"]
+        );
+        assert_eq!(
+            current["estimated_tokens"].as_u64().unwrap(),
+            old["estimated_tokens"].as_u64().unwrap() + repeats * (2800 - 512),
+            "{req}"
+        );
+    }
+}
+
+#[test]
+fn gemma_uses_pooled_patches_for_image_plans() {
+    let invoice = json!({"messages":[{"role":"user","content":[
+        {"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAABQAAAAjACAIAAADnuRfUAAAg"}}
+    ]},{"role":"assistant","content":"ok"}]});
+    let req = request(json!({"kind":"sft","model":"test/vision"}));
+    for template in ["gemma4@1", "gemma4-e@1"] {
+        let catalog = vision_catalog(template);
+        let rows = std::slice::from_ref(&invoice);
+        let current = catalog.plan(&req, rows, 1).unwrap();
+        let old = catalog
+            .plan_with_rule(&req, rows, 1, Some("auto@3"))
+            .unwrap();
+        assert_eq!(
+            current["estimated_tokens"].as_u64().unwrap() + 512 - 264,
+            old["estimated_tokens"].as_u64().unwrap()
+        );
     }
 }

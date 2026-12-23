@@ -7,11 +7,11 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
-- Qwen3.5, 3.6 and 3.8 SFT plans and previews now estimate image tokens from inline image dimensions.
-
 - Run local models with llama.cpp, resume chats with `grad chat`, serve a shared loopback API with `grad serve --detach`, and connect coding agents using `grad launch`.
 
 - Train GRPO on image prompts with image-capable models. Image prompts that do not fit the context are skipped whole instead of truncated.
+
+- Training and eval plans estimate Qwen and Gemma 4 image tokens from inline image dimensions. Eval estimates exclude media that a judge cannot receive.
 
 - `grad login` keeps your saved local inference target.
 
