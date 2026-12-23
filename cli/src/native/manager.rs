@@ -124,11 +124,14 @@ impl Manager {
         if (public && !worker.public()) || !worker.exited() {
             return Ok(m);
         }
-        let mut lifetime = worker.lifetime.subscribe();
+        // A waiting load rechecks the port, spec and weights in load().
+        // A generation must never follow a change of weights or settings.
+        let mut lifetime = match request {
+            Recovery::Load { .. } => worker.registration.subscribe(),
+            Recovery::Generate { .. } => worker.generation.subscribe(),
+        };
         let startup = m.startup.clone();
         drop(m);
-        // The lifetime survives same-model recovery. Never route a queued
-        // generation to an unrelated replacement that reused the model ID.
         let stopped = || err("Model stopped or replaced during recovery");
         let _guard = tokio::select! {
             _ = lifetime.changed() => return Err(stopped()),

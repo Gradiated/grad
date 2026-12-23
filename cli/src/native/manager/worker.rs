@@ -37,8 +37,9 @@ pub(super) struct Worker {
     pub(super) worker_env: BTreeMap<String, String>,
     _weights: fs::File,
     child: Child,
-    // Receivers are cancelled when the model is removed, even during startup.
-    pub(super) lifetime: tokio::sync::watch::Sender<()>,
+    // Loads follow the registration. Generations also pin the worker revision.
+    pub(super) registration: tokio::sync::watch::Sender<()>,
+    pub(super) generation: tokio::sync::watch::Sender<()>,
     handle: Arc<Handle>,
     pub(super) spec: Spec,
     owners: BTreeSet<u32>,
@@ -102,7 +103,7 @@ impl Worker {
         self.detached || !self.owners.is_empty()
     }
     pub(super) fn active(&self) -> bool {
-        Arc::strong_count(&self.handle) > 1
+        Arc::strong_count(&self.handle) > 1 || self.generation.receiver_count() > 0
     }
     pub(super) fn reserved(&self) -> u64 {
         if self.pid().is_none() {
@@ -127,10 +128,9 @@ impl Worker {
         self.owners = std::mem::take(&mut old.owners);
         self.sessions = std::mem::take(&mut old.sessions);
         self.detached = old.detached;
-        // Owners keep the listener, but queued requests belong to the exact
-        // weights and settings they saw when they subscribed.
+        std::mem::swap(&mut self.registration, &mut old.registration);
         if self.matches(&old.spec, &old.revision) {
-            std::mem::swap(&mut self.lifetime, &mut old.lifetime);
+            std::mem::swap(&mut self.generation, &mut old.generation);
         }
     }
 
@@ -233,7 +233,8 @@ impl Worker {
         record(&spec.model, "loaded");
         Ok(Self {
             child,
-            lifetime: Default::default(),
+            registration: Default::default(),
+            generation: Default::default(),
             worker_env,
             _weights: weights,
             revision,

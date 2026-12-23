@@ -999,11 +999,14 @@ async fn dead_worker_uses_new_weights_only_on_explicit_load() {
         run(&["ps"])["data"][0]["endpoint"],
         format!("http://127.0.0.1:{port}/v1")
     );
+    let served = run(&["ps"])["data"][0]["model"].clone();
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
     let generate = || {
         client
             .post(format!("http://127.0.0.1:{port}/v1/chat/completions"))
-            .json(&serde_json::json!({"model":id,"messages":[{"role":"user","content":"test"}]}))
+            .json(
+                &serde_json::json!({"model":served,"messages":[{"role":"user","content":"test"}]}),
+            )
             .send()
     };
     // Hold the replacement in startup while a request queues for the old weights.
@@ -1011,12 +1014,15 @@ async fn dead_worker_uses_new_weights_only_on_explicit_load() {
     let waiting = model.with_extension("waiting");
     std::fs::write(&model, "replacement").unwrap();
     std::fs::write(&pause, "").unwrap();
-    let mut reload = grad(&home)
-        .env("GRAD_LLAMA_SERVER", &worker)
-        .args(["serve", id, "--detach", "--offline", "--port", &port])
-        .stdout(std::process::Stdio::null())
-        .spawn()
-        .unwrap();
+    let start_reload = || {
+        grad(&home)
+            .env("GRAD_LLAMA_SERVER", &worker)
+            .args(["serve", id, "--detach", "--offline", "--port", &port])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap()
+    };
+    let mut reload = start_reload();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while !waiting.exists() {
         assert!(
@@ -1025,11 +1031,19 @@ async fn dead_worker_uses_new_weights_only_on_explicit_load() {
         );
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
+    let mut matching = start_reload();
     let (queued, ()) = tokio::join!(generate(), async {
-        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        while run(&["ps"])["data"][0]["busy"] != true {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "generation did not queue"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
         std::fs::remove_file(waiting).unwrap();
     });
     assert!(reload.wait().unwrap().success());
+    assert!(matching.wait().unwrap().success());
     assert_eq!(queued.unwrap().status(), 503);
     assert_eq!(
         run(&["infer", id, "test", "--local", "--offline"])["data"]["text"],

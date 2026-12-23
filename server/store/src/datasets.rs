@@ -691,8 +691,18 @@ impl Store {
             )
             .await?;
         let Some(part) = part else { return Ok(None) };
+        drop(client);
         let digest: String = part.try_get(0)?;
-        Ok((digest == records_sha(records)).then_some(saved))
+        if digest == records_sha(records) {
+            return Ok(Some(saved));
+        }
+        // Conversion from JSONL to Parquet can reorder object keys. Compare
+        // values from the original view version, preserving record order.
+        let id = text(&saved, "id")?;
+        let original = self.preview_records(ws, id, Some(1)).await?;
+        Ok(original
+            .is_some_and(|ds| ds.id == id && ds.records == records)
+            .then_some(saved))
     }
 
     pub async fn save_view(

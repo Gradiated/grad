@@ -435,8 +435,15 @@ async fn legacy_filter_retries(api: &Api, store: &Store) {
         .await
         .unwrap()
         .unwrap();
+    // A JSONL view can have a different field order from its Parquet source.
+    let mut reordered = original.records.clone();
+    let row = reordered[0].as_object_mut().unwrap();
+    let first = row.keys().next().unwrap().clone();
+    let value = row.shift_remove(&first).unwrap();
+    row.insert(first, value);
+    assert_ne!(reordered[0].to_string(), original.records[0].to_string());
     let (_, saved) = store
-        .save_view(ws, "collision", &legacy, &original.records)
+        .save_view(ws, "collision", &legacy, &reordered)
         .await
         .unwrap();
     let route = format!("/v1/datasets/{alias}/filter");
