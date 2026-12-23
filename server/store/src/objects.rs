@@ -1889,16 +1889,30 @@ mod tests {
         replies: Vec<&'static str>,
         before: impl Fn(usize) + Send + 'static,
     ) -> Objects {
+        fake_store_keeping(replies, before).await.0
+    }
+
+    /// Bodies a fake S3 received, in order.
+    type Received = Arc<std::sync::Mutex<Vec<Vec<u8>>>>;
+
+    /// `fake_store`, keeping the body of each request it gets.
+    async fn fake_store_keeping(
+        replies: Vec<&'static str>,
+        before: impl Fn(usize) + Send + 'static,
+    ) -> (Objects, Received) {
         use tokio::io::AsyncWriteExt;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        let received = Received::default();
+        let kept = received.clone();
         tokio::spawn(async move {
             let mut open = Vec::new();
             for n in 0.. {
                 let Ok((mut socket, _)) = listener.accept().await else {
                     return;
                 };
-                read_request(&mut socket).await;
+                let body = read_request(&mut socket).await;
+                kept.lock().unwrap().push(body);
                 before(n);
                 if let Some(reply) = replies.get(n) {
                     let _ = socket.write_all(reply.as_bytes()).await;
@@ -1913,16 +1927,21 @@ mod tests {
             .with_bucket_name("grad")
             .with_allow_http(true)
             .with_endpoint(format!("http://{addr}"));
-        Objects::s3(direct(builder), None).unwrap()
+        (Objects::s3(direct(builder), None).unwrap(), received)
     }
 
-    /// Reads a request through its body, or until the client stops sending.
-    async fn read_request(socket: &mut tokio::net::TcpStream) {
+    /// Reads a request through its body, or until the client stops sending,
+    /// and returns what came after its headers, extra bytes in the same
+    /// reads included.
+    async fn read_request(socket: &mut tokio::net::TcpStream) -> Vec<u8> {
         use tokio::io::AsyncReadExt;
         let mut got = Vec::new();
         let mut buf = [0; 64 * 1024];
+        let body =
+            |got: &[u8], end: Option<usize>| end.map_or(Vec::new(), |end| got[end + 4..].to_vec());
         loop {
-            if let Some(end) = got.windows(4).position(|w| w == b"\r\n\r\n") {
+            let end = got.windows(4).position(|w| w == b"\r\n\r\n");
+            if let Some(end) = end {
                 let head = String::from_utf8_lossy(&got[..end]).to_ascii_lowercase();
                 let length = head
                     .lines()
@@ -1930,11 +1949,11 @@ mod tests {
                     .and_then(|length| length.trim().parse::<usize>().ok())
                     .unwrap_or(0);
                 if got.len() >= end + 4 + length {
-                    return;
+                    return body(&got, Some(end));
                 }
             }
             match socket.read(&mut buf).await {
-                Ok(0) | Err(_) => return,
+                Ok(0) | Err(_) => return body(&got, end),
                 Ok(read) => got.extend_from_slice(&buf[..read]),
             }
         }
@@ -1987,12 +2006,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("part");
         std::fs::write(&file, b"bytes and more").unwrap();
-        // The client stops at the signed Content-Length, so the store gets
-        // a whole request and stores what was signed.
+        // The upload stops at the signed size, so the store gets a whole
+        // request of the signed bytes and stores them.
         let ok = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-        let objects = fake_store(vec![ok], |_| ()).await;
+        let (objects, received) = fake_store_keeping(vec![ok], |_| ()).await;
         let result = upload(&objects, &file, b"bytes").await;
         assert!(result.is_ok(), "{}", kind(&result));
+        assert_eq!(*received.lock().unwrap(), [b"bytes".to_vec()]);
     }
 
     #[tokio::test]
