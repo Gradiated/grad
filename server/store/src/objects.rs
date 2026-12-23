@@ -1923,7 +1923,10 @@ mod tests {
         let mut body = Body::new("test-read-requested", bytes, 2, Some(window));
         assert!(body.next().await.unwrap().is_ok());
         // Away for more than half a timeout, but before the request began.
-        tokio::time::sleep(Duration::from_millis(600)).await;
+        // Set, not slept, so the read starts at once: only the request's own
+        // wait is real, and running late there changes nothing.
+        body.absence.as_mut().unwrap().since -= Duration::from_secs(5);
+        body.handed -= Duration::from_millis(600);
         assert!(body.next().await.unwrap().is_err());
         let errors = crate::metrics::storage_ops().errors;
         assert_eq!(errors.get("test-read-requested"), Some(&1));
