@@ -10,22 +10,30 @@ use tokio::{
     process::Command,
 };
 
-pub(super) async fn work(s: &Workspace) {
+// Retry only the failed transaction. In particular, keep the completed
+// trainer result until SQLite commits both the artifact and the run.
+async fn queue_write<T: Send + 'static>(
+    store: &store::Store,
+    operation: impl FnOnce(&Connection) -> Result<T> + Clone + Send + 'static,
+) -> T {
     loop {
-        if let Err(error) = process_queue(s).await {
-            eprintln!(
-                "Local training queue paused. Retrying in 5s. {}",
-                error.detail()
-            );
-            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        match store.transaction(operation.clone()).await {
+            Ok(value) => return value,
+            Err(error) => {
+                eprintln!(
+                    "Local training queue paused. Retrying in 5s. {}",
+                    error.detail()
+                );
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            }
         }
     }
 }
 
-async fn process_queue(s: &Workspace) -> Result<()> {
+pub(super) async fn work(s: &Workspace) {
     // Don't silently repeat optimizer steps after a crash. Unclaimed runs
     // are still queued and will pin the same version on the next launch.
-    s.db.transaction(|db| {
+    queue_write(&s.db, |db| {
         db.execute(
             "UPDATE runs SET body=json_set(body,'$.status','failed','$.phase',NULL,'$.phase_since',NULL,
             '$.error','Local trainer interrupted.','$.finished_at',?1,'$.updated_at',?1)
@@ -34,15 +42,15 @@ async fn process_queue(s: &Workspace) -> Result<()> {
         )?;
         Ok(())
     })
-    .await?;
+    .await;
     loop {
-        let next = s.db.transaction(claim).await?;
+        let next = queue_write(&s.db, claim).await;
         let Some((id, run)) = next else {
             s.wake.notified().await;
             continue;
         };
         let result = run_until_cancelled(s, &id, run).await;
-        s.db.transaction(move |db| finish(db, &id, result)).await?;
+        queue_write(&s.db, move |db| finish(db, &id, result)).await;
     }
 }
 
@@ -111,7 +119,7 @@ async fn execute(s: &Workspace, id: &str, run: Value) -> Result<Value> {
     .map_err(|_| Problem::invalid("Cannot prepare the local trainer."))?;
     // Keep the write end alive until this future completes or is dropped.
     // The supervisor must survive the API long enough to reap the trainer.
-    let mut supervisor = Command::new(std::env::current_exe().map_err(|_| Problem::internal())?);
+    let mut supervisor = Command::new(s.supervisor.as_ref());
     // Group signals (including terminal Ctrl+C) must not kill the supervisor
     // before it sees the pipe close and reaps the trainer's process group.
     #[cfg(unix)]
@@ -122,7 +130,7 @@ async fn execute(s: &Workspace, id: &str, run: Value) -> Result<Value> {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
-        .map_err(|_| Problem::invalid("Cannot launch the local trainer."))?;
+        .map_err(|_| Problem::invalid("Cannot launch the trainer supervisor. Run `grad ui --stop` to restart the workspace with the installed Grad version."))?;
     let mut owner = child.stdin.take().ok_or_else(Problem::internal)?;
     owner
         .write_all(format!("{request}\n").as_bytes())
@@ -215,4 +223,55 @@ fn finish(db: &Connection, id: &str, result: Result<Value>) -> Result<()> {
     run["phase"] = Value::Null;
     run["finished_at"] = now.into();
     runs::save(db, id, &mut run)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+
+    #[tokio::test]
+    async fn failed_commit_retries_the_completed_result() {
+        let root = tempfile::tempdir().unwrap();
+        let db = store::Store::open(root.path()).unwrap();
+        db.transaction(|db| {
+            db.execute(
+                "INSERT INTO runs VALUES('run_test',?)",
+                [json!({"id":"run_test","name":"tiny","status":"running"})],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        let first = Arc::new(AtomicBool::new(true));
+        let result = Ok(json!({"sha256":"completed"}));
+        let commit = queue_write(&db, move |db| {
+            finish(db, "run_test", result)?;
+            // Roll back the first attempt after both writes.
+            if first.swap(false, Ordering::Relaxed) {
+                return Err(Problem::internal());
+            }
+            Ok(())
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(15), commit)
+            .await
+            .unwrap();
+        db.transaction(|db| {
+            let run = runs::find(db, "run_test")?;
+            assert_eq!(run["status"], "completed");
+            let bundle: Value =
+                db.query_row("SELECT body FROM artifacts WHERE run='run_test'", [], |r| {
+                    r.get(0)
+                })?;
+            assert_eq!(bundle["id"], run["artifact_id"]);
+            assert_eq!(bundle["sha256"], "completed");
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
 }

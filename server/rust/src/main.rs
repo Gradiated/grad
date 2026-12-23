@@ -46,7 +46,13 @@ async fn local() -> Result<(), Box<dyn std::error::Error>> {
         .try_into()
         .map_err(|_| "Invalid local key")?;
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
-    grad_server::workspace::serve(listener, directory, key, stop).await?;
+    // Execute the running image on Linux even after an installer unlinks
+    // it. Reading the symlink via current_exe() would give a deleted path.
+    #[cfg(target_os = "linux")]
+    let supervisor = PathBuf::from("/proc/self/exe");
+    #[cfg(not(target_os = "linux"))]
+    let supervisor = env::current_exe()?;
+    grad_server::workspace::serve(listener, directory, supervisor, key, stop).await?;
     Ok(())
 }
 

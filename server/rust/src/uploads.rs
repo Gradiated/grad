@@ -70,16 +70,35 @@ impl Uploads {
         age: std::time::Duration,
     ) -> std::io::Result<()> {
         let dir = self.directory.join(grad_store::workspace_key(workspace));
+        Self::expire_files(&dir, age, |name| validate_hash(name).is_ok()).await?;
+        // A killed PUT can leave a NamedTempFile in the staging root.
+        Self::expire_files(&self.directory, age, |name| {
+            name.strip_prefix(".tmp").is_some_and(|suffix| {
+                suffix.len() == 6 && suffix.bytes().all(|c| c.is_ascii_alphanumeric())
+            })
+        })
+        .await
+    }
+
+    async fn expire_files(
+        dir: &std::path::Path,
+        age: std::time::Duration,
+        matches: fn(&str) -> bool,
+    ) -> std::io::Result<()> {
         let mut files = match tokio::fs::read_dir(dir).await {
             Ok(files) => files,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(e),
         };
         while let Some(file) = files.next_entry().await? {
-            if validate_hash(&file.file_name().to_string_lossy()).is_err() {
+            if !matches(&file.file_name().to_string_lossy()) {
                 continue;
             }
-            let meta = file.metadata().await?;
+            let meta = match file.metadata().await {
+                Ok(meta) => meta,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
             if meta.is_file()
                 && meta
                     .modified()?

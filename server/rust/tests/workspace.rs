@@ -21,9 +21,15 @@ impl Api {
         let (stop, shutdown) = oneshot::channel();
         let root = root.to_path_buf();
         let task = tokio::spawn(async move {
-            grad_server::workspace::serve(listener, root, Sha256::digest(KEY).into(), async {
-                let _ = shutdown.await;
-            })
+            grad_server::workspace::serve(
+                listener,
+                root,
+                env!("CARGO_BIN_EXE_grad-server").into(),
+                Sha256::digest(KEY).into(),
+                async {
+                    let _ = shutdown.await;
+                },
+            )
             .await
             .unwrap()
         });
@@ -230,7 +236,12 @@ async fn workspace_expires_only_old_published_uploads() {
     let old = uploads.join("a".repeat(64));
     let fresh = uploads.join("b".repeat(64));
     let unrelated = uploads.join("note");
-    for path in [&old, &unrelated] {
+    let partial = tempfile::NamedTempFile::new_in(dir.path().join("uploads"))
+        .unwrap()
+        .into_temp_path()
+        .keep()
+        .unwrap();
+    for path in [&old, &unrelated, &partial] {
         std::fs::File::create(path)
             .unwrap()
             .set_modified(std::time::UNIX_EPOCH)
@@ -239,7 +250,7 @@ async fn workspace_expires_only_old_published_uploads() {
     std::fs::File::create(&fresh).unwrap();
     let api = Api::start(dir.path()).await;
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        while old.exists() {
+        while old.exists() || partial.exists() {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
     })

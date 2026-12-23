@@ -11,6 +11,7 @@ mkdir -p "$HOME"
 native="$XDG_DATA_HOME/gradiated/local/workspace"
 grad_cli() {
   env -i PATH="$PATH" HOME="$HOME" XDG_CONFIG_HOME="$XDG_CONFIG_HOME" XDG_DATA_HOME="$XDG_DATA_HOME" \
+    ${GRAD_SMOKE_SERVER:+"GRAD_SERVER_BIN=$GRAD_SMOKE_SERVER"} \
     ${LLVM_PROFILE_FILE:+"LLVM_PROFILE_FILE=$LLVM_PROFILE_FILE"} \
     ${GRAD_SMOKE_PYTHON:+"GRAD_TRAINER_PYTHON=$GRAD_SMOKE_PYTHON"} \
     GRAD_TRAINER_DEVICE=cpu OMP_NUM_THREADS=2 DO_NOT_TRACK=1 "$grad_bin" "$@"
@@ -85,7 +86,10 @@ python3 -c 'import json; records = json.load(open("imported.json"))["data"]; ass
 cat > layouts.jsonl <<'JSONL'
 {"instruction":"Hey","input":"there","output":"Hi!","id":42}
 {"conversations":[{"from":"human","value":"hello"},{"from":"gpt","value":"hi"}],"system":"Be brief"}
+{"prompt":"Greetings","completion":"Hello"}
+{"prompt":"Choose","chosen":"yes","rejected":"no"}
 {"question":"2+2","answer":"4"}
+{"question":42,"answer":42}
 {"problem":"3+3","solution":"6"}
 JSONL
 grad_cli datasets import file ./layouts.jsonl --dataset layouts --timeout 30
@@ -94,10 +98,13 @@ grad_cli --json datasets imports list --dataset native-import --limit 1 > filter
 python3 - <<'PY'
 import json
 rows = json.load(open("layouts.json"))["data"]["data"]
-assert len(rows) == 4
+assert len(rows) == 7
+assert any(r.get("prompt") == "Greetings" and r["completion"] == "Hello" and "messages" not in r for r in rows)
+assert any(r.get("prompt") == "Choose" and r["chosen"] == "yes" and r["rejected"] == "no" for r in rows)
+assert any(r.get("prompt") == "42" and r["expected_output"] == 42 for r in rows)
 assert any(r.get("prompt") == "Hey\n\nthere" and r["completion"] == "Hi!" and r["id"] == "42" for r in rows)
 assert any([m["role"] for m in r.get("messages", [])] == ["system","user","assistant"] for r in rows)
-assert {r["expected_output"] for r in rows if "expected_output" in r} == {"4","6"}
+assert {r["expected_output"] for r in rows if "expected_output" in r} == {"4","6",42}
 jobs = json.load(open("filtered.json"))["data"]["data"]
 assert [job["dataset"] for job in jobs] == ["native-import"]
 PY
@@ -149,7 +156,14 @@ rows = json.loads(Path(job["records_path"]).read_text())
 time.sleep(60)
 PY
 chmod +x hold-trainer
-GRAD_SMOKE_PYTHON="$work/hold-trainer" grad_cli projects create smoke
+if [[ $(uname -s) == Linux ]]; then
+  echo "An upgrade can unlink the running server before it launches its next trainer"
+  cp "$(dirname "$grad_bin")/grad-server" "$work/server-before-upgrade"
+  GRAD_SMOKE_SERVER="$work/server-before-upgrade" GRAD_SMOKE_PYTHON="$work/hold-trainer" grad_cli projects create smoke
+  rm "$work/server-before-upgrade"
+else
+  GRAD_SMOKE_PYTHON="$work/hold-trainer" grad_cli projects create smoke
+fi
 grad_cli datasets push tiny ./tiny.jsonl
 wait_for_snapshot() {
   for _ in {1..200}; do

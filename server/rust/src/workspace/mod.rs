@@ -35,6 +35,7 @@ use tokio::{net::TcpListener, sync::Notify};
 struct Workspace {
     db: Store,
     root: Arc<PathBuf>,
+    supervisor: Arc<std::path::Path>,
     wake: Arc<Notify>,
     uploads: Uploads,
     staging: Arc<tokio::sync::Mutex<()>>,
@@ -46,6 +47,7 @@ struct Workspace {
 pub async fn serve(
     listener: TcpListener,
     root: PathBuf,
+    supervisor: PathBuf,
     key: [u8; 32],
     stop: impl Future<Output = ()>,
 ) -> std::result::Result<(), ServerError> {
@@ -62,6 +64,7 @@ pub async fn serve(
         uploads: Uploads::new(root.clone()),
         staging: Default::default(),
         root: Arc::new(root),
+        supervisor: supervisor.into(),
         wake: Default::default(),
         tickets: Tickets::new(),
         downloads: Tickets::new(),

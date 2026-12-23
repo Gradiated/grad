@@ -63,6 +63,9 @@ fn available_port(previous: Option<&Profile>) -> CliResult<u16> {
         .and_then(|u| u.port());
     // Keep the archived profile usable with the previous server binary.
     let legacy = saved.filter(|_| previous.is_some_and(|p| p.extra.contains_key("secrets_key")));
+    if pinned.is_some() && pinned == legacy {
+        return Err(CliError::usage("GRAD_PORT selects the port reserved for the previous local PostgreSQL profile. Unset GRAD_PORT or choose another port."));
+    }
     let preferred = pinned.or(saved).unwrap_or(DEFAULT_PORT);
     let bind = |p| std::net::TcpListener::bind(("127.0.0.1", p));
     if Some(preferred) != legacy && bind(preferred).is_ok() {

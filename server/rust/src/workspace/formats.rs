@@ -53,7 +53,7 @@ pub(super) fn normalize(row: &mut Value) {
             row[key] = row[key].to_string().into();
         }
     }
-    if let Some(messages) = row["messages"].as_array_mut() {
+    if let Some(messages) = row.get_mut("messages").and_then(Value::as_array_mut) {
         chat(messages);
         return;
     }
@@ -104,6 +104,10 @@ pub(super) fn normalize(row: &mut Value) {
     } else {
         return;
     };
+    // Preserve the typed expected output, which can be any JSON value.
+    if record["prompt"].is_number() {
+        record["prompt"] = record["prompt"].to_string().into();
+    }
     for key in [
         "id",
         "session_id",
