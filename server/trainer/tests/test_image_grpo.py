@@ -237,6 +237,31 @@ class ImageGRPOTests(TorchCase):
         self.assertEqual(len(tails), 1, "every prompt, truncated or not, ends with the same generation header")
         self.assertTrue(all(len(p) <= 64 - 4 for p in prompts))
 
+    def test_groups_whose_completions_generate_an_image_placeholder_are_not_trained_on(self) -> None:
+        image_pad = self._tokenizer().convert_tokens_to_ids("<|image_pad|>")
+        real = LoraEngine.sample
+        poisoned = {"n": 0}
+
+        def _sample(engine: LoraEngine, prompts: Any, **kw: Any) -> Any:
+            out = real(engine, prompts, **kw)
+            if kw.get("num_samples", 1) > 1:
+                for i, group in enumerate(out):
+                    if i % 2 == 0:  # every other group gets one completion with a placeholder
+                        group[0] = {**group[0], "tokens": [image_pad, *group[0]["tokens"]], "logprobs": [-1.0, *group[0]["logprobs"]]}
+                        poisoned["n"] += 1
+            return out
+
+        calls = iter(range(10_000))
+        with mock.patch.object(LoraEngine, "sample", _sample), mock.patch.object(
+            GRPOTask, "_reward", lambda self, item, sample: float(next(calls) % 2)
+        ):
+            out, rec = self._run([_image_record(i) for i in range(4)] + [_text_record(i) for i in range(4)], {**_config(max_steps=2), "batch_size": 4})
+        self.assertEqual(out.status, "completed")
+        self.assertEqual(sum(m["media_token_groups_skipped"] for m in rec.metrics), poisoned["n"])
+        self.assertTrue(all(m["optimizer_step"] == 1.0 for m in rec.metrics))  # the clean groups still train
+        self.assertEqual(out.eval_report["media_token_groups_skipped"], poisoned["n"])
+        self.assertTrue(any("placeholder token" in w for w in out.eval_report["warnings"]))
+
     def test_when_every_image_prompt_is_too_long_the_error_says_so(self) -> None:
         from grad_trainer.errors import RecipeDataError
 

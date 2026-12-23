@@ -23,7 +23,7 @@ from ..config import TrainSpec
 from ..engine import AdamW, LoraEngine
 from ..errors import RecipeConfigError, RecipeDataError
 from ..losses import GRPOKL, PPO, Datum
-from ..multimodal import tokenize_multimodal
+from ..multimodal import _media_special_token_ids, tokenize_multimodal
 from ..runner_types import BaseArtifact
 from ..telemetry import setup_step
 from ..templates import decode_raw
@@ -219,6 +219,10 @@ class GRPOTask(TorchTask):
         )
         self.tokenizer = self.engine.tokenizer
         try:
+            # A completion that generates an image/audio placeholder cannot be scored: the
+            # forward pass would look for media that does not exist.
+            processor = getattr(self.engine, "processor", None)
+            self._media_token_ids = frozenset(_media_special_token_ids(processor)) if processor is not None else frozenset()
             self._tags = _reasoning_tokens(self.tokenizer)
             self._control_cache: dict[int, bool] = {}
         except Exception:
@@ -274,6 +278,7 @@ class GRPOTask(TorchTask):
         self._optimizer_updates = 0
         self._context_skipped_prompts = 0
         self._eval_context_failures = 0
+        self._media_token_groups = 0
 
     def _encode_items(self, records: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
         needs_ref = self.settings.validator not in PROMPT_ONLY_VALIDATORS
@@ -505,6 +510,7 @@ class GRPOTask(TorchTask):
         all_rewards: list[float] = []
         all_lengths: list[int] = []
         skipped_groups = 0
+        media_token_groups = 0
         metered_tokens = 0
 
         for item, prompt_ids, group in rollouts:
@@ -517,6 +523,9 @@ class GRPOTask(TorchTask):
                 rewards.append(r)
                 all_rewards.append(r)
 
+            if self._media_token_ids and any(not self._media_token_ids.isdisjoint(s["tokens"]) for s in group):
+                media_token_groups += 1
+                continue
             advs, std = compute_group_advantages(rewards, self.settings.advantage)
             if self.settings.skip_zero_var and std < ZERO_VAR_EPS:
                 skipped_groups += 1
@@ -529,6 +538,7 @@ class GRPOTask(TorchTask):
 
         self._total_groups += len(rollouts)
         self._skipped_groups += skipped_groups
+        self._media_token_groups += media_token_groups
         mean_reward = sum(all_rewards) / len(all_rewards) if all_rewards else 0.0
         mean_tokens = sum(all_lengths) / len(all_lengths) if all_lengths else 0.0
         self._train_reward_sum += sum(all_rewards)
@@ -593,6 +603,7 @@ class GRPOTask(TorchTask):
             "kl_ref": kl_ref,
             "zero_var_skipped": skipped_groups / len(rollouts),
             "context_skipped": float(context_skipped),
+            "media_token_groups_skipped": float(media_token_groups),
             "optimizer_step": 1.0 if datums else 0.0,
             "mean_tokens": mean_tokens,
             "clip_fraction": clip_fraction,
@@ -682,6 +693,11 @@ class GRPOTask(TorchTask):
                 f"{self.skipped_media_over_context} image prompts did not fit max_seq_len - max_tokens "
                 "and were skipped whole rather than truncated."
             )
+        if self._media_token_groups:
+            warnings.append(
+                f"{self._media_token_groups} rollout groups were left out of training because a completion "
+                "generated an image or audio placeholder token."
+            )
         if self._eval_context_failures:
             warnings.append(
                 f"{self._eval_context_failures} held-out evaluations scored a prompt 0 because it no longer fit the "
@@ -722,6 +738,7 @@ class GRPOTask(TorchTask):
             "context_skipped_prompts": self._context_skipped_prompts,
             "attempted_steps": self._attempted_steps,
             "optimizer_updates": self._optimizer_updates,
+            "media_token_groups_skipped": self._media_token_groups,
             "warnings": warnings,
         }
 
