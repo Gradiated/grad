@@ -2,13 +2,19 @@ use serde_json::Value;
 use std::process::Command;
 use tempfile::TempDir;
 
-fn grad(home: &TempDir) -> Command {
+fn isolated_grad(home: &TempDir) -> Command {
     let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("grad"));
     cmd.env_clear()
+        .envs(std::env::vars_os().filter(|(k, _)| k == "LLVM_PROFILE_FILE"))
         .env("PATH", std::env::var_os("PATH").unwrap())
         .env("HOME", home.path())
-        .env("GRAD_TELEMETRY_DISABLED", "1")
-        .arg("--json");
+        .env("GRAD_TELEMETRY_DISABLED", "1");
+    cmd
+}
+
+fn grad(home: &TempDir) -> Command {
+    let mut cmd = isolated_grad(home);
+    cmd.arg("--json");
     cmd
 }
 fn result(cmd: &mut Command, args: &[&str]) -> Value {
@@ -313,11 +319,7 @@ fn scoped_recipe_filters_follow_training_aliases() {
 #[test]
 fn noninteractive_failure_is_json_lines_without_json_flag() {
     let h = TempDir::new().unwrap();
-    let out = Command::new(assert_cmd::cargo::cargo_bin!("grad"))
-        .env_clear()
-        .env("PATH", std::env::var_os("PATH").unwrap())
-        .env("HOME", h.path())
-        .env("GRAD_TELEMETRY_DISABLED", "1")
+    let out = isolated_grad(&h)
         .env("GRAD_TRAINER_PYTHON", "python3")
         .args([
             "models",
@@ -457,8 +459,77 @@ fn converted_bundle_reuses_active_quantization_and_custom_worker_environment() {
 
 #[cfg(unix)]
 #[test]
+fn launched_clients_can_only_call_the_selected_model_with_the_session_key() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let home = TempDir::new().unwrap();
+    let worker = fake_worker(&home);
+    let model = home.path().join("private.gguf");
+    fs::write(&model, "fixture").unwrap();
+    let model = model.canonicalize().unwrap();
+    let path = std::env::join_paths(
+        std::iter::once(home.path().to_owned())
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    for agent in ["codex", "claude", "opencode"] {
+        let executable = home.path().join(agent);
+        fs::write(
+            &executable,
+            r#"#!/usr/bin/env python3
+import json, os, re, sys, urllib.error, urllib.request
+
+env = os.environ
+assert not {"GRAD_API_KEY", "GRADIATED_API_KEY", "GRADIATED_TOKEN"} & env.keys()
+agent = os.path.basename(sys.argv[0])
+model = sys.argv[sys.argv.index("--model") + 1]
+body = {"messages": [{"role": "user", "content": "test"}], "max_tokens": 8}
+if agent == "codex":
+    url = re.search(r'base_url = "([^"]+)"', " ".join(sys.argv))[1] + "/responses"
+    key = env["GRAD_SESSION_TOKEN"]
+    body = {"input": "test"}
+elif agent == "claude":
+    assert "ANTHROPIC_API_KEY" not in env
+    url = env["ANTHROPIC_BASE_URL"] + "/v1/messages"
+    key = env["ANTHROPIC_AUTH_TOKEN"]
+else:
+    config = json.loads(env["OPENCODE_CONFIG_CONTENT"])["provider"]["grad"]
+    model = model.split("/", 1)[1]
+    assert model in config["models"]
+    url = config["options"]["baseURL"] + "/chat/completions"
+    key = config["options"]["apiKey"]
+assert url.startswith("http://127.0.0.1:") and key and key != "fixture"
+for selected, token, expected in [(model, "wrong", 403), ("other", key, 403), (model, key, 200)]:
+    data = json.dumps(dict(body, model=selected)).encode()
+    headers = {"Content-Type": "application/json", "Authorization": "Bearer " + token}
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, data, headers), timeout=10) as res:
+            assert res.status == expected and json.load(res)["model"] == model
+    except urllib.error.HTTPError as error:
+        assert error.code == expected
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        let status = grad(&home)
+            .env("PATH", &path)
+            .env("GRAD_API_KEY", "fixture")
+            .env("GRADIATED_API_KEY", "fixture")
+            .env("GRADIATED_TOKEN", "fixture")
+            .env("ANTHROPIC_API_KEY", "fixture")
+            .env("GRAD_LLAMA_SERVER", &worker)
+            .args(["launch", agent, "--local", "--offline", "--model"])
+            .arg(&model)
+            .status()
+            .unwrap();
+        assert!(status.success(), "{agent}");
+    }
+    assert_eq!(result(&mut grad(&home), &["stop", "--all"])["ok"], true);
+}
+
+#[cfg(unix)]
+#[test]
 fn native_manager_isolates_private_workers_and_resumes_history() {
-    use std::{fs, io::Write, os::unix::fs::PermissionsExt, process::Stdio};
+    use std::{fs, io::Write, process::Stdio};
     let home = TempDir::new().unwrap();
     let worker = fake_worker(&home);
     let model = home.path().join("a.gguf");
@@ -527,26 +598,6 @@ fn native_manager_isolates_private_workers_and_resumes_history() {
         run(&["chat", "--list", "--search", "assistant"])["data"],
         serde_json::json!([])
     );
-    let agent = home.path().join("codex");
-    fs::write(
-        &agent,
-        r#"#!/bin/sh
-test -n "$GRAD_SESSION_TOKEN" && test -z "$GRAD_API_KEY" && test -z "$GRADIATED_API_KEY"
-"#,
-    )
-    .unwrap();
-    fs::set_permissions(&agent, fs::Permissions::from_mode(0o700)).unwrap();
-    let mut launch = grad(&home);
-    launch
-        .env("PATH", home.path())
-        .env("GRAD_API_KEY", "fixture")
-        .env("GRADIATED_API_KEY", "fixture")
-        .env("GRAD_LLAMA_SERVER", &worker);
-    assert!(launch
-        .args(["launch", "codex", "--local", "--model", &private,])
-        .status()
-        .unwrap()
-        .success());
     assert_eq!(ps["data"].as_array().unwrap().len(), 2);
     assert_eq!(run(&args)["ok"], true);
     assert_eq!(ps, run(&["ps"]));
