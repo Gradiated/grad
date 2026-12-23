@@ -1038,6 +1038,9 @@ impl Objects {
         observe(PUT, self.put_file_multipart(path, file)).await
     }
 
+    /// A store error, on a part or at shutdown, is the store's failure, a
+    /// missing bucket's too, and its caller gets Storage, as from a single
+    /// PUT: publishing a training artifact fails its run on that.
     async fn put_file_multipart(&self, path: Path, file: &std::path::Path) -> Result<(), Failure> {
         use tokio::io::AsyncReadExt;
         let mut reader = tokio::fs::File::open(file).await.map_err(Failure::local)?;
@@ -1056,12 +1059,9 @@ impl Objects {
             writer
                 .put(bytes::Bytes::copy_from_slice(&buf[..count]))
                 .await
-                .map_err(failure)?;
+                .map_err(|_| StoreError::Storage)?;
         }
-        // Shutting the writer down completes the upload in the store. A
-        // failure there is the store's, a missing bucket's too, and its caller
-        // gets Storage, as from a single PUT: publishing a training artifact
-        // fails its run on that.
+        // Shutting the writer down completes the upload in the store.
         tokio::io::AsyncWriteExt::shutdown(&mut writer)
             .await
             .map_err(|_| StoreError::Storage)?;
@@ -2137,22 +2137,32 @@ mod tests {
 
     #[tokio::test]
     async fn a_multipart_upload_to_a_missing_bucket_fails_on_the_store() {
-        let file = tempfile::NamedTempFile::new().unwrap();
-        std::fs::write(file.path(), b"bytes").unwrap();
         let body = "<Error><Code>NoSuchBucket</Code></Error>";
         let reply = format!(
             "HTTP/1.1 404 Not Found\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         );
-        let objects = fake_store(vec![reply.leak()], |_| ()).await;
-        let path = Objects::path("artifacts/ws/a").unwrap();
-        // Counted, and Storage for the caller, which fails a training run
-        // whose artifact can't be published.
-        let put = objects.put_file_multipart(path, file.path());
-        let result = observe("test-put-no-bucket", put).await;
-        assert!(matches!(result, Err(StoreError::Storage)), "{result:?}");
-        let errors = crate::metrics::storage_ops().errors;
-        assert_eq!(errors.get("test-put-no-bucket"), Some(&1));
+        let reply: &'static str = reply.leak();
+        // A small file fails at shutdown, a large one on starting its
+        // multipart upload. Each is counted, and Storage for the caller,
+        // which fails a training run whose artifact can't be published.
+        for (op, size) in [
+            ("test-put-no-bucket", 5),
+            ("test-put-no-bucket-large", MULTIPART_AFTER + 1),
+        ] {
+            let file = tempfile::NamedTempFile::new().unwrap();
+            std::fs::write(file.path(), vec![0; size]).unwrap();
+            let objects = fake_store(vec![reply], |_| ()).await;
+            let path = Objects::path("artifacts/ws/a").unwrap();
+            let put = objects.put_file_multipart(path, file.path());
+            let result = observe(op, put).await;
+            assert!(
+                matches!(result, Err(StoreError::Storage)),
+                "{op}: {result:?}"
+            );
+            let errors = crate::metrics::storage_ops().errors;
+            assert_eq!(errors.get(op), Some(&1), "{op}");
+        }
     }
 
     #[tokio::test]
