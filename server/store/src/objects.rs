@@ -747,6 +747,20 @@ impl Absence {
     }
 }
 
+/// The storage directory failure last logged, if one is going on.
+static OPEN_FAILED: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Notes the state of a failure that's logged once while it lasts, `None`
+/// once it ends. Whether this one is news, and so worth logging.
+fn news(last: &std::sync::Mutex<Option<String>>, now: Option<String>) -> bool {
+    let mut last = last
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let changed = *last != now;
+    *last = now;
+    changed && last.is_some()
+}
+
 impl Objects {
     pub fn local(root: PathBuf) -> Self {
         Self::Local(root)
@@ -772,17 +786,22 @@ impl Objects {
         match self {
             Self::S3(s) => Ok(s.internal.clone()),
             Self::Local(dir) => {
-                // The caller gets a bare error, so its cause is logged.
+                // The caller gets a bare error, so its cause is logged: once
+                // while the same failure lasts, since every op opens it.
                 let failed = |error: &dyn std::fmt::Display| {
-                    report!(
-                        "Opening storage directory {} failed: {error}",
-                        dir.display()
-                    );
+                    let dir = dir.display();
+                    let message = format!("Opening storage directory {dir} failed: {error}");
+                    if news(&OPEN_FAILED, Some(message.clone())) {
+                        report!("{message}");
+                    }
                     StoreError::Storage
                 };
                 std::fs::create_dir_all(dir).map_err(|e| failed(&e))?;
                 let store = object_store::local::LocalFileSystem::new_with_prefix(dir);
-                Ok(Arc::new(store.map_err(|e| failed(&e))?))
+                let store = store.map_err(|e| failed(&e))?;
+                // Open again, so the next failure is news.
+                news(&OPEN_FAILED, None);
+                Ok(Arc::new(store))
             }
         }
     }
@@ -1203,9 +1222,11 @@ impl Objects {
                     .min(5_000);
                 tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
             }
-            let handle = tokio::fs::File::open(file)
-                .await
-                .map_err(|_| blame(true, store_failed, reached))?;
+            let handle = tokio::fs::File::open(file).await.map_err(|e| {
+                let path = file.display();
+                report!("S3 PUT {key}: opening {path} failed: {e}");
+                blame(true, store_failed, reached)
+            })?;
             let read = tokio_util::io::ReaderStream::with_capacity(handle, 64 * 1024);
             let body = Source::new(read, size);
             let source = body.state();
@@ -2267,6 +2288,19 @@ mod tests {
         assert_eq!(kind(&failed(5 << 20)), "local");
         assert_eq!(kind(&failed(MULTIPART_AFTER - 1)), "local");
         assert_eq!(kind(&failed(MULTIPART_AFTER)), "reached");
+    }
+
+    #[test]
+    fn a_lasting_failure_is_news_once() {
+        let last = std::sync::Mutex::new(None);
+        let failure = || Some("Opening storage directory /x failed: denied".to_owned());
+        assert!(news(&last, failure()));
+        assert!(!news(&last, failure()));
+        // Another failure is news; so is the same one after it ended.
+        let full = Some("Opening storage directory /x failed: full".to_owned());
+        assert!(news(&last, full));
+        assert!(!news(&last, None));
+        assert!(news(&last, failure()));
     }
 
     #[test]
