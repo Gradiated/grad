@@ -276,7 +276,13 @@ impl<'a> Renderer<'a> {
                 .iter()
                 .map(|part| match part["type"].as_str() {
                     Some("image_url") if self.recipe.image_grid => {
-                        crate::ImageEstimate::from_part(part).tokens(self.revision) - 1
+                        // Gemma expands its single marker to BOI, patches and EOI.
+                        let boundaries = if matches!(self.template, Template::Gemma { .. }) {
+                            2
+                        } else {
+                            0
+                        };
+                        crate::ImageEstimate::from_part(part).tokens(self.revision) + boundaries - 1
                     }
                     Some("image_url") => 511,
                     Some("input_audio") => 255,

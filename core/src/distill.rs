@@ -43,7 +43,7 @@ pub fn resolve(
             warnings.push(format!("Teacher '{id}' is smaller than the student '{}'; distillation usually copies a larger model.",model["id"].as_str().unwrap()));
         }
     }
-    let render = Renderer::new(r, model)?;
+    let mut render = Renderer::new(r, model)?;
     let explicit = r
         .rollout
         .as_ref()
@@ -67,6 +67,8 @@ pub fn resolve(
         // Only the student runs on the training device. The separate eval
         // covers teacher generation, possibly on a different tokenizer.
         let cap = explicit.unwrap_or(1024);
+        render.train_limit = r.image_grid.then_some(counts.limit);
+        let mut uncertain = 0;
         let mut tokens = 0;
         for (record, &held) in records.iter().zip(&split.held) {
             if held {
@@ -74,8 +76,18 @@ pub fn resolve(
             }
             let prompt = prompt(record);
             if prompt.iter().any(|m| m["role"] == "user") {
-                tokens += render.chat(&prompt, &[])?.total + 3 + cap.min(max_new);
+                let rendered = render.chat(&prompt, &[])?;
+                let student = rendered.total + 3 + cap.min(max_new);
+                if rendered.media_cut {
+                    uncertain += student;
+                } else {
+                    tokens += student;
+                }
             }
+        }
+        // Match measure's fallback when no student prompt is likely to fit.
+        if tokens == 0 {
+            tokens = uncertain;
         }
         counts.billable = Some(tokens * r.epochs.unwrap_or(1));
         params["rollout"] = json!({"kind":"off_policy","max_new_tokens":cap});

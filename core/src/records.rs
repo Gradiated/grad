@@ -458,7 +458,8 @@ pub fn measure(
     let limit = recipe
         .max_seq_len
         .unwrap_or_else(|| model["max_context_tokens"].as_u64().unwrap() as usize);
-    render.train_limit = recipe.sft_v3.then_some(limit);
+    let image_distill = recipe.image_grid && recipe.off_policy();
+    render.train_limit = (recipe.sft_v3 || image_distill).then_some(limit);
     let mut counts = Counts::new(limit);
     let mut uncertain = Counts::new(limit);
     let mut empty_answers = 0;
@@ -563,7 +564,11 @@ pub fn measure(
                 };
                 // Only tokenization can confirm truncation. Keep these records eligible,
                 // but estimate the schedule using rows likely to survive when possible.
-                if recipe.sft_v3 && reason.is_none() && (tokens.trained == 0 || tokens.media_cut) {
+                let uncertain_student = image_distill && render.chat(&prompt(r), &[])?.media_cut;
+                if reason.is_none()
+                    && (uncertain_student
+                        || (recipe.sft_v3 && (tokens.trained == 0 || tokens.media_cut)))
+                {
                     uncertain.usable += 1;
                     uncertain.items += usize::from(!eval);
                     uncertain.add(tokens, eval);

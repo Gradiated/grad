@@ -255,7 +255,7 @@ fn sft_distinguishes_empty_answers_from_missing_loss() {
 
 fn vision_catalog(template: &str) -> grad_core::Catalog {
     let models = json!([{
-        "id":"test/vision","family":"llm","adapters":["lora"],"calibrated_lrs":{"sft":0.0007},
+        "id":"test/vision","family":"llm","adapters":["lora"],"calibrated_lrs":{"sft":0.0007,"distill":0.0007},
         "price_per_million_tokens_usd":0.4,"max_context_tokens":1024,
         "modalities":["text","image"],"template_revision":template
     }]);
@@ -1169,8 +1169,31 @@ fn gemma_uses_pooled_patches_for_image_plans() {
             .plan_with_rule(&req, rows, 1, Some("auto@3"))
             .unwrap();
         assert_eq!(
-            current["estimated_tokens"].as_u64().unwrap() + 512 - 264,
+            current["estimated_tokens"].as_u64().unwrap() + 512 - 266,
             old["estimated_tokens"].as_u64().unwrap()
         );
     }
+}
+
+#[test]
+fn off_policy_excludes_truncated_images_from_mixed_student_estimates() {
+    let catalog = vision_catalog("qwen3.5@1");
+    let mut req = request(json!({"kind":"distill","model":"test/vision",
+        "teacher":"external/teacher","rollout":{"kind":"off_policy","max_new_tokens":8}}));
+    req["split"] = json!({"eval_fraction":0.0});
+    let image = json!({"prompt":[{"role":"user","content":[
+        {"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAABQAAAAjACAIAAADnuRfUAAAg"}}
+    ]}],"expected_output":"yes"});
+    let plan = |rows: &[Value]| {
+        catalog
+            .plan_with_labels_and_rule(req.clone(), rows, 1, None)
+            .unwrap()
+    };
+    let mixed = plan(&[record(), image.clone()]);
+    assert_eq!(
+        mixed["estimated_tokens"],
+        plan(&[record()])["estimated_tokens"]
+    );
+    assert!(mixed["warnings"].to_string().contains("exclude those rows"));
+    assert!(plan(&[image])["estimated_tokens"].as_u64().unwrap() > 0);
 }
