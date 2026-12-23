@@ -812,18 +812,23 @@ impl Absence {
     }
 }
 
-/// The storage directory failure last logged, if one is going on.
-static OPEN_FAILED: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+/// Failures last logged, by the storage directory that has one going on.
+type Failures = std::sync::Mutex<std::collections::BTreeMap<PathBuf, String>>;
+static OPEN_FAILED: Failures = std::sync::Mutex::new(std::collections::BTreeMap::new());
 
-/// Notes the state of a failure that's logged once while it lasts, `None`
+/// Notes the state of `dir`'s failure, logged once while it lasts, `None`
 /// once it ends. Whether this one is news, and so worth logging.
-fn news(last: &std::sync::Mutex<Option<String>>, now: Option<String>) -> bool {
-    let mut last = last
+fn news(failures: &Failures, dir: &std::path::Path, now: Option<String>) -> bool {
+    let mut failures = failures
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let changed = *last != now;
-    *last = now;
-    changed && last.is_some()
+    match now {
+        Some(now) => failures.insert(dir.to_owned(), now.clone()) != Some(now),
+        None => {
+            failures.remove(dir);
+            false
+        }
+    }
 }
 
 impl Objects {
@@ -854,9 +859,9 @@ impl Objects {
                 // The caller gets a bare error, so its cause is logged: once
                 // while the same failure lasts, since every op opens it.
                 let failed = |error: &dyn std::fmt::Display| {
-                    let dir = dir.display();
-                    let message = format!("Opening storage directory {dir} failed: {error}");
-                    if news(&OPEN_FAILED, Some(message.clone())) {
+                    let shown = dir.display();
+                    let message = format!("Opening storage directory {shown} failed: {error}");
+                    if news(&OPEN_FAILED, dir, Some(message.clone())) {
                         report!("{message}");
                     }
                     StoreError::Storage
@@ -865,7 +870,7 @@ impl Objects {
                 let store = object_store::local::LocalFileSystem::new_with_prefix(dir);
                 let store = store.map_err(|e| failed(&e))?;
                 // Open again, so the next failure is news.
-                news(&OPEN_FAILED, None);
+                news(&OPEN_FAILED, dir, None);
                 Ok(Arc::new(store))
             }
         }
@@ -2359,15 +2364,19 @@ mod tests {
 
     #[test]
     fn a_lasting_failure_is_news_once() {
-        let last = std::sync::Mutex::new(None);
+        let failures = Failures::default();
+        let (x, y) = (std::path::Path::new("/x"), std::path::Path::new("/y"));
         let failure = || Some("Opening storage directory /x failed: denied".to_owned());
-        assert!(news(&last, failure()));
-        assert!(!news(&last, failure()));
+        assert!(news(&failures, x, failure()));
+        assert!(!news(&failures, x, failure()));
+        // Another directory opening doesn't end this one's failure.
+        assert!(!news(&failures, y, None));
+        assert!(!news(&failures, x, failure()));
         // Another failure is news; so is the same one after it ended.
         let full = Some("Opening storage directory /x failed: full".to_owned());
-        assert!(news(&last, full));
-        assert!(!news(&last, None));
-        assert!(news(&last, failure()));
+        assert!(news(&failures, x, full));
+        assert!(!news(&failures, x, None));
+        assert!(news(&failures, x, failure()));
     }
 
     #[test]
