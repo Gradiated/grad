@@ -1666,7 +1666,7 @@ export interface PlanRunResponse {
   estimatedDurationS: number;
   /** GPU memory (GB) this run needs: the base's min_gpu_memory_gb plus a teacher loaded beside it. Null when the base's requirement is unknown. */
   minGpuMemoryGb: number | null;
-  /** The base model's price, USD per million tokens. */
+  /** The base model's price, USD per million tokens. Zero for the local workspace. */
   pricePerMillionTokens: number;
   /** The share of tokens that are trained on (the loss mask), the rest being prompt context. */
   trainedTokenFraction: number;
@@ -2218,7 +2218,7 @@ export interface Run {
   resolvedConfig: ResolvedRunConfig;
   /** Hard spend cap in USD (null: none). The run is never billed past it. */
   maxCostUsd: number | null;
-  /** USD per million tokens processed, fixed when the run was created. */
+  /** USD per million tokens processed, fixed when the run was created. Zero for the local workspace. */
   pricePerMillionTokens: number;
   /** Training tokens processed so far, over every attempt. */
   tokensProcessed: number;

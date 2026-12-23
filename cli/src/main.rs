@@ -81,17 +81,9 @@ async fn dispatch(cli: Cli, ctx: &Ctx) -> CliResult {
         Command::Usage(a) => usage::usage(ctx, a).await,
         Command::Integrations { action } => integrations::integrations(ctx, action).await,
         Command::Sources { action } => sources::sources(ctx, action).await,
+        Command::Ui(a) if a.stop => local::stop(ctx).await,
         Command::Ui(a) => ui::ui(ctx, a).await,
         Command::Doctor => doctor::doctor(ctx).await,
-        Command::Local {
-            action: Some(action),
-            ..
-        } => local::local(ctx, action).await,
-        Command::Local {
-            action: None,
-            port,
-            device,
-        } => local::native(ctx, port, device).await,
         Command::Proxy(a) => proxy::proxy(ctx, a).await,
         Command::Telemetry { action } => telemetry::run_command(ctx, action),
         Command::Feedback(a) => feedback::feedback(ctx, a).await,
@@ -247,7 +239,12 @@ async fn main_cli(argv: Vec<String>) -> ExitCode {
 
     let plain = cli.global.plain;
     let mut global = cli.global.clone();
-    if matches!(&cli.command, Command::Train(args) if args.cloud) && global.profile.is_none() {
+    if cli
+        .command
+        .training_submission()
+        .is_some_and(|args| args.cloud)
+        && global.profile.is_none()
+    {
         // Preserve environment-only authentication on machines without a saved login.
         let default = grad_sdk::config::DEFAULT_PROFILE;
         if grad_sdk::ConfigFile::default_path()
@@ -267,7 +264,8 @@ async fn main_cli(argv: Vec<String>) -> ExitCode {
                 action: cli::ModelsCmd::Pull { .. }
             }
     );
-    let ctx = Ctx::new(global, Out::new(json));
+    let mut ctx = Ctx::new(global, Out::new(json));
+    ctx.workspace = local::uses_workspace(&cli.command);
     let started = std::time::Instant::now();
     let feedback_eligibility = commands::feedback::prompt_eligibility(&cli.command);
     let telemetry_session =

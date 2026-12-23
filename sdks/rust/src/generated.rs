@@ -2257,7 +2257,7 @@ pub struct PlanRunResponse {
     pub estimated_duration_s: i64,
     /// GPU memory (GB) this run needs: the base's min_gpu_memory_gb plus a teacher loaded beside it. Null when the base's requirement is unknown.
     pub min_gpu_memory_gb: Option<f64>,
-    /// The base model's price, USD per million tokens.
+    /// The base model's price, USD per million tokens. Zero for the local workspace.
     pub price_per_million_tokens: f64,
     /// The share of tokens that are trained on (the loss mask), the rest being prompt context.
     pub trained_token_fraction: f64,
@@ -3241,7 +3241,7 @@ pub struct Run {
     pub resolved_config: ResolvedRunConfig,
     /// Hard spend cap in USD (null: none). The run is never billed past it.
     pub max_cost_usd: Option<f64>,
-    /// USD per million tokens processed, fixed when the run was created.
+    /// USD per million tokens processed, fixed when the run was created. Zero for the local workspace.
     pub price_per_million_tokens: f64,
     /// Training tokens processed so far, over every attempt.
     pub tokens_processed: i64,

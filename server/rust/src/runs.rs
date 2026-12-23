@@ -1,3 +1,4 @@
+use std::future::Future;
 use std::{convert::Infallible, time::Duration};
 
 use axum::{
@@ -289,13 +290,7 @@ pub(super) async fn create(
             .finalize(),
     );
     let accepted = |run, replayed| {
-        let mut headers = HeaderMap::new();
-        if replayed {
-            headers.insert(
-                "idempotent-replayed",
-                header::HeaderValue::from_static("true"),
-            );
-        }
+        let headers = crate::common::replay_headers(replayed);
         (StatusCode::ACCEPTED, headers, Resource::Run.json(run))
     };
     if let Some(key) = key {
@@ -393,16 +388,26 @@ async fn submit(
         .await?)
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 pub(super) struct History {
-    cursor: Option<String>,
-    limit: Option<u32>,
-    after_step: Option<i64>,
-    max_points: Option<u32>,
+    pub cursor: Option<String>,
+    pub limit: Option<u32>,
+    pub after_step: Option<i64>,
+    pub max_points: Option<u32>,
 }
 
 impl History {
-    fn limit(&self) -> Result<u32> {
+    pub fn sampling(&self) -> Result<Option<u32>> {
+        if self.after_step.is_some_and(|s| s < -1) {
+            return Err(Problem::invalid("after_step must be >= -1."));
+        }
+        match self.max_points {
+            Some(2..=5000) | None => Ok(self.max_points),
+            Some(_) => Err(Problem::invalid("max_points must be between 2 and 5000.")),
+        }
+    }
+
+    pub fn limit(&self) -> Result<u32> {
         match self.limit {
             None => Ok(1000),
             Some(0) => Err(Problem::invalid("limit must be positive.")),
@@ -418,18 +423,14 @@ pub(super) async fn metrics(
     Query(q): Query<History>,
 ) -> Result<Json<Value>> {
     let ws = user.require("runs:read")?;
-    if q.after_step.is_some_and(|s| s < -1) {
-        return Err(Problem::invalid("after_step must be >= -1."));
-    }
     let cursor = q.cursor.as_deref();
-    let page = match q.max_points {
-        Some(points @ 2..=5000) => {
+    let page = match q.sampling()? {
+        Some(points) => {
             state
                 .store
                 .metric_curve(ws, &id, cursor, points, q.after_step)
                 .await?
         }
-        Some(_) => return Err(Problem::invalid("max_points must be between 2 and 5000.")),
         None => {
             state
                 .store
@@ -471,14 +472,49 @@ pub(super) async fn events(
         .run_events(ws, &id, Some(&cursor(seq)), 256)
         .await?
         .ok_or_else(|| missing(&id))?;
-    Ok(follow(state.store, user.workspace, id, page))
+    let store = state.store;
+    let updates = store.updates(&id);
+    Ok(follow(
+        page,
+        HostedEvents {
+            store,
+            updates,
+            workspace: user.workspace,
+            id,
+        },
+    ))
 }
 
-// Resume at the last persisted event. Each store page already appends the
-// terminal event only after the remaining history has been drained.
-fn follow(store: Store, ws: String, id: String, mut page: Value) -> Response {
+/// Drives the same SSE framing and resumption rules for either storage engine.
+pub(crate) trait EventFeed: Send + 'static {
+    fn next_page(&mut self, cursor: &str, wait: bool)
+        -> impl Future<Output = Option<Value>> + Send;
+}
+
+struct HostedEvents {
+    store: Store,
+    updates: grad_store::Updates,
+    workspace: String,
+    id: String,
+}
+
+impl EventFeed for HostedEvents {
+    async fn next_page(&mut self, cursor: &str, wait: bool) -> Option<Value> {
+        if wait {
+            self.updates.wait(Duration::from_millis(500)).await;
+        }
+        self.store
+            .run_events(&self.workspace, &self.id, Some(cursor), 256)
+            .await
+            .ok()
+            .flatten()
+    }
+}
+
+// Each store appends the terminal event after the remaining history has drained.
+pub(crate) fn follow(mut page: Value, mut feed: impl EventFeed) -> Response {
     let stream = async_stream::stream! {
-        let mut updates = store.updates(&id);
+
         while let Some(events) = page["data"].as_array() {
             for event in events {
                 let Some(kind) = event["type"].as_str() else { continue; };
@@ -489,11 +525,8 @@ fn follow(store: Store, ws: String, id: String, mut page: Value) -> Response {
                 }
                 yield Ok(frame.id(event["seq"].to_string()));
             }
-            if page["next_cursor"].is_null() {
-                updates.wait(Duration::from_millis(500)).await;
-            }
             let Some(tail) = page["tail_cursor"].as_str() else { break; };
-            let Ok(Some(next)) = store.run_events(&ws, &id, Some(tail), 256).await else { break; };
+            let Some(next) = feed.next_page(tail, page["next_cursor"].is_null()).await else { break; };
             page = next;
         }
     };

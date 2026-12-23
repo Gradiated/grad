@@ -22,7 +22,10 @@ mod segments;
 pub mod sources;
 mod timing;
 pub mod trainers;
-pub use segments::{decode as decode_segment, decode_fold_segment, parquet_rows, FoldOverlay};
+pub use segments::{
+    decode as decode_segment, decode_fold_segment, merge as merge_records, parquet_rows,
+    FoldOverlay,
+};
 mod imports;
 pub use imports::benchmark;
 pub use objects::{workspace_key, Objects, SignedUpload};

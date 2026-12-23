@@ -73,6 +73,15 @@ impl Download {
             .artifact_key(ws, id)
             .await?
             .ok_or_else(|| missing(id))?;
+        Self::new(&artifact, path, state.store.objects()?.clone())
+    }
+
+    pub(crate) fn new(
+        artifact: &Value,
+        path: String,
+        objects: grad_store::Objects,
+    ) -> Result<Self> {
+        let text = |field: &str| artifact[field].as_str().ok_or_else(Problem::internal);
         let filename = format!("{}-{}.grad.tar.gz", text("name")?, text("version")?);
         if !filename
             .bytes()
@@ -82,7 +91,7 @@ impl Download {
         }
         Ok(Self {
             key: path,
-            objects: state.store.objects()?.clone(),
+            objects,
             filename,
             sha: text("sha256")?.to_owned(),
             size: artifact["size_bytes"]
@@ -91,7 +100,7 @@ impl Download {
         })
     }
 
-    async fn stream(self) -> Result<Response> {
+    pub(crate) async fn stream(self) -> Result<Response> {
         let len = self.objects.head(&self.key).await?;
         if self.size != len {
             return Err(Problem::internal());
@@ -146,7 +155,15 @@ pub(super) async fn download_url(
             "Set GRAD_PUBLIC_URL to the server's HTTP(S) origin when listening on all addresses.",
         )
     })?;
-    let (token, expires_at) = state.downloads.issue(grant.clone())?;
+    download_ticket(&state.downloads, origin, grant)
+}
+
+pub(crate) fn download_ticket(
+    tickets: &crate::tickets::Tickets<Download>,
+    origin: &str,
+    grant: Download,
+) -> Result<Json<Value>> {
+    let (token, expires_at) = tickets.issue(grant.clone())?;
     Ok(Json(json!({
         "url":format!("{origin}/downloads/{token}"),
         "expires_at":expires_at,"sha256":grant.sha,

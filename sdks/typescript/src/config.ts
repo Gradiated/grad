@@ -85,7 +85,7 @@ export const validateBaseURL = (baseURL: string): void => {
 
 /** The error every SDK and the CLI give when no API key is configured for a remote server. */
 export const missingKeyMessage = (baseURL: string): string =>
-  `No API key for ${baseURL}: pass \`apiKey\`, set GRADIATED_API_KEY, or export GRADIATED_PROFILE=local to use a \`grad local up\` stack.`;
+  `No API key for ${baseURL}: pass \`apiKey\`, set GRADIATED_API_KEY, or export GRADIATED_PROFILE=local after starting the workspace with \`grad --profile local ui --no-open\`.`;
 
 /** True when the URL points at this machine (local stacks often run without auth). */
 export const isLoopback = (baseURL: string): boolean => {

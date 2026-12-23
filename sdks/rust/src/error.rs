@@ -17,7 +17,7 @@ use crate::models::{ArtifactImport, EvalRun, ImportJob, IntegrationUsage, Run, T
 
 /// The detail of Gradiated Cloud's bare 404 (code `cloud_training_unavailable`) while Cloud
 /// doesn't route grad's `/v1` API yet.
-pub const CLOUD_TRAINING_UNAVAILABLE: &str = "Gradiated Cloud training isn't available yet; run `grad local up` or point at your server with --base-url or GRADIATED_BASE_URL.";
+pub const CLOUD_TRAINING_UNAVAILABLE: &str = "Gradiated Cloud training isn't available yet; run `grad --profile local ui --no-open` or point at your server with --base-url or GRADIATED_BASE_URL.";
 
 /// Details of an HTTP error response from grad-server.
 #[derive(Debug, Clone, PartialEq)]

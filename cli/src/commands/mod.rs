@@ -49,6 +49,7 @@ pub fn interrupt_message() -> Option<String> {
 
 /// Shared command context.
 pub struct Ctx {
+    pub workspace: bool,
     pub global: Global,
     pub out: Out,
     #[cfg(unix)]
@@ -60,6 +61,7 @@ pub struct Ctx {
 impl Ctx {
     pub fn new(global: Global, out: Out) -> Self {
         Ctx {
+            workspace: false,
             global,
             out,
             #[cfg(unix)]
@@ -198,6 +200,9 @@ impl Ctx {
 
     /// Build an API client, transparently refreshing an expiring OAuth profile first.
     pub async fn client(&self) -> CliResult<Client> {
+        if self.workspace && crate::local::selected(&self.global)? {
+            return crate::local::client().await;
+        }
         crate::oauth::ensure_fresh_token(self).await?;
         self.client_sync()
     }

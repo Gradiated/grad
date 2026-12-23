@@ -115,7 +115,7 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(
             str(ctx.exception),
             "No API key for https://api.gradiated.com: pass api_key=, set GRADIATED_API_KEY, "
-            "or export GRADIATED_PROFILE=local to use a `grad local up` stack.",
+            "or export GRADIATED_PROFILE=local after starting the workspace with `grad --profile local ui --no-open`.",
         )
 
     def test_a_login_token_passed_as_an_api_key_is_refused(self) -> None:

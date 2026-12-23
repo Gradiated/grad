@@ -149,7 +149,7 @@ def missing_key_message(base_url: str) -> str:
     """The error every SDK and the CLI give when no API key is configured for a remote server."""
     return (
         f"No API key for {base_url}: pass api_key=, set {ENV_API_KEY}, "
-        f"or export {ENV_PROFILE}=local to use a `grad local up` stack."
+        f"or export {ENV_PROFILE}=local after starting the workspace with `grad --profile local ui --no-open`."
     )
 
 

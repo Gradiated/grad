@@ -102,66 +102,72 @@ fn navigation(path: &str) -> bool {
 }
 
 pub(crate) async fn serve(State(state): State<AppState>, request: Request) -> Result<Response> {
-    let missing = || {
-        Problem::new(
-            StatusCode::NOT_FOUND,
-            "route_not_found",
-            "Route not found",
-            "No route matches this request.",
-        )
-    };
-    if !matches!(*request.method(), Method::GET | Method::HEAD) {
-        return Err(missing());
-    }
-    let path = request.uri().path();
-    let files = &state.ui.0;
-    let html = request
-        .headers()
-        .get(header::ACCEPT)
-        .and_then(|v| v.to_str().ok())
-        .map_or(path == "/", |accept| {
-            accept.split(',').any(|entry| {
-                let mime = entry.split(';').next().unwrap_or_default().trim();
-                mime.eq_ignore_ascii_case("text/html") || (path == "/" && mime == "*/*")
+    state.ui.response(request)
+}
+
+impl Ui {
+    pub(crate) fn response(&self, request: Request) -> Result<Response> {
+        let missing = || {
+            Problem::new(
+                StatusCode::NOT_FOUND,
+                "route_not_found",
+                "Route not found",
+                "No route matches this request.",
+            )
+        };
+        if !matches!(*request.method(), Method::GET | Method::HEAD) {
+            return Err(missing());
+        }
+        let path = request.uri().path();
+        let files = &self.0;
+        let html = request
+            .headers()
+            .get(header::ACCEPT)
+            .and_then(|v| v.to_str().ok())
+            .map_or(path == "/", |accept| {
+                accept.split(',').any(|entry| {
+                    let mime = entry.split(';').next().unwrap_or_default().trim();
+                    mime.eq_ignore_ascii_case("text/html") || (path == "/" && mime == "*/*")
+                })
+            });
+        let file = files
+            .get(path)
+            .or_else(|| {
+                if html && navigation(path) {
+                    files.get("/index.html")
+                } else {
+                    None
+                }
             })
-        });
-    let file = files
-        .get(path)
-        .or_else(|| {
-            if html && navigation(path) {
-                files.get("/index.html")
-            } else {
-                None
-            }
-        })
-        .ok_or_else(missing)?;
-    let cached = request.headers().get(header::IF_NONE_MATCH) == Some(&file.etag);
-    let response = Response::builder()
-        .header(header::CONTENT_TYPE, file.content_type)
-        .header(header::CONTENT_SECURITY_POLICY, CSP)
-        .header("cross-origin-opener-policy", "same-origin")
-        .header("cross-origin-resource-policy", "same-origin")
-        .header(header::ETAG, &file.etag)
-        .header(
-            header::CACHE_CONTROL,
-            if path.starts_with("/assets/") {
-                "public, max-age=31536000, immutable"
-            } else {
-                "no-cache"
-            },
-        );
-    if cached {
-        response
-            .status(StatusCode::NOT_MODIFIED)
-            .body(Body::empty())
-    } else {
-        response
-            .header(header::CONTENT_LENGTH, file.body.len())
-            .body(if request.method() == Method::HEAD {
-                Body::empty()
-            } else {
-                Body::from(file.body.clone())
-            })
+            .ok_or_else(missing)?;
+        let cached = request.headers().get(header::IF_NONE_MATCH) == Some(&file.etag);
+        let response = Response::builder()
+            .header(header::CONTENT_TYPE, file.content_type)
+            .header(header::CONTENT_SECURITY_POLICY, CSP)
+            .header("cross-origin-opener-policy", "same-origin")
+            .header("cross-origin-resource-policy", "same-origin")
+            .header(header::ETAG, &file.etag)
+            .header(
+                header::CACHE_CONTROL,
+                if path.starts_with("/assets/") {
+                    "public, max-age=31536000, immutable"
+                } else {
+                    "no-cache"
+                },
+            );
+        if cached {
+            response
+                .status(StatusCode::NOT_MODIFIED)
+                .body(Body::empty())
+        } else {
+            response
+                .header(header::CONTENT_LENGTH, file.body.len())
+                .body(if request.method() == Method::HEAD {
+                    Body::empty()
+                } else {
+                    Body::from(file.body.clone())
+                })
+        }
+        .map_err(|_| Problem::internal())
     }
-    .map_err(|_| Problem::internal())
 }

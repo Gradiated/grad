@@ -7,7 +7,7 @@ Choose the execution path and endpoints before using a private dataset. Local tr
 | Workflow | Where records go | Where results go |
 | --- | --- | --- |
 | `grad train --local --dataset ./train.jsonl ...` | The CLI reads the file and runs the trainer on this machine, without a Grad server or profile. | Run state, metrics, checkpoints, and the final artifact are written under `.grad/runs/<run_id>/`. |
-| `grad local up`, then train through the `local` profile | Pushed/imported datasets go to the local Grad server and its configured storage; the worker reads them there. | The local server manages runs and artifacts. Its native data directory defaults to `~/.local/share/gradiated/local/native`, or `$XDG_DATA_HOME/gradiated/local/native` when `XDG_DATA_HOME` is set. |
+| Train through the `local` profile | Uploaded records go to the local workspace. The trainer reads a pinned dataset version. | SQLite and local files under `$XDG_DATA_HOME/gradiated/local/workspace` (default `~/.local/share/gradiated/local/workspace`) hold records, run history and artifacts. |
 | Train through a self-hosted or Cloud profile | Dataset push/import uploads records to the selected Grad deployment and its storage. | The selected deployment manages runs and artifacts; its workers process the data. |
 
 `--local` is the visible alias for `--direct`. It does not mean "submit a run to the local profile". Conversely, a normal `grad train` command uses the selected server profile; being run from your laptop does not make it local training.
@@ -44,7 +44,7 @@ grad telemetry disable
 
 Judge rubric items send the grading criteria, conversation, response, and reference answer when present to an OpenAI-compatible chat-completions endpoint. Multimodal inputs can also be included when the judge supports them. Select an endpoint approved to receive that data.
 
-For a self-hosted deployment without a Cloud gateway, configure the processes that plan and run evals, not a CLI or SDK client. The Grad server plans evals: it needs `GRAD_JUDGE_MODELS_JSON` and `GRAD_INFERENCE_BASE_URL`. Eval workers send the requests: they need the base URLs and API keys. With `grad local`, the server runs an embedded eval worker, so set everything on that one process. In Helm, set the worker endpoints with `evals.inferenceBaseUrl` and `evals.judgeBaseUrl` and the keys in the chart's secret; `GRAD_JUDGE_MODELS_JSON` goes in `api.env`.
+For a self-hosted deployment without a Cloud gateway, configure the processes that plan and run evals, not a CLI or SDK client. The Grad server plans evals: it needs `GRAD_JUDGE_MODELS_JSON` and `GRAD_INFERENCE_BASE_URL`. Eval workers send the requests: they need the base URLs and API keys. In Helm, set the worker endpoints with `evals.inferenceBaseUrl` and `evals.judgeBaseUrl` and the keys in the chart's secret; `GRAD_JUDGE_MODELS_JSON` goes in `api.env`.
 
 For example, use one internal endpoint for model outputs and another for grading:
 
