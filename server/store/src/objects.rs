@@ -473,9 +473,10 @@ impl Drop for Body {
     }
 }
 
-/// object_store's own HTTP client, marking each S3 request's errors with
-/// when the request began, so a read that times out knows the deadline of
-/// the request that did. Credential requests aren't S3's and go unmarked.
+/// object_store's own HTTP client, marking each request's errors with when
+/// the request began, so a read that times out knows the deadline of the
+/// request that did. A credential request is made while its reader waits,
+/// so the timeout before its deadline holds none of the reader's absence.
 #[derive(Debug, Default)]
 struct Noting(object_store::client::ReqwestConnector);
 
@@ -512,13 +513,9 @@ impl object_store::client::HttpService for Noted {
         'life0: 'async_trait,
         Self: 'async_trait,
     {
-        let (began, s3) = (Instant::now(), signed_for_s3(&req));
+        let began = Instant::now();
         Box::pin(async move {
-            let sent = self.0.execute(req).await;
-            if !s3 {
-                return sent;
-            }
-            match sent {
+            match self.0.execute(req).await {
                 Ok(resp) => Ok(resp.map(|body| {
                     object_store::client::HttpResponseBody::new(Marked { body, began })
                 })),
@@ -528,15 +525,7 @@ impl object_store::client::HttpService for Noted {
     }
 }
 
-/// Whether a request is signed for S3, as data requests are and credential
-/// requests aren't.
-fn signed_for_s3(req: &object_store::client::HttpRequest) -> bool {
-    let auth = req.headers().get(http::header::AUTHORIZATION);
-    let auth = auth.and_then(|auth| auth.to_str().ok());
-    auth.is_some_and(|auth| auth.contains("/s3/aws4_request"))
-}
-
-/// An S3 request's error, with when the request began.
+/// A store request's error, with when the request began.
 #[derive(Debug)]
 struct Started {
     at: Instant,
@@ -568,7 +557,7 @@ impl std::error::Error for Started {
     }
 }
 
-/// An S3 response's body, marking its errors with when its request began.
+/// A response's body, marking its errors with when its request began.
 struct Marked {
     body: object_store::client::HttpResponseBody,
     began: Instant,
@@ -595,7 +584,7 @@ impl http_body::Body for Marked {
     }
 }
 
-/// When the S3 request that an error ended began, if the error says.
+/// When the request that an error ended began, if the error says.
 fn began(e: &object_store::Error) -> Option<Instant> {
     let mut source: Option<&(dyn std::error::Error + 'static)> = Some(e);
     while let Some(e) = source {
@@ -1776,24 +1765,8 @@ mod tests {
     }
 
     #[test]
-    fn an_s3_request_s_errors_say_when_it_began() {
+    fn a_request_s_errors_say_when_it_began() {
         use object_store::client::{HttpError, HttpErrorKind};
-        let request = |auth: Option<&str>| {
-            let mut req = http::Request::new(object_store::client::HttpRequestBody::empty());
-            if let Some(auth) = auth {
-                let auth = http::HeaderValue::from_str(auth).unwrap();
-                req.headers_mut().insert(http::header::AUTHORIZATION, auth);
-            }
-            req
-        };
-        // Only S3 data requests are signed for S3: credential requests, to
-        // STS or instance metadata, aren't marked.
-        let s3 = "AWS4-HMAC-SHA256 Credential=AK/20261223/us-east-1/s3/aws4_request, \
-            SignedHeaders=host, Signature=0";
-        let sts = "AWS4-HMAC-SHA256 Credential=AK/20261223/us-east-1/sts/aws4_request";
-        assert!(signed_for_s3(&request(Some(s3))));
-        assert!(!signed_for_s3(&request(Some(sts))));
-        assert!(!signed_for_s3(&request(None)));
         // The mark rides on the error the request ended with, however
         // object_store wraps it, and keeps its kind and message.
         let at = Instant::now() - std::time::Duration::from_secs(5);
@@ -1825,6 +1798,39 @@ mod tests {
         // A timeout back can still be read.
         let away = absence.within(at(180));
         assert!(away >= Duration::from_secs(31) && away <= Duration::from_secs(32));
+    }
+
+    /// A request made while the reader waits, like a retry or a credential
+    /// fetch, times out on a window of the reader's wait: the store's.
+    #[tokio::test]
+    async fn a_request_made_while_the_reader_waits_times_out_on_the_store() {
+        use std::time::Duration;
+        let window = Duration::from_millis(200);
+        let bytes = futures_util::stream::iter([0, 1])
+            .then(|n| async move {
+                if n == 0 {
+                    return Ok(bytes::Bytes::from_static(b"x"));
+                }
+                let began = Instant::now();
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                let e = object_store::client::HttpError::new(
+                    object_store::client::HttpErrorKind::Timeout,
+                    std::io::Error::other("timed out"),
+                );
+                let source = Box::new(Started::mark(e, began));
+                Err(object_store::Error::Generic {
+                    store: "S3",
+                    source,
+                })
+            })
+            .boxed();
+        let mut body = Body::new("test-read-requested", bytes, 2, Some(window));
+        assert!(body.next().await.unwrap().is_ok());
+        // Away for more than half a timeout, but before the request began.
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(body.next().await.unwrap().is_err());
+        let errors = crate::metrics::storage_ops().errors;
+        assert_eq!(errors.get("test-read-requested"), Some(&1));
     }
 
     #[tokio::test]
