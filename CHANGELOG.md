@@ -7,6 +7,8 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
+- Train GRPO on image prompts with image-capable models. Image prompts that do not fit the context are skipped whole instead of truncated.
+
 - `grad login` keeps your saved local inference target.
 
 - Run a prompt with `grad infer`, switch between local and Cloud with `grad target`, and manage resumable local model downloads with `grad models`.

@@ -4109,6 +4109,33 @@ components:
         clip_high:
           type: number
           description: "Written by: grpo."
+        skipped_media_over_context:
+          type: integer
+          minimum: 0
+          description: "Image prompts left out at encoding because they exceed the context minus max_tokens (never
+            truncated). Written by: grpo."
+        rollout_media_skips:
+          type: integer
+          minimum: 0
+          description: "Training image prompts skipped because the active sampler context shrank below their length.
+            Written by: grpo."
+        context_skipped_prompts:
+          type: integer
+          minimum: 0
+          description: "Training prompts not sampled because they no longer fit the active sampler. Written by: grpo."
+        attempted_steps:
+          type: integer
+          minimum: 0
+          description: "Training batches attempted, including batches that made no update. Written by: grpo."
+        optimizer_updates:
+          type: integer
+          minimum: 0
+          description: "Training steps that applied an optimizer update. Written by: grpo."
+        media_token_groups_skipped:
+          type: integer
+          minimum: 0
+          description: "Rollout groups left out of training because a completion generated an image or audio
+            placeholder token. Written by: grpo."
       required:
         - metric_name
         - selected_step

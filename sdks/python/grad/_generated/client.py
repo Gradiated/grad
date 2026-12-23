@@ -909,6 +909,12 @@ EvalReport = TypedDict(
         "kl_coef": "NotRequired[float]",
         "clip_low": "NotRequired[float]",
         "clip_high": "NotRequired[float]",
+        "skipped_media_over_context": "NotRequired[int]",
+        "rollout_media_skips": "NotRequired[int]",
+        "context_skipped_prompts": "NotRequired[int]",
+        "attempted_steps": "NotRequired[int]",
+        "optimizer_updates": "NotRequired[int]",
+        "media_token_groups_skipped": "NotRequired[int]",
     },
 )
 
@@ -3394,7 +3400,7 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "EvalGateResult": frozenset({"max_drop", "min_detectable_drop", "paired_tasks", "passed", "regressed", "rule"}),
     "EvalModelSummary": frozenset({"by_scorer", "ci_high", "ci_low", "cost_per_1k_tasks_usd", "errors", "mean_turns", "model", "overall", "pass_at_k", "tasks", "tokens_per_task", "vs_baseline"}),
     "EvalOutput": frozenset({"error", "eval_id", "expected_output", "id", "input", "model", "output", "record", "sample_index", "score", "scores", "task_id", "task_index", "trajectory", "trajectory_url", "usage"}),
-    "EvalReport": frozenset({"advantage", "base_kl", "baseline", "baseline_pass_at_1", "baseline_reward", "baselines", "best_step", "beta", "candidate_breakdown", "candidates", "clip_high", "clip_low", "corpus_size", "decision", "dropped_records", "ece", "eval_examples", "eval_kl", "eval_loss", "eval_pairs", "eval_pass_at_1", "eval_points", "eval_records", "eval_reward", "eval_token_accuracy", "fallback_model", "fallback_quality", "final_step", "final_train_reward", "group_size", "heads", "kl_coef", "kl_reduction", "mean_completion_tokens", "mean_kl_ref", "mean_train_reward", "metric_mode", "metric_name", "mrr", "ndcg_at_10", "no_context_kl", "num_tokens", "pareto_curve", "pareto_summary", "pointwise_brier", "preference_accuracy", "recall_at_1", "recall_at_10", "recall_at_5", "reward_margin", "rollout", "router", "routes_any_traffic", "selected_step", "selection_eval_loss", "selection_examples", "teacher", "train_examples", "train_pairs", "train_points", "train_records", "trained_token_fraction", "truncated", "validator", "warnings", "zero_var_skip_rate"}),
+    "EvalReport": frozenset({"advantage", "attempted_steps", "base_kl", "baseline", "baseline_pass_at_1", "baseline_reward", "baselines", "best_step", "beta", "candidate_breakdown", "candidates", "clip_high", "clip_low", "context_skipped_prompts", "corpus_size", "decision", "dropped_records", "ece", "eval_examples", "eval_kl", "eval_loss", "eval_pairs", "eval_pass_at_1", "eval_points", "eval_records", "eval_reward", "eval_token_accuracy", "fallback_model", "fallback_quality", "final_step", "final_train_reward", "group_size", "heads", "kl_coef", "kl_reduction", "mean_completion_tokens", "mean_kl_ref", "mean_train_reward", "media_token_groups_skipped", "metric_mode", "metric_name", "mrr", "ndcg_at_10", "no_context_kl", "num_tokens", "optimizer_updates", "pareto_curve", "pareto_summary", "pointwise_brier", "preference_accuracy", "recall_at_1", "recall_at_10", "recall_at_5", "reward_margin", "rollout", "rollout_media_skips", "router", "routes_any_traffic", "selected_step", "selection_eval_loss", "selection_examples", "skipped_media_over_context", "teacher", "train_examples", "train_pairs", "train_points", "train_records", "trained_token_fraction", "truncated", "validator", "warnings", "zero_var_skip_rate"}),
     "EvalRubricItem": frozenset({"flags", "kind", "model", "name", "pattern", "prompt", "runtime", "validator", "weight"}),
     "EvalRun": frozenset({"baseline", "baseline_eval", "completed_at", "console_url", "created_at", "env", "error", "gate", "id", "judge_models", "last_output_at", "local_scorers", "max_tokens", "mode", "models", "name", "pass_threshold", "progress", "rubric", "samples", "scored_dataset_version", "status", "summary", "task_source", "temperature", "total_cost_usd", "updated_at", "waiting_reason", "workspace_id"}),
     "EvalTaskOutcome": frozenset({"judge_model", "model", "passed", "record", "sample_scores", "score", "task_id"}),
