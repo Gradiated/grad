@@ -22,8 +22,6 @@ use std::{
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Spec {
     pub binary: PathBuf,
-    #[serde(default)]
-    pub worker_env: std::collections::BTreeMap<String, String>,
     pub model: String,
     pub path: PathBuf,
     pub quant: String,
@@ -153,7 +151,12 @@ async fn start() -> CliResult {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 enum Control {
+    Plan {
+        model: String,
+    },
     Load {
+        #[serde(default)]
+        worker_env: std::collections::BTreeMap<String, String>,
         spec: Spec,
         port: Option<u16>,
         owner: Option<u32>,
@@ -197,7 +200,13 @@ async fn control(op: Control) -> CliResult<Value> {
 }
 pub async fn load(spec: Spec, port: Option<u16>, owner: Option<u32>) -> CliResult {
     start().await?;
-    control(Control::Load { spec, port, owner }).await?;
+    control(Control::Load {
+        spec,
+        port,
+        owner,
+        worker_env: assets::worker_env()?,
+    })
+    .await?;
     Ok(())
 }
 pub struct Lease(pub String);
@@ -222,14 +231,29 @@ impl Drop for Lease {
         .join();
     }
 }
-pub(super) async fn active_settings(id: &str) -> Option<Value> {
-    control(Control::List)
-        .await
-        .ok()?
-        .as_array()?
-        .iter()
-        .find(|row| row["model"] == id)
-        .cloned()
+#[derive(Serialize, Deserialize)]
+struct LoadPlan {
+    available: u64,
+    context: Option<u32>,
+    quantization: Option<String>,
+}
+
+async fn load_plan(id: &str) -> LoadPlan {
+    // Planning never starts a manager. Admission checks memory again after downloads.
+    if let Ok(value) = control(Control::Plan {
+        model: id.to_owned(),
+    })
+    .await
+    {
+        if let Ok(plan) = serde_json::from_value(value) {
+            return plan;
+        }
+    }
+    LoadPlan {
+        available: assets::memory(),
+        context: None,
+        quantization: None,
+    }
 }
 // Named model files share a worker across symlinks. Retain the alias when
 // the underlying blob lacks the suffix required to identify its format.

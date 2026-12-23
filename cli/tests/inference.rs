@@ -441,7 +441,14 @@ fn converted_bundle_reuses_active_quantization_and_custom_worker_environment() {
     let ps = run(&["ps"]);
     assert_eq!(ps["data"][0]["quantization"], "q8_0");
     assert_eq!(
-        run(&["infer", model, "again", "--local", "--offline"])["ok"],
+        result(
+            grad(&home)
+                .env("GRAD_LLAMA_SERVER", &worker)
+                .env_remove("HIP_VISIBLE_DEVICES")
+                .env_remove("GGML_TEST")
+                .env("LD_LIBRARY_PATH", "/other/libs"),
+            &["infer", model, "again", "--local", "--offline"]
+        )["ok"],
         true
     );
     assert_eq!(ps, run(&["ps"]));

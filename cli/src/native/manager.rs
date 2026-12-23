@@ -46,7 +46,11 @@ impl Worker {
     fn active(&self) -> bool {
         Arc::strong_count(&self.handle) > 1
     }
-    async fn spawn(spec: Spec, weight_bytes: u64) -> CliResult<Self> {
+    async fn spawn(
+        spec: Spec,
+        weight_bytes: u64,
+        worker_env: BTreeMap<String, String>,
+    ) -> CliResult<Self> {
         let directory = tempfile::Builder::new()
             .prefix("grad-model-")
             .tempdir_in(socket()?.parent().unwrap())?;
@@ -54,7 +58,7 @@ impl Worker {
         let binary = &spec.binary;
         let client = client_at(&path)?;
         let mut cmd = Command::new(binary);
-        cmd.envs(&spec.worker_env);
+        cmd.envs(&worker_env);
         let library_var = if cfg!(target_os = "macos") {
             "DYLD_LIBRARY_PATH"
         } else {
@@ -64,10 +68,14 @@ impl Worker {
             .parent()
             .ok_or_else(|| err("Invalid runtime path"))?
             .to_owned()];
-        if let Some(existing) = spec.worker_env.get(library_var) {
+        if let Some(existing) = worker_env.get(library_var) {
             dirs.extend(std::env::split_paths(existing).filter(|p| !p.as_os_str().is_empty()));
         }
-        cmd.env(library_var, std::env::join_paths(dirs).map_err(err)?);
+        // A directory containing ':' cannot be represented in a Unix search path.
+        // Leave the original search path intact and let the runtime use its rpath.
+        if let Ok(paths) = std::env::join_paths(dirs) {
+            cmd.env(library_var, paths);
+        }
         cmd.arg("-m")
             .arg(&spec.path)
             .arg("--host")
@@ -150,6 +158,23 @@ fn record(model: &str, event: &str) {
     }
 }
 impl Manager {
+    fn available(&self) -> u64 {
+        // macOS reports total memory. Linux already charges anonymous KV
+        // and runtime allocations against MemAvailable.
+        let reserved = self
+            .workers
+            .values()
+            .map(|w| {
+                if cfg!(target_os = "macos") {
+                    assets::estimate(w.weight_bytes, w.spec.context)
+                } else {
+                    w.weight_bytes
+                }
+            })
+            .fold(0u64, u64::saturating_add);
+        assets::available_memory(reserved)
+    }
+
     fn close_unused(&mut self) {
         if !self.workers.values().any(Worker::public) {
             if let Some((_, task)) = self.public.take() {
@@ -178,7 +203,20 @@ impl Manager {
         let mut manager = state.lock().await;
         let cancelled = || err("Model startup cancelled by grad stop --all");
         match op {
-            Control::Load { spec, port, owner } => {
+            Control::Plan { model } => {
+                let active = manager.workers.get(&model).map(|w| &w.spec);
+                return Ok(json!(LoadPlan {
+                    available: manager.available(),
+                    context: active.map(|s| s.context),
+                    quantization: active.map(|s| s.quant.clone()),
+                }));
+            }
+            Control::Load {
+                spec,
+                port,
+                owner,
+                worker_env,
+            } => {
                 if cancellation.has_changed().unwrap_or(true) {
                     return Err(cancelled());
                 }
@@ -196,19 +234,7 @@ impl Manager {
                     }
                 } else {
                     let bytes = spec.path.metadata()?.len();
-                    let mut available = assets::memory();
-                    if available > 0 {
-                        for w in manager.workers.values() {
-                            // Linux already charges anonymous KV and runtime allocations
-                            // but treats mapped weights as reclaimable. macOS reports total RAM.
-                            let reserved = if cfg!(target_os = "macos") {
-                                assets::estimate(w.weight_bytes, w.spec.context)
-                            } else {
-                                w.weight_bytes
-                            };
-                            available = available.saturating_sub(reserved).max(1);
-                        }
-                    }
+                    let available = manager.available();
                     let requirement = assets::estimate(bytes, spec.context);
                     if available > 0 && requirement > available.saturating_mul(9) / 10 {
                         return Err(err("Insufficient memory. Stop another model or reduce context or quantization."));
@@ -216,7 +242,7 @@ impl Manager {
                     drop(manager);
                     let worker = tokio::select! {
                         _=cancellation.changed()=>return Err(cancelled()),
-                        result=Worker::spawn(spec,bytes)=>result?,
+                        result=Worker::spawn(spec,bytes,worker_env)=>result?,
                     };
                     manager = state.lock().await;
                     if cancellation.has_changed().unwrap_or(true) {
@@ -405,12 +431,12 @@ async fn stop_all_invalidates_queued_loads() {
     let request = Control::Load {
         spec: Spec {
             binary: "unused".into(),
-            worker_env: Default::default(),
             path: "unused".into(),
             model: "queued".into(),
             quant: "q4".into(),
             context: 8192,
         },
+        worker_env: Default::default(),
         port: Some(8000),
         owner: None,
     };

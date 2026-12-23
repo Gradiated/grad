@@ -23,15 +23,30 @@ static RELEASES: LazyLock<Catalog> = LazyLock::new(|| {
 });
 
 pub fn memory() -> u64 {
+    available_memory(0)
+}
+
+fn host_budget(host: u64, reserved: u64) -> u64 {
+    if host == 0 {
+        0
+    } else {
+        host.saturating_sub(reserved).max(1)
+    }
+}
+
+pub(super) fn available_memory(reserved: u64) -> u64 {
     #[cfg(target_os = "macos")]
     if let Ok(o) = std::process::Command::new("/usr/sbin/sysctl")
         .args(["-n", "hw.memsize"])
         .output()
     {
-        return String::from_utf8_lossy(&o.stdout)
-            .trim()
-            .parse()
-            .unwrap_or_default();
+        return host_budget(
+            String::from_utf8_lossy(&o.stdout)
+                .trim()
+                .parse()
+                .unwrap_or_default(),
+            reserved,
+        );
     }
     let linux = fs::read_to_string("/proc/meminfo").unwrap_or_default();
     let host = linux
@@ -46,7 +61,9 @@ pub fn memory() -> u64 {
         .lines()
         .find_map(|line| line.strip_prefix("0::/"))
         .unwrap_or("");
-    let mut budget = host;
+    // MemAvailable includes reclaimable mappings. A cgroup's working set
+    // already includes active weights, so reserve them only on the host side.
+    let mut budget = host_budget(host, reserved);
     // A nested cgroup can share a tighter parent limit with sibling workers.
     for path in Path::new(relative).ancestors() {
         if !path
@@ -64,7 +81,7 @@ pub fn memory() -> u64 {
         if let Some(cap) = read("memory.max") {
             let used = read("memory.current").map(|current| {
                 let stats = fs::read_to_string(dir.join("memory.stat")).unwrap_or_default();
-                working_set(current, &stats)
+                working_set(current, &stats, reserved)
             });
             budget = headroom(budget, Some(cap), used);
         }
@@ -73,7 +90,7 @@ pub fn memory() -> u64 {
 }
 // A just-downloaded GGUF is already charged to memory.current. Discount
 // clean inactive file pages that the kernel can reclaim under pressure.
-fn working_set(current: u64, stats: &str) -> u64 {
+fn working_set(current: u64, stats: &str, reserved: u64) -> u64 {
     let count = |key: &str| {
         stats
             .lines()
@@ -85,7 +102,11 @@ fn working_set(current: u64, stats: &str) -> u64 {
             })
             .unwrap_or_default()
     };
-    let reclaimable = count("inactive_file")
+    // Keep mapped weights charged even if their pages have aged off the active list.
+    let inactive = count("inactive_file");
+    let mapped = count("file_mapped").min(reserved);
+    let reclaimable = inactive
+        .saturating_sub(mapped.saturating_sub(count("active_file")))
         .saturating_sub(count("file_dirty"))
         .saturating_sub(count("file_writeback"));
     current.saturating_sub(reclaimable)
@@ -448,29 +469,32 @@ fn preference(explicit: Option<Quantization>, active: Option<&str>) -> Quantizat
 
 // Capture settings per worker so a long-lived manager never inherits the
 // caller's entire environment or freezes device selection at daemon startup.
-fn worker_env() -> BTreeMap<String, String> {
-    let custom = std::env::var_os("GRAD_LLAMA_SERVER").is_some();
-    std::env::vars_os()
-        .filter_map(|(name, value)| {
-            let name = name.into_string().ok()?;
-            let device = matches!(
-                name.as_str(),
-                "CUDA_VISIBLE_DEVICES"
-                    | "HIP_VISIBLE_DEVICES"
-                    | "ROCR_VISIBLE_DEVICES"
-                    | "GGML_VK_VISIBLE_DEVICES"
-            );
-            let runtime = matches!(
-                name.as_str(),
-                "LD_LIBRARY_PATH" | "DYLD_LIBRARY_PATH" | "HSA_OVERRIDE_GFX_VERSION"
-            ) || name.starts_with("GGML_");
-            if device || (custom && runtime) {
-                Some((name, value.into_string().ok()?))
-            } else {
-                None
-            }
-        })
-        .collect()
+pub(super) fn worker_env() -> CliResult<BTreeMap<String, String>> {
+    let mut vars = BTreeMap::new();
+    if std::env::var_os("GRAD_LLAMA_SERVER").is_none() {
+        return Ok(vars);
+    }
+    for (name, value) in std::env::vars_os() {
+        let Ok(name) = name.into_string() else {
+            continue;
+        };
+        if matches!(
+            name.as_str(),
+            "CUDA_VISIBLE_DEVICES"
+                | "HIP_VISIBLE_DEVICES"
+                | "ROCR_VISIBLE_DEVICES"
+                | "LD_LIBRARY_PATH"
+                | "DYLD_LIBRARY_PATH"
+                | "HSA_OVERRIDE_GFX_VERSION"
+        ) || name.starts_with("GGML_")
+        {
+            let value = value.into_string().map_err(|_| {
+                CliError::usage(format!("{name} must be UTF-8 for a custom llama-server"))
+            })?;
+            vars.insert(name, value);
+        }
+    }
+    Ok(vars)
 }
 pub enum Usage {
     Text,
@@ -489,15 +513,12 @@ pub async fn prepare(ctx: &Ctx, id: &str, opts: &DownloadArgs, usage: Usage) -> 
         return Err(CliError::usage("--max-download-gb must be nonnegative"));
     }
     let mode = download::mode(ctx);
-    let active = active_settings(id).await.unwrap_or_default();
-    let context = opts
-        .context
-        .or_else(|| active["context"].as_u64().map(|n| n as u32))
-        .unwrap_or(match usage {
-            Usage::Text => 8192,
-            Usage::Agent => 32768,
-        });
-    let preferred = preference(opts.quantization, active["quantization"].as_str());
+    let plan = load_plan(id).await;
+    let context = opts.context.or(plan.context).unwrap_or(match usage {
+        Usage::Text => 8192,
+        Usage::Agent => 32768,
+    });
+    let preferred = preference(opts.quantization, plan.quantization.as_deref());
     let result = async {
         let (path, quant) = if id.ends_with(".grad.tar.gz") {
             install(mode, id, opts).await?;
@@ -514,7 +535,7 @@ pub async fn prepare(ctx: &Ctx, id: &str, opts: &DownloadArgs, usage: Usage) -> 
                 .models
                 .get(id)
                 .ok_or_else(|| err("No pinned GGUF release for this model"))?;
-            let quant = select(variants, preferred, memory(), context);
+            let quant = select(variants, preferred, plan.available, context);
             let asset = &variants[quant];
             fs::create_dir_all(weights()?)?;
             let path = file(asset)?;
@@ -525,7 +546,6 @@ pub async fn prepare(ctx: &Ctx, id: &str, opts: &DownloadArgs, usage: Usage) -> 
         install(mode, id, opts).await?;
         Ok(Spec {
             binary: binary()?,
-            worker_env: worker_env(),
             model: id.to_owned(),
             path,
             quant: quant.into(),
@@ -584,6 +604,24 @@ fn memory_budget_accounts_for_existing_cgroup_usage() {
 }
 
 #[test]
+fn loaded_weights_are_reserved_once_on_each_budget() {
+    // Eight units of mapped weights in a group with a limit of sixteen.
+    let host = host_budget(64, 8);
+    assert_eq!(host, 56);
+    for active in [0, 3, 8] {
+        let stats = format!(
+            "file_mapped 8\nactive_file {active}\ninactive_file {}",
+            10 - active
+        );
+        let used = working_set(10, &stats, 8);
+        assert_eq!(headroom(host, Some(16), Some(used)), 8);
+        assert_eq!(headroom(host_budget(13, 8), Some(16), Some(used)), 5);
+    }
+    assert_eq!(host_budget(8, 8), 1);
+    assert_eq!(host_budget(0, 8), 0);
+}
+
+#[test]
 fn cached_weights_do_not_consume_the_budget_twice() {
     let stats = "anon 250
 file 1600
@@ -592,9 +630,12 @@ inactive_file 1400
 file_dirty 10
 file_writeback 20
 ";
-    assert_eq!(working_set(1850, stats), 480);
-    assert_eq!(working_set(1850, ""), 1850);
-    assert_eq!(working_set(120, "inactive_file 100\nfile_dirty 120"), 120);
+    assert_eq!(working_set(1850, stats, 0), 480);
+    assert_eq!(working_set(1850, "", 0), 1850);
+    assert_eq!(
+        working_set(120, "inactive_file 100\nfile_dirty 120", 0),
+        120
+    );
 }
 
 #[test]
