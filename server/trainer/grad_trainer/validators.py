@@ -58,6 +58,10 @@ _SIZING_CMD_RE = re.compile(
 )
 _THOUSANDS_RE = re.compile(r"(?<![\d.])([1-9]\d{0,2}(?:,\d{3})+)(?!\d)")
 _MIXED_FRAC_RE = re.compile(r"(^|[\s(\[+\-*/=,])(\d+)\s*\\frac\{(\d+)\}\{(\d+)\}")
+# LaTeX takes a single digit as an unbraced argument, so \frac43 is 4/3.
+_FRAC_ARGS_RE = re.compile(r"\\frac\s*+(?:\{([^{}]*)\}|(\d))\s*+(?:\{([^{}]*)\}|(\d))")
+_DEGREE_RE = re.compile(r"\^\s*+(?:\{\s*+\\circ\s*+\}|\\circ\b)|°|(?i:\b(?:degrees?|deg)\s*+$)")
+_LEADING_ASSIGN_RE = re.compile(r"[A-Za-z](?:_\{?[A-Za-z0-9]++\}?)?\s*+=([^=]++)")
 _MATH_NUM_RE = re.compile(r"(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?")
 _LATEX_IDENT_RE = re.compile(r"\\([A-Za-z]+)")
 _ALPHA_RUN_RE = re.compile(r"[A-Za-z]+")
@@ -281,7 +285,9 @@ def _normalize_math(raw: str) -> str:
         ("\u221a", "\\sqrt"),
     ):
         s = s.replace(src, dst)
-    s = re.sub(r"\\(?:d|t|c)frac\b", r"\\frac", s)
+    s = _DEGREE_RE.sub("", s).strip() or s  # a bare "degrees" is still an answer
+    s = re.sub(r"\\(?:d|t|c)frac(?![A-Za-z])", r"\\frac", s)
+    s = _FRAC_ARGS_RE.sub(r"\\frac{\1\2}{\3\4}", s)
     s = re.sub(r"\\(?:cdot|times)\b", "*", s)
     s = re.sub(r"\\div\b", "/", s)
     s = s.replace("\\%", "%")
@@ -475,6 +481,11 @@ def _eval_math(expr: str) -> float | None:
     return result
 
 
+def _strip_leading_assignment(s: str) -> str:
+    m = _LEADING_ASSIGN_RE.fullmatch(s)
+    return m[1].strip() if m else s
+
+
 def math_equivalence_matches(output: str, reference: str | None) -> bool:
     """Math equivalence for GSM8K (``####``) and MATH-500 (``\\boxed{...}``) answers."""
     if reference is None:
@@ -483,6 +494,8 @@ def math_equivalence_matches(output: str, reference: str | None) -> bool:
     want_raw = extract_math_answer(reference)
     got = _normalize_math(got_raw)
     want = _normalize_math(want_raw)
+    if ("=" in got) != ("=" in want):  # "x = 5" against "5"
+        got, want = _strip_leading_assignment(got), _strip_leading_assignment(want)
     if not got or not want:
         return False
     if re.sub(r"\s+", "", got).lower() == re.sub(r"\s+", "", want).lower():

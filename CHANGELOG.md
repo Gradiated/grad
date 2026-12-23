@@ -7,6 +7,7 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
+- The GRPO `math` validator now accepts degrees, unbraced fractions such as `\frac43` and a leading `x =`, as evals already do. Rewards can go up on datasets that use them.
 - Training and eval plans estimate Qwen and Gemma 4 image tokens from inline image dimensions. Eval estimates exclude media that a judge cannot receive.
 - Stream already merged delta files at training startup so large inline images need no second sort.
 
