@@ -11,7 +11,9 @@ fn has_action(value: &Value) -> bool {
         Value::Array(calls) => !calls.is_empty(),
         Value::Object(call) => !call.is_empty(),
         Value::String(reason) => !reason.trim().is_empty(),
-        _ => false,
+        Value::Bool(flag) => *flag,
+        Value::Number(flag) => flag.as_f64() != Some(0.0),
+        Value::Null => false,
     }
 }
 
@@ -41,14 +43,24 @@ fn chat(turns: &mut [Value]) {
         let blank = fields
             .get("content")
             .is_none_or(|v| v.is_null() || v.as_str().is_some_and(|s| s.trim().is_empty()));
-        if blank && !action {
-            if let Some(value) = fields.remove("value") {
-                if value.is_number() && !fields.contains_key("content") {
-                    fields.insert("content".into(), value.to_string().into());
-                } else if !value.is_number() && !value.is_null() {
-                    fields.insert("content".into(), value);
-                }
-            }
+        if !blank || action {
+            continue;
+        }
+        // ShareGPT answers can be text or content parts. A number is an
+        // answer only when there is no content column beside it.
+        let promote = match fields.get("value") {
+            Some(Value::String(s)) => !s.trim().is_empty(),
+            Some(Value::Array(parts)) => !parts.is_empty() && parts.iter().all(Value::is_object),
+            Some(Value::Number(_)) => !fields.contains_key("content"),
+            _ => false,
+        };
+        if promote {
+            let value = fields.remove("value").expect("checked above");
+            let content = match value {
+                Value::Number(n) => Value::String(n.to_string()),
+                other => other,
+            };
+            fields.insert("content".into(), content);
         }
     }
 }
@@ -156,6 +168,44 @@ mod tests {
         let turns = row["messages"].as_array().unwrap();
         let content: Vec<_> = turns.iter().map(|turn| turn["content"].as_str()).collect();
         assert_eq!(content, [Some("Hello"), Some("Hi"), None, None, Some("")]);
+        grad_core::validate_record(&row).unwrap();
+    }
+
+    #[test]
+    fn chat_annotations_stay_out_of_training_content() {
+        for annotation in [
+            json!({"score":1}),
+            json!(false),
+            json!(0.9),
+            json!(["label"]),
+            json!([{"type":"text"},1]),
+        ] {
+            let mut row = json!({"messages":[
+                {"role":"assistant","content":null,"tool_calls":[],"value":annotation}
+            ]});
+            let original = row.clone();
+            normalize(&mut row);
+            assert_eq!(row, original);
+            grad_core::validate_record(&row).unwrap();
+        }
+    }
+
+    #[test]
+    fn boolean_refusals_and_sharegpt_content_are_distinct() {
+        let parts = json!([{"type":"text","text":"6*7?"}]);
+        let mut row = json!({"conversations":[
+            {"role":"user","content":null,"value":parts},
+            {"role":"assistant","value":42},
+            {"role":"assistant","content":null,"refusal":true,"value":"label"},
+            {"role":"assistant","content":null,"refusal":false,"value":"Reply"}
+        ]});
+        normalize(&mut row);
+        let turns = &row["messages"];
+        assert_eq!(turns[0]["content"], parts);
+        assert_eq!(turns[1]["content"], "42");
+        assert!(turns[2]["content"].is_null());
+        assert_eq!(turns[2]["value"], "label");
+        assert_eq!(turns[3]["content"], "Reply");
         grad_core::validate_record(&row).unwrap();
     }
 }
