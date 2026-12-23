@@ -50,6 +50,17 @@ SETUP_STEPS = {
 }
 
 _SETUP = threading.local()
+_progress = [0]
+
+
+def note_progress() -> None:
+    """Marks one unit of setup work done (a feature batch, a teacher generation). The worker's
+    load watchdog counts these as progress when no bytes move (a long pass on the GPU)."""
+    _progress[0] += 1
+
+
+def progress_ticks() -> int:
+    return _progress[0]
 
 
 @contextlib.contextmanager

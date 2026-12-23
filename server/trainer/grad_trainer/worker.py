@@ -58,7 +58,7 @@ from .parts import Part, PartWriter, validate_part
 from .records import MergedDataset
 from .sources import redact
 from .runner_types import BaseArtifact, Budget, ResumeState, RunCallbacks
-from .telemetry import WorkerTelemetry, recording_setup, setup_step, setup_summary
+from .telemetry import WorkerTelemetry, progress_ticks, recording_setup, setup_step, setup_summary
 
 PROTOCOL_VERSION = "grad.trainer-protocol/1"
 JOB_KINDS = ("train", "import", "trainer", "dataset")
@@ -81,13 +81,13 @@ UNANSWERED_GIVE_UP_S = 30 * 60.0
 #: A hand-back waits at most this long for the step report in flight: the hand-back carries the
 #: attempt's tokens itself, and a hung tracker call must not keep a reclaimed or hung worker up.
 _HAND_BACK_SETTLE_S = 10.0
-#: Loading (the claim to the first step) with no sign of progress this long is hung: no bytes
-#: written to the model cache or the job directory, no CPU work, no GPU memory change or use.
+#: Loading (the claim to the first step) with no sign of progress this long is hung: this
+#: process read and wrote (almost) nothing, from sockets or files, used no CPU and finished no
+#: setup batch (``telemetry.note_progress``).
 SETUP_STALL_S = 600.0
-#: Progress thresholds for one probe interval: GPU memory moved by more than this, GPU busy
-#: above this, or the process used more than this share of one CPU core.
-_SETUP_GPU_MEMORY_DELTA_BYTES = 64 * 1024 * 1024
-_SETUP_GPU_BUSY = 0.05
+#: Progress thresholds, averaged over one probe interval: bytes this process read or wrote
+#: (above its own heartbeats and notes), or the share of one CPU core it used.
+_SETUP_IO_BYTES_PER_S = 16 * 1024
 _SETUP_CPU_SHARE = 0.25
 
 
@@ -516,56 +516,35 @@ def _now_iso() -> str:
 
 @dataclass(frozen=True)
 class _SetupProbe:
-    """What a loading job is doing, sampled once per heartbeat (see ``_setup_stalled``)."""
+    """What this worker process is doing while it loads, sampled once per heartbeat."""
 
     at: float
     cpu_s: float
-    disk_bytes: int | None
-    gpu_memory_bytes: int | None
-    gpu_utilization: float | None
+    io_bytes: int | None
+    ticks: int
 
     def moved_since(self, prev: "_SetupProbe") -> bool:
-        """True when anything shows the load is still going: a download writing to disk, a
-        tokenizer or loader using the CPU, weights reaching the GPU, or the GPU computing."""
+        """True when anything shows the load is still going: bytes arriving or written (a
+        download, however slow or bursty, reads its sockets; a load reads its files), CPU
+        work (tokenizing, copying weights), or a finished setup batch (a pass on the GPU)."""
+        if self.ticks != prev.ticks:
+            return True
         elapsed = max(self.at - prev.at, 1e-6)
-        if self.disk_bytes is not None and prev.disk_bytes is not None and self.disk_bytes != prev.disk_bytes:
-            return True
-        if (
-            self.gpu_memory_bytes is not None
-            and prev.gpu_memory_bytes is not None
-            and abs(self.gpu_memory_bytes - prev.gpu_memory_bytes) > _SETUP_GPU_MEMORY_DELTA_BYTES
-        ):
-            return True
-        if (self.gpu_utilization or 0.0) > _SETUP_GPU_BUSY:
-            return True
+        if self.io_bytes is not None and prev.io_bytes is not None:
+            if (self.io_bytes - prev.io_bytes) / elapsed > _SETUP_IO_BYTES_PER_S:
+                return True
         return (self.cpu_s - prev.cpu_s) / elapsed > _SETUP_CPU_SHARE
 
 
-def _tree_bytes(roots: Sequence[Path]) -> int | None:
-    """Total size of the regular files under ``roots`` (symlinks not followed); None when
-    nothing could be read."""
-    total, seen = 0, False
-    stack = [str(root) for root in roots]
-    while stack:
-        try:
-            with os.scandir(stack.pop()) as entries:
-                seen = True
-                for entry in entries:
-                    try:
-                        if entry.is_dir(follow_symlinks=False):
-                            stack.append(entry.path)
-                        elif entry.is_file(follow_symlinks=False):
-                            total += entry.stat(follow_symlinks=False).st_size
-                    except OSError:  # removed while walking: a download renaming its parts
-                        continue
-        except OSError:
-            continue
-    return total if seen else None
-
-
-def _hf_home(env: Mapping[str, str] | None = None) -> Path:
-    env = os.environ if env is None else env
-    return Path(env.get("HF_HOME") or Path.home() / ".cache" / "huggingface")
+def _process_io_bytes(path: str = "/proc/self/io") -> int | None:
+    """Bytes this process has read and written, sockets and files alike (rchar + wchar), plus
+    storage reads a memory-mapped load faults in (read_bytes); None where the kernel has no
+    /proc/self/io (macOS)."""
+    try:
+        fields = dict(line.split(":", 1) for line in Path(path).read_text().splitlines() if ":" in line)
+        return sum(int(fields[k]) for k in ("rchar", "wchar", "read_bytes"))
+    except (OSError, KeyError, ValueError):
+        return None
 
 
 class _Heartbeat(threading.Thread):
@@ -617,13 +596,17 @@ class _Heartbeat(threading.Thread):
             if idle is not None:
                 self.worker._abandon_stalled(self.state, idle)
                 return
-            idle = self.worker._setup_stalled(self.state, stats)
-            if idle is not None:
+            try:
+                idle = self.worker._setup_stalled(self.state)
+            except Exception:  # a probe failure must never stop lease renewal
+                _log_traceback(f"load watchdog probe failed for {self.state.job_id}; skipping it", "warn")
+                idle = None
+            if idle is not None and self.worker._still_loading(self.state):
                 self.worker._abandon_stalled(
                     self.state,
                     idle,
-                    f"Loading the model showed no progress for {idle / 60:.0f} min (no download, CPU "
-                    "or GPU activity); the worker is restarting, and the run is retried.",
+                    f"Loading the model showed no progress for {idle / 60:.0f} min (no bytes downloaded "
+                    "or read, no CPU work); the worker is restarting, and the run is retried.",
                 )
                 return
 
@@ -865,21 +848,32 @@ class TrainerWorker:
         idle = time.monotonic() - since
         return idle if idle > max(self.stall_min_s, 10 * (state.step_seconds or 0.0)) else None
 
-    def _setup_stalled(self, state: _JobState, stats: Mapping[str, Any]) -> float | None:
+    def _still_loading(self, state: _JobState) -> bool:
+        """The job is still this worker's and still loading: rechecked before acting on a sample."""
+        with self._lock:
+            return (
+                self._current is state
+                and state.phase == "loading_model"
+                and state.last_step_at is None
+                and not state.handed_back
+                and not state.completing
+            )
+
+    def _setup_stalled(self, state: _JobState) -> float | None:
         """Seconds since loading last showed progress (``_SetupProbe.moved_since``), when past
         ``setup_stall_s``: a download that stopped, a hung read. A slow download or a long
-        feature pass keeps moving, so it is never flagged however long it takes."""
+        feature pass keeps moving, so it is never flagged however long it takes. Off where the
+        process's I/O counters can't be read: without them a slow download looks idle."""
         if (
             self.setup_stall_s <= 0
             or state.kind != "train"
-            or state.phase != "loading_model"
-            or state.last_step_at is not None
-            or state.handed_back
-            or state.completing
+            or not self._still_loading(state)
         ):
             state.setup_probe = state.setup_active_at = None
             return None
-        probe = self._setup_probe(state, stats)
+        probe = self._setup_probe(state)
+        if probe.io_bytes is None:
+            return None
         prev, state.setup_probe = state.setup_probe, probe
         if prev is None or state.setup_active_at is None or probe.moved_since(prev):
             state.setup_active_at = probe.at
@@ -887,15 +881,9 @@ class TrainerWorker:
         idle = probe.at - state.setup_active_at
         return idle if idle > self.setup_stall_s else None
 
-    def _setup_probe(self, state: _JobState, stats: Mapping[str, Any]) -> _SetupProbe:
-        memory = stats.get("gpu_memory_used_bytes")
-        utilization = stats.get("gpu_utilization")
+    def _setup_probe(self, state: _JobState) -> _SetupProbe:
         return _SetupProbe(
-            at=time.monotonic(),
-            cpu_s=time.process_time(),
-            disk_bytes=_tree_bytes([_hf_home(), self.workdir]),
-            gpu_memory_bytes=int(memory) if isinstance(memory, (int, float)) else None,
-            gpu_utilization=float(utilization) if isinstance(utilization, (int, float)) else None,
+            at=time.monotonic(), cpu_s=time.process_time(), io_bytes=_process_io_bytes(), ticks=progress_ticks()
         )
 
     def _abandon_stalled(self, state: _JobState, idle: float, message: str | None = None) -> None:

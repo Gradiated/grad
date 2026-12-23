@@ -61,6 +61,7 @@ from ..metrics import binary_nll, bootstrap_ci, expected_calibration_error, fit_
 from ..splits import two_folds
 from ..telemetry import setup_step
 from ..trainer import EvalResult
+from ..telemetry import note_progress
 from .base import RecipeRunner
 from .classifier import PooledLMTask
 from .data import prepare_router_records, prompt_key, prompt_messages, record_id
@@ -1122,6 +1123,7 @@ class RouterTask(PooledLMTask):
             for i, state in zip(batch, states):
                 items[i]["state"] = state
                 items[i].pop("ids", None)
+            note_progress()
         return self.planned_prep_tokens()
 
     def _stack(self, items: list[dict[str, Any]]) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:

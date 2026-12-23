@@ -31,6 +31,7 @@ from ..backends.torch_task import TorchTask
 from ..config import TrainSpec
 from ..errors import RecipeConfigError, RecipeDataError
 from ..trainer import EvalResult
+from ..telemetry import note_progress
 from .base import RecipeRunner
 from .data import prompt_messages, record_id
 
@@ -174,6 +175,7 @@ class CartridgeTask(TorchTask):
             if self.eos_id in generated:
                 generated = generated[: generated.index(self.eos_id) + 1]
             item["response"] = generated or [self.eos_id]
+            note_progress()
             full = torch.tensor([item["teacher"] + item["response"]], device=self.device)
             with torch.no_grad():
                 logits = self.teacher(input_ids=full).logits[0].float()

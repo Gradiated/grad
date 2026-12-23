@@ -1419,8 +1419,8 @@ class WorkerProtocolTests(unittest.TestCase):
         # A download that stopped would sit in loading_model forever, holding the lease.
         srv = self.server(jobs=[train_job()])
         worker = self.worker(srv, StubRunner(steps=1, checkpoint_at=None, load_sleep=1.5), setup_stall_s=0.3)
-        worker._setup_probe = lambda state, stats: worker_module._SetupProbe(  # type: ignore[method-assign]
-            at=time.monotonic(), cpu_s=0.0, disk_bytes=10, gpu_memory_bytes=1_500_000_000, gpu_utilization=0.0
+        worker._setup_probe = lambda state: worker_module._SetupProbe(  # type: ignore[method-assign]
+            at=time.monotonic(), cpu_s=0.0, io_bytes=10, ticks=0
         )
         exits: list[int] = []
         worker._exit = exits.append
@@ -1432,35 +1432,50 @@ class WorkerProtocolTests(unittest.TestCase):
         self.assertIn("Loading the model showed no progress", warning[0])
 
     def test_a_slow_load_that_keeps_moving_is_never_flagged(self) -> None:
+        # A throttled download still reads its sockets: a few hundred KB/s is progress.
         srv = self.server(jobs=[train_job()])
         worker = self.worker(srv, StubRunner(steps=1, checkpoint_at=None, load_sleep=1.0), setup_stall_s=0.3)
-        written = iter(range(10**6))
-        worker._setup_probe = lambda state, stats: worker_module._SetupProbe(  # type: ignore[method-assign]
-            at=time.monotonic(), cpu_s=0.0, disk_bytes=next(written), gpu_memory_bytes=None, gpu_utilization=None
+        started = time.monotonic()
+        worker._setup_probe = lambda state: worker_module._SetupProbe(  # type: ignore[method-assign]
+            at=time.monotonic(), cpu_s=0.0, io_bytes=int((time.monotonic() - started) * 300_000), ticks=0
         )
         exits: list[int] = []
         worker._exit = exits.append
         self.assertEqual(worker.run_once()["status"], "completed")
         self.assertEqual(exits, [])
 
+    def test_the_load_watchdog_stays_off_without_io_counters_and_survives_a_failing_probe(self) -> None:
+        # Without /proc/self/io (macOS) a slow download would look idle: never flag it. A probe
+        # that raises must not end the heartbeat thread (the lease would expire).
+        for probe in (
+            lambda state: worker_module._SetupProbe(at=time.monotonic(), cpu_s=0.0, io_bytes=None, ticks=0),
+            lambda state: (_ for _ in ()).throw(RuntimeError("no HOME")),
+        ):
+            srv = self.server(jobs=[train_job()])
+            worker = self.worker(srv, StubRunner(steps=1, checkpoint_at=None, load_sleep=1.0), setup_stall_s=0.2)
+            worker._setup_probe = probe  # type: ignore[method-assign]
+            exits: list[int] = []
+            worker._exit = exits.append
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(worker.run_once()["status"], "completed")
+            self.assertEqual(exits, [])
+            self.assertGreater(len(srv.calls("heartbeat")), 3)
+
     def test_setup_progress_signals(self) -> None:
         probe = worker_module._SetupProbe
-        idle = probe(at=0.0, cpu_s=1.0, disk_bytes=100, gpu_memory_bytes=1_500_000_000, gpu_utilization=0.0)
-        later = dict(at=60.0, cpu_s=2.0, disk_bytes=100, gpu_memory_bytes=1_500_000_000, gpu_utilization=0.0)
+        idle = probe(at=0.0, cpu_s=1.0, io_bytes=1_000_000, ticks=4)
+        later = dict(at=60.0, cpu_s=2.0, io_bytes=1_060_000, ticks=4)  # heartbeats: about 1 KB/s
         self.assertFalse(probe(**later).moved_since(idle))  # 1 CPU second a minute: background threads
-        self.assertTrue(probe(**{**later, "disk_bytes": 101}).moved_since(idle))  # a download writing
+        self.assertTrue(probe(**{**later, "io_bytes": 1_000_000 + 60 * 300_000}).moved_since(idle))  # a throttled download
         self.assertTrue(probe(**{**later, "cpu_s": 31.0}).moved_since(idle))  # tokenizing
-        self.assertTrue(probe(**{**later, "gpu_memory_bytes": 9_000_000_000}).moved_since(idle))  # weights loading
-        self.assertTrue(probe(**{**later, "gpu_utilization": 0.9}).moved_since(idle))  # a feature pass
-        self.assertFalse(probe(**{**later, "disk_bytes": None}).moved_since(idle))  # unreadable: no evidence
+        self.assertTrue(probe(**{**later, "ticks": 5}).moved_since(idle))  # a feature batch on the GPU
+        self.assertFalse(probe(**{**later, "io_bytes": None}).moved_since(idle))  # unreadable: no evidence
 
-    def test_tree_bytes_counts_files_without_following_symlinks(self) -> None:
-        root = Path(self.tmp.name) / "hf"
-        (root / "blobs").mkdir(parents=True)
-        (root / "blobs" / "a").write_bytes(b"x" * 10)
-        (root / "snapshot").symlink_to(root / "blobs")
-        self.assertEqual(worker_module._tree_bytes([root, root / "missing"]), 10)
-        self.assertIsNone(worker_module._tree_bytes([root / "missing"]))
+    def test_process_io_bytes_reads_proc_self_io(self) -> None:
+        sample = Path(self.tmp.name) / "io"
+        sample.write_text("rchar: 100\nwchar: 20\nsyscr: 5\nsyscw: 2\nread_bytes: 3\nwrite_bytes: 4\ncancelled_write_bytes: 0\n")
+        self.assertEqual(worker_module._process_io_bytes(str(sample)), 123)
+        self.assertIsNone(worker_module._process_io_bytes(str(Path(self.tmp.name) / "missing")))
 
     def test_setup_stall_from_the_environment(self) -> None:
         srv = self.server()

@@ -11,7 +11,7 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 - Train GRPO on image prompts with image-capable models. Image prompts that do not fit the context are skipped whole instead of truncated.
 
-- A run that shows no progress while loading its model for 10 minutes (`GRAD_SETUP_STALL_SECONDS`) is handed back and retried instead of staying in "Loading model" forever.
+- On Linux, a run whose worker shows no progress while loading its model for 10 minutes (`GRAD_SETUP_STALL_SECONDS`) is handed back and retried instead of staying in "Loading model" forever. A slow download still counts as progress.
 
 - `grad login` keeps your saved local inference target.
 

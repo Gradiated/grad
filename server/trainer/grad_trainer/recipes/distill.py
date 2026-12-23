@@ -37,6 +37,7 @@ from ..config import TrainSpec
 from ..errors import RecipeConfigError, RecipeDataError
 from ..runner_types import BaseArtifact
 from ..trainer import EvalResult
+from ..telemetry import note_progress
 from .base import RecipeRunner
 from .cartridge import DEFAULT_SEPARATOR, topk_kl
 from .data import prompt_messages, record_id
@@ -230,6 +231,7 @@ class OnPolicyDistillTask(TorchTask):
             for item, answer, target in zip(items, answers, self._score(items, answers)):
                 item["answer"], item["target"] = answer, (target[0].cpu(), target[1].cpu())
                 tokens += 2 * math.ceil(self.teacher_weight * (len(item["teacher"]) + len(answer)))
+            note_progress()
         self.prepared = True
         if self.held_out:
             with self.model.disable_adapter():

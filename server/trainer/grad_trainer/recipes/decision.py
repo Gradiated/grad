@@ -64,6 +64,7 @@ from ..gpu import release_gpu_memory
 from ..splits import two_folds
 from ..trainer import EvalResult
 from ..run_examples import MAX_EXAMPLES, bound_messages
+from ..telemetry import note_progress
 from .base import RecipeRunner
 from .data import record_id
 
@@ -588,6 +589,7 @@ def encode_pairs(
         del ids, mask, hidden, last, z
         if runtime is not None:
             runtime.empty_cache()
+        note_progress()
     return runtime.max_memory_reserved(device) / 1e9 if track_peak else None
 
 
