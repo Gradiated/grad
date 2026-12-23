@@ -1067,13 +1067,14 @@ impl Objects {
                 .await
                 .map_err(failure)?;
         }
-        // Shutting the writer down completes the upload in the store. Its
-        // error wraps the store's own.
-        let shutdown = tokio::io::AsyncWriteExt::shutdown(&mut writer).await;
-        shutdown.map_err(|e| match e.into_inner().map(|e| e.downcast()) {
-            Some(Ok(e)) => failure(*e),
-            _ => StoreError::Storage.into(),
-        })
+        // Shutting the writer down completes the upload in the store. A
+        // failure there is the store's, a missing bucket's too, and its caller
+        // gets Storage, as from a single PUT: publishing a training artifact
+        // fails its run on that.
+        tokio::io::AsyncWriteExt::shutdown(&mut writer)
+            .await
+            .map_err(|_| StoreError::Storage)?;
+        Ok(())
     }
 
     async fn put_file_s3_single(
@@ -2092,7 +2093,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_multipart_upload_to_a_missing_bucket_fails_on_the_bucket() {
+    async fn a_multipart_upload_to_a_missing_bucket_fails_on_the_store() {
         let file = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(file.path(), b"bytes").unwrap();
         let body = "<Error><Code>NoSuchBucket</Code></Error>";
@@ -2102,12 +2103,13 @@ mod tests {
         );
         let objects = fake_store(vec![reply.leak()], |_| ()).await;
         let path = Objects::path("artifacts/ws/a").unwrap();
-        let result = objects.put_file_multipart(path, file.path()).await;
-        assert!(
-            matches!(result, Err(Failure::NoBucket)),
-            "{}",
-            kind(&result)
-        );
+        // Counted, and Storage for the caller, which fails a training run
+        // whose artifact can't be published.
+        let put = objects.put_file_multipart(path, file.path());
+        let result = observe("test-put-no-bucket", put).await;
+        assert!(matches!(result, Err(StoreError::Storage)), "{result:?}");
+        let errors = crate::metrics::storage_ops().errors;
+        assert_eq!(errors.get("test-put-no-bucket"), Some(&1));
     }
 
     #[tokio::test]
