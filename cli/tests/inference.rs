@@ -374,11 +374,29 @@ fn native_catalog_is_readable_without_python() {
 }
 
 #[cfg(unix)]
+struct StopWorkers<'a>(&'a TempDir);
+#[cfg(unix)]
+impl Drop for StopWorkers<'_> {
+    fn drop(&mut self) {
+        let _ = grad(self.0).args(["stop", "--all"]).output();
+    }
+}
+
+#[cfg(unix)]
 fn fake_worker(home: &TempDir) -> std::path::PathBuf {
     use std::{fs, os::unix::fs::PermissionsExt};
     let worker = home.path().join("llama-server");
     fs::write(&worker,r#"#!/usr/bin/env python3
-import sys,socketserver,http.server,json,os
+import sys,socketserver,http.server,json,os,pathlib,time
+weights=pathlib.Path(sys.argv[sys.argv.index('-m')+1])
+if weights.name=='slow.gguf':
+ gate=weights.with_suffix('.waiting')
+ gate.touch()
+ deadline=time.monotonic()+10
+ while gate.exists():
+  if time.monotonic()>deadline: sys.exit(1)
+  time.sleep(0.02)
+revision=weights.read_text() if weights.name=='revision.gguf' else None
 if sys.argv[sys.argv.index('--alias')+1].endswith('.grad.tar.gz'):
  assert os.environ.get('HIP_VISIBLE_DEVICES')=='2'
  assert os.environ.get('GGML_TEST')=='fixture'
@@ -393,7 +411,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
   req=json.loads(self.rfile.read(int(self.headers['content-length'])))
   self.send_response(200)
   self.end_headers()
-  msg={'role':'assistant','content':str(len(req['messages']))}
+  msg={'role':'assistant','content':revision or str(len(req['messages']))}
   self.wfile.write(json.dumps({'model':req['model'],'object':'chat.completion','id':'chatcmpl-fixture','created':1,'choices':[{'index':0,'message':msg,'finish_reason':'stop'}],'usage':{'prompt_tokens':3,'completion_tokens':1,'total_tokens':4}}).encode())
  def log_message(self,*args): pass
 socketserver.UnixStreamServer(sys.argv[sys.argv.index('--host')+1],Handler).serve_forever()
@@ -408,6 +426,7 @@ fn converted_bundle_reuses_active_quantization_and_custom_worker_environment() {
     use sha2::{Digest, Sha256};
     let home = TempDir::new().unwrap();
     let worker = fake_worker(&home);
+    let _stop = StopWorkers(&home);
     let bundle = home.path().join("adapter.grad.tar.gz");
     std::fs::write(&bundle, b"fixture").unwrap();
     let model = bundle.to_str().unwrap();
@@ -463,9 +482,25 @@ fn launched_clients_can_only_call_the_selected_model_with_the_session_key() {
     use std::{fs, os::unix::fs::PermissionsExt};
     let home = TempDir::new().unwrap();
     let worker = fake_worker(&home);
-    let model = home.path().join("private.gguf");
-    fs::write(&model, "fixture").unwrap();
-    let model = model.canonicalize().unwrap();
+    let _stop = StopWorkers(&home);
+    let model = home.path().canonicalize().unwrap().join("private.gguf");
+    let blob = home.path().join("blob");
+    fs::write(&blob, "fixture").unwrap();
+    std::os::unix::fs::symlink(&blob, &model).unwrap();
+    let run = |args: &[&str]| result(grad(&home).env("GRAD_LLAMA_SERVER", &worker), args);
+    assert_eq!(
+        run(&[
+            "infer",
+            model.to_str().unwrap(),
+            "test",
+            "--local",
+            "--offline"
+        ])["ok"],
+        true
+    );
+    let initial = run(&["ps"]);
+    assert_eq!(initial["data"][0]["context"], 8192);
+    let mut agent_pid = None;
     let path = std::env::join_paths(
         std::iter::once(home.path().to_owned())
             .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
@@ -510,7 +545,7 @@ for selected, token, expected in [(model, "wrong", 403), ("other", key, 403), (m
         )
         .unwrap();
         fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
-        let status = grad(&home)
+        let out = grad(&home)
             .env("PATH", &path)
             .env("GRAD_API_KEY", "fixture")
             .env("GRADIATED_API_KEY", "fixture")
@@ -519,11 +554,105 @@ for selected, token, expected in [(model, "wrong", 403), ("other", key, 403), (m
             .env("GRAD_LLAMA_SERVER", &worker)
             .args(["launch", agent, "--local", "--offline", "--model"])
             .arg(&model)
-            .status()
+            .output()
             .unwrap();
-        assert!(status.success(), "{agent}");
+        assert!(
+            out.status.success(),
+            "{agent}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let current = run(&["ps"]);
+        let workers = current["data"].as_array().unwrap();
+        assert_eq!(workers.len(), 1);
+        assert_eq!(workers[0]["model"], model.to_str().unwrap());
+        assert_eq!(workers[0]["context"], 32768);
+        let pid = workers[0]["pid"].as_u64().unwrap();
+        assert_ne!(initial["data"][0]["pid"], pid);
+        assert_eq!(pid, *agent_pid.get_or_insert(pid));
     }
     assert_eq!(result(&mut grad(&home), &["stop", "--all"])["ok"], true);
+}
+
+#[cfg(unix)]
+#[test]
+fn replacing_a_gguf_refreshes_idle_workers_but_preserves_served_models() {
+    use std::fs;
+    let home = TempDir::new().unwrap();
+    let worker = fake_worker(&home);
+    let _stop = StopWorkers(&home);
+    let run = |args: &[&str]| result(grad(&home).env("GRAD_LLAMA_SERVER", &worker), args);
+    let model = home.path().join("revision.gguf");
+    let id = model.to_str().unwrap();
+    let replace = |value: &str| {
+        let next = home.path().join("new");
+        fs::write(&next, value).unwrap();
+        fs::rename(next, &model).unwrap();
+    };
+    let infer = || run(&["infer", id, "test", "--local", "--offline"]);
+    replace("v1");
+    assert_eq!(infer()["data"]["text"], "v1");
+    replace("v2");
+    assert_eq!(infer()["data"]["text"], "v2");
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+        .to_string();
+    assert_eq!(
+        run(&["serve", id, "--detach", "--offline", "--port", &port])["ok"],
+        true
+    );
+    let serving = run(&["ps"]);
+    replace("v3");
+    assert!(infer()["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("in use"));
+    assert_eq!(run(&["ps"]), serving);
+    assert_eq!(run(&["stop", id])["ok"], true);
+    assert_eq!(infer()["data"]["text"], "v3");
+}
+
+#[cfg(unix)]
+#[test]
+fn warm_inference_can_finish_during_an_unrelated_cold_start() {
+    use std::{
+        fs, thread,
+        time::{Duration, Instant},
+    };
+    let home = TempDir::new().unwrap();
+    let worker = fake_worker(&home);
+    let _stop = StopWorkers(&home);
+    let warm = home.path().join("warm.gguf");
+    let slow = home.path().join("slow.gguf");
+    for path in [&warm, &slow] {
+        fs::write(path, "fixture").unwrap();
+    }
+    let infer = |model: &std::path::Path| {
+        let mut cmd = grad(&home);
+        cmd.env("GRAD_LLAMA_SERVER", &worker)
+            .arg("infer")
+            .arg(model)
+            .args(["test", "--local", "--offline"]);
+        cmd
+    };
+    assert!(infer(&warm).output().unwrap().status.success());
+    let mut pending = infer(&slow)
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let gate = slow.with_extension("waiting");
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while !gate.exists() {
+        assert!(Instant::now() < deadline, "second worker never started");
+        thread::sleep(Duration::from_millis(20));
+    }
+    // The slow worker can't become ready until this request returns.
+    let response = infer(&warm).output().unwrap();
+    fs::remove_file(gate).unwrap();
+    let status = pending.wait().unwrap();
+    assert!(response.status.success() && status.success());
 }
 
 #[cfg(unix)]
@@ -532,6 +661,7 @@ fn native_manager_isolates_private_workers_and_resumes_history() {
     use std::{fs, io::Write, process::Stdio};
     let home = TempDir::new().unwrap();
     let worker = fake_worker(&home);
+    let _stop = StopWorkers(&home);
     let model = home.path().join("a.gguf");
     let other = home.path().join("b.gguf");
     fs::write(&model, "fixture").unwrap();

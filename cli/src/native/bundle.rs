@@ -7,17 +7,18 @@ use crate::{
 };
 use sha2::{Digest, Sha256};
 
-pub fn supported() -> bool {
+fn supported() -> bool {
     std::env::var_os("PATH").is_some_and(|path| {
         std::env::split_paths(&path).any(|p| p.join("convert_hf_to_gguf.py").is_file())
     })
 }
 
-pub async fn convert(
+pub(super) async fn convert(
     ctx: &Ctx,
     id: &str,
     opts: &DownloadArgs,
     preference: Quantization,
+    binary: &Path,
 ) -> CliResult<(PathBuf, &'static str)> {
     let quant = match preference {
         Quantization::Q8 => "q8_0",
@@ -46,7 +47,8 @@ pub async fn convert(
         }
         let _lock = assets::acquire(&dest, download::mode(ctx), id).await?;
         if !gguf.is_file() {
-            let quantizer = assets::binary()?.with_file_name("llama-quantize");
+            assets::install(binary, download::mode(ctx), id, opts).await?;
+            let quantizer = binary.with_file_name("llama-quantize");
             let request = json!({"action":"export","bundle":id,"format":"gguf","output":dest,"quant":quant,"offline":opts.offline});
             crate::direct::export_for_inference(ctx, request, &quantizer).await?;
             if !gguf.is_file() {

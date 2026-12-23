@@ -68,29 +68,7 @@ async fn dispatch(cli: Cli, ctx: &Ctx) -> CliResult {
             port,
             detach,
             download,
-        } => {
-            if !bundle.to_string_lossy().ends_with(".tar.gz")
-                || (bundle.is_file()
-                    && bundle.to_string_lossy().ends_with(".grad.tar.gz")
-                    && (detach || download.context.is_some() || download.quantization.is_some()))
-            {
-                return inference::serve(ctx, bundle, port, detach, download).await;
-            }
-            if detach
-                || download.quantization.is_some()
-                || download.context.is_some()
-                || download.max_download_gb.is_some()
-            {
-                return Err(CliError::usage(
-                    "These options require a catalog model or GGUF file",
-                ));
-            }
-            direct::run(
-                ctx,
-                serde_json::json!({"action":"serve","bundle":bundle,"port":port,"offline":download.offline}),
-            )
-            .await
-        }
+        } => inference::serve(ctx, bundle, port, detach, download).await,
         Command::Train(a) => train::train(ctx, *a).await,
         Command::Runs { action } => train::runs(ctx, action).await,
         Command::Eval(a) => eval::eval(ctx, *a).await,

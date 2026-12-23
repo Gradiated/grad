@@ -1,0 +1,233 @@
+//! One llama-server child and its Unix socket, owners and idle lifetime.
+use super::*;
+use std::{collections::BTreeSet, io::Write};
+use tokio::process::{Child, Command};
+
+#[derive(PartialEq, Eq)]
+pub(super) struct Revision {
+    device: u64,
+    inode: u64,
+    pub(super) bytes: u64,
+    modified: std::time::SystemTime,
+}
+impl Revision {
+    pub(super) fn read(path: &Path) -> CliResult<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let m = path.metadata()?;
+        Ok(Self {
+            device: m.dev(),
+            inode: m.ino(),
+            bytes: m.len(),
+            modified: m.modified()?,
+        })
+    }
+}
+pub(super) struct Worker {
+    revision: Revision,
+    child: Child,
+    handle: Arc<Handle>,
+    pub(super) spec: Spec,
+    owners: BTreeSet<u32>,
+    sessions: BTreeSet<u32>,
+    detached: bool,
+    last: Instant,
+}
+pub(in crate::native) struct Handle {
+    pub client: reqwest::Client,
+    pub slot: Arc<tokio::sync::Semaphore>,
+    _directory: tempfile::TempDir,
+}
+impl Worker {
+    pub(super) fn pid(&self) -> Option<u32> {
+        self.child.id()
+    }
+
+    pub(super) fn acquire(&mut self) -> Arc<Handle> {
+        self.last = Instant::now();
+        self.handle.clone()
+    }
+
+    pub(super) fn attach(&mut self, access: Access) {
+        match access {
+            Access::Session { owner } => {
+                self.sessions.insert(owner);
+            }
+            Access::Serve {
+                owner: Some(pid), ..
+            } => {
+                self.owners.insert(pid);
+            }
+            Access::Serve { owner: None, .. } => self.detached = true,
+        }
+        self.last = Instant::now();
+    }
+
+    /// The last foreground server exits immediately unless a client still owns the worker.
+    pub(super) fn release(&mut self, owner: u32) -> bool {
+        self.sessions.remove(&owner);
+        self.owners.remove(&owner) && !self.in_use()
+    }
+
+    pub(super) async fn stop(mut self) -> CliResult {
+        self.child.kill().await?;
+        Ok(())
+    }
+
+    pub(super) fn settings(&self) -> plan::Settings {
+        plan::Settings {
+            context: self.spec.context,
+            quant: self.spec.quant.clone(),
+            estimated_bytes: memory::estimate(self.revision.bytes, self.spec.context),
+        }
+    }
+
+    pub(super) fn public(&self) -> bool {
+        self.detached || !self.owners.is_empty()
+    }
+    pub(super) fn active(&self) -> bool {
+        Arc::strong_count(&self.handle) > 1
+    }
+    pub(super) fn reserved(&self) -> u64 {
+        if cfg!(target_os = "macos") {
+            memory::estimate(self.revision.bytes, self.spec.context)
+        } else {
+            self.revision.bytes
+        }
+    }
+    pub(super) fn matches(&self, spec: &Spec, revision: &Revision) -> bool {
+        &self.spec == spec && &self.revision == revision
+    }
+    pub(super) fn in_use(&self) -> bool {
+        self.public() || self.active() || !self.sessions.is_empty()
+    }
+    pub(super) fn retain(&mut self) -> bool {
+        if self.child.try_wait().ok().flatten().is_some() {
+            return false;
+        }
+        let alive = |pid: &u32| {
+            rustix::process::Pid::from_raw(*pid as i32)
+                .is_some_and(|p| rustix::process::test_kill_process(p).is_ok())
+        };
+        self.owners.retain(alive);
+        self.sessions.retain(alive);
+        if self.active() || !self.sessions.is_empty() {
+            self.last = Instant::now()
+        }
+        self.public() || self.last.elapsed() < Duration::from_secs(300)
+    }
+    pub(super) async fn spawn(
+        spec: Spec,
+        revision: Revision,
+        worker_env: BTreeMap<String, String>,
+    ) -> CliResult<Self> {
+        let directory = tempfile::Builder::new()
+            .prefix("grad-model-")
+            .tempdir_in(socket()?.parent().unwrap())?;
+        let path = directory.path().join("model.sock");
+        let binary = &spec.binary;
+        let client = client_at(&path)?;
+        let mut cmd = Command::new(binary);
+        cmd.envs(&worker_env);
+        let library_var = if cfg!(target_os = "macos") {
+            "DYLD_LIBRARY_PATH"
+        } else {
+            "LD_LIBRARY_PATH"
+        };
+        let mut dirs = vec![binary
+            .parent()
+            .ok_or_else(|| err("Invalid runtime path"))?
+            .to_owned()];
+        if let Some(existing) = worker_env.get(library_var) {
+            dirs.extend(std::env::split_paths(existing).filter(|p| !p.as_os_str().is_empty()));
+        }
+        // A directory containing ':' cannot be represented in a Unix search path.
+        // Leave the original search path intact and let the runtime use its rpath.
+        if let Ok(paths) = std::env::join_paths(dirs) {
+            cmd.env(library_var, paths);
+        }
+        cmd.arg("-m")
+            .arg(&spec.path)
+            .arg("--host")
+            .arg(&path)
+            .args([
+                "--alias",
+                &spec.model,
+                "--ctx-size",
+                &spec.context.to_string(),
+                "--parallel",
+                "1",
+                "--no-webui",
+                "--no-slots",
+                "--no-mmproj",
+                "--jinja",
+                "--reasoning",
+                "off",
+                "--cache-ram",
+                "0",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        let mut child = cmd.spawn()?;
+        let deadline = Instant::now() + Duration::from_secs(180);
+        loop {
+            if let Some(exit) = child.try_wait()? {
+                return Err(err(format!("llama-server exited during startup ({exit}). Check the GGUF, available memory and runtime compatibility.")));
+            }
+            if client
+                .get("http://localhost/health")
+                .timeout(Duration::from_secs(1))
+                .send()
+                .await
+                .is_ok_and(|r| r.status().is_success())
+            {
+                break;
+            }
+            if Instant::now() > deadline {
+                return Err(err("Timed out loading the model"));
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        if Revision::read(&spec.path)? != revision {
+            return Err(err(
+                "Model file changed while loading. Retry with the updated file.",
+            ));
+        }
+        record(&spec.model, "loaded");
+        Ok(Self {
+            child,
+            revision,
+            spec,
+            handle: Arc::new(Handle {
+                client,
+                slot: Arc::new(tokio::sync::Semaphore::new(1)),
+                _directory: directory,
+            }),
+            owners: Default::default(),
+            sessions: Default::default(),
+            detached: false,
+            last: Instant::now(),
+        })
+    }
+}
+impl Drop for Worker {
+    fn drop(&mut self) {
+        let _ = self.child.start_kill();
+        record(&self.spec.model, "stopped")
+    }
+}
+fn record(model: &str, event: &str) {
+    let Ok(dir) = root() else { return };
+    let path = dir.join("events.jsonl");
+    if path.metadata().is_ok_and(|m| m.len() > 1024 * 1024) {
+        let _ = fs::rename(&path, dir.join("events.old"));
+    }
+    if let Ok(mut f) = fs::OpenOptions::new().append(true).create(true).open(path) {
+        let _ = writeln!(
+            f,
+            "{}",
+            json!({"model":model,"event":event,"unix_seconds":std::time::UNIX_EPOCH.elapsed().unwrap_or_default().as_secs()})
+        );
+    }
+}

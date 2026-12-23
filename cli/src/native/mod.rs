@@ -1,12 +1,20 @@
 //! Only the per-user manager owns worker processes. Control routes never bind TCP.
 pub mod assets;
-mod bridge;
-pub use bridge::{bridge, Token};
-pub mod bundle;
+mod bundle;
 pub mod history;
 #[cfg(unix)]
 mod manager;
+mod memory;
+mod model;
+mod plan;
 mod protocol;
+
+use model::lookup_id;
+pub use model::ModelRef;
+use plan::Snapshot;
+pub use plan::{prepare, snapshot, Usage};
+pub(crate) use protocol::error as protocol_error;
+
 use crate::{
     commands::Ctx,
     output::{CliError, CliResult},
@@ -151,15 +159,11 @@ async fn start() -> CliResult {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 enum Control {
-    Plan {
-        model: String,
-    },
+    Plan,
     Load {
-        #[serde(default)]
         worker_env: std::collections::BTreeMap<String, String>,
         spec: Spec,
-        port: Option<u16>,
-        owner: Option<u32>,
+        access: Access,
     },
     List,
     StopAll,
@@ -198,89 +202,57 @@ async fn control(op: Control) -> CliResult<Value> {
     }
     Ok(v)
 }
-pub async fn load(spec: Spec, port: Option<u16>, owner: Option<u32>) -> CliResult {
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub enum Access {
+    Session { owner: u32 },
+    Serve { port: u16, owner: Option<u32> },
+}
+impl Access {
+    fn owner(self) -> Option<u32> {
+        match self {
+            Self::Session { owner } => Some(owner),
+            Self::Serve { owner, .. } => owner,
+        }
+    }
+}
+
+/// Keep ownership scoped to the operation, including errors and Ctrl+C.
+/// The manager also reaps dead PIDs when a client exits without releasing.
+pub async fn with_worker<T>(
+    ctx: &Ctx,
+    spec: Spec,
+    access: Access,
+    task: impl std::future::Future<Output = CliResult<T>>,
+) -> CliResult<T> {
     start().await?;
+    let model = spec.model.clone();
     control(Control::Load {
         spec,
-        port,
-        owner,
+        access,
         worker_env: assets::worker_env()?,
     })
     .await?;
-    Ok(())
-}
-pub struct Lease(pub String);
-impl Drop for Lease {
-    fn drop(&mut self) {
-        let model = self.0.clone();
-        let owner = std::process::id();
-        let _ = std::thread::spawn(move || {
-            if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            {
-                let _ = rt.block_on(async {
-                    tokio::time::timeout(
-                        Duration::from_secs(2),
-                        control(Control::Release { model, owner }),
-                    )
-                    .await
-                });
-            }
-        })
-        .join();
-    }
-}
-#[derive(Serialize, Deserialize)]
-struct LoadPlan {
-    available: u64,
-    context: Option<u32>,
-    quantization: Option<String>,
-}
-
-async fn load_plan(id: &str) -> LoadPlan {
-    // Planning never starts a manager. Admission checks memory again after downloads.
-    if let Ok(value) = control(Control::Plan {
-        model: id.to_owned(),
-    })
-    .await
-    {
-        if let Ok(plan) = serde_json::from_value(value) {
-            return plan;
+    #[cfg(unix)]
+    let result = {
+        let mut shutdown = ctx.shutdown.subscribe();
+        tokio::select! {
+            r=task=>r,
+            signal=shutdown.recv()=>match signal {
+                Ok(rustix::process::Signal::TERM)=>Err(CliError::silent_exit(143)),
+                _=>Err(CliError::interrupted("interrupted".to_owned())),
+            },
         }
-    }
-    LoadPlan {
-        available: assets::memory(),
-        context: None,
-        quantization: None,
-    }
-}
-// Named model files share a worker across symlinks. Retain the alias when
-// the underlying blob lacks the suffix required to identify its format.
-pub fn file_id(path: &Path) -> std::io::Result<PathBuf> {
-    let suffix = if path.as_os_str().as_encoded_bytes().ends_with(b".gguf") {
-        b".gguf".as_slice()
-    } else {
-        b".grad.tar.gz".as_slice()
     };
-    if let Ok(target) = path.canonicalize() {
-        if target.as_os_str().as_encoded_bytes().ends_with(suffix) {
-            return Ok(target);
-        }
+    #[cfg(not(unix))]
+    let result = task.await;
+    if let Some(owner) = access.owner() {
+        let _ = tokio::time::timeout(
+            Duration::from_secs(2),
+            control(Control::Release { model, owner }),
+        )
+        .await;
     }
-    let path = std::path::absolute(path)?;
-    match (path.parent(), path.file_name()) {
-        (Some(parent), Some(name)) => Ok(parent.canonicalize()?.join(name)),
-        _ => Err(std::io::Error::other("Expected a model file")),
-    }
-}
-fn lookup_id(model: String) -> String {
-    if model.ends_with(".gguf") || model.ends_with(".grad.tar.gz") {
-        return file_id(Path::new(&model))
-            .map(|p| p.display().to_string())
-            .unwrap_or(model);
-    }
-    model.trim().to_ascii_lowercase()
+    result
 }
 #[cfg(unix)]
 pub async fn status(ctx: &Ctx, stop: Option<String>, all: bool) -> CliResult {

@@ -86,37 +86,12 @@ pub(super) async fn installed(ctx: &Ctx) -> CliResult<BTreeSet<String>> {
     }
     call(ctx, Operation::Status, None).await
 }
-pub(super) async fn generate(
+pub(super) async fn legacy_generate(
     ctx: &Ctx,
     request: Generation,
     download: DownloadArgs,
 ) -> CliResult<Answer> {
-    if legacy(&request.model, &download)? {
-        return call(ctx, Operation::Infer(request), Some(download)).await;
-    }
-    let spec = crate::native::assets::prepare(
-        ctx,
-        &request.model,
-        &download,
-        crate::native::assets::Usage::Text,
-    )
-    .await?;
-    crate::native::load(spec, None, None).await?;
-    let payload = serde_json::json!({"model":request.model,"messages":[{"role":"user","content":request.prompt}],"temperature":request.temperature,"max_tokens":request.max_tokens,"stream":false});
-    let result =
-        super::sessions::complete(crate::native::client()?, crate::native::BASE, None, payload)
-            .await?;
-    let first = &result["choices"][0];
-    Ok(Answer {
-        model: request.model,
-        target: super::Target::Local,
-        text: first["message"]["content"]
-            .as_str()
-            .ok_or_else(|| CliError::general("generation", "Missing chat response"))?
-            .into(),
-        usage: result["usage"].clone(),
-        finish_reason: first["finish_reason"].as_str().map(str::to_owned),
-    })
+    call(ctx, Operation::Infer(request), Some(download)).await
 }
 
 #[derive(Serialize, Deserialize)]
@@ -129,9 +104,13 @@ pub(super) async fn pull(ctx: &Ctx, model: String, download: DownloadArgs) -> Cl
     if legacy(&model, &download)? {
         return call(ctx, Operation::Pull { model }, Some(download)).await;
     }
-    let spec =
-        crate::native::assets::prepare(ctx, &model, &download, crate::native::assets::Usage::Text)
-            .await?;
+    let spec = crate::native::prepare(
+        ctx,
+        &crate::native::ModelRef::Catalog(model),
+        &download,
+        crate::native::Usage::Pull,
+    )
+    .await?;
     let summary = format!(
         "{} ({}) ready at {}",
         spec.model,
@@ -148,13 +127,14 @@ pub(super) async fn pull(ctx: &Ctx, model: String, download: DownloadArgs) -> Cl
     })
 }
 pub(super) async fn recommend(_ctx: &Ctx) -> CliResult<Report> {
-    use crate::native::assets;
-    let available = assets::memory();
+    let state = crate::native::snapshot().await;
+    let available = state.available;
     let mut rows = Vec::new();
-    let mut lines = vec!["Estimated memory including an 8192-token context".to_string()];
+    let mut lines =
+        vec!["Estimated memory including context (8192 tokens unless already loaded)".to_string()];
     for id in super::catalog::ids() {
-        let (q, bytes) = assets::recommendation(id, available)?;
-        let fits = (available > 0).then_some(bytes <= available.saturating_mul(9) / 10);
+        let plan = state.recommend(id, crate::native::Usage::Text, &DownloadArgs::default())?;
+        let (q, bytes, fits) = (plan.quant, plan.bytes, plan.fits);
         let label = match fits {
             Some(true) => "fits",
             Some(false) => "too large",
@@ -162,7 +142,7 @@ pub(super) async fn recommend(_ctx: &Ctx) -> CliResult<Report> {
         };
         lines.push(format!("{id}  {q}  {:.1} GB  {label}", bytes as f64 / 1e9));
         rows.push(
-            serde_json::json!({"model":id,"estimated_bytes":bytes,"fits":fits,"quantization":q}),
+            serde_json::json!({"model":id,"estimated_bytes":bytes,"context":plan.context,"fits":fits,"quantization":q}),
         );
     }
     Ok(Report {
@@ -232,7 +212,7 @@ pub(super) async fn cleanup(ctx: &Ctx, model: Option<String>, yes: bool) -> CliR
     Ok(report)
 }
 
-fn legacy(model: &str, opts: &DownloadArgs) -> CliResult<bool> {
+pub(super) fn legacy(model: &str, opts: &DownloadArgs) -> CliResult<bool> {
     if !super::catalog::ids().any(|id| id == model)
         || opts.context.is_some()
         || matches!(

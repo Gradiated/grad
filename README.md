@@ -343,7 +343,13 @@ grad launch codex --model "$MODEL" --local
 
 `grad chat` saves completed turns in a private local SQLite database. Use `--ephemeral` to skip history. Pipe a single turn to stdin for scripts and use `--resume ID` to continue one conversation. With no ID, `--resume` continues the latest chat on the selected target. The target must match the original chat. `grad launch` also accepts `claude` and `opencode`. Install the client first. Grad sets up a temporary authenticated connection for the child process. The client controls its own history, tool permissions and network access. Select `--cloud` for hosted chat or coding sessions.
 
-Local inference reuses one private worker per model and unloads idle workers after five minutes. Open chats and coding clients keep their workers loaded. New workers default to 8,192 tokens for text and 32,768 for coding agents. Existing workers keep their context and device selection across commands and shells. To change device or library settings for a custom runtime, run `grad stop MODEL` before loading it again. Set `--context` to override. Use `--quantization q4` to reduce weight size or `--quantization q8` for higher precision. Stop an active worker before changing settings. Memory estimates are approximate. A local `.gguf` file also works in place of a model ID.
+Local inference reuses one worker per model. Chats and coding clients keep their workers loaded. Private workers unload after five idle minutes. A local `.gguf` file also works in place of a model ID.
+
+Text sessions start with 8,192 tokens. `grad launch` raises the context to at least 32,768 tokens for coding agents. Use `--context` to override either default. Subsequent text sessions reuse the loaded context. Set `--quantization q4` for smaller weights or `--quantization q8` for higher precision.
+
+Grad reloads an idle private worker when you change its settings or replace the GGUF. For a model in use or exposed by `grad serve`, finish the session or run `grad stop MODEL` before changing settings. Stop the worker to change device or library settings for a custom runtime.
+
+Grad estimates memory use before downloading catalog weights for inference and checks again before loading. Use `grad models pull` to download weights even if the model won't fit on this machine.
 
 `grad serve` shares one unauthenticated loopback port (default 8000) across explicitly served models. Other processes on the same host can access it. Omit `--detach` to serve until Ctrl+C. Use `grad stop --all` to unload every model. For Cloud serving use `grad deploy`.
 

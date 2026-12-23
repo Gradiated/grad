@@ -1,9 +1,10 @@
 //! A temporary, single-model connection for one coding client.
-use super::*;
-pub enum Token {
-    Key(String),
-    Login(std::sync::Arc<crate::oauth::InferenceSession>),
-}
+use super::connection::Connection;
+use crate::{
+    native::{err, protocol_error},
+    output::CliResult,
+};
+use serde_json::Value;
 pub struct Bridge {
     pub url: String,
     pub key: String,
@@ -14,12 +15,7 @@ impl Drop for Bridge {
         self.task.abort()
     }
 }
-pub async fn bridge(
-    client: reqwest::Client,
-    base: &'static str,
-    id: &str,
-    token: Option<Token>,
-) -> CliResult<Bridge> {
+pub(super) async fn bridge(connection: Connection, id: &str) -> CliResult<Bridge> {
     use axum::{
         body::Body,
         http::{HeaderMap, Uri},
@@ -33,10 +29,8 @@ pub async fn bridge(
     let auth = format!("Bearer {key}");
     let secret = key.clone();
     let model = id.to_owned();
-    let token = std::sync::Arc::new(token);
     let handler = move |uri: Uri, headers: HeaderMap, Json(body): Json<Value>| {
-        let client = client.clone();
-        let token = token.clone();
+        let connection = connection.clone();
         let allowed = headers
             .get("authorization")
             .is_some_and(|v| v == auth.as_str())
@@ -47,19 +41,19 @@ pub async fn bridge(
         async move {
             let path = uri.path();
             if !allowed || !matches {
-                return protocol::error(path, 403, "Invalid session or model");
+                return protocol_error(path, 403, "Invalid session or model");
             }
-            let mut req = client.post(format!("{base}{path}")).json(&body);
-            match token.as_ref() {
-                Some(Token::Key(k)) => req = req.bearer_auth(k),
-                Some(Token::Login(l)) => match l.clone().token().await {
-                    Ok(k) => req = req.bearer_auth(k),
-                    Err(_) => return protocol::error(path, 401, "Login required"),
-                },
-                None => (),
+            let mut req = connection
+                .client()
+                .post(format!("{}{path}", connection.base()))
+                .json(&body);
+            match connection.token().await {
+                Ok(Some(key)) => req = req.bearer_auth(key),
+                Ok(None) => (),
+                Err(_) => return protocol_error(path, 401, "Login required"),
             }
             let Ok(res) = req.send().await else {
-                return protocol::error(path, 502, "Inference endpoint unavailable");
+                return protocol_error(path, 502, "Inference endpoint unavailable");
             };
             let mut builder = Response::builder().status(res.status());
             if let Some(t) = res.headers().get("content-type") {

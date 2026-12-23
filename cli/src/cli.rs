@@ -1026,7 +1026,7 @@ pub struct TargetArgs {
     pub cloud: bool,
 }
 
-#[derive(Args, Debug)]
+#[derive(Args, Debug, Default)]
 pub struct DownloadArgs {
     /// Local weights (auto selects the best fit)
     #[arg(long, value_enum)]

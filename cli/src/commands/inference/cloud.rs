@@ -1,4 +1,5 @@
-use super::{auth, Answer, CliError, CliResult, Ctx, Generation};
+use super::{CliError, CliResult, Ctx};
+use crate::oauth::InferenceAuth;
 use grad_sdk::{config::DEFAULT_BASE_URL, ConfigFile};
 use serde_json::{json, Value};
 
@@ -10,41 +11,28 @@ fn login_required() -> CliError {
     .hint("Run grad login or set GRADIATED_API_KEY")
 }
 
-pub(super) enum Credentials {
-    Login(std::sync::Arc<crate::oauth::InferenceSession>),
-    ApiKey(String),
-}
-
-pub(super) fn credentials(ctx: &Ctx, file: &ConfigFile) -> CliResult<Credentials> {
+pub(super) fn credentials(ctx: &Ctx, file: &ConfigFile) -> CliResult<InferenceAuth> {
     let cloud = super::target::cloud_context(ctx, file);
     let (client, login) = cloud.client_with_login()?;
     if client.base_url().trim_end_matches('/') != DEFAULT_BASE_URL {
         return Err(CliError::usage("Refusing to send Cloud inference to a non-Cloud endpoint. Check your profile and GRADIATED_BASE_URL."));
     }
     match login {
-        Some(binding) if binding.request_inference => Ok(Credentials::Login(std::sync::Arc::new(
-            crate::oauth::InferenceSession::new(cloud.global, binding),
-        ))),
+        Some(binding) if binding.request_inference => Ok(InferenceAuth::Login(
+            std::sync::Arc::new(crate::oauth::InferenceSession::new(cloud.global, binding)),
+        )),
         Some(_) => Err(login_required()),
         None => client
             .resolved_config()
             .api_key
             .clone()
-            .map(Credentials::ApiKey)
+            .map(InferenceAuth::ApiKey)
             .ok_or_else(login_required),
     }
 }
 
 pub(super) fn check_login(ctx: &Ctx, file: &ConfigFile) -> CliResult {
     credentials(ctx, file).map(drop)
-}
-
-pub(super) async fn generate(ctx: &Ctx, request: &Generation) -> CliResult<Answer> {
-    let token = match credentials(ctx, &ConfigFile::load(&auth::config_path()?)?)? {
-        Credentials::Login(session) => session.token().await?,
-        Credentials::ApiKey(key) => key,
-    };
-    complete(DEFAULT_BASE_URL, &token, request).await
 }
 
 pub(super) fn client() -> CliResult<reqwest::Client> {
@@ -90,87 +78,64 @@ pub(super) async fn chat(
     resp.json().await.map_err(|_| invalid())
 }
 
-async fn complete(endpoint: &str, token: &str, request: &Generation) -> CliResult<Answer> {
-    let Generation {
-        model,
-        prompt,
-        max_tokens: max,
-        temperature: temp,
-    } = request;
-    let payload = json!({
-        "model": model,
-        "messages": [{"role":"user","content":prompt}],
-        "temperature":temp, "max_tokens":max, "stream":false,
-    });
-    let result = chat(&client()?, endpoint, token, payload).await?;
-    let invalid = || CliError::general("inference_response", "Invalid Cloud chat response");
-    let first = &result["choices"][0];
-    let text = first["message"]["content"].as_str().ok_or_else(invalid)?;
-    Ok(Answer {
-        model: model.clone(),
-        target: super::Target::Cloud,
-        text: text.to_owned(),
-        usage: result["usage"].clone(),
-        finish_reason: first["finish_reason"].as_str().map(str::to_owned),
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use axum::{http::HeaderMap, routing::post, Json, Router};
 
     #[tokio::test]
     async fn cloud_request_and_response_use_one_shot_contract() {
-        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint = format!("http://{}", server.local_addr().unwrap());
-        let task = tokio::spawn(async move {
-            let (mut stream, _) = server.accept().await.unwrap();
-            let mut buf = Vec::new();
-            loop {
-                assert!(stream.read_buf(&mut buf).await.unwrap() > 0);
-                if let Some((headers, body)) = String::from_utf8_lossy(&buf).split_once("\r\n\r\n")
-                {
-                    if let Ok(v) = serde_json::from_str::<Value>(body) {
-                        assert!(headers.starts_with("POST /v1/chat/completions "));
-                        assert!(headers
-                            .to_ascii_lowercase()
-                            .contains("authorization: bearer fixture"));
-                        assert_eq!(v["messages"][0]["content"], "Hello");
-                        assert_eq!(v["max_tokens"], 32);
-                        assert_eq!(v["stream"], false);
-                        assert_eq!(v["chat_template_kwargs"]["enable_thinking"], false);
-                        break;
-                    }
-                }
-            }
-            let body = r#"{"choices":[{"message":{"content":"hi"},"finish_reason":"stop"}],"usage":{"total_tokens":12}}"#;
-            stream
-                .write_all(
-                    format!(
-                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
-                        body.len()
-                    )
-                    .as_bytes(),
-                )
-                .await
-                .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let router = Router::new().route(
+            "/v1/chat/completions",
+            post(|headers: HeaderMap, Json(body): Json<Value>| async move {
+                assert_eq!(headers["authorization"], "Bearer fixture");
+                assert_eq!(body["messages"][0]["content"], "Hello");
+                assert_eq!(body["max_tokens"], 32);
+                assert_eq!(body["stream"], false);
+                assert_eq!(body["chat_template_kwargs"]["enable_thinking"], false);
+                Json(json!({
+                    "choices": [{"message": {"content":"hi"}, "finish_reason":"stop"}],
+                    "usage": {"total_tokens":12}
+                }))
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let payload = json!({
+            "model":"qwen/qwen3.5-0.8b",
+            "messages":[{"role":"user","content":"Hello"}],
+            "max_tokens":32, "stream":false
         });
-        let result = complete(
-            &endpoint,
+        let result = chat(&client().unwrap(), &base, "fixture", payload)
+            .await
+            .unwrap();
+        server.abort();
+        assert_eq!(result["choices"][0]["message"]["content"], "hi");
+        assert_eq!(result["usage"]["total_tokens"], 12);
+    }
+
+    #[tokio::test]
+    async fn piped_cloud_chat_uses_standard_options_and_auth_errors() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let router = Router::new().route(
+            "/v1/chat/completions",
+            post(|Json(body): Json<Value>| async move {
+                assert_eq!(body["chat_template_kwargs"]["enable_thinking"], false);
+                axum::http::StatusCode::FORBIDDEN
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let err = chat(
+            &client().unwrap(),
+            &base,
             "fixture",
-            &Generation {
-                model: "qwen/qwen3.5-0.8b".into(),
-                prompt: "Hello".into(),
-                max_tokens: 32,
-                temperature: 0.,
-            },
+            json!({"model":"fixture","messages":[]}),
         )
         .await
-        .unwrap();
-        task.await.unwrap();
-        assert_eq!(result.text, "hi");
-        assert_eq!(result.usage["total_tokens"], 12);
-        assert_eq!(result.target, crate::commands::inference::Target::Cloud);
+        .unwrap_err();
+        server.abort();
+        assert_eq!(err.code, "inference_auth");
     }
 }
