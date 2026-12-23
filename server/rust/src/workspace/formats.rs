@@ -6,6 +6,15 @@ fn text(value: &Value) -> Option<&str> {
     value.as_str().filter(|v| !v.trim().is_empty())
 }
 
+fn has_action(value: &Value) -> bool {
+    match value {
+        Value::Array(calls) => !calls.is_empty(),
+        Value::Object(call) => !call.is_empty(),
+        Value::String(reason) => !reason.trim().is_empty(),
+        _ => false,
+    }
+}
+
 fn chat(turns: &mut [Value]) {
     for turn in turns {
         let Some(fields) = turn.as_object_mut() else {
@@ -26,13 +35,13 @@ fn chat(turns: &mut [Value]) {
         }
         // A blank tool call or refusal is intentional. Its value may be
         // an annotation rather than text for the assistant to learn.
-        let has_action = ["tool_calls", "function_call", "refusal"]
+        let action = ["tool_calls", "function_call", "refusal"]
             .iter()
-            .any(|key| fields.get(*key).is_some_and(|v| !v.is_null()));
+            .any(|key| fields.get(*key).is_some_and(has_action));
         let blank = fields
             .get("content")
             .is_none_or(|v| v.is_null() || v.as_str().is_some_and(|s| s.trim().is_empty()));
-        if blank && !has_action {
+        if blank && !action {
             if let Some(value) = fields.remove("value") {
                 if value.is_number() && !fields.contains_key("content") {
                     fields.insert("content".into(), value.to_string().into());
@@ -128,4 +137,25 @@ pub(super) fn normalize(row: &mut Value) {
         }
     }
     *row = record;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_populated_actions_suppress_chat_text_fallback() {
+        let mut row = json!({"messages":[
+            {"role":"assistant","content":null,"value":"Hello","tool_calls":[]},
+            {"role":"assistant","content":"","value":"Hi","function_call":{},"refusal":""},
+            {"role":"assistant","content":null,"value":"label","tool_calls":[{"id":"c1"}]},
+            {"role":"assistant","content":null,"value":"label","function_call":{"name":"lookup"}},
+            {"role":"assistant","content":"","value":"label","refusal":"No"}
+        ]});
+        normalize(&mut row);
+        let turns = row["messages"].as_array().unwrap();
+        let content: Vec<_> = turns.iter().map(|turn| turn["content"].as_str()).collect();
+        assert_eq!(content, [Some("Hello"), Some("Hi"), None, None, Some("")]);
+        grad_core::validate_record(&row).unwrap();
+    }
 }
