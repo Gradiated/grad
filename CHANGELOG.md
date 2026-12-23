@@ -81,6 +81,8 @@ SQLite starts empty. Before switching, finish or cancel any active jobs and expo
 
 - **Breaking for Compose tasks.** Upgrade the CLI and Python SDK together. Move reserved task variables such as `PATH` to the service environment and publish updated bundles. See the [migration guide](docs/ENVIRONMENTS.md#migrating-an-existing-compose-task) ([#274](https://github.com/Gradiated/grad/pull/274)).
 
+- When SFT skips every training record, the error reports the training-split counts, sequence limit and how to fix missing turns or truncated answers without including record contents.
+
 - `grad artifacts download` includes the pinned base revision and chat template defaults in the printed vLLM command when available.
 
 - grad-server exports `grad_http_errors_total` again, so the dashboard's error-by-code panels work.

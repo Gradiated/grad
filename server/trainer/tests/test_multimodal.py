@@ -466,6 +466,8 @@ class MultimodalEngineAndSFTE2ETests(TorchCase):
             trunc_ex = mm.tokenize_multimodal(long_rendered, proc, tok, max_len=24)
             self.assertTrue(trunc_ex.truncated)
             self.assertEqual(len(trunc_ex.input_ids), 24)
+            self.assertGreater(trunc_ex.trained_before_truncation, 0)
+            self.assertEqual(ex.trained_before_truncation, ex.num_trained)
             # expand_rendered error branches: no media passthrough, missing processor, media in trained seg, count mismatch
             plain_r = templates.RenderedChat(segments=(templates.Segment("hello", False),), template_revision="qwen3.5@1", media=())
             self.assertIs(mm.expand_rendered(plain_r, proc), plain_r)
