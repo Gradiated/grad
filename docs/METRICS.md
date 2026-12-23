@@ -31,7 +31,7 @@ The Rust server exposes Prometheus text at `/metrics`. A queue and worker snapsh
 | `grad_sources_paused` | gauge | `provider` | Sources paused after repeated failed syncs, by provider. |
 | `grad_storage_operation_duration_seconds` | histogram | `op` | Object storage operation duration, by operation. |
 | `grad_storage_operation_errors_total` | counter | `op` | Object storage operations that failed, by operation. |
-| `grad_storage_operations_cancelled_total` | counter | `op` | Object storage operations whose caller stopped waiting before they finished, by operation. They're left out of `grad_storage_operation_duration_seconds`, except a `getStream`, which is timed until the object opens and can be cancelled mid-read. |
+| `grad_storage_operations_cancelled_total` | counter | `op` | Object storage operations whose caller stopped waiting, or held a read past the store client's request timeout, before they finished, by operation. They're left out of `grad_storage_operation_duration_seconds`, except a `getStream`, which is timed until the object opens and can be cancelled mid-read. |
 | `grad_token_review_duration_seconds` | histogram |  | Kubernetes TokenReview call duration. |
 | `grad_token_reviews_in_flight` | gauge |  | Kubernetes TokenReviews in flight on this replica. |
 | `grad_token_reviews_total` | counter | `result` | Kubernetes TokenReviews, by result (authenticated, rejected, error, saturated: refused because 8 were in flight). |

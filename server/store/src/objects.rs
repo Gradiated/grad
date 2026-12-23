@@ -180,6 +180,16 @@ impl Failure {
     fn local(e: std::io::Error) -> Self {
         Self::Local(e.into())
     }
+    /// The caller's error for `op`. A missing bucket is NotFound where a key
+    /// can be missing, as on a read, and Storage on a write (put, copy,
+    /// delete), which a missing bucket fails, so callers answer it as a
+    /// failure, not a missing resource.
+    fn for_caller(self, op: &str) -> StoreError {
+        match self {
+            Self::NoBucket if [PUT, "copy", "delete"].contains(&op) => StoreError::Storage,
+            failure => failure.into_error(),
+        }
+    }
     fn into_error(self) -> StoreError {
         match self {
             Self::Store(e) | Self::Local(e) | Self::Unopened(e) | Self::Reached(e) => e,
@@ -278,7 +288,7 @@ async fn observe<T>(
         }
         Err(Failure::Reached(_)) => (),
     }
-    result.map_err(Failure::into_error)
+    result.map_err(|failure| failure.for_caller(op))
 }
 
 /// Every object under some prefixes.
@@ -402,7 +412,8 @@ struct Body {
     /// The reader asked for bytes. One that never did, like a HEAD
     /// response, didn't wait on the read.
     asked: bool,
-    /// The stream failed or delivered its last byte.
+    /// The stream failed, delivered its last byte or ended. A 0-byte
+    /// object settles when its stream ends.
     settled: bool,
 }
 
@@ -422,7 +433,7 @@ impl Body {
             reading: false,
             stalled: false,
             asked: false,
-            settled: size == 0,
+            settled: false,
         }
     }
 }
@@ -469,7 +480,13 @@ impl Stream for Body {
                     }
                 }
             }
-            Poll::Ready(None) => this.settled = true,
+            Poll::Ready(None) => {
+                // Short of the object's size: the store gave too few bytes.
+                if !this.settled && this.left > 0 {
+                    crate::metrics::count_storage_error(this.op);
+                }
+                this.settled = true;
+            }
             _ => (),
         }
         poll
@@ -1359,8 +1376,8 @@ impl Objects {
     }
 
     /// A store error, on a part or at shutdown, is the store's failure, a
-    /// missing bucket's too, and its caller gets Storage, as from a single
-    /// PUT: publishing a training artifact fails its run on that.
+    /// missing bucket's too, and its caller gets Storage, as from any put:
+    /// publishing a training artifact fails its run on that.
     async fn put_file_multipart(&self, path: Path, file: &std::path::Path) -> Result<(), Failure> {
         use tokio::io::AsyncReadExt;
         // The caller gets a bare error, so its cause is logged.
@@ -2324,6 +2341,22 @@ mod tests {
         assert!(part.next().await.unwrap().is_ok());
         drop(part);
         assert_eq!(outcome("test-read-dropped"), (0, 1));
+        // A stream ending short of the object's size: the store's failure.
+        let short = Body::new("test-read-short", whole(), 3, thirty);
+        assert_eq!(short.collect::<Vec<_>>().await.len(), 1);
+        assert_eq!(outcome("test-read-short"), (1, 0));
+        // An empty object's error still counts; read to its end, nothing.
+        let empty = futures_util::stream::iter([Err(object_store::Error::NotImplemented)]).boxed();
+        let empty = Body::new("test-read-empty", empty, 0, thirty);
+        assert_eq!(empty.collect::<Vec<_>>().await.len(), 1);
+        let ended = Body::new(
+            "test-read-empty",
+            futures_util::stream::empty().boxed(),
+            0,
+            thirty,
+        );
+        assert_eq!(ended.collect::<Vec<_>>().await.len(), 0);
+        assert_eq!(outcome("test-read-empty"), (1, 0));
         // Dropped at its last byte, as a response with a Content-Length
         // drops it, or before its first read, as a HEAD response does.
         let mut sized = Body::new("test-read-sized", whole(), 1, thirty);
@@ -2584,6 +2617,22 @@ mod tests {
             logged.contains("PUT in ") && !logged.contains("secret"),
             "{logged}"
         );
+    }
+
+    #[test]
+    fn a_missing_bucket_fails_a_write_and_misses_a_read() {
+        assert!(matches!(
+            Failure::NoBucket.for_caller(PUT),
+            StoreError::Storage
+        ));
+        assert!(matches!(
+            Failure::NoBucket.for_caller("delete"),
+            StoreError::Storage
+        ));
+        assert!(matches!(
+            Failure::NoBucket.for_caller("get"),
+            StoreError::NotFound
+        ));
     }
 
     #[test]
