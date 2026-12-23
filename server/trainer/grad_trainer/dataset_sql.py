@@ -797,20 +797,37 @@ def _training_merge(con: duckdb.DuckDBPyConnection, plan: Plan) -> Iterator[pa.R
                 while stop < batch.num_rows and files[stop] == current and offsets[stop] < end:
                     stop += 1
                 base = end - block.num_rows
-                payload = block.column(0).take(pa.array([i - base for i in offsets[start:stop]], type=pa.int64()))
+                payload = block.column(0).take(pa.array([i - base for i in offsets[start:stop]], type=pa.int64())).cast(pa.string())
                 rows = batch.slice(start, stop - start).select(list(MERGED_COLUMNS))
                 yield rows.set_column(rows.schema.get_field_index("payload"), "payload", payload)
                 start = stop
 
 
+def _training_groups(batches: Iterable[pa.RecordBatch]) -> Iterator[pa.RecordBatch]:
+    """Pack small file slices for group-id extraction without collecting a full image dataset."""
+    pending: list[pa.RecordBatch] = []
+    size = rows = 0
+    for batch in batches:
+        if pending and (rows + batch.num_rows > 8192 or size + batch.nbytes > segments.ROW_GROUP_BYTES):
+            yield from pa.Table.from_batches(pending).combine_chunks().to_batches()
+            pending.clear()
+            size = rows = 0
+        # A tiny selection may otherwise pin the parent metadata batch.
+        pending.append(batch.take(pa.array(range(batch.num_rows))) if batch.num_rows < 128 else batch)
+        rows += batch.num_rows
+        size += batch.nbytes
+    if pending:
+        yield from pa.Table.from_batches(pending).combine_chunks().to_batches()
+
+
 def training_batches(con: duckdb.DuckDBPyConnection, plan: Plan) -> Iterator[pa.RecordBatch]:
     """Stream ordered, folded files directly when no base/delta reconciliation is needed."""
     if not plan.merged or plan.delta_buckets is None or not plan.deltas or any(plan.base):
-        if not plan.deltas and not any(plan.base):
+        if plan.ranked or (not plan.deltas and not any(plan.base)):
             yield from iter_merged(con, plan, columns=TRAINING_COLUMNS)
             return
         with con.cursor() as reader:
-            for rows in _training_merge(con, plan):
+            for rows in _training_groups(_training_merge(con, plan)):
                 reader.register("grad_training_rows", rows.append_column("pos", pa.array(range(rows.num_rows))))
                 groups = reader.execute(
                     "SELECT json_extract_string(payload, '$.group_id') FROM grad_training_rows ORDER BY pos"

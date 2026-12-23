@@ -146,6 +146,19 @@ class FoldTest(_FoldHarness):
         ds = MergedDataset.from_plan({"deltas": [dict(f, bucket=0) for f in files]}, self.dir / "train", self._download)
         self.assertEqual([r["group_id"] for r in ds], ["a", "b"])
 
+    def test_training_packs_small_parts_without_crossing_byte_budget(self) -> None:
+        import pyarrow.parquet as pq
+
+        from grad_trainer.records import MergedDataset
+
+        parts = [self._part([{"id": str(i), "group_id": str(i), "prompt": "x" * 2048}]) for i in range(12)]
+        with mock.patch.object(segments, "ROW_GROUP_BYTES", 8192):
+            ds = MergedDataset.from_plan({"deltas": parts}, self.dir / "train", self._download)
+        groups = pq.read_metadata(ds.path).num_row_groups
+        self.assertGreater(groups, 1)
+        self.assertLess(groups, len(parts))
+        self.assertEqual([r["group_id"] for r in ds], [str(i) for i in range(12)])
+
     def test_training_keeps_base_delta_reconciliation(self) -> None:
         from grad_trainer.records import MergedDataset
 
