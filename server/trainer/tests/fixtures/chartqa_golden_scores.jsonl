@@ -1,0 +1,35 @@
+{"target": "14", "completion": "14", "answer": "14", "relaxed": true, "strict": true}
+{"target": "14", "completion": " 14\n", "answer": "14", "relaxed": true, "strict": true}
+{"target": "14", "completion": "The answer is 14", "answer": "The answer is 14", "relaxed": false, "strict": false}
+{"target": "14", "completion": "14 or 15", "answer": "14 or 15", "relaxed": false, "strict": false}
+{"target": "14", "completion": "", "answer": "", "relaxed": false, "strict": false}
+{"target": "100", "completion": "105", "answer": "105", "relaxed": true, "strict": false}
+{"target": "100", "completion": "105.01", "answer": "105.01", "relaxed": false, "strict": false}
+{"target": "100", "completion": "95", "answer": "95", "relaxed": true, "strict": false}
+{"target": "-20", "completion": "-21", "answer": "-21", "relaxed": true, "strict": false}
+{"target": "-20", "completion": "20", "answer": "20", "relaxed": false, "strict": false}
+{"target": "0", "completion": "0", "answer": "0", "relaxed": true, "strict": true}
+{"target": "0", "completion": "0.0", "answer": "0.0", "relaxed": false, "strict": false}
+{"target": "12%", "completion": "12%", "answer": "12%", "relaxed": true, "strict": true}
+{"target": "12%", "completion": "0.12", "answer": "0.12", "relaxed": true, "strict": false}
+{"target": "12%", "completion": "12", "answer": "12", "relaxed": false, "strict": false}
+{"target": "1500", "completion": "1.5e3", "answer": "1.5e3", "relaxed": true, "strict": false}
+{"target": "1500", "completion": "1,500", "answer": "1,500", "relaxed": false, "strict": false}
+{"target": "1,500", "completion": "1,500", "answer": "1,500", "relaxed": true, "strict": true}
+{"target": "Blue", "completion": "Blue", "answer": "Blue", "relaxed": true, "strict": true}
+{"target": "Blue", "completion": "blue", "answer": "blue", "relaxed": true, "strict": false}
+{"target": "Blue", "completion": "blue.", "answer": "blue.", "relaxed": false, "strict": false}
+{"target": "Yes", "completion": "yes", "answer": "yes", "relaxed": true, "strict": false}
+{"target": "Yes", "completion": "Yes", "answer": "Yes", "relaxed": true, "strict": true}
+{"target": "2015", "completion": "2016", "answer": "2016", "relaxed": true, "strict": false}
+{"target": "2015", "completion": "2015", "answer": "2015", "relaxed": true, "strict": true}
+{"target": "[2015, 2016]", "completion": "[2015, 2016]", "answer": "[2015, 2016]", "relaxed": true, "strict": true}
+{"target": "10", "completion": "nan", "answer": "nan", "relaxed": false, "strict": false}
+{"target": "10", "completion": "inf", "answer": "inf", "relaxed": false, "strict": false}
+{"target": "0.57", "completion": "0.57", "answer": "0.57", "relaxed": true, "strict": true}
+{"target": "0.57", "completion": "0.6", "answer": "0.6", "relaxed": false, "strict": false}
+{"target": "0.57", "completion": "0.54", "answer": "0.54", "relaxed": false, "strict": false}
+{"target": "Not too much/not at all", "completion": "Not too much/not at all", "answer": "Not too much/not at all", "relaxed": true, "strict": true}
+{"target": "3", "completion": "3.0", "answer": "3.0", "relaxed": true, "strict": false}
+{"target": "3", "completion": "3.15", "answer": "3.15", "relaxed": true, "strict": false}
+{"target": "3", "completion": "3.16", "answer": "3.16", "relaxed": false, "strict": false}

@@ -23,6 +23,7 @@ GRPO_VALIDATORS: tuple[str, ...] = (
     "json",
     "non_empty",
     "regex",
+    "chartqa_relaxed",
 )
 VALIDATOR_ALIASES: dict[str, str] = {
     "math": "math_equivalence",
@@ -494,6 +495,36 @@ def math_equivalence_matches(output: str, reference: str | None) -> bool:
     return False
 
 
+def _chartqa_float(text: str) -> float | None:
+    try:
+        if text.endswith("%"):
+            return float(text.rstrip("%")) / 100.0
+        return float(text)
+    except ValueError:
+        return None
+
+
+def chartqa_relaxed_matches(output: str, reference: str | None) -> bool:
+    """ChartQA relaxed correctness on the whole trimmed answer (research adapter).
+
+    Pix2Struct's relaxed_correctness (google-research/pix2struct pix2struct/metrics.py at
+    110d6666e8813936185fa0e9e6c38f35b387012c): numbers within 5% of a non-zero target,
+    a trailing ``%`` divides by 100, otherwise a case-insensitive exact match. No number
+    is taken out of a longer reply, and non-finite values never match.
+    """
+    if reference is None or not reference.strip():
+        return False
+    pred, target = output.strip(), reference.strip()
+    if not pred:
+        return False
+    pred_f, target_f = _chartqa_float(pred), _chartqa_float(target)
+    if pred_f is not None and target_f:
+        if not (math.isfinite(pred_f) and math.isfinite(target_f)):
+            return False
+        return abs(pred_f - target_f) / abs(target_f) <= 0.05
+    return pred.lower() == target.lower()
+
+
 def build_validator(name: str | None, pattern: str | None = None) -> tuple[str, Callable[[str, str | None], float]]:
     """Build a deterministic ``(output, reference) -> reward`` scorer in ``[0.0, 1.0]``."""
     canonical = normalize_validator(name)
@@ -528,4 +559,6 @@ def build_validator(name: str | None, pattern: str | None = None) -> tuple[str, 
         return canonical, lambda output, ref: 1.0 if final_number_matches(output, ref) else 0.0
     if canonical == "choice":
         return canonical, lambda output, ref: 1.0 if choice_matches(output, ref) else 0.0
+    if canonical == "chartqa_relaxed":
+        return canonical, lambda output, ref: 1.0 if chartqa_relaxed_matches(output, ref) else 0.0
     return canonical, lambda output, ref: 1.0 if math_equivalence_matches(output, ref) else 0.0

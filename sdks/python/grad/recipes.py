@@ -733,6 +733,7 @@ _GRPO_VALIDATORS = (
     "json_valid",
     "non_empty",
     "regex",
+    "chartqa_relaxed",
 )
 _GRPO_ADVANTAGES = ("group_std", "dr_grpo", "rloo")
 

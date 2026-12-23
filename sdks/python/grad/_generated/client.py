@@ -1676,7 +1676,7 @@ RecipeSpec = TypedDict(
         "fallback": "NotRequired[str]",
         "max_new_tokens": "NotRequired[int]",
         "slot_token": "NotRequired[str]",
-        "validator": "NotRequired[Literal['exact_match', 'contains', 'math', 'math_equivalence', 'final_number', 'choice', 'json', 'json_valid', 'non_empty', 'regex']]",
+        "validator": "NotRequired[Literal['exact_match', 'contains', 'math', 'math_equivalence', 'final_number', 'choice', 'json', 'json_valid', 'non_empty', 'regex', 'chartqa_relaxed']]",
         "validator_pattern": "NotRequired[str]",
         "system_prompt": "NotRequired[str]",
         "group_size": "NotRequired[int]",

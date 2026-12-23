@@ -671,6 +671,7 @@ impl Recipe {
                 "json",
                 "non_empty",
                 "regex",
+                "chartqa_relaxed",
             ],
         )?;
         choice(
