@@ -9,6 +9,16 @@ from grad_trainer.local_state import LocalRun
 
 
 class LocalRunTest(unittest.TestCase):
+    def test_writer_blocks_resume_only_while_active(self):
+        from grad_trainer.local_state import run_lock
+
+        with run_lock(self.root):
+            with self.assertRaisesRegex(ValueError, "still in use"), run_lock(self.root, resume=True):
+                pass
+        with run_lock(self.root, resume=True), run_lock(self.root, resume=True):
+            with self.assertRaisesRegex(ValueError, "still in use"), run_lock(self.root):
+                pass
+
     def setUp(self):
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -27,6 +37,26 @@ class LocalRunTest(unittest.TestCase):
 
     def resume(self):
         return LocalRun.create(self.root / "next", self.plan, self.records, str(self.run.directory))
+
+    def test_lockless_run_without_a_checkpoint_explains_why(self):
+        from grad_trainer.local_state import run_lock
+
+        prior = self.run.directory
+        (prior / ".run.lock").unlink()
+        for reason in ("no complete checkpoint", "already finished"):
+            with self.assertRaisesRegex(ValueError, reason), run_lock(prior, resume=True):
+                self.resume()
+            self.assertFalse((prior / ".run.lock").exists())
+            (prior / "artifact.grad.tar.gz").touch()
+
+    def test_legacy_resume_does_not_write_to_the_archive(self):
+        from grad_trainer.local_state import run_lock
+
+        self.save(self.run, 1)
+        (self.run.directory / ".run.lock").unlink()
+        with run_lock(self.run.directory, resume=True):
+            self.assertEqual(self.resume().resume.step, 1)
+        self.assertFalse((self.run.directory / ".run.lock").exists())
 
     def test_latest_checkpoint_survives_resume_and_hardware_changes(self):
         self.save(self.run, 1)

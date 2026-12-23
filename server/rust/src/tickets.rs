@@ -32,8 +32,12 @@ impl<T: Clone> Tickets<T> {
     }
 
     pub fn issue(&self, value: T) -> Result<(String, String)> {
+        self.issue_for(value, TTL)
+    }
+
+    pub fn issue_for(&self, value: T, ttl: Duration) -> Result<(String, String)> {
         let now = Instant::now();
-        let expires_at = timestamp(OffsetDateTime::now_utc() + TTL)?;
+        let expires_at = timestamp(OffsetDateTime::now_utc() + ttl)?;
         let mut tickets = self.entries.lock().map_err(|_| Problem::internal())?;
         tickets.retain(|_, (deadline, _)| *deadline > now);
         if tickets.len() >= MAX_TICKETS {
@@ -45,7 +49,7 @@ impl<T: Clone> Tickets<T> {
             ));
         }
         let token = Uuid::new_v4().simple().to_string();
-        tickets.insert(token.clone(), (now + TTL, value));
+        tickets.insert(token.clone(), (now + ttl, value));
         Ok((token, expires_at))
     }
 

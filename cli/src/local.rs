@@ -229,7 +229,7 @@ pub(crate) async fn client() -> CliResult<Client> {
         }
         let server = control::launch(cmd).await?;
         if let Err(err) = publish(&path, &server.url(), &key, previous, old) {
-            control::stop_at(&root()?).await?;
+            control::stop_at(&root()?, true).await?;
             return Err(err);
         }
         server
@@ -282,11 +282,20 @@ fn publish(
     Ok(())
 }
 
-pub(crate) async fn stop(ctx: &Ctx) -> CliResult {
+pub(crate) async fn stop(ctx: &Ctx, force: bool) -> CliResult {
     let _guard = control::command_lock().await?;
-    let config = ConfigFile::load(&config_path()?)?;
+    let config = match ConfigFile::load(&config_path()?) {
+        Ok(file) => file,
+        Err(_)
+            if control::running()?.is_some()
+                && control::running_at(&data_dir()?.join("native"))?.is_none() =>
+        {
+            ConfigFile::default()
+        }
+        Err(err) => return Err(err.into()),
+    };
     let profile = config.profiles.get(LOCAL_PROFILE).filter(|p| managed(p));
-    control::stop_at(&profile_root(profile)?).await?;
+    control::stop_at(&profile_root(profile)?, force).await?;
     ctx.out.line("Local workspace stopped.");
     ctx.out.done(&json!({"running":false}))
 }

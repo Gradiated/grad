@@ -80,7 +80,7 @@ impl Uploads {
         .await
     }
 
-    async fn expire_files(
+    pub(crate) async fn expire_files(
         dir: &std::path::Path,
         age: std::time::Duration,
         matches: fn(&str) -> bool,

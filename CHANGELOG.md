@@ -7,6 +7,10 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
+- Pin dataset snapshots in exported run YAML and record cursors. Protect referenced local data, validate projects during planning and support local dataset downloads, filters and rendering.
+- Guard workspace shutdown during training, stop orphaned direct trainers and reject simultaneous resume attempts. Distinguish SQLite contention from storage exhaustion.
+- Recover a detached model on the next request, prevent removal of active weights, show download speed and time remaining, and preserve the requested model ID in Cloud agent responses.
+
 - Training and eval plans estimate Qwen and Gemma 4 image tokens from inline image dimensions. Eval estimates exclude media that a judge cannot receive.
 - Stream already merged delta files at training startup so large inline images need no second sort.
 

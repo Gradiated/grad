@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import platform
 import shutil
+import signal
 import socket
 import subprocess
 import tempfile
@@ -148,6 +149,16 @@ def run(home, binary):
         serving, = grad("ps")
         assert serving["pid"] == worker["pid"] and serving["endpoint"] == endpoint + "/v1"
         exercise_api(endpoint)
+        removal = subprocess.run(
+            [binary, "--json", "models", "remove", MODEL, "--yes"],
+            cwd=home, env=env, capture_output=True, timeout=30,
+        )
+        assert removal.returncode and json.loads(removal.stderr)["error"]["code"] == "model_busy"
+        os.kill(serving["pid"], signal.SIGKILL)
+        time.sleep(0.2)
+        exercise_api(endpoint)
+        recovered, = grad("ps")
+        assert recovered["pid"] != serving["pid"] and recovered["endpoint"] == serving["endpoint"]
 
         grad("stop", MODEL)
         assert grad("ps") == []

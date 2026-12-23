@@ -17,7 +17,7 @@ grad_cli() {
     GRAD_TRAINER_DEVICE=cpu OMP_NUM_THREADS=2 DO_NOT_TRACK=1 "$grad_bin" "$@"
 }
 cleanup() {
-  if grad_cli ui --stop >/dev/null; then
+  if grad_cli ui --stop --force >/dev/null; then
     rm -rf "$work"
   else
     echo "Preserved scratch directory at $work after shutdown failure" >&2
@@ -25,6 +25,12 @@ cleanup() {
   fi
 }
 trap cleanup EXIT
+
+if grad_cli --json local up 2> legacy-command.json; then
+  echo "The old launcher should be unavailable" >&2
+  exit 1
+fi
+grep -q 'grad ui' legacy-command.json
 
 if [[ $(uname -s) == Darwin && $(uname -m) == arm64 ]]; then
   echo "Plan on Apple silicon without installing the trainer"
@@ -188,6 +194,11 @@ with sqlite3.connect(sys.argv[1]) as db:
 PY
 grad_cli train --dataset tiny --model test/tiny-qwen3 --recipe sft --name first
 wait_for_snapshot first
+if grad_cli --json ui --stop 2> stop.json; then
+  echo "Stopping a live trainer should require --force" >&2
+  exit 1
+fi
+python3 -c 'import json; assert json.load(open("stop.json"))["error"]["code"]=="workspace_busy"'
 python3 - "$native" <<'PY'
 import sqlite3, sys, time
 from pathlib import Path
@@ -316,7 +327,16 @@ try:
     try:
         subprocess.run([grad, "--profile", "local", "runs", "list"], env=current, check=True)
         state = json.loads((root.parent / "workspace/server.json").read_text())
-        subprocess.run([grad, "--profile", "local", "ui", "--stop"], env=env, check=True)
+        # Legacy servers cannot perform the idle check.
+        metadata = root / "server.json"
+        old_state = json.loads(metadata.read_text())
+        old_state.pop("guarded_stop", None)
+        metadata.write_text(json.dumps(old_state))
+        stop = [grad, "--profile", "local", "ui", "--stop"]
+        refused = subprocess.run(stop, env=env, capture_output=True)
+        assert refused.returncode and b"--force" in refused.stderr
+        assert server.poll() is None
+        subprocess.run([*stop, "--force"], env=env, check=True)
         assert Path(state["socket"]).is_socket(), "Stopped the unrelated SQLite workspace"
         assert server.wait(timeout=10) == 0
     finally:

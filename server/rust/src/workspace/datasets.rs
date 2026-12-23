@@ -72,6 +72,15 @@ pub(super) async fn cleanup(s: &Workspace) {
                 eprintln!("Cannot clean up local uploads. {e}");
             }
         }
+        if let Err(e) = crate::uploads::Uploads::expire_files(
+            &s.root.join("exports"),
+            super::views::EXPORT_RETENTION + super::views::DOWNLOAD_LIFETIME,
+            |name| name.starts_with("djob_"),
+        )
+        .await
+        {
+            eprintln!("Cannot clean up local exports. {e}");
+        }
         tokio::time::sleep(Duration::from_secs(3600)).await;
     }
 }
@@ -140,18 +149,30 @@ async fn create(
 async fn remove(State(s): State<Workspace>, Path(name): Path<String>) -> Result<StatusCode> {
     s.db.transaction(move |db| {
         if db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM runs WHERE body->>'dataset_name'=?
-            AND body->>'status' IN ('queued','running'))",
+            "SELECT EXISTS(SELECT 1 FROM runs r JOIN datasets d ON d.body->>'id'=r.body->>'dataset_id' WHERE d.name=?)",
             [&name],
             |r| r.get::<_, bool>(0),
         )? {
-            return Err(Problem::invalid(
-                "A queued or running job uses this dataset.",
+            return Err(Problem::new(
+                StatusCode::CONFLICT,
+                "conflict",
+                "Dataset in use",
+                "A run references this dataset. Keep it for replay or choose a new dataset name.",
             ));
         }
+        // Retain the key and digest. A late retry must not write to a
+        // replacement dataset that happens to have the same name.
+        db.execute(
+            "UPDATE requests SET response='null' WHERE response->>'id' IN (
+                SELECT id FROM imports WHERE body->>'dataset'=?1
+                UNION ALL SELECT body->>'id' FROM datasets WHERE name=?1
+             )",
+            [&name],
+        )?;
         if db.execute("DELETE FROM datasets WHERE name=?", [&name])? == 0 {
             return Err(missing(&name));
         }
+        db.execute("DELETE FROM imports WHERE body->>'dataset'=?", [&name])?;
         Ok(StatusCode::NO_CONTENT)
     })
     .await
@@ -171,18 +192,59 @@ async fn records(
     Path(name): Path<String>,
     Query(q): Query<Records>,
 ) -> Result<Json<Value>> {
-    s.db.transaction(move |db| {
-        let latest = dataset(db, &name)?["version"]
-            .as_u64()
-            .ok_or_else(Problem::internal)?;
-        let version = q.version.unwrap_or(latest);
-        if version > latest {
-            return Err(missing(&name));
-        }
-        let rows = snapshot(db, &name, version)?;
-        datasets::records_page(q, name, version, rows)
-    })
-    .await
+    let page = q.page()?;
+    s.db.transaction(move |db| record_page(db, &name, page))
+        .await
+}
+
+fn record_page(db: &Connection, name: &str, page: datasets::RecordPage) -> Result<Json<Value>> {
+    let data = dataset(db, name)?;
+    let id = data["id"].as_str().ok_or_else(Problem::internal)?;
+    let latest = data["version"].as_u64().ok_or_else(Problem::internal)?;
+    let version = page.version.unwrap_or(latest);
+    if version > latest {
+        return Err(missing(name));
+    }
+    // Each input yields at most one visible row. Equal counts prove no
+    // overlay, replacement or hidden record must be folded across pages.
+    let count: Option<i64> = db
+        .query_row(
+            "SELECT body->>'record_count' FROM versions WHERE dataset=? AND version=?",
+            params![name, version as i64],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    let physical: i64 = db.query_row(
+        "SELECT count(*) FROM records WHERE dataset=? AND version<=?",
+        params![name, version as i64],
+        |r| r.get(0),
+    )?;
+    if count != Some(physical) || page.id.is_some() {
+        return page.slice_snapshot(name, id, version, snapshot(db, name, version)?);
+    }
+    let mut stmt = db.prepare(
+        "SELECT body FROM records WHERE dataset=? AND version<=?
+         ORDER BY version,rowid LIMIT ? OFFSET ?",
+    )?;
+    let rows = stmt
+        .query_map(
+            params![
+                name,
+                version as i64,
+                page.limit as i64,
+                page.start.min(physical as usize) as i64
+            ],
+            |r| r.get(0),
+        )?
+        .collect::<rusqlite::Result<_>>()?;
+    page.response(
+        name,
+        id,
+        version,
+        physical as usize,
+        grad_store::merge_records(rows),
+    )
 }
 
 async fn versions(
@@ -207,7 +269,7 @@ async fn versions(
     .await
 }
 
-fn append(
+pub(super) fn append(
     db: &Connection,
     name: &str,
     metadata: Value,

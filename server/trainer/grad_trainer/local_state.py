@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
+import fcntl
 import hashlib
 import json
 from pathlib import Path
@@ -10,6 +12,24 @@ import re
 import shutil
 
 from .runner_types import ResumeState
+
+
+@contextmanager
+def run_lock(directory: Path, *, resume: bool = False):
+    """Resumes only read the source. Writers need a writable descriptor on NFS."""
+    path = directory / ".run.lock"
+    # Older runs predate locks. Leave validation of their plan, inputs and
+    # checkpoint to LocalRun.create without modifying the source directory.
+    if resume and not path.exists():
+        yield
+        return
+    with path.open("rb" if resume else "ab") as lock:
+        try:
+            mode = fcntl.LOCK_SH if resume else fcntl.LOCK_EX
+            fcntl.flock(lock, mode | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise ValueError("This run is still in use. Stop the active trainer before resuming.") from error
+        yield
 
 
 @dataclass
@@ -58,6 +78,9 @@ class LocalRun:
             if not resume.checkpoint_dir.is_dir():
                 raise ValueError("Missing or invalid local checkpoint.")
         directory.mkdir(mode=0o700, parents=True)
+        # The CLI reads plan.json before resuming. Publish the lock file first
+        # so a new run is never mistaken for a lockless archive.
+        (directory / ".run.lock").touch()
         (directory / "plan.json").write_text(json.dumps(plan, indent=2))
         (directory / "records.sha256").write_text(digest)
         if resume:

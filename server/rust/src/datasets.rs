@@ -1,5 +1,5 @@
 #[path = "dataset_views.rs"]
-mod views;
+pub(crate) mod views;
 use std::collections::BTreeSet;
 
 use axum::{
@@ -7,6 +7,7 @@ use axum::{
     http::{HeaderMap, StatusCode},
     Extension, Json,
 };
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use grad_store::{Store, StoreError};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -14,7 +15,7 @@ use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 
 use crate::{
-    common::{check_slug, cursor, idempotency, position, List},
+    common::{check_slug, idempotency, List},
     error::{Problem, Result},
     tickets::timestamp,
     AppState, Principal,
@@ -118,6 +119,105 @@ pub(super) struct Records {
     pub(super) include_raw: bool,
 }
 
+/// The same cursor and projection rules apply to both stores. An old offset-only
+/// cursor remains readable during upgrades. New cursors identify the snapshot.
+pub(crate) struct RecordPage {
+    pub version: Option<u64>,
+    pub id: Option<String>,
+    pub start: usize,
+    pub limit: usize,
+    dataset_id: Option<String>,
+    include_raw: bool,
+}
+
+impl Records {
+    pub(crate) fn page(self) -> Result<RecordPage> {
+        if self.id.is_some() && self.cursor.is_some() {
+            return Err(Problem::invalid("Pass either id or cursor, not both."));
+        }
+        let limit = self.limit.unwrap_or(100).min(1000);
+        if limit == 0 {
+            return Err(Problem::invalid("limit must be positive."));
+        }
+        let mut page = RecordPage {
+            version: self.version,
+            id: self.id,
+            start: 0,
+            limit,
+            dataset_id: None,
+            include_raw: self.include_raw,
+        };
+        if let Some(cursor) = self.cursor {
+            if cursor.len() > 512 {
+                return Err(StoreError::InvalidCursor.into());
+            }
+            let raw = URL_SAFE_NO_PAD
+                .decode(&cursor)
+                .map_err(|_| StoreError::InvalidCursor)?;
+            if let Ok((id, version, offset)) = serde_json::from_slice::<(String, u64, usize)>(&raw)
+            {
+                if page.version.is_some_and(|v| v != version) {
+                    return Err(StoreError::InvalidCursor.into());
+                }
+                page.dataset_id = Some(id);
+                page.version = Some(version);
+                page.start = offset;
+            } else {
+                page.start = crate::common::position(Some(&cursor))?;
+            }
+        }
+        Ok(page)
+    }
+}
+
+impl RecordPage {
+    pub fn slice_snapshot(
+        &self,
+        name: &str,
+        id: &str,
+        version: u64,
+        mut rows: Vec<Value>,
+    ) -> Result<Json<Value>> {
+        if let Some(filter) = &self.id {
+            rows.retain(|r| r["id"] == *filter);
+        }
+        let total = rows.len();
+        self.response(
+            name,
+            id,
+            version,
+            total,
+            rows.into_iter().skip(self.start).take(self.limit).collect(),
+        )
+    }
+
+    pub fn response(
+        &self,
+        name: &str,
+        id: &str,
+        version: u64,
+        total: usize,
+        mut rows: Vec<Value>,
+    ) -> Result<Json<Value>> {
+        if self.dataset_id.as_deref().is_some_and(|d| d != id) {
+            return Err(StoreError::InvalidCursor.into());
+        }
+        if !self.include_raw {
+            for record in &mut rows {
+                if let Some(fields) = record.as_object_mut() {
+                    fields.remove("raw");
+                }
+            }
+        }
+        let next = self.start.saturating_add(rows.len());
+        let cursor =
+            (next < total).then(|| URL_SAFE_NO_PAD.encode(json!([id, version, next]).to_string()));
+        Ok(Json(
+            json!({"dataset":name,"version":version,"total":total,"data":rows,"next_cursor":cursor}),
+        ))
+    }
+}
+
 pub(super) async fn records(
     State(state): State<AppState>,
     Extension(user): Extension<Principal>,
@@ -126,46 +226,13 @@ pub(super) async fn records(
 ) -> Result<Json<Value>> {
     let ws = user.require("datasets:read")?;
     check_slug(&name)?;
+    let page = q.page()?;
     let dataset = state
         .store
-        .preview_records(ws, &name, q.version)
+        .preview_records(ws, &name, page.version)
         .await?
         .ok_or_else(|| missing(&name))?;
-    records_page(q, dataset.name, dataset.version, dataset.records)
-}
-
-pub(crate) fn records_page(
-    q: Records,
-    name: String,
-    version: u64,
-    mut records: Vec<Value>,
-) -> Result<Json<Value>> {
-    if q.id.is_some() && q.cursor.is_some() {
-        return Err(Problem::invalid("Pass either id or cursor, not both."));
-    }
-    let start = position(q.cursor.as_deref())?;
-    let limit = q.limit.unwrap_or(100).min(1000);
-    if limit == 0 {
-        return Err(Problem::invalid("limit must be positive."));
-    }
-
-    if let Some(id) = q.id {
-        records.retain(|record| record["id"] == id);
-    }
-    let total = records.len();
-    let mut page: Vec<_> = records.into_iter().skip(start).take(limit).collect();
-    if !q.include_raw {
-        for record in &mut page {
-            if let Some(fields) = record.as_object_mut() {
-                fields.remove("raw");
-            }
-        }
-    }
-    let next = start.saturating_add(page.len());
-    Ok(Json(
-        json!({"dataset":name,"version":version,"total":total,"data":page,
-        "next_cursor":(next<total).then(||cursor(next as u64))}),
-    ))
+    page.slice_snapshot(&dataset.name, &dataset.id, dataset.version, dataset.records)
 }
 
 #[derive(Deserialize)]

@@ -17,8 +17,31 @@ use std::{
 pub(super) struct Store(Arc<Mutex<Connection>>);
 
 impl From<rusqlite::Error> for Problem {
-    fn from(_: rusqlite::Error) -> Self {
-        Self::internal()
+    fn from(error: rusqlite::Error) -> Self {
+        use axum::http::StatusCode;
+        use rusqlite::ErrorCode::*;
+        match error.sqlite_error_code() {
+            Some(DatabaseBusy | DatabaseLocked) => Self::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "workspace_busy",
+                "Workspace busy",
+                "SQLite is locked. Finish other writes and retry.",
+            )
+            .retry_after(Some(1)),
+            Some(DiskFull) => Self::new(
+                StatusCode::INSUFFICIENT_STORAGE,
+                "workspace_full",
+                "Workspace storage full",
+                "Free disk space or increase the workspace quota and retry.",
+            ),
+            Some(SystemIoFailure) => Self::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "workspace_io",
+                "Workspace I/O error",
+                "Check available storage, file limits and filesystem permissions.",
+            ),
+            _ => Self::internal(),
+        }
     }
 }
 
@@ -102,6 +125,12 @@ fn replay(db: &Connection, key: &str, digest: &str) -> Result<Option<Value>> {
         .optional()?;
     match saved {
         None => Ok(None),
+        Some((original, Value::Null)) if original == digest => Err(Problem::new(
+            axum::http::StatusCode::GONE,
+            "dataset_deleted",
+            "Dataset deleted",
+            "The original dataset was deleted. Use a new idempotency key for a new write.",
+        )),
         Some((original, value)) if original == digest => Ok(Some(value)),
         Some(_) => Err(grad_store::StoreError::IdempotencyReused.into()),
     }

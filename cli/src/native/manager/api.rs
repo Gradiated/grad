@@ -40,7 +40,16 @@ pub(super) fn api(state: Shared, public: bool) -> Router {
                 move |State(state): State<Shared>, Json(input): Json<Value>| async move {
                     let model = input["model"].as_str().unwrap_or_default();
                     let handle = {
-                        let mut m = state.lock().await;
+                        let mut m = match Manager::ready(
+                            &state,
+                            model,
+                            Recovery::Generate { public },
+                        )
+                        .await
+                        {
+                            Ok(m) => m,
+                            Err(error) => return protocol::error(path, 503, &error.message),
+                        };
                         let Some(worker) =
                             m.workers.get_mut(model).filter(|w| !public || w.public())
                         else {

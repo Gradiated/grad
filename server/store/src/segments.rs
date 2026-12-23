@@ -44,7 +44,10 @@ pub fn parquet_rows(bytes: Vec<u8>) -> Result<Vec<Value>> {
 pub(crate) async fn preview_rows(bytes: Vec<u8>, remaining: usize) -> Result<(Vec<Value>, usize)> {
     tokio::task::spawn_blocking(move || {
         let mut budget = Some(remaining);
-        let rows = decode_rows(bytes, true, &mut budget)?;
+        let rows = decode_rows(bytes, true, &mut budget).map_err(|error| match error {
+            StoreError::InvalidRecord => StoreError::InvalidPart,
+            other => other,
+        })?;
         Ok((rows, budget.unwrap_or_default()))
     })
     .await

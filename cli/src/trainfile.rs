@@ -128,6 +128,7 @@ pub fn check_kept<T: serde::Serialize>(
 
 const RUN_KEYS: &[&str] = &[
     "dataset",
+    "dataset_snapshot",
     "name",
     "recipe",
     "split",
@@ -139,6 +140,7 @@ const RUN_KEYS: &[&str] = &[
 #[derive(Debug, Default, Clone)]
 pub struct RunFile {
     pub dataset: Option<String>,
+    pub dataset_snapshot: Option<grad_sdk::DatasetSnapshot>,
     pub name: Option<String>,
     pub recipe: Option<String>,
     pub split: Option<Value>,
@@ -221,6 +223,19 @@ pub fn parse_str(path: &Path, raw: &str) -> CliResult<RunFile> {
                     )))
                 }
             },
+            "dataset_snapshot" => {
+                let snapshot: grad_sdk::DatasetSnapshot = serde_json::from_value(val.clone())
+                    .map_err(|_| CliError::usage("dataset_snapshot requires id and version"))?;
+                if snapshot.id.is_empty()
+                    || snapshot.version < 1
+                    || val.as_object().is_none_or(|m| m.len() != 2)
+                {
+                    return Err(CliError::usage(
+                        "dataset_snapshot requires an ID and a positive version",
+                    ));
+                }
+                rf.dataset_snapshot = Some(snapshot);
+            }
             "name" => rf.name = val.as_str().map(str::to_string),
             "recipe" => match val {
                 Value::String(s) => rf.recipe = Some(s),
@@ -404,6 +419,7 @@ pub fn build_request(rf: RunFile) -> CliResult<PlanRunRequest> {
     };
     Ok(PlanRunRequest {
         project: None,
+        dataset_snapshot: rf.dataset_snapshot,
         dataset,
         name,
         recipe,
@@ -428,6 +444,12 @@ pub fn export(run: &Run) -> CliResult<String> {
     };
     let or = |a: &str, b: &str| Value::String(if a.is_empty() { b } else { a }.to_string());
     put("dataset", or(&rc.dataset, &run.dataset_name));
+    if !run.dataset_id.is_empty() && run.dataset_version > 0 {
+        put(
+            "dataset_snapshot",
+            json!({"id":run.dataset_id,"version":run.dataset_version}),
+        );
+    }
     put("name", or(&rc.name, &run.name));
     put("recipe", Value::String(rc.recipe_kind.to_string()));
     for k in recipe_keys() {
@@ -636,7 +658,7 @@ mod tests {
     #[test]
     fn export_round_trips() {
         let run: Run = serde_json::from_value(json!({
-            "id": "run_1", "name": "support-router", "recipe_kind": "router", "max_cost_usd": 20.0,
+            "id": "run_1", "dataset_id":"ds_orig", "dataset_version":3, "name": "support-router", "recipe_kind": "router", "max_cost_usd": 20.0,
             "resolved_config": {
                 "rule_version": "auto@1", "dataset": "support-prod", "name": "support-router",
                 "recipe_kind": "router", "model": "qwen/qwen3-0.6b",
@@ -656,6 +678,9 @@ mod tests {
         assert!(!yaml.contains("internal"));
         let req = build_request(parse_str(Path::new("x.yaml"), &yaml).unwrap()).unwrap();
         assert_eq!(req.dataset, "support-prod");
+        let pin = req.dataset_snapshot.unwrap();
+        assert_eq!(pin.id, "ds_orig");
+        assert_eq!(pin.version, 3);
         assert_eq!(
             req.recipe.models,
             Some(vec!["a".to_string(), "b".to_string()])

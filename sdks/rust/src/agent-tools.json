@@ -134,7 +134,7 @@
           "idempotency_key": {
             "type": "string",
             "pattern": "^[\\x21-\\x7e]{1,255}$",
-            "description": "Up to 255 visible ASCII characters (SDKs send a UUIDv4 and reuse it across retries). A create retried with the same key and body returns what the first request created, with `Idempotent-Replayed: true`; the same key with a different body is rejected with 422 `idempotency_key_reused`. The key is stored on the created resource, in the same transaction."
+            "description": "Up to 255 visible ASCII characters (SDKs send a UUIDv4 and reuse it across retries). A create retried with the same key and body returns what the first request created, with `Idempotent-Replayed: true`; the same key with a different body is rejected with 422 `idempotency_key_reused`. The key is stored on the created resource, in the same transaction. In a local workspace, deleting a dataset invalidates its saved create, push, import and export responses. Replaying a deleted resource returns 410 dataset_deleted. Use a new key for a new write, even if the dataset name is reused."
           },
           "name": {
             "type": "string",
@@ -293,7 +293,7 @@
           "idempotency_key": {
             "type": "string",
             "pattern": "^[\\x21-\\x7e]{1,255}$",
-            "description": "Up to 255 visible ASCII characters (SDKs send a UUIDv4 and reuse it across retries). A create retried with the same key and body returns what the first request created, with `Idempotent-Replayed: true`; the same key with a different body is rejected with 422 `idempotency_key_reused`. The key is stored on the created resource, in the same transaction."
+            "description": "Up to 255 visible ASCII characters (SDKs send a UUIDv4 and reuse it across retries). A create retried with the same key and body returns what the first request created, with `Idempotent-Replayed: true`; the same key with a different body is rejected with 422 `idempotency_key_reused`. The key is stored on the created resource, in the same transaction. In a local workspace, deleting a dataset invalidates its saved create, push, import and export responses. Replaying a deleted resource returns 410 dataset_deleted. Use a new key for a new write, even if the dataset name is reused."
           },
           "records": {
             "type": "array",
@@ -1061,7 +1061,7 @@
           "idempotency_key": {
             "type": "string",
             "pattern": "^[\\x21-\\x7e]{1,255}$",
-            "description": "Up to 255 visible ASCII characters (SDKs send a UUIDv4 and reuse it across retries). A create retried with the same key and body returns what the first request created, with `Idempotent-Replayed: true`; the same key with a different body is rejected with 422 `idempotency_key_reused`. The key is stored on the created resource, in the same transaction."
+            "description": "Up to 255 visible ASCII characters (SDKs send a UUIDv4 and reuse it across retries). A create retried with the same key and body returns what the first request created, with `Idempotent-Replayed: true`; the same key with a different body is rejected with 422 `idempotency_key_reused`. The key is stored on the created resource, in the same transaction. In a local workspace, deleting a dataset invalidates its saved create, push, import and export responses. Replaying a deleted resource returns 410 dataset_deleted. Use a new key for a new write, even if the dataset name is reused."
           },
           "project": {
             "type": [
@@ -1078,7 +1078,25 @@
             "minLength": 1,
             "maxLength": 64,
             "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
-            "description": "Dataset to train on. The run pins its current version."
+            "description": "Dataset to train on. Defaults to its current version."
+          },
+          "dataset_snapshot": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "id",
+              "version"
+            ],
+            "properties": {
+              "id": {
+                "type": "string",
+                "minLength": 1
+              },
+              "version": {
+                "type": "integer",
+                "minimum": 1
+              }
+            }
           },
           "name": {
             "type": "string",
@@ -2085,6 +2103,11 @@
         {
           "name": "dataset",
           "field": "dataset",
+          "location": "body"
+        },
+        {
+          "name": "dataset_snapshot",
+          "field": "dataset_snapshot",
           "location": "body"
         },
         {
@@ -2130,7 +2153,7 @@
           "idempotency_key": {
             "type": "string",
             "pattern": "^[\\x21-\\x7e]{1,255}$",
-            "description": "Up to 255 visible ASCII characters (SDKs send a UUIDv4 and reuse it across retries). A create retried with the same key and body returns what the first request created, with `Idempotent-Replayed: true`; the same key with a different body is rejected with 422 `idempotency_key_reused`. The key is stored on the created resource, in the same transaction."
+            "description": "Up to 255 visible ASCII characters (SDKs send a UUIDv4 and reuse it across retries). A create retried with the same key and body returns what the first request created, with `Idempotent-Replayed: true`; the same key with a different body is rejected with 422 `idempotency_key_reused`. The key is stored on the created resource, in the same transaction. In a local workspace, deleting a dataset invalidates its saved create, push, import and export responses. Replaying a deleted resource returns 410 dataset_deleted. Use a new key for a new write, even if the dataset name is reused."
           },
           "project": {
             "type": [
@@ -2147,7 +2170,25 @@
             "minLength": 1,
             "maxLength": 64,
             "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
-            "description": "Dataset to train on. The run pins its current version."
+            "description": "Dataset to train on. Defaults to its current version."
+          },
+          "dataset_snapshot": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "id",
+              "version"
+            ],
+            "properties": {
+              "id": {
+                "type": "string",
+                "minLength": 1
+              },
+              "version": {
+                "type": "integer",
+                "minimum": 1
+              }
+            }
           },
           "name": {
             "type": "string",
@@ -3154,6 +3195,11 @@
         {
           "name": "dataset",
           "field": "dataset",
+          "location": "body"
+        },
+        {
+          "name": "dataset_snapshot",
+          "field": "dataset_snapshot",
           "location": "body"
         },
         {
@@ -3746,7 +3792,7 @@
           "idempotency_key": {
             "type": "string",
             "pattern": "^[\\x21-\\x7e]{1,255}$",
-            "description": "Up to 255 visible ASCII characters (SDKs send a UUIDv4 and reuse it across retries). A create retried with the same key and body returns what the first request created, with `Idempotent-Replayed: true`; the same key with a different body is rejected with 422 `idempotency_key_reused`. The key is stored on the created resource, in the same transaction."
+            "description": "Up to 255 visible ASCII characters (SDKs send a UUIDv4 and reuse it across retries). A create retried with the same key and body returns what the first request created, with `Idempotent-Replayed: true`; the same key with a different body is rejected with 422 `idempotency_key_reused`. The key is stored on the created resource, in the same transaction. In a local workspace, deleting a dataset invalidates its saved create, push, import and export responses. Replaying a deleted resource returns 410 dataset_deleted. Use a new key for a new write, even if the dataset name is reused."
           }
         },
         "required": [
@@ -3793,7 +3839,7 @@
           "idempotency_key": {
             "type": "string",
             "pattern": "^[\\x21-\\x7e]{1,255}$",
-            "description": "Up to 255 visible ASCII characters (SDKs send a UUIDv4 and reuse it across retries). A create retried with the same key and body returns what the first request created, with `Idempotent-Replayed: true`; the same key with a different body is rejected with 422 `idempotency_key_reused`. The key is stored on the created resource, in the same transaction."
+            "description": "Up to 255 visible ASCII characters (SDKs send a UUIDv4 and reuse it across retries). A create retried with the same key and body returns what the first request created, with `Idempotent-Replayed: true`; the same key with a different body is rejected with 422 `idempotency_key_reused`. The key is stored on the created resource, in the same transaction. In a local workspace, deleting a dataset invalidates its saved create, push, import and export responses. Replaying a deleted resource returns 410 dataset_deleted. Use a new key for a new write, even if the dataset name is reused."
           },
           "max_cost_usd": {
             "type": "number",
@@ -4011,7 +4057,7 @@
           "idempotency_key": {
             "type": "string",
             "pattern": "^[\\x21-\\x7e]{1,255}$",
-            "description": "Up to 255 visible ASCII characters (SDKs send a UUIDv4 and reuse it across retries). A create retried with the same key and body returns what the first request created, with `Idempotent-Replayed: true`; the same key with a different body is rejected with 422 `idempotency_key_reused`. The key is stored on the created resource, in the same transaction."
+            "description": "Up to 255 visible ASCII characters (SDKs send a UUIDv4 and reuse it across retries). A create retried with the same key and body returns what the first request created, with `Idempotent-Replayed: true`; the same key with a different body is rejected with 422 `idempotency_key_reused`. The key is stored on the created resource, in the same transaction. In a local workspace, deleting a dataset invalidates its saved create, push, import and export responses. Replaying a deleted resource returns 410 dataset_deleted. Use a new key for a new write, even if the dataset name is reused."
           },
           "name": {
             "type": "string",
@@ -4357,7 +4403,7 @@
           "idempotency_key": {
             "type": "string",
             "pattern": "^[\\x21-\\x7e]{1,255}$",
-            "description": "Up to 255 visible ASCII characters (SDKs send a UUIDv4 and reuse it across retries). A create retried with the same key and body returns what the first request created, with `Idempotent-Replayed: true`; the same key with a different body is rejected with 422 `idempotency_key_reused`. The key is stored on the created resource, in the same transaction."
+            "description": "Up to 255 visible ASCII characters (SDKs send a UUIDv4 and reuse it across retries). A create retried with the same key and body returns what the first request created, with `Idempotent-Replayed: true`; the same key with a different body is rejected with 422 `idempotency_key_reused`. The key is stored on the created resource, in the same transaction. In a local workspace, deleting a dataset invalidates its saved create, push, import and export responses. Replaying a deleted resource returns 410 dataset_deleted. Use a new key for a new write, even if the dataset name is reused."
           },
           "name": {
             "type": "string",
@@ -5059,7 +5105,7 @@
           "idempotency_key": {
             "type": "string",
             "pattern": "^[\\x21-\\x7e]{1,255}$",
-            "description": "Up to 255 visible ASCII characters (SDKs send a UUIDv4 and reuse it across retries). A create retried with the same key and body returns what the first request created, with `Idempotent-Replayed: true`; the same key with a different body is rejected with 422 `idempotency_key_reused`. The key is stored on the created resource, in the same transaction."
+            "description": "Up to 255 visible ASCII characters (SDKs send a UUIDv4 and reuse it across retries). A create retried with the same key and body returns what the first request created, with `Idempotent-Replayed: true`; the same key with a different body is rejected with 422 `idempotency_key_reused`. The key is stored on the created resource, in the same transaction. In a local workspace, deleting a dataset invalidates its saved create, push, import and export responses. Replaying a deleted resource returns 410 dataset_deleted. Use a new key for a new write, even if the dataset name is reused."
           }
         },
         "required": [

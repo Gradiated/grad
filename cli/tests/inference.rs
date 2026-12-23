@@ -389,7 +389,7 @@ fn fake_worker(home: &TempDir) -> std::path::PathBuf {
     fs::write(&worker,r#"#!/usr/bin/env python3
 import sys,socketserver,http.server,json,os,pathlib,time
 weights=pathlib.Path(sys.argv[sys.argv.index('-m')+1])
-if weights.name=='slow.gguf':
+if weights.name=='slow.gguf' or weights.with_suffix('.pause').exists():
  gate=weights.with_suffix('.waiting')
  gate.touch()
  deadline=time.monotonic()+10
@@ -397,6 +397,7 @@ if weights.name=='slow.gguf':
   if time.monotonic()>deadline: sys.exit(1)
   time.sleep(0.02)
 revision=weights.read_text() if weights.name=='revision.gguf' else None
+if revision=='unloadable': sys.exit(1)
 if sys.argv[sys.argv.index('--alias')+1].endswith('.grad.tar.gz'):
  assert os.environ.get('HIP_VISIBLE_DEVICES')=='2'
  assert os.environ.get('GGML_TEST')=='fixture'
@@ -841,4 +842,263 @@ fn foreground_bundle_keeps_legacy_server_with_converter_installed() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn stop_cancels_an_in_progress_recovery() {
+    use std::{
+        fs,
+        process::Stdio,
+        thread,
+        time::{Duration, Instant},
+    };
+    let home = TempDir::new().unwrap();
+    let worker = fake_worker(&home);
+    let _stop = StopWorkers(&home);
+    let model = home.path().join("recover.gguf");
+    fs::write(&model, "fixture").unwrap();
+    let run = |args: &[&str]| result(grad(&home).env("GRAD_LLAMA_SERVER", &worker), args);
+    let id = model.to_str().unwrap();
+    for target in [id, "--all"] {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+            .to_string();
+        assert_eq!(
+            run(&["serve", id, "--detach", "--offline", "--port", &port])["ok"],
+            true
+        );
+        let pid = run(&["ps"])["data"][0]["pid"].as_u64().unwrap();
+        let pause = model.with_extension("pause");
+        let waiting = model.with_extension("waiting");
+        fs::write(&pause, "").unwrap();
+        assert!(Command::new("kill")
+            .args(["-KILL", &pid.to_string()])
+            .status()
+            .unwrap()
+            .success());
+        let mut retry = grad(&home)
+            .env("GRAD_LLAMA_SERVER", &worker)
+            .args(["infer", id, "test", "--local", "--offline"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !waiting.exists() {
+            assert!(Instant::now() < deadline, "recovery did not start");
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(run(&["stop", target])["ok"], true);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while retry.try_wait().unwrap().is_none() {
+            assert!(
+                Instant::now() < deadline,
+                "stop left the replacement loading"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!retry.wait().unwrap().success());
+        assert_eq!(run(&["ps"])["data"], serde_json::json!([]));
+        fs::remove_file(pause).unwrap();
+        fs::remove_file(waiting).unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn serve_cannot_change_weights_under_a_live_agent_after_worker_exit() {
+    use std::{
+        fs,
+        io::{BufRead, BufReader},
+        os::unix::fs::PermissionsExt,
+        process::Stdio,
+    };
+    let home = TempDir::new().unwrap();
+    let worker = fake_worker(&home);
+    let _stop = StopWorkers(&home);
+    let model = home.path().join("session.gguf");
+    fs::write(&model, "first").unwrap();
+    let agent = home.path().join("codex");
+    fs::write(&agent, "#!/bin/sh\necho ready\nread -r _ || exit 0\n").unwrap();
+    fs::set_permissions(&agent, fs::Permissions::from_mode(0o700)).unwrap();
+    let path = std::env::join_paths(
+        std::iter::once(home.path().to_owned())
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let mut launch = grad(&home)
+        .env("PATH", path)
+        .env("GRAD_LLAMA_SERVER", &worker)
+        .args(["launch", "codex", "--local", "--offline", "--model"])
+        .arg(&model)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut output = BufReader::new(launch.stdout.take().unwrap());
+    let mut line = String::new();
+    output.read_line(&mut line).unwrap();
+    assert_eq!(line.trim(), "ready");
+    let run = |args: &[&str]| result(grad(&home).env("GRAD_LLAMA_SERVER", &worker), args);
+    let pid = run(&["ps"])["data"][0]["pid"].as_u64().unwrap();
+    assert!(Command::new("kill")
+        .args(["-KILL", &pid.to_string()])
+        .status()
+        .unwrap()
+        .success());
+    fs::write(&model, "replacement").unwrap();
+    let response = run(&["serve", model.to_str().unwrap(), "--offline", "--detach"]);
+    assert!(launch.wait().unwrap().success());
+    assert_eq!(response["ok"], false, "{response}");
+    assert!(response.to_string().contains("in use"), "{response}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn dead_worker_uses_new_weights_only_on_explicit_load() {
+    let home = TempDir::new().unwrap();
+    let worker = fake_worker(&home);
+    let _stop = StopWorkers(&home);
+    let run = |args: &[&str]| result(grad(&home).env("GRAD_LLAMA_SERVER", &worker), args);
+    let model = home.path().join("revision.gguf");
+    let id = model.to_str().unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+        .to_string();
+    let serve = || {
+        let response = run(&["serve", id, "--detach", "--offline", "--port", &port]);
+        assert_eq!(response["ok"], true, "{response}");
+    };
+    let replace = |value: &str| {
+        let row = run(&["ps"])["data"][0].clone();
+        let pid = row["pid"].as_u64().unwrap();
+        assert!(Command::new("kill")
+            .args(["-KILL", &pid.to_string()])
+            .status()
+            .unwrap()
+            .success());
+        std::fs::write(&model, value).unwrap();
+    };
+    std::fs::write(&model, "first").unwrap();
+    serve();
+    replace("unloadable");
+    let other_port = if port == "12345" { "12346" } else { "12345" };
+    let wrong_port = run(&["serve", id, "--detach", "--offline", "--port", other_port]);
+    assert_eq!(wrong_port["ok"], false);
+    assert!(run(&["ps"])["data"][0]["pid"].is_null());
+    let refused = run(&["serve", id, "--detach", "--offline", "--port", &port]);
+    assert_eq!(refused["ok"], false, "{refused}");
+    assert_eq!(
+        run(&["ps"])["data"][0]["endpoint"],
+        format!("http://127.0.0.1:{port}/v1")
+    );
+    let served = run(&["ps"])["data"][0]["model"].clone();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let generate = || {
+        client
+            .post(format!("http://127.0.0.1:{port}/v1/chat/completions"))
+            .json(
+                &serde_json::json!({"model":served,"messages":[{"role":"user","content":"test"}]}),
+            )
+            .send()
+    };
+    // Hold startup with a different model until both loads and the stale
+    // generation are queued. Neither load owns the old revision.
+    async fn wait_for(condition: impl Fn() -> bool, message: &str) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        while !condition() {
+            assert!(std::time::Instant::now() < deadline, "{message}");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+    let slow = home.path().join("slow.gguf");
+    std::fs::write(&slow, "fixture").unwrap();
+    let waiting = slow.with_extension("waiting");
+    let start_reload = |serve_port: &str| {
+        grad(&home)
+            .env("GRAD_LLAMA_SERVER", &worker)
+            .args(["serve", id, "--detach", "--offline", "--port", serve_port])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap()
+    };
+    for (generation_first, serve_port) in [
+        (false, port.as_str()),
+        (true, port.as_str()),
+        (true, other_port),
+    ] {
+        let weights = if serve_port != port {
+            "refused revision"
+        } else if generation_first {
+            "next revision"
+        } else {
+            "replacement"
+        };
+        if generation_first {
+            replace(weights);
+        } else {
+            std::fs::write(&model, weights).unwrap();
+        }
+        let mut cold = grad(&home)
+            .env("GRAD_LLAMA_SERVER", &worker)
+            .arg("infer")
+            .arg(&slow)
+            .args(["test", "--local", "--offline"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        wait_for(|| waiting.exists(), "cold start never began").await;
+        let busy = || run(&["ps"])["data"][0]["busy"] == true;
+        let loads = || run(&["ps"])["data"][0]["pending_loads"] == 2;
+        let (queued, (mut reload, mut matching)) = tokio::join!(
+            async {
+                if !generation_first {
+                    wait_for(loads, "reloads did not queue").await;
+                }
+                generate().await.unwrap()
+            },
+            async {
+                if generation_first {
+                    wait_for(busy, "generation did not queue").await;
+                }
+                let reloads = (start_reload(serve_port), start_reload(serve_port));
+                wait_for(|| busy() && loads(), "requests did not queue").await;
+                std::fs::remove_file(&waiting).unwrap();
+                reloads
+            }
+        );
+        assert!(cold.wait().unwrap().success());
+        assert_eq!(run(&["stop", slow.to_str().unwrap()])["ok"], true);
+        let valid_port = serve_port == port;
+        assert_eq!(reload.wait().unwrap().success(), valid_port);
+        assert_eq!(matching.wait().unwrap().success(), valid_port);
+        assert_eq!(queued.status(), 503);
+        if !valid_port {
+            // Neither waiting load can repair the failed registration.
+            wait_for(
+                || run(&["ps"])["data"] == serde_json::json!([]),
+                "failed recovery kept its listener",
+            )
+            .await;
+            serve();
+            continue;
+        }
+        assert_eq!(
+            run(&["infer", id, "test", "--local", "--offline"])["data"]["text"],
+            weights
+        );
+    }
+    replace("changed again");
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let response = generate().await.unwrap();
+    assert_eq!(response.status(), 503);
+    assert!(response.text().await.unwrap().contains("weights changed"));
+    assert_eq!(run(&["ps"])["data"], serde_json::json!([]));
 }

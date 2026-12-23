@@ -27,6 +27,34 @@ struct Pending {
     serving: bool,
 }
 
+impl Pending {
+    fn new(spec: &Spec, revision: &Revision, serving: bool) -> Arc<Self> {
+        Arc::new(Self {
+            id: spec.model.clone(),
+            reserved: revision.reservation(spec.context),
+            serving,
+            settings: plan::Settings {
+                context: spec.context,
+                quant: spec.quant.clone(),
+                estimated_bytes: memory::estimate(revision.bytes, spec.context),
+                in_use: true,
+            },
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Recovery<'a> {
+    Generate {
+        public: bool,
+    },
+    Load {
+        spec: &'a Spec,
+        env: &'a BTreeMap<String, String>,
+        access: Access,
+    },
+}
+
 #[derive(Default)]
 struct Manager {
     startup: Arc<Mutex<()>>,
@@ -43,6 +71,14 @@ impl Manager {
             .map(Worker::reserved)
             .fold(pending_bytes, u64::saturating_add);
         memory::available_memory(reserved)
+    }
+
+    fn evict(&mut self, id: &str) {
+        if self.workers.get_mut(id).is_some_and(Worker::defer_eviction) {
+            return;
+        }
+        self.workers.remove(id);
+        self.close_unused();
     }
 
     fn close_unused(&mut self) {
@@ -69,15 +105,143 @@ impl Manager {
                     .map(|(port, _)| format!("http://127.0.0.1:{port}/v1"));
                 json!({
                     "model":w.spec.model, "quantization":w.spec.quant, "context":w.spec.context,
-                    "pid":w.pid(), "endpoint":endpoint, "busy":w.active()
+                    "pid":w.pid(), "endpoint":endpoint, "busy":w.busy(),
+                    "pending_loads":w.pending_loads()
                 })
             })
             .collect();
         json!(rows)
     }
 
-    async fn apply(state: Shared, op: Control) -> CliResult<Value> {
+    // A worker can exit between sweeps. Restart on demand, retaining the
+    // listener and owners. Never replay a generation that already started.
+    async fn ready<'a>(
+        state: &'a Shared,
+        id: &str,
+        request: Recovery<'_>,
+    ) -> CliResult<tokio::sync::MutexGuard<'a, Manager>> {
         let mut m = state.lock().await;
+        let public = matches!(request, Recovery::Generate { public: true });
+        let Some(worker) = m.workers.get_mut(id) else {
+            return Ok(m);
+        };
+        if (public && !worker.public()) || !worker.exited() {
+            return Ok(m);
+        }
+        // A waiting load rechecks the port, spec and weights in load().
+        // A generation must never follow a change of weights or settings.
+        let mut lifetime = match request {
+            Recovery::Load { .. } => worker.registration.subscribe(),
+            Recovery::Generate { .. } => worker.generation.subscribe(),
+        };
+        let startup = m.startup.clone();
+        drop(m);
+        let stopped = || err("Model stopped or replaced during recovery");
+        let _guard = tokio::select! {
+            _ = lifetime.changed() => return Err(stopped()),
+            guard = startup.lock() => guard,
+        };
+        let mut m = state.lock().await;
+        lifetime.has_changed().map_err(|_| stopped())?;
+        // Never replace a served model on a port the caller didn't select.
+        if let Recovery::Load { access, .. } = request {
+            if m.public.is_some() {
+                m.reserve_port(access)?;
+            }
+        }
+        let old = m.workers.get_mut(id).ok_or_else(stopped)?;
+        if !old.exited() || (public && !old.public()) {
+            return Ok(m);
+        }
+        // A generation may only revive the exact model. A new serve can
+        // explicitly replace a dead worker without rebinding its live port.
+        let serving = old.public()
+            || matches!(
+                request,
+                Recovery::Load {
+                    access: Access::Serve { .. },
+                    ..
+                }
+            );
+        let (spec, env, allow_change) = match request {
+            Recovery::Generate { .. } => (&old.spec, &old.worker_env, false),
+            Recovery::Load { spec, env, access } => {
+                let allow_change =
+                    !old.has_clients() && (!old.public() || matches!(access, Access::Serve { .. }));
+                (spec, env, allow_change)
+            }
+        };
+        let revision = match Revision::read(&spec.path) {
+            Ok(revision) => revision,
+            Err(error) if matches!(request, Recovery::Load { .. }) => return Err(error),
+            Err(_) => {
+                m.evict(id);
+                return Err(err("Model weights are unavailable. Serve the model again."));
+            }
+        };
+        let replacing = !old.matches(spec, &revision);
+        if !allow_change && replacing {
+            if !matches!(request, Recovery::Generate { .. }) {
+                return Err(err("Model is in use with different weights or settings. Finish active sessions or stop it before reloading."));
+            }
+            m.evict(id);
+            return Err(err("Model weights changed. Serve the model again."));
+        }
+        let (spec, env) = (spec.clone(), env.clone());
+        let pending = Pending::new(&spec, &revision, serving);
+        // Memory pressure can clear before the next request. Keep the endpoint
+        // and its owners registered while the exited worker reserves no RAM.
+        memory::check(pending.settings.estimated_bytes, m.available(0))?;
+        m.pending = Arc::downgrade(&pending);
+        drop(m);
+        let result = tokio::select! {
+            _ = lifetime.changed() => return Err(stopped()),
+            result = Worker::spawn(spec, revision, env) => result,
+        };
+        let mut m = state.lock().await;
+        drop(lifetime);
+        let mut worker = match result {
+            Ok(worker) => worker,
+            // A refused replacement must not revoke the previous owners.
+            Err(error) if replacing => return Err(error),
+            Err(error) => {
+                m.evict(id);
+                return Err(match request {
+                    Recovery::Generate { .. } => {
+                        err("Model restart failed. Serve the model again.")
+                    }
+                    Recovery::Load { .. } => error,
+                });
+            }
+        };
+        let old = m.workers.get_mut(id).ok_or_else(stopped)?;
+        worker.inherit_owners(old);
+        *old = worker;
+        Ok(m)
+    }
+
+    async fn apply(state: Shared, op: Control) -> CliResult<Value> {
+        // Keep the guard through handoff so stop cannot slip between
+        // recovery and subscribing to cancellation for an ordinary load.
+        let mut m = match &op {
+            Control::Load {
+                spec,
+                worker_env,
+                access,
+            } => {
+                Self::ready(
+                    &state,
+                    &spec.model,
+                    Recovery::Load {
+                        spec,
+                        env: worker_env,
+                        access: *access,
+                    },
+                )
+                .await?
+            }
+            _ => state.lock().await,
+        };
         match op {
             Control::Plan => {
                 let mut loaded: BTreeMap<_, _> = m
@@ -145,28 +309,18 @@ impl Manager {
         drop(m);
         let _guard = startup.lock().await;
         let cancelled = || err("Model startup cancelled by grad stop --all");
+        let mut m = state.lock().await;
         if cancellation.has_changed().unwrap_or(true) {
             return Err(cancelled());
         }
-        let mut m = state.lock().await;
         // Another request may have satisfied this load while we queued.
         let revision = Revision::read(&spec.path)?;
         if m.reusable(&spec, &revision)? {
             return m.attach(state, &id, access, None);
         }
         let socket = m.reserve_port(access)?;
-        let required = memory::estimate(revision.bytes, spec.context);
-        let pending = Arc::new(Pending {
-            id: id.clone(),
-            reserved: revision.reservation(spec.context),
-            serving: matches!(access, Access::Serve { .. }),
-            settings: plan::Settings {
-                context: spec.context,
-                quant: spec.quant.clone(),
-                estimated_bytes: required,
-                in_use: true,
-            },
-        });
+        let pending = Pending::new(&spec, &revision, matches!(access, Access::Serve { .. }));
+        let required = pending.settings.estimated_bytes;
         m.pending = Arc::downgrade(&pending);
         let previous = m.workers.remove(&id);
         drop(m);
@@ -208,7 +362,7 @@ impl Manager {
         if w.matches(spec, revision) {
             return Ok(true);
         }
-        if w.in_use() {
+        if w.pinned() {
             let id = &spec.model;
             return Err(err(format!(
                 "{id} is in use with different weights or settings (current context {}, requested {}). Stop it with grad stop {id} before reloading.",

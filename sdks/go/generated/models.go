@@ -857,6 +857,12 @@ type DatasetRecordsPage struct {
 	NextCursor *string `json:"next_cursor"`
 }
 
+// DatasetSnapshot is generated from the OpenAPI schema.
+type DatasetSnapshot struct {
+	ID      string `json:"id"`
+	Version int    `json:"version"`
+}
+
 // DatasetVersionSummary is generated from the OpenAPI schema.
 type DatasetVersionSummary struct {
 	Version   int                        `json:"version"`
@@ -3516,8 +3522,9 @@ const (
 type PlanRunRequest struct {
 	// Project Workspace project slug. Required when several projects exist.
 	Project *string `json:"project,omitempty"`
-	// Dataset Dataset to train on. The run pins its current version.
-	Dataset string `json:"dataset"`
+	// Dataset Dataset to train on. Defaults to its current version.
+	Dataset         string           `json:"dataset"`
+	DatasetSnapshot *DatasetSnapshot `json:"dataset_snapshot,omitempty"`
 	// Name Run name; the artifact it produces is released as `name@version`.
 	Name   string     `json:"name"`
 	Recipe RecipeSpec `json:"recipe"`

@@ -137,6 +137,40 @@ pub(super) fn check_managed_adapter(adapter: &Value) -> Result<()> {
     Ok(())
 }
 
+/// A slug alone is mutable. Check the immutable identity before using a saved version.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DatasetSnapshot {
+    id: String,
+    pub version: u64,
+}
+
+impl DatasetSnapshot {
+    pub fn take(request: &mut Value) -> Result<Option<Self>> {
+        let Some(pin) = request
+            .as_object_mut()
+            .and_then(|r| r.remove("dataset_snapshot"))
+        else {
+            return Ok(None);
+        };
+        let pin: Self = serde_json::from_value(pin)
+            .map_err(|_| Problem::invalid("Expected dataset_snapshot with id and version."))?;
+        if pin.id.is_empty() || pin.version == 0 {
+            return Err(Problem::invalid(
+                "A dataset snapshot needs an ID and a positive version.",
+            ));
+        }
+        Ok(Some(pin))
+    }
+
+    pub fn check_id(&self, id: &str) -> Result<()> {
+        if self.id != id {
+            return Err(Problem::invalid("The saved dataset snapshot is unavailable in this workspace. Specify --dataset to intentionally select new data."));
+        }
+        Ok(())
+    }
+}
+
 // Plan outside the HTTP reactor. Creation must pin this exact dataset version,
 // even when another upload finishes while the CPU-bound planner is running.
 async fn resolve(
@@ -146,6 +180,7 @@ async fn resolve(
     legacy: Option<(u64, String)>,
 ) -> Result<(DatasetRecords, Value, Option<Labeling>)> {
     check_managed_adapter(&request["recipe"]["adapter"])?;
+    let pin = DatasetSnapshot::take(&mut request)?;
     let name = request["dataset"]
         .as_str()
         .ok_or_else(|| Problem::invalid("A dataset name is required."))?;
@@ -161,9 +196,24 @@ async fn resolve(
     };
     let dataset = state
         .store
-        .dataset_records(ws, name, legacy.as_ref().map(|(version, _)| *version))
+        .dataset_records(
+            ws,
+            name,
+            legacy
+                .as_ref()
+                .map(|(version, _)| *version)
+                .or_else(|| pin.as_ref().map(|p| p.version)),
+        )
         .await?
         .ok_or_else(|| Problem::missing("dataset", "dataset_not_found", name))?;
+    if let Some(pin) = pin {
+        pin.check_id(&dataset.id)?;
+        if pin.version != dataset.version {
+            return Err(Problem::invalid(
+                "The saved dataset version is unavailable.",
+            ));
+        }
+    }
     // Project selection is metadata, outside the executable recipe.
     if let Some(fields) = request.as_object_mut() {
         fields.remove("project");

@@ -41,7 +41,7 @@ mod page;
 mod projects;
 mod runs;
 
-pub use datasets::DatasetRecords;
+pub use datasets::{encode_export, DatasetRecords};
 use deadpool_postgres::{tokio_postgres, Client, Pool};
 pub use jobs::Claim;
 pub use page::RunQuery;
@@ -94,6 +94,8 @@ pub enum StoreError {
     Unsupported,
     #[error("local blob storage unavailable or corrupt")]
     Storage,
+    #[error("missing or corrupt dataset part")]
+    InvalidPart,
     #[error("unexpected Grad database record")]
     InvalidRecord,
 }

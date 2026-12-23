@@ -17,6 +17,7 @@ impl Drop for Owner {
 }
 
 pub struct Control {
+    root: std::path::PathBuf,
     socket: UnixListener,
     _directory: tempfile::TempDir,
     _owner: Owner,
@@ -42,11 +43,13 @@ impl Control {
             "port": env::var("PORT").ok().and_then(|s| s.parse::<u16>().ok()).unwrap_or(8787),
             "device": env::var("GRAD_TRAINER_DEVICE").unwrap_or_else(|_| "auto".into()),
             "socket": path,
+            "guarded_stop":true,
         });
         let file = tempfile::NamedTempFile::new_in(root)?;
         serde_json::to_writer(&file, &state)?;
         file.persist(root.join("server.json"))?;
         Ok(Self {
+            root: root.into(),
             socket,
             _directory: directory,
             _owner: owner,
@@ -63,9 +66,22 @@ impl Control {
                 if matches!(
                     tokio::time::timeout(Duration::from_secs(1), peer.read_exact(&mut bytes)).await,
                     Ok(Ok(_))
-                ) && &bytes == b"shutdown"
-                {
-                    break;
+                ) {
+                    if &bytes == b"shutdown" {
+                        break;
+                    }
+                    if &bytes == b"stopidle" && peer.writable().await.is_ok() {
+                        // This future and the queue run in the same select. Once
+                        // idle, do not yield to another claim before shutting down.
+                        let reply = match grad_server::workspace::has_pending_training(&self.root) {
+                            Ok(false) => 0,
+                            Ok(true) => 1,
+                            Err(_) => 2,
+                        };
+                        if matches!(peer.try_write(&[reply]), Ok(1)) && reply == 0 {
+                            break;
+                        }
+                    }
                 }
             }
         };
