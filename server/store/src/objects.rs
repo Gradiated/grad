@@ -1,3 +1,12 @@
+/// Writes a line to stderr, ignoring a failed write: a log can't fail the
+/// call it describes, as `eprintln!`, which panics then, could.
+macro_rules! report {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr().lock(), $($arg)*);
+    }};
+}
+
 mod transfers;
 mod upload;
 pub use upload::SignedUpload;
@@ -600,6 +609,38 @@ fn began(e: &object_store::Error) -> Option<Instant> {
     None
 }
 
+/// A store error's message without the store's response body, which can echo
+/// what the request carried. object_store ends a failed request's message
+/// with the body (client/retry.rs, `RequestError`); its S3 error code is
+/// kept.
+fn without_body(message: &str) -> String {
+    const STATUS: &str = "Server returned non-2xx status code: ";
+    const RESPONSE: &str = "Server returned error response";
+    let cut = if let Some(at) = message.find(STATUS) {
+        let status = &message[at + STATUS.len()..];
+        at + STATUS.len() + status.find(':').unwrap_or(status.len())
+    } else if let Some(at) = message.find(RESPONSE) {
+        at + RESPONSE.len()
+    } else {
+        return message.to_owned();
+    };
+    let kept = &message[..cut];
+    match error_code(&message[cut..]) {
+        Some(code) => format!("{kept} ({code})"),
+        None => kept.to_owned(),
+    }
+}
+
+/// The S3 error code in a response body, if it has a plain one.
+fn error_code(body: &str) -> Option<&str> {
+    let start = body.find("<Code>")? + "<Code>".len();
+    let code = &body[start..];
+    let code = &code[..code.find("</Code>")?];
+    let plain = (1..=64).contains(&code.len())
+        && code.chars().all(|c| c.is_ascii_alphanumeric() || c == '.');
+    plain.then_some(code)
+}
+
 /// Whether the store client's request timeout ended a request.
 fn timed_out(e: &object_store::Error) -> bool {
     use object_store::client::{HttpError, HttpErrorKind};
@@ -1052,7 +1093,10 @@ impl Objects {
         // The caller gets a bare error, so its cause is logged.
         let key = path.to_string();
         let failed = |error: &dyn std::fmt::Display| {
-            eprintln!("Multipart PUT {key} failed: {error}");
+            report!(
+                "Multipart PUT {key} failed: {}",
+                without_body(&error.to_string())
+            );
             StoreError::Storage
         };
         let mut writer =
@@ -1063,7 +1107,7 @@ impl Objects {
             let read = reader.read(&mut buf).await;
             let count = read.map_err(|e| {
                 let path = file.display();
-                eprintln!("Multipart PUT {key}: reading {path} failed: {e}");
+                report!("Multipart PUT {key}: reading {path} failed: {e}");
                 read_failed(written, e)
             })?;
             if count == 0 {
@@ -1151,7 +1195,7 @@ impl Objects {
                     // Older S3-compatible backends without flexible checksum support
                     // return 501 Not Implemented; AWS S3 always supports SHA256.
                     if status == reqwest::StatusCode::NOT_IMPLEMENTED {
-                        eprintln!(
+                        report!(
                             "S3 PUT {key} returned 501 Not Implemented; falling back to multipart upload."
                         );
                         let fallback = self.put_file_multipart(path, file).await;
@@ -1173,7 +1217,7 @@ impl Objects {
                     };
                     if let Some(why) = why {
                         let path = file.display();
-                        eprintln!("S3 PUT {key}: {path} {why} ({status})");
+                        report!("S3 PUT {key}: {path} {why} ({status})");
                         return Err(blame(true, store_failed, reached));
                     }
                     // An answer about the body can be the file's failure, and
@@ -1184,9 +1228,8 @@ impl Objects {
                             continue;
                         }
                         let path = file.display();
-                        eprintln!(
-                            "S3 PUT {key}: reading {path} failed: {cause} ({status}: {body})"
-                        );
+                        let code = error_code(&body).unwrap_or("no error code");
+                        report!("S3 PUT {key}: reading {path} failed: {cause} ({status}: {code})");
                         return Err(blame(true, store_failed, reached));
                     }
                     store_failed = true;
@@ -1198,7 +1241,8 @@ impl Objects {
                     if retryable && !last {
                         continue;
                     }
-                    eprintln!("S3 PUT {key} failed ({status}): {body}");
+                    let code = error_code(&body).unwrap_or("no error code");
+                    report!("S3 PUT {key} failed ({status}): {code}");
                     return Err(StoreError::Storage.into());
                 }
                 Ok(Err(error)) => {
@@ -1213,9 +1257,9 @@ impl Objects {
                     let error = error.without_url();
                     if let Some(cause) = &cause {
                         let path = file.display();
-                        eprintln!("S3 PUT {key}: reading {path} failed: {cause} ({error})");
+                        report!("S3 PUT {key}: reading {path} failed: {cause} ({error})");
                     } else {
-                        eprintln!("S3 PUT {key} failed: {error}");
+                        report!("S3 PUT {key} failed: {error}");
                     }
                     return Err(blame(cause.is_some(), store_failed, reached));
                 }
@@ -1233,7 +1277,7 @@ impl Objects {
                     } else {
                         String::new()
                     };
-                    eprintln!(
+                    report!(
                         "S3 PUT {key} timed out after {}s{waited}",
                         attempt_timeout.as_secs()
                     );
@@ -2179,6 +2223,30 @@ mod tests {
         assert_eq!(kind(&failed(5 << 20)), "local");
         assert_eq!(kind(&failed(MULTIPART_AFTER - 1)), "local");
         assert_eq!(kind(&failed(MULTIPART_AFTER)), "reached");
+    }
+
+    #[test]
+    fn a_logged_store_error_keeps_its_code_not_its_body() {
+        let failed = "Object at location a not found: Error performing PUT http://s3/grad/a \
+            in 1ms - Server returned non-2xx status code: 404 Not Found: \
+            <Error><Code>NoSuchBucket</Code><Token-0>secret</Token-0></Error>";
+        let logged = without_body(failed);
+        assert!(
+            logged.ends_with("status code: 404 Not Found (NoSuchBucket)"),
+            "{logged}"
+        );
+        assert!(!logged.contains("secret"));
+        let refused = "Error performing POST http://s3/grad/a in 1ms - \
+            Server returned error response: <Error><Code>InternalError</Code>secret</Error>";
+        let logged = without_body(refused);
+        assert!(logged.ends_with("error response (InternalError)") && !logged.contains("secret"));
+        // A message with no body is kept whole; a code that isn't plain isn't.
+        assert_eq!(without_body("connection reset"), "connection reset");
+        assert_eq!(error_code("<Code>secret token</Code>"), None);
+        assert_eq!(
+            error_code("<Code>AccessDenied</Code>"),
+            Some("AccessDenied")
+        );
     }
 
     #[tokio::test]
