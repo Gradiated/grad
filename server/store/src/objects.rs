@@ -1137,11 +1137,12 @@ impl Objects {
             match send {
                 Ok(Ok(resp)) if resp.status().is_success() => return Ok(()),
                 Ok(Ok(resp)) => {
-                    let (status, answered) = (resp.status(), Instant::now());
-                    // What the file had done when the store answered, before
-                    // its error body arrives.
-                    let seen = noted(&source).clone();
-                    let body = read_error_body(resp).await;
+                    let Refusal {
+                        status,
+                        at: answered,
+                        seen,
+                        body,
+                    } = refusal(resp, &source).await;
                     // Older S3-compatible backends without flexible checksum support
                     // return 501 Not Implemented; AWS S3 always supports SHA256.
                     if status == reqwest::StatusCode::NOT_IMPLEMENTED {
@@ -1476,6 +1477,30 @@ impl<S: Stream<Item = std::io::Result<bytes::Bytes>> + Unpin> Stream for Source<
 }
 
 const S3_SINGLE_PUT_MAX_BYTES: u64 = 5 * 1024 * 1024 * 1024;
+
+/// The store's refusal of an upload attempt: its status, when it came, what
+/// the file had done by then, and its error body.
+struct Refusal {
+    status: reqwest::StatusCode,
+    at: Instant,
+    seen: SourceState,
+    body: String,
+}
+
+/// Reads a refusal, copying the file's state before the error body: the
+/// file's read can finish while the body arrives, and the verdict on a
+/// stall is about when the store answered.
+async fn refusal(resp: reqwest::Response, source: &std::sync::Mutex<SourceState>) -> Refusal {
+    let (status, at) = (resp.status(), Instant::now());
+    let seen = noted(source).clone();
+    let body = read_error_body(resp).await;
+    Refusal {
+        status,
+        at,
+        seen,
+        body,
+    }
+}
 
 async fn read_error_body(mut resp: reqwest::Response) -> String {
     let mut out = Vec::new();
@@ -2249,8 +2274,8 @@ mod tests {
             ..SourceState::default()
         };
         assert!(answered(&held, bad, timeout).is_none());
-        // The verdict is the file's state when the store answered: a read
-        // that finishes while the error body arrives doesn't undo a stall.
+        // The verdict needs the file's state from when the store answered,
+        // which `refusal` keeps: the same read, finished, is no stall.
         let mut later = stalled.clone();
         (later.reading, later.gave) = (None, Some(now));
         assert!(answered(&later, bad, timeout).is_none());
@@ -2281,6 +2306,32 @@ mod tests {
         let state = short.state();
         assert_eq!(short.collect::<Vec<_>>().await.len(), 1);
         assert!(noted(&state).local_failure(5).is_some());
+    }
+
+    #[tokio::test]
+    async fn a_refusal_keeps_the_file_s_state_from_when_the_store_answered() {
+        use std::time::Duration;
+        let stalled = SourceState {
+            reading: Some(Instant::now() - Duration::from_secs(25)),
+            ..SourceState::default()
+        };
+        let source = Arc::new(std::sync::Mutex::new(stalled));
+        // The file's read finishes while the error body arrives.
+        let finishes = source.clone();
+        let body = futures_util::stream::once(async move {
+            let mut state = noted(&finishes);
+            (state.reading, state.gave) = (None, Some(Instant::now()));
+            drop(state);
+            Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"<Code>RequestTimeout</Code>"))
+        });
+        let resp = http::Response::builder()
+            .status(400)
+            .body(reqwest::Body::wrap_stream(body))
+            .unwrap();
+        let refused = refusal(reqwest::Response::from(resp), &source).await;
+        assert!(refused.seen.reading.is_some());
+        assert!(noted(&source).reading.is_none());
+        assert_eq!(refused.body, "<Code>RequestTimeout</Code>");
     }
 
     fn kind(result: &Result<(), Failure>) -> &'static str {
