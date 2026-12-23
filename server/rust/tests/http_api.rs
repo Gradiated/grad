@@ -451,9 +451,15 @@ async fn legacy_filter_retries(api: &Api, store: &Store, db: &tokio_postgres::Cl
     let empty = json!({"name":"empty-view","ids":[]});
     assert_eq!(api.post(path, &empty, 200).await["id"], "ds_empty");
 
+    let view = json!({"source":"source","version":1,"filter":{}});
+    // A user-supplied metadata copy is not evidence that the rows match.
+    let copied = json!({"records":[{"prompt":"unrelated","completion":"row"}],
+                        "metadata":{"view":view}});
+    api.post("/v1/datasets/copied/records", &copied, 200).await;
+    api.post(path, &json!({"name":"copied"}), 409).await;
+
     // A legacy job could fail after reserving the name, or finish before
     // its output became readable. Only replay the published result.
-    let view = json!({"source":"source","version":1,"filter":{}});
     let (_, pending) = store.save_view(ws, "async-view", &view, &[]).await.unwrap();
     let id = pending["id"].as_str().unwrap();
     let request = json!({"name":"async-view"});

@@ -355,13 +355,13 @@ impl Store {
                     let bytes = if local {
                         let path = self.object_path(
                             ws,
-                            digest.as_deref().ok_or(StoreError::InvalidRecord)?,
+                            digest.as_deref().ok_or(StoreError::InvalidPart)?,
                             &key,
                             "jsonl.gz",
                         )?;
                         tokio::fs::read(path).await.map_err(|error| {
                             if error.kind() == std::io::ErrorKind::NotFound {
-                                StoreError::InvalidRecord
+                                StoreError::InvalidPart
                             } else {
                                 StoreError::Storage
                             }
@@ -373,17 +373,17 @@ impl Store {
                     flate2::read::MultiGzDecoder::new(bytes.as_slice())
                         .take(limit as u64 + 1)
                         .read_to_end(&mut raw)
-                        .map_err(|_| StoreError::InvalidRecord)?;
+                        .map_err(|_| StoreError::InvalidPart)?;
                     budget = Some(
                         limit
                             .checked_sub(raw.len())
                             .ok_or(StoreError::PreviewTooLarge)?,
                     );
                     if local && Some(hash(&raw)) != digest {
-                        return Err(StoreError::InvalidRecord);
+                        return Err(StoreError::InvalidPart);
                     }
                     for item in serde_json::Deserializer::from_slice(&raw).into_iter::<Value>() {
-                        records.push(item.map_err(|_| StoreError::InvalidRecord)?);
+                        records.push(item.map_err(|_| StoreError::InvalidPart)?);
                     }
                 }
                 "jsonl" if key.ends_with(".jsonl.gz") && !key.contains('/') => {
@@ -671,8 +671,9 @@ fn same_view_rows(saved: &[Value], expected: &[Value]) -> bool {
         let mut row = row.clone();
         if let Some(scores) = row.get_mut("scores").and_then(Value::as_object_mut) {
             for score in scores.values_mut() {
-                if let Some(value) = score.as_f64() {
-                    *score = json!(value);
+                // Never round distinct JSON integers onto the same double.
+                if let Some(value) = score.as_i64().filter(|n| n.unsigned_abs() <= 1 << 53) {
+                    *score = json!(value as f64);
                 }
             }
         }
@@ -690,6 +691,10 @@ fn legacy_score_comparison_preserves_record_identity() {
     let source = [json!({"id":"r","scores":{"value":1}})];
     let parquet = [json!({"id":"r","scores":{"value":1.0}})];
     assert!(same_view_rows(&source, &parquet));
+    assert!(!same_view_rows(
+        &[json!({"scores":{"value":9007199254740992_u64}})],
+        &[json!({"scores":{"value":9007199254740993_u64}})]
+    ));
     assert!(!same_view_rows(
         &source,
         &[json!({"id":"s","scores":{"value":1.0}})]
@@ -764,19 +769,15 @@ impl Store {
         if ready == 0 {
             return Ok((saved["version"] == 0 && records.is_empty()).then_some(saved));
         }
-        // Only a reference that could be a dataset ID can have changed
-        // meaning between the old name lookup and today's ID-first lookup.
-        if !text(view, "source")?.starts_with("ds_") {
-            return Ok(Some(saved));
-        }
-        // Check the original publication, independent of later appends.
+        // A push can copy metadata.view. Verify the original publication
+        // for every synchronous view, independent of later appends.
         // Storage outages must abort the request, not create another view.
         match self.preview_records(ws, id, Some(1)).await {
             Ok(Some(ds)) if ds.id == id && same_view_rows(&ds.records, records) => Ok(Some(saved)),
             Ok(_)
             | Err(
                 StoreError::PreviewTooLarge
-                | StoreError::InvalidRecord
+                | StoreError::InvalidPart
                 | StoreError::Unsupported
                 | StoreError::NotFound,
             ) => Ok(None),

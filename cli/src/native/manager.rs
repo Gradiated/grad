@@ -362,7 +362,7 @@ impl Manager {
         if w.matches(spec, revision) {
             return Ok(true);
         }
-        if w.in_use() {
+        if w.pinned() {
             let id = &spec.model;
             return Err(err(format!(
                 "{id} is in use with different weights or settings (current context {}, requested {}). Stop it with grad stop {id} before reloading.",

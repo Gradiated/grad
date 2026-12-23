@@ -81,7 +81,7 @@ impl Worker {
     /// The last foreground server exits immediately unless a client still owns the worker.
     pub(super) fn release(&mut self, owner: u32) -> bool {
         self.sessions.remove(&owner);
-        self.owners.remove(&owner) && !self.in_use()
+        self.owners.remove(&owner) && !self.pinned() && self.pending_loads() == 0
     }
 
     pub(super) async fn stop(mut self) -> CliResult {
@@ -96,7 +96,7 @@ impl Worker {
             estimated_bytes: self.pid().map_or(0, |_| {
                 memory::estimate(self.revision.bytes, self.spec.context)
             }),
-            in_use: self.in_use(),
+            in_use: self.pinned(),
         }
     }
 
@@ -126,8 +126,10 @@ impl Worker {
     pub(super) fn has_clients(&self) -> bool {
         self.active() || !self.sessions.is_empty()
     }
-    pub(super) fn in_use(&self) -> bool {
-        self.public() || self.busy() || !self.sessions.is_empty() || self.pending_loads() > 0
+    // Only owners and acquired clients pin a revision. Queued work
+    // keeps the registration alive but can be cancelled by replacement.
+    pub(super) fn pinned(&self) -> bool {
+        self.public() || self.has_clients()
     }
 
     // An explicit load can still supply new weights. A successful load
@@ -152,20 +154,23 @@ impl Worker {
     }
 
     pub(super) fn retain(&mut self) -> bool {
-        if self.evict_after_loads {
-            return self.pending_loads() > 0;
-        }
         let alive = |pid: &u32| {
             rustix::process::Pid::from_raw(*pid as i32)
                 .is_some_and(|p| rustix::process::test_kill_process(p).is_ok())
         };
         self.owners.retain(alive);
         self.sessions.retain(alive);
+        if self.evict_after_loads {
+            return self.pending_loads() > 0;
+        }
         if self.has_clients() {
             self.last = Instant::now()
         }
         let exited = self.exited();
-        self.in_use() || (!exited && self.last.elapsed() < Duration::from_secs(300))
+        self.pinned()
+            || self.pending_loads() > 0
+            || self.generation.receiver_count() > 0
+            || (!exited && self.last.elapsed() < Duration::from_secs(300))
     }
     pub(super) async fn spawn(
         spec: Spec,

@@ -94,6 +94,8 @@ pub enum StoreError {
     Unsupported,
     #[error("local blob storage unavailable or corrupt")]
     Storage,
+    #[error("missing or corrupt dataset part")]
+    InvalidPart,
     #[error("unexpected Grad database record")]
     InvalidRecord,
 }
