@@ -230,12 +230,30 @@ impl Drop for Call {
     }
 }
 
+tokio::task_local! {
+    /// Time the call in progress spent on its own diagnostics.
+    static ASIDE: std::cell::Cell<std::time::Duration>;
+}
+
+/// Leaves `work`'s time out of the duration of the call it runs in.
+async fn aside<T>(work: impl Future<Output = T>) -> T {
+    let began = Instant::now();
+    let out = work.await;
+    let _ = ASIDE.try_with(|aside| aside.set(aside.get() + began.elapsed()));
+    out
+}
+
 async fn observe<T>(
     op: &'static str,
     call: impl Future<Output = Result<T, Failure>>,
 ) -> Result<T, StoreError> {
     let mut timer = Call::start(op);
-    let result = call.await;
+    let timed = async {
+        let result = call.await;
+        (result, ASIDE.with(std::cell::Cell::get))
+    };
+    let (result, aside) = ASIDE.scope(Default::default(), timed).await;
+    timer.start += aside;
     timer.finished = true;
     match &result {
         Ok(_) => (),
@@ -1056,7 +1074,7 @@ impl Objects {
                     // matches what was signed, it changed under the upload.
                     if status == reqwest::StatusCode::BAD_REQUEST
                         && BODY_MISMATCH.iter().any(|code| body.contains(code))
-                        && changed(file, size, &digest, attempt_timeout).await
+                        && aside(changed(file, size, &digest, attempt_timeout)).await
                     {
                         let path = file.display();
                         eprintln!("S3 PUT {key}: {path} changed after it was hashed ({status})");
@@ -1859,6 +1877,21 @@ mod tests {
             "{}",
             kind(&result)
         );
+    }
+
+    #[tokio::test]
+    async fn a_call_s_diagnostics_are_left_out_of_its_duration() {
+        use std::time::Duration;
+        let result = observe("test-aside", async {
+            aside(tokio::time::sleep(Duration::from_millis(300))).await;
+            Ok::<_, Failure>(())
+        })
+        .await;
+        assert!(result.is_ok());
+        let ops = crate::metrics::storage_ops();
+        let timed = &ops.durations["test-aside"];
+        assert_eq!(timed.count, 1);
+        assert!(timed.sum < 0.2, "timed {}s", timed.sum);
     }
 
     #[tokio::test]
