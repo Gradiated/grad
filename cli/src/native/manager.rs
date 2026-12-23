@@ -74,6 +74,11 @@ impl Manager {
     }
 
     fn evict(&mut self, id: &str) {
+        // An explicit load waiting behind a failed recovery can still
+        // supply new weights. Only stop should cancel its registration.
+        if self.workers.get(id).is_some_and(|w| w.pending_loads() > 0) {
+            return;
+        }
         self.workers.remove(id);
         self.close_unused();
     }
@@ -102,7 +107,8 @@ impl Manager {
                     .map(|(port, _)| format!("http://127.0.0.1:{port}/v1"));
                 json!({
                     "model":w.spec.model, "quantization":w.spec.quant, "context":w.spec.context,
-                    "pid":w.pid(), "endpoint":endpoint, "busy":w.active()
+                    "pid":w.pid(), "endpoint":endpoint, "busy":w.busy(),
+                    "pending_loads":w.pending_loads()
                 })
             })
             .collect();
@@ -195,6 +201,7 @@ impl Manager {
             result = Worker::spawn(spec, revision, env) => result,
         };
         let mut m = state.lock().await;
+        drop(lifetime);
         let mut worker = match result {
             Ok(worker) => worker,
             // A refused replacement must not revoke the previous owners.

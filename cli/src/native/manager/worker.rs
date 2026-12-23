@@ -102,8 +102,16 @@ impl Worker {
     pub(super) fn public(&self) -> bool {
         self.detached || !self.owners.is_empty()
     }
-    pub(super) fn active(&self) -> bool {
-        Arc::strong_count(&self.handle) > 1 || self.generation.receiver_count() > 0
+    fn active(&self) -> bool {
+        Arc::strong_count(&self.handle) > 1
+    }
+    // A queued generation is visible in ps, but owns no handle yet.
+    // Replacing the revision cancels it instead of blocking the reload.
+    pub(super) fn busy(&self) -> bool {
+        self.active() || self.generation.receiver_count() > 0
+    }
+    pub(super) fn pending_loads(&self) -> usize {
+        self.registration.receiver_count()
     }
     pub(super) fn reserved(&self) -> u64 {
         if self.pid().is_none() {
@@ -145,7 +153,9 @@ impl Worker {
             self.last = Instant::now()
         }
         let exited = self.exited();
-        self.in_use() || (!exited && self.last.elapsed() < Duration::from_secs(300))
+        self.in_use()
+            || self.pending_loads() > 0
+            || (!exited && self.last.elapsed() < Duration::from_secs(300))
     }
     pub(super) async fn spawn(
         spec: Spec,

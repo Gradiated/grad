@@ -440,6 +440,35 @@ async fn legacy_filter_retries(api: &Api, store: &Store, db: &tokio_postgres::Cl
             assert_eq!(api.post(path, body, 200).await["id"], id);
         }
     }
+    // A legacy job could fail after reserving the name, or finish before
+    // its output became readable. Only replay the published result.
+    let view = json!({"source":"source","version":1,"filter":{}});
+    let (_, pending) = store.save_view(ws, "async-view", &view, &[]).await.unwrap();
+    let id = pending["id"].as_str().unwrap();
+    let request = json!({"name":"async-view"});
+    let job = json!({"op":"filter","dataset_id":id,
+        "params":{"source_dataset_id":source["id"],"version":1},"result":{"version":2}});
+    db.execute("INSERT INTO grad_jobs(id,workspace_id,kind,status,max_attempts,payload,created_at,updated_at)
+                VALUES('legacy-filter',$1,'dataset','failed',3,$2,now(),now())", &[&ws,&job]).await.unwrap();
+    api.post(path, &request, 409).await;
+    db.execute(
+        "UPDATE grad_jobs SET status='completed' WHERE id='legacy-filter'",
+        &[],
+    )
+    .await
+    .unwrap();
+    api.post(path, &request, 409).await;
+    api.post("/v1/datasets/async-view/records", &records, 200)
+        .await;
+    assert_eq!(api.post(path, &request, 200).await["id"], id);
+    db.execute(
+        "UPDATE grad_jobs SET status='failed' WHERE id='legacy-filter'",
+        &[],
+    )
+    .await
+    .unwrap();
+    api.post(path, &request, 409).await;
+
     // Once the ID disappears the same URL can resolve to a different dataset by name.
     let alias = source["id"].as_str().unwrap();
     let other = json!({"records":[{"prompt":"other","completion":"different"}]});
@@ -465,6 +494,23 @@ async fn legacy_filter_retries(api: &Api, store: &Store, db: &tokio_postgres::Cl
     let route = format!("/v1/datasets/{alias}/filter");
     let body = json!({"name":"collision"});
     assert_eq!(api.post(&route, &body, 200).await["id"], saved["id"]);
+    api.post("/v1/datasets/collision/records", &other, 200)
+        .await;
+    assert_eq!(api.post(&route, &body, 200).await["id"], saved["id"]);
+    let (_, damaged) = store
+        .save_view(ws, "damaged", &legacy, &reordered)
+        .await
+        .unwrap();
+    let id = damaged["id"].as_str().unwrap();
+    // A missing original part cannot establish identity. The normal name
+    // conflict applies instead of returning an internal storage error.
+    db.execute(
+        "UPDATE grad_dataset_parts SET key=repeat('0',64)||'.jsonl.gz',sha256=repeat('0',64) WHERE dataset_id=$1 AND version=1",
+        &[&id],
+    )
+    .await
+    .unwrap();
+    api.post(&route, &json!({"name":"damaged"}), 409).await;
     assert!(store.delete_dataset(ws, "source").await.unwrap());
     api.post(&route, &body, 409).await;
     api.post("/v1/datasets/source/records", &records, 200).await;

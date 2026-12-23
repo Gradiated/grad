@@ -1009,11 +1009,18 @@ async fn dead_worker_uses_new_weights_only_on_explicit_load() {
             )
             .send()
     };
-    // Hold the replacement in startup while a request queues for the old weights.
-    let pause = model.with_extension("pause");
-    let waiting = model.with_extension("waiting");
-    std::fs::write(&model, "replacement").unwrap();
-    std::fs::write(&pause, "").unwrap();
+    // Hold startup with a different model until both loads and the stale
+    // generation are queued. Neither load owns the old revision.
+    async fn wait_for(condition: impl Fn() -> bool, message: &str) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        while !condition() {
+            assert!(std::time::Instant::now() < deadline, "{message}");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+    let slow = home.path().join("slow.gguf");
+    std::fs::write(&slow, "fixture").unwrap();
+    let waiting = slow.with_extension("waiting");
     let start_reload = || {
         grad(&home)
             .env("GRAD_LLAMA_SERVER", &worker)
@@ -1022,33 +1029,55 @@ async fn dead_worker_uses_new_weights_only_on_explicit_load() {
             .spawn()
             .unwrap()
     };
-    let mut reload = start_reload();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while !waiting.exists() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "replacement did not start"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
-    let mut matching = start_reload();
-    let (queued, ()) = tokio::join!(generate(), async {
-        while run(&["ps"])["data"][0]["busy"] != true {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "generation did not queue"
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    for generation_first in [false, true] {
+        let weights = if generation_first {
+            "next revision"
+        } else {
+            "replacement"
+        };
+        if generation_first {
+            replace(weights);
+        } else {
+            std::fs::write(&model, weights).unwrap();
         }
-        std::fs::remove_file(waiting).unwrap();
-    });
-    assert!(reload.wait().unwrap().success());
-    assert!(matching.wait().unwrap().success());
-    assert_eq!(queued.unwrap().status(), 503);
-    assert_eq!(
-        run(&["infer", id, "test", "--local", "--offline"])["data"]["text"],
-        "replacement"
-    );
+        let mut cold = grad(&home)
+            .env("GRAD_LLAMA_SERVER", &worker)
+            .arg("infer")
+            .arg(&slow)
+            .args(["test", "--local", "--offline"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        wait_for(|| waiting.exists(), "cold start never began").await;
+        let busy = || run(&["ps"])["data"][0]["busy"] == true;
+        let loads = || run(&["ps"])["data"][0]["pending_loads"] == 2;
+        let (queued, (mut reload, mut matching)) = tokio::join!(
+            async {
+                if !generation_first {
+                    wait_for(loads, "reloads did not queue").await;
+                }
+                generate().await.unwrap()
+            },
+            async {
+                if generation_first {
+                    wait_for(busy, "generation did not queue").await;
+                }
+                let reloads = (start_reload(), start_reload());
+                wait_for(|| busy() && loads(), "requests did not queue").await;
+                std::fs::remove_file(&waiting).unwrap();
+                reloads
+            }
+        );
+        assert!(cold.wait().unwrap().success());
+        assert_eq!(run(&["stop", slow.to_str().unwrap()])["ok"], true);
+        assert!(reload.wait().unwrap().success());
+        assert!(matching.wait().unwrap().success());
+        assert_eq!(queued.status(), 503);
+        assert_eq!(
+            run(&["infer", id, "test", "--local", "--offline"])["data"]["text"],
+            weights
+        );
+    }
     replace("changed again");
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     let response = generate().await.unwrap();

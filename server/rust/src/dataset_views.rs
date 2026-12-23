@@ -261,7 +261,7 @@ pub(super) async fn filter(
     let requested = input.name.clone();
     let (target, view, rows) = input.apply(ds, body)?;
     // Hosted views created before source IDs were recorded used a different
-    // generated name. Only reuse them if their original snapshot still exists.
+    // generated name. Check the original publication before reusing one.
     let legacy = json!({"source":name,"version":view["version"],"filter":view["filter"]});
     let prior = requested.unwrap_or_else(|| filter_name(&name, &legacy));
     if let Some(saved) = s

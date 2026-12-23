@@ -669,7 +669,7 @@ impl Store {
         records: &[Value],
     ) -> Result<Option<Value>, StoreError> {
         let sql = format!(
-            "{DATASET} AND workspace_id=$1 AND name=$2 AND metadata->'view'=$4::jsonb
+            "{DATASET} AND workspace_id=$1 AND name=$2 AND ready_version > 0 AND metadata->'view'=$4::jsonb
              AND EXISTS (SELECT 1 FROM grad_datasets src
                          WHERE src.workspace_id=j.workspace_id AND src.id=$3
                          AND src.created_at <= j.created_at)"
@@ -683,19 +683,44 @@ impl Store {
             return Ok(None);
         };
         let saved: Value = row.try_get(0)?;
-        // A legacy filter job may have saved an empty first version and
-        // published its matches later. Its identity does not depend on parts.
-        let reference = text(view, "source")?;
-        if reference == source_id || !reference.starts_with("ds_") {
-            return Ok(Some(saved));
-        }
-        // A name resembling an ID might previously have resolved to a
-        // different dataset by ID. Verify the visible rows before reusing it.
         let id = text(&saved, "id")?;
-        let visible = self.preview_records(ws, id, None).await?;
-        Ok(visible
-            .is_some_and(|ds| ds.id == id && ds.records == records)
-            .then_some(saved))
+        // Asynchronous filters started with a placeholder. The job records
+        // both the resolved source ID and the version that published matches.
+        let job = self
+            .db()
+            .await?
+            .query_opt(
+                r#"SELECT status, payload FROM grad_jobs
+               WHERE workspace_id=$1 AND kind='dataset' AND payload->>'op'='filter'
+                 AND payload->>'dataset_id'=$2
+               ORDER BY created_at DESC, id COLLATE "C" DESC LIMIT 1"#,
+                &[&ws, &id],
+            )
+            .await?;
+        if let Some(job) = job {
+            let payload: Value = job.try_get("payload")?;
+            let ready = saved["ready_version"].as_u64().unwrap_or_default();
+            let published = job.try_get::<_, &str>("status")? == "completed"
+                && payload["params"]["source_dataset_id"] == source_id
+                && payload["params"]["version"] == view["version"]
+                && payload["result"]["version"]
+                    .as_u64()
+                    .is_some_and(|v| v > 0 && v <= ready);
+            return Ok(published.then_some(saved));
+        }
+        // Synchronous filters wrote all matches in version one. Compare that
+        // snapshot even for ID-like routes, which used to resolve by name.
+        match self.preview_records(ws, id, Some(1)).await {
+            Ok(Some(ds)) if ds.id == id && ds.records == records => Ok(Some(saved)),
+            Ok(_)
+            | Err(
+                StoreError::PreviewTooLarge
+                | StoreError::Storage
+                | StoreError::Unsupported
+                | StoreError::NotFound,
+            ) => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
     pub async fn save_view(
