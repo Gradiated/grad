@@ -4,72 +4,81 @@
   "$ref": "#/$defs/DatasetRecord",
   "$defs": {
     "DatasetRecord": {
-      "additionalProperties": false,
+      "type": "object",
       "properties": {
-        "chosen": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "items": {
-                "$ref": "#/$defs/ChatMessage"
-              },
-              "type": "array"
-            }
-          ]
-        },
-        "completion": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "items": {
-                "$ref": "#/$defs/ChatMessage"
-              },
-              "type": "array"
-            }
-          ]
-        },
-        "expected_output": {},
-        "group_id": {
-          "maxLength": 160,
-          "minLength": 1,
-          "type": [
-            "string",
-            "null"
+        "schema": {
+          "type": "string",
+          "enum": [
+            "grad.trajectory/1"
           ]
         },
         "id": {
-          "maxLength": 160,
+          "type": "string",
           "minLength": 1,
-          "type": "string"
+          "maxLength": 160
+        },
+        "session_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "group_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "role": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "enum": [
+            "chosen",
+            "rejected",
+            "anchor",
+            "positive",
+            "negative",
+            "desirable",
+            "undesirable",
+            "rollout",
+            null
+          ]
+        },
+        "source": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 80
+        },
+        "timestamp": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 64
+        },
+        "messages": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ChatMessage"
+          }
+        },
+        "tools": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": {}
+          }
         },
         "input": {
           "$ref": "#/$defs/TrajectoryInput"
-        },
-        "messages": {
-          "items": {
-            "$ref": "#/$defs/ChatMessage"
-          },
-          "type": "array"
-        },
-        "metadata": {
-          "additionalProperties": {},
-          "type": "object"
-        },
-        "metrics": {
-          "additionalProperties": {
-            "type": "number"
-          },
-          "type": "object"
-        },
-        "negatives": {
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
         },
         "output": {
           "anyOf": [
@@ -81,33 +90,44 @@
             }
           ]
         },
-        "positive": {
-          "type": "string"
-        },
         "prompt": {
           "anyOf": [
             {
               "type": "string"
             },
             {
+              "type": "array",
               "items": {
                 "$ref": "#/$defs/ChatMessage"
-              },
-              "type": "array"
+              }
             }
           ]
         },
-        "query": {
-          "type": "string"
+        "completion": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/ChatMessage"
+              }
+            }
+          ]
         },
-        "questions": {
-          "additionalProperties": {},
-          "type": "object"
-        },
-        "raw": {
-          "additionalProperties": {},
-          "description": "Versioned provider objects and mapping provenance. Omitted from record listings and exports unless include_raw is requested.",
-          "type": "object"
+        "chosen": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/ChatMessage"
+              }
+            }
+          ]
         },
         "rejected": {
           "anyOf": [
@@ -115,120 +135,100 @@
               "type": "string"
             },
             {
+              "type": "array",
               "items": {
                 "$ref": "#/$defs/ChatMessage"
-              },
-              "type": "array"
+              }
             }
           ]
         },
-        "role": {
-          "enum": [
-            "chosen",
-            "rejected",
-            "anchor",
-            "positive",
-            "negative",
-            "desirable",
-            "undesirable",
-            "rollout",
-            null
-          ],
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "schema": {
-          "enum": [
-            "grad.trajectory/1"
-          ],
+        "query": {
           "type": "string"
         },
+        "positive": {
+          "type": "string"
+        },
+        "negatives": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "state": {},
+        "questions": {
+          "type": "object",
+          "additionalProperties": {}
+        },
+        "expected_output": {},
         "scores": {
+          "type": "object",
           "additionalProperties": {
             "type": "number"
           },
-          "description": "Named scores, numbers (routers and reward models read them in [0, 1], or rescale them with recipe.score_range). Booleans are stored as 1 and 0.",
-          "type": "object"
+          "description": "Named scores, numbers (routers and reward models read them in [0, 1], or rescale them with recipe.score_range). Booleans are stored as 1 and 0."
         },
-        "session_id": {
-          "maxLength": 160,
-          "minLength": 1,
-          "type": [
-            "string",
-            "null"
-          ]
+        "metrics": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "number"
+          }
         },
-        "source": {
-          "maxLength": 80,
-          "type": [
-            "string",
-            "null"
-          ]
+        "metadata": {
+          "type": "object",
+          "additionalProperties": {}
         },
-        "state": {},
-        "timestamp": {
-          "maxLength": 64,
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "tools": {
-          "items": {
-            "additionalProperties": {},
-            "type": "object"
-          },
-          "type": "array"
+        "raw": {
+          "type": "object",
+          "additionalProperties": {},
+          "description": "Versioned provider objects and mapping provenance. Omitted from record listings and exports unless include_raw is requested."
         }
       },
-      "type": "object"
+      "additionalProperties": false
     },
     "ChatMessage": {
-      "additionalProperties": {},
+      "type": "object",
       "properties": {
+        "role": {
+          "type": "string",
+          "enum": [
+            "system",
+            "user",
+            "assistant",
+            "tool"
+          ]
+        },
         "content": {
           "anyOf": [
             {
               "type": "string"
             },
             {
+              "type": "array",
               "items": {
-                "additionalProperties": {},
-                "type": "object"
-              },
-              "type": "array"
+                "type": "object",
+                "additionalProperties": {}
+              }
             },
             {
               "type": "null"
             }
           ]
         },
-        "name": {
-          "type": "string"
-        },
         "reasoning_content": {
           "type": "string"
         },
-        "role": {
-          "enum": [
-            "system",
-            "user",
-            "assistant",
-            "tool"
-          ],
-          "type": "string"
+        "tool_calls": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": {}
+          }
         },
         "tool_call_id": {
           "type": "string"
         },
-        "tool_calls": {
-          "items": {
-            "additionalProperties": {},
-            "type": "object"
-          },
-          "type": "array"
+        "name": {
+          "type": "string"
         },
         "train": {
           "type": "boolean"
@@ -237,51 +237,51 @@
       "required": [
         "role"
       ],
-      "type": "object"
+      "additionalProperties": {}
     },
     "TrajectoryInput": {
-      "additionalProperties": {},
+      "type": "object",
       "properties": {
-        "features": {
-          "additionalProperties": {},
-          "type": "object"
+        "messages": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ChatMessage"
+          }
+        },
+        "tools": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": {}
+          }
         },
         "media": {
+          "type": "array",
           "items": {
-            "additionalProperties": {},
-            "type": "object"
-          },
-          "type": "array"
+            "type": "object",
+            "additionalProperties": {}
+          }
         },
-        "messages": {
-          "items": {
-            "$ref": "#/$defs/ChatMessage"
-          },
-          "type": "array"
+        "features": {
+          "type": "object",
+          "additionalProperties": {}
         },
-        "payload": {},
-        "tools": {
-          "items": {
-            "additionalProperties": {},
-            "type": "object"
-          },
-          "type": "array"
-        }
+        "payload": {}
       },
-      "type": "object"
+      "additionalProperties": {}
     },
     "TrajectoryOutput": {
-      "additionalProperties": {},
+      "type": "object",
       "properties": {
-        "payload": {},
         "turns": {
+          "type": "array",
           "items": {
             "$ref": "#/$defs/ChatMessage"
-          },
-          "type": "array"
-        }
+          }
+        },
+        "payload": {}
       },
-      "type": "object"
+      "additionalProperties": {}
     }
   }
 }

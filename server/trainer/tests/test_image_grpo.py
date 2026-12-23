@@ -230,7 +230,7 @@ class ImageGRPOTests(TorchCase):
         self.assertEqual(out.eval_report["skipped_media_over_context"], 1)
         self.assertEqual(out.eval_report["truncated"], 1)
         self.assertEqual(out.eval_report["train_examples"], 3)
-        self.assertTrue(any("skipped whole" in w and "(1 training, 0 held-out" in w for w in out.eval_report["warnings"]))
+        self.assertTrue(any("skipped whole" in w and "(1 training)" in w for w in out.eval_report["warnings"]))
 
         prompts = [p for batch, _, _ in spy.samples for p in batch]
         tails = {tuple(p[-6:]) for p in prompts}

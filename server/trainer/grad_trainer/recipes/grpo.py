@@ -700,10 +700,12 @@ class GRPOTask(TorchTask):
             )
         if self.skipped_media_over_context:
             held_out = self.skipped_media_over_context - self._train_media_skips
+            parts = [f"{self._train_media_skips} training"] if self._train_media_skips else []
+            if held_out:
+                parts.append(f"{held_out} held-out, left out of evaluation")
             warnings.append(
                 f"{self.skipped_media_over_context} image prompts did not fit max_seq_len - max_tokens and were "
-                f"skipped whole rather than truncated ({self._train_media_skips} training, {held_out} held-out, "
-                "which are left out of evaluation)."
+                f"skipped whole rather than truncated ({'; '.join(parts)})."
             )
         if self._media_token_groups:
             warnings.append(
