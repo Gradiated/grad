@@ -881,6 +881,7 @@ class TrainerWorker:
         with self._lock:
             return (
                 self._current is state
+                and not state.stop.is_set()
                 and state.phase == "loading_model"
                 and state.last_step_at is None
                 and not state.handed_back
@@ -903,7 +904,10 @@ class TrainerWorker:
         if probe.io_bytes is None:
             return None
         prev, state.setup_probe = state.setup_probe, probe
-        if prev is None or state.setup_active_at is None or probe.moved_since(prev):
+        # A gap of several heartbeats (grad-server was down, renewals failed) says nothing about
+        # the load: start counting again instead of averaging over it.
+        gap = prev is not None and probe.at - prev.at > 3 * self.heartbeat_interval_s
+        if prev is None or gap or state.setup_active_at is None or probe.moved_since(prev):
             state.setup_active_at = probe.at
             return None
         idle = probe.at - state.setup_active_at

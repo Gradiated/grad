@@ -26,6 +26,7 @@ from typing import Any, Iterator
 
 from . import dev_models
 from .errors import ModelUnavailableError
+from .telemetry import note_progress
 
 
 @dataclass(frozen=True)
@@ -226,6 +227,7 @@ def _sync_lock(dest: Path) -> Iterator[None]:
                         f"{SYNC_LOCK_TIMEOUT_S / 60:.0f} min; this attempt is handed back.",
                         transient=True,
                     ) from None
+                note_progress()  # waiting on another worker's download: its own deadline governs it
                 time.sleep(min(1.0, left))
         yield
 

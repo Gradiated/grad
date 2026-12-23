@@ -1463,6 +1463,57 @@ class WorkerProtocolTests(unittest.TestCase):
             self.assertEqual(exits, [])
             self.assertGreater(len(srv.calls("heartbeat")), 3)
 
+    def test_a_cancelled_hung_load_is_never_handed_back_for_a_retry(self) -> None:
+        srv = self.server(
+            jobs=[train_job()],
+            heartbeat_reply=lambda n: (
+                200,
+                {"status": "cancelled", "should_stop": True, "stop_reason": "cancelled", "lease_expires_at": "x"},
+            ),
+        )
+        worker = self.worker(srv, StubRunner(steps=1, checkpoint_at=None, load_sleep=1.0), setup_stall_s=0.2)
+        worker._setup_probe = lambda state: worker_module._SetupProbe(  # type: ignore[method-assign]
+            at=time.monotonic(), cpu_s=0.0, io_bytes=10, storage_bytes=5, ticks=0
+        )
+        exits: list[int] = []
+        worker._exit = exits.append
+        worker.run_once()
+        self.assertEqual(exits, [])
+        self.assertEqual(srv.bodies("complete")[0]["status"], "cancelled")
+
+    def test_a_gap_between_probes_restarts_the_stall_clock(self) -> None:
+        # Heartbeats that failed for a while (grad-server down) leave a gap: not evidence of a stall.
+        srv = self.server()
+        worker = self.worker(srv, setup_stall_s=10, heartbeat_interval_s=1)
+        state = worker_module._JobState(job_id="run_1", attempt=1)
+        state.phase = "loading_model"
+        worker._current = state
+        times = iter([0.0, 1.0, 40.0, *(float(t) for t in range(41, 52))])  # a 39 s gap, then 1 s probes
+        worker._setup_probe = lambda state: worker_module._SetupProbe(  # type: ignore[method-assign]
+            at=next(times), cpu_s=0.0, io_bytes=10, storage_bytes=5, ticks=0
+        )
+        results = [worker._setup_stalled(state) for _ in range(14)]
+        self.assertEqual(results[:13], [None] * 13)  # no stall reported across the gap
+        self.assertEqual(results[13], 11.0)  # idle 11 s counted from the probe after the gap
+
+    def test_waiting_on_a_shared_model_cache_lock_counts_as_progress(self) -> None:
+        # Another worker is downloading the model this one needs; SYNC_LOCK_TIMEOUT_S bounds the wait.
+        from grad_trainer import models, telemetry
+
+        dest = Path(self.tmp.name) / "cache" / "qwen"
+        dest.parent.mkdir(parents=True)
+        holder = open(dest.parent / f".{dest.name}.lock", "a")
+        self.addCleanup(holder.close)
+        import fcntl
+
+        fcntl.flock(holder, fcntl.LOCK_EX)
+        before = telemetry.progress_ticks()
+        with mock.patch.object(models, "SYNC_LOCK_TIMEOUT_S", 1.5):
+            with self.assertRaises(models.ModelUnavailableError):
+                with models._sync_lock(dest):
+                    pass
+        self.assertGreater(telemetry.progress_ticks(), before)
+
     def test_setup_progress_signals(self) -> None:
         probe = worker_module._SetupProbe
         idle = probe(at=0.0, cpu_s=1.0, io_bytes=1_000_000, storage_bytes=500, ticks=4)
