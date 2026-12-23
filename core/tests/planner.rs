@@ -852,6 +852,33 @@ fn grpo_warns_that_oversized_image_prompts_are_skipped_not_truncated() {
 }
 
 #[test]
+fn grpo_plans_the_prompt_the_trainer_samples_including_a_final_tool_result() {
+    let models = json!([{
+        "id":"test/vision","family":"llm","adapters":["lora"],"calibrated_lrs":{"grpo":0.00002},
+        "price_per_million_tokens_usd":0.4,"max_context_tokens":1024,
+        "modalities":["text","image"],"template_revision":"qwen3.5@1"
+    }]);
+    let catalog = grad_core::Catalog::configured(true, Some(&models.to_string())).unwrap();
+    let mut req = request(
+        json!({"kind":"grpo","model":"test/vision","validator":"exact_match","batch_size":1,"max_tokens":16}),
+    );
+    req["split"] = json!({"eval_fraction":0.0});
+    let image = json!({"type":"image_url","image_url":{"url":"data:image/png;base64,ABCD"}});
+    let call = json!({"role":"assistant","content":"","tool_calls":[{"id":"c1","type":"function",
+        "function":{"name":"screenshot","arguments":"{}"}}]});
+    // The tool result carries the image and a long caption: the trainer samples from it.
+    let ends_in_tool = json!({"messages":[{"role":"user","content":"What does it show?"}, call,
+        {"role":"tool","tool_call_id":"c1","content":[image, {"type":"text","text":"x ".repeat(3000)}]}],
+        "expected_output":"42"});
+    let p = catalog.plan(&req, &[ends_in_tool], 1).unwrap();
+    let w = p["warnings"].to_string();
+    assert!(
+        w.contains("1 training image records are estimated to exceed"),
+        "{w}"
+    );
+}
+
+#[test]
 fn decision_tasks_check_label_ranges_schema_conflicts_and_missing_answers() {
     let questions = json!({"rating":{"type":"score","score_range":[1,5]}});
     let req = request(json!({"kind":"decision"}));

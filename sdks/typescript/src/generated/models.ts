@@ -1007,6 +1007,18 @@ export interface EvalReport {
   clipLow?: number | undefined;
   /** Written by: grpo. */
   clipHigh?: number | undefined;
+  /** Image prompts left out at encoding because they exceed the context minus max_tokens (never truncated). Written by: grpo. */
+  skippedMediaOverContext?: number | undefined;
+  /** Training image prompts skipped because the active sampler context shrank below their length. Written by: grpo. */
+  rolloutMediaSkips?: number | undefined;
+  /** Training prompts not sampled because they no longer fit the active sampler. Written by: grpo. */
+  contextSkippedPrompts?: number | undefined;
+  /** Training batches attempted, including batches that made no update. Written by: grpo. */
+  attemptedSteps?: number | undefined;
+  /** Training steps that applied an optimizer update. Written by: grpo. */
+  optimizerUpdates?: number | undefined;
+  /** Rollout groups left out of training because a completion generated an image or audio placeholder token. Written by: grpo. */
+  mediaTokenGroupsSkipped?: number | undefined;
   [key: string]: unknown;
 }
 

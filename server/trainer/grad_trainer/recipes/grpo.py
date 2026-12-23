@@ -162,6 +162,8 @@ def extract_reference_text(rec: dict[str, Any]) -> str | None:
     _, answer = split_answer(own_messages(rec))
     if answer:
         content = answer[-1].get("content")
+        if isinstance(content, list):  # text parts, joined as the planner does
+            content = "".join(p.get("text", "") for p in content if isinstance(p, dict) and isinstance(p.get("text"), str))
         if isinstance(content, str) and content.strip():
             return content
     return None

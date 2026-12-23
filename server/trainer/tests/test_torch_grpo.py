@@ -252,6 +252,11 @@ class ValidatorTests(unittest.TestCase):
 
 
 class GRPOUnitTests(unittest.TestCase):
+    def test_reference_reads_text_parts_of_a_trailing_assistant_turn(self) -> None:
+        rec = {"messages": [{"role": "user", "content": "Q"}, {"role": "assistant", "content": [{"type": "text", "text": "4"}, {"type": "text", "text": "2"}]}]}
+        self.assertEqual(extract_reference_text(rec), "42")
+        self.assertIsNone(extract_reference_text({"messages": [{"role": "user", "content": "Q"}, {"role": "assistant", "content": [{"type": "text", "text": " "}]}]}))
+
     def test_raw_choice_uses_the_answer_after_the_prompt_opened_trace(self) -> None:
         reference = answer_reference("work</think>C")
         for text, expected in (("Answer: C</think>B", False), ("Answer: B</think>C", True)):

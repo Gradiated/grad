@@ -201,12 +201,16 @@ fn grpo_prompt(r: &Value) -> Vec<Value> {
     if let Some(prompt) = r.get("prompt") {
         return messages(prompt, "user");
     }
+    // The trainer samples from everything before the trailing run of assistant turns,
+    // including a final tool result (which may carry images).
     let chat = array(&r["messages"]);
-    chat[..chat
-        .iter()
-        .rposition(|m| m["role"] == "assistant")
-        .unwrap_or(chat.len())]
-        .to_vec()
+    let cut = chat.len()
+        - chat
+            .iter()
+            .rev()
+            .take_while(|m| m["role"] == "assistant")
+            .count();
+    chat[..cut].to_vec()
 }
 
 fn has_reference(r: &Value) -> bool {
