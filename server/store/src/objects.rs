@@ -1724,21 +1724,17 @@ mod tests {
             .with_allow_http(true)
             .with_endpoint(format!("http://{addr}"))
             .with_config(AmazonS3ConfigKey::Client(ClientConfigKey::Timeout), "4s");
-        let retries = |max_retries| {
+        let client = |max_retries, unsigned| {
             let retry = object_store::RetryConfig {
                 max_retries,
                 ..Default::default()
             };
-            Objects::s3(direct(builder.clone().with_retry(retry)), None).unwrap()
+            let builder = builder.clone().with_retry(retry);
+            Objects::s3(direct(builder.with_skip_signature(unsigned)), None).unwrap()
         };
-        let (objects, retrying) = (retries(0), retries(1));
-        // The same store, its requests unsigned.
-        let retry = object_store::RetryConfig {
-            max_retries: 0,
-            ..Default::default()
-        };
-        let unsigned = builder.clone().with_skip_signature(true).with_retry(retry);
-        let unsigned = Objects::s3(direct(unsigned), None).unwrap();
+        // Retrying signs its requests; unsigned doesn't, as with
+        // AWS_SKIP_SIGNATURE.
+        let (objects, retrying, unsigned) = (client(0, false), client(1, false), client(0, true));
         let read = |op, key| {
             let objects = &objects;
             async move { objects.body(op, key).await.unwrap() }
@@ -1754,21 +1750,13 @@ mod tests {
         assert!(waited.next().await.unwrap().is_ok());
         assert!(waited.next().await.unwrap().is_err());
         assert_eq!(outcome("test-timeout-waited"), (1, 0));
-        // The reader was away for most of it: cancelled.
-        let mut away = read("test-timeout-away", "ws/a").await;
+        // The reader was away for most of it: cancelled. Its requests are
+        // unsigned, which are timed too; the retry below signs its own.
+        let mut away = unsigned.body("test-timeout-away", "ws/a").await.unwrap();
         assert!(away.next().await.unwrap().is_ok());
         tokio::time::sleep(Duration::from_millis(2800)).await;
         assert!(away.next().await.unwrap().is_err());
         assert_eq!(outcome("test-timeout-away"), (0, 1));
-        // Unsigned requests are timed too.
-        let mut away = unsigned
-            .body("test-timeout-unsigned", "ws/a")
-            .await
-            .unwrap();
-        assert!(away.next().await.unwrap().is_ok());
-        tokio::time::sleep(Duration::from_millis(2800)).await;
-        assert!(away.next().await.unwrap().is_err());
-        assert_eq!(outcome("test-timeout-unsigned"), (0, 1));
         // The store held most of it, and the deadline passed once the reader
         // had left: the store's failure, though the reader saw it 2 s late.
         let mut slow = read("test-timeout-slow", "ws/slow").await;
@@ -1864,14 +1852,14 @@ mod tests {
     #[tokio::test]
     async fn a_request_made_while_the_reader_waits_times_out_on_the_store() {
         use std::time::Duration;
-        let window = Duration::from_secs(2);
+        let window = Duration::from_secs(1);
         let bytes = futures_util::stream::iter([0, 1])
             .then(|n| async move {
                 if n == 0 {
                     return Ok(bytes::Bytes::from_static(b"x"));
                 }
                 let began = Instant::now();
-                tokio::time::sleep(Duration::from_millis(2300)).await;
+                tokio::time::sleep(Duration::from_millis(1300)).await;
                 let e = object_store::client::HttpError::new(
                     object_store::client::HttpErrorKind::Timeout,
                     std::io::Error::other("timed out"),
@@ -1886,7 +1874,7 @@ mod tests {
         let mut body = Body::new("test-read-requested", bytes, 2, Some(window));
         assert!(body.next().await.unwrap().is_ok());
         // Away for more than half a timeout, but before the request began.
-        tokio::time::sleep(Duration::from_millis(1200)).await;
+        tokio::time::sleep(Duration::from_millis(600)).await;
         assert!(body.next().await.unwrap().is_err());
         let errors = crate::metrics::storage_ops().errors;
         assert_eq!(errors.get("test-read-requested"), Some(&1));
