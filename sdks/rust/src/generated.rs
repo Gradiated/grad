@@ -2734,7 +2734,7 @@ pub struct RenderedDatum {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ResolvedRunConfig {
-    /// Version of the automatic defaults. New SFT plans use `auto@3`, including when the batch size is explicit. Other recipes use `auto@2`. Resumed runs keep their original rule.
+    /// Version of the automatic defaults. New plans with image records use `auto@4` for dimension-aware image estimates. Without images, SFT uses `auto@3` and other recipes use `auto@2`. Resumed runs keep their original rule.
     pub rule_version: String,
     pub dataset: String,
     /// The pinned dataset version.

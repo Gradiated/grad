@@ -167,6 +167,7 @@ enum Template {
 
 pub struct Renderer<'a> {
     template: Template,
+    revision: &'a str,
     pub cpt: f64,
     recipe: &'a Recipe,
     pub train_limit: Option<usize>,
@@ -204,7 +205,7 @@ impl Tokens {
 }
 
 impl<'a> Renderer<'a> {
-    pub fn new(recipe: &'a Recipe, model: &Value) -> Result<Self> {
+    pub fn new(recipe: &'a Recipe, model: &'a Value) -> Result<Self> {
         let template = match model["template_revision"].as_str() {
             Some("inkling2@1") => Template::Inkling,
             Some("qwen3@3") => Template::Qwen(3),
@@ -223,6 +224,7 @@ impl<'a> Renderer<'a> {
         };
         Ok(Self {
             template,
+            revision: model["template_revision"].as_str().unwrap(),
             cpt: model["chars_per_token"].as_f64().unwrap(),
             recipe,
             train_limit: None,
@@ -267,12 +269,21 @@ impl<'a> Renderer<'a> {
     }
 
     fn emit_piece(&self, tokens: &mut Tokens, text: &str, train: bool, parts: &[Value]) {
-        // piece() already counts one token per marker. Only real media expands
-        // in SFT. Retain the old text-based estimate for saved auto@2 plans.
-        let extra = if self.recipe.sft_v3 {
+        // piece() already counts one token per marker. Only structured
+        // media expands, except when replaying the old text-based rule.
+        let extra = if self.recipe.sft_v3 || self.recipe.image_grid {
             parts
                 .iter()
                 .map(|part| match part["type"].as_str() {
+                    Some("image_url") if self.recipe.image_grid => {
+                        // Gemma expands its single marker to BOI, patches and EOI.
+                        let boundaries = if matches!(self.template, Template::Gemma { .. }) {
+                            2
+                        } else {
+                            0
+                        };
+                        crate::ImageEstimate::from_part(part).tokens(self.revision) + boundaries - 1
+                    }
                     Some("image_url") => 511,
                     Some("input_audio") => 255,
                     _ => 0,

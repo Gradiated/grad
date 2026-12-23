@@ -2233,7 +2233,7 @@
     ],
     "expected": {
       "resolved_config": {
-        "rule_version": "auto@3",
+        "rule_version": "auto@4",
         "dataset": "local",
         "dataset_version": 1,
         "name": "trial",
@@ -2248,7 +2248,7 @@
           "train_multimodal_projector": true
         },
         "lr": 0.000175,
-        "lr_source": "auto@3: calibrated for qwen/qwen3.5-2b at batch 128, sqrt batch scaling",
+        "lr_source": "auto@4: calibrated for qwen/qwen3.5-2b at batch 128, sqrt batch scaling",
         "batch_size": 8,
         "epochs": 1,
         "schedule": "linear",
@@ -2285,16 +2285,16 @@
       "usable_records": 1,
       "total_records": 1,
       "estimated_steps": 1,
-      "estimated_tokens": 528,
-      "estimated_cost_usd": 0.000211,
+      "estimated_tokens": 80,
+      "estimated_cost_usd": 0.000032,
       "estimated_duration_s": 22,
       "min_gpu_memory_gb": 16,
       "price_per_million_tokens": 0.4,
-      "trained_token_fraction": 0.0057,
+      "trained_token_fraction": 0.0375,
       "labeling": null,
       "teacher": null,
       "cost_breakdown": {
-        "train_usd": 0.000211,
+        "train_usd": 0.000032,
         "teacher_usd": 0,
         "eval_usd": 0
       },

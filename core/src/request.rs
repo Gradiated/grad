@@ -31,6 +31,8 @@ pub struct Recipe {
     // Chosen by the planner, never by a field in a caller's recipe.
     #[serde(skip)]
     pub sft_v3: bool,
+    #[serde(skip)]
+    pub image_grid: bool,
     pub kind: String,
     pub model: Option<String>,
     pub adapter: Option<Adapter>,

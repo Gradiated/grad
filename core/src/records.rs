@@ -193,6 +193,30 @@ pub(super) fn prompt(record: &Value) -> Vec<Value> {
     prompt
 }
 
+// Match the teacher labeling task in server/rust/src/evals/plan.rs.
+fn labeling_prompt(r: &Value) -> Vec<Value> {
+    let input = array(&r["input"]["messages"]);
+    if !input.is_empty() {
+        return input.to_vec();
+    }
+    if let Some(raw) = r.get("prompt") {
+        return messages(raw, "user");
+    }
+    let chat = array(&r["messages"]);
+    let end = chat
+        .iter()
+        .rposition(|m| m["role"] == "assistant")
+        .unwrap_or(chat.len());
+    // Only the messages form is filtered for a user turn by the teacher.
+    // Explicit nonempty prompts must pass the student's template validation.
+    let prompt = &chat[..end];
+    if prompt.iter().any(|m| m["role"] == "user") {
+        prompt.to_vec()
+    } else {
+        Vec::new()
+    }
+}
+
 fn grpo_prompt(r: &Value) -> Vec<Value> {
     let input = array(&r["input"]["messages"]);
     if !input.is_empty() {
@@ -458,7 +482,14 @@ pub fn measure(
     let limit = recipe
         .max_seq_len
         .unwrap_or_else(|| model["max_context_tokens"].as_u64().unwrap() as usize);
-    render.train_limit = recipe.sft_v3.then_some(limit);
+    let image_distill = recipe.image_grid && recipe.off_policy();
+    let answer_tokens = if image_distill {
+        let (cap, estimate) = crate::distill::answer_lengths(recipe, records, render.cpt);
+        cap.min(estimate)
+    } else {
+        0
+    };
+    render.train_limit = (recipe.sft_v3 || image_distill).then_some(limit);
     let mut counts = Counts::new(limit);
     let mut uncertain = Counts::new(limit);
     let mut empty_answers = 0;
@@ -512,6 +543,36 @@ pub fn measure(
                     continue;
                 } else {
                     Some("record is neither a {prompt, chosen, rejected} pair nor a chosen/rejected trajectory")
+                }
+            }
+            "distill" if image_distill => {
+                let mut chat = labeling_prompt(r);
+                // After labeling, split_answer strips the trailing assistant run.
+                // An empty or assistant-only history leaves no student prompt.
+                if chat.iter().all(|turn| turn["role"] == "assistant") {
+                    Some("record has no user prompt")
+                } else {
+                    // label_records appends the teacher's answer after this history.
+                    // It does not copy the teacher request's tool declarations.
+                    for turn in &mut chat {
+                        if turn["role"] == "assistant" && !turn["train"].is_boolean() {
+                            turn["train"] =
+                                json!(recipe.train_on.as_deref() == Some("all_assistant"));
+                        }
+                    }
+                    let mut tokens = render.chat(&chat, &[])?;
+                    let prefix = tokens.total + 3;
+                    tokens.trained += answer_tokens.min(limit.saturating_sub(prefix));
+                    tokens.total = prefix + answer_tokens;
+                    if tokens.media_cut || tokens.trained == 0 {
+                        uncertain.usable += 1;
+                        uncertain.items += usize::from(!eval);
+                        uncertain.add(tokens, eval);
+                    } else {
+                        counts.items += usize::from(!eval);
+                        counts.add(tokens, eval);
+                    }
+                    None
                 }
             }
             _ => {

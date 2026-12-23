@@ -38,7 +38,13 @@ impl Schedule {
         let kind = r.kind.as_str();
         let items = counts.items;
         let epochs = r.epochs.unwrap_or(1);
-        let rule_version = if r.sft_v3 { "auto@3" } else { "auto@2" };
+        let rule_version = if r.image_grid {
+            "auto@4"
+        } else if r.sft_v3 {
+            "auto@3"
+        } else {
+            "auto@2"
+        };
         let batch = match (r.batch_size, kind) {
             (Some(batch), _) => batch,
             (None, "sft") if r.sft_v3 => {

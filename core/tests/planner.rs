@@ -152,7 +152,7 @@ fn sft_counts_only_trainable_rows_and_replays_the_old_schedule() {
 
 #[test]
 fn saved_rules_must_be_supported_by_the_recipe() {
-    for rule in ["auto@1", "auto@4"] {
+    for rule in ["auto@1", "auto@4", "auto@5"] {
         let req = request(json!({"kind":"sft"}));
         let err = grad_core::plan_with_rule(&req, &[record()], 1, Some(rule)).unwrap_err();
         assert!(err.to_string().contains("Unsupported saved SFT rule"));
@@ -255,7 +255,7 @@ fn sft_distinguishes_empty_answers_from_missing_loss() {
 
 fn vision_catalog(template: &str) -> grad_core::Catalog {
     let models = json!([{
-        "id":"test/vision","family":"llm","adapters":["lora"],"calibrated_lrs":{"sft":0.0007},
+        "id":"test/vision","family":"llm","adapters":["lora"],"calibrated_lrs":{"sft":0.0007,"distill":0.0007},
         "price_per_million_tokens_usd":0.4,"max_context_tokens":1024,
         "modalities":["text","image"],"template_revision":template
     }]);
@@ -1048,4 +1048,235 @@ fn inkling_rejects_unservable_ranks_before_execution() {
         .unwrap_err()
         .to_string()
         .contains("rank at most 32"));
+}
+
+#[test]
+fn qwen_inline_image_grid_drives_preview_and_plan_cost() {
+    // Headers of synthetic 1280x2240 images. JPEG dimensions come after the first probe.
+    let headers = [
+        "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAABQAAAAjACAIAAADnuRfUAAAg",
+        "data:image/webp;base64,UklGRiAUAABXRUJQVlA4IBQUAADwXQKdASoABcAIPm02mUmk",
+        "data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/2wBDAQkJCQwLDBgNDRgyIRwhMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjL/wAARCAjABQADASIAAhEBAxEB/8QA",
+    ];
+    let row = |url: &str| {
+        json!({"messages":[
+            {"role":"user","content":[{"type":"image_url","image_url":{"url":url}}]},
+            {"role":"assistant","content":"ok"}
+        ]})
+    };
+    let model = "qwen/qwen3.5-2b";
+    let req = request(json!({"kind":"sft","model":model}));
+    let fallback = plan(&req, &[row("data:image/png;base64,ABCD")], 1).unwrap();
+    for header in headers {
+        let invoice = row(header);
+        let view = preview(&invoice, model).unwrap();
+        let p = plan(&req, &[invoice], 1).unwrap();
+        assert_eq!(view["estimated_tokens"], p["estimated_tokens"]);
+        assert_eq!(p["resolved_config"]["rule_version"], "auto@4");
+        assert_eq!(
+            p,
+            grad_core::plan_with_rule(&req, &[row(header)], 1, Some("auto@4")).unwrap()
+        );
+        let old = grad_core::plan_with_rule(&req, &[row(header)], 1, Some("auto@3")).unwrap();
+        assert_eq!(old["resolved_config"]["rule_version"], "auto@3");
+        assert_eq!(old["estimated_tokens"], fallback["estimated_tokens"]);
+        assert_eq!(
+            p["estimated_tokens"].as_u64().unwrap(),
+            fallback["estimated_tokens"].as_u64().unwrap() + 2800 - 512,
+            "{header}"
+        );
+        assert!(
+            p["estimated_cost_usd"].as_f64().unwrap()
+                > fallback["estimated_cost_usd"].as_f64().unwrap()
+        );
+    }
+}
+
+#[test]
+fn qwen_grid_counts_each_image_and_preserves_legacy_replay() {
+    let image = json!({"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAABQAAAAjACAIAAADnuRfUAAAg"}});
+    let invoice = json!({"messages":[{"role":"user","content":[image,image]},{"role":"assistant","content":"ok"}]});
+    let req = request(json!({"kind":"sft","model":"test/vision"}));
+    for template in ["qwen3.5@1", "qwen3.6@1", "qwen3.8@1"] {
+        let catalog = vision_catalog(template);
+        let view = catalog.preview_options(&invoice, &req["recipe"]).unwrap();
+        assert!((5600..5700).contains(&view["estimated_tokens"].as_u64().unwrap()));
+        let saved = catalog
+            .plan_with_rule(&req, std::slice::from_ref(&invoice), 1, Some("auto@2"))
+            .unwrap();
+        assert!((1024..1124).contains(&saved["estimated_tokens"].as_u64().unwrap()));
+    }
+}
+
+#[test]
+fn image_grid_reaches_preference_rollout_and_distillation_estimates() {
+    let model = "qwen/qwen3.5-2b";
+    let row = |data: &str| {
+        json!({"prompt":[{"role":"user","content":[
+        {"type":"image_url","image_url":{"url":format!("data:image/png;base64,{data}")}}
+    ]}],"chosen":"yes","rejected":"no","expected_output":"yes"})
+    };
+    let invoice = [row("iVBORw0KGgoAAAANSUhEUgAABQAAAAjACAIAAADnuRfUAAAg")];
+    let fallback = [row("ABCD")];
+    for (recipe, repeats) in [
+        (json!({"kind":"dpo","model":model}), 2),
+        (json!({"kind":"reward","model":model}), 2),
+        (
+            json!({"kind":"grpo","model":model,"group_size":4,"max_tokens":16,"kl_coef":0.0}),
+            8,
+        ),
+        (
+            json!({"kind":"distill","model":model,"teacher":"external/teacher","rollout":{"kind":"off_policy","max_new_tokens":8}}),
+            1,
+        ),
+    ] {
+        let req = request(recipe);
+        let catalog = grad_core::Catalog::configured(true, None).unwrap();
+        let run = |rows: &[Value], rule: Option<&str>| {
+            if req["recipe"]["kind"] == "distill" {
+                catalog.plan_with_labels_and_rule(req.clone(), rows, 1, rule)
+            } else {
+                catalog.plan_with_rule(&req, rows, 1, rule)
+            }
+            .unwrap()
+        };
+        let current = run(&invoice, None);
+        let old = run(&invoice, Some("auto@2"));
+        assert_eq!(current, run(&invoice, Some("auto@4")));
+        assert_eq!(
+            old["estimated_tokens"],
+            run(&fallback, None)["estimated_tokens"]
+        );
+        assert_eq!(
+            current["estimated_tokens"].as_u64().unwrap(),
+            old["estimated_tokens"].as_u64().unwrap() + repeats * (2800 - 512),
+            "{req}"
+        );
+    }
+}
+
+#[test]
+fn gemma_uses_pooled_patches_for_image_plans() {
+    let invoice = json!({"messages":[{"role":"user","content":[
+        {"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAABQAAAAjACAIAAADnuRfUAAAg"}}
+    ]},{"role":"assistant","content":"ok"}]});
+    let req = request(json!({"kind":"sft","model":"test/vision"}));
+    for template in ["gemma4@1", "gemma4-e@1"] {
+        let catalog = vision_catalog(template);
+        let rows = std::slice::from_ref(&invoice);
+        let current = catalog.plan(&req, rows, 1).unwrap();
+        let old = catalog
+            .plan_with_rule(&req, rows, 1, Some("auto@3"))
+            .unwrap();
+        assert_eq!(
+            current["estimated_tokens"].as_u64().unwrap() + 512 - 266,
+            old["estimated_tokens"].as_u64().unwrap()
+        );
+    }
+}
+
+#[test]
+fn off_policy_image_history_respects_training_overrides() {
+    let catalog = vision_catalog("qwen3.5@1");
+    let fraction = |mode: &str, flag: Option<bool>| {
+        let mut req = request(
+            json!({"kind":"distill","model":"test/vision","train_on":mode,
+            "teacher":"external/teacher","rollout":{"kind":"off_policy","max_new_tokens":8}}),
+        );
+        req["split"] = json!({"eval_fraction":0.0});
+        let mut row = json!({"prompt":[{"role":"user","content":[
+            {"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAQAAAAEACAIAAADTED8x"}}
+        ]},{"role":"assistant","content":"the previous answer"}]});
+        if let Some(flag) = flag {
+            row["prompt"][1]["train"] = json!(flag);
+        }
+        catalog
+            .plan_with_labels_and_rule(req, &[row], 1, None)
+            .unwrap()["trained_token_fraction"]
+            .as_f64()
+            .unwrap()
+    };
+    let last = fraction("last", None);
+    let all = fraction("all_assistant", None);
+    assert!(all > last);
+    assert_eq!(fraction("last", Some(true)), all);
+    assert_eq!(fraction("all_assistant", Some(false)), last);
+}
+
+#[test]
+fn off_policy_excludes_truncated_images_from_mixed_student_estimates() {
+    let catalog = vision_catalog("qwen3.5@1");
+    let mut req = request(json!({"kind":"distill","model":"test/vision",
+        "teacher":"external/teacher","rollout":{"kind":"off_policy","max_new_tokens":8}}));
+    req["split"] = json!({"eval_fraction":0.0});
+    let image = json!({"prompt":[{"role":"user","content":[
+        {"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAABQAAAAjACAIAAADnuRfUAAAg"}}
+    ]}],"expected_output":"yes"});
+    let plan = |rows: &[Value]| {
+        catalog
+            .plan_with_labels_and_rule(req.clone(), rows, 1, None)
+            .unwrap()
+    };
+    let system = json!({"role":"system","content":"instructions"});
+    for bad in [
+        json!({"prompt":[system]}),
+        json!({"input":{"messages":[system]}}),
+    ] {
+        let err = catalog
+            .plan_with_labels_and_rule(req.clone(), &[image.clone(), bad], 1, None)
+            .unwrap_err();
+        assert!(err.to_string().contains("no user message"));
+    }
+    for skipped in [json!({"messages":[system]}), json!({"prompt":[]})] {
+        assert_eq!(
+            plan(&[image.clone(), skipped])["estimated_tokens"],
+            plan(std::slice::from_ref(&image))["estimated_tokens"]
+        );
+    }
+    let mut small = image.clone();
+    small["prompt"][0]["content"][0]["image_url"]["url"] =
+        json!("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAQAAAAEACAIAAADTED8x");
+    let fitting = plan(std::slice::from_ref(&small));
+    assert!(fitting["trained_token_fraction"].as_f64().unwrap() > 0.0);
+    let mut full = small.clone();
+    full["prompt"][0]["content"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"type":"text","text":"long prompt ".repeat(2048)}));
+    let with_full = plan(&[small.clone(), full]);
+    assert_eq!(with_full["estimated_tokens"], fitting["estimated_tokens"]);
+    assert_eq!(with_full["estimated_steps"], fitting["estimated_steps"]);
+    assert!(with_full["warnings"]
+        .to_string()
+        .contains("exclude those rows"));
+    small["tools"] = json!([{"type":"function","function":{"name":"lookup"}}]);
+    assert_eq!(
+        fitting["estimated_tokens"],
+        plan(&[small])["estimated_tokens"]
+    );
+    let mixed = plan(&[record(), image.clone()]);
+    assert_eq!(
+        mixed["estimated_tokens"],
+        plan(&[record()])["estimated_tokens"]
+    );
+    assert!(mixed["warnings"].to_string().contains("exclude those rows"));
+    let assistant = json!({"role":"assistant","content":"previous"});
+    let valid = plan(std::slice::from_ref(&image));
+    assert!(valid["estimated_tokens"].as_u64().unwrap() > 0);
+    for skipped in [
+        json!({"messages":[assistant]}),
+        json!({"prompt":[assistant]}),
+        json!({"input":{"messages":[assistant]}}),
+    ] {
+        let with_skipped = plan(&[image.clone(), skipped]);
+        assert_eq!(with_skipped["estimated_tokens"], valid["estimated_tokens"]);
+        assert_eq!(with_skipped["estimated_steps"], valid["estimated_steps"]);
+    }
+    let user = json!({"role":"user","content":"question"});
+    let trailing = json!({"messages":[user, assistant, image["prompt"][0]]});
+    let labeled = json!({"messages":[user, assistant]});
+    let actual = plan(&[record(), trailing]);
+    let expected = plan(&[record(), labeled]);
+    assert_eq!(actual["estimated_tokens"], expected["estimated_tokens"]);
+    assert_eq!(actual["estimated_steps"], expected["estimated_steps"]);
 }
