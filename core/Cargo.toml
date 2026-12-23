@@ -8,6 +8,8 @@ rust-version = "1.88"
 description = "Grad model catalog, dataset validation and native training plans"
 
 [dependencies]
+base64 = "0.22"
+imagesize = { version = "0.15", default-features = false, features = ["jpeg", "png", "webp"] }
 jsonschema = { version = "0.46", default-features = false }
 regex = { version = "1", default-features = false, features = ["std", "perf"] }
 serde = { version = "1", features = ["derive"] }

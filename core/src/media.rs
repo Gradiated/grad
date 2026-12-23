@@ -1,11 +1,51 @@
-//! Validate inline media without decoding or copying large payloads.
+//! Validate inline media and inspect image headers without decoding pixels.
 //! Planning uses the model's image marker, while the trainer receives the original bytes.
 use crate::{invalid, render::array, request::Recipe, Result};
+use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::Value;
 
 const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
 const MAX_IMAGES: usize = 8;
 pub const IMAGE: &str = "<|vision_start|><|image_pad|><|vision_end|>";
+
+/// Qwen3.5/3.6/3.8 use the Qwen2-VL smart resize with 16px patches
+/// merged 2x2. The processor's shortest/longest edges are *areas*.
+pub fn qwen_image_tokens(part: &Value) -> Option<usize> {
+    let (_, data) = part["image_url"]["url"].as_str()?.split_once(";base64,")?;
+    // Most headers fit in 96 bytes. JPEG metadata may precede the frame
+    // dimensions, so retry with a larger bounded prefix when needed.
+    let probe = |n: usize| {
+        let header = STANDARD
+            .decode(&data.as_bytes()[..data.len().min(n)])
+            .ok()?;
+        imagesize::blob_size(&header).ok()
+    };
+    let imagesize::ImageSize { width, height } = probe(128).or_else(|| probe(256 * 1024))?;
+    qwen_grid(width, height)
+}
+
+fn qwen_grid(width: usize, height: usize) -> Option<usize> {
+    const FACTOR: f64 = 32.0;
+    const MIN_PIXELS: f64 = 65_536.0;
+    const MAX_PIXELS: f64 = 16_777_216.0;
+    let pixels = width.checked_mul(height)? as f64;
+    if pixels == 0.0 || pixels > MAX_PIXELS || width.max(height) > 200 * width.min(height) {
+        return None;
+    }
+    let (w, h) = (width as f64 / FACTOR, height as f64 / FACTOR);
+    let rounded = w.round_ties_even() * h.round_ties_even();
+    let area = rounded * FACTOR * FACTOR;
+    let tokens = if area < MIN_PIXELS {
+        let scale = (MIN_PIXELS / pixels).sqrt();
+        (w * scale).ceil() * (h * scale).ceil()
+    } else if area > MAX_PIXELS {
+        let scale = (pixels / MAX_PIXELS).sqrt();
+        (w / scale).floor().max(1.0) * (h / scale).floor().max(1.0)
+    } else {
+        rounded
+    };
+    Some(tokens as usize)
+}
 
 fn image_uri(url: &str) -> Result<()> {
     let (mime, data) = url.split_once(";base64,")
@@ -77,4 +117,21 @@ pub fn validate(record: &Value, recipe: &Recipe, model: &Value) -> Result<()> {
         return Err(invalid("A training example may include at most 8 images"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn qwen_resize_matches_processor_grid() {
+        assert_eq!(qwen_grid(1280, 2240), Some(2800));
+        assert_eq!(qwen_grid(2240, 1280), Some(2800));
+        assert_eq!(qwen_grid(256, 128), Some(12 * 6));
+        assert_eq!(qwen_grid(336, 368), Some(10 * 12)); // round ties to even
+        assert_eq!(qwen_grid(4096, 4096), Some(16_384));
+        assert_eq!(qwen_grid(0, 512), None);
+        assert_eq!(qwen_grid(512, 1), None);
+        assert_eq!(qwen_grid(usize::MAX, usize::MAX), None);
+    }
 }

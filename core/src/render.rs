@@ -273,6 +273,9 @@ impl<'a> Renderer<'a> {
             parts
                 .iter()
                 .map(|part| match part["type"].as_str() {
+                    Some("image_url") if matches!(self.template, Template::Qwen(35 | 36 | 38)) => {
+                        crate::media::qwen_image_tokens(part).unwrap_or(512) - 1
+                    }
                     Some("image_url") => 511,
                     Some("input_audio") => 255,
                     _ => 0,

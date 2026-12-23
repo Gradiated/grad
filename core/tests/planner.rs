@@ -1049,3 +1049,53 @@ fn inkling_rejects_unservable_ranks_before_execution() {
         .to_string()
         .contains("rank at most 32"));
 }
+
+#[test]
+fn qwen_inline_image_grid_drives_preview_and_plan_cost() {
+    // Headers of synthetic 1280x2240 images. JPEG dimensions come after the first probe.
+    let headers = [
+        "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAABQAAAAjACAIAAADnuRfUAAAg",
+        "data:image/webp;base64,UklGRiAUAABXRUJQVlA4IBQUAADwXQKdASoABcAIPm02mUmk",
+        "data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/2wBDAQkJCQwLDBgNDRgyIRwhMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjL/wAARCAjABQADASIAAhEBAxEB/8QA",
+    ];
+    let row = |url: &str| {
+        json!({"messages":[
+            {"role":"user","content":[{"type":"image_url","image_url":{"url":url}}]},
+            {"role":"assistant","content":"ok"}
+        ]})
+    };
+    let model = "qwen/qwen3.5-2b";
+    let req = request(json!({"kind":"sft","model":model}));
+    let fallback = plan(&req, &[row("data:image/png;base64,ABCD")], 1).unwrap();
+    for header in headers {
+        let invoice = row(header);
+        let view = preview(&invoice, model).unwrap();
+        let p = plan(&req, &[invoice], 1).unwrap();
+        assert_eq!(view["estimated_tokens"], p["estimated_tokens"]);
+        assert_eq!(
+            p["estimated_tokens"].as_u64().unwrap(),
+            fallback["estimated_tokens"].as_u64().unwrap() + 2800 - 512,
+            "{header}"
+        );
+        assert!(
+            p["estimated_cost_usd"].as_f64().unwrap()
+                > fallback["estimated_cost_usd"].as_f64().unwrap()
+        );
+    }
+}
+
+#[test]
+fn qwen_grid_counts_each_image_and_preserves_legacy_replay() {
+    let image = json!({"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAABQAAAAjACAIAAADnuRfUAAAg"}});
+    let invoice = json!({"messages":[{"role":"user","content":[image,image]},{"role":"assistant","content":"ok"}]});
+    let req = request(json!({"kind":"sft","model":"test/vision"}));
+    for template in ["qwen3.5@1", "qwen3.6@1", "qwen3.8@1"] {
+        let catalog = vision_catalog(template);
+        let view = catalog.preview_options(&invoice, &req["recipe"]).unwrap();
+        assert!((5600..5700).contains(&view["estimated_tokens"].as_u64().unwrap()));
+        let saved = catalog
+            .plan_with_rule(&req, std::slice::from_ref(&invoice), 1, Some("auto@2"))
+            .unwrap();
+        assert!((1024..1124).contains(&saved["estimated_tokens"].as_u64().unwrap()));
+    }
+}
