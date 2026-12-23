@@ -39,9 +39,9 @@ fn dimensions(part: &Value) -> Option<imagesize::ImageSize> {
         imagesize::blob_size(&header).ok()
     };
     let size = probe(128).or_else(|| probe(256 * 1024))?;
-    (1..=16_777_216)
-        .contains(&size.width.checked_mul(size.height)?)
-        .then_some(size)
+    // External eval targets may resize images above the trainer's pixel
+    // limit. Probe only dimensions here and leave training limits intact.
+    (size.width.checked_mul(size.height)? > 0).then_some(size)
 }
 
 // Gemma4 and Gemma4Unified scale to a 280-token budget, then round
@@ -64,7 +64,7 @@ fn qwen_grid(width: usize, height: usize) -> Option<usize> {
     const MIN_PIXELS: f64 = 65_536.0;
     const MAX_PIXELS: f64 = 16_777_216.0;
     let pixels = width.checked_mul(height)? as f64;
-    if pixels == 0.0 || pixels > MAX_PIXELS || width.max(height) > 200 * width.min(height) {
+    if pixels == 0.0 || width.max(height) as f64 / width.min(height) as f64 > 200.0 {
         return None;
     }
     let (w, h) = (width as f64 / FACTOR, height as f64 / FACTOR);
@@ -157,6 +157,17 @@ pub fn validate(record: &Value, recipe: &Recipe, model: &Value) -> Result<bool> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn large_eval_images_are_resized_to_the_model_budget() {
+        let mut header = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        header.extend(6000u32.to_be_bytes());
+        header.extend(4000u32.to_be_bytes());
+        let url = format!("data:image/png;base64,{}", STANDARD.encode(header));
+        let image = ImageEstimate::from_part(&serde_json::json!({"image_url":{"url":url}}));
+        assert_eq!(image.tokens("qwen3.5@1"), 16_224);
+        assert_eq!(image.tokens("gemma4@1"), 260);
+    }
 
     #[test]
     fn qwen_resize_matches_processor_grid() {
