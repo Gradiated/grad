@@ -7,6 +7,12 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
+## [0.9.1] - 2026-12-23
+
+- Pin training snapshots and harden local workspace and inference recovery ([#305](https://github.com/Gradiated/grad/pull/305))
+- Estimate training and eval image costs by model and preserve saved plans ([#303](https://github.com/Gradiated/grad/pull/303))
+- Keep inline payloads out of training startup sorts ([#304](https://github.com/Gradiated/grad/pull/304))
+
 - Pin dataset snapshots in exported run YAML and record cursors. Protect referenced local data, validate projects during planning and support local dataset downloads, filters and rendering.
 - Guard workspace shutdown during training, stop orphaned direct trainers and reject simultaneous resume attempts. Distinguish SQLite contention from storage exhaustion.
 - Recover a detached model on the next request, prevent removal of active weights, show download speed and time remaining, and preserve the requested model ID in Cloud agent responses.
