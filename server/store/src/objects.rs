@@ -526,7 +526,11 @@ impl object_store::client::HttpService for Noted {
 }
 
 /// A store request's error, with when the request began. It stands in for
-/// the error's own source, so the error reads as it did unmarked.
+/// the error's own source, so the error's chain reads as it did unmarked.
+/// That holds for its messages, not its types: the source itself is no
+/// longer in the chain, so a downcast to it (a reqwest or io error) finds
+/// nothing. Nothing here or in object_store downcasts past the HttpError,
+/// whose kind is kept.
 #[derive(Debug)]
 struct Started {
     at: Instant,
@@ -1797,8 +1801,21 @@ mod tests {
         // The mark rides on the error the request ended with, however
         // object_store wraps it, and keeps its kind and message.
         let at = Instant::now() - std::time::Duration::from_secs(5);
+        // A cause with a cause of its own, so the chain has three levels.
+        #[derive(Debug)]
+        struct Cause(std::io::Error);
+        impl std::fmt::Display for Cause {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("request failed")
+            }
+        }
+        impl std::error::Error for Cause {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(&self.0)
+            }
+        }
         let timed_out = || {
-            let cause = std::io::Error::other(Box::new(std::io::Error::other("connection reset")));
+            let cause = Cause(std::io::Error::other("connection reset"));
             HttpError::new(HttpErrorKind::Timeout, cause)
         };
         let marked = Started::mark(timed_out(), at);
@@ -1813,7 +1830,9 @@ mod tests {
             }
             chain
         };
-        assert_eq!(chain(&marked), chain(&timed_out()));
+        let unmarked = chain(&timed_out());
+        assert_eq!(unmarked.len(), 3);
+        assert_eq!(chain(&marked), unmarked);
         let wrapped = object_store::Error::Generic {
             store: "S3",
             source: Box::new(marked),
