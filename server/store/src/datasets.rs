@@ -674,33 +674,26 @@ impl Store {
                          WHERE src.workspace_id=j.workspace_id AND src.id=$3
                          AND src.created_at <= j.created_at)"
         );
-        let client = self.db().await?;
-        let Some(row) = client
+        let Some(row) = self
+            .db()
+            .await?
             .query_opt(&sql, &[&ws, &name, &source_id, &view])
             .await?
         else {
             return Ok(None);
         };
-        // A route can resolve by ID or by name. When an ID also names another
-        // dataset, only the saved view's original rows disambiguate the two.
         let saved: Value = row.try_get(0)?;
-        let part = client
-            .query_opt(
-                "SELECT sha256 FROM grad_dataset_parts WHERE dataset_id=$1 AND version=1",
-                &[&text(&saved, "id")?],
-            )
-            .await?;
-        let Some(part) = part else { return Ok(None) };
-        drop(client);
-        let digest: String = part.try_get(0)?;
-        if digest == records_sha(records) {
+        // A legacy filter job may have saved an empty first version and
+        // published its matches later. Its identity does not depend on parts.
+        let reference = text(view, "source")?;
+        if reference == source_id || !reference.starts_with("ds_") {
             return Ok(Some(saved));
         }
-        // Conversion from JSONL to Parquet can reorder object keys. Compare
-        // values from the original view version, preserving record order.
+        // A name resembling an ID might previously have resolved to a
+        // different dataset by ID. Verify the visible rows before reusing it.
         let id = text(&saved, "id")?;
-        let original = self.preview_records(ws, id, Some(1)).await?;
-        Ok(original
+        let visible = self.preview_records(ws, id, None).await?;
+        Ok(visible
             .is_some_and(|ds| ds.id == id && ds.records == records)
             .then_some(saved))
     }

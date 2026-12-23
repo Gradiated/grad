@@ -235,7 +235,7 @@ async fn exercise(url: String) {
     tokio::spawn(async move {
         conn.await.unwrap();
     });
-    legacy_filter_retries(&api, &store).await;
+    legacy_filter_retries(&api, &store, &client).await;
     run_retries(&api, &client).await;
     dataset_push_retries(&api, tmp.path(), &sha).await;
     let reader = Uuid::new_v4().to_string();
@@ -409,7 +409,7 @@ async fn exercise(url: String) {
     let _ = server.await;
 }
 
-async fn legacy_filter_retries(api: &Api, store: &Store) {
+async fn legacy_filter_retries(api: &Api, store: &Store, db: &tokio_postgres::Client) {
     let records = json!({"records":[{"prompt":"q","completion":"a"}]});
     let source = api.post("/v1/datasets/source/records", &records, 200).await;
     let ws = source["workspace_id"].as_str().unwrap();
@@ -422,7 +422,23 @@ async fn legacy_filter_retries(api: &Api, store: &Store) {
     let path = "/v1/datasets/source/filter";
     for (name, body) in [("named", &named), (generated.as_str(), &filter)] {
         let (_, saved) = store.save_view(ws, name, &legacy, &[]).await.unwrap();
-        assert_eq!(api.post(path, body, 200).await["id"], saved["id"]);
+        let id = saved["id"].as_str().unwrap();
+        // Older filter jobs could start with an empty version or publish
+        // several batches without checksums. Neither changes the filter.
+        db.execute("DELETE FROM grad_dataset_parts WHERE dataset_id=$1", &[&id])
+            .await
+            .unwrap();
+        assert_eq!(api.post(path, body, 200).await["id"], id);
+        for batch in 1..=2 {
+            db.execute(
+                "INSERT INTO grad_dataset_parts(dataset_id,version,batch,count,created_at)
+                 VALUES($1,1,$2,0,now())",
+                &[&id, &batch],
+            )
+            .await
+            .unwrap();
+            assert_eq!(api.post(path, body, 200).await["id"], id);
+        }
     }
     // Once the ID disappears the same URL can resolve to a different dataset by name.
     let alias = source["id"].as_str().unwrap();
