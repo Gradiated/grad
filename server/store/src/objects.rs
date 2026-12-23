@@ -1035,7 +1035,7 @@ impl Objects {
             match send {
                 Ok(Ok(resp)) if resp.status().is_success() => return Ok(()),
                 Ok(Ok(resp)) => {
-                    let (status, elapsed) = (resp.status(), began.elapsed());
+                    let (status, answered) = (resp.status(), Instant::now());
                     let body = read_error_body(resp).await;
                     // Older S3-compatible backends without flexible checksum support
                     // return 501 Not Implemented; AWS S3 always supports SHA256.
@@ -1064,7 +1064,7 @@ impl Objects {
                     }
                     // An answer about the body can be the file's failure, and
                     // is retried like the file's failures below.
-                    let cause = noted(&source).answered(size, status, &body, elapsed);
+                    let cause = noted(&source).answered(size, status, &body, began, answered);
                     if let Some(cause) = cause {
                         if !last {
                             continue;
@@ -1209,6 +1209,8 @@ struct SourceState {
     waited: std::time::Duration,
     /// When the read in progress began.
     reading: Option<Instant>,
+    /// When the file last gave bytes.
+    gave: Option<Instant>,
 }
 
 impl<S> Source<S> {
@@ -1234,16 +1236,17 @@ impl SourceState {
             None => None,
         }
     }
-    /// Why the file, not the store, made the store answer `status`, if it
-    /// did. Only a 400 about the body can be the file's: one refusing the
-    /// bytes it got, or a RequestTimeout after the attempt, `elapsed` long,
-    /// mostly waited on the file.
+    /// Why the file, not the store, made the store answer `status` at
+    /// `at`, if it did. Only a 400 about the body can be the file's: one
+    /// refusing the bytes it got, or a RequestTimeout, the store's complaint
+    /// that the connection sat idle, while the file held the upload up.
     fn answered(
         &self,
         size: u64,
         status: reqwest::StatusCode,
         body: &str,
-        elapsed: std::time::Duration,
+        began: Instant,
+        at: Instant,
     ) -> Option<String> {
         if status != reqwest::StatusCode::BAD_REQUEST {
             return None;
@@ -1254,10 +1257,18 @@ impl SourceState {
         if !body.contains("RequestTimeout") {
             return None;
         }
-        let waited = self.waited();
-        let stalled = waited > elapsed / 2;
-        let stall = || format!("it stalled for {}s", waited.as_secs());
-        self.local_failure(size).or_else(|| stalled.then(stall))
+        let stall = self.stall(began, at);
+        let stalled = || stall.map(|stall| format!("it stalled for {}s", stall.as_secs()));
+        self.local_failure(size).or_else(stalled)
+    }
+    /// How long the file had held the upload up at `at`, if it had: a read
+    /// was waiting on it, and had been for most of the time since the file
+    /// last gave bytes, or since the attempt `began`. A client held up by the
+    /// network instead isn't reading the file.
+    fn stall(&self, began: Instant, at: Instant) -> Option<std::time::Duration> {
+        let reading = at.saturating_duration_since(self.reading?);
+        let since = at.saturating_duration_since(self.gave.unwrap_or(began));
+        (reading > since / 2).then_some(reading)
     }
     /// Time spent waiting on the file, counting a read still in progress.
     fn waited(&self) -> std::time::Duration {
@@ -1295,7 +1306,10 @@ impl<S: Stream<Item = std::io::Result<bytes::Bytes>> + Unpin> Stream for Source<
                     state.waited += since.elapsed();
                 }
                 match read {
-                    Some(Ok(bytes)) => state.sent += bytes.len() as u64,
+                    Some(Ok(bytes)) => {
+                        state.sent += bytes.len() as u64;
+                        state.gave = Some(Instant::now());
+                    }
                     Some(Err(error)) => state.error = Some(error.to_string()),
                     None => state.ended = true,
                 }
@@ -1812,6 +1826,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_upload_whose_file_grew_sends_its_signed_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("part");
+        std::fs::write(&file, b"bytes and more").unwrap();
+        // The client stops at the signed Content-Length, so the store gets
+        // a whole request and stores what was signed.
+        let ok = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let objects = fake_store(vec![ok], |_| ()).await;
+        let result = upload(&objects, &file, b"bytes").await;
+        assert!(result.is_ok(), "{}", kind(&result));
+    }
+
+    #[tokio::test]
     async fn an_upload_keeps_the_store_s_failure_when_its_file_grew() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("part");
@@ -1921,22 +1948,34 @@ mod tests {
             reqwest::StatusCode::BAD_REQUEST,
             reqwest::StatusCode::SERVICE_UNAVAILABLE,
         );
-        let (twelve, failed) = (Duration::from_secs(12), state(2, false, Some("EIO")));
-        let answered = |state: &SourceState, status, body| state.answered(5, status, body, twelve);
+        let now = Instant::now();
+        let (began, failed) = (now - Duration::from_secs(600), state(2, false, Some("EIO")));
+        let answered =
+            |state: &SourceState, status, body| state.answered(5, status, body, began, now);
         assert!(answered(&failed, bad, "<Code>IncompleteBody</Code>").is_some());
         assert!(answered(&failed, unavailable, "").is_none());
         assert!(answered(&failed, bad, "<Code>InvalidArgument</Code>").is_none());
         let grew = state(7, false, None);
         assert!(answered(&grew, bad, "<Code>BadDigest</Code>").is_none());
-        // A RequestTimeout is the file's if the attempt mostly waited on it.
+        // A RequestTimeout is the file's if a read had held the upload up
+        // since the file last gave bytes, however long the attempt ran.
         let timeout = "<Code>RequestTimeout</Code>";
         assert!(answered(&state(2, false, None), bad, timeout).is_none());
         let stalled = SourceState {
-            waited: Duration::from_secs(10),
+            reading: Some(now - Duration::from_secs(25)),
+            gave: Some(now - Duration::from_secs(26)),
             ..SourceState::default()
         };
         assert!(answered(&stalled, bad, timeout).is_some());
         assert!(answered(&stalled, unavailable, timeout).is_none());
+        // A read just begun after the network held the client up isn't.
+        let held = SourceState {
+            reading: Some(now - Duration::from_millis(10)),
+            gave: Some(now - Duration::from_secs(20)),
+            waited: Duration::from_secs(400),
+            ..SourceState::default()
+        };
+        assert!(answered(&held, bad, timeout).is_none());
         // A read still in progress counts toward the wait on the file.
         let mut waiting = SourceState {
             waited: Duration::from_secs(10),
