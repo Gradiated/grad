@@ -3,6 +3,7 @@
 use super::*;
 use serde::Deserialize;
 use std::fs::{self, File, OpenOptions};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 use tokio::time::{sleep, Instant};
@@ -81,36 +82,40 @@ pub(super) async fn command_lock() -> CliResult<File> {
     }
 }
 
-fn state() -> CliResult<Server> {
-    serde_json::from_slice(&fs::read(root()?.join("server.json"))?)
+fn state(dir: &Path) -> CliResult<Server> {
+    serde_json::from_slice(&fs::read(dir.join("server.json"))?)
         .map_err(|_| CliError::general("local_state", "Invalid local server metadata"))
 }
 
 pub(crate) fn running() -> CliResult<Option<Server>> {
+    running_at(&root()?)
+}
+
+pub(super) fn running_at(dir: &Path) -> CliResult<Option<Server>> {
     #[cfg(unix)]
     {
         use rustix::fs::{flock, FlockOperation};
-        let file = match File::open(root()?.join("server.lock")) {
+        let file = match File::open(dir.join("server.lock")) {
             Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e.into()),
         };
         match flock(&file, FlockOperation::NonBlockingLockShared) {
             Ok(()) => (),
-            Err(rustix::io::Errno::AGAIN) => return Ok(Some(state()?)),
+            Err(rustix::io::Errno::AGAIN) => return Ok(Some(state(dir)?)),
             Err(e) => return Err(std::io::Error::from(e).into()),
         }
     }
     Ok(None)
 }
 
-pub(super) async fn stop() -> CliResult {
-    let Some(active) = running()? else {
+pub(super) async fn stop_at(dir: &Path) -> CliResult {
+    let Some(active) = running_at(dir)? else {
         return Ok(());
     };
     active.shutdown()?;
     let deadline = Instant::now() + Duration::from_secs(60);
-    while running()?.is_some_and(|s| s.pid == active.pid) {
+    while running_at(dir)?.is_some_and(|s| s.pid == active.pid) {
         if Instant::now() >= deadline {
             return Err(CliError::general(
                 "local_shutdown",

@@ -146,29 +146,29 @@ pub(crate) fn selected(global: &Global) -> CliResult<bool> {
     {
         return Ok(false);
     }
-    let default = file
+    Ok(available && defaults_to_local(&file))
+}
+
+// A saved inference target has no bearing on the training profile.
+fn defaults_to_local(file: &ConfigFile) -> bool {
+    let name = file
         .default_profile
         .as_deref()
         .unwrap_or(config::DEFAULT_PROFILE);
-    let profile = file.profiles.get(default);
-    // Keep an explicit self-hosted training endpoint independent of inference.
-    if default != LOCAL_PROFILE
-        && profile
-            .and_then(|p| p.base_url.as_deref())
-            .is_some_and(|url| config::normalize_base_url(url) != config::DEFAULT_BASE_URL)
-    {
-        return Ok(false);
+    if name == LOCAL_PROFILE {
+        return true;
     }
-    let local = match file
-        .extra
-        .get(crate::commands::inference::target::SETTING)
-        .and_then(|v| v.as_str())
-    {
-        Some("cloud") => false,
-        Some("local") => true,
-        _ => default == LOCAL_PROFILE || profile.is_none_or(|p| !p.has_credentials()),
-    };
-    Ok(local && available)
+    file.profiles.get(name).is_none_or(|profile| {
+        !profile.has_credentials()
+            && profile
+                .base_url
+                .as_deref()
+                .is_none_or(|url| config::normalize_base_url(url) == config::DEFAULT_BASE_URL)
+    })
+}
+
+fn legacy_root() -> CliResult<PathBuf> {
+    Ok(data_dir()?.join("native"))
 }
 
 pub(crate) async fn client() -> CliResult<Client> {
@@ -186,13 +186,20 @@ pub(crate) async fn client() -> CliResult<Client> {
     let old = previous
         .as_ref()
         .is_some_and(|p| p.extra.contains_key("secrets_key"));
+    // A previous release may still own the local profile. Keep it usable
+    // for exports until the user explicitly stops that server.
+    let active = if old {
+        control::running_at(&legacy_root()?)?
+    } else {
+        running()?
+    };
     let key = previous
         .as_ref()
-        .filter(|_| !old)
+        .filter(|_| !old || active.is_some())
         .and_then(|p| p.api_key.clone())
         .unwrap_or_else(|| new_key("grad_local_"));
-    let server = if let Some(active) = running()? {
-        if previous.as_ref().and_then(|p| p.base_url.as_deref()) != Some(&active.url()) || old {
+    let server = if let Some(active) = active {
+        if previous.as_ref().and_then(|p| p.base_url.as_deref()) != Some(&active.url()) {
             return Err(CliError::usage(
                 "Local workspace profile changed. Run `grad ui --stop` to reconnect.",
             ));
@@ -220,7 +227,7 @@ pub(crate) async fn client() -> CliResult<Client> {
         }
         let server = control::launch(cmd).await?;
         if let Err(err) = publish(&path, &server.url(), &key, previous, old) {
-            control::stop().await?;
+            control::stop_at(&root()?).await?;
             return Err(err);
         }
         server
@@ -275,7 +282,12 @@ fn publish(
 
 pub(crate) async fn stop(ctx: &Ctx) -> CliResult {
     let _guard = control::command_lock().await?;
-    control::stop().await?;
+    let directory = if running()?.is_some() {
+        root()?
+    } else {
+        legacy_root()?
+    };
+    control::stop_at(&directory).await?;
     ctx.out.line("Local workspace stopped.");
     ctx.out.done(&json!({"running":false}))
 }
@@ -285,6 +297,24 @@ mod tests {
     use super::uses_workspace;
     use crate::cli::Cli;
     use clap::Parser;
+
+    #[test]
+    fn inference_target_does_not_redirect_workspace_commands() {
+        let mut config: super::ConfigFile = serde_json::from_value(serde_json::json!({
+            "inference_target":"local",
+            "profiles":{"default":{"api_key":"test-key","base_url":"https://api.gradiated.com"}}
+        }))
+        .unwrap();
+        assert!(!super::defaults_to_local(&config));
+        config
+            .extra
+            .insert("inference_target".into(), "cloud".into());
+        config.default_profile = Some("local".into());
+        assert!(super::defaults_to_local(&config));
+        config.default_profile = None;
+        config.profiles.clear();
+        assert!(super::defaults_to_local(&config));
+    }
 
     #[test]
     fn cloud_submissions_bypass_workspace_even_when_local_is_the_default() {

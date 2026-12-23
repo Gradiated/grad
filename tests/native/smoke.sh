@@ -153,6 +153,8 @@ job = json.load(sys.stdin)
 (Path.home() / (job["config"]["name"] + ".pid")).write_text(str(os.getpid()))
 rows = json.loads(Path(job["records_path"]).read_text())
 (Path.home() / job["config"]["name"]).write_text(str(len(rows)))
+if job["config"]["name"] == "first":
+    print(json.dumps({"step": 1, "tokens": 1}), flush=True)
 time.sleep(60)
 PY
 chmod +x hold-trainer
@@ -176,8 +178,31 @@ wait_for_snapshot() {
   echo "Timed out waiting for $1 to start" >&2
   return 1
 }
+echo "A temporary SQLite failure must not terminate training or lose a metric"
+python3 - "$native/workspace.sqlite3" <<'PY'
+import sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    db.execute("""CREATE TRIGGER reject_metric BEFORE INSERT ON events
+        WHEN json_extract(NEW.body, '$.type') = 'metric'
+        BEGIN SELECT RAISE(ABORT, 'temporary failure'); END""")
+PY
 grad_cli train --dataset tiny --model test/tiny-qwen3 --recipe sft --name first
 wait_for_snapshot first
+python3 - "$native" <<'PY'
+import sqlite3, sys, time
+from pathlib import Path
+root = Path(sys.argv[1])
+def wait_for(predicate):
+    for _ in range(150):
+        if predicate():
+            return
+        time.sleep(0.1)
+    raise AssertionError("Metric write did not fail and recover as expected")
+wait_for(lambda: "Local training queue paused" in (root / "grad-server.log").read_text())
+with sqlite3.connect(root / "workspace.sqlite3") as db:
+    db.execute("DROP TRIGGER reject_metric")
+    wait_for(lambda: db.execute("SELECT COUNT(*) FROM events WHERE json_extract(body, '$.type')='metric'").fetchone() == (1,))
+PY
 grad_cli train --dataset tiny --model test/tiny-qwen3 --recipe sft --name second
 grad_cli --json runs inspect second > queued.json
 python3 -c 'import json; assert json.load(open("queued.json"))["data"]["status"] == "queued"'
@@ -256,14 +281,42 @@ grad_cli ui --stop
 export XDG_CONFIG_HOME="$work/old-config" XDG_DATA_HOME="$work/old-data"
 mkdir -p "$XDG_DATA_HOME/gradiated/local/native" "$XDG_CONFIG_HOME/gradiated"
 echo previous > "$XDG_DATA_HOME/gradiated/local/native/sentinel"
-python3 - <<'PY'
-import json, os, secrets
+# The two releases share the lock, metadata and shutdown protocol. Use the
+# bundled server in the old location to exercise that contract without Postgres.
+python3 - "$grad_bin" <<'PY'
+import hashlib, json, os, secrets, socket, subprocess, sys, time, urllib.request
 from pathlib import Path
 path = Path(os.environ["XDG_CONFIG_HOME"]) / "gradiated/config.json"
-previous = {"base_url": "http://127.0.0.1:18787", "api_key": "custom_" + secrets.token_hex(24),
+root = Path(os.environ["XDG_DATA_HOME"]) / "gradiated/local/native"
+with socket.socket() as sock:
+    sock.bind(("127.0.0.1", 0))
+    url = f"http://127.0.0.1:{sock.getsockname()[1]}"
+previous = {"base_url": url, "api_key": "custom_" + secrets.token_hex(24),
             "secrets_key": secrets.token_hex(32)}
 path.write_text(json.dumps({"profiles": {"local": previous, "local-postgres": {"base_url": "https://example.org"}}}))
 path.chmod(0o600)
+env = {k: os.environ[k] for k in ("PATH", "HOME", "XDG_DATA_HOME", "XDG_CONFIG_HOME", "LLVM_PROFILE_FILE") if k in os.environ}
+env.update(PORT=url.rsplit(":", 1)[1], GRAD_STORAGE_DIR=str(root), DO_NOT_TRACK="1",
+           ADMIN_API_KEY_HASH=hashlib.sha256(previous["api_key"].encode()).hexdigest())
+grad = Path(sys.argv[1])
+server = subprocess.Popen([grad.with_name("grad-server"), "local"], env=env)
+try:
+    for _ in range(200):
+        try:
+            urllib.request.urlopen(url + "/health/ready", timeout=1).close()
+            break
+        except OSError:
+            time.sleep(0.05)
+    else:
+        raise AssertionError("Legacy server fixture did not start")
+    subprocess.run([grad, "--profile", "local", "datasets", "create", "legacy"], env=env, check=True)
+    assert json.loads(path.read_text())["profiles"]["local"] == previous
+    subprocess.run([grad, "ui", "--stop"], env=env, check=True)
+    assert server.wait(timeout=10) == 0
+finally:
+    if server.poll() is None:
+        server.kill()
+        server.wait()
 PY
 grad_cli --profile local --json runs list > upgraded.json
 python3 - <<'PY'

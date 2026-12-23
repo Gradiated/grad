@@ -24,7 +24,21 @@ Grad prefers port 18787 and saves the URL and random key in the `local` profile.
 
 The default directory is `~/.local/share/gradiated/local/workspace`, or `$XDG_DATA_HOME/gradiated/local/workspace`. It holds `workspace.sqlite3`, staged data, bundles and `grad-server.log`. Stop the workspace before copying the whole directory for backup. A restart picks up waiting jobs. Grad marks a training job interrupted during execution as failed to avoid silently repeating it. Transfer tickets expire after 15 minutes or at restart. Grad removes staged uploads older than 24 hours at startup and hourly while running. Imported records stay in SQLite.
 
-**Upgrading from PostgreSQL**. Finish or cancel active jobs and stop the previous installation with its original CLI. The SQLite workspace starts empty. Grad preserves the old `local/native` data directory and archives the prior managed profile as `local-postgres` with a suffix if needed. Grad leaves the previous port available for the old server. Data is not imported automatically. Export needed datasets and artifacts with the previous version before switching. To export after switching, stop the SQLite workspace with `grad ui --stop`. Use the previous release with a separate private configuration directory (`XDG_CONFIG_HOME`) and the same data directory. In that configuration, restore the archived profile as `local` including its secrets key before starting the old server. Compose volumes and external databases remain separate.
+### Upgrading from a local PostgreSQL workspace
+
+**SQLite starts empty.** Grad keeps the previous data on disk. It does not import datasets, run history or artifacts automatically.
+
+If the previous server is running, the new CLI can still use it with `--profile local`. If it is stopped and you need its data, start it with your previous release before using the new workspace. Finish or cancel active jobs and download any datasets and artifacts you need. For example, to move the latest version of a dataset named `mini`, use the new CLI while the old server is running.
+
+```bash
+grad --profile local datasets download mini --output ./mini.jsonl
+# After verifying your exports, stop the old server.
+grad ui --stop
+# The next local workspace command starts SQLite.
+grad --profile local datasets push mini ./mini.jsonl
+```
+
+Grad preserves the old `local/native` data directory, reserves the previous port and archives the managed profile as `local-postgres` with a suffix if needed. To export after switching, stop the SQLite workspace with `grad ui --stop`. Use the previous release with a separate private configuration directory (`XDG_CONFIG_HOME`) and the same data directory. In that configuration, restore the archived profile as `local` including its secrets key before starting the old server. Compose volumes and external databases remain separate.
 
 ### Self-hosted filesystem transfers
 

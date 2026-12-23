@@ -7,7 +7,7 @@ use grad_sdk::{
 };
 use serde::Serialize;
 
-pub(crate) const SETTING: &str = "inference_target";
+const SETTING: &str = "inference_target";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]

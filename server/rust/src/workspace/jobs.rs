@@ -12,7 +12,7 @@ use tokio::{
 
 // Retry only the failed transaction. In particular, keep the completed
 // trainer result until SQLite commits both the artifact and the run.
-async fn queue_write<T: Send + 'static>(
+async fn queue_transaction<T: Send + 'static>(
     store: &store::Store,
     operation: impl FnOnce(&Connection) -> Result<T> + Clone + Send + 'static,
 ) -> T {
@@ -33,7 +33,7 @@ async fn queue_write<T: Send + 'static>(
 pub(super) async fn work(s: &Workspace) {
     // Don't silently repeat optimizer steps after a crash. Unclaimed runs
     // are still queued and will pin the same version on the next launch.
-    queue_write(&s.db, |db| {
+    queue_transaction(&s.db, |db| {
         db.execute(
             "UPDATE runs SET body=json_set(body,'$.status','failed','$.phase',NULL,'$.phase_since',NULL,
             '$.error','Local trainer interrupted.','$.finished_at',?1,'$.updated_at',?1)
@@ -44,13 +44,13 @@ pub(super) async fn work(s: &Workspace) {
     })
     .await;
     loop {
-        let next = queue_write(&s.db, claim).await;
+        let next = queue_transaction(&s.db, claim).await;
         let Some((id, run)) = next else {
             s.wake.notified().await;
             continue;
         };
         let result = run_until_cancelled(s, &id, run).await;
-        queue_write(&s.db, move |db| finish(db, &id, result)).await;
+        queue_transaction(&s.db, move |db| finish(db, &id, result)).await;
     }
 }
 
@@ -76,17 +76,22 @@ fn claim(db: &Connection) -> Result<Option<(String, Value)>> {
 }
 
 async fn run_until_cancelled(s: &Workspace, id: &str, run: Value) -> Result<Value> {
-    let mut task = std::pin::pin!(execute(s, id, run));
-    loop {
-        tokio::select! {
-            result = &mut task => return result,
-            _ = s.wake.notified() => {
-                let id = id.to_owned();
-                if s.db.transaction(move |db| Ok(runs::find(db, &id)?["status"] != "running")).await? {
-                    return Err(Problem::invalid("Cancelled"))
-                }
+    let cancelled = async {
+        loop {
+            s.wake.notified().await;
+            let id = id.to_owned();
+            if queue_transaction(&s.db, move |db| {
+                Ok(runs::find(db, &id)?["status"] != "running")
+            })
+            .await
+            {
+                return;
             }
         }
+    };
+    tokio::select! {
+        result = execute(s, id, run) => result,
+        _ = cancelled => Err(Problem::invalid("Cancelled")),
     }
 }
 
@@ -146,12 +151,12 @@ async fn execute(s: &Workspace, id: &str, run: Value) -> Result<Value> {
             continue;
         }
         let id = id.to_owned();
-        s.db.transaction(move |db| {
+        let step = item["step"].as_u64().ok_or_else(Problem::internal)?;
+        let running = queue_transaction(&s.db, move |db| {
             let mut run = runs::find(db, &id)?;
             if run["status"] != "running" {
-                return Err(Problem::invalid("Cancelled"));
+                return Ok(false);
             }
-            let step = item["step"].as_u64().ok_or_else(Problem::internal)?;
             item["attempt"] = 1.into();
             item["timestamp"] = store::now().into();
             item["cost_usd"] = 0.into();
@@ -164,9 +169,13 @@ async fn execute(s: &Workspace, id: &str, run: Value) -> Result<Value> {
                 run["phase"] = "training".into();
                 run["phase_since"] = store::now().into();
             }
-            runs::save(db, &id, &mut run)
+            runs::save(db, &id, &mut run)?;
+            Ok(true)
         })
-        .await?;
+        .await;
+        if !running {
+            return Err(Problem::invalid("Cancelled"));
+        }
     }
     let status = child.wait().await.map_err(|_| Problem::internal())?;
     if !status.success() {
@@ -249,7 +258,7 @@ mod tests {
 
         let first = Arc::new(AtomicBool::new(true));
         let result = Ok(json!({"sha256":"completed"}));
-        let commit = queue_write(&db, move |db| {
+        let commit = queue_transaction(&db, move |db| {
             finish(db, "run_test", result)?;
             // Roll back the first attempt after both writes.
             if first.swap(false, Ordering::Relaxed) {
