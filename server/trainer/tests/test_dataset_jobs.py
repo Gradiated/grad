@@ -104,6 +104,70 @@ class _FoldHarness(unittest.TestCase):
 
 
 class FoldTest(_FoldHarness):
+    def test_training_streams_folded_deltas_in_order_and_applies_score_filters(self) -> None:
+        from grad_trainer.records import MergedDataset
+
+        rows = [
+            {"id": "a", "messages": [{"role": "user", "content": "x" * 8000}], "group_id": "g"},
+            {"id": "pending", "metadata": {"score_update": True}, "scores": {"ok": 1.0}},
+            {"id": "hidden", "metadata": {"score_filter": {"has_feedback": True}}},
+            {"id": "b", "expected_output": None, "metadata": {"tag": 3}},
+            {"id": "c", "session_id": "s", "scores": {"ok": 1.0}, "metadata": {"score_filter": {"min_score": 0.5}}},
+        ]
+        with mock.patch.object(segments, "ROW_GROUP_BYTES", 1024):
+            self._fold([self._part(rows)], "minor", 0)
+        plan = {"deltas": self.delta}
+        with mock.patch.object(dataset_sql, "sorted_sqls", side_effect=AssertionError("sorted folded payloads")):
+            ds = MergedDataset.from_plan(plan, self.dir / "train", self._download)
+        self.assertEqual([r["id"] for r in ds], ["a", "b", "c"])
+        self.assertEqual(ds.heads[:], [{"id": "a", "group_id": "g"}, {"id": "b"}, {"id": "c", "session_id": "s"}])
+        self.assertEqual(ds.select([2, 0])[1]["messages"], rows[0]["messages"])
+        self.assertIsNone(ds[1]["expected_output"])
+        self.assertNotIn("expected_output", ds[0])
+        self.assertEqual(ds[2]["scores"], {"ok": 1.0})
+
+    def test_unreadable_delta_metadata_uses_the_corrupt_segment_retry_path(self) -> None:
+        import pyarrow as pa
+
+        plan = dataset_sql.Plan.from_wire({"deltas": [{"bucket": 0, "url": "bad.parquet"}]})
+        with mock.patch.object(dataset_sql.pq, "ParquetFile", side_effect=OSError("bad footer")):
+            with self.assertRaises(pa.ArrowInvalid), dataset_sql.connect() as con:
+                list(dataset_sql.training_batches(con, plan))
+
+    def test_training_normalizes_different_delta_schemas(self) -> None:
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        from grad_trainer.records import MergedDataset
+
+        files = [self._part([{"id": k, "group_id": k}]) for k in ("a", "b")]
+        path = files[1]["url"]
+        table = pq.read_table(path)
+        pq.write_table(table.set_column(table.schema.get_field_index("payload"), "payload", table["payload"].cast(pa.large_string())), path)
+        ds = MergedDataset.from_plan({"deltas": [dict(f, bucket=0) for f in files]}, self.dir / "train", self._download)
+        self.assertEqual([r["group_id"] for r in ds], ["a", "b"])
+
+    def test_training_packs_small_parts_without_crossing_byte_budget(self) -> None:
+        import pyarrow.parquet as pq
+
+        from grad_trainer.records import MergedDataset
+
+        parts = [self._part([{"id": str(i), "group_id": str(i), "prompt": "x" * 2048}]) for i in range(12)]
+        with mock.patch.object(segments, "ROW_GROUP_BYTES", 8192):
+            ds = MergedDataset.from_plan({"deltas": parts}, self.dir / "train", self._download)
+        groups = pq.read_metadata(ds.path).num_row_groups
+        self.assertGreater(groups, 1)
+        self.assertLess(groups, len(parts))
+        self.assertEqual([r["group_id"] for r in ds], [str(i) for i in range(12)])
+
+    def test_training_keeps_base_delta_reconciliation(self) -> None:
+        from grad_trainer.records import MergedDataset
+
+        self._fold([self._part([{"id": "a", "group_id": "original"}, {"id": "b", "group_id": "base"}])], "major", 0)
+        self._fold([self._part([{"id": "a", "group_id": "new"}])], "minor", 0)
+        ds = MergedDataset.from_plan({"base": self.base, "deltas": self.delta}, self.dir / "train", self._download)
+        self.assertEqual(ds.heads[:], [{"id": "b", "group_id": "base"}, {"id": "a", "group_id": "new"}])
+
     def test_minor_then_major_folds_equal_the_reference_merge(self) -> None:
         rng = random.Random(3)
         records = _random_records(rng, 2400, 500)

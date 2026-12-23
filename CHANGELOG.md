@@ -7,6 +7,8 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
+- Stream already merged delta files at training startup so large inline images need no second sort.
+
 ## [0.9.0] - 2026-12-23
 
 ### Breaking changes
