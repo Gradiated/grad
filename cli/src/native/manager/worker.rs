@@ -113,8 +113,11 @@ impl Worker {
     pub(super) fn matches(&self, spec: &Spec, revision: &Revision) -> bool {
         &self.spec == spec && &self.revision == revision
     }
+    pub(super) fn has_clients(&self) -> bool {
+        self.active() || !self.sessions.is_empty()
+    }
     pub(super) fn in_use(&self) -> bool {
-        self.public() || self.active() || !self.sessions.is_empty()
+        self.public() || self.has_clients()
     }
     pub(super) fn exited(&mut self) -> bool {
         self.child.try_wait().ok().flatten().is_some()
@@ -134,7 +137,7 @@ impl Worker {
         };
         self.owners.retain(alive);
         self.sessions.retain(alive);
-        if self.active() || !self.sessions.is_empty() {
+        if self.has_clients() {
             self.last = Instant::now()
         }
         let exited = self.exited();

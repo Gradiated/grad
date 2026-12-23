@@ -160,9 +160,10 @@ async fn remove(State(s): State<Workspace>, Path(name): Path<String>) -> Result<
                 "A run references this dataset. Keep it for replay or choose a new dataset name.",
             ));
         }
-        // A replay of an import or push must never return a deleted resource.
+        // Retain the key and digest. A late retry must not write to a
+        // replacement dataset that happens to have the same name.
         db.execute(
-            "DELETE FROM requests WHERE response->>'id' IN (
+            "UPDATE requests SET response='null' WHERE response->>'id' IN (
                 SELECT id FROM imports WHERE body->>'dataset'=?1
                 UNION ALL SELECT body->>'id' FROM datasets WHERE name=?1
              )",

@@ -15,11 +15,18 @@ from .runner_types import ResumeState
 
 
 @contextmanager
-def run_lock(directory: Path):
-    """Use a stable writable file so exclusive locks also work on NFS."""
-    with (directory / ".run.lock").open("ab") as lock:
+def run_lock(directory: Path, *, resume: bool = False):
+    """Resumes only read the source. Writers need a writable descriptor on NFS."""
+    path = directory / ".run.lock"
+    # Older archives predate locks. New writers acquire theirs before
+    # publishing the first checkpoint, so check for the checkpoint first.
+    if resume and (directory / "latest").is_file() and not path.exists():
+        yield
+        return
+    with path.open("rb" if resume else "ab") as lock:
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            mode = fcntl.LOCK_SH if resume else fcntl.LOCK_EX
+            fcntl.flock(lock, mode | fcntl.LOCK_NB)
         except BlockingIOError as error:
             raise ValueError("This run is still in use. Stop the active trainer before resuming.") from error
         yield

@@ -150,7 +150,8 @@ impl Manager {
         let (spec, env, allow_change) = match request {
             Recovery::Generate { .. } => (&old.spec, &old.worker_env, false),
             Recovery::Load { spec, env, access } => {
-                let allow_change = !old.in_use() || matches!(access, Access::Serve { .. });
+                let allow_change =
+                    !old.has_clients() && (!old.public() || matches!(access, Access::Serve { .. }));
                 (spec, env, allow_change)
             }
         };
@@ -163,17 +164,16 @@ impl Manager {
         };
         if !allow_change && !old.matches(spec, &revision) {
             if !matches!(request, Recovery::Generate { .. }) {
-                return Err(err("Model is still served. Stop it or serve it again to change weights or settings."));
+                return Err(err("Model is in use with different weights or settings. Finish active sessions or stop it before reloading."));
             }
             m.evict(id);
             return Err(err("Model weights changed. Serve the model again."));
         }
         let (spec, env) = (spec.clone(), env.clone());
         let pending = Pending::new(&spec, &revision, serving);
-        if let Err(error) = memory::check(pending.settings.estimated_bytes, m.available(0)) {
-            m.evict(id);
-            return Err(error);
-        }
+        // Memory pressure can clear before the next request. Keep the endpoint
+        // and its owners registered while the exited worker reserves no RAM.
+        memory::check(pending.settings.estimated_bytes, m.available(0))?;
         m.pending = Arc::downgrade(&pending);
         drop(m);
         let result = tokio::select! {

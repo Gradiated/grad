@@ -71,7 +71,7 @@ def _step_summary(metric: dict, total: int | None) -> str:
 def train(args: dict, device: Device, stdout) -> dict:
     with contextlib.ExitStack() as locks:
         if args["action"] == "train" and args.get("resume"):
-            locks.enter_context(run_lock(Path(args["resume"])))
+            locks.enter_context(run_lock(Path(args["resume"]), resume=True))
         return _train(args, device, stdout, locks)
 
 

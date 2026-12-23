@@ -658,6 +658,29 @@ impl Store {
 }
 
 impl Store {
+    /// Legacy metadata has no source ID. A replacement dataset with the
+    /// same name would postdate the saved view, even at version zero.
+    pub async fn legacy_view(
+        &self,
+        ws: &str,
+        name: &str,
+        source_id: &str,
+        view: &Value,
+    ) -> Result<Option<Value>, StoreError> {
+        let sql = format!(
+            "{DATASET} AND workspace_id=$1 AND name=$2 AND metadata->'view'=$4::jsonb
+             AND EXISTS (SELECT 1 FROM grad_datasets src
+                         WHERE src.workspace_id=j.workspace_id AND src.id=$3
+                         AND src.created_at <= j.created_at)"
+        );
+        let row = self
+            .db()
+            .await?
+            .query_opt(&sql, &[&ws, &name, &source_id, &view])
+            .await?;
+        Ok(row.map(|r| r.try_get(0)).transpose()?)
+    }
+
     pub async fn save_view(
         &self,
         ws: &str,

@@ -389,9 +389,26 @@ async fn committed_uploads_replay_after_expiry_without_reparsing_the_file() {
             .unwrap()
             .error_for_status()
             .unwrap();
+        let replacement = json_response(
+            api.request(Method::POST, &format!("datasets/{name}/records"))
+                .json(&json!({"records":[{"prompt":"replacement","completion":"new"}]})),
+        )
+        .await;
         let retry = api
             .request(Method::POST, route)
             .header("idempotency-key", route)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(retry.status(), StatusCode::GONE);
+        let current = api.get(&format!("datasets/{name}")).await;
+        assert_eq!(current["id"], replacement["id"]);
+        assert_eq!(current["version"], 1);
+        assert_eq!(current["record_count"], 1);
+        let retry = api
+            .request(Method::POST, route)
+            .header("idempotency-key", format!("fresh-{name}"))
             .json(&body)
             .send()
             .await
@@ -564,7 +581,7 @@ async fn export_retry_keeps_snapshot_and_refreshes_download_after_restart() {
     let export = |api: &Api, format: &str| {
         api.request(Method::POST, "datasets/tiny/exports")
             .header("idempotency-key", "retry")
-            .json(&json!({"format":format}))
+            .json(&json!({"format":format,"include_raw":false}))
     };
     let (a, b) = tokio::join!(
         json_response(export(&api, "jsonl")),
@@ -574,7 +591,13 @@ async fn export_retry_keeps_snapshot_and_refreshes_download_after_restart() {
     json_response(push(&api, "second")).await;
     api.stop().await;
     let api = Api::start(dir.path()).await;
-    let response = export(&api, "jsonl").send().await.unwrap();
+    let response = api
+        .request(Method::POST, "datasets/tiny/exports")
+        .header("idempotency-key", "retry")
+        .json(&json!({"include_raw":false,"format":"jsonl"}))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(response.headers()["idempotent-replayed"], "true");
     let retry = response.json::<Value>().await.unwrap();
     assert_eq!(retry["id"], a["id"]);

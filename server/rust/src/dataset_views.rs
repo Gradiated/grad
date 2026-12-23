@@ -257,7 +257,16 @@ pub(super) async fn filter(
         .preview_records(ws, &name, input.version)
         .await?
         .ok_or_else(|| missing(&name))?;
+    let source_id = ds.id.clone();
+    let requested = input.name.clone();
     let (target, view, rows) = input.apply(ds, body)?;
+    // Hosted views created before source IDs were recorded used a different
+    // generated name. Only reuse them if their original snapshot still exists.
+    let legacy = json!({"source":name,"version":view["version"],"filter":view["filter"]});
+    let prior = requested.unwrap_or_else(|| filter_name(&name, &legacy));
+    if let Some(saved) = s.store.legacy_view(ws, &prior, &source_id, &legacy).await? {
+        return Ok((StatusCode::OK, Json(saved)));
+    }
     let (created, view) = s.store.save_view(ws, &target, &view, &rows).await?;
     Ok((
         if created {
@@ -267,6 +276,11 @@ pub(super) async fn filter(
         },
         Json(view),
     ))
+}
+
+fn filter_name(name: &str, view: &Value) -> String {
+    let digest = hex::encode(Sha256::digest(view.to_string()));
+    format!("{}-f-{}", &name[..name.len().min(49)], &digest[..12])
 }
 
 impl Filter {
@@ -305,10 +319,7 @@ impl Filter {
         }
         body.sort_all_objects();
         let view = json!({"source":name,"source_id":ds.id,"version":ds.version,"filter":body});
-        let digest = hex::encode(Sha256::digest(view.to_string()));
-        let target = input
-            .name
-            .unwrap_or_else(|| format!("{}-f-{}", &name[..name.len().min(49)], &digest[..12]));
+        let target = input.name.unwrap_or_else(|| filter_name(&name, &view));
         check_slug(&target)?;
         ds.records.retain(|r| {
             if input

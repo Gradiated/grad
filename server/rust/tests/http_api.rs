@@ -235,6 +235,7 @@ async fn exercise(url: String) {
     tokio::spawn(async move {
         conn.await.unwrap();
     });
+    legacy_filter_retries(&api, &store).await;
     run_retries(&api, &client).await;
     dataset_push_retries(&api, tmp.path(), &sha).await;
     let reader = Uuid::new_v4().to_string();
@@ -406,6 +407,27 @@ async fn exercise(url: String) {
     data(other.request(Method::GET, "/v1/runs"), 401).await;
     server.abort();
     let _ = server.await;
+}
+
+async fn legacy_filter_retries(api: &Api, store: &Store) {
+    let records = json!({"records":[{"prompt":"q","completion":"a"}]});
+    let source = api.post("/v1/datasets/source/records", &records, 200).await;
+    let ws = source["workspace_id"].as_str().unwrap();
+    // Seed both kinds of view with the exact identity used before source IDs.
+    let filter = json!({"ids":[]});
+    let legacy = json!({"source":"source","version":1,"filter":filter});
+    let digest = hex::encode(Sha256::digest(legacy.to_string()));
+    let generated = format!("source-f-{}", &digest[..12]);
+    let named = json!({"name":"named","ids":[]});
+    let path = "/v1/datasets/source/filter";
+    for (name, body) in [("named", &named), (generated.as_str(), &filter)] {
+        let (_, saved) = store.save_view(ws, name, &legacy, &[]).await.unwrap();
+        assert_eq!(api.post(path, body, 200).await["id"], saved["id"]);
+    }
+    assert!(store.delete_dataset(ws, "source").await.unwrap());
+    api.post("/v1/datasets/source/records", &records, 200).await;
+    api.post(path, &named, 409).await;
+    assert_ne!(api.post(path, &filter, 201).await["name"], generated);
 }
 
 async fn dataset_push_retries(api: &Api, storage: &std::path::Path, sha: &str) {

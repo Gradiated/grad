@@ -125,6 +125,12 @@ fn replay(db: &Connection, key: &str, digest: &str) -> Result<Option<Value>> {
         .optional()?;
     match saved {
         None => Ok(None),
+        Some((original, Value::Null)) if original == digest => Err(Problem::new(
+            axum::http::StatusCode::GONE,
+            "dataset_deleted",
+            "Dataset deleted",
+            "The original dataset was deleted. Use a new idempotency key for a new write.",
+        )),
         Some((original, value)) if original == digest => Ok(Some(value)),
         Some(_) => Err(grad_store::StoreError::IdempotencyReused.into()),
     }

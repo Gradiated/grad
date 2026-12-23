@@ -93,8 +93,9 @@ async fn export(
     State(s): State<Workspace>,
     Path(name): Path<String>,
     headers: HeaderMap,
-    Json(body): Json<Value>,
+    Json(mut body): Json<Value>,
 ) -> Result<(StatusCode, HeaderMap, Json<Value>)> {
+    body.sort_all_objects();
     let identity = store::Identity::new(&headers, &format!("export:{name}"), &body)?;
     // Bound snapshot memory and avoid encoding a second full copy for a
     // concurrent retry. Ordinary workspace reads and writes stay independent.

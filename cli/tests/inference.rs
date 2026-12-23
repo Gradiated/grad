@@ -908,6 +908,55 @@ fn stop_cancels_an_in_progress_recovery() {
 }
 
 #[cfg(unix)]
+#[test]
+fn serve_cannot_change_weights_under_a_live_agent_after_worker_exit() {
+    use std::{
+        fs,
+        io::{BufRead, BufReader},
+        os::unix::fs::PermissionsExt,
+        process::Stdio,
+    };
+    let home = TempDir::new().unwrap();
+    let worker = fake_worker(&home);
+    let _stop = StopWorkers(&home);
+    let model = home.path().join("session.gguf");
+    fs::write(&model, "first").unwrap();
+    let agent = home.path().join("codex");
+    fs::write(&agent, "#!/bin/sh\necho ready\nread -r _ || exit 0\n").unwrap();
+    fs::set_permissions(&agent, fs::Permissions::from_mode(0o700)).unwrap();
+    let path = std::env::join_paths(
+        std::iter::once(home.path().to_owned())
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let mut launch = grad(&home)
+        .env("PATH", path)
+        .env("GRAD_LLAMA_SERVER", &worker)
+        .args(["launch", "codex", "--local", "--offline", "--model"])
+        .arg(&model)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut output = BufReader::new(launch.stdout.take().unwrap());
+    let mut line = String::new();
+    output.read_line(&mut line).unwrap();
+    assert_eq!(line.trim(), "ready");
+    let run = |args: &[&str]| result(grad(&home).env("GRAD_LLAMA_SERVER", &worker), args);
+    let pid = run(&["ps"])["data"][0]["pid"].as_u64().unwrap();
+    assert!(Command::new("kill")
+        .args(["-KILL", &pid.to_string()])
+        .status()
+        .unwrap()
+        .success());
+    fs::write(&model, "replacement").unwrap();
+    let response = run(&["serve", model.to_str().unwrap(), "--offline", "--detach"]);
+    assert!(launch.wait().unwrap().success());
+    assert_eq!(response["ok"], false, "{response}");
+    assert!(response.to_string().contains("in use"), "{response}");
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn dead_worker_uses_new_weights_only_on_explicit_load() {
     let home = TempDir::new().unwrap();
