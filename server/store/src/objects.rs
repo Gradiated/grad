@@ -287,8 +287,10 @@ pub(crate) type Listing = BoxStream<'static, Result<ObjectMeta, StoreError>>;
 /// One prefix's listing. On S3, each page it waits for, its empty last one
 /// too, is one call: one request. A storage directory makes no requests, so
 /// its whole walk of the prefix is one call, timed by the time spent waiting
-/// on it (the sweep's pauses between ticks aren't). A listing dropped before
-/// it ends is cancelled.
+/// on it (the sweep's pauses between ticks aren't). A call dropped before it
+/// finishes is cancelled: on S3 a page request in flight, so a listing
+/// dropped between pages cancels nothing, and on a storage directory its
+/// walk.
 struct Pages {
     op: &'static str,
     entries: BoxStream<'static, object_store::Result<ObjectMeta>>,
