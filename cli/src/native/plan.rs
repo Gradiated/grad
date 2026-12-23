@@ -27,6 +27,8 @@ pub(super) struct Settings {
     pub context: u32,
     pub quant: String,
     pub estimated_bytes: u64,
+    #[serde(default)]
+    pub in_use: bool,
 }
 
 pub async fn snapshot() -> Snapshot {
@@ -80,6 +82,19 @@ impl Snapshot {
             preference(opts.quantization, active.map(|w| w.quant.as_str())),
         )
     }
+    // The manager checks again when loading, after any downloads.
+    #[cfg(any(unix, test))]
+    fn check_replacement(&self, id: &str, plan: &Recommendation) -> CliResult {
+        if let Some(active) = self.loaded.get(id) {
+            if active.in_use && (active.context != plan.context || active.quant != plan.quant) {
+                return Err(err(format!(
+                    "{id} is in use with different settings. Finish the session or run grad stop {id} before reloading."
+                )));
+            }
+        }
+        Ok(())
+    }
+
     pub fn recommend(
         &self,
         id: &str,
@@ -151,8 +166,11 @@ pub async fn prepare(
             ModelRef::Catalog(id) => {
                 let plan = state.recommend(id, usage, opts)?;
                 // Pull is also useful for preparing files for another machine.
-                if usage != Usage::Pull && plan.fits == Some(false) {
-                    memory::check(plan.bytes, state.capacity(id))?;
+                if usage != Usage::Pull {
+                    state.check_replacement(id, &plan)?;
+                    if plan.fits == Some(false) {
+                        memory::check(plan.bytes, state.capacity(id))?;
+                    }
                 }
                 (
                     assets::materialize(id, plan.quant, mode, opts).await?,
@@ -225,14 +243,18 @@ fn growing_agent_context_can_downshift_inherited_q8_but_respects_explicit_q8() {
         context: TEXT_CONTEXT,
         quant: "q8".into(),
         estimated_bytes: memory::estimate(q8, TEXT_CONTEXT),
+        in_use: false,
     };
-    let snapshot = Snapshot {
+    let mut snapshot = Snapshot {
         available: 7 * 1024 * 1024 * 1024 - active.estimated_bytes,
         loaded: BTreeMap::from([(id.into(), active)]),
     };
     let mut opts = DownloadArgs::default();
     let plan = snapshot.recommend(id, Usage::Agent, &opts).unwrap();
     assert_eq!((plan.quant, plan.fits), ("q4", Some(true)));
+    snapshot.check_replacement(id, &plan).unwrap();
+    snapshot.loaded.get_mut(id).unwrap().in_use = true;
+    assert!(snapshot.check_replacement(id, &plan).is_err());
     opts.quantization = Some(Quantization::Q8);
     let plan = snapshot.recommend(id, Usage::Agent, &opts).unwrap();
     assert_eq!((plan.quant, plan.fits), ("q8", Some(false)));

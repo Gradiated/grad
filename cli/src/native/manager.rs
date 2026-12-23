@@ -12,7 +12,7 @@ use std::{
     time::Instant,
 };
 use tokio::{
-    net::{TcpListener, UnixListener},
+    net::{TcpSocket, UnixListener},
     sync::Mutex,
 };
 
@@ -24,6 +24,7 @@ struct Pending {
     id: String,
     settings: plan::Settings,
     reserved: u64,
+    serving: bool,
 }
 
 #[derive(Default)]
@@ -129,12 +130,15 @@ impl Manager {
         worker_env: BTreeMap<String, String>,
     ) -> CliResult<Value> {
         let id = spec.model.clone();
-        // New listeners must serialize with any outstanding port reservation.
-        if (matches!(access, Access::Session { .. }) || m.public.is_some())
+        // Only a competing serve can own the next public listener.
+        let waiting_for_port = matches!(access, Access::Serve { .. })
+            && m.public.is_none()
+            && m.pending.upgrade().is_some_and(|p| p.serving);
+        if !waiting_for_port
             && m.workers.contains_key(&id)
             && m.reusable(&spec, &Revision::read(&spec.path)?)?
         {
-            return m.attach(state, &id, access, None).await;
+            return m.attach(state, &id, access, None);
         }
         let startup = m.startup.clone();
         let mut cancellation = m.cancel_loads.subscribe();
@@ -148,39 +152,41 @@ impl Manager {
         // Another request may have satisfied this load while we queued.
         let revision = Revision::read(&spec.path)?;
         if m.reusable(&spec, &revision)? {
-            return m.attach(state, &id, access, None).await;
+            return m.attach(state, &id, access, None);
         }
-        let listener = m.reserve_port(access).await?;
+        let socket = m.reserve_port(access)?;
         let required = memory::estimate(revision.bytes, spec.context);
         let pending = Arc::new(Pending {
             id: id.clone(),
             reserved: revision.reservation(spec.context),
+            serving: matches!(access, Access::Serve { .. }),
             settings: plan::Settings {
                 context: spec.context,
                 quant: spec.quant.clone(),
                 estimated_bytes: required,
+                in_use: true,
             },
         });
         m.pending = Arc::downgrade(&pending);
         let previous = m.workers.remove(&id);
         drop(m);
         let replacing = previous.is_some();
-        let start = async {
-            if let Some(old) = previous {
-                // Both copies may not fit. Release the old mappings before loading.
-                old.stop().await?;
+        if let Some(old) = previous {
+            // Both copies may not fit. Release the old mappings before loading.
+            old.stop().await?;
+        }
+        let reload_error = |mut error: CliError| {
+            if replacing {
+                error
+                    .message
+                    .push_str(" The previous idle worker was stopped for this reload.");
             }
-            memory::check(required, state.lock().await.available(0))?;
-            Worker::spawn(spec, revision, worker_env).await
+            error
         };
+        memory::check(required, state.lock().await.available(0)).map_err(reload_error)?;
         let worker = tokio::select! {
             _ = cancellation.changed() => return Err(cancelled()),
-            result = start => result.map_err(|mut error| {
-                if replacing {
-                    error.message.push_str(" The previous idle worker was stopped for this reload.");
-                }
-                error
-            })?,
+            result = Worker::spawn(spec, revision, worker_env) => result.map_err(reload_error)?,
         };
         let mut m = state.lock().await;
         if cancellation.has_changed().unwrap_or(true) {
@@ -188,7 +194,7 @@ impl Manager {
         }
         drop(pending);
         m.workers.insert(id.clone(), worker);
-        let result = m.attach(state, &id, access, listener).await;
+        let result = m.attach(state, &id, access, socket).map_err(reload_error);
         if result.is_err() {
             m.workers.remove(&id);
         }
@@ -212,7 +218,7 @@ impl Manager {
         Ok(false)
     }
 
-    async fn reserve_port(&self, access: Access) -> CliResult<Option<TcpListener>> {
+    fn reserve_port(&self, access: Access) -> CliResult<Option<TcpSocket>> {
         let Access::Serve { port, .. } = access else {
             return Ok(None);
         };
@@ -223,26 +229,35 @@ impl Manager {
             return Ok(None);
         }
         let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-        TcpListener::bind(addr)
-            .await
-            .map(Some)
-            .map_err(|e| err(format!("Cannot serve on {addr}: {e}")))
+        // A successful TCP connect should mean the model is ready.
+        let socket = TcpSocket::new_v4()?;
+        socket.set_reuseaddr(true)?;
+        socket
+            .bind(addr)
+            .map_err(|e| err(format!("Cannot serve on {addr}: {e}")))?;
+        // Preserve fast restarts after TIME_WAIT but exclude another binder
+        // using SO_REUSEADDR throughout the (potentially long) cold start.
+        socket.set_reuseaddr(false)?;
+        Ok(Some(socket))
     }
 
-    async fn attach(
+    fn attach(
         &mut self,
         state: &Shared,
         id: &str,
         access: Access,
-        reserved: Option<TcpListener>,
+        reserved: Option<TcpSocket>,
     ) -> CliResult<Value> {
         if let Access::Serve { port, .. } = access {
             // A shared listener may have closed while this worker was starting.
-            let listener = match reserved {
-                Some(listener) => Some(listener),
-                None => self.reserve_port(access).await?,
+            let socket = match reserved {
+                Some(socket) => Some(socket),
+                None => self.reserve_port(access)?,
             };
-            if let Some(listener) = listener {
+            if let Some(socket) = socket {
+                socket.set_reuseaddr(true)?;
+                let listener = socket.listen(1024)?;
+
                 let app = api(state.clone(), true);
                 self.public = Some((
                     port,
@@ -307,8 +322,10 @@ async fn plans_only_inherit_pending_settings_for_the_lifetime_of_a_load() {
             context: 16384,
             quant: "file".into(),
             estimated_bytes: 4096,
+            in_use: true,
         },
         reserved: 1024,
+        serving: false,
     });
     state.lock().await.pending = Arc::downgrade(&pending);
     let plan = || Manager::apply(state.clone(), Control::Plan);

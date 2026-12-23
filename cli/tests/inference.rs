@@ -663,7 +663,7 @@ fn replacing_a_gguf_refreshes_idle_workers_but_preserves_served_models() {
 
 #[cfg(unix)]
 #[test]
-fn warm_inference_can_finish_during_an_unrelated_cold_start() {
+fn warm_inference_and_serve_can_finish_during_a_private_cold_start() {
     use std::{
         fs, thread,
         time::{Duration, Instant},
@@ -697,6 +697,24 @@ fn warm_inference_can_finish_during_an_unrelated_cold_start() {
     }
     // The slow worker can't become ready until this request returns.
     let response = infer(&warm).output().unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+        .to_string();
+    let served = result(
+        grad(&home).env("GRAD_LLAMA_SERVER", &worker),
+        &[
+            "serve",
+            warm.to_str().unwrap(),
+            "--offline",
+            "--detach",
+            "--port",
+            &port,
+        ],
+    );
+    assert_eq!(served["ok"], true);
     fs::remove_file(gate).unwrap();
     let status = pending.wait().unwrap();
     assert!(response.status.success() && status.success());

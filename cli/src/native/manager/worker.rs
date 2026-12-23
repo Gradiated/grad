@@ -8,6 +8,8 @@ pub(super) struct Revision {
     device: u64,
     inode: u64,
     pub(super) bytes: u64,
+    // Prefer a conservative reload on chmod over silently reusing stale weights
+    // when sync tools restore the original size and modification time.
     changed: (i64, i64),
 }
 impl Revision {
@@ -86,6 +88,7 @@ impl Worker {
             context: self.spec.context,
             quant: self.spec.quant.clone(),
             estimated_bytes: memory::estimate(self.revision.bytes, self.spec.context),
+            in_use: self.in_use(),
         }
     }
 

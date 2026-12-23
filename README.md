@@ -343,11 +343,13 @@ grad launch codex --model "$MODEL" --local
 
 `grad chat` saves completed turns in a private local SQLite database. Use `--ephemeral` to skip history. Pipe a single turn to stdin for scripts and use `--resume ID` to continue one conversation. With no ID, `--resume` continues the latest chat on the selected target. The target must match the original chat. `grad launch` also accepts `claude` and `opencode`. Install the client first. Grad sets up a temporary authenticated connection for the child process. The client controls its own history, tool permissions and network access. Select `--cloud` for hosted chat or coding sessions.
 
+In an interactive terminal, the coding client handles Ctrl+C. To stop an interactive session from a supervisor, send SIGTERM to Grad. Sending SIGINT to the Grad PID alone leaves the client running.
+
 Local inference reuses one worker per model. Chats and coding clients keep their workers loaded. Private workers unload after five idle minutes. A local `.gguf` file also works in place of a model ID.
 
 Text sessions start with 8,192 tokens. `grad launch` raises the context to at least 32,768 tokens for coding agents. Use `--context` to override either default. Subsequent text sessions reuse the loaded context. Set `--quantization q4` for smaller weights or `--quantization q8` for higher precision.
 
-Grad reloads an idle private worker when you change its settings or replace the GGUF. For a model in use or exposed by `grad serve`, finish the session or run `grad stop MODEL` before changing settings. Stop the worker to change device or library settings for a custom runtime.
+Grad reloads an idle private worker when you change its settings or replace the GGUF. Grad checks file identity, size and change time to catch rewrites that preserve modification time. Changing file permissions or hard links can also trigger a reload. For a model in use or exposed by `grad serve`, finish the session or run `grad stop MODEL` before changing settings. Stop the worker to change device or library settings for a custom runtime.
 
 Grad estimates memory use before downloading catalog weights for inference and checks again before loading. Use `grad models pull` to download weights even if the model won't fit on this machine.
 

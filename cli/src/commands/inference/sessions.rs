@@ -213,6 +213,10 @@ async fn run_agent(
         .env_remove("GRADIATED_TOKEN");
     let status = ctx.run_foreground(cmd.args(args)).await?;
     if !status.success() {
+        #[cfg(unix)]
+        if let Some(signal) = std::os::unix::process::ExitStatusExt::signal(&status) {
+            return Err(CliError::silent_exit(128 + signal));
+        }
         return Err(CliError::silent_exit(status.code().unwrap_or(1)));
     }
     Ok(())

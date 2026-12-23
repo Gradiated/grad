@@ -54,7 +54,7 @@ pub struct Ctx {
     #[cfg(unix)]
     pub shutdown: tokio::sync::broadcast::Sender<rustix::process::Signal>,
     #[cfg(unix)]
-    foreground_child: std::sync::atomic::AtomicBool,
+    terminal: tokio::sync::Mutex<()>,
 }
 
 impl Ctx {
@@ -65,14 +65,13 @@ impl Ctx {
             #[cfg(unix)]
             shutdown: tokio::sync::broadcast::Sender::new(2),
             #[cfg(unix)]
-            foreground_child: Default::default(),
+            terminal: Default::default(),
         }
     }
 
     #[cfg(unix)]
     pub fn child_handles_interrupt(&self) -> bool {
-        self.foreground_child
-            .load(std::sync::atomic::Ordering::Relaxed)
+        self.terminal.try_lock().is_err()
     }
 
     /// The terminal sends SIGINT to the entire foreground process group.
@@ -81,17 +80,13 @@ impl Ctx {
         &self,
         cmd: &mut tokio::process::Command,
     ) -> std::io::Result<std::process::ExitStatus> {
-        let mut child = cmd.kill_on_drop(true).spawn()?;
         #[cfg(unix)]
-        self.foreground_child.store(
-            std::io::IsTerminal::is_terminal(&std::io::stdin()),
-            std::sync::atomic::Ordering::Relaxed,
-        );
-        let status = child.wait().await;
-        #[cfg(unix)]
-        self.foreground_child
-            .store(false, std::sync::atomic::Ordering::Relaxed);
-        status
+        let _terminal = if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+            Some(self.terminal.lock().await)
+        } else {
+            None
+        };
+        cmd.kill_on_drop(true).status().await
     }
 
     /// Build an API client from flags, env and the config file without refreshing OAuth tokens.
