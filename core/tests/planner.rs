@@ -1189,6 +1189,16 @@ fn off_policy_excludes_truncated_images_from_mixed_student_estimates() {
             .plan_with_labels_and_rule(req.clone(), rows, 1, None)
             .unwrap()
     };
+    let mut small = image.clone();
+    small["prompt"][0]["content"][0]["image_url"]["url"] =
+        json!("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAQAAAAEACAIAAADTED8x");
+    let fitting = plan(std::slice::from_ref(&small));
+    assert!(fitting["trained_token_fraction"].as_f64().unwrap() > 0.0);
+    small["tools"] = json!([{"type":"function","function":{"name":"lookup"}}]);
+    assert_eq!(
+        fitting["estimated_tokens"],
+        plan(&[small])["estimated_tokens"]
+    );
     let mixed = plan(&[record(), image.clone()]);
     assert_eq!(
         mixed["estimated_tokens"],

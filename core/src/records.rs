@@ -194,7 +194,7 @@ pub(super) fn prompt(record: &Value) -> Vec<Value> {
 }
 
 // Match the teacher labeling task in server/rust/src/evals/plan.rs.
-pub(super) fn labeling_prompt(r: &Value) -> Vec<Value> {
+fn labeling_prompt(r: &Value) -> Vec<Value> {
     let input = array(&r["input"]["messages"]);
     if !input.is_empty() {
         return input.to_vec();
@@ -476,6 +476,12 @@ pub fn measure(
         .max_seq_len
         .unwrap_or_else(|| model["max_context_tokens"].as_u64().unwrap() as usize);
     let image_distill = recipe.image_grid && recipe.off_policy();
+    let answer_tokens = if image_distill {
+        let (cap, estimate) = crate::distill::answer_lengths(recipe, records, render.cpt);
+        cap.min(estimate)
+    } else {
+        0
+    };
     render.train_limit = (recipe.sft_v3 || image_distill).then_some(limit);
     let mut counts = Counts::new(limit);
     let mut uncertain = Counts::new(limit);
@@ -533,11 +539,21 @@ pub fn measure(
                 }
             }
             "distill" if image_distill => {
-                let chat = labeling_prompt(r);
+                let mut chat = labeling_prompt(r);
                 if !chat.iter().any(|m| m["role"] == "user") {
                     Some("record has no user prompt")
                 } else {
-                    let tokens = render.chat(&chat, &[])?;
+                    // label_records appends the teacher's answer after this history.
+                    // It does not copy the teacher request's tool declarations.
+                    for turn in &mut chat {
+                        if turn["role"] == "assistant" {
+                            turn["train"] = json!(false);
+                        }
+                    }
+                    let mut tokens = render.chat(&chat, &[])?;
+                    let prefix = tokens.total + 3;
+                    tokens.trained = answer_tokens.min(limit.saturating_sub(prefix));
+                    tokens.total = prefix + answer_tokens;
                     if tokens.media_cut {
                         uncertain.usable += 1;
                         uncertain.items += usize::from(!eval);

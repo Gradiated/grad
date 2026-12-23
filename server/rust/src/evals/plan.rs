@@ -140,6 +140,20 @@ pub(super) struct Task {
     expected: Option<String>,
 }
 
+fn generation_tool_tokens(row: &Value) -> usize {
+    row["tools"]
+        .as_array()
+        .or_else(|| row["input"]["tools"].as_array())
+        .filter(|tools| !tools.is_empty())
+        .map_or(0, |tools| {
+            Value::Array(tools.clone())
+                .to_string()
+                .encode_utf16()
+                .count()
+                .div_ceil(4)
+        })
+}
+
 fn content(m: &Value) -> String {
     m["content"].as_str().map_or_else(
         || {
@@ -514,6 +528,7 @@ pub(crate) async fn prepare(
     let mut scored = 0;
     let mut tokens = 0;
     let mut media_cost = 0.;
+    let mut tool_tokens = 0usize;
     let model_count = request.models.len() as f64;
     let estimate = |s: &str| s.trim().encode_utf16().count().div_ceil(4);
     let mut rows =
@@ -583,6 +598,10 @@ pub(crate) async fn prepare(
             } else {
                 256. * (model_rates.audio + model_count * judge_rates.audio)
             };
+        }
+        // generation_request forwards tools to the model, not to the judge.
+        if !score && !env {
+            tool_tokens += generation_tool_tokens(row);
         }
         tokens += estimate(&t.prompt.iter().map(content).collect::<Vec<_>>().join("\n"));
         tokens += if score {
@@ -666,7 +685,7 @@ pub(crate) async fn prepare(
     if outputs > i32::MAX as usize {
         return Err(Problem::invalid("Too many evaluation outputs."));
     }
-    let cost = (tokens as f64 * model_rates.text
+    let cost = ((tokens + tool_tokens) as f64 * model_rates.text
         + (tokens + count * 400) as f64 * model_count * judge_rates.text
         + media_cost)
         * samples as f64
@@ -765,6 +784,21 @@ fn same_environment(a: &Value, b: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn generation_tools_use_the_same_precedence_as_the_teacher_request() {
+        let tools = json!([{"type":"function","function":{"name":"lookup"}}]);
+        let direct = generation_tool_tokens(&json!({"tools":tools}));
+        assert!(direct > 0);
+        assert_eq!(
+            direct,
+            generation_tool_tokens(&json!({"input":{"tools":tools}}))
+        );
+        assert_eq!(
+            0,
+            generation_tool_tokens(&json!({"tools":[],"input":{"tools":tools}}))
+        );
+    }
 
     #[test]
     fn rates_charge_only_forwarded_media_at_each_targets_grid_and_price() {

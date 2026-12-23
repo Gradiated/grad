@@ -1,7 +1,7 @@
 //! Meter the student and its colocated teacher in student-price tokens.
 use crate::{
     invalid,
-    records::{labeling_prompt, prompt, reference, Counts, Split},
+    records::{prompt, reference, Counts, Split},
     render::{text_tokens, Renderer},
     request::Recipe,
     schedule::round,
@@ -13,6 +13,29 @@ pub struct Teacher {
     pub summary: Value,
     pub cost: f64,
     pub memory: Value,
+}
+
+pub(super) fn answer_lengths(r: &Recipe, records: &[Value], cpt: f64) -> (usize, usize) {
+    let explicit = r
+        .rollout
+        .as_ref()
+        .and_then(|roll| roll.max_new_tokens.as_ref())
+        .and_then(Value::as_u64)
+        .map(|v| v as usize);
+    let max_new = explicit.filter(|_| !r.off_policy()).unwrap_or_else(|| {
+        let mut lengths: Vec<_> = records
+            .iter()
+            .filter_map(reference)
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| text_tokens(&s, cpt) + 1)
+            .collect();
+        if lengths.is_empty() {
+            return 256;
+        }
+        lengths.sort_unstable();
+        (lengths[lengths.len() * 95 / 100].div_ceil(32) * 32).clamp(32, 1024)
+    });
+    (explicit.unwrap_or(1024), max_new)
 }
 
 pub fn resolve(
@@ -43,56 +66,29 @@ pub fn resolve(
             warnings.push(format!("Teacher '{id}' is smaller than the student '{}'; distillation usually copies a larger model.",model["id"].as_str().unwrap()));
         }
     }
-    let mut render = Renderer::new(r, model)?;
-    let explicit = r
-        .rollout
-        .as_ref()
-        .and_then(|roll| roll.max_new_tokens.as_ref())
-        .and_then(Value::as_u64)
-        .map(|v| v as usize);
-    let max_new = explicit.filter(|_| !r.off_policy()).unwrap_or_else(|| {
-        let mut lengths: Vec<_> = records
-            .iter()
-            .filter_map(reference)
-            .filter(|s| !s.trim().is_empty())
-            .map(|s| text_tokens(&s, render.cpt) + 1)
-            .collect();
-        if lengths.is_empty() {
-            return 256;
-        }
-        lengths.sort_unstable();
-        (lengths[lengths.len() * 95 / 100].div_ceil(32) * 32).clamp(32, 1024)
-    });
+    let render = Renderer::new(r, model)?;
+    let (cap, max_new) = answer_lengths(r, records, render.cpt);
     if r.off_policy() {
         // Only the student runs on the training device. The separate eval
         // covers teacher generation, possibly on a different tokenizer.
-        let cap = explicit.unwrap_or(1024);
-        render.train_limit = r.image_grid.then_some(counts.limit);
-        let mut uncertain = 0;
-        let mut tokens = 0;
-        for (record, &held) in records.iter().zip(&split.held) {
-            if held {
-                continue;
-            }
-            let prompt = if r.image_grid {
-                labeling_prompt(record)
-            } else {
-                prompt(record)
-            };
-            if prompt.iter().any(|m| m["role"] == "user") {
-                let rendered = render.chat(&prompt, &[])?;
-                let student = rendered.total + 3 + cap.min(max_new);
-                if rendered.media_cut {
-                    uncertain += student;
-                } else {
-                    tokens += student;
+
+        let tokens = if r.image_grid {
+            // measure already includes the estimated teacher answer and skips
+            // prompts whose images would be truncated by the student.
+            counts.tokens
+        } else {
+            let mut tokens = 0;
+            for (record, &held) in records.iter().zip(&split.held) {
+                if held {
+                    continue;
+                }
+                let prompt = prompt(record);
+                if prompt.iter().any(|m| m["role"] == "user") {
+                    tokens += render.chat(&prompt, &[])?.total + 3 + cap.min(max_new);
                 }
             }
-        }
-        // Match measure's fallback when no student prompt is likely to fit.
-        if tokens == 0 {
-            tokens = uncertain;
-        }
+            tokens
+        };
         counts.billable = Some(tokens * r.epochs.unwrap_or(1));
         params["rollout"] = json!({"kind":"off_policy","max_new_tokens":cap});
         return Ok(result);
