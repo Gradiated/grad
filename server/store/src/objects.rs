@@ -746,10 +746,17 @@ impl Objects {
         match self {
             Self::S3(s) => Ok(s.internal.clone()),
             Self::Local(dir) => {
-                std::fs::create_dir_all(dir)?;
-                Ok(Arc::new(
-                    object_store::local::LocalFileSystem::new_with_prefix(dir).map_err(err)?,
-                ))
+                // The caller gets a bare error, so its cause is logged.
+                let failed = |error: &dyn std::fmt::Display| {
+                    report!(
+                        "Opening storage directory {} failed: {error}",
+                        dir.display()
+                    );
+                    StoreError::Storage
+                };
+                std::fs::create_dir_all(dir).map_err(|e| failed(&e))?;
+                let store = object_store::local::LocalFileSystem::new_with_prefix(dir);
+                Ok(Arc::new(store.map_err(|e| failed(&e))?))
             }
         }
     }
@@ -1089,10 +1096,15 @@ impl Objects {
     /// PUT: publishing a training artifact fails its run on that.
     async fn put_file_multipart(&self, path: Path, file: &std::path::Path) -> Result<(), Failure> {
         use tokio::io::AsyncReadExt;
-        let mut reader = tokio::fs::File::open(file).await.map_err(Failure::local)?;
-        let store = self.open()?;
         // The caller gets a bare error, so its cause is logged.
         let key = path.to_string();
+        let opened = tokio::fs::File::open(file).await;
+        let mut reader = opened.map_err(|e| {
+            let path = file.display();
+            report!("Multipart PUT {key}: opening {path} failed: {e}");
+            Failure::local(e)
+        })?;
+        let store = self.open()?;
         let failed = |error: &dyn std::fmt::Display| {
             report!(
                 "Multipart PUT {key} failed: {}",
