@@ -1,7 +1,7 @@
 //! Meter the student and its colocated teacher in student-price tokens.
 use crate::{
     invalid,
-    records::{prompt, reference, Counts, Split},
+    records::{labeling_prompt, prompt, reference, Counts, Split},
     render::{text_tokens, Renderer},
     request::Recipe,
     schedule::round,
@@ -74,7 +74,11 @@ pub fn resolve(
             if held {
                 continue;
             }
-            let prompt = prompt(record);
+            let prompt = if r.image_grid {
+                labeling_prompt(record)
+            } else {
+                prompt(record)
+            };
             if prompt.iter().any(|m| m["role"] == "user") {
                 let rendered = render.chat(&prompt, &[])?;
                 let student = rendered.total + 3 + cap.min(max_new);

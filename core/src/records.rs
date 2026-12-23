@@ -193,6 +193,23 @@ pub(super) fn prompt(record: &Value) -> Vec<Value> {
     prompt
 }
 
+// Match the teacher labeling task in server/rust/src/evals/plan.rs.
+pub(super) fn labeling_prompt(r: &Value) -> Vec<Value> {
+    let input = array(&r["input"]["messages"]);
+    if !input.is_empty() {
+        return input.to_vec();
+    }
+    if let Some(raw) = r.get("prompt") {
+        return messages(raw, "user");
+    }
+    let chat = array(&r["messages"]);
+    let end = chat
+        .iter()
+        .rposition(|m| m["role"] == "assistant")
+        .unwrap_or(chat.len());
+    chat[..end].to_vec()
+}
+
 fn grpo_prompt(r: &Value) -> Vec<Value> {
     let input = array(&r["input"]["messages"]);
     if !input.is_empty() {
@@ -515,6 +532,23 @@ pub fn measure(
                     Some("record is neither a {prompt, chosen, rejected} pair nor a chosen/rejected trajectory")
                 }
             }
+            "distill" if image_distill => {
+                let chat = labeling_prompt(r);
+                if !chat.iter().any(|m| m["role"] == "user") {
+                    Some("record has no user prompt")
+                } else {
+                    let tokens = render.chat(&chat, &[])?;
+                    if tokens.media_cut {
+                        uncertain.usable += 1;
+                        uncertain.items += usize::from(!eval);
+                        uncertain.add(tokens, eval);
+                    } else {
+                        counts.items += usize::from(!eval);
+                        counts.add(tokens, eval);
+                    }
+                    None
+                }
+            }
             _ => {
                 let chat = conversation(r);
                 let (tokens, reason) = if chat.is_empty() {
@@ -564,11 +598,7 @@ pub fn measure(
                 };
                 // Only tokenization can confirm truncation. Keep these records eligible,
                 // but estimate the schedule using rows likely to survive when possible.
-                let uncertain_student = image_distill && render.chat(&prompt(r), &[])?.media_cut;
-                if reason.is_none()
-                    && (uncertain_student
-                        || (recipe.sft_v3 && (tokens.trained == 0 || tokens.media_cut)))
-                {
+                if recipe.sft_v3 && reason.is_none() && (tokens.trained == 0 || tokens.media_cut) {
                     uncertain.usable += 1;
                     uncertain.items += usize::from(!eval);
                     uncertain.add(tokens, eval);
