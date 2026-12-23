@@ -1217,6 +1217,22 @@ fn off_policy_excludes_truncated_images_from_mixed_student_estimates() {
             .plan_with_labels_and_rule(req.clone(), rows, 1, None)
             .unwrap()
     };
+    let system = json!({"role":"system","content":"instructions"});
+    for bad in [
+        json!({"prompt":[system]}),
+        json!({"input":{"messages":[system]}}),
+    ] {
+        let err = catalog
+            .plan_with_labels_and_rule(req.clone(), &[image.clone(), bad], 1, None)
+            .unwrap_err();
+        assert!(err.to_string().contains("no user message"));
+    }
+    for skipped in [json!({"messages":[system]}), json!({"prompt":[]})] {
+        assert_eq!(
+            plan(&[image.clone(), skipped])["estimated_tokens"],
+            plan(std::slice::from_ref(&image))["estimated_tokens"]
+        );
+    }
     let mut small = image.clone();
     small["prompt"][0]["content"][0]["image_url"]["url"] =
         json!("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAQAAAAEACAIAAADTED8x");

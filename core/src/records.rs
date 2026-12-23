@@ -207,7 +207,14 @@ fn labeling_prompt(r: &Value) -> Vec<Value> {
         .iter()
         .rposition(|m| m["role"] == "assistant")
         .unwrap_or(chat.len());
-    chat[..end].to_vec()
+    // Only the messages form is filtered for a user turn by the teacher.
+    // Explicit nonempty prompts must pass the student's template validation.
+    let prompt = &chat[..end];
+    if prompt.iter().any(|m| m["role"] == "user") {
+        prompt.to_vec()
+    } else {
+        Vec::new()
+    }
 }
 
 fn grpo_prompt(r: &Value) -> Vec<Value> {
@@ -540,7 +547,7 @@ pub fn measure(
             }
             "distill" if image_distill => {
                 let mut chat = labeling_prompt(r);
-                if !chat.iter().any(|m| m["role"] == "user") {
+                if chat.is_empty() {
                     Some("record has no user prompt")
                 } else {
                     // label_records appends the teacher's answer after this history.
