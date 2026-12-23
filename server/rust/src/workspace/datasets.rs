@@ -274,18 +274,28 @@ async fn push(
     Json(req): Json<Push>,
 ) -> Result<(StatusCode, HeaderMap, Json<Value>)> {
     common::check_slug(&name)?;
-    let records = match (req.records, req.upload_id, req.format.as_deref()) {
-        (Some(rows), None, None) if (1..=50_000).contains(&rows.len()) => rows,
-        (Some(_), None, None) => {
-            return Err(Problem::invalid(
-                "Provide 1 to 50,000 inline records or a staged JSONL upload.",
-            ))
+    let scope = format!("push:{name}");
+    let (rows, identity) = match (req.records, req.upload_id, req.format.as_deref()) {
+        (Some(rows), None, None) => {
+            if !(1..=50_000).contains(&rows.len()) {
+                return Err(Problem::invalid(
+                    "Provide 1 to 50,000 inline records or a staged JSONL upload.",
+                ));
+            }
+            let rows = datasets::validate(rows).await?;
+            let identity = Identity::new(&headers, &scope, &(&rows, &req.metadata))?;
+            (rows, identity)
         }
-        (None, Some(sha), format) => s.uploads.read("local", &sha, format).await?,
+        (None, Some(sha), format) => {
+            let identity = Identity::new(&headers, &scope, &(&sha, format, &req.metadata))?;
+            if let Some(data) = s.db.replay(&identity).await? {
+                return Ok(datasets::push_response(data, true));
+            }
+            let rows = s.uploads.read("local", &sha, format).await?;
+            (datasets::validate(rows).await?, identity)
+        }
         _ => return Err(Problem::invalid("Expected dataset records or an upload.")),
     };
-    let rows = datasets::validate(records).await?;
-    let identity = Identity::new(&headers, &format!("push:{name}"), &(&rows, &req.metadata))?;
     s.db.write(identity, move |db| {
         append(db, &name, req.metadata.into(), rows, None)
     })
@@ -301,6 +311,13 @@ async fn import(
 ) -> Result<(StatusCode, HeaderMap, Json<Value>)> {
     common::check_slug(&name)?;
     let identity = Identity::new(&headers, &format!("import:{name}"), &body)?;
+    if let Some(job) = s.db.replay(&identity).await? {
+        return Ok((
+            StatusCode::ACCEPTED,
+            common::replay_headers(true),
+            Json(job),
+        ));
+    }
     let source = &body["source"];
     if source["kind"] != "upload" || !matches!(body["connector"].as_str(), None | Some("auto")) {
         return Err(Problem::unsupported(

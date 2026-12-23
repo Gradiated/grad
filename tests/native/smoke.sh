@@ -106,13 +106,17 @@ echo "Reading the dataset after shutdown must restart the API automatically"
 grad_cli --json datasets records native-smoke > after.json
 cmp before.json after.json
 echo "Recover SQLite after an abrupt exit"
-crash_workspace() {
-  python3 - "$native/server.json" <<'PYTHON'
+signal_workspace() {
+  python3 - "$native/server.json" "$1" <<'PYTHON'
 import json, os, signal, sys, time
 from pathlib import Path
 pid = json.loads(Path(sys.argv[1]).read_text())["pid"]
 assert pid > 1
-os.kill(pid, signal.SIGKILL)
+if sys.argv[2] == "group":
+    assert os.getpgid(pid) == pid and pid != os.getpgrp()
+    os.killpg(pid, signal.SIGINT)
+else:
+    os.kill(pid, signal.SIGKILL)
 for _ in range(100):
     try:
         os.kill(pid, 0)
@@ -121,7 +125,7 @@ for _ in range(100):
     time.sleep(0.05)
 PYTHON
 }
-crash_workspace
+signal_workspace crash
 grad_cli --json datasets records native-smoke > recovered.json
 cmp before.json recovered.json
 test ! -d "$XDG_DATA_HOME/gradiated/local/postgres"
@@ -172,22 +176,31 @@ grad_cli datasets push held ./tiny.jsonl
 grad_cli train --dataset held --model test/tiny-qwen3 --recipe sft --name interrupted
 wait_for_snapshot interrupted
 grad_cli train --dataset held --model test/tiny-qwen3 --recipe sft --name pending
-crash_workspace
+signal_workspace crash
 GRAD_SMOKE_PYTHON="$work/hold-trainer" grad_cli --json runs inspect interrupted > interrupted.json
 wait_for_snapshot pending
-python3 - <<'PY'
-import json, os
+assert_interrupted() {
+  python3 - "$1" <<'PY'
+import json, os, sys, time
 from pathlib import Path
-assert json.loads(Path("interrupted.json").read_text())["data"]["status"] == "failed"
-try:
-    os.kill(int((Path.home() / "interrupted.pid").read_text()), 0)
-except ProcessLookupError:
-    pass
+name = sys.argv[1]
+assert json.loads(Path(name + ".json").read_text())["data"]["status"] == "failed"
+pid = int((Path.home() / (name + ".pid")).read_text())
+for _ in range(100):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        break
+    time.sleep(0.05)
 else:
     raise AssertionError("Previous trainer still alive after recovery")
 PY
-grad_cli runs cancel pending
-grad_cli ui --stop
+}
+assert_interrupted interrupted
+echo "Interrupting the API process group must also stop its trainer"
+signal_workspace group
+grad_cli --json runs inspect pending > pending.json
+assert_interrupted pending
 grad_cli --json runs inspect first > cancelled.json
 python3 -c 'import json; assert json.load(open("cancelled.json"))["data"]["status"] == "cancelled"'
 if [[ ${GRAD_SMOKE_TRAIN:-0} == 1 ]]; then

@@ -267,3 +267,108 @@ async fn queue_write_failure_does_not_take_down_reader_api() {
     }
     api.stop().await;
 }
+
+#[tokio::test]
+async fn v1_upgrade_preserves_versions_and_allows_reusing_an_old_digest() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("workspace.sqlite3");
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch(include_str!("../src/workspace/schema.sql"))
+        .unwrap();
+    db.execute(
+        "INSERT INTO datasets VALUES('tiny',?)",
+        [json!({"name":"tiny","version":2})],
+    )
+    .unwrap();
+    db.execute_batch(
+        r#"
+        INSERT INTO versions VALUES('tiny',1,'a','{"version":1}');
+        INSERT INTO versions VALUES('tiny',2,'b','{"version":2}');
+    "#,
+    )
+    .unwrap();
+    drop(db);
+    let api = Api::start(dir.path()).await;
+    assert_eq!(
+        api.get("datasets/tiny/versions").await["data"],
+        json!([{"version":2},{"version":1}])
+    );
+    api.stop().await;
+    let db = rusqlite::Connection::open(path).unwrap();
+    assert_eq!(
+        db.query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0))
+            .unwrap(),
+        2
+    );
+    db.execute(
+        "INSERT INTO versions VALUES('tiny',3,'a',?)",
+        [json!({"version":3})],
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn committed_uploads_replay_after_expiry_without_reparsing_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let uploads = dir.path().join("uploads/local");
+    std::fs::create_dir_all(&uploads).unwrap();
+    let row = json!({"messages":[
+        {"role":"user","content":"Hi","value":"label"},
+        {"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"lookup","arguments":"{}"}}],"value":"label"},
+        {"role":"assistant","content":null,"function_call":{"name":"lookup"},"value":"label"},
+        {"role":"assistant","content":"","refusal":"no","value":"label"}
+    ]});
+    let raw = format!("{row}\n");
+    let digest = hex::encode(Sha256::digest(&raw));
+    let path = uploads.join(&digest);
+    std::fs::write(&path, raw).unwrap();
+    let requests = [
+        (
+            "datasets/pushed/records",
+            json!({"upload_id":digest,"format":"jsonl"}),
+        ),
+        (
+            "datasets/imported/imports",
+            json!({"source":{"kind":"upload","upload_id":digest,"format":"jsonl"}}),
+        ),
+    ];
+    let api = Api::start(dir.path()).await;
+    let mut replies = Vec::new();
+    for (route, body) in &requests {
+        let request = api
+            .request(Method::POST, route)
+            .header("idempotency-key", *route)
+            .json(body);
+        replies.push(json_response(request).await);
+    }
+    let records = api.get("datasets/imported/records").await;
+    let messages = &records["data"][0]["messages"];
+    assert_eq!(messages[0]["content"], "Hi");
+    assert_eq!(messages[1]["tool_calls"], row["messages"][1]["tool_calls"]);
+    assert!(messages[1]["content"].is_null() && messages[2]["content"].is_null());
+    assert_eq!(messages[3]["content"], "");
+    api.stop().await;
+    std::fs::remove_file(path).unwrap();
+    let api = Api::start(dir.path()).await;
+    for ((route, body), original) in requests.iter().zip(replies) {
+        let post = |body: &Value| {
+            api.request(Method::POST, route)
+                .header("idempotency-key", *route)
+                .json(body)
+        };
+        let replay = post(body).send().await.unwrap();
+        assert_eq!(replay.headers()["idempotent-replayed"], "true");
+        assert_eq!(replay.json::<Value>().await.unwrap(), original);
+        let mut changed = body.clone();
+        if changed.get("source").is_some() {
+            changed["source"]["format"] = "auto".into();
+        } else {
+            changed["format"] = "auto".into();
+        }
+        assert_eq!(
+            post(&changed).send().await.unwrap().status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+    }
+    api.stop().await;
+}

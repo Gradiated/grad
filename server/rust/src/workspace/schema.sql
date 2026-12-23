@@ -14,7 +14,8 @@ CREATE TABLE versions(
     version INTEGER NOT NULL,
     digest TEXT NOT NULL,
     body TEXT NOT NULL,
-    PRIMARY KEY(dataset,version)
+    PRIMARY KEY(dataset,version),
+    UNIQUE(dataset,digest)
 ) STRICT;
 CREATE INDEX run_status ON runs(body->>'status');
 PRAGMA user_version=1;

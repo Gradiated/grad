@@ -24,13 +24,21 @@ fn chat(turns: &mut [Value]) {
             };
             fields.insert("role".into(), role.into());
         }
-        if let Some(value) = fields.remove("value") {
-            if fields
-                .get("content")
-                .is_none_or(|v| v.is_null() || v.as_str().is_some_and(|s| s.trim().is_empty()))
-                && !value.is_number()
-            {
-                fields.insert("content".into(), value);
+        // A blank tool call or refusal is intentional. Its value may be
+        // an annotation rather than text for the assistant to learn.
+        let has_action = ["tool_calls", "function_call", "refusal"]
+            .iter()
+            .any(|key| fields.get(*key).is_some_and(|v| !v.is_null()));
+        let blank = fields
+            .get("content")
+            .is_none_or(|v| v.is_null() || v.as_str().is_some_and(|s| s.trim().is_empty()));
+        if blank && !has_action {
+            if let Some(value) = fields.remove("value") {
+                if value.is_number() && !fields.contains_key("content") {
+                    fields.insert("content".into(), value.to_string().into());
+                } else if !value.is_number() && !value.is_null() {
+                    fields.insert("content".into(), value);
+                }
             }
         }
     }

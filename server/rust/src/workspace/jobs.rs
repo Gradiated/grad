@@ -111,7 +111,12 @@ async fn execute(s: &Workspace, id: &str, run: Value) -> Result<Value> {
     .map_err(|_| Problem::invalid("Cannot prepare the local trainer."))?;
     // Keep the write end alive until this future completes or is dropped.
     // The supervisor must survive the API long enough to reap the trainer.
-    let mut child = Command::new(std::env::current_exe().map_err(|_| Problem::internal())?)
+    let mut supervisor = Command::new(std::env::current_exe().map_err(|_| Problem::internal())?);
+    // Group signals (including terminal Ctrl+C) must not kill the supervisor
+    // before it sees the pipe close and reaps the trainer's process group.
+    #[cfg(unix)]
+    supervisor.process_group(0);
+    let mut child = supervisor
         .arg("local-trainer")
         .env("GRAD_STORAGE_DIR", s.root.as_ref())
         .stdin(Stdio::piped())

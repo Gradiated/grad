@@ -29,14 +29,16 @@ impl Store {
             "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;",
         )?;
         let tx = db.transaction()?;
-        match tx.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))? {
-            0 => tx.execute_batch(include_str!("schema.sql"))?,
-            1 => (),
-            _ => {
-                return Err(Problem::unsupported(
-                    "This workspace needs a newer Grad version.",
-                ))
-            }
+        let version = tx.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))?;
+        let migrations = [
+            include_str!("schema.sql"),
+            include_str!("restore_versions.sql"),
+        ];
+        let pending = migrations
+            .get(version as usize..)
+            .ok_or_else(|| Problem::unsupported("This workspace needs a newer Grad version."))?;
+        for migration in pending {
+            tx.execute_batch(migration)?;
         }
         tx.commit()?;
         Ok(Self(Arc::new(Mutex::new(db))))
@@ -58,6 +60,15 @@ impl Store {
         .map_err(|_| Problem::internal())?
     }
 
+    // Staged inputs may expire after commit. Check before reading them, then
+    // check again in write() to serialize concurrent submissions of one key.
+    pub async fn replay(&self, identity: &Identity) -> Result<Option<Value>> {
+        let Some((key, digest)) = identity.0.clone() else {
+            return Ok(None);
+        };
+        self.transaction(move |db| replay(db, &key, &digest)).await
+    }
+
     pub async fn write(
         &self,
         identity: Identity,
@@ -67,17 +78,7 @@ impl Store {
             let Some((key, digest)) = identity.0 else {
                 return Ok((work(db)?, false));
             };
-            if let Some((original, value)) = db
-                .query_row(
-                    "SELECT digest,response FROM requests WHERE key=?1",
-                    [&key],
-                    |r| Ok((r.get::<_, String>(0)?, r.get(1)?)),
-                )
-                .optional()?
-            {
-                if original != digest {
-                    return Err(grad_store::StoreError::IdempotencyReused.into());
-                }
+            if let Some(value) = replay(db, &key, &digest)? {
                 return Ok((value, true));
             }
             let value = work(db)?;
@@ -88,6 +89,21 @@ impl Store {
             Ok((value, false))
         })
         .await
+    }
+}
+
+fn replay(db: &Connection, key: &str, digest: &str) -> Result<Option<Value>> {
+    let saved = db
+        .query_row(
+            "SELECT digest,response FROM requests WHERE key=?1",
+            [key],
+            |r| Ok((r.get::<_, String>(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    match saved {
+        None => Ok(None),
+        Some((original, value)) if original == digest => Ok(Some(value)),
+        Some(_) => Err(grad_store::StoreError::IdempotencyReused.into()),
     }
 }
 
