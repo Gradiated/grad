@@ -348,18 +348,18 @@ class MergedDataset(Sequence[dict[str, Any]]):
         out = workdir / "dataset.parquet"
         con = dataset_sql.connect(temp_dir=str(workdir / "duckdb-tmp"))
         try:
-            columns = (*dataset_sql.MERGED_COLUMNS, "json_extract_string(payload, '$.group_id') AS group_id")
             schema = None
             writer: pq.ParquetWriter | None = None
             keys: list[pa.RecordBatch] = []
-            for batch in dataset_sql.iter_merged(con, dataset_sql.Plan.from_wire(wire), columns=columns):
+            plan_local = dataset_sql.Plan.from_wire(wire)
+            for batch in dataset_sql.training_batches(con, plan_local):
                 if writer is None:
                     schema = batch.schema
                     writer = pq.ParquetWriter(out, schema, compression="zstd")
                 writer.write_batch(batch, row_group_size=_ROW_GROUP)
                 keys.append(_own_copy(batch.select(list(_SPLIT_KEYS))))
             if writer is None:
-                empty = con.execute(f"SELECT {', '.join(columns)} FROM ({dataset_sql._EMPTY})").to_arrow_table()
+                empty = con.execute(f"SELECT {', '.join(dataset_sql.TRAINING_COLUMNS)} FROM ({dataset_sql._EMPTY})").to_arrow_table()
                 pq.write_table(empty, out)
             else:
                 writer.close()
