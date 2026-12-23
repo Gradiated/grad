@@ -42,6 +42,7 @@ class LocalRunTest(unittest.TestCase):
         from grad_trainer.local_state import run_lock
 
         prior = self.run.directory
+        (prior / ".run.lock").unlink()
         for reason in ("no complete checkpoint", "already finished"):
             with self.assertRaisesRegex(ValueError, reason), run_lock(prior, resume=True):
                 self.resume()
@@ -52,6 +53,7 @@ class LocalRunTest(unittest.TestCase):
         from grad_trainer.local_state import run_lock
 
         self.save(self.run, 1)
+        (self.run.directory / ".run.lock").unlink()
         with run_lock(self.run.directory, resume=True):
             self.assertEqual(self.resume().resume.step, 1)
         self.assertFalse((self.run.directory / ".run.lock").exists())

@@ -14,25 +14,15 @@ import shutil
 from .runner_types import ResumeState
 
 
-def _check_unfinished(directory: Path) -> None:
-    if (directory / "artifact.grad.tar.gz").exists():
-        raise ValueError("This run has already finished.")
-
-
 @contextmanager
 def run_lock(directory: Path, *, resume: bool = False):
     """Resumes only read the source. Writers need a writable descriptor on NFS."""
     path = directory / ".run.lock"
-    # Older archives predate locks. New writers acquire theirs before
-    # publishing the first checkpoint, so check for the checkpoint first.
-    if resume:
-        published = (directory / "latest").is_file()
-        if not path.exists():
-            if not published:
-                _check_unfinished(directory)
-                raise ValueError("This run has no complete checkpoint yet.")
-            yield
-            return
+    # Older runs predate locks. Leave validation of their plan, inputs and
+    # checkpoint to LocalRun.create without modifying the source directory.
+    if resume and not path.exists():
+        yield
+        return
     with path.open("rb" if resume else "ab") as lock:
         try:
             mode = fcntl.LOCK_SH if resume else fcntl.LOCK_EX
@@ -57,7 +47,8 @@ class LocalRun:
         resume = None
         if previous:
             prior = Path(previous)
-            _check_unfinished(prior)
+            if (prior / "artifact.grad.tar.gz").exists():
+                raise ValueError("This run has already finished.")
             saved = json.loads((prior / "plan.json").read_text())
             before, after = saved["resolved_config"], plan["resolved_config"]
             changed = sorted(key for key in before.keys() | after.keys()
@@ -87,6 +78,9 @@ class LocalRun:
             if not resume.checkpoint_dir.is_dir():
                 raise ValueError("Missing or invalid local checkpoint.")
         directory.mkdir(mode=0o700, parents=True)
+        # The CLI reads plan.json before resuming. Publish the lock file first
+        # so a new run is never mistaken for a lockless archive.
+        (directory / ".run.lock").touch()
         (directory / "plan.json").write_text(json.dumps(plan, indent=2))
         (directory / "records.sha256").write_text(digest)
         if resume:
