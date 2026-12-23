@@ -13,6 +13,8 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 - Local training resume errors identify changed resolved settings and distinguish changed records without printing their values.
 
+- grad-server exports `grad_storage_operation_duration_seconds` and `grad_storage_operation_errors_total` again, so the object storage alert and dashboard panels work. `grad_storage_operations_cancelled_total` counts the calls whose caller stopped waiting.
+
 ## [0.8.0] - 2026-12-22
 
 - Fine-tune Inkling 2 Mini with text SFT and export attention LoRA adapters ([#291](https://github.com/Gradiated/grad/pull/291)).

@@ -13,9 +13,9 @@ use futures_util::future::{BoxFuture, FutureExt, Shared};
 use grad_store::{
     billing::UsageBacklog,
     metrics::{
-        Histogram, JobOutcomes, JobTimings, Queries, Snapshot, CHECKPOINT_REASONS,
+        Histogram, JobOutcomes, JobTimings, Queries, Snapshot, StorageOps, CHECKPOINT_REASONS,
         CLAIM_LATENCY_BUCKETS, JOB_DURATION_BUCKETS, JOB_ERROR_CODES, KINDS, REACHABLE_OUTCOMES,
-        STATES,
+        STATES, STORAGE_DURATION_BUCKETS,
     },
     Store,
 };
@@ -874,6 +874,66 @@ fn timing_metrics(body: &mut String, timings: &JobTimings) {
     }
 }
 
+/// Each op the backend can call starts at 0, so the first failure after a
+/// restart raises the error rate GradStorageErrors reads.
+fn with_zero_storage(
+    mut ops: StorageOps,
+    reachable: impl IntoIterator<Item = &'static str>,
+) -> StorageOps {
+    for op in reachable {
+        ops.durations
+            .entry(op)
+            .or_insert_with(|| Histogram::new(STORAGE_DURATION_BUCKETS));
+        ops.errors.entry(op).or_default();
+        ops.cancelled.entry(op).or_default();
+    }
+    ops
+}
+
+fn storage_metrics(body: &mut String, ops: &StorageOps) {
+    family(
+        body,
+        "grad_storage_operation_duration_seconds",
+        "histogram",
+        "Object storage operation duration, by operation.",
+    );
+    for (op, duration) in &ops.durations {
+        let labels = format!("op=\"{}\"", label(op));
+        histogram(
+            body,
+            "grad_storage_operation_duration_seconds",
+            &labels,
+            duration,
+        );
+    }
+    family(
+        body,
+        "grad_storage_operation_errors_total",
+        "counter",
+        "Object storage operations that failed, by operation.",
+    );
+    for (op, count) in &ops.errors {
+        let _ = writeln!(
+            body,
+            "grad_storage_operation_errors_total{{op=\"{}\"}} {count}",
+            label(op)
+        );
+    }
+    family(
+        body,
+        "grad_storage_operations_cancelled_total",
+        "counter",
+        "Object storage operations whose caller stopped waiting before they finished, by operation. They're left out of grad_storage_operation_duration_seconds.",
+    );
+    for (op, count) in &ops.cancelled {
+        let _ = writeln!(
+            body,
+            "grad_storage_operations_cancelled_total{{op=\"{}\"}} {count}",
+            label(op)
+        );
+    }
+}
+
 fn price_metrics(body: &mut String, age: Option<Duration>) {
     gauge(body, "grad_price_list_confirmed", u8::from(age.is_some()));
     // A replica that cannot price work must never look freshest in max(age).
@@ -934,6 +994,11 @@ async fn scrape(State(state): State<Arc<Metrics>>, headers: HeaderMap) -> Respon
     timing_metrics(
         &mut body,
         &with_zero_timings(grad_store::metrics::job_timings()),
+    );
+    let reachable = state.store.objects().ok().into_iter().flat_map(|o| o.ops());
+    storage_metrics(
+        &mut body,
+        &with_zero_storage(grad_store::metrics::storage_ops(), reachable),
     );
     let health = &state.health;
     gauge(
@@ -1303,6 +1368,68 @@ mod tests {
             r#"grad_checkpoints_total{recipe_kind="grpo",reason="emergency"} 0"#,
         ] {
             assert!(lines.contains(&line), "{line} missing from {body}");
+        }
+    }
+
+    #[test]
+    fn storage_series_start_at_zero_with_the_typescript_buckets() {
+        let mut body = String::new();
+        storage_metrics(&mut body, &StorageOps::default());
+        assert_eq!(
+            body,
+            "# HELP grad_storage_operation_duration_seconds Object storage operation duration, by operation.\n\
+             # TYPE grad_storage_operation_duration_seconds histogram\n\
+             # HELP grad_storage_operation_errors_total Object storage operations that failed, by operation.\n\
+             # TYPE grad_storage_operation_errors_total counter\n\
+             # HELP grad_storage_operations_cancelled_total Object storage operations whose caller stopped \
+             waiting before they finished, by operation. They're left out of \
+             grad_storage_operation_duration_seconds.\n\
+             # TYPE grad_storage_operations_cancelled_total counter\n"
+        );
+        let mut put = Histogram::new(STORAGE_DURATION_BUCKETS);
+        put.observe(0.02);
+        let ops = StorageOps {
+            durations: [("put", put)].into(),
+            errors: [("put", 2)].into(),
+            cancelled: [("get", 3)].into(),
+        };
+        // A storage directory can call every op but the presigners.
+        let local: Vec<_> = grad_store::Objects::local("unused".into()).ops().collect();
+        assert_eq!(local.len(), 8);
+        assert!(!local.iter().any(|op| op.starts_with("presign")));
+        let ops = with_zero_storage(ops, local);
+        assert_eq!(
+            (ops.durations.len(), ops.errors.len(), ops.cancelled.len()),
+            (8, 8, 8)
+        );
+        body.clear();
+        storage_metrics(&mut body, &ops);
+        let bounds = [
+            "0.005", "0.01", "0.025", "0.05", "0.1", "0.25", "0.5", "1", "2.5", "5", "10", "30",
+        ];
+        for (i, bound) in bounds.iter().enumerate() {
+            let below = u8::from(i >= 2);
+            let line = format!(
+                r#"grad_storage_operation_duration_seconds_bucket{{op="put",le="{bound}"}} {below}"#
+            );
+            assert!(
+                body.lines().any(|l| l == line),
+                "{line} missing from {body}"
+            );
+        }
+        for line in [
+            r#"grad_storage_operation_duration_seconds_bucket{op="put",le="+Inf"} 1"#,
+            r#"grad_storage_operation_duration_seconds_count{op="put"} 1"#,
+            r#"grad_storage_operation_duration_seconds_count{op="head"} 0"#,
+            r#"grad_storage_operation_errors_total{op="put"} 2"#,
+            r#"grad_storage_operation_errors_total{op="listOlder"} 0"#,
+            r#"grad_storage_operations_cancelled_total{op="get"} 3"#,
+            r#"grad_storage_operations_cancelled_total{op="put"} 0"#,
+        ] {
+            assert!(
+                body.lines().any(|l| l == line),
+                "{line} missing from {body}"
+            );
         }
     }
 
