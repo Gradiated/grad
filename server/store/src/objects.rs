@@ -448,13 +448,13 @@ impl Stream for Body {
                 let deleted = matches!(e, object_store::Error::NotFound { .. }) && !no_bucket(e);
                 // The reader's pace ran the request out of time: it was away
                 // for most of the timeout before the deadline of the request
-                // that timed out. One that failed sooner, like on connecting,
-                // is measured when it failed.
+                // that timed out. A timeout before that deadline, like on
+                // connecting, isn't the reader's.
                 let began = *start(&this.requested);
                 let paced = timed_out(e)
                     && (this.absence.as_ref()).is_some_and(|a| {
-                        let deadline = (began + a.window).min(Instant::now());
-                        a.within(deadline) > a.window / 2
+                        let deadline = began + a.window;
+                        deadline <= Instant::now() && a.within(deadline) > a.window / 2
                     });
                 if !deleted {
                     if this.stalled || paced {
@@ -1750,18 +1750,28 @@ mod tests {
             ];
             futures_util::stream::iter(chunks).boxed()
         };
-        let mut paced = Body::new(
-            "test-read-paced",
-            timeout(),
-            2,
-            thirty,
-            Requested::new(Instant::now().into()),
-        );
+        let requested = |ago: Duration| Requested::new((Instant::now() - ago).into());
+        let ran_out = requested(Duration::from_secs(30));
+        let mut paced = Body::new("test-read-paced", timeout(), 2, thirty, ran_out);
         assert!(paced.next().await.unwrap().is_ok());
         paced.absence.as_mut().unwrap().since -= Duration::from_secs(60);
         paced.handed -= Duration::from_secs(20);
         assert!(paced.next().await.unwrap().is_err());
         assert_eq!(outcome("test-read-paced"), (0, 1));
+        // A timeout before the request's deadline, like a retry's on
+        // connecting, is the store's, however long the reader was away.
+        let mut early = Body::new(
+            "test-read-early",
+            timeout(),
+            2,
+            thirty,
+            requested(Duration::ZERO),
+        );
+        assert!(early.next().await.unwrap().is_ok());
+        early.absence.as_mut().unwrap().since -= Duration::from_secs(60);
+        early.handed -= Duration::from_secs(20);
+        assert!(early.next().await.unwrap().is_err());
+        assert_eq!(outcome("test-read-early"), (1, 0));
         // One the reader waited through is the store's, and so is another
         // error after the same time away.
         let waited = Body::new(
