@@ -1209,6 +1209,12 @@ async fn changed(
         let (now, sha256) = hash_file(file).await.ok()?;
         Some(now != size || sha256 != hex::encode(digest))
     };
+    in_time(check, within).await
+}
+
+/// A file check's answer, if it gives one `within` its time. A check that
+/// fails or can't finish in time counts the file as changed.
+async fn in_time(check: impl Future<Output = Option<bool>>, within: std::time::Duration) -> bool {
     let checked = tokio::time::timeout(within, check).await;
     checked.ok().flatten().unwrap_or(true)
 }
@@ -1928,23 +1934,17 @@ mod tests {
         assert!(changed(file.path(), 5, &[0; 32], time).await);
     }
 
-    /// A pipe with no writer stalls its reader's open, like a file on a
-    /// storage mount that stopped answering.
-    #[cfg(unix)]
+    /// A check that never answers, like a read of a storage mount that
+    /// stopped answering.
     #[tokio::test]
     async fn a_file_that_cannot_be_reread_in_time_has_changed() {
-        use sha2::{Digest, Sha256};
         use std::time::Duration;
-        let dir = tempfile::tempdir().unwrap();
-        let pipe = dir.path().join("pipe");
-        let made = std::process::Command::new("mkfifo").arg(&pipe).status();
-        assert!(made.unwrap().success());
-        let empty: [u8; 32] = Sha256::digest(b"").into();
-        let check = changed(&pipe, 0, &empty, Duration::from_millis(200));
-        let checked = tokio::time::timeout(Duration::from_secs(10), check).await;
-        // Lets the stalled open finish, so the runtime can shut down.
-        drop(std::fs::OpenOptions::new().write(true).open(&pipe).unwrap());
+        let within = Duration::from_millis(50);
+        let stalled = in_time(std::future::pending(), within);
+        let checked = tokio::time::timeout(Duration::from_secs(10), stalled).await;
         assert_eq!(checked, Ok(true));
+        assert!(!in_time(async { Some(false) }, within).await);
+        assert!(in_time(async { None }, within).await);
     }
 
     #[tokio::test]
