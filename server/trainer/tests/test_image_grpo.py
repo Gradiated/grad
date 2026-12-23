@@ -237,6 +237,14 @@ class ImageGRPOTests(TorchCase):
         self.assertEqual(len(tails), 1, "every prompt, truncated or not, ends with the same generation header")
         self.assertTrue(all(len(p) <= 64 - 4 for p in prompts))
 
+    def test_when_every_image_prompt_is_too_long_the_error_says_so(self) -> None:
+        from grad_trainer.errors import RecipeDataError
+
+        filler = " ".join(["red blue"] * 40)
+        records = [_image_record(i, text=f"Describe image {i} {filler}") for i in range(3)]
+        with self.assertRaisesRegex(RecipeDataError, r"All 3 usable GRPO training image prompts exceed max_seq_len - max_tokens"):
+            self._run(records, {**_config(max_steps=1), "max_seq_len": 64})
+
     def test_a_smaller_sampler_context_skips_image_prompts_and_scores_them_as_failures(self) -> None:
         records = [_image_record(i, size=64) for i in range(3)] + [_text_record(i) for i in range(3)]
         config = _config(max_steps=1)
@@ -265,6 +273,7 @@ class ImageGRPOTests(TorchCase):
         self.assertEqual(out.status, "completed")
         self.assertGreater(out.eval_report["rollout_media_skips"], 0)
         self.assertEqual(out.eval_report["eval_reward"], 0.0)
+        self.assertTrue(any("not comparable" in w for w in out.eval_report["warnings"]), out.eval_report["warnings"])
         for _, media, _ in spy.samples:
             self.assertFalse(any(media))
         self.assertGreater(rec.metrics[0]["context_skipped"], 0.0)

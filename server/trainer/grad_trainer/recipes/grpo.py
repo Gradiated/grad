@@ -247,6 +247,12 @@ class GRPOTask(TorchTask):
             self.eval_items = self._encode_items(held_out)
         if not self.train_items:
             self.engine.close()
+            if self.skipped_media_over_context:
+                raise RecipeDataError(
+                    f"All {self.skipped_media_over_context} usable GRPO training image prompts exceed "
+                    f"max_seq_len - max_tokens ({self.max_len - self.settings.max_tokens} tokens) once their images "
+                    "are expanded, so none can be sampled. Use a smaller max_tokens or smaller images."
+                )
             raise RecipeDataError(
                 "GRPO needs prompts with a user turn (and a verifiable expected_output for reference validators)."
             )
@@ -267,6 +273,7 @@ class GRPOTask(TorchTask):
         self._attempted_steps = 0
         self._optimizer_updates = 0
         self._context_skipped_prompts = 0
+        self._eval_context_failures = 0
 
     def _encode_items(self, records: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
         needs_ref = self.settings.validator not in PROMPT_ONLY_VALIDATORS
@@ -611,6 +618,7 @@ class GRPOTask(TorchTask):
                 rewards.append(0.0)
                 lengths.append(0)
                 context_failures += 1
+                self._eval_context_failures += 1
                 continue
             sample = rollout[1][0]
             rewards.append(self._reward(item, sample))
@@ -673,6 +681,12 @@ class GRPOTask(TorchTask):
             warnings.append(
                 f"{self.skipped_media_over_context} image prompts did not fit max_seq_len - max_tokens "
                 "and were skipped whole rather than truncated."
+            )
+        if self._eval_context_failures:
+            warnings.append(
+                f"{self._eval_context_failures} held-out evaluations scored a prompt 0 because it no longer fit the "
+                "active sampler's context (eval_context_failures). Eval scores from before and after that change "
+                "are not comparable, so best-checkpoint selection may favour earlier steps."
             )
         if self.rollout_media_skips:
             warnings.append(
