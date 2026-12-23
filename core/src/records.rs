@@ -555,7 +555,7 @@ pub fn measure(
                     let prefix = tokens.total + 3;
                     tokens.trained += answer_tokens.min(limit.saturating_sub(prefix));
                     tokens.total = prefix + answer_tokens;
-                    if tokens.media_cut {
+                    if tokens.media_cut || tokens.trained == 0 {
                         uncertain.usable += 1;
                         uncertain.items += usize::from(!eval);
                         uncertain.add(tokens, eval);
