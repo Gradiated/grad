@@ -339,6 +339,9 @@ async fn run_command(cli: Cli, ctx: &Ctx) -> CliResult {
             _ = interrupt.recv() => Signal::INT,
             _ = terminate.recv() => Signal::TERM,
         };
+        if signal == Signal::INT && ctx.child_handles_interrupt() {
+            continue;
+        }
         if ctx.shutdown.send(signal).is_err() {
             if signal == Signal::TERM {
                 return Err(CliError::silent_exit(143));

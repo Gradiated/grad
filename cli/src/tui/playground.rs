@@ -1962,6 +1962,7 @@ struct ParsedSseChunk {
     prompt_tokens: Option<u64>,
     completion_tokens: Option<u64>,
     done: bool,
+    finished: bool,
 }
 
 /// Parse one SSE `data: ...` payload line from an OpenAI-compatible chat completion stream.
@@ -1979,6 +1980,9 @@ fn parse_sse_data(payload: &str) -> Option<ParsedSseChunk> {
     let value: Value = serde_json::from_str(trimmed).ok()?;
     let mut out = ParsedSseChunk::default();
     if let Some(choice) = value.get("choices").and_then(|c| c.get(0)) {
+        out.finished = choice["finish_reason"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty());
         if let Some(delta) = choice.get("delta") {
             if let Some(c) = delta.get("content").and_then(Value::as_str) {
                 out.content.push_str(c);
@@ -2143,14 +2147,18 @@ async fn run_chat_request(req_cfg: ChatRequest) {
         let mut completion_tokens = None;
         let mut saw_done = false;
 
-        let handle_line = |line_bytes: &[u8],
-                           prompt_tokens: &mut Option<u64>,
-                           completion_tokens: &mut Option<u64>,
-                           saw_done: &mut bool| {
+        // Some endpoints close after finish_reason. Others send usage before
+        // [DONE], so keep reading through the finish chunk until EOF or [DONE].
+        let mut saw_finish = false;
+        let mut handle_line = |line_bytes: &[u8],
+                               prompt_tokens: &mut Option<u64>,
+                               completion_tokens: &mut Option<u64>,
+                               saw_done: &mut bool| {
             let line = String::from_utf8_lossy(line_bytes);
             let line = line.trim_end_matches('\r');
             if let Some(data) = line.strip_prefix("data:") {
                 if let Some(chunk) = parse_sse_data(data) {
+                    saw_finish |= chunk.finished;
                     if let Some(p) = chunk.prompt_tokens {
                         *prompt_tokens = Some(p);
                     }
@@ -2212,7 +2220,7 @@ async fn run_chat_request(req_cfg: ChatRequest) {
                 }
             }
         }
-        if !saw_done {
+        if !saw_done && !saw_finish {
             let _ = tx.send(StreamEvent::Failed {
                 id: gen_id,
                 error: "Stream ended before completion. Use /retry.".into(),
@@ -2768,18 +2776,19 @@ mod tests {
         assert!(!m.show_help);
     }
 
-    #[tokio::test]
-    async fn truncated_local_stream_never_completes_a_turn() {
+    async fn stream_ending(tail: &'static str) -> StreamEvent {
         use axum::{http::HeaderMap, routing::post, Router};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}/chat", listener.local_addr().unwrap());
         let app = Router::new().route(
             "/chat",
-            post(|headers: HeaderMap| async move {
+            post(move |headers: HeaderMap| async move {
                 assert!(!headers.contains_key("authorization"));
+                let first =
+                    r#"data: {"choices":[{"delta":{"content":"partial"},"finish_reason":null}]}"#;
                 (
                     [("content-type", "text/event-stream")],
-                    "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n",
+                    format!("{first}\n\n{tail}"),
                 )
             }),
         );
@@ -2803,11 +2812,40 @@ mod tests {
         assert!(
             matches!(rx.recv().await, Some(StreamEvent::Delta {content, ..}) if content == "partial")
         );
-        assert!(matches!(
-            rx.recv().await,
-            Some(StreamEvent::Failed { id: 1, .. })
-        ));
+        let last = rx.recv().await.unwrap();
         assert!(rx.recv().await.is_none());
+        last
+    }
+
+    #[tokio::test]
+    async fn truncated_local_stream_never_completes_a_turn() {
+        assert!(matches!(
+            stream_ending("").await,
+            StreamEvent::Failed { id: 1, .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn finish_reason_allows_clean_eof_and_preserves_trailing_usage() {
+        let finish = r#"data: {"choices":[{"delta":{},"finish_reason":"stop"}]}"#;
+        assert!(matches!(
+            stream_ending(finish).await,
+            StreamEvent::Done { id: 1, .. }
+        ));
+        let with_usage = concat!(
+            r#"data: {"choices":[{"delta":{},"finish_reason":"length"}]}"#,
+            "\n\n",
+            r#"data: {"choices":[],"usage":{"completion_tokens":12}}"#,
+            "\n\n",
+            "data: [DONE]\n\n"
+        );
+        assert!(matches!(
+            stream_ending(with_usage).await,
+            StreamEvent::Done {
+                completion_tokens: Some(12),
+                ..
+            }
+        ));
     }
 
     #[test]

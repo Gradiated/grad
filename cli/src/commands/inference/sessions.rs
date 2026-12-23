@@ -29,6 +29,9 @@ pub async fn serve(
         )
         .await;
     }
+    if raw.ends_with(".grad.tar.gz") && !path.is_file() {
+        return Err(CliError::usage(format!("Bundle file not found: {raw}")));
+    }
     if path.is_dir() {
         return Err(CliError::usage(
             "Expected a model ID, GGUF or local bundle file",
@@ -147,12 +150,13 @@ pub async fn launch(
     route
         .run(ctx, Usage::Agent, async |client| {
             let bridge = bridge::bridge(client, model.id()).await?;
-            run_agent(agent, model.id(), &bridge, args).await
+            run_agent(ctx, agent, model.id(), &bridge, args).await
         })
         .await
 }
 
 async fn run_agent(
+    ctx: &Ctx,
     agent: CodingAgent,
     model: &str,
     connection: &bridge::Bridge,
@@ -207,7 +211,7 @@ async fn run_agent(
     cmd.env_remove(grad_sdk::config::ENV_API_KEY)
         .env_remove(grad_sdk::config::ENV_API_KEY_ALT)
         .env_remove("GRADIATED_TOKEN");
-    let status = cmd.args(args).kill_on_drop(true).status().await?;
+    let status = ctx.run_foreground(cmd.args(args)).await?;
     if !status.success() {
         return Err(CliError::silent_exit(status.code().unwrap_or(1)));
     }

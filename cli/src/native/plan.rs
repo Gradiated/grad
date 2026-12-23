@@ -22,7 +22,7 @@ pub struct Snapshot {
     pub available: u64,
     pub(super) loaded: BTreeMap<String, Settings>,
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Settings {
     pub context: u32,
     pub quant: String,
@@ -93,7 +93,12 @@ impl Snapshot {
         let high = memory::estimate(q8, context);
         let use_high = match preference {
             Quantization::Q4 => false,
-            Quantization::Q8 => true,
+            // Inherited Q8 is a preference when a larger context needs more RAM.
+            Quantization::Q8 => {
+                matches!(opts.quantization, Some(Quantization::Q8))
+                    || self.loaded.get(id).is_some_and(|s| s.context == context)
+                    || memory::fits(high, available)
+            }
             Quantization::Auto if cached4 != cached8 => cached8 && memory::fits(high, available),
             Quantization::Auto => high <= available.saturating_mul(8) / 10,
         };
@@ -210,4 +215,25 @@ fn preference_respects_explicit_overrides_and_converted_bundles() {
     assert!(matches!(preference(None, Some("q8_0")), Q8));
     assert!(matches!(preference(Some(Auto), Some("q4_k_m")), Q4));
     assert!(matches!(preference(Some(Q4), Some("q8_0")), Q4));
+}
+
+#[test]
+fn growing_agent_context_can_downshift_inherited_q8_but_respects_explicit_q8() {
+    let id = "qwen/qwen3.5-4b";
+    let q8 = assets::variant(id, "q8").unwrap().0;
+    let active = Settings {
+        context: TEXT_CONTEXT,
+        quant: "q8".into(),
+        estimated_bytes: memory::estimate(q8, TEXT_CONTEXT),
+    };
+    let snapshot = Snapshot {
+        available: 7 * 1024 * 1024 * 1024 - active.estimated_bytes,
+        loaded: BTreeMap::from([(id.into(), active)]),
+    };
+    let mut opts = DownloadArgs::default();
+    let plan = snapshot.recommend(id, Usage::Agent, &opts).unwrap();
+    assert_eq!((plan.quant, plan.fits), ("q4", Some(true)));
+    opts.quantization = Some(Quantization::Q8);
+    let plan = snapshot.recommend(id, Usage::Agent, &opts).unwrap();
+    assert_eq!((plan.quant, plan.fits), ("q8", Some(false)));
 }

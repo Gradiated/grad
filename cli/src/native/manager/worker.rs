@@ -8,9 +8,17 @@ pub(super) struct Revision {
     device: u64,
     inode: u64,
     pub(super) bytes: u64,
-    modified: std::time::SystemTime,
+    changed: (i64, i64),
 }
 impl Revision {
+    pub(super) fn reservation(&self, context: u32) -> u64 {
+        if cfg!(target_os = "macos") {
+            memory::estimate(self.bytes, context)
+        } else {
+            self.bytes
+        }
+    }
+
     pub(super) fn read(path: &Path) -> CliResult<Self> {
         use std::os::unix::fs::MetadataExt;
         let m = path.metadata()?;
@@ -18,7 +26,7 @@ impl Revision {
             device: m.dev(),
             inode: m.ino(),
             bytes: m.len(),
-            modified: m.modified()?,
+            changed: (m.ctime(), m.ctime_nsec()),
         })
     }
 }
@@ -88,11 +96,7 @@ impl Worker {
         Arc::strong_count(&self.handle) > 1
     }
     pub(super) fn reserved(&self) -> u64 {
-        if cfg!(target_os = "macos") {
-            memory::estimate(self.revision.bytes, self.spec.context)
-        } else {
-            self.revision.bytes
-        }
+        self.revision.reservation(self.spec.context)
     }
     pub(super) fn matches(&self, spec: &Spec, revision: &Revision) -> bool {
         &self.spec == spec && &self.revision == revision

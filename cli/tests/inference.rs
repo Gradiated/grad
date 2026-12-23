@@ -575,6 +575,45 @@ for selected, token, expected in [(model, "wrong", 403), ("other", key, 403), (m
 
 #[cfg(unix)]
 #[test]
+fn occupied_port_preserves_the_idle_worker_before_reload() {
+    let home = TempDir::new().unwrap();
+    let worker = fake_worker(&home);
+    let _stop = StopWorkers(&home);
+    let run = |args: &[&str]| result(grad(&home).env("GRAD_LLAMA_SERVER", &worker), args);
+    let model = home.path().join("idle.gguf");
+    std::fs::write(&model, "weights").unwrap();
+    let id = model.to_str().unwrap();
+    assert_eq!(
+        run(&["infer", id, "prompt", "--local", "--offline"])["ok"],
+        true
+    );
+    let before = run(&["ps"]);
+    let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = occupied.local_addr().unwrap().port().to_string();
+    let serve = || {
+        run(&[
+            "serve",
+            id,
+            "--detach",
+            "--offline",
+            "--context",
+            "4096",
+            "--port",
+            &port,
+        ])
+    };
+    assert!(serve()["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains(&format!("127.0.0.1:{port}")));
+    assert_eq!(run(&["ps"]), before);
+    drop(occupied);
+    assert_eq!(serve()["ok"], true);
+    assert_eq!(run(&["ps"])["data"][0]["context"], 4096);
+}
+
+#[cfg(unix)]
+#[test]
 fn replacing_a_gguf_refreshes_idle_workers_but_preserves_served_models() {
     use std::fs;
     let home = TempDir::new().unwrap();
@@ -604,7 +643,15 @@ fn replacing_a_gguf_refreshes_idle_workers_but_preserves_served_models() {
         true
     );
     let serving = run(&["ps"]);
-    replace("v3");
+    // Some sync tools restore mtime after an in-place, same-size rewrite.
+    let modified = model.metadata().unwrap().modified().unwrap();
+    fs::write(&model, "v3").unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&model)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
     assert!(infer()["error"]["message"]
         .as_str()
         .unwrap()

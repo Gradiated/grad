@@ -6,27 +6,41 @@ use self::api::api;
 pub(super) use self::worker::Handle;
 use self::worker::{Revision, Worker};
 use super::*;
-use std::{collections::BTreeMap, sync::Arc, time::Instant};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Weak},
+    time::Instant,
+};
 use tokio::{
     net::{TcpListener, UnixListener},
     sync::Mutex,
 };
 
 type Shared = Arc<Mutex<Manager>>;
+
+// The startup lock admits one pending load. Its settings disappear automatically
+// when the load finishes, fails, or the requesting connection goes away.
+struct Pending {
+    id: String,
+    settings: plan::Settings,
+    reserved: u64,
+}
+
 #[derive(Default)]
 struct Manager {
     startup: Arc<Mutex<()>>,
+    pending: Weak<Pending>,
     cancel_loads: tokio::sync::watch::Sender<()>,
     workers: BTreeMap<String, Worker>,
     public: Option<(u16, tokio::task::JoinHandle<()>)>,
 }
 impl Manager {
-    fn available(&self) -> u64 {
+    fn available(&self, pending_bytes: u64) -> u64 {
         let reserved = self
             .workers
             .values()
             .map(Worker::reserved)
-            .fold(0, u64::saturating_add);
+            .fold(pending_bytes, u64::saturating_add);
         memory::available_memory(reserved)
     }
 
@@ -65,13 +79,17 @@ impl Manager {
         let mut m = state.lock().await;
         match op {
             Control::Plan => {
-                let loaded = m
+                let mut loaded: BTreeMap<_, _> = m
                     .workers
                     .iter()
                     .map(|(id, w)| (id.clone(), w.settings()))
                     .collect();
+                let pending = m.pending.upgrade();
+                if let Some(p) = &pending {
+                    loaded.insert(p.id.clone(), p.settings.clone());
+                }
                 return Ok(json!(Snapshot {
-                    available: m.available(),
+                    available: m.available(pending.map_or(0, |p| p.reserved)),
                     loaded
                 }));
             }
@@ -89,6 +107,7 @@ impl Manager {
             }
             Control::StopAll => {
                 m.cancel_loads.send_replace(());
+                m.pending = Weak::new();
                 m.workers.clear();
             }
             Control::Stop { model } => {
@@ -110,8 +129,12 @@ impl Manager {
         worker_env: BTreeMap<String, String>,
     ) -> CliResult<Value> {
         let id = spec.model.clone();
-        if m.workers.contains_key(&id) && m.reusable(&spec, &Revision::read(&spec.path)?)? {
-            return m.attach(state, &id, access).await;
+        // New listeners must serialize with any outstanding port reservation.
+        if (matches!(access, Access::Session { .. }) || m.public.is_some())
+            && m.workers.contains_key(&id)
+            && m.reusable(&spec, &Revision::read(&spec.path)?)?
+        {
+            return m.attach(state, &id, access, None).await;
         }
         let startup = m.startup.clone();
         let mut cancellation = m.cancel_loads.subscribe();
@@ -125,29 +148,47 @@ impl Manager {
         // Another request may have satisfied this load while we queued.
         let revision = Revision::read(&spec.path)?;
         if m.reusable(&spec, &revision)? {
-            return m.attach(state, &id, access).await;
+            return m.attach(state, &id, access, None).await;
         }
-        m.check_port(access)?;
+        let listener = m.reserve_port(access).await?;
+        let required = memory::estimate(revision.bytes, spec.context);
+        let pending = Arc::new(Pending {
+            id: id.clone(),
+            reserved: revision.reservation(spec.context),
+            settings: plan::Settings {
+                context: spec.context,
+                quant: spec.quant.clone(),
+                estimated_bytes: required,
+            },
+        });
+        m.pending = Arc::downgrade(&pending);
         let previous = m.workers.remove(&id);
         drop(m);
-        if let Some(old) = previous {
-            // Wait for the old mappings to be released before charging the replacement.
-            old.stop().await?;
-        }
-        memory::check(
-            memory::estimate(revision.bytes, spec.context),
-            state.lock().await.available(),
-        )?;
+        let replacing = previous.is_some();
+        let start = async {
+            if let Some(old) = previous {
+                // Both copies may not fit. Release the old mappings before loading.
+                old.stop().await?;
+            }
+            memory::check(required, state.lock().await.available(0))?;
+            Worker::spawn(spec, revision, worker_env).await
+        };
         let worker = tokio::select! {
-            _=cancellation.changed()=>return Err(cancelled()),
-            result=Worker::spawn(spec,revision,worker_env)=>result?,
+            _ = cancellation.changed() => return Err(cancelled()),
+            result = start => result.map_err(|mut error| {
+                if replacing {
+                    error.message.push_str(" The previous idle worker was stopped for this reload.");
+                }
+                error
+            })?,
         };
         let mut m = state.lock().await;
         if cancellation.has_changed().unwrap_or(true) {
             return Err(cancelled());
         }
+        drop(pending);
         m.workers.insert(id.clone(), worker);
-        let result = m.attach(state, &id, access).await;
+        let result = m.attach(state, &id, access, listener).await;
         if result.is_err() {
             m.workers.remove(&id);
         }
@@ -171,20 +212,37 @@ impl Manager {
         Ok(false)
     }
 
-    fn check_port(&self, access: Access) -> CliResult {
-        if let (Access::Serve { port, .. }, Some((current, _))) = (access, &self.public) {
+    async fn reserve_port(&self, access: Access) -> CliResult<Option<TcpListener>> {
+        let Access::Serve { port, .. } = access else {
+            return Ok(None);
+        };
+        if let Some((current, _)) = &self.public {
             if port != *current {
                 return Err(err(format!("Grad is already serving on port {current}")));
             }
+            return Ok(None);
         }
-        Ok(())
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        TcpListener::bind(addr)
+            .await
+            .map(Some)
+            .map_err(|e| err(format!("Cannot serve on {addr}: {e}")))
     }
 
-    async fn attach(&mut self, state: &Shared, id: &str, access: Access) -> CliResult<Value> {
-        self.check_port(access)?;
+    async fn attach(
+        &mut self,
+        state: &Shared,
+        id: &str,
+        access: Access,
+        reserved: Option<TcpListener>,
+    ) -> CliResult<Value> {
         if let Access::Serve { port, .. } = access {
-            if self.public.is_none() {
-                let listener = TcpListener::bind(("127.0.0.1", port)).await?;
+            // A shared listener may have closed while this worker was starting.
+            let listener = match reserved {
+                Some(listener) => Some(listener),
+                None => self.reserve_port(access).await?,
+            };
+            if let Some(listener) = listener {
                 let app = api(state.clone(), true);
                 self.public = Some((
                     port,
@@ -239,6 +297,29 @@ pub(super) async fn run() -> CliResult {
     Ok(())
 }
 use std::future::IntoFuture;
+
+#[tokio::test]
+async fn plans_only_inherit_pending_settings_for_the_lifetime_of_a_load() {
+    let state = Shared::default();
+    let pending = Arc::new(Pending {
+        id: "reload".into(),
+        settings: plan::Settings {
+            context: 16384,
+            quant: "file".into(),
+            estimated_bytes: 4096,
+        },
+        reserved: 1024,
+    });
+    state.lock().await.pending = Arc::downgrade(&pending);
+    let plan = || Manager::apply(state.clone(), Control::Plan);
+    assert_eq!(plan().await.unwrap()["loaded"]["reload"]["context"], 16384);
+    assert_eq!(
+        Manager::apply(state.clone(), Control::List).await.unwrap(),
+        json!([])
+    );
+    drop(pending);
+    assert_eq!(plan().await.unwrap()["loaded"], json!({}));
+}
 
 #[tokio::test]
 async fn stop_all_invalidates_queued_loads() {
