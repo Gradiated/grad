@@ -546,13 +546,14 @@ pub fn measure(
                     // label_records appends the teacher's answer after this history.
                     // It does not copy the teacher request's tool declarations.
                     for turn in &mut chat {
-                        if turn["role"] == "assistant" {
-                            turn["train"] = json!(false);
+                        if turn["role"] == "assistant" && !turn["train"].is_boolean() {
+                            turn["train"] =
+                                json!(recipe.train_on.as_deref() == Some("all_assistant"));
                         }
                     }
                     let mut tokens = render.chat(&chat, &[])?;
                     let prefix = tokens.total + 3;
-                    tokens.trained = answer_tokens.min(limit.saturating_sub(prefix));
+                    tokens.trained += answer_tokens.min(limit.saturating_sub(prefix));
                     tokens.total = prefix + answer_tokens;
                     if tokens.media_cut {
                         uncertain.usable += 1;

@@ -1176,6 +1176,34 @@ fn gemma_uses_pooled_patches_for_image_plans() {
 }
 
 #[test]
+fn off_policy_image_history_respects_training_overrides() {
+    let catalog = vision_catalog("qwen3.5@1");
+    let fraction = |mode: &str, flag: Option<bool>| {
+        let mut req = request(
+            json!({"kind":"distill","model":"test/vision","train_on":mode,
+            "teacher":"external/teacher","rollout":{"kind":"off_policy","max_new_tokens":8}}),
+        );
+        req["split"] = json!({"eval_fraction":0.0});
+        let mut row = json!({"prompt":[{"role":"user","content":[
+            {"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAQAAAAEACAIAAADTED8x"}}
+        ]},{"role":"assistant","content":"the previous answer"}]});
+        if let Some(flag) = flag {
+            row["prompt"][1]["train"] = json!(flag);
+        }
+        catalog
+            .plan_with_labels_and_rule(req, &[row], 1, None)
+            .unwrap()["trained_token_fraction"]
+            .as_f64()
+            .unwrap()
+    };
+    let last = fraction("last", None);
+    let all = fraction("all_assistant", None);
+    assert!(all > last);
+    assert_eq!(fraction("last", Some(true)), all);
+    assert_eq!(fraction("all_assistant", Some(false)), last);
+}
+
+#[test]
 fn off_policy_excludes_truncated_images_from_mixed_student_estimates() {
     let catalog = vision_catalog("qwen3.5@1");
     let mut req = request(json!({"kind":"distill","model":"test/vision",
