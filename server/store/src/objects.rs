@@ -345,11 +345,11 @@ impl Drop for Pages {
 /// An object's bytes after getStream opened it. A read error counts as a
 /// failed getStream, unless the client cut the request short for the reader.
 /// The store client's request timeout runs over the whole request, the
-/// reader's time away included, so a timeout after the reader was away for
-/// most of it counts as cancelled, as does any error after the reader stayed
-/// away longer than the timeout, and a stream dropped after its first read
-/// and before its last byte. A deleted object is an answer, a missing bucket
-/// isn't.
+/// reader's time away included, so a timeout counts as cancelled if the
+/// reader was away for most of the timeout before the request's deadline, as
+/// does any error after the reader stayed away longer than the timeout, and a
+/// stream dropped after its first read and before its last byte. A deleted
+/// object is an answer, a missing bucket isn't.
 struct Body {
     op: &'static str,
     bytes: BoxStream<'static, object_store::Result<bytes::Bytes>>,
@@ -362,8 +362,12 @@ struct Body {
     absence: Option<Absence>,
     /// When the reader last got bytes, or the object opened.
     handed: Instant,
-    /// The reader's current read has begun.
+    /// The reader's current read has begun, at `began`.
     reading: bool,
+    began: Instant,
+    /// The request's deadline passed before the current read began, while
+    /// the reader was away.
+    late: bool,
     /// The reader stayed away longer than the request timeout before its
     /// current read.
     stalled: bool,
@@ -380,14 +384,18 @@ impl Body {
         bytes: BoxStream<'static, object_store::Result<bytes::Bytes>>,
         size: u64,
         timeout: Option<std::time::Duration>,
+        requested: Instant,
     ) -> Self {
+        let now = Instant::now();
         Self {
             op,
             bytes,
             left: size,
-            absence: timeout.map(Absence::new),
-            handed: Instant::now(),
+            absence: timeout.map(|timeout| Absence::new(timeout, requested)),
+            handed: now,
             reading: false,
+            began: now,
+            late: false,
             stalled: false,
             asked: false,
             settled: size == 0,
@@ -405,25 +413,33 @@ impl Stream for Body {
             this.reading = true;
             let now = Instant::now();
             let away = now - this.handed;
+            this.began = now;
             this.stalled = this.absence.as_ref().is_some_and(|a| away > a.window);
             if let Some(absence) = &mut this.absence {
                 absence.add(this.handed, now);
+                this.late = absence.deadline <= now;
             }
         }
         let poll = this.bytes.poll_next_unpin(cx);
         match &poll {
             Poll::Ready(Some(Ok(bytes))) => {
-                (this.handed, this.reading) = (Instant::now(), false);
+                let now = Instant::now();
+                if let Some(absence) = &mut this.absence {
+                    absence.delivered(this.began, this.late, now);
+                }
+                (this.handed, this.reading) = (now, false);
                 this.left = this.left.saturating_sub(bytes.len() as u64);
                 this.settled |= this.left == 0;
             }
             Poll::Ready(Some(Err(e))) if !this.settled => {
                 this.settled = true;
                 let deleted = matches!(e, object_store::Error::NotFound { .. }) && !no_bucket(e);
-                // The reader's pace ran the request out of time.
+                // The reader's pace ran the request out of time: it was away
+                // for most of the timeout before the request's deadline.
+                let late = this.late;
                 let paced = timed_out(e)
                     && (this.absence.as_ref())
-                        .is_some_and(|a| a.within(Instant::now()) > a.window / 2);
+                        .is_some_and(|a| a.within(a.ran_out(late, Instant::now())) > a.window / 2);
                 if !deleted {
                     if this.stalled || paced {
                         crate::metrics::cancel_storage(this.op);
@@ -461,29 +477,38 @@ fn timed_out(e: &object_store::Error) -> bool {
     false
 }
 
-/// A reader's time away over the last `window`, kept in 32 slots that each
-/// span 1/32 of it.
+/// A reader's time away from a stream with a request timeout, and when the
+/// stream's request runs out of time. Time away is kept in slots of 1/32 of
+/// the timeout, two timeouts back, so the timeout before a deadline that has
+/// already passed can still be read.
 struct Absence {
     window: std::time::Duration,
     since: Instant,
+    /// The earliest the current request's deadline can fall. object_store
+    /// retries a failed read on a new request, begun once the last failed.
+    deadline: Instant,
     /// The slot number and nanoseconds away in it, at the slot number
-    /// modulo `SLOTS`.
-    slots: [(u64, u64); Absence::SLOTS],
+    /// modulo `KEPT`.
+    slots: [(u64, u64); Absence::KEPT],
 }
 
 impl Absence {
-    const SLOTS: usize = 32;
+    /// Slots in one timeout.
+    const SLOTS: u128 = 32;
+    const KEPT: usize = 2 * Self::SLOTS as usize;
 
-    fn new(window: std::time::Duration) -> Self {
+    /// For a stream whose request began at `requested`.
+    fn new(window: std::time::Duration, requested: Instant) -> Self {
         Self {
             window,
-            since: Instant::now(),
-            slots: [(0, 0); Self::SLOTS],
+            since: requested,
+            deadline: requested + window,
+            slots: [(0, 0); Self::KEPT],
         }
     }
 
     fn width(&self) -> u128 {
-        (self.window.as_nanos() / Self::SLOTS as u128).max(1)
+        (self.window.as_nanos() / Self::SLOTS).max(1)
     }
 
     fn nanos(&self, at: Instant) -> u128 {
@@ -494,14 +519,13 @@ impl Absence {
     fn add(&mut self, from: Instant, to: Instant) {
         let width = self.width();
         let end = self.nanos(to);
-        // Time before the last window can't matter.
-        let mut at = self
-            .nanos(from)
-            .max(end.saturating_sub(self.window.as_nanos()));
+        // Time before the slots kept can't matter.
+        let kept = width * Self::KEPT as u128;
+        let mut at = self.nanos(from).max(end.saturating_sub(kept));
         while at < end {
             let slot = at / width;
             let next = ((slot + 1) * width).min(end);
-            let entry = &mut self.slots[(slot % Self::SLOTS as u128) as usize];
+            let entry = &mut self.slots[(slot % Self::KEPT as u128) as usize];
             if u128::from(entry.0) != slot {
                 *entry = (slot as u64, 0);
             }
@@ -510,13 +534,46 @@ impl Absence {
         }
     }
 
-    /// The time away over the window up to `now`, to within a slot.
-    fn within(&self, now: Instant) -> std::time::Duration {
-        let last = self.nanos(now) / self.width();
+    /// Notes bytes that arrived at `at`, for a read begun at `began`, `late`
+    /// if the deadline had passed by then. Bytes after the deadline came on
+    /// a retry, begun once the request timed out: when the read began, if
+    /// that was late, or else at the deadline.
+    fn delivered(&mut self, began: Instant, late: bool, at: Instant) {
+        if !late && self.deadline > at {
+            return;
+        }
+        let mut start = if late { began } else { self.deadline };
+        // Retries that ran out of time too, while the reader waited.
+        while start + self.window <= at {
+            start += self.window;
+        }
+        self.deadline = start + self.window;
+    }
+
+    /// When the request that a timeout ended at `at` reached its deadline,
+    /// `late` if it had passed before the read began.
+    fn ran_out(&self, late: bool, at: Instant) -> Instant {
+        if late {
+            return self.deadline;
+        }
+        // Not the deadline tracked, like a retry's connect timeout.
+        if self.deadline > at {
+            return at;
+        }
+        let mut deadline = self.deadline;
+        while deadline + self.window <= at {
+            deadline += self.window;
+        }
+        deadline
+    }
+
+    /// The time away over the timeout up to `at`, to within a slot.
+    fn within(&self, at: Instant) -> std::time::Duration {
+        let last = self.nanos(at) / self.width();
         let away = (self.slots.iter())
             .filter(|(slot, _)| {
                 let slot = u128::from(*slot);
-                slot <= last && slot + Self::SLOTS as u128 > last
+                slot <= last && slot + Self::SLOTS > last
             })
             .map(|(_, nanos)| nanos)
             .sum();
@@ -837,6 +894,7 @@ impl Objects {
         let path = Self::path(key)?;
         // Timed until the object opens, as in the TypeScript server. Body
         // counts how the read after it ends.
+        let requested = Instant::now();
         let opened = observe("getStream", async {
             self.open()?.get(&path).await.map_err(failure)
         })
@@ -846,7 +904,8 @@ impl Objects {
             Self::S3(clients) => clients.timeout,
             Self::Local(_) => None,
         };
-        Ok(Body::new("getStream", opened.into_stream(), size, timeout))
+        let bytes = opened.into_stream();
+        Ok(Body::new("getStream", bytes, size, timeout, requested))
     }
     pub async fn put_file(&self, key: &str, file: &std::path::Path) -> Result<(), StoreError> {
         if matches!(self, Self::S3(_)) {
@@ -1418,18 +1477,30 @@ mod tests {
     async fn a_timed_out_read_is_blamed_on_whoever_held_the_request() {
         use object_store::{aws::AmazonS3ConfigKey, ClientConfigKey};
         use std::time::Duration;
-        use tokio::io::AsyncWriteExt;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        // A store that sends an object's first byte and never the rest.
+        // A store that sends an object's first byte, 1.4 s late for
+        // ws/slow, and never the rest.
         tokio::spawn(async move {
-            let mut open = Vec::new();
             while let Ok((mut socket, _)) = listener.accept().await {
-                read_request(&mut socket).await;
-                let head = "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nETag: \"e\"\r\n\
-                    Last-Modified: Tue, 22 Dec 2026 00:00:00 GMT\r\n\r\nx";
-                let _ = socket.write_all(head.as_bytes()).await;
-                open.push(socket);
+                tokio::spawn(async move {
+                    let (mut got, mut buf) = (Vec::new(), [0; 4096]);
+                    while !got.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match socket.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(read) => got.extend_from_slice(&buf[..read]),
+                        }
+                    }
+                    let head = "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nETag: \"e\"\r\n\
+                        Last-Modified: Tue, 22 Dec 2026 00:00:00 GMT\r\n\r\n";
+                    let _ = socket.write_all(head.as_bytes()).await;
+                    if String::from_utf8_lossy(&got).contains("/slow ") {
+                        tokio::time::sleep(Duration::from_millis(1400)).await;
+                    }
+                    let _ = socket.write_all(b"x").await;
+                    std::future::pending::<()>().await;
+                });
             }
         });
         let builder = AmazonS3Builder::new()
@@ -1447,12 +1518,13 @@ mod tests {
         let Objects::S3(clients) = Objects::s3(direct(builder), None).unwrap() else {
             unreachable!()
         };
-        let read = |op| {
+        let read = |op, key| {
             let clients = clients.clone();
             async move {
-                let path = Objects::path("ws/a").unwrap();
+                let path = Objects::path(key).unwrap();
+                let requested = Instant::now();
                 let got = clients.internal.get(&path).await.unwrap();
-                Body::new(op, got.into_stream(), 10, clients.timeout)
+                Body::new(op, got.into_stream(), 10, clients.timeout, requested)
             }
         };
         let outcome = |op: &str| {
@@ -1462,22 +1534,29 @@ mod tests {
             (n(&ops.errors), n(&ops.cancelled))
         };
         // The reader waited on the store until the timeout: the store's failure.
-        let mut waited = read("test-timeout-waited").await;
+        let mut waited = read("test-timeout-waited", "ws/a").await;
         assert!(waited.next().await.unwrap().is_ok());
         assert!(waited.next().await.unwrap().is_err());
         assert_eq!(outcome("test-timeout-waited"), (1, 0));
         // The reader was away for most of it: cancelled.
-        let mut away = read("test-timeout-away").await;
+        let mut away = read("test-timeout-away", "ws/a").await;
         assert!(away.next().await.unwrap().is_ok());
         tokio::time::sleep(Duration::from_millis(1400)).await;
         assert!(away.next().await.unwrap().is_err());
         assert_eq!(outcome("test-timeout-away"), (0, 1));
+        // The store held most of it, and the deadline passed once the reader
+        // had left: the store's failure, though the reader saw it 1 s late.
+        let mut slow = read("test-timeout-slow", "ws/slow").await;
+        assert!(slow.next().await.unwrap().is_ok());
+        tokio::time::sleep(Duration::from_millis(1600)).await;
+        assert!(slow.next().await.unwrap().is_err());
+        assert_eq!(outcome("test-timeout-slow"), (1, 0));
     }
 
     #[test]
     fn an_absence_sums_the_last_window() {
         use std::time::Duration;
-        let mut absence = Absence::new(Duration::from_secs(32));
+        let mut absence = Absence::new(Duration::from_secs(32), Instant::now());
         let since = absence.since;
         let at = |secs| since + Duration::from_secs(secs);
         absence.add(at(0), at(10));
@@ -1487,6 +1566,30 @@ mod tests {
         absence.add(at(60), at(200));
         let away = absence.within(at(200));
         assert!(away >= Duration::from_secs(31) && away <= Duration::from_secs(32));
+        // A timeout back can still be read.
+        let away = absence.within(at(180));
+        assert!(away >= Duration::from_secs(31) && away <= Duration::from_secs(32));
+    }
+
+    #[test]
+    fn a_request_s_deadline_moves_on_with_each_retry() {
+        use std::time::Duration;
+        let start = Instant::now();
+        let at = |secs| start + Duration::from_secs(secs);
+        let mut timed = Absence::new(Duration::from_secs(30), start);
+        // Bytes after the deadline, while the reader waited, came on a
+        // retry begun at it.
+        timed.delivered(at(10), false, at(40));
+        assert_eq!(timed.deadline, at(60));
+        // A timeout while the reader waited ended the last request that
+        // could have run out by then; one before any deadline isn't tracked.
+        assert_eq!(timed.ran_out(false, at(95)), at(90));
+        assert_eq!(timed.ran_out(false, at(50)), at(50));
+        // One that passed while the reader was away ended at the deadline.
+        assert_eq!(timed.ran_out(true, at(70)), at(60));
+        // Bytes once the reader came back late came on a retry begun then.
+        timed.delivered(at(70), true, at(71));
+        assert_eq!(timed.deadline, at(100));
     }
 
     #[tokio::test]
@@ -1507,12 +1610,12 @@ mod tests {
             futures_util::stream::iter(chunks).boxed()
         };
         // A store error while the reader keeps reading counts.
-        let read = Body::new("test-read-error", failing(), 2, thirty);
+        let read = Body::new("test-read-error", failing(), 2, thirty, Instant::now());
         assert_eq!(read.collect::<Vec<_>>().await.len(), 2);
         assert_eq!(outcome("test-read-error"), (1, 0));
         // After the reader stayed away past the request timeout, the client
         // cut the request short for it: cancelled.
-        let mut slow = Body::new("test-read-stalled", failing(), 2, thirty);
+        let mut slow = Body::new("test-read-stalled", failing(), 2, thirty, Instant::now());
         assert!(slow.next().await.unwrap().is_ok());
         slow.handed -= Duration::from_secs(31);
         assert!(slow.next().await.unwrap().is_err());
@@ -1533,7 +1636,7 @@ mod tests {
             ];
             futures_util::stream::iter(chunks).boxed()
         };
-        let mut paced = Body::new("test-read-paced", timeout(), 2, thirty);
+        let mut paced = Body::new("test-read-paced", timeout(), 2, thirty, Instant::now());
         assert!(paced.next().await.unwrap().is_ok());
         paced.absence.as_mut().unwrap().since -= Duration::from_secs(60);
         paced.handed -= Duration::from_secs(20);
@@ -1541,17 +1644,17 @@ mod tests {
         assert_eq!(outcome("test-read-paced"), (0, 1));
         // One the reader waited through is the store's, and so is another
         // error after the same time away.
-        let waited = Body::new("test-read-waited", timeout(), 2, thirty);
+        let waited = Body::new("test-read-waited", timeout(), 2, thirty, Instant::now());
         assert_eq!(waited.collect::<Vec<_>>().await.len(), 2);
         assert_eq!(outcome("test-read-waited"), (1, 0));
-        let mut other = Body::new("test-read-away", failing(), 2, thirty);
+        let mut other = Body::new("test-read-away", failing(), 2, thirty, Instant::now());
         assert!(other.next().await.unwrap().is_ok());
         other.absence.as_mut().unwrap().since -= Duration::from_secs(60);
         other.handed -= Duration::from_secs(20);
         assert!(other.next().await.unwrap().is_err());
         assert_eq!(outcome("test-read-away"), (1, 0));
         // A storage directory has no request timeout, so a pause can't cause one.
-        let mut local = Body::new("test-read-local", failing(), 2, None);
+        let mut local = Body::new("test-read-local", failing(), 2, None, Instant::now());
         assert!(local.next().await.unwrap().is_ok());
         local.handed -= Duration::from_secs(31);
         assert!(local.next().await.unwrap().is_err());
@@ -1566,29 +1669,36 @@ mod tests {
             futures_util::stream::iter([Err(gone)]).boxed(),
             1,
             thirty,
+            Instant::now(),
         );
         assert_eq!(deleted.collect::<Vec<_>>().await.len(), 1);
         assert_eq!(outcome("test-read-deleted"), (0, 0));
         // A stream read to its end counts nothing; one dropped before it is cancelled.
         let whole = || futures_util::stream::iter([Ok(bytes::Bytes::from_static(b"x"))]).boxed();
         assert_eq!(
-            Body::new("test-read-whole", whole(), 1, thirty)
+            Body::new("test-read-whole", whole(), 1, thirty, Instant::now())
                 .collect::<Vec<_>>()
                 .await
                 .len(),
             1
         );
         assert_eq!(outcome("test-read-whole"), (0, 0));
-        let mut part = Body::new("test-read-dropped", failing(), 2, thirty);
+        let mut part = Body::new("test-read-dropped", failing(), 2, thirty, Instant::now());
         assert!(part.next().await.unwrap().is_ok());
         drop(part);
         assert_eq!(outcome("test-read-dropped"), (0, 1));
         // Dropped at its last byte, as a response with a Content-Length
         // drops it, or before its first read, as a HEAD response does.
-        let mut sized = Body::new("test-read-sized", whole(), 1, thirty);
+        let mut sized = Body::new("test-read-sized", whole(), 1, thirty, Instant::now());
         assert!(sized.next().await.unwrap().is_ok());
         drop(sized);
-        drop(Body::new("test-read-sized", failing(), 2, thirty));
+        drop(Body::new(
+            "test-read-sized",
+            failing(),
+            2,
+            thirty,
+            Instant::now(),
+        ));
         assert_eq!(outcome("test-read-sized"), (0, 0));
         // object_store's default request timeout reaches the S3 reader.
         let builder = AmazonS3Builder::new()
