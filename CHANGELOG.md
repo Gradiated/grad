@@ -11,11 +11,11 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 - Train GRPO on image prompts with image-capable models. Image prompts that do not fit the context are skipped whole instead of truncated.
 
-- Use smaller sorts when loading training datasets with large inline images.
-
 - `grad login` keeps your saved local inference target.
 
 - Run a prompt with `grad infer`, switch between local and Cloud with `grad target`, and manage resumable local model downloads with `grad models`.
+
+- Stream already merged delta files at training startup so large inline images need no second sort.
 
 - Local training resume errors identify changed resolved settings and distinguish changed records without printing their values.
 

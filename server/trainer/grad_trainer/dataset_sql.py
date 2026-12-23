@@ -133,14 +133,12 @@ _PARTITION_BATCH_BYTES = 8 << 20
 _PARTITION_BATCH_ROWS = (64, 16384)
 
 
-def mean_row_bytes(paths: Iterable[str]) -> int:
-    """Estimate decoded row width across Parquet files from their footers, weighted by row count."""
-    rows = size = 0
-    for path in paths:
-        meta = pq.read_metadata(path)
-        rows += meta.num_rows
-        size += sum(meta.row_group(g).total_byte_size for g in range(meta.num_row_groups))
-    return max(1, -(-size // rows)) if rows else 1
+def _row_bytes(path: str) -> int:
+    """A Parquet file's uncompressed bytes per row, from its footer (no data read)."""
+    meta = pq.read_metadata(path)
+    groups = [meta.row_group(g) for g in range(meta.num_row_groups)]
+    rows = sum(g.num_rows for g in groups)
+    return max(1, -(-sum(g.total_byte_size for g in groups) // rows)) if rows else 1
 
 
 def _batch_rows(row_bytes: int) -> int:
@@ -191,7 +189,7 @@ def partition_by_bucket(
     out.mkdir(parents=True, exist_ok=True)
     if not paths:
         return {}
-    widths = [mean_row_bytes([p]) for p in paths]
+    widths = [_row_bytes(p) for p in paths]
     n = max(1, min(workers or partition_workers(len(paths), bits, max(widths)), len(paths)))
     step = -(-len(paths) // n)
     ranked_paths = [(rank, path, width) for rank, (path, width) in enumerate(zip(paths, widths))]
@@ -593,21 +591,18 @@ def _temp_dir(con: duckdb.DuckDBPyConnection) -> str | None:
     return str(value[0]) if value and value[0] else None
 
 
-def sorted_sqls(
-    con: duckdb.DuckDBPyConnection, table: str, k1: str, k2: str, columns: str, *, chunk_rows: int | None = None
-) -> Iterator[str]:
+def sorted_sqls(con: duckdb.DuckDBPyConnection, table: str, k1: str, k2: str, columns: str) -> Iterator[str]:
     """Queries that, run in order, return ``columns`` of table ``table`` sorted by ``(k1, k2)``
     (BIGINT and UBIGINT expressions over its columns, never NULL, unique together), each
     sorting at most about ``SORT_CHUNK_ROWS`` rows. A bigger table is split by a narrow window
     over the keys into chunk files (one streaming pass), which are sorted one at a time."""
     total = int(con.execute(f"SELECT count(*) FROM {table}").fetchone()[0])  # type: ignore[index]
-    chunk_rows = min(SORT_CHUNK_ROWS, chunk_rows or SORT_CHUNK_ROWS)
-    if total <= chunk_rows:
+    if total <= SORT_CHUNK_ROWS:
         yield f"SELECT {columns} FROM {table} ORDER BY {k1}, {k2}"
         return
     edges = con.execute(
         f"SELECT a, b FROM (SELECT a, b, row_number() OVER (ORDER BY a, b) AS rn FROM (SELECT {k1} AS a, {k2} AS b FROM {table}))"
-        f" WHERE rn % {chunk_rows} = 0 ORDER BY rn"
+        f" WHERE rn % {SORT_CHUNK_ROWS} = 0 ORDER BY rn"
     ).fetchall()
     case = " ".join(f"WHEN a < {a} OR (a = {a} AND b <= {b}::UBIGINT) THEN {i}" for i, (a, b) in enumerate(edges))
     spill = _temp_dir(con)
@@ -617,7 +612,7 @@ def sorted_sqls(
     try:
         writers: dict[int, pq.ParquetWriter] = {}
         sql = f"SELECT *, CASE {case} ELSE {len(edges)} END AS grad_chunk FROM (SELECT *, {k1} AS a, {k2} AS b FROM {table})"
-        for batch in con.execute(sql).to_arrow_reader(min(16_384, chunk_rows)):
+        for batch in con.execute(sql).to_arrow_reader(16_384):
             chunk_ids = batch.column(batch.schema.get_field_index("grad_chunk"))
             for c in pc.unique(chunk_ids).to_pylist():
                 part = pa.Table.from_batches([batch.filter(pc.equal(chunk_ids, c))]).drop_columns(["grad_chunk"])
@@ -749,6 +744,54 @@ def write_delta(con: duckdb.DuckDBPyConnection, plan: Plan, bucket: int, path: A
     return {**files[0], "bucket": bucket, "ordinal": 0}
 
 
+TRAINING_COLUMNS = (*MERGED_COLUMNS, "json_extract_string(payload, '$.group_id') AS group_id")
+
+
+def _training_file(path: str) -> Iterator[pa.RecordBatch]:
+    try:
+        with pq.ParquetFile(path) as file:
+            for group in range(file.num_row_groups):
+                yield from file.iter_batches(batch_size=8192, row_groups=[group], use_threads=False)
+    except OSError as exc:
+        # Arrow can report malformed Thrift metadata as OSError. Let the worker
+        # hand the attempt back, just as for DuckDB's corrupt segment errors.
+        raise pa.ArrowInvalid("Could not read the downloaded training segment") from exc
+
+
+def training_batches(con: duckdb.DuckDBPyConnection, plan: Plan) -> Iterator[pa.RecordBatch]:
+    """Stream ordered, folded files directly when no base/delta reconciliation is needed."""
+    if not plan.merged or plan.delta_buckets is None or not plan.deltas or any(plan.base):
+        yield from iter_merged(con, plan, columns=TRAINING_COLUMNS)
+        return
+
+    # A folded delta has one row per id in file order. Keep the bucket and file
+    # order of merged_bucket_branches and filter pending updates and hidden rows.
+    # Only sort positions, never the inline payload. Each file is closed before
+    # opening the next and record batches never span Parquet row groups.
+    for bucket, path in sorted(zip(plan.delta_buckets, plan.deltas), key=lambda pair: pair[0]):
+        for batch in _training_file(path):
+            source = batch.append_column("pos", pa.array(range(batch.num_rows), type=pa.int64()))
+            con.register("grad_training_batch", source)
+            try:
+                selected = con.execute(f"""
+                    SELECT pos, json_extract_string(payload, '$.group_id') AS group_id
+                    FROM (SELECT * REPLACE (nullif(expected_output, 'null') AS expected_output)
+                          FROM grad_training_batch)
+                    WHERE kind = 'record' AND {_hash_filter(plan.bits, bucket)} AND {PASSES}
+                    ORDER BY pos
+                """).to_arrow_table()
+            finally:
+                con.unregister("grad_training_batch")
+            if not selected.num_rows:
+                continue
+            rows = batch.select(list(MERGED_COLUMNS)).take(selected["pos"].combine_chunks())
+            expected = rows.column("expected_output")
+            rows = rows.set_column(
+                rows.schema.get_field_index("expected_output"), "expected_output", pc.if_else(pc.equal(expected, "null"), None, expected)
+            )
+            yield rows.append_column("group_id", selected["group_id"].combine_chunks())
+
+
 def iter_merged(
     con: duckdb.DuckDBPyConnection,
     plan: Plan,
@@ -756,7 +799,6 @@ def iter_merged(
     where: str | None = None,
     columns: Sequence[str] = MERGED_COLUMNS,
     batch_rows: int = 8192,
-    sort_rows: int | None = None,
     buckets: Sequence[int] | None = None,
 ) -> Iterator[pa.RecordBatch]:
     """The plan's merged, visible rows (``where`` applied) as Arrow batches, bucket by bucket."""
@@ -765,7 +807,7 @@ def iter_merged(
         materialize(con, "grad_merged", merged_bucket_branches(con, plan, bucket, where))
         # Merged order (phase, file or rank, row) as one key: phase << 61 | k1 << 40 | k2.
         key = "(phase::BIGINT << 61) + (k1::BIGINT << 40) + k2::BIGINT"
-        for chunk in sorted_sqls(con, "grad_merged", key, "0::UBIGINT", cols, chunk_rows=sort_rows):
+        for chunk in sorted_sqls(con, "grad_merged", key, "0::UBIGINT", cols):
             for batch in con.execute(chunk).to_arrow_reader(batch_rows):
                 if batch.num_rows:
                     yield batch
