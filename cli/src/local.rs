@@ -295,11 +295,7 @@ pub(crate) async fn stop(ctx: &Ctx, force: bool) -> CliResult {
         Err(err) => return Err(err.into()),
     };
     let profile = config.profiles.get(LOCAL_PROFILE).filter(|p| managed(p));
-    control::stop_at(
-        &profile_root(profile)?,
-        force || profile.is_some_and(is_legacy),
-    )
-    .await?;
+    control::stop_at(&profile_root(profile)?, force).await?;
     ctx.out.line("Local workspace stopped.");
     ctx.out.done(&json!({"running":false}))
 }

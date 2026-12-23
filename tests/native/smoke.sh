@@ -327,7 +327,16 @@ try:
     try:
         subprocess.run([grad, "--profile", "local", "runs", "list"], env=current, check=True)
         state = json.loads((root.parent / "workspace/server.json").read_text())
-        subprocess.run([grad, "--profile", "local", "ui", "--stop"], env=env, check=True)
+        # Legacy servers cannot perform the idle check.
+        metadata = root / "server.json"
+        old_state = json.loads(metadata.read_text())
+        old_state.pop("guarded_stop", None)
+        metadata.write_text(json.dumps(old_state))
+        stop = [grad, "--profile", "local", "ui", "--stop"]
+        refused = subprocess.run(stop, env=env, capture_output=True)
+        assert refused.returncode and b"--force" in refused.stderr
+        assert server.poll() is None
+        subprocess.run([*stop, "--force"], env=env, check=True)
         assert Path(state["socket"]).is_socket(), "Stopped the unrelated SQLite workspace"
         assert server.wait(timeout=10) == 0
     finally:

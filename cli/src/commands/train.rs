@@ -698,7 +698,13 @@ pub async fn train(ctx: &Ctx, a: TrainArgs) -> CliResult {
     let out = &ctx.out;
     let will_use_tui =
         a.wait && !a.progress_jsonl && tui::enabled(out.json, ctx.global.is_non_interactive());
-    if a.wait && !out.json && !a.progress_jsonl && !will_use_tui && !pushed {
+    if a.wait
+        && !out.json
+        && !a.progress_jsonl
+        && !will_use_tui
+        && !pushed
+        && req.dataset_snapshot.is_none()
+    {
         match c.datasets().get(&req.dataset).await {
             Ok(d) => out.line(format!(
                 "✓ Dataset {}: {} records (version {})",

@@ -32,8 +32,8 @@ If the previous server is running, the new CLI can still use it with `--profile 
 
 ```bash
 grad --profile local datasets download mini --output ./mini.jsonl
-# After verifying your exports, stop the old server.
-grad ui --stop
+# Older servers cannot check for active jobs. Finish them and verify exports first.
+grad ui --stop --force
 # The next local workspace command starts SQLite.
 grad --profile local datasets push mini ./mini.jsonl
 ```

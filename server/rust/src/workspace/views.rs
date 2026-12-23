@@ -1,19 +1,23 @@
 //! Run the same view operations over an immutable SQLite snapshot.
 use super::{datasets, store, Workspace};
 use crate::{
-    common::check_slug,
+    common::{check_slug, replay_headers},
     datasets::views::{render_records, Export, Filter},
     error::{Problem, Result},
 };
 use axum::{
     body::Body,
     extract::{Path, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     routing::{get, post},
     Json, Router,
 };
 use grad_store::{DatasetRecords, Objects, StoreError};
 use serde_json::{json, Value};
+use std::time::Duration;
+
+pub(super) const EXPORT_RETENTION: Duration = Duration::from_secs(24 * 3600);
+pub(super) const DOWNLOAD_LIFETIME: Duration = Duration::from_secs(3600);
 
 pub(super) fn routes() -> Router<Workspace> {
     Router::new()
@@ -88,8 +92,22 @@ fn files(s: &Workspace) -> Objects {
 async fn export(
     State(s): State<Workspace>,
     Path(name): Path<String>,
-    Json(options): Json<Export>,
-) -> Result<(StatusCode, Json<Value>)> {
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<(StatusCode, HeaderMap, Json<Value>)> {
+    let identity = store::Identity::new(&headers, &format!("export:{name}"), &body)?;
+    // Bound snapshot memory and avoid encoding a second full copy for a
+    // concurrent retry. Ordinary workspace reads and writes stay independent.
+    let _guard = s.export_lock.lock().await;
+    if let Some(saved) = s.db.replay(&identity).await? {
+        return Ok((
+            StatusCode::ACCEPTED,
+            replay_headers(true),
+            grant(&s, saved)?,
+        ));
+    }
+    let options: Export = serde_json::from_value(body)
+        .map_err(|_| Problem::invalid("Invalid dataset export options."))?;
     let format = options.format.as_deref().unwrap_or("jsonl");
     if !matches!(format, "jsonl" | "parquet") {
         return Err(Problem::invalid("Expected jsonl or parquet."));
@@ -107,12 +125,33 @@ async fn export(
     storage
         .put(&format!("{id}.json"), manifest.to_string().into_bytes())
         .await?;
-    Ok((StatusCode::ACCEPTED, grant(&s, manifest)?))
+    let (saved, replayed) = s.db.write(identity, move |_| Ok(manifest)).await?;
+    Ok((
+        StatusCode::ACCEPTED,
+        replay_headers(replayed),
+        grant(&s, saved)?,
+    ))
 }
 
 fn grant(s: &Workspace, mut manifest: Value) -> Result<Json<Value>> {
     let id = manifest["id"].as_str().ok_or_else(Problem::internal)?;
-    let (token, _) = s.exports.issue(id.to_owned())?;
+    let created = time::OffsetDateTime::parse(
+        manifest["created_at"]
+            .as_str()
+            .ok_or_else(Problem::internal)?,
+        &time::format_description::well_known::Rfc3339,
+    )
+    .map_err(|_| Problem::internal())?;
+    // Cleanup leaves an extra hour for the last download grant.
+    if time::OffsetDateTime::now_utc() >= created + EXPORT_RETENTION {
+        return Err(Problem::new(
+            StatusCode::GONE,
+            "export_expired",
+            "Export expired",
+            "Create a new export.",
+        ));
+    }
+    let (token, _) = s.exports.issue_for(id.to_owned(), DOWNLOAD_LIFETIME)?;
     manifest["files"][0]["url"] = json!(format!("{}/exports/{token}", s.origin));
     Ok(Json(manifest))
 }

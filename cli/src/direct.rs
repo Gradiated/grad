@@ -285,7 +285,10 @@ pub async fn run(ctx: &Ctx, mut request: Value) -> CliResult {
     // uv may outlive this process and keep pipes open. The kernel releases
     // this private lock even if Grad is killed during an optimizer step.
     let _lease = if request["watch_cli"] == true {
-        let file = File::open(request["records_path"].as_str().expect("prepared records"))?;
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .open(request["records_path"].as_str().expect("prepared records"))?;
         file.lock()?;
         Some(file)
     } else {

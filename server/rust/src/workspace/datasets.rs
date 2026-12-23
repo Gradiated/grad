@@ -74,7 +74,7 @@ pub(super) async fn cleanup(s: &Workspace) {
         }
         if let Err(e) = crate::uploads::Uploads::expire_files(
             &s.root.join("exports"),
-            Duration::from_secs(24 * 3600),
+            super::views::EXPORT_RETENTION + super::views::DOWNLOAD_LIFETIME,
             |name| name.starts_with("djob_"),
         )
         .await
@@ -153,10 +153,21 @@ async fn remove(State(s): State<Workspace>, Path(name): Path<String>) -> Result<
             [&name],
             |r| r.get::<_, bool>(0),
         )? {
-            return Err(Problem::invalid(
+            return Err(Problem::new(
+                StatusCode::CONFLICT,
+                "conflict",
+                "Dataset in use",
                 "A run references this dataset. Keep it for replay or choose a new dataset name.",
             ));
         }
+        // A replay of an import or push must never return a deleted resource.
+        db.execute(
+            "DELETE FROM requests WHERE response->>'id' IN (
+                SELECT id FROM imports WHERE body->>'dataset'=?1
+                UNION ALL SELECT body->>'id' FROM datasets WHERE name=?1
+             )",
+            [&name],
+        )?;
         if db.execute("DELETE FROM datasets WHERE name=?", [&name])? == 0 {
             return Err(missing(&name));
         }

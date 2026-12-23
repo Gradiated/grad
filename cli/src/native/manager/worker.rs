@@ -33,10 +33,12 @@ impl Revision {
     }
 }
 pub(super) struct Worker {
-    pub(super) revision: Revision,
+    revision: Revision,
     pub(super) worker_env: BTreeMap<String, String>,
     _weights: fs::File,
     child: Child,
+    // Receivers are cancelled when the model is removed, even during startup.
+    pub(super) lifetime: tokio::sync::watch::Sender<()>,
     handle: Arc<Handle>,
     pub(super) spec: Spec,
     owners: BTreeSet<u32>,
@@ -89,7 +91,9 @@ impl Worker {
         plan::Settings {
             context: self.spec.context,
             quant: self.spec.quant.clone(),
-            estimated_bytes: memory::estimate(self.revision.bytes, self.spec.context),
+            estimated_bytes: self.pid().map_or(0, |_| {
+                memory::estimate(self.revision.bytes, self.spec.context)
+            }),
             in_use: self.in_use(),
         }
     }
@@ -101,6 +105,9 @@ impl Worker {
         Arc::strong_count(&self.handle) > 1
     }
     pub(super) fn reserved(&self) -> u64 {
+        if self.pid().is_none() {
+            return 0;
+        }
         self.revision.reservation(self.spec.context)
     }
     pub(super) fn matches(&self, spec: &Spec, revision: &Revision) -> bool {
@@ -117,6 +124,7 @@ impl Worker {
         self.owners = std::mem::take(&mut old.owners);
         self.sessions = std::mem::take(&mut old.sessions);
         self.detached = old.detached;
+        std::mem::swap(&mut self.lifetime, &mut old.lifetime);
     }
 
     pub(super) fn retain(&mut self) -> bool {
@@ -218,6 +226,7 @@ impl Worker {
         record(&spec.model, "loaded");
         Ok(Self {
             child,
+            lifetime: Default::default(),
             worker_env,
             _weights: weights,
             revision,

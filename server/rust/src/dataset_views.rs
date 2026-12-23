@@ -304,7 +304,7 @@ impl Filter {
             options.remove("version");
         }
         body.sort_all_objects();
-        let view = json!({"source":name,"version":ds.version,"filter":body});
+        let view = json!({"source":name,"source_id":ds.id,"version":ds.version,"filter":body});
         let digest = hex::encode(Sha256::digest(view.to_string()));
         let target = input
             .name

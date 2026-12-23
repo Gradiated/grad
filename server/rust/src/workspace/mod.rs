@@ -57,6 +57,7 @@ struct Workspace {
     tickets: Tickets<Ticket>,
     downloads: Tickets<crate::artifacts::Download>,
     exports: Tickets<String>,
+    export_lock: Arc<tokio::sync::Mutex<()>>,
     origin: Arc<str>,
 }
 
@@ -85,6 +86,7 @@ pub async fn serve(
         tickets: Tickets::new(),
         downloads: Tickets::new(),
         exports: Tickets::new(),
+        export_lock: Default::default(),
         origin: format!("http://{}", listener.local_addr()?).into(),
     };
     let api = Router::new()

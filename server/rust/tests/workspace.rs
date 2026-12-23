@@ -332,7 +332,7 @@ async fn committed_uploads_replay_after_expiry_without_reparsing_the_file() {
     let raw = format!("{row}\n");
     let digest = hex::encode(Sha256::digest(&raw));
     let path = uploads.join(&digest);
-    std::fs::write(&path, raw).unwrap();
+    std::fs::write(&path, &raw).unwrap();
     let requests = [
         (
             "datasets/pushed/records",
@@ -359,7 +359,7 @@ async fn committed_uploads_replay_after_expiry_without_reparsing_the_file() {
     assert!(messages[1]["content"].is_null() && messages[2]["content"].is_null());
     assert_eq!(messages[3]["content"], "");
     api.stop().await;
-    std::fs::remove_file(path).unwrap();
+    std::fs::remove_file(&path).unwrap();
     let api = Api::start(dir.path()).await;
     for ((route, body), original) in requests.iter().zip(replies) {
         let post = |body: &Value| {
@@ -380,6 +380,41 @@ async fn committed_uploads_replay_after_expiry_without_reparsing_the_file() {
             post(&changed).send().await.unwrap().status(),
             StatusCode::UNPROCESSABLE_ENTITY
         );
+    }
+    std::fs::write(&path, raw).unwrap();
+    for (name, (route, body)) in ["pushed", "imported"].into_iter().zip(requests) {
+        api.request(Method::DELETE, &format!("datasets/{name}"))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        let retry = api
+            .request(Method::POST, route)
+            .header("idempotency-key", route)
+            .json(&body)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        assert_ne!(
+            retry
+                .headers()
+                .get("idempotent-replayed")
+                .and_then(|v| v.to_str().ok()),
+            Some("true")
+        );
+        let resource = retry.json::<Value>().await.unwrap();
+        let current = api.get(&format!("datasets/{name}")).await;
+        if name == "imported" {
+            let job = api
+                .get(&format!("imports/{}", resource["id"].as_str().unwrap()))
+                .await;
+            assert_eq!(job["dataset_id"], current["id"]);
+        } else {
+            assert_eq!(resource["id"], current["id"]);
+        }
     }
     api.stop().await;
 }
@@ -443,7 +478,14 @@ async fn cursors_and_replays_keep_the_original_snapshot() {
     .unwrap();
     drop(db);
     let api = Api::start(dir.path()).await;
-    rejected(api.request(Method::DELETE, "datasets/tiny")).await;
+    assert_eq!(
+        api.request(Method::DELETE, "datasets/tiny")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CONFLICT
+    );
     api.stop().await;
 }
 
@@ -507,5 +549,82 @@ async fn workspace_exports_and_views_use_the_requested_version() {
             StatusCode::NOT_FOUND
         );
     }
+    api.stop().await;
+}
+
+#[tokio::test]
+async fn export_retry_keeps_snapshot_and_refreshes_download_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let api = Api::start(dir.path()).await;
+    let push = |api: &Api, prompt: &str| {
+        api.request(Method::POST, "datasets/tiny/records")
+            .json(&json!({"records":[{"prompt":prompt,"completion":"Hi!"}]}))
+    };
+    json_response(push(&api, "first")).await;
+    let export = |api: &Api, format: &str| {
+        api.request(Method::POST, "datasets/tiny/exports")
+            .header("idempotency-key", "retry")
+            .json(&json!({"format":format}))
+    };
+    let (a, b) = tokio::join!(
+        json_response(export(&api, "jsonl")),
+        json_response(export(&api, "jsonl"))
+    );
+    assert_eq!(a["id"], b["id"]);
+    json_response(push(&api, "second")).await;
+    api.stop().await;
+    let api = Api::start(dir.path()).await;
+    let response = export(&api, "jsonl").send().await.unwrap();
+    assert_eq!(response.headers()["idempotent-replayed"], "true");
+    let retry = response.json::<Value>().await.unwrap();
+    assert_eq!(retry["id"], a["id"]);
+    assert_eq!(retry["version"], 1);
+    let url = &retry["files"][0]["url"];
+    assert_ne!(url, &a["files"][0]["url"]);
+    api.client
+        .get(url.as_str().unwrap())
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert_eq!(
+        export(&api, "parquet").send().await.unwrap().status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    api.stop().await;
+}
+
+#[tokio::test]
+async fn filter_identity_tracks_recreated_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let api = Api::start(dir.path()).await;
+    let filtered = || {
+        api.request(Method::POST, "datasets/tiny/filter")
+            .json(&json!({"sample":{"size":1}}))
+    };
+    let mut names = Vec::new();
+    for prompt in ["first", "replacement"] {
+        let source = json_response(
+            api.request(Method::POST, "datasets/tiny/records")
+                .json(&json!({"records":[{"prompt":prompt,"completion":"Hi!"}]})),
+        )
+        .await;
+        let view = json_response(filtered()).await;
+        assert_eq!(source["id"], view["metadata"]["view"]["source_id"]);
+        let name = view["name"].as_str().unwrap();
+        assert_eq!(
+            api.get(&format!("datasets/{name}/records")).await["data"][0]["prompt"],
+            prompt
+        );
+        names.push(name.to_owned());
+        api.request(Method::DELETE, "datasets/tiny")
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+    }
+    assert_ne!(names[0], names[1]);
     api.stop().await;
 }
