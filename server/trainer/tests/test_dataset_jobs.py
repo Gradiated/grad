@@ -122,7 +122,8 @@ class FoldTest(_FoldHarness):
         self.assertEqual([r["id"] for r in ds], ["a", "b", "c"])
         self.assertEqual(ds.heads[:], [{"id": "a", "group_id": "g"}, {"id": "b"}, {"id": "c", "session_id": "s"}])
         self.assertEqual(ds.select([2, 0])[1]["messages"], rows[0]["messages"])
-        self.assertNotIn("expected_output", ds[1])
+        self.assertIsNone(ds[1]["expected_output"])
+        self.assertNotIn("expected_output", ds[0])
         self.assertEqual(ds[2]["scores"], {"ok": 1.0})
 
     def test_unreadable_delta_metadata_uses_the_corrupt_segment_retry_path(self) -> None:

@@ -846,8 +846,7 @@ def training_batches(con: duckdb.DuckDBPyConnection, plan: Plan) -> Iterator[pa.
             try:
                 selected = con.execute(f"""
                     SELECT pos, json_extract_string(payload, '$.group_id') AS group_id
-                    FROM (SELECT * REPLACE (nullif(expected_output, 'null') AS expected_output)
-                          FROM grad_training_batch)
+                    FROM grad_training_batch
                     WHERE kind = 'record' AND {_hash_filter(plan.bits, bucket)} AND {PASSES}
                     ORDER BY pos
                 """).to_arrow_table()
@@ -856,10 +855,6 @@ def training_batches(con: duckdb.DuckDBPyConnection, plan: Plan) -> Iterator[pa.
             if not selected.num_rows:
                 continue
             rows = batch.select(list(MERGED_COLUMNS)).take(selected["pos"].combine_chunks())
-            expected = rows.column("expected_output")
-            rows = rows.set_column(
-                rows.schema.get_field_index("expected_output"), "expected_output", pc.if_else(pc.equal(expected, "null"), None, expected)
-            )
             yield rows.append_column("group_id", selected["group_id"].combine_chunks()).cast(_TRAINING_SCHEMA)
 
 
