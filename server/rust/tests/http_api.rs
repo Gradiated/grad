@@ -440,6 +440,17 @@ async fn legacy_filter_retries(api: &Api, store: &Store, db: &tokio_postgres::Cl
             assert_eq!(api.post(path, body, 200).await["id"], id);
         }
     }
+    // The earliest synchronous writer did not append an empty first version.
+    db.execute(
+        "INSERT INTO grad_datasets(id,workspace_id,name,metadata,created_at,updated_at)
+                VALUES('ds_empty',$1,'empty-view',$2,now(),now())",
+        &[&ws, &json!({"view":legacy})],
+    )
+    .await
+    .unwrap();
+    let empty = json!({"name":"empty-view","ids":[]});
+    assert_eq!(api.post(path, &empty, 200).await["id"], "ds_empty");
+
     // A legacy job could fail after reserving the name, or finish before
     // its output became readable. Only replay the published result.
     let view = json!({"source":"source","version":1,"filter":{}});
@@ -458,8 +469,22 @@ async fn legacy_filter_retries(api: &Api, store: &Store, db: &tokio_postgres::Cl
     .await
     .unwrap();
     api.post(path, &request, 409).await;
+    db.execute(
+        "UPDATE grad_jobs SET payload=payload-'result' WHERE id='legacy-filter'",
+        &[],
+    )
+    .await
+    .unwrap();
+    api.post(path, &request, 409).await;
     api.post("/v1/datasets/async-view/records", &records, 200)
         .await;
+    assert_eq!(api.post(path, &request, 200).await["id"], id);
+    db.execute(
+        "UPDATE grad_jobs SET payload=$1 WHERE id='legacy-filter'",
+        &[&job],
+    )
+    .await
+    .unwrap();
     assert_eq!(api.post(path, &request, 200).await["id"], id);
     db.execute(
         "UPDATE grad_jobs SET status='failed' WHERE id='legacy-filter'",

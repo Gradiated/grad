@@ -355,28 +355,35 @@ impl Store {
                     let bytes = if local {
                         let path = self.object_path(
                             ws,
-                            digest.as_deref().ok_or(StoreError::Storage)?,
+                            digest.as_deref().ok_or(StoreError::InvalidRecord)?,
                             &key,
                             "jsonl.gz",
                         )?;
-                        tokio::fs::read(path).await?
+                        tokio::fs::read(path).await.map_err(|error| {
+                            if error.kind() == std::io::ErrorKind::NotFound {
+                                StoreError::InvalidRecord
+                            } else {
+                                StoreError::Storage
+                            }
+                        })?
                     } else {
                         self.objects()?.get(&key).await?
                     };
                     let mut raw = Vec::new();
                     flate2::read::MultiGzDecoder::new(bytes.as_slice())
                         .take(limit as u64 + 1)
-                        .read_to_end(&mut raw)?;
+                        .read_to_end(&mut raw)
+                        .map_err(|_| StoreError::InvalidRecord)?;
                     budget = Some(
                         limit
                             .checked_sub(raw.len())
                             .ok_or(StoreError::PreviewTooLarge)?,
                     );
                     if local && Some(hash(&raw)) != digest {
-                        return Err(StoreError::Storage);
+                        return Err(StoreError::InvalidRecord);
                     }
                     for item in serde_json::Deserializer::from_slice(&raw).into_iter::<Value>() {
-                        records.push(item.map_err(|_| StoreError::Storage)?);
+                        records.push(item.map_err(|_| StoreError::InvalidRecord)?);
                     }
                 }
                 "jsonl" if key.ends_with(".jsonl.gz") && !key.contains('/') => {
@@ -657,6 +664,42 @@ impl Store {
     }
 }
 
+// Parquet stores scores as doubles, while JSONL can contain integers.
+// Compare other fields exactly, including user-supplied record IDs.
+fn same_view_rows(saved: &[Value], expected: &[Value]) -> bool {
+    fn normalized(row: &Value) -> Value {
+        let mut row = row.clone();
+        if let Some(scores) = row.get_mut("scores").and_then(Value::as_object_mut) {
+            for score in scores.values_mut() {
+                if let Some(value) = score.as_f64() {
+                    *score = json!(value);
+                }
+            }
+        }
+        row
+    }
+    saved.len() == expected.len()
+        && saved
+            .iter()
+            .zip(expected)
+            .all(|(a, b)| a == b || normalized(a) == normalized(b))
+}
+
+#[test]
+fn legacy_score_comparison_preserves_record_identity() {
+    let source = [json!({"id":"r","scores":{"value":1}})];
+    let parquet = [json!({"id":"r","scores":{"value":1.0}})];
+    assert!(same_view_rows(&source, &parquet));
+    assert!(!same_view_rows(
+        &source,
+        &[json!({"id":"s","scores":{"value":1.0}})]
+    ));
+    assert!(!same_view_rows(
+        &source,
+        &[json!({"id":"r","scores":{"value":0.0}})]
+    ));
+}
+
 impl Store {
     /// Legacy metadata has no source ID. A replacement dataset with the
     /// same name would postdate the saved view, even at version zero.
@@ -669,7 +712,7 @@ impl Store {
         records: &[Value],
     ) -> Result<Option<Value>, StoreError> {
         let sql = format!(
-            "{DATASET} AND workspace_id=$1 AND name=$2 AND ready_version > 0 AND metadata->'view'=$4::jsonb
+            "{DATASET} AND workspace_id=$1 AND name=$2 AND metadata->'view'=$4::jsonb
              AND EXISTS (SELECT 1 FROM grad_datasets src
                          WHERE src.workspace_id=j.workspace_id AND src.id=$3
                          AND src.created_at <= j.created_at)"
@@ -697,25 +740,43 @@ impl Store {
                 &[&ws, &id],
             )
             .await?;
+        let ready = saved["ready_version"]
+            .as_u64()
+            .ok_or(StoreError::InvalidRecord)?;
         if let Some(job) = job {
             let payload: Value = job.try_get("payload")?;
-            let ready = saved["ready_version"].as_u64().unwrap_or_default();
+            // Before jobs recorded result.version, completion and the v2
+            // append committed together. Version one was just a placeholder.
+            let output = &payload["result"]["version"];
+            let version = if output.is_null() {
+                Some(2)
+            } else {
+                output.as_u64()
+            };
             let published = job.try_get::<_, &str>("status")? == "completed"
                 && payload["params"]["source_dataset_id"] == source_id
                 && payload["params"]["version"] == view["version"]
-                && payload["result"]["version"]
-                    .as_u64()
-                    .is_some_and(|v| v > 0 && v <= ready);
+                && version.is_some_and(|v| v > 0 && v <= ready);
             return Ok(published.then_some(saved));
         }
-        // Synchronous filters wrote all matches in version one. Compare that
-        // snapshot even for ID-like routes, which used to resolve by name.
+        // Synchronous filters committed the view and its matches together.
+        // Early writers skipped the first append entirely for empty results.
+        if ready == 0 {
+            return Ok((saved["version"] == 0 && records.is_empty()).then_some(saved));
+        }
+        // Only a reference that could be a dataset ID can have changed
+        // meaning between the old name lookup and today's ID-first lookup.
+        if !text(view, "source")?.starts_with("ds_") {
+            return Ok(Some(saved));
+        }
+        // Check the original publication, independent of later appends.
+        // Storage outages must abort the request, not create another view.
         match self.preview_records(ws, id, Some(1)).await {
-            Ok(Some(ds)) if ds.id == id && ds.records == records => Ok(Some(saved)),
+            Ok(Some(ds)) if ds.id == id && same_view_rows(&ds.records, records) => Ok(Some(saved)),
             Ok(_)
             | Err(
                 StoreError::PreviewTooLarge
-                | StoreError::Storage
+                | StoreError::InvalidRecord
                 | StoreError::Unsupported
                 | StoreError::NotFound,
             ) => Ok(None),

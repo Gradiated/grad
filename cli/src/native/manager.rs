@@ -74,9 +74,7 @@ impl Manager {
     }
 
     fn evict(&mut self, id: &str) {
-        // An explicit load waiting behind a failed recovery can still
-        // supply new weights. Only stop should cancel its registration.
-        if self.workers.get(id).is_some_and(|w| w.pending_loads() > 0) {
+        if self.workers.get_mut(id).is_some_and(Worker::defer_eviction) {
             return;
         }
         self.workers.remove(id);

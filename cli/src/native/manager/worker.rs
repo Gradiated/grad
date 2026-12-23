@@ -45,6 +45,7 @@ pub(super) struct Worker {
     owners: BTreeSet<u32>,
     sessions: BTreeSet<u32>,
     detached: bool,
+    evict_after_loads: bool,
     last: Instant,
 }
 pub(in crate::native) struct Handle {
@@ -126,7 +127,15 @@ impl Worker {
         self.active() || !self.sessions.is_empty()
     }
     pub(super) fn in_use(&self) -> bool {
-        self.public() || self.has_clients()
+        self.public() || self.busy() || !self.sessions.is_empty() || self.pending_loads() > 0
+    }
+
+    // An explicit load can still supply new weights. A successful load
+    // replaces this worker, otherwise the sweep finishes eviction even
+    // when the final waiter is cancelled or fails validation.
+    pub(super) fn defer_eviction(&mut self) -> bool {
+        self.evict_after_loads = self.pending_loads() > 0;
+        self.evict_after_loads
     }
     pub(super) fn exited(&mut self) -> bool {
         self.child.try_wait().ok().flatten().is_some()
@@ -143,6 +152,9 @@ impl Worker {
     }
 
     pub(super) fn retain(&mut self) -> bool {
+        if self.evict_after_loads {
+            return self.pending_loads() > 0;
+        }
         let alive = |pid: &u32| {
             rustix::process::Pid::from_raw(*pid as i32)
                 .is_some_and(|p| rustix::process::test_kill_process(p).is_ok())
@@ -153,9 +165,7 @@ impl Worker {
             self.last = Instant::now()
         }
         let exited = self.exited();
-        self.in_use()
-            || self.pending_loads() > 0
-            || (!exited && self.last.elapsed() < Duration::from_secs(300))
+        self.in_use() || (!exited && self.last.elapsed() < Duration::from_secs(300))
     }
     pub(super) async fn spawn(
         spec: Spec,
@@ -243,6 +253,7 @@ impl Worker {
         record(&spec.model, "loaded");
         Ok(Self {
             child,
+            evict_after_loads: false,
             registration: Default::default(),
             generation: Default::default(),
             worker_env,

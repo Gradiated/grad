@@ -1021,16 +1021,22 @@ async fn dead_worker_uses_new_weights_only_on_explicit_load() {
     let slow = home.path().join("slow.gguf");
     std::fs::write(&slow, "fixture").unwrap();
     let waiting = slow.with_extension("waiting");
-    let start_reload = || {
+    let start_reload = |serve_port: &str| {
         grad(&home)
             .env("GRAD_LLAMA_SERVER", &worker)
-            .args(["serve", id, "--detach", "--offline", "--port", &port])
+            .args(["serve", id, "--detach", "--offline", "--port", serve_port])
             .stdout(std::process::Stdio::null())
             .spawn()
             .unwrap()
     };
-    for generation_first in [false, true] {
-        let weights = if generation_first {
+    for (generation_first, serve_port) in [
+        (false, port.as_str()),
+        (true, port.as_str()),
+        (true, other_port),
+    ] {
+        let weights = if serve_port != port {
+            "refused revision"
+        } else if generation_first {
             "next revision"
         } else {
             "replacement"
@@ -1062,7 +1068,7 @@ async fn dead_worker_uses_new_weights_only_on_explicit_load() {
                 if generation_first {
                     wait_for(busy, "generation did not queue").await;
                 }
-                let reloads = (start_reload(), start_reload());
+                let reloads = (start_reload(serve_port), start_reload(serve_port));
                 wait_for(|| busy() && loads(), "requests did not queue").await;
                 std::fs::remove_file(&waiting).unwrap();
                 reloads
@@ -1070,9 +1076,20 @@ async fn dead_worker_uses_new_weights_only_on_explicit_load() {
         );
         assert!(cold.wait().unwrap().success());
         assert_eq!(run(&["stop", slow.to_str().unwrap()])["ok"], true);
-        assert!(reload.wait().unwrap().success());
-        assert!(matching.wait().unwrap().success());
+        let valid_port = serve_port == port;
+        assert_eq!(reload.wait().unwrap().success(), valid_port);
+        assert_eq!(matching.wait().unwrap().success(), valid_port);
         assert_eq!(queued.status(), 503);
+        if !valid_port {
+            // Neither waiting load can repair the failed registration.
+            wait_for(
+                || run(&["ps"])["data"] == serde_json::json!([]),
+                "failed recovery kept its listener",
+            )
+            .await;
+            serve();
+            continue;
+        }
         assert_eq!(
             run(&["infer", id, "test", "--local", "--offline"])["data"]["text"],
             weights
