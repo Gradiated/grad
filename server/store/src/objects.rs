@@ -386,6 +386,9 @@ struct Body {
     /// The request's deadline passed before the current read began, while
     /// the reader was away.
     late: bool,
+    /// The current read has waited on the store. A late read that waited
+    /// was retried on a new request.
+    pended: bool,
     /// The reader stayed away longer than the request timeout before its
     /// current read.
     stalled: bool,
@@ -414,6 +417,7 @@ impl Body {
             reading: false,
             began: now,
             late: false,
+            pended: false,
             stalled: false,
             asked: false,
             settled: size == 0,
@@ -431,7 +435,7 @@ impl Stream for Body {
             this.reading = true;
             let now = Instant::now();
             let away = now - this.handed;
-            this.began = now;
+            (this.began, this.pended) = (now, false);
             this.stalled = this.absence.as_ref().is_some_and(|a| away > a.window);
             if let Some(absence) = &mut this.absence {
                 absence.add(this.handed, now);
@@ -454,10 +458,12 @@ impl Stream for Body {
                 let deleted = matches!(e, object_store::Error::NotFound { .. }) && !no_bucket(e);
                 // The reader's pace ran the request out of time: it was away
                 // for most of the timeout before the request's deadline.
-                let late = this.late;
+                let (late, pended, began) = (this.late, this.pended, this.began);
                 let paced = timed_out(e)
-                    && (this.absence.as_ref())
-                        .is_some_and(|a| a.within(a.ran_out(late, Instant::now())) > a.window / 2);
+                    && (this.absence.as_ref()).is_some_and(|a| {
+                        let deadline = a.ran_out(late, pended, began, Instant::now());
+                        a.within(deadline) > a.window / 2
+                    });
                 if !deleted {
                     if this.stalled || paced {
                         crate::metrics::cancel_storage(this.op);
@@ -467,6 +473,7 @@ impl Stream for Body {
                 }
             }
             Poll::Ready(None) => this.settled = true,
+            Poll::Pending => this.pended = true,
             _ => (),
         }
         poll
@@ -569,16 +576,23 @@ impl Absence {
     }
 
     /// When the request that a timeout ended at `at` reached its deadline,
-    /// `late` if it had passed before the read began.
-    fn ran_out(&self, late: bool, at: Instant) -> Instant {
-        if late {
+    /// for a read begun at `began`, `late` if the deadline had passed by
+    /// then. A late read that failed at once failed on that deadline; one
+    /// that waited failed on a retry, begun once the request timed out.
+    fn ran_out(&self, late: bool, waited: bool, began: Instant, at: Instant) -> Instant {
+        if late && !waited {
             return self.deadline;
         }
-        // Not the deadline tracked, like a retry's connect timeout.
-        if self.deadline > at {
+        let first = if late {
+            began + self.window
+        } else {
+            self.deadline
+        };
+        // Not a deadline tracked, like a retry's connect timeout.
+        if first > at {
             return at;
         }
-        let mut deadline = self.deadline;
+        let mut deadline = first;
         while deadline + self.window <= at {
             deadline += self.window;
         }
@@ -963,18 +977,14 @@ impl Objects {
     async fn put_file_multipart(&self, path: Path, file: &std::path::Path) -> Result<(), Failure> {
         use tokio::io::AsyncReadExt;
         let mut reader = tokio::fs::File::open(file).await.map_err(Failure::local)?;
-        let mut writer = object_store::buffered::BufWriter::new(self.open()?, path);
+        let store = self.open()?;
+        let mut writer =
+            object_store::buffered::BufWriter::with_capacity(store, path, MULTIPART_AFTER);
         let mut buf = vec![0; 1024 * 1024];
-        // The writer buffers this much before it starts the upload in the
-        // store (object_store's BufWriter::new).
         let mut written = 0;
         loop {
-            let count = reader.read(&mut buf).await.map_err(|e| {
-                match written >= object_store::buffered::DEFAULT_BUFFER_SIZE {
-                    true => Failure::Reached(e.into()),
-                    false => Failure::local(e),
-                }
-            })?;
+            let read = reader.read(&mut buf).await;
+            let count = read.map_err(|e| read_failed(written, e))?;
             if count == 0 {
                 break;
             }
@@ -1196,6 +1206,20 @@ const BODY_MISMATCH: [&str; 4] = [
     "XAmzContentChecksumMismatch",
     "IncompleteBody",
 ];
+
+/// What a multipart upload's writer buffers before it starts the upload in
+/// the store. A smaller file goes up in one put when the writer shuts down.
+const MULTIPART_AFTER: usize = 10 * 1024 * 1024;
+
+/// A multipart upload's file failed to read after `written` bytes went to
+/// the writer: timed only once the writer had started the upload in the
+/// store, which it does when a put brings it to `MULTIPART_AFTER`.
+fn read_failed(written: usize, e: std::io::Error) -> Failure {
+    match written >= MULTIPART_AFTER {
+        true => Failure::Reached(e.into()),
+        false => Failure::local(e),
+    }
+}
 
 /// Why a file no longer matches the size and SHA-256 it was signed with, if
 /// it doesn't. A file that can't be read again, or not `within` that time,
@@ -1649,10 +1673,13 @@ mod tests {
         assert_eq!(timed.deadline, at(60));
         // A timeout while the reader waited ended the last request that
         // could have run out by then; one before any deadline isn't tracked.
-        assert_eq!(timed.ran_out(false, at(95)), at(90));
-        assert_eq!(timed.ran_out(false, at(50)), at(50));
-        // One that passed while the reader was away ended at the deadline.
-        assert_eq!(timed.ran_out(true, at(70)), at(60));
+        assert_eq!(timed.ran_out(false, true, at(80), at(95)), at(90));
+        assert_eq!(timed.ran_out(false, true, at(40), at(50)), at(50));
+        // One seen at once when the reader came back late ended at the
+        // deadline. One after the read waited came on the retry begun then.
+        assert_eq!(timed.ran_out(true, false, at(70), at(70)), at(60));
+        assert_eq!(timed.ran_out(true, true, at(70), at(101)), at(100));
+        assert_eq!(timed.ran_out(true, true, at(70), at(80)), at(80));
         // Bytes once the reader came back late came on a retry begun then.
         timed.delivered(at(70), true, at(71));
         assert_eq!(timed.deadline, at(100));
@@ -1911,6 +1938,15 @@ mod tests {
             "{}",
             kind(&result)
         );
+    }
+
+    #[test]
+    fn a_multipart_upload_reaches_the_store_once_its_writer_starts_it() {
+        let failed = |written| Err(read_failed(written, std::io::Error::other("EIO")));
+        // Read in 1 MiB chunks, but buffered until the writer holds 10 MiB.
+        assert_eq!(kind(&failed(5 << 20)), "local");
+        assert_eq!(kind(&failed(MULTIPART_AFTER - 1)), "local");
+        assert_eq!(kind(&failed(MULTIPART_AFTER)), "reached");
     }
 
     #[tokio::test]
