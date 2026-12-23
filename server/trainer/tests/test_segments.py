@@ -238,6 +238,35 @@ if __name__ == "__main__":
 
 
 class MergedDatasetTest(unittest.TestCase):
+    def test_sort_width_weights_files_by_row_count(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            files = [str(Path(tmp) / f"{n}.parquet") for n in (1, 100)]
+            segments.encode_records([{"id": "image", "messages": [{"role": "user", "content": "x" * 100_000}]}], Path(files[0]))
+            segments.encode_records([{"id": str(i), "messages": []} for i in range(100)], Path(files[1]))
+            self.assertLess(dataset_sql.mean_row_bytes(files), dataset_sql.mean_row_bytes(files[:1]) // 50)
+
+    def test_wide_rows_split_the_training_sort_without_changing_order(self) -> None:
+        import shutil
+        from unittest import mock
+
+        from grad_trainer import records
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "wide.parquet"
+            rows = [
+                {"id": str(i), "group_id": f"g{i}", "messages": [{"role": "user", "content": str(i) * 4096}]}
+                for i in range(9)
+            ]
+            segments.encode_records(rows, src)
+            plan = {"deltas": [{"url": str(src)}]}
+            with mock.patch.object(records, "_TRAIN_SORT_BYTES", 10_000):
+                ds = records.MergedDataset.from_plan(plan, Path(tmp) / "job", shutil.copyfile)
+            self.assertGreater(pq.read_metadata(ds.path).num_row_groups, 1)
+            self.assertEqual([row["id"] for row in ds], [str(i) for i in range(9)])
+            self.assertEqual(ds.heads[7]["group_id"], "g7")
+            self.assertEqual(ds[3]["messages"], rows[3]["messages"])
+
+
     @unittest.skipUnless(Path("/proc/self/status").is_file(), "needs /proc")
     def test_a_load_keeps_the_split_keys_not_the_rows(self) -> None:
         """DuckDB's Arrow batches live as long as any column of them: keeping a view of the

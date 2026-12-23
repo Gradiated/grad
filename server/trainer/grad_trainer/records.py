@@ -345,6 +345,10 @@ class MergedDataset(Sequence[dict[str, Any]]):
             "base": [{**f, "url": local[str(f["url"])]} for f in plan.get("base") or []],
             "deltas": [{**d, "url": local[str(d["url"])]} for d in plan.get("deltas") or []],
         }
+        # Sorting inline images can exhaust DuckDB even for a few thousand rows.
+        # Estimate decoded width from local Parquet footers, before sorting the payload.
+        width = dataset_sql.mean_row_bytes(local.values())
+        sort_rows = max(1, _TRAIN_SORT_BYTES // width)
         out = workdir / "dataset.parquet"
         con = dataset_sql.connect(temp_dir=str(workdir / "duckdb-tmp"))
         try:
@@ -352,7 +356,7 @@ class MergedDataset(Sequence[dict[str, Any]]):
             schema = None
             writer: pq.ParquetWriter | None = None
             keys: list[pa.RecordBatch] = []
-            for batch in dataset_sql.iter_merged(con, dataset_sql.Plan.from_wire(wire), columns=columns):
+            for batch in dataset_sql.iter_merged(con, dataset_sql.Plan.from_wire(wire), columns=columns, sort_rows=sort_rows):
                 if writer is None:
                     schema = batch.schema
                     writer = pq.ParquetWriter(out, schema, compression="zstd")
@@ -409,6 +413,7 @@ class MergedDataset(Sequence[dict[str, Any]]):
             yield self._record(self._row_of(i))
 
 
+_TRAIN_SORT_BYTES = 128 << 20
 _ROW_GROUP = 8192
 
 
