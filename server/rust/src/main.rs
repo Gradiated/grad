@@ -1,8 +1,5 @@
 #[cfg(unix)]
 mod local_control;
-mod postgres;
-#[cfg(unix)]
-mod valkey;
 
 use std::{env, io::Write, path::PathBuf, process::ExitCode};
 
@@ -44,26 +41,12 @@ async fn local() -> Result<(), Box<dyn std::error::Error>> {
     let stop = control.shutdown();
     #[cfg(not(unix))]
     let stop = shutdown();
-    tokio::pin!(stop);
-    let managed;
-    let url = match env::var("GRAD_DATABASE_URL") {
-        Ok(url) if !url.trim().is_empty() => url,
-        Err(env::VarError::NotPresent) => {
-            let db = directory.join("database");
-            managed = tokio::select! {
-                _ = &mut stop => return Ok(()),
-                result = postgres::Cluster::start(&db) => result?,
-            };
-            managed.url()
-        }
-        _ => return Err("Invalid GRAD_DATABASE_URL".into()),
-    };
-    let config = Config::local_from_env(url)?;
-    #[cfg(unix)]
-    if config.redis_url.is_none() {
-        return valkey::serve(config, &directory.join("valkey"), stop).await;
-    }
-    grad_server::serve(config, stop).await?;
+    let port = env::var("PORT")?.parse::<u16>()?;
+    let key = hex::decode(env::var("ADMIN_API_KEY_HASH")?)?
+        .try_into()
+        .map_err(|_| "Invalid local key")?;
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
+    grad_server::workspace::serve(listener, directory, key, stop).await?;
     Ok(())
 }
 

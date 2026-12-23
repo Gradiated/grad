@@ -1,0 +1,333 @@
+use super::{
+    store::{self, Identity},
+    Workspace,
+};
+use crate::{
+    common::{self, List},
+    datasets::{self, NewDataset, Push, Records},
+    error::{Problem, Result},
+    uploads::Upload,
+};
+use axum::{
+    body::Body,
+    extract::{Path, Query, State},
+    http::{HeaderMap, StatusCode},
+    routing::{get, post},
+    Json, Router,
+};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+pub(super) fn routes() -> Router<Workspace> {
+    Router::new()
+        .route("/uploads", post(ticket))
+        .route("/datasets", get(index).post(create))
+        .route("/datasets/{name}", get(show).delete(remove))
+        .route("/datasets/{name}/records", get(records).post(push))
+        .route("/datasets/{name}/versions", get(versions))
+        .route("/datasets/{name}/imports", post(import))
+        .route("/imports", get(imports))
+        .route("/imports/{id}", get(import_job))
+}
+
+async fn ticket(
+    State(s): State<Workspace>,
+    Json(req): Json<Upload>,
+) -> Result<(StatusCode, Json<Value>)> {
+    let (ticket, sha) = req.dataset_ticket("local")?;
+    let (token, expires) = s.tickets.issue(ticket)?;
+    Ok((
+        StatusCode::CREATED,
+        Json(
+            json!({"method":"PUT","upload_id":sha,"url":format!("/uploads/{token}"),"expires_at":expires,"headers":{}}),
+        ),
+    ))
+}
+
+pub(super) async fn receive(
+    State(s): State<Workspace>,
+    Path(token): Path<String>,
+    body: Body,
+) -> Result<StatusCode> {
+    let ticket = s.tickets.resolve(&token)?;
+    let temp = s.uploads.stream(&ticket, body).await?;
+    s.uploads.publish(ticket, temp).await?;
+    Ok(StatusCode::OK)
+}
+
+async fn index(State(s): State<Workspace>, Query(q): Query<List>) -> Result<Json<Value>> {
+    s.db.transaction(move |db| store::list(db, "datasets", q).map(Json))
+        .await
+}
+
+fn missing(name: &str) -> Problem {
+    Problem::missing("dataset", "dataset_not_found", name)
+}
+
+pub(super) fn dataset(db: &Connection, name: &str) -> Result<Value> {
+    db.query_row("SELECT body FROM datasets WHERE name=?", [name], |r| {
+        r.get(0)
+    })
+    .optional()?
+    .ok_or_else(|| missing(name))
+}
+
+async fn show(State(s): State<Workspace>, Path(name): Path<String>) -> Result<Json<Value>> {
+    s.db.transaction(move |db| dataset(db, &name).map(Json))
+        .await
+}
+
+fn insert(db: &Connection, name: &str, metadata: Value) -> Result<bool> {
+    let now = store::now();
+    let data = json!({
+        "id":store::id("ds"),"workspace_id":"local","name":name,"version":0,
+        "ready_version":0,"record_count":0,"metadata":metadata,"created_at":now,"updated_at":now
+    });
+    Ok(db.execute(
+        "INSERT OR IGNORE INTO datasets VALUES(?,?)",
+        params![name, data],
+    )? == 1)
+}
+
+async fn create(
+    State(s): State<Workspace>,
+    headers: HeaderMap,
+    Json(req): Json<NewDataset>,
+) -> Result<(StatusCode, HeaderMap, Json<Value>)> {
+    common::check_slug(&req.name)?;
+    let identity = Identity::new(&headers, "dataset", &json!([req.name, req.metadata]))?;
+    let (data, replayed) =
+        s.db.write(identity, move |db| {
+            if !insert(db, &req.name, req.metadata.into())? {
+                return Err(Problem::new(
+                    StatusCode::CONFLICT,
+                    "dataset_exists",
+                    "Dataset exists",
+                    "Use another dataset name.",
+                ));
+            }
+            dataset(db, &req.name)
+        })
+        .await?;
+    Ok((
+        StatusCode::CREATED,
+        common::replay_headers(replayed),
+        Json(data),
+    ))
+}
+
+async fn remove(State(s): State<Workspace>, Path(name): Path<String>) -> Result<StatusCode> {
+    s.db.transaction(move |db| {
+        if db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM runs WHERE body->>'dataset_name'=?
+            AND body->>'status' IN ('queued','running'))",
+            [&name],
+            |r| r.get::<_, bool>(0),
+        )? {
+            return Err(Problem::invalid(
+                "A queued or running job uses this dataset.",
+            ));
+        }
+        if db.execute("DELETE FROM datasets WHERE name=?", [&name])? == 0 {
+            return Err(missing(&name));
+        }
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
+}
+
+pub(super) fn snapshot(db: &Connection, name: &str, version: u64) -> Result<Vec<Value>> {
+    let mut statement =
+        db.prepare("SELECT body FROM records WHERE dataset=? AND version<=? ORDER BY rowid")?;
+    let rows = statement
+        .query_map(params![name, version as i64], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(grad_store::merge_records(rows))
+}
+
+async fn records(
+    State(s): State<Workspace>,
+    Path(name): Path<String>,
+    Query(q): Query<Records>,
+) -> Result<Json<Value>> {
+    s.db.transaction(move |db| {
+        let latest = dataset(db, &name)?["version"]
+            .as_u64()
+            .ok_or_else(Problem::internal)?;
+        let version = q.version.unwrap_or(latest);
+        if version > latest {
+            return Err(missing(&name));
+        }
+        let rows = snapshot(db, &name, version)?;
+        datasets::records_page(q, name, version, rows)
+    })
+    .await
+}
+
+async fn versions(
+    State(s): State<Workspace>,
+    Path(name): Path<String>,
+    Query(q): Query<List>,
+) -> Result<Json<Value>> {
+    s.db.transaction(move |db| {
+        dataset(db, &name)?;
+        let mut stmt =
+            db.prepare("SELECT body FROM versions WHERE dataset=? ORDER BY version DESC")?;
+        let rows = stmt
+            .query_map([name], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        store::page(
+            rows,
+            common::position(q.cursor.as_deref())?,
+            q.limit.unwrap_or(50).min(200) as usize,
+        )
+        .map(Json)
+    })
+    .await
+}
+
+fn append(
+    db: &Connection,
+    name: &str,
+    metadata: Value,
+    rows: Vec<Value>,
+    job: Option<&str>,
+) -> Result<Value> {
+    insert(db, name, metadata)?;
+    let mut data = dataset(db, name)?;
+    let digest = hex::encode(Sha256::digest(
+        serde_json::to_vec(&rows).map_err(|_| Problem::internal())?,
+    ));
+    if db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM versions WHERE dataset=? AND digest=?)",
+        params![name, digest],
+        |r| r.get::<_, bool>(0),
+    )? {
+        return Ok(data);
+    }
+    let version = data["version"].as_u64().ok_or_else(Problem::internal)? + 1;
+    let mut stmt = db.prepare("INSERT INTO records VALUES(?,?,?)")?;
+    for (i, mut row) in rows.into_iter().enumerate() {
+        if row.get("id").is_none() {
+            let hash = hex::encode(Sha256::digest(format!("{digest}:{i}")));
+            row["id"] = json!(format!("rec_{}", &hash[..16]));
+        }
+        stmt.execute(params![name, version as i64, row])?;
+    }
+    let count = snapshot(db, name, version)?.len() as u64;
+    let now = store::now();
+    let kind = if job.is_some() { "import" } else { "push" };
+    let summary = json!({
+        "version":version,"state":"ready","created_at":now,"ready_at":now,
+        "record_count":count,"record_count_exact":true,"kind":kind,"job_id":job
+    });
+    db.execute(
+        "INSERT INTO versions VALUES(?,?,?,?)",
+        params![name, version as i64, digest, summary],
+    )?;
+    data["version"] = version.into();
+    data["ready_version"] = version.into();
+    data["record_count"] = count.into();
+    data["updated_at"] = now.into();
+    db.execute(
+        "UPDATE datasets SET body=? WHERE name=?",
+        params![data, name],
+    )?;
+    Ok(data)
+}
+
+async fn push(
+    State(s): State<Workspace>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+    Json(req): Json<Push>,
+) -> Result<(StatusCode, HeaderMap, Json<Value>)> {
+    common::check_slug(&name)?;
+    let records = match (req.records, req.upload_id, req.format.as_deref()) {
+        (Some(rows), None, None) if rows.len() <= 50000 => rows,
+        (None, Some(sha), format) => s.uploads.read("local", &sha, format).await?,
+        _ => return Err(Problem::invalid("Expected dataset records or an upload.")),
+    };
+    let rows = datasets::validate(records).await?;
+    let identity = Identity::new(&headers, &format!("push:{name}"), &(&rows, &req.metadata))?;
+    s.db.write(identity, move |db| {
+        append(db, &name, req.metadata.into(), rows, None)
+    })
+    .await
+    .map(|(data, replayed)| datasets::push_response(data, replayed))
+}
+
+async fn import(
+    State(s): State<Workspace>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<(StatusCode, HeaderMap, Json<Value>)> {
+    common::check_slug(&name)?;
+    let identity = Identity::new(&headers, &format!("import:{name}"), &body)?;
+    let source = &body["source"];
+    if source["kind"] != "upload" || !matches!(body["connector"].as_str(), None | Some("auto")) {
+        return Err(Problem::unsupported(
+            "Use automatic file import locally. Other connectors require a hosted server.",
+        ));
+    }
+    let sha = source["upload_id"].as_str().ok_or_else(|| {
+        Problem::unsupported("Import a local file or use a hosted server for connected imports.")
+    })?;
+    let rows = datasets::validate(
+        s.uploads
+            .read("local", sha, source["format"].as_str())
+            .await?,
+    )
+    .await?;
+    let (result, replayed) =
+        s.db.write(identity, move |db| {
+            let existing = db
+                .query_row(
+                    "SELECT i.body FROM imports i JOIN datasets d ON d.name=i.body->>'dataset'
+             WHERE d.name=? AND i.body->>'dataset_id'=d.body->>'id'
+             AND json_extract(i.body,'$.source.upload_id')=?",
+                    params![name, body["source"]["upload_id"].as_str()],
+                    |row| row.get::<_, Value>(0),
+                )
+                .optional()?;
+            if let Some(job) = existing {
+                return Ok(job);
+            }
+            let id = store::id("imp");
+            let now = store::now();
+            let count = rows.len();
+            let data = append(db, &name, json!({}), rows, Some(&id))?;
+            let job = json!({
+                "id":id,"workspace_id":"local","dataset":name,"dataset_id":data["id"],
+                "status":"completed","source":body["source"],"connector":"auto",
+                "attempt":1,"imported_count":count,"dropped_count":0,"detected_scores":[],
+                "drop_reasons":[],"dataset_version":data["version"],
+                "error":null,"created_at":now,"updated_at":now
+            });
+            db.execute("INSERT INTO imports VALUES(?,?)", params![id, job])?;
+            Ok(job)
+        })
+        .await?;
+    Ok((
+        StatusCode::ACCEPTED,
+        common::replay_headers(replayed),
+        Json(result),
+    ))
+}
+
+async fn imports(State(s): State<Workspace>, Query(q): Query<List>) -> Result<Json<Value>> {
+    s.db.transaction(move |db| store::list(db, "imports", q).map(Json))
+        .await
+}
+
+async fn import_job(State(s): State<Workspace>, Path(id): Path<String>) -> Result<Json<Value>> {
+    s.db.transaction(move |db| {
+        db.query_row("SELECT body FROM imports WHERE id=?", [&id], |r| r.get(0))
+            .optional()?
+            .map(Json)
+            .ok_or_else(|| Problem::missing("import", "import_not_found", &id))
+    })
+    .await
+}

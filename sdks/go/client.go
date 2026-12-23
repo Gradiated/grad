@@ -175,7 +175,7 @@ type configProfile struct {
 
 // MissingKeyMessage is the error the SDK gives when no API key is configured for a remote server.
 func MissingKeyMessage(baseURL string) string {
-	return "No API key for " + baseURL + ": use grad.WithAPIKey, set GRADIATED_API_KEY, or export GRADIATED_PROFILE=local to use a `grad local up` stack."
+	return "No API key for " + baseURL + ": use grad.WithAPIKey, set GRADIATED_API_KEY, or export GRADIATED_PROFILE=local after starting the workspace with `grad --profile local ui --no-open`."
 }
 
 func normalizeBaseURL(raw string) string {

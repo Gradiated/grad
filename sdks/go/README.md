@@ -7,7 +7,7 @@ Go SDK for `grad`: push datasets, preview and launch fine-tuning runs, stream li
 
 ```bash
 go get github.com/Gradiated/grad/sdks/go@latest
-grad local up -d                  # local stack with tiny CPU test models (brew install gradiated/tap/grad)
+grad --profile local ui --no-open                  # workspace with tiny CPU test models (brew install gradiated/tap/grad)
 export GRADIATED_PROFILE=local    # or set GRADIATED_API_KEY (and GRADIATED_BASE_URL)
 ```
 
@@ -160,7 +160,7 @@ pick, _ := router.Select(ctx, messages, nil)                                   /
 
 Configuration resolves in standard order: client options (`grad.NewClient(grad.WithBaseURL(...), grad.WithAPIKey(...), grad.WithProfile(...))`) → `GRADIATED_PROFILE` → `GRADIATED_API_KEY`/`GRADIATED_BASE_URL` → `default` profile of `$XDG_CONFIG_HOME/gradiated/config.json` → `https://api.gradiated.com`.
 
-The SDK authenticates with an API key only: `grad.WithAPIKey`, then the selected profile's `api_key`, then `GRADIATED_API_KEY` or `GRAD_API_KEY`, then the `default` profile's `api_key`. It never reads, refreshes or sends the OAuth tokens `grad login` saves for the CLI, so a profile holding only those has no key. A key saved in a profile is sent only to that profile's `base_url`. Without a key, a call to a remote server fails before anything is sent (`missing_api_key`); loopback servers such as a `grad local up` stack are called without one.
+The SDK authenticates with an API key only: `grad.WithAPIKey`, then the selected profile's `api_key`, then `GRADIATED_API_KEY` or `GRAD_API_KEY`, then the `default` profile's `api_key`. It never reads, refreshes or sends the OAuth tokens `grad login` saves for the CLI, so a profile holding only those has no key. A key saved in a profile is sent only to that profile's `base_url`. Without a key, a call to a remote server fails before anything is sent (`missing_api_key`); requests to loopback servers can omit a key, but the Grad workspace requires its generated local profile key.
 
 Requests retry twice on `408`/`429`/`5xx` with jittered backoff honoring `Retry-After` (reusing one `Idempotency-Key` per `POST`). Redirects leaving the API origin are refused.
 

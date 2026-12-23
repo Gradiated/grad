@@ -172,7 +172,7 @@ func TestCloudBare404SaysCloudTrainingIsNotAvailable(t *testing.T) {
 	cloud := "https://api.gradiated.com/v1/datasets"
 	err := generated.NewAPIError(404, http.Header{}, nil, "GET", cloud, true)
 	var fu *grad.FeatureUnavailableError
-	if !errors.As(err, &fu) || fu.Status != 404 || fu.Code != "cloud_training_unavailable" || !strings.Contains(err.Error(), "grad local up") {
+	if !errors.As(err, &fu) || fu.Status != 404 || fu.Code != "cloud_training_unavailable" || !strings.Contains(err.Error(), "grad --profile local ui --no-open") {
 		t.Fatalf("got %T %v", err, err)
 	}
 	var nf *grad.NotFoundError
@@ -461,7 +461,7 @@ func TestConfigResolution(t *testing.T) {
 		err.Error() != grad.MissingKeyMessage(grad.DefaultBaseURL) {
 		t.Fatalf("missing key: %v", err)
 	}
-	if grad.MissingKeyMessage("https://x") != "No API key for https://x: use grad.WithAPIKey, set GRADIATED_API_KEY, or export GRADIATED_PROFILE=local to use a `grad local up` stack." {
+	if grad.MissingKeyMessage("https://x") != "No API key for https://x: use grad.WithAPIKey, set GRADIATED_API_KEY, or export GRADIATED_PROFILE=local after starting the workspace with `grad --profile local ui --no-open`." {
 		t.Fatal("shared message drifted")
 	}
 	if _, err := grad.NewClient(env(nil), grad.WithBaseURL("https://other.example"), grad.WithAPIKey("")).Models.List(ctx); err != nil && errors.As(err, &gerr) && gerr.Code == "missing_api_key" {

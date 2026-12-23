@@ -35,7 +35,7 @@ A small model (100M-27B parameters) trained on the right context outperforms Ast
 
 `grad` makes training and deploying these models easy. It does that by providing a CLI to manage training jobs, and recipes you can apply to your production data to turn them into useful models.
 
-You can run it locally (`grad local`), self-host on Kubernetes, or use [Gradiated](https://gradiated.com). You keep your data and own your models, you can serve them yourself or let us serve them for you.
+You can run it locally (`grad ui`), self-host on Kubernetes, or use [Gradiated](https://gradiated.com). You keep your data and own your models, you can serve them yourself or let us serve them for you.
 
 > **Beta:** `grad` is in active development and currently in beta. APIs, CLI flags, and recipes may change between releases. If you hit a bug or have feedback, please [open an issue](https://github.com/Gradiated/grad/issues).
 
@@ -405,36 +405,21 @@ Set `GRAD_TRAINER_PYTHON` to the absolute path of an existing trainer interprete
 
 ### Run a local queue and dashboard
 
-The release archives and Homebrew formula include `grad`, `grad-server` and a private Valkey server. You can run the CLI and dashboard without Docker or Node.js. Start the server in a terminal as a regular user. The first launch downloads a checksum-verified PostgreSQL 17 distribution on supported Linux and macOS systems. PostgreSQL and Valkey use private Unix sockets. Ctrl-C stops all three processes and preserves their data.
-
-```bash
-grad local --device cpu    # omit --device to detect hardware
-```
-
-From a second terminal in the directory containing `demo.jsonl`, run
+The release includes the CLI, API and dashboard. Choose the local profile to keep work on this machine. A first workspace request starts the loopback API automatically. It stays available after the command exits.
 
 ```bash
 export GRADIATED_PROFILE=local
 grad datasets import file ./demo.jsonl --dataset mini
 grad train --dataset mini --recipe sft --model test/tiny-qwen3 --name demo --wait
 grad ui
-grad artifacts export demo@latest --format peft_dir --output ./adapter
+grad artifacts download demo@latest --output ./adapter
 ```
 
-The Rust server serves the prebuilt dashboard at the API origin. It stores runs and datasets locally, starts a trainer on demand, and supports queued training, interactive sessions, evaluations, metrics, cancellation and artifact downloads. Some evaluations need an inference endpoint. Direct runs stay in the current project.
+Local projects, versioned records, runs, events and artifact metadata live in SQLite. Files such as model weights and artifact bundles stay on disk. Training starts Python on demand. The dashboard and SDK share the API. Run `grad ui --stop` to stop it once jobs finish. Direct file training with `grad train --local` and local inference work independently.
 
-Set `GRAD_DATABASE_URL` to use your own dedicated PostgreSQL database. Grad applies migrations there and leaves the database running on shutdown. Keep the local data directory (`$XDG_DATA_HOME/gradiated/local/native`, default `~/.local/share/gradiated/local/native`) with the database since it holds dataset and artifact files. Use a separate database from other Grad installations.
+Existing PostgreSQL workspaces stay in their original directory. See the [upgrade notes](docs/SELF_HOSTING.md#local-workspace) before switching. Interactive trainer sessions, hosted evals and connected imports need a hosted endpoint.
 
-For a source build, run `cargo build --bin grad --bin grad-server` and `scripts/build-valkey target/debug` (Linux needs musl-tools). You can also use `valkey-server` on PATH or set `GRAD_VALKEY_BIN`. To include the dashboard, first build `server/ui` with `pnpm -C server/ui install --frozen-lockfile` and `pnpm -C server/ui exec vite build`. Only the UI build needs Node.js for this path. A CLI-only Cargo installation needs a matching `grad-server` beside it or `GRAD_SERVER_BIN` set to its path for `grad local`.
-
-To leave the server running in the background, use these commands.
-
-```bash
-grad local up -d
-grad local status
-grad local logs --tail 50
-grad local down
-```
+For a source build, build the dashboard with `pnpm -C server/ui install --frozen-lockfile` and `pnpm -C server/ui exec vite build`, then run `cargo build --bin grad --bin grad-server`. A CLI-only installation needs a matching `grad-server` beside it or `GRAD_SERVER_BIN` set to its path for the workspace API.
 
 ## Self-hosting
 

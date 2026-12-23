@@ -100,3 +100,14 @@ pub(super) fn position(cursor: Option<&str>) -> Result<usize> {
         serde_json::from_slice::<[usize; 1]>(&raw).map_err(|_| StoreError::InvalidCursor)?;
     Ok(index)
 }
+
+pub(super) fn replay_headers(replayed: bool) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    if replayed {
+        headers.insert(
+            "idempotent-replayed",
+            axum::http::HeaderValue::from_static("true"),
+        );
+    }
+    headers
+}

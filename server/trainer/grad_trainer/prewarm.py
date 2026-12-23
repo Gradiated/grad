@@ -70,7 +70,7 @@ VERSION = 1
 _PACKAGES = ("torch", "triton", "fla-core", "transformers")
 _MODULES = ("torch", "triton", "fla", "transformers")  # what those packages import as
 _STOP_WAIT_S = 5.0
-#: Like ``grad local up``'s worker: ``-I`` keeps the launch directory off ``sys.path``, and the
+#: Like the local workspace's worker: ``-I`` keeps the launch directory off ``sys.path``, and the
 #: package loads from this file's tree, not whatever ``-m`` would find. ``_child_path`` adds back
 #: the configured paths the worker imports its torch, triton and fla from.
 _ENTRY_POINT = (

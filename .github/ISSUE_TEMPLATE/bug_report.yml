@@ -45,7 +45,7 @@ body:
     attributes:
       label: How are you running grad?
       options:
-        - grad local up
+        - grad --profile local ui --no-open
         - Helm (self-hosted)
         - Gradiated Cloud
         - From source

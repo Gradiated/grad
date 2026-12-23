@@ -557,7 +557,6 @@ fn help_is_concise_and_every_command_has_help() {
         vec!["train"],
         vec!["datasets", "import", "file"],
         vec!["eval"],
-        vec!["local", "up"],
         vec!["artifacts", "download"],
         vec!["datasets", "import", "hf"],
         vec!["runs", "inspect"],
@@ -1090,34 +1089,6 @@ else:
 
 #[cfg(unix)]
 #[test]
-fn native_worker_gets_the_selected_device_and_local_stack_settings() {
-    use std::os::unix::fs::PermissionsExt;
-    let sb = Sandbox::new("worker");
-    let server = sb.path("server");
-    std::fs::write(
-        &server,
-        r#"#!/bin/sh
-set -eu
-test "$1" = local
-test "$GRAD_LOCAL_WORKER" = 1
-test "$GRAD_TRAINER_DEVICE" = cuda:1
-echo "$GRAD_LOCAL_DEVICE_INFO"
-"#,
-    )
-    .unwrap();
-    std::fs::set_permissions(&server, std::fs::Permissions::from_mode(0o700)).unwrap();
-    for selector in ["cuda:1", "auto"] {
-        let mut cmd = native_command(&sb, None);
-        cmd.env("GRAD_SERVER_BIN", &server);
-        let r = run(cmd, &["local", "up", "--device", selector]);
-        expect(&r, 0);
-        assert!(r.stdout.contains("Example GPU"));
-        assert!(r.stderr.contains("cuda:1"));
-    }
-}
-
-#[cfg(unix)]
-#[test]
 fn native_runtime_handles_local_bundles_and_reports_launch_failures() {
     let sb = Sandbox::new("native-bundle");
     let args = [
@@ -1152,7 +1123,7 @@ fn native_runtime_handles_local_bundles_and_reports_launch_failures() {
 
 #[cfg(unix)]
 #[test]
-fn direct_plan_shows_the_selected_gpu_and_native_worker_checks_it_before_launch() {
+fn direct_plan_shows_the_selected_gpu() {
     let sb = Sandbox::new("direct-gpu");
     std::fs::write(
         sb.path("demo.jsonl"),
@@ -1185,13 +1156,6 @@ fn direct_plan_shows_the_selected_gpu_and_native_worker_checks_it_before_launch(
     ] {
         assert!(r.stdout.contains(text), "{}", r.stdout);
     }
-
-    let mut cmd = native_command(&sb, None);
-    cmd.env("GRAD_SERVER_BIN", "/bin/sh");
-    let r = run(cmd, &["local", "up", "--device", "cuda:9"]);
-    expect(&r, 1);
-    assert!(r.stderr.contains("device unavailable"), "{}", r.stderr);
-    assert!(!sb.config_path().exists());
 }
 
 #[test]
@@ -2073,7 +2037,8 @@ fn reimporting_the_same_file_says_nothing_new_was_added() {
     );
     expect(&r, 0);
     assert!(
-        r.stderr.contains("already imported into support-prod as version 2 (import imp_old); nothing new was added"),
+        r.stderr
+            .contains("is available in support-prod as version 2 (import imp_old)"),
         "{}",
         r.stderr
     );
@@ -5252,58 +5217,14 @@ fn view_latest_opens_the_newest_of_each_resource_from_one_list_item() {
 }
 
 #[test]
-fn local_up_and_reset_refuse_remote_profiles() {
-    // r8 code-quality P1: GRADIATED_PROFILE=staging used to make `grad local up`
-    // overwrite staging's key and URL with the local stack's, and `reset` wipe it.
-    let sb = Sandbox::new("local-profile");
+fn workspace_stop_preserves_remote_profiles() {
+    let sb = Sandbox::new("workspace-profile");
     std::fs::create_dir_all(sb.config_path().parent().unwrap()).unwrap();
-    let staging =
-        json!({"base_url": "https://grad.staging.example", "api_key": "grad_staging_key"});
-    std::fs::write(
-        sb.config_path(),
-        json!({"profiles": {"staging": staging}}).to_string(),
-    )
-    .unwrap();
-    let config = || -> Value {
-        serde_json::from_str(&std::fs::read_to_string(sb.config_path()).unwrap()).unwrap()
-    };
-    for (env, args) in [
-        (Some("staging"), vec!["local", "up", "--no-wait"]),
-        (
-            None,
-            vec!["--profile", "staging", "local", "up", "--no-wait"],
-        ),
-        (Some("staging"), vec!["local", "reset", "--yes"]),
-    ] {
-        let mut c = sb.grad(None);
-        if let Some(p) = env {
-            c.env("GRADIATED_PROFILE", p);
-        }
-        let r = run(c, &args);
-        expect(&r, 2);
-        assert!(
-            r.stderr.contains(
-                "profile 'staging' points at https://grad.staging.example, not a local stack"
-            ),
-            "{:?}: {}",
-            args,
-            r.stderr
-        );
-        assert!(r
-            .stderr
-            .contains("Unset GRADIATED_PROFILE or pass --profile local"));
-        assert_eq!(config()["profiles"]["staging"], staging, "{:?}", args);
-        assert!(config()["profiles"].get("local").is_none());
-    }
-    let mut cfg = config();
-    cfg["profiles"]["local"] = staging.clone();
-    std::fs::write(sb.config_path(), cfg.to_string()).unwrap();
-    let r = run(sb.grad(None), &["local", "up", "--no-wait"]);
-    expect(&r, 2);
-    assert!(r
-        .stderr
-        .contains("profile 'local' points at https://grad.staging.example"));
-    assert_eq!(config()["profiles"]["local"], staging);
+    let config=json!({"default_profile":"staging","profiles":{"staging":{"base_url":"https://grad.staging.example","api_key":"grad_staging_key"}}}).to_string();
+    std::fs::write(sb.config_path(), &config).unwrap();
+    let r = run(sb.grad(None), &["--profile", "staging", "ui", "--stop"]);
+    expect(&r, 0);
+    assert_eq!(std::fs::read_to_string(sb.config_path()).unwrap(), config);
 }
 
 #[cfg(unix)]

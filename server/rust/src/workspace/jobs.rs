@@ -1,0 +1,216 @@
+//! Single-device FIFO. Only the directory owner can claim work. Notifications
+//! are hints; SQLite is authoritative across shutdowns and cancellations.
+use super::{datasets, runs, store, Workspace};
+use crate::{
+    error::{Problem, Result},
+    executor::Trainer,
+};
+use grad_runtime::Runtime;
+use rusqlite::{params, Connection, OptionalExtension};
+use serde_json::{json, Value};
+use std::process::Stdio;
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    process::Command,
+};
+
+pub(super) async fn work(s: Workspace) -> Result<()> {
+    // Don't silently repeat optimizer steps after a crash. Unclaimed runs
+    // are still queued and will pin the same version on the next launch.
+    s.db.transaction(|db| {
+        db.execute(
+            "UPDATE runs SET body=json_set(body,'$.status','failed','$.phase',NULL,
+            '$.error','Local trainer interrupted.','$.finished_at',?1,'$.updated_at',?1)
+            WHERE body->>'status'='running'",
+            [store::now()],
+        )?;
+        Ok(())
+    })
+    .await?;
+    loop {
+        let next = s.db.transaction(claim).await?;
+        let Some((id, run)) = next else {
+            s.wake.notified().await;
+            continue;
+        };
+        let result = run_until_cancelled(&s, &id, run).await;
+        s.db.transaction(move |db| finish(db, &id, result)).await?;
+    }
+}
+
+fn claim(db: &Connection) -> Result<Option<(String, Value)>> {
+    let Some(mut run) = db
+        .query_row(
+            "SELECT body FROM runs WHERE body->>'status'='queued' ORDER BY rowid LIMIT 1",
+            [],
+            |row| row.get::<_, Value>(0),
+        )
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    let id = run["id"].as_str().ok_or_else(Problem::internal)?.to_owned();
+    run["status"] = "running".into();
+    run["phase"] = "starting".into();
+    run["phase_since"] = store::now().into();
+    run["attempt"] = 1.into();
+    runs::save(db, &id, &mut run)?;
+    runs::event(db, &id, json!({"type":"phase","phase":"starting","step":0}))?;
+    Ok(Some((id, run)))
+}
+
+async fn run_until_cancelled(s: &Workspace, id: &str, run: Value) -> Result<Value> {
+    let mut task = std::pin::pin!(execute(s, id, run));
+    loop {
+        tokio::select! {
+            result=&mut task=>return result,
+            _=s.wake.notified()=>{
+                let id=id.to_owned();
+                if s.db.transaction(move |db|Ok(runs::find(db,&id)?["status"]!="running")).await? {
+                    return Err(Problem::invalid("Cancelled"))
+                }
+            }
+        }
+    }
+}
+
+async fn execute(s: &Workspace, id: &str, run: Value) -> Result<Value> {
+    let name = run["dataset_name"]
+        .as_str()
+        .ok_or_else(Problem::internal)?
+        .to_owned();
+    let version = run["dataset_version"]
+        .as_u64()
+        .ok_or_else(Problem::internal)?;
+    let records =
+        s.db.transaction(move |db| datasets::snapshot(db, &name, version))
+            .await?;
+    let dir = s.root.join("runs").join(id);
+    let path = dir.join("records.json");
+    let config = &run["resolved_config"];
+    let mode = if config["adapter"]["quantization"] == "nf4" {
+        Runtime::Nf4
+    } else {
+        Runtime::Standard
+    };
+    let cache = s
+        .root
+        .parent()
+        .ok_or_else(Problem::internal)?
+        .join("runtime");
+    let request = json!({"action":"execute","run_id":id,"directory":dir,"records_path":path,"config":config,"report_result":true});
+    let (cmd, _snapshot) = tokio::task::spawn_blocking(move || -> std::io::Result<_> {
+        std::fs::create_dir_all(&dir)?;
+        let file = std::fs::File::create_new(&path)?;
+        let snapshot = tempfile::TempPath::try_from_path(path)?;
+        let mut writer = std::io::BufWriter::new(file);
+        serde_json::to_writer(&mut writer, &records)?;
+        std::io::Write::flush(&mut writer)?;
+        Ok((grad_runtime::command(&cache, None, mode)?, snapshot))
+    })
+    .await
+    .map_err(|_| Problem::internal())?
+    .map_err(|_| Problem::invalid("Cannot prepare the local trainer."))?;
+    let mut cmd = Command::from(cmd);
+    #[cfg(unix)]
+    cmd.process_group(0);
+    let mut child = Trainer(
+        cmd.kill_on_drop(true)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .map_err(|_| Problem::invalid("Cannot launch the local trainer."))?,
+    );
+    child
+        .0
+        .stdin
+        .take()
+        .ok_or_else(Problem::internal)?
+        .write_all(request.to_string().as_bytes())
+        .await
+        .map_err(|_| Problem::internal())?;
+    let mut stdout = BufReader::new(child.0.stdout.take().ok_or_else(Problem::internal)?).lines();
+    let mut result = None;
+    while let Some(line) = stdout.next_line().await.map_err(|_| Problem::internal())? {
+        let mut item: Value =
+            serde_json::from_str(&line).map_err(|_| Problem::invalid("Invalid trainer output."))?;
+        if let Some(value) = item.get_mut("result") {
+            result = Some(value.take());
+            continue;
+        }
+        let id = id.to_owned();
+        s.db.transaction(move |db| {
+            let mut run = runs::find(db, &id)?;
+            if run["status"] != "running" {
+                return Err(Problem::invalid("Cancelled"));
+            }
+            let step = item["step"].as_u64().ok_or_else(Problem::internal)?;
+            item["attempt"] = 1.into();
+            item["timestamp"] = store::now().into();
+            item["cost_usd"] = 0.into();
+            runs::event(db, &id, json!({"type":"metric","step":step,"metric":item}))?;
+            item["seq"] = db.last_insert_rowid().into();
+            run["current_step"] = step.into();
+            run["tokens_processed"] = item["tokens"].as_u64().unwrap_or_default().into();
+            run["latest_metric"] = item;
+            run["phase"] = "training".into();
+            runs::save(db, &id, &mut run)
+        })
+        .await?;
+    }
+    let status = child.0.wait().await.map_err(|_| Problem::internal())?;
+    if !status.success() {
+        return Err(Problem::invalid(format!(
+            "Local trainer exited ({status}). Check the workspace log."
+        )));
+    }
+    let mut result = result.ok_or_else(|| Problem::invalid("Trainer produced no bundle."))?;
+    result["size_bytes"] =
+        tokio::fs::metadata(s.root.join("runs").join(id).join("artifact.grad.tar.gz"))
+            .await
+            .map_err(|_| Problem::internal())?
+            .len()
+            .into();
+    Ok(result)
+}
+
+fn finish(db: &Connection, id: &str, result: Result<Value>) -> Result<()> {
+    let mut run = runs::find(db, id)?;
+    if run["status"] != "running" {
+        return Ok(());
+    }
+    let now = store::now();
+    match result {
+        Ok(bundle) => {
+            let name = run["name"].as_str().ok_or_else(Problem::internal)?;
+            let n = db.query_row(
+                "SELECT count(*)+1 FROM artifacts WHERE body->>'name'=?",
+                [name],
+                |r| r.get::<_, i64>(0),
+            )?;
+            let version = format!("{}-{n}", &now[..10]);
+            let artifact = format!("{name}@{version}");
+            let data = json!({
+                "id":artifact,"workspace_id":"local","name":name,"version":version,"run_id":id,
+                "base_model":run["resolved_config"]["model"],"recipe_kind":run["recipe_kind"],
+                "format":bundle["format"],"sha256":bundle["sha256"],"size_bytes":bundle["size_bytes"],
+                "manifest":bundle["manifest"],"eval_report":bundle["eval_report"],"created_at":now,
+                "provenance":{"source":"run","run_id":id,"project_id":run["project_id"]}
+            });
+            db.execute(
+                "INSERT INTO artifacts VALUES(?,?,?)",
+                params![artifact, id, data],
+            )?;
+            run["artifact_id"] = artifact.into();
+            run["status"] = "completed".into();
+            run["eval_report"] = bundle["eval_report"].clone();
+        }
+        Err(error) => {
+            run["status"] = "failed".into();
+            run["error"] = error.detail().into();
+        }
+    }
+    run["phase"] = Value::Null;
+    run["finished_at"] = now.into();
+    runs::save(db, id, &mut run)
+}

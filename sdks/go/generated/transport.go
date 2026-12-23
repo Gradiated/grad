@@ -217,7 +217,7 @@ func ParseRetryAfter(h http.Header, now time.Time) (time.Duration, bool) {
 
 // CloudTrainingUnavailable is the detail of Gradiated Cloud's bare 404 while Cloud doesn't route
 // grad's /v1 API yet.
-const CloudTrainingUnavailable = "Gradiated Cloud training isn't available yet; run `grad local up` or point at your server with --base-url or GRADIATED_BASE_URL."
+const CloudTrainingUnavailable = "Gradiated Cloud training isn't available yet; run `grad --profile local ui --no-open` or point at your server with --base-url or GRADIATED_BASE_URL."
 
 // NewAPIError builds the typed error for a non-2xx response; tolerant of any body shape.
 func NewAPIError(status int, header http.Header, body []byte, method, rawURL string, apiKeyConfigured bool) error {

@@ -31,7 +31,7 @@ pub(super) struct Uploads {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
-struct Ticket {
+pub(crate) struct Ticket {
     key: String,
     sha: String,
     size: u64,
@@ -246,7 +246,7 @@ pub(crate) async fn read_records(
 pub(super) async fn receive(
     State(state): State<AppState>,
     Path(token): Path<String>,
-    mut body: Body,
+    body: Body,
 ) -> Result<StatusCode> {
     if !matches!(state.store.objects()?, grad_store::Objects::Local(_)) {
         return Err(invalid());
@@ -256,44 +256,9 @@ pub(super) async fn receive(
         .signers
         .open(&state.store, "PUT", &token)
         .await?;
-    let directory = &state.uploads.directory;
-    tokio::fs::create_dir_all(directory)
-        .await
-        .map_err(|_| Problem::internal())?;
-    let (temp, temp_path) = NamedTempFile::new_in(directory)
-        .map_err(|_| Problem::internal())?
-        .into_parts();
-    let mut file = tokio::fs::File::from_std(temp);
-    let mut remaining = ticket.size;
-    let mut hash = Sha256::new();
-    while let Some(frame) = body.frame().await {
-        let Ok(chunk) = frame
-            .map_err(|_| Problem::invalid("Incomplete upload."))?
-            .into_data()
-        else {
-            continue;
-        };
-        remaining = remaining
-            .checked_sub(chunk.len() as u64)
-            .ok_or_else(|| Problem::invalid("Upload exceeds the ticket's size."))?;
-        hash.update(&chunk);
-        file.write_all(&chunk)
-            .await
-            .map_err(|_| Problem::internal())?;
-    }
-    if remaining != 0 || hex::encode(hash.finalize()) != ticket.sha {
-        return Err(Problem::invalid(
-            "Upload does not match the ticket's size and digest.",
-        ));
-    }
-    file.flush().await.map_err(|_| Problem::internal())?;
-    drop(file);
-    if let Some(key) = ticket.key.strip_prefix("uploads/") {
-        let path = directory.join(key);
-        tokio::fs::create_dir_all(path.parent().ok_or_else(Problem::internal)?)
-            .await
-            .map_err(|_| Problem::internal())?;
-        temp_path.persist(path).map_err(|_| Problem::internal())?;
+    let temp_path = state.uploads.stream(&ticket, body).await?;
+    if ticket.key.starts_with("uploads/") {
+        state.uploads.publish(ticket, temp_path).await?;
     } else {
         state
             .store
@@ -302,6 +267,87 @@ pub(super) async fn receive(
             .await?;
     }
     Ok(StatusCode::OK)
+}
+
+impl Uploads {
+    pub(crate) async fn stream(
+        &self,
+        ticket: &Ticket,
+        mut body: Body,
+    ) -> Result<tempfile::TempPath> {
+        let directory = &self.directory;
+        tokio::fs::create_dir_all(directory)
+            .await
+            .map_err(|_| Problem::internal())?;
+        let (temp, temp_path) = NamedTempFile::new_in(directory)
+            .map_err(|_| Problem::internal())?
+            .into_parts();
+        let mut file = tokio::fs::File::from_std(temp);
+        let mut remaining = ticket.size;
+        let mut hash = Sha256::new();
+        while let Some(frame) = body.frame().await {
+            let Ok(chunk) = frame
+                .map_err(|_| Problem::invalid("Incomplete upload."))?
+                .into_data()
+            else {
+                continue;
+            };
+            remaining = remaining
+                .checked_sub(chunk.len() as u64)
+                .ok_or_else(|| Problem::invalid("Upload exceeds the ticket's size."))?;
+            hash.update(&chunk);
+            file.write_all(&chunk)
+                .await
+                .map_err(|_| Problem::internal())?;
+        }
+        if remaining != 0 || hex::encode(hash.finalize()) != ticket.sha {
+            return Err(Problem::invalid(
+                "Upload does not match the ticket's size and digest.",
+            ));
+        }
+        file.flush().await.map_err(|_| Problem::internal())?;
+        drop(file);
+        Ok(temp_path)
+    }
+    pub(crate) async fn publish(
+        &self,
+        ticket: Ticket,
+        temp_path: tempfile::TempPath,
+    ) -> Result<()> {
+        let path = self.directory.join(
+            ticket
+                .key
+                .strip_prefix("uploads/")
+                .ok_or_else(Problem::internal)?,
+        );
+        tokio::fs::create_dir_all(path.parent().ok_or_else(Problem::internal)?)
+            .await
+            .map_err(|_| Problem::internal())?;
+        temp_path.persist(path).map_err(|_| Problem::internal())?;
+        Ok(())
+    }
+}
+
+impl Upload {
+    pub(crate) fn dataset_ticket(self, ws: &str) -> Result<(Ticket, String)> {
+        if self.purpose != "dataset_import"
+            || !(1..=255).contains(&self.filename.chars().count())
+            || !(1..=MAX_BYTES).contains(&self.size_bytes)
+        {
+            return Err(Problem::invalid(
+                "Expected a dataset upload within the local size limit.",
+            ));
+        }
+        let key = staging(ws, &self.sha256)?;
+        Ok((
+            Ticket {
+                key,
+                sha: self.sha256.clone(),
+                size: self.size_bytes,
+            },
+            self.sha256,
+        ))
+    }
 }
 
 pub(crate) async fn receive_get(

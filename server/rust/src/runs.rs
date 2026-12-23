@@ -1,3 +1,4 @@
+use std::future::Future;
 use std::{convert::Infallible, time::Duration};
 
 use axum::{
@@ -284,13 +285,7 @@ pub(super) async fn create(
             .finalize(),
     );
     let accepted = |run, replayed| {
-        let mut headers = HeaderMap::new();
-        if replayed {
-            headers.insert(
-                "idempotent-replayed",
-                header::HeaderValue::from_static("true"),
-            );
-        }
+        let headers = crate::common::replay_headers(replayed);
         (StatusCode::ACCEPTED, headers, Resource::Run.json(run))
     };
     if let Some(key) = key {
@@ -466,14 +461,49 @@ pub(super) async fn events(
         .run_events(ws, &id, Some(&cursor(seq)), 256)
         .await?
         .ok_or_else(|| missing(&id))?;
-    Ok(follow(state.store, user.workspace, id, page))
+    let store = state.store;
+    let updates = store.updates(&id);
+    Ok(follow(
+        page,
+        HostedEvents {
+            store,
+            updates,
+            workspace: user.workspace,
+            id,
+        },
+    ))
 }
 
-// Resume at the last persisted event. Each store page already appends the
-// terminal event only after the remaining history has been drained.
-fn follow(store: Store, ws: String, id: String, mut page: Value) -> Response {
+/// Drives the same SSE framing and resumption rules for either storage engine.
+pub(crate) trait EventFeed: Send + 'static {
+    fn next_page(&mut self, cursor: &str, wait: bool)
+        -> impl Future<Output = Option<Value>> + Send;
+}
+
+struct HostedEvents {
+    store: Store,
+    updates: grad_store::Updates,
+    workspace: String,
+    id: String,
+}
+
+impl EventFeed for HostedEvents {
+    async fn next_page(&mut self, cursor: &str, wait: bool) -> Option<Value> {
+        if wait {
+            self.updates.wait(Duration::from_millis(500)).await;
+        }
+        self.store
+            .run_events(&self.workspace, &self.id, Some(cursor), 256)
+            .await
+            .ok()
+            .flatten()
+    }
+}
+
+// Each store appends the terminal event after the remaining history has drained.
+pub(crate) fn follow(mut page: Value, mut feed: impl EventFeed) -> Response {
     let stream = async_stream::stream! {
-        let mut updates = store.updates(&id);
+
         while let Some(events) = page["data"].as_array() {
             for event in events {
                 let Some(kind) = event["type"].as_str() else { continue; };
@@ -484,11 +514,8 @@ fn follow(store: Store, ws: String, id: String, mut page: Value) -> Response {
                 }
                 yield Ok(frame.id(event["seq"].to_string()));
             }
-            if page["next_cursor"].is_null() {
-                updates.wait(Duration::from_millis(500)).await;
-            }
             let Some(tail) = page["tail_cursor"].as_str() else { break; };
-            let Ok(Some(next)) = store.run_events(&ws, &id, Some(tail), 256).await else { break; };
+            let Some(next) = feed.next_page(tail, page["next_cursor"].is_null()).await else { break; };
             page = next;
         }
     };

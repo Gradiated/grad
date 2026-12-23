@@ -148,11 +148,6 @@ const ALLOWED_RELATED_COMMANDS: &[&str] = &[
     "ui",
     "doctor",
     "completion",
-    "local up",
-    "local down",
-    "local status",
-    "local logs",
-    "local reset",
     "proxy",
     "telemetry status",
     "telemetry enable",
@@ -870,11 +865,9 @@ pub fn prompt_eligibility(command: &Command) -> PromptEligibility {
         | Command::Completion { .. }
         | Command::Docs { .. }
         | Command::InternalTelemetrySend => PromptEligibility::Skip,
-        Command::Train(_)
-        | Command::Deploy(_)
-        | Command::Eval(_)
-        | Command::Doctor
-        | Command::Local { .. } => PromptEligibility::Milestone,
+        Command::Train(_) | Command::Deploy(_) | Command::Eval(_) | Command::Doctor => {
+            PromptEligibility::Milestone
+        }
         _ => PromptEligibility::Normal,
     }
 }

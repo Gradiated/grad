@@ -876,7 +876,7 @@ async fn import(ctx: &Ctx, a: ImportArgs) -> CliResult {
             s.finish();
         }
         ctx.out.note(format!(
-            "{} was already imported into {} as version {} (import {}); nothing new was added.",
+            "{} is available in {} as version {} (import {}).",
             filename,
             job.dataset,
             job.dataset_version

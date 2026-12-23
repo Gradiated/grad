@@ -1,4 +1,4 @@
-//! Resolve execution once. The "local" server profile is a queue, not direct execution.
+//! Resolve inference independently of the workspace API and training queue.
 use super::{auth, CliError, CliResult, Ctx, TargetArgs};
 use crate::cli::InferenceTarget;
 use grad_sdk::{
@@ -7,7 +7,7 @@ use grad_sdk::{
 };
 use serde::Serialize;
 
-const SETTING: &str = "inference_target";
+pub(crate) const SETTING: &str = "inference_target";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -88,6 +88,12 @@ fn resolve(ctx: &Ctx, args: &TargetArgs, file: &ConfigFile) -> CliResult<Selecti
     }
     if args.cloud {
         return selected(Target::Cloud, "flag");
+    }
+    if ctx.global.profile.as_deref() == Some("local")
+        && !explicit_endpoint(ctx)
+        && file.profiles.get("local").is_none_or(crate::local::managed)
+    {
+        return selected(Target::Local, "profile");
     }
     match file.extra.get(SETTING).and_then(|v| v.as_str()) {
         Some("local") => return selected(Target::Local, "saved"),

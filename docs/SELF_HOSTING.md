@@ -2,33 +2,35 @@
 
 For local training versus server uploads, trace capture, and private judge routing, see [Data Handling](DATA_HANDLING.md).
 
-The Rust server uses **PostgreSQL 17** for metadata, queues, trainer sessions and final results. Self-hosted workers share **S3-compatible object storage**. For a single machine, `grad local` manages PostgreSQL and Valkey and stores files on the local filesystem. No Node.js runtime is required.
+The Rust server uses **PostgreSQL 17** for metadata, queues, trainer sessions and final results. Self-hosted workers share **S3-compatible object storage**. The single-machine workspace uses SQLite and local files.
 
 `grad-server` is a training and evaluation control plane; to serve trained artifacts self-hosted, download the verified bundle with `grad artifacts download` and load it on vLLM, SGLang, or the standalone loaders in [ARTIFACT_FORMATS.md](ARTIFACT_FORMATS.md).
 
-## Local stack
+## Local workspace
 
-Install the Grad release and run it as a regular user on Linux or macOS. The first launch installs a checksum-verified PostgreSQL distribution. The release includes Valkey and the compiled dashboard. Neither database exposes a TCP port. Both use private sockets under your account.
+Install Grad on Linux or macOS. The first local workspace command starts one authenticated API on loopback. Python is only needed for training. Closing the dashboard leaves the API running for SDK clients and queued jobs.
 
 ```bash
-grad local                     # auto-select the device, Ctrl-C to stop
-grad local up -d --device cpu  # alternatively, start in the background
+grad --profile local runs list
+grad --profile local ui
+# For scripts, start the API without opening a browser.
+grad --profile local ui --no-open
 export GRADIATED_PROFILE=local
-grad local status
-grad ui
-grad local logs --tail 100 --follow
-grad local down
+# Stop the workspace after training finishes.
+grad ui --stop
 ```
 
-The API binds to loopback and prefers port 18787. Use `--port` to pin it. Grad writes the actual URL and credentials to the `local` profile and keeps any existing default profile. Use `--device` or `GRAD_TRAINER_DEVICE` to select the training device. Queued and interactive training use the same Python worker. Tiny models including `test/tiny-qwen3` and `test/tiny-bert` let you try the workflow on CPU.
+Grad prefers port 18787 and saves the URL and random key in the `local` profile. Set `GRAD_PORT` to pin a port or `GRAD_TRAINER_DEVICE` to select a device before first use. Restart the API to change either setting. No database or cache service is required. The local API supports projects, file imports, dataset records, training, run history, cancellation and artifact downloads. Use a self-hosted or Cloud profile for interactive trainer sessions, connected imports and evaluations.
 
-Data lives under `$XDG_DATA_HOME/gradiated/local/native` (default `~/.local/share/gradiated/local/native`). Valkey persists an append-only log and syncs it every second. A crash can lose recent stream updates. PostgreSQL retains the completed operations. Set `GRAD_DATABASE_URL` to use a dedicated existing PostgreSQL database or `REDIS_URL` to use an existing Valkey instance. Grad applies migrations to the selected database. Keep the local files together with their database when backing up.
+The default directory is `~/.local/share/gradiated/local/workspace`, or `$XDG_DATA_HOME/gradiated/local/workspace`. It holds `workspace.sqlite3`, staged data, bundles and `grad-server.log`. Stop the workspace before copying the whole directory for backup. A restart picks up waiting jobs. Grad marks a training job interrupted during execution as failed to avoid silently repeating it. Transfer tickets expire after 15 minutes or at restart.
+
+**Upgrading from PostgreSQL**. Finish or cancel active jobs and stop the previous installation with its original CLI. The SQLite workspace starts empty. Grad preserves the old `local/native` data directory and archives the prior managed profile as `local-postgres` with a suffix if needed. Data is not imported automatically. Export needed datasets and artifacts with the previous version before switching. Compose volumes and external databases remain separate.
+
+### Self-hosted filesystem transfers
 
 New filesystem transfers use encrypted, signed links. Treat the entire URL as sensitive. Each API process keeps its private signing key in memory. PostgreSQL stores the public verification key and a separate payload encryption key so replicas can read links after restarts. Protect database backups accordingly. Each process rotates its keys daily and checks registration every 30 seconds during use and before signing each fold input list. Concurrent requests share a registration check. After a lookup error, the API can keep signing for up to 60 seconds from the last successful check. Requests share a two-second retry delay within that window. Once it ends, the next request retries immediately. A confirmed missing or changed registration requires a new key. Redeeming a link still requires PostgreSQL. After a restore, request fresh links if earlier ones fail. S3 deployments use S3 presigning instead.
 
 **Upgrading filesystem deployments** — Drain active uploads and downloads before switching all API replicas together. Older replicas cannot read encrypted links. The new server can still verify unexpired signed plaintext links from preview builds with a registered public key. Earlier process-local and integration-key tickets require fresh links. Retry interrupted transfers after upgrading.
-
-**Upgrading from Compose.** Stop the previous stack using the previous CLI. Preserve the volumes and export any data you want to move. The native server starts with separate storage and does not import Docker volumes. When Grad detects old Compose state it saves the previous local profile as `local-compose` (with a numeric suffix if needed). `grad local reset --yes` deletes local native data. It leaves Compose volumes alone.
 
 ## Container deployments
 
@@ -45,7 +47,7 @@ To include test models and the CPU inference service, set `GRAD_DEV_INFERENCE_AP
 
 ### AMD training without Gradiated Cloud
 
-On Linux with a compatible AMD GPU, use `grad local --device rocm:0`.
+On Linux with a compatible AMD GPU, use `GRAD_TRAINER_DEVICE=rocm:0 grad --profile local ui`.
 For a source deployment using Compose directly, the following example selects
 GPU 0 on a host where its render node is `renderD128`. Adjust the node and
 `GRAD_AMD_DEVICE_INDEX` together for other allocations. Keep the existing
@@ -143,8 +145,8 @@ the compatibility, template and drain checks on rollback.
 
 ## Security controls
 
-- **Loopback local defaults:** `grad local up` binds all exposed ports strictly to `127.0.0.1`, keeps Postgres internal, enables `AUTH_MODE=api_key`, and generates random credentials.
-- **API keys & credential hygiene:** on self-hosted servers (`AUTH_MODE=api_key`), both the CLI and all four SDKs authenticate with workspace API keys (`grad login --base-url URL --api-key KEY` or `GRADIATED_BASE_URL` + `GRADIATED_API_KEY`; mint keys with `grad keys create`). OAuth `grad login` sessions are for Gradiated Cloud and used by the CLI only (the SDKs accept API keys only). `grad login` and `grad local up` write `$XDG_CONFIG_HOME/gradiated/config.json` with mode `0600` in a `0700` directory; `grad doctor` warns if permissions loosen.
+- **Loopback local defaults**. The SQLite workspace binds to `127.0.0.1` and authenticates API requests with a generated workspace key.
+- **API keys & credential hygiene:** on self-hosted servers (`AUTH_MODE=api_key`), both the CLI and all four SDKs authenticate with workspace API keys (`grad login --base-url URL --api-key KEY` or `GRADIATED_BASE_URL` + `GRADIATED_API_KEY`; mint keys with `grad keys create`). OAuth `grad login` sessions are for Gradiated Cloud and used by the CLI only (the SDKs accept API keys only). `grad login` and the local workspace write `$XDG_CONFIG_HOME/gradiated/config.json` with mode `0600` in a `0700` directory; `grad doctor` warns if permissions loosen.
 - **Unprivileged containers & isolated pools:** all images run non-root. In Helm, `workers.import` isolates integration credentials and source syncs from GPU pods, `NetworkPolicy` restricts ingress/egress, and `INTERNAL_PORT` separates internal routes from public traffic.
 - **No remote media fetches (SSRF protection):** multimodal inputs accept only inline base64 data URIs or workspace-scoped `POST /v1/media` uploads; `http(s)://` and `file://` URLs are rejected (`422 invalid_media_uri`).
 
@@ -215,7 +217,7 @@ Workers authenticate `/v1/trainer-jobs/*` requests using `GRAD_WORKER_TOKEN`, `G
 
 | Mode | How it works | Recommended for |
 | --- | --- | --- |
-| `static` (default) | Constant-time SHA-256 match against `TRAINER_KEYS_JSON` (scoped by job kind) or `TRAINER_API_KEY(_HASH)`. | `grad local up`, Docker Compose, small VM fleets. |
+| `static` (default) | Constant-time SHA-256 match against `TRAINER_KEYS_JSON` (scoped by job kind) or `TRAINER_API_KEY(_HASH)`. | Docker Compose, small VM fleets. |
 | `kubernetes` | Projected 1-hour ServiceAccount JWT (`aud: grad`) verified via Kubernetes `TokenReview` and mapped via `GRAD_WORKER_K8S_SERVICE_ACCOUNTS`. Zero static secrets to rotate; tolerates 15-min API server blips for previously verified tokens. | Production Kubernetes (Helm chart default). |
 | `lease` | Short-lived `gradwt_` tokens (max 7 days) minted by an external fleet orchestrator on `INTERNAL_PORT`, bound to `host_id`, `kinds`, and `gpu_memory_gb`. | Elastic/borrowed GPU fleets outside the cluster. |
 

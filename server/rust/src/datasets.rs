@@ -48,9 +48,9 @@ pub(super) async fn list(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct NewDataset {
-    name: String,
+    pub(super) name: String,
     #[serde(default)]
-    metadata: Map<String, Value>,
+    pub(super) metadata: Map<String, Value>,
 }
 
 pub(super) async fn create(
@@ -83,20 +83,9 @@ pub(super) async fn create(
         .await?;
     Ok((
         StatusCode::CREATED,
-        replay_headers(replayed),
+        crate::common::replay_headers(replayed),
         crate::console::Resource::Dataset.json(dataset),
     ))
-}
-
-fn replay_headers(replayed: bool) -> HeaderMap {
-    let mut headers = HeaderMap::new();
-    if replayed {
-        headers.insert(
-            "idempotent-replayed",
-            axum::http::HeaderValue::from_static("true"),
-        );
-    }
-    headers
 }
 
 fn missing(name: &str) -> Problem {
@@ -121,12 +110,12 @@ pub(super) async fn get(
 
 #[derive(Deserialize)]
 pub(super) struct Records {
-    version: Option<u64>,
-    id: Option<String>,
-    cursor: Option<String>,
-    limit: Option<usize>,
+    pub(super) version: Option<u64>,
+    pub(super) id: Option<String>,
+    pub(super) cursor: Option<String>,
+    pub(super) limit: Option<usize>,
     #[serde(default)]
-    include_raw: bool,
+    pub(super) include_raw: bool,
 }
 
 pub(super) async fn records(
@@ -137,6 +126,20 @@ pub(super) async fn records(
 ) -> Result<Json<Value>> {
     let ws = user.require("datasets:read")?;
     check_slug(&name)?;
+    let dataset = state
+        .store
+        .preview_records(ws, &name, q.version)
+        .await?
+        .ok_or_else(|| missing(&name))?;
+    records_page(q, dataset.name, dataset.version, dataset.records)
+}
+
+pub(crate) fn records_page(
+    q: Records,
+    name: String,
+    version: u64,
+    mut records: Vec<Value>,
+) -> Result<Json<Value>> {
     if q.id.is_some() && q.cursor.is_some() {
         return Err(Problem::invalid("Pass either id or cursor, not both."));
     }
@@ -145,12 +148,7 @@ pub(super) async fn records(
     if limit == 0 {
         return Err(Problem::invalid("limit must be positive."));
     }
-    let dataset = state
-        .store
-        .preview_records(ws, &name, q.version)
-        .await?
-        .ok_or_else(|| missing(&name))?;
-    let mut records = dataset.records;
+
     if let Some(id) = q.id {
         records.retain(|record| record["id"] == id);
     }
@@ -165,7 +163,7 @@ pub(super) async fn records(
     }
     let next = start.saturating_add(page.len());
     Ok(Json(
-        json!({"dataset":dataset.name,"version":dataset.version,"total":total,"data":page,
+        json!({"dataset":name,"version":version,"total":total,"data":page,
         "next_cursor":(next<total).then(||cursor(next as u64))}),
     ))
 }
@@ -173,14 +171,17 @@ pub(super) async fn records(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Push {
-    records: Option<Vec<Value>>,
-    upload_id: Option<String>,
-    format: Option<String>,
+    pub(super) records: Option<Vec<Value>>,
+    pub(super) upload_id: Option<String>,
+    pub(super) format: Option<String>,
     #[serde(default)]
-    metadata: Map<String, Value>,
+    pub(super) metadata: Map<String, Value>,
 }
 
-fn push_response(dataset: Value, replayed: bool) -> (StatusCode, HeaderMap, Json<Value>) {
+pub(super) fn push_response(
+    dataset: Value,
+    replayed: bool,
+) -> (StatusCode, HeaderMap, Json<Value>) {
     let status = if dataset["version"] != dataset["ready_version"] {
         StatusCode::ACCEPTED
     } else {
@@ -188,7 +189,7 @@ fn push_response(dataset: Value, replayed: bool) -> (StatusCode, HeaderMap, Json
     };
     (
         status,
-        replay_headers(replayed),
+        crate::common::replay_headers(replayed),
         crate::console::Resource::Dataset.json(dataset),
     )
 }
@@ -248,7 +249,7 @@ pub(super) async fn push(
     Ok(push_response(dataset, replayed))
 }
 
-async fn validate(mut records: Vec<Value>) -> Result<Vec<Value>> {
+pub(crate) async fn validate(mut records: Vec<Value>) -> Result<Vec<Value>> {
     if records.is_empty() || records.len() > 200_000 {
         return Err(Problem::invalid("Provide 1 to 200,000 records."));
     }

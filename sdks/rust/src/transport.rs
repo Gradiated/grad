@@ -469,7 +469,7 @@ impl Transport {
         if err.is_connect() {
             let host = url.host_str().unwrap_or("");
             if matches!(host, "127.0.0.1" | "localhost" | "::1" | "[::1]") {
-                cause.push_str(". Is grad-server running? Start it with `grad local up`, or point GRADIATED_BASE_URL / --base-url at your server");
+                cause.push_str(". Is grad-server running? Start it with `grad --profile local ui --no-open`, or point GRADIATED_BASE_URL / --base-url at your server");
             } else {
                 cause.push_str(
                     ". Check the base URL (GRADIATED_BASE_URL / --base-url) and your network",

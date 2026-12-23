@@ -1,94 +1,36 @@
 #!/usr/bin/env bash
-# Exercise the release binaries with an empty home as an unprivileged user.
-# GRAD_BIN=target/debug/grad GRAD_VALKEY_BIN=/path/to/grad-valkey-server tests/native/smoke.sh
-# With a release archive the sibling grad-valkey-server is discovered automatically.
-# GRAD_SMOKE_IMPORT=1 also provisions the full trainer and exercises a queued import.
+# Exercise the release binaries on a fresh machine, without a database service.
 set -euo pipefail
-
-if [[ $EUID -eq 0 ]]; then
-  echo "Run the native smoke test as a regular user. Managed PostgreSQL refuses root." >&2
-  exit 1
-fi
-
 grad_bin=$(command -v "${GRAD_BIN:-grad}")
 [[ $grad_bin = /* ]] || grad_bin="$PWD/$grad_bin"
-valkey_bin=${GRAD_VALKEY_BIN:-}
-[[ -z $valkey_bin || $valkey_bin = /* ]] || valkey_bin="$PWD/$valkey_bin"
-# macOS runner TMPDIRs are long. Keep this scratch home and all socket
-# paths below Darwin's 104-byte sockaddr_un.sun_path limit.
 work=$(mktemp -d /tmp/grad-native.XXXXXX)
 cd "$work"
 work=$PWD
 export HOME="$work/home" XDG_CONFIG_HOME="$work/config" XDG_DATA_HOME="$work/data"
 mkdir -p "$HOME"
-native="$XDG_DATA_HOME/gradiated/local/native"
-
-# Isolate even when the developer has a default cloud profile, database URL,
-# S3 credentials, or Redis instance in their shell.
+native="$XDG_DATA_HOME/gradiated/local/workspace"
 grad_cli() {
   env -i PATH="$PATH" HOME="$HOME" XDG_CONFIG_HOME="$XDG_CONFIG_HOME" XDG_DATA_HOME="$XDG_DATA_HOME" \
-    DO_NOT_TRACK=1 ${valkey_bin:+"GRAD_VALKEY_BIN=$valkey_bin"} "$grad_bin" "$@"
+    ${LLVM_PROFILE_FILE:+"LLVM_PROFILE_FILE=$LLVM_PROFILE_FILE"} \
+    ${GRAD_SMOKE_PYTHON:+"GRAD_TRAINER_PYTHON=$GRAD_SMOKE_PYTHON"} \
+    GRAD_TRAINER_DEVICE=cpu OMP_NUM_THREADS=2 DO_NOT_TRACK=1 "$grad_bin" "$@"
 }
 cleanup() {
-  if grad_cli local down >/dev/null; then
+  if grad_cli ui --stop >/dev/null; then
     rm -rf "$work"
   else
-    echo "Could not stop the native server. Preserved scratch directory at $work." >&2
+    echo "Preserved scratch directory at $work after shutdown failure" >&2
     exit 1
   fi
 }
 trap cleanup EXIT
-
-port=$(python3 - <<'PY'
-import socket
-with socket.socket() as sock:
-    sock.bind(("127.0.0.1", 0))
-    print(sock.getsockname()[1])
-PY
-)
-
-check_ready() {
-  grad_cli --json local status > status.json
-  grad_cli --json whoami > identity.json
-  python3 - "$port" <<'PY'
-import json, os, sys, urllib.error, urllib.request
-from pathlib import Path
-url = f"http://127.0.0.1:{sys.argv[1]}"
-state = json.loads(Path("status.json").read_text())["data"]
-assert state["running"] and state["healthy"] and state["base_url"] == url
-assert state["device"] == "cpu" and state["profile"] == "local"
-root = Path(os.environ["XDG_DATA_HOME"]) / "gradiated/local/native"
-control = json.loads((root / "server.json").read_text())
-assert control["pid"] == state["pid"] and control["device"] == "cpu"
-assert Path(control["socket"]).is_socket() and len(os.fsencode(control["socket"])) < 104
-path = Path(os.environ["XDG_CONFIG_HOME"]) / "gradiated/config.json"
-assert path.stat().st_mode & 0o077 == 0
-config = json.loads(path.read_text())
-assert config["default_profile"] == "local" and config["profiles"]["local"]["base_url"] == url
-assert json.loads(Path("identity.json").read_text())["data"]["workspace_id"] == "local"
-try:
-    urllib.request.urlopen(url + "/v1/whoami", timeout=5)
-except urllib.error.HTTPError as error:
-    assert error.code == 401
-else:
-    raise AssertionError("The API accepted an unauthenticated request")
-PY
-}
-
-stop_server() {
-  grad_cli local down
-  grad_cli --json local status > status.json
-  python3 -c 'import json; s = json.load(open("status.json"))["data"]; assert not s["running"] and not s["healthy"]'
-  test ! -f "$native/database/pgdata-17/postmaster.pid"
-  test ! -S "$native/valkey/valkey.sock"
-}
 
 if [[ $(uname -s) == Darwin && $(uname -m) == arm64 ]]; then
   echo "Plan on Apple silicon without installing the trainer"
   for i in {1..12}; do
     echo '{"messages":[{"role":"user","content":"Say hello '"$i"'"},{"role":"assistant","content":"Hello"}]}'
   done > preview.jsonl
-  grad_cli --json train --local --plan --dataset ./preview.jsonl --model test/tiny-qwen3 --recipe sft --name preview > plan.json
+  env -i PATH="$PATH" HOME="$HOME" XDG_DATA_HOME="$XDG_DATA_HOME" DO_NOT_TRACK=1 "$grad_bin" --json train --local --plan --dataset ./preview.jsonl --model test/tiny-qwen3 --recipe sft --name preview > plan.json
   python3 - <<'PY'
 import json
 from pathlib import Path
@@ -99,17 +41,37 @@ assert not any(Path.home().rglob("site-packages/torch")), "Preview installed PyT
 PY
 fi
 
-echo "Start with managed PostgreSQL and Valkey, then verify the saved profile"
-grad_cli local up -d --device cpu --port "$port" --timeout 180 2> startup.log || { cat startup.log >&2; exit 1; }
-grep -q 'Downloading PostgreSQL 17' startup.log
-check_ready
-test -f "$native/database/pgdata-17/postmaster.pid"
-test -S "$native/valkey/valkey.sock"
-grad_cli local logs --tail 200 > server.log
-grep -q 'grad-server listening' server.log
-grad_cli --json local up -d --device cpu > repeated.json
-python3 -c 'import json; assert json.load(open("repeated.json"))["data"]["pid"] == json.load(open("status.json"))["data"]["pid"]'
-
+echo "Concurrent first use starts one authenticated workspace"
+grad_cli --json runs list > runs.json &
+first=$!
+grad_cli --json ui --no-open > link.json
+wait "$first"
+grad_cli --json whoami > identity.json
+cp "$native/server.json" status.json
+python3 - <<'PY'
+import json, os, sqlite3, urllib.error, urllib.request
+from pathlib import Path
+state = json.loads(Path("status.json").read_text())
+url = f"http://127.0.0.1:{state['port']}"
+assert json.loads(Path("link.json").read_text())["data"]["url"] == url + "/runs"
+assert json.loads(Path("runs.json").read_text())["data"]["data"] == []
+assert Path(state["socket"]).is_socket()
+root = Path(os.environ["XDG_DATA_HOME"]) / "gradiated/local"
+assert not any((root / name).exists() for name in ("native","postgres"))
+db = sqlite3.connect(f"file:{root}/workspace/workspace.sqlite3?mode=ro", uri=True)
+assert db.execute("pragma integrity_check").fetchone() == ("ok",)
+path = Path(os.environ["XDG_CONFIG_HOME"]) / "gradiated/config.json"
+assert path.stat().st_mode & 0o077 == 0
+profile = json.loads(path.read_text())["profiles"]["local"]
+assert profile["base_url"] == url and profile["workspace"] == "sqlite"
+assert json.loads(Path("identity.json").read_text())["data"]["workspace_id"] == "local"
+try:
+    urllib.request.urlopen(url + "/v1/whoami", timeout=5)
+except urllib.error.HTTPError as error:
+    assert error.code == 401
+else:
+    raise AssertionError("The API accepted an unauthenticated request")
+PY
 echo "Push a dataset and read it back through the API"
 printf '%s\n' '{"messages":[{"role":"user","content":"Say hello"},{"role":"assistant","content":"Hello"}]}' > example.jsonl
 grad_cli datasets create native-smoke
@@ -117,27 +79,19 @@ grad_cli datasets push native-smoke ./example.jsonl
 grad_cli --json datasets records native-smoke > before.json
 python3 -c 'import json; records = json.load(open("before.json"))["data"]; assert records["total"] == len(records["data"]) == 1'
 
-# Queued imports also install the training dependencies. Keep the standard
-# package smoke runnable on hosts with only the CPU preview interpreter.
-if [[ ${GRAD_SMOKE_IMPORT:-0} == 1 ]]; then
-  echo "Import a dataset with the managed Python worker"
-  grad_cli datasets import file ./example.jsonl --dataset native-import --timeout 600
-  grad_cli --json datasets records native-import > imported.json
-  python3 -c 'import json; records = json.load(open("imported.json"))["data"]; assert records["total"] == len(records["data"]) == 1'
-fi
-stop_server
-
-echo "Restart on the saved port and verify both metadata and record contents"
-grad_cli local up -d --device cpu --timeout 180
-check_ready
+grad_cli datasets import file ./example.jsonl --dataset native-import --timeout 30
+grad_cli --json datasets records native-import > imported.json
+python3 -c 'import json; records = json.load(open("imported.json"))["data"]; assert records["total"] == len(records["data"]) == 1'
+grad_cli ui --stop
+echo "Reading the dataset after shutdown must restart the API automatically"
 grad_cli --json datasets records native-smoke > after.json
-python3 -c 'import json; assert json.load(open("before.json"))["data"] == json.load(open("after.json"))["data"]'
-echo "Recover the managed services after an abrupt server exit"
-# status.json comes from check_ready against our private temporary profile.
+cmp before.json after.json
+cp "$native/server.json" status.json
+echo "Recover SQLite after an abrupt exit"
 python3 - <<'PYTHON'
 import json, os, signal, time
 from pathlib import Path
-pid = json.loads(Path("status.json").read_text())["data"]["pid"]
+pid = json.loads(Path("status.json").read_text())["pid"]
 assert pid > 1
 os.kill(pid, signal.SIGKILL)
 for _ in range(100):
@@ -147,21 +101,109 @@ for _ in range(100):
         break
     time.sleep(0.05)
 PYTHON
-grad_cli local up -d --device cpu --timeout 180
-check_ready
 grad_cli --json datasets records native-smoke > recovered.json
-python3 -c 'import json; assert json.load(open("before.json"))["data"] == json.load(open("recovered.json"))["data"]'
-stop_server
-echo "Reset data without losing the cached PostgreSQL distribution"
-grad_cli local reset --yes
-test ! -e "$native"
-test -x "$XDG_DATA_HOME"/gradiated/local/postgres/pg-17.*/bin/pg_ctl
-grad_cli local up -d --device cpu --port "$port" --timeout 60
-check_ready
-grad_cli local logs --tail 200 > warm.log
-if grep -q 'Downloading PostgreSQL' warm.log; then
-  echo "Reset lost the PostgreSQL cache" >&2
-  exit 1
+cmp before.json recovered.json
+test ! -d "$XDG_DATA_HOME/gradiated/local/postgres"
+test ! -d "$native/valkey"
+echo "Cancel the active trainer and verify the next job gets its pinned dataset"
+grad_cli ui --stop
+for i in {1..12}; do
+  echo '{"prompt":"Hello '"$i"'","completion":"Hi!"}'
+done > tiny.jsonl
+# Hold the device until cancelled. Record only the snapshot size.
+cat > hold-trainer <<'PY'
+#!/usr/bin/env python3
+import json, sys, time
+from pathlib import Path
+job = json.load(sys.stdin)
+rows = json.loads(Path(job["records_path"]).read_text())
+(Path.home() / job["config"]["name"]).write_text(str(len(rows)))
+time.sleep(60)
+PY
+chmod +x hold-trainer
+GRAD_SMOKE_PYTHON="$work/hold-trainer" grad_cli projects create smoke
+grad_cli datasets push tiny ./tiny.jsonl
+wait_for_snapshot() {
+  for _ in {1..200}; do
+    if [[ -s "$HOME/$1" ]]; then
+      test "$(cat "$HOME/$1")" = 12
+      return
+    fi
+    sleep 0.1
+  done
+  echo "Timed out waiting for $1 to start" >&2
+  return 1
+}
+grad_cli train --dataset tiny --model test/tiny-qwen3 --recipe sft --name first
+wait_for_snapshot first
+grad_cli train --dataset tiny --model test/tiny-qwen3 --recipe sft --name second
+grad_cli --json runs inspect second > queued.json
+python3 -c 'import json; assert json.load(open("queued.json"))["data"]["status"] == "queued"'
+grad_cli datasets push tiny ./example.jsonl
+grad_cli runs cancel first
+wait_for_snapshot second
+grad_cli runs cancel second
+grad_cli ui --stop
+grad_cli --json runs inspect first > cancelled.json
+python3 -c 'import json; assert json.load(open("cancelled.json"))["data"]["status"] == "cancelled"'
+if [[ ${GRAD_SMOKE_TRAIN:-0} == 1 ]]; then
+  echo "Run the actual CPU trainer, follow events, restart and verify the resulting bundle"
+  grad_cli datasets push real ./tiny.jsonl
+  grad_cli train --dataset real --model test/tiny-qwen3 --recipe sft --project smoke --name smoke --wait --timeout 600
+  grad_cli ui --stop
+  grad_cli --json runs inspect smoke > run.json
+  grad_cli --json runs metrics smoke > metrics.json
+  grad_cli artifacts download smoke@latest --output ./adapter
+  python3 - <<'PY'
+import json
+from pathlib import Path
+run = json.loads(Path("run.json").read_text())["data"]
+assert run["status"] == "completed" and run["artifact_id"].startswith("smoke@")
+assert run["project_id"] and run["dataset_version"] == 1
+assert run["current_step"] == run["total_steps"] > 0
+assert json.loads(Path("metrics.json").read_text())["data"]["data"][-1]["step"] == run["total_steps"]
+assert (Path("adapter") / "manifest.json").is_file()
+PY
 fi
-stop_server
-echo "Native lifecycle smoke test passed"
+echo "Training catalog restarts the workspace and direct inference stays independent"
+grad_cli ui --stop
+cp "$native/server.json" stopped.json
+grad_cli --profile local --json models list --local > inference.json
+cmp "$native/server.json" stopped.json
+grad_cli --profile local --json models list > models.json
+grad_cli --profile local --json models get Qwen/Qwen3.5-0.8B > model.json
+python3 - <<'PYMODELS'
+import json
+model = json.load(open("model.json"))["data"]
+assert model["id"] == "qwen/qwen3.5-0.8b"
+assert model in json.load(open("models.json"))["data"]
+assert json.load(open("inference.json"))["data"][0]["target"] == "local"
+PYMODELS
+echo "Upgrade keeps the previous profile and data separate"
+grad_cli ui --stop
+export XDG_CONFIG_HOME="$work/old-config" XDG_DATA_HOME="$work/old-data"
+mkdir -p "$XDG_DATA_HOME/gradiated/local/native" "$XDG_CONFIG_HOME/gradiated"
+echo previous > "$XDG_DATA_HOME/gradiated/local/native/sentinel"
+python3 - <<'PY'
+import json, os, secrets
+from pathlib import Path
+path = Path(os.environ["XDG_CONFIG_HOME"]) / "gradiated/config.json"
+previous = {"base_url": "http://127.0.0.1:18787", "api_key": "grad_local_" + secrets.token_hex(24),
+            "secrets_key": secrets.token_hex(32)}
+path.write_text(json.dumps({"profiles": {"local": previous, "local-postgres": {"base_url": "https://example.org"}}}))
+path.chmod(0o600)
+PY
+grad_cli --profile local --json runs list > upgraded.json
+python3 - <<'PY'
+import json, os
+from pathlib import Path
+path = Path(os.environ["XDG_CONFIG_HOME"]) / "gradiated/config.json"
+profiles = json.loads(path.read_text())["profiles"]
+assert profiles["local-postgres"]["base_url"] == "https://example.org"
+assert profiles["local-postgres-2"]["secrets_key"]
+assert profiles["local-postgres-2"]["api_key"] != profiles["local"]["api_key"]
+assert profiles["local"]["workspace"] == "sqlite"
+assert json.loads(Path("upgraded.json").read_text())["data"]["data"] == []
+PY
+test "$(cat "$XDG_DATA_HOME/gradiated/local/native/sentinel")" = previous
+echo "SQLite workspace smoke test passed"

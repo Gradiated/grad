@@ -139,7 +139,6 @@ jobs:
           dir="grad-$TARGET"
           mkdir "$dir"
           cp "target/$TARGET/release/grad" "target/$TARGET/release/grad-server" LICENSE README.md "$dir/"
-          scripts/build-valkey "$dir"
           "$dir/grad" --version
           "$dir/grad-server" --help
           GRAD_BIN="$PWD/$dir/grad" tests/native/smoke.sh

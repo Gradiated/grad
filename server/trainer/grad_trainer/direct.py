@@ -147,6 +147,9 @@ def train(args: dict, device: Device, stdout) -> dict:
         config = {**config, "micro_batch_tokens": retry_tokens}
         retried = True
     result = {"artifact": str(bundle), "sha256": info.sha256, "format": output.artifact_format}
+    if queued and args.get("report_result"):
+        result["manifest"] = output.manifest
+        result["eval_report"] = output.eval_report
     if fmt := args.get("export"):
         from .exporter import export
 
@@ -243,6 +246,8 @@ def _run(stdout):
             if args["action"] in ("train", "execute"):
                 result = train(args, device, stdout)
                 if args["action"] == "execute":
+                    if args.get("report_result"):
+                        print(json.dumps({"result": result}), file=stdout, flush=True)
                     return
             elif args["action"] == "serve":
                 from .exporter import serve

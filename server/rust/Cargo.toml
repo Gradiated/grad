@@ -11,6 +11,7 @@ description = "Native Grad HTTP server and PostgreSQL migration command"
 kms = ["dep:aws-config", "dep:aws-sdk-kms"]
 
 [dependencies]
+rusqlite = { version = "0.38", features = ["bundled","serde_json"] }
 aws-config = { version = "1", optional = true, default-features = false, features = ["rt-tokio", "default-https-client"] }
 aws-sdk-kms = { version = "1", optional = true, default-features = false, features = ["rt-tokio", "default-https-client"] }
 zeroize = "1"

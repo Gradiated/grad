@@ -1,0 +1,367 @@
+use super::{
+    datasets,
+    store::{self, Identity},
+    Workspace,
+};
+use crate::artifacts::{download_ticket, Download};
+use crate::{
+    common::{self, List},
+    error::{Problem, Result},
+};
+use axum::{
+    extract::{Path, Query, State},
+    http::{header, HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+    Json, Router,
+};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+pub(super) fn routes() -> Router<Workspace> {
+    Router::new()
+        .route("/runs", get(index).post(create))
+        .route("/runs/plan", post(plan))
+        .route("/runs/counts", get(counts))
+        .route("/runs/{id}", get(show))
+        .route("/runs/{id}/cancel", post(cancel))
+        .route("/runs/{id}/metrics", get(metrics))
+        .route("/runs/{id}/events", get(events))
+        .route("/artifacts", get(artifacts))
+        .route("/artifacts/{reference}", get(artifact))
+        .route("/artifacts/{reference}/download", get(download))
+        .route("/artifacts/{reference}/download-url", get(download_url))
+        .route("/runs/{id}/checkpoints", get(empty))
+        .route("/checkpoints", get(empty))
+        .route("/trainers", get(empty))
+        .route("/evals", get(empty))
+}
+
+async fn empty() -> Json<Value> {
+    Json(json!({"data":[],"next_cursor":null}))
+}
+
+pub(super) fn project(db: &Connection, name: Option<&Value>) -> Result<String> {
+    if let Some(name) = name.filter(|v| !v.is_null()) {
+        let name = name
+            .as_str()
+            .ok_or_else(|| Problem::invalid("Expected project to be a string."))?;
+        return db
+            .query_row("SELECT id FROM projects WHERE name=?", [name], |r| r.get(0))
+            .optional()?
+            .ok_or_else(|| Problem::invalid("Unknown project. Check grad projects list."));
+    }
+    let mut stmt = db.prepare("SELECT id FROM projects LIMIT 2")?;
+    let ids = stmt
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    match ids.as_slice() {
+        [id] => Ok(id.clone()),
+        [] => {
+            let id = store::id("prj");
+            db.execute("INSERT INTO projects VALUES(?,'default-project')", [&id])?;
+            Ok(id)
+        }
+        _ => Err(Problem::invalid(
+            "Specify a project when the workspace has more than one.",
+        )),
+    }
+}
+
+fn resolve(db: &Connection, mut req: Value) -> Result<(Value, Value)> {
+    let name = req["dataset"]
+        .as_str()
+        .ok_or_else(|| Problem::invalid("A dataset name is required."))?;
+    let data = datasets::dataset(db, name)?;
+    let version = data["version"].as_u64().ok_or_else(Problem::internal)?;
+    let rows = datasets::snapshot(db, name, version)?;
+    req.as_object_mut()
+        .ok_or_else(Problem::internal)?
+        .remove("project");
+    let mut plan =
+        grad_core::plan(&req, &rows, version).map_err(|e| Problem::invalid(e.to_string()))?;
+    plan["price_per_million_tokens"] = 0.into();
+    plan["estimated_cost_usd"] = 0.into();
+    plan["cost_breakdown"] = json!({"train_usd":0,"teacher_usd":0,"eval_usd":0});
+    Ok((data, plan))
+}
+
+async fn plan(State(s): State<Workspace>, Json(req): Json<Value>) -> Result<Json<Value>> {
+    s.db.transaction(move |db| Ok(Json(resolve(db, req)?.1)))
+        .await
+}
+
+async fn create(
+    State(s): State<Workspace>,
+    headers: HeaderMap,
+    Json(req): Json<Value>,
+) -> Result<(StatusCode, HeaderMap, Json<Value>)> {
+    let identity = Identity::new(&headers, "run", &req)?;
+    let (run, replayed) = s.db.write(identity, move |db| enqueue(db, req)).await?;
+    s.wake.notify_one();
+    Ok((
+        StatusCode::ACCEPTED,
+        common::replay_headers(replayed),
+        Json(run),
+    ))
+}
+
+fn enqueue(db: &Connection, req: Value) -> Result<Value> {
+    let project_id = project(db, req.get("project"))?;
+    let (data, plan) = resolve(db, req)?;
+    let config = &plan["resolved_config"];
+    let id = store::id("run");
+    let now = store::now();
+    let run = json!({"id":id,"workspace_id":"local","name":config["name"],"project_id":project_id,
+            "dataset_name":data["name"],"dataset_id":data["id"],"dataset_version":data["version"],
+            "recipe_kind":config["recipe_kind"],"resolved_config":config,"created_at":now,"updated_at":now,
+            "status":"queued","phase":"queued","phase_since":now,"attempt":0,"max_attempts":1,
+            "price_per_million_tokens":0,"cost_usd":0,"tokens_processed":0,"current_step":0,
+            "total_steps":plan["estimated_steps"],"checkpoint_evals":[],"min_gpu_memory_gb":plan["min_gpu_memory_gb"]});
+    db.execute("INSERT INTO runs VALUES(?,?)", params![id, run])?;
+    event(db, &id, json!({"type":"phase","phase":"queued","step":0}))?;
+    Ok(run)
+}
+
+pub(super) fn event(db: &Connection, id: &str, mut value: Value) -> Result<()> {
+    value["timestamp"] = store::now().into();
+    value["run_id"] = id.into();
+    value["attempt"] = 1.into();
+    db.execute(
+        "INSERT INTO events(run,body) VALUES(?,?)",
+        params![id, value],
+    )?;
+    Ok(())
+}
+
+pub(super) fn find(db: &Connection, id: &str) -> Result<Value> {
+    db.query_row("SELECT body FROM runs WHERE id=?", [id], |r| r.get(0))
+        .optional()?
+        .ok_or_else(|| Problem::missing("run", "run_not_found", id))
+}
+
+pub(super) fn save(db: &Connection, id: &str, run: &mut Value) -> Result<()> {
+    run["updated_at"] = store::now().into();
+    db.execute("UPDATE runs SET body=? WHERE id=?", params![&*run, id])?;
+    Ok(())
+}
+
+async fn index(State(s): State<Workspace>, Query(q): Query<List>) -> Result<Json<Value>> {
+    s.db.transaction(move |db| store::list(db, "runs", q).map(Json))
+        .await
+}
+
+async fn counts(State(s): State<Workspace>, Query(q): Query<List>) -> Result<Json<Value>> {
+    s.db.transaction(move |db| {
+        let mut counts = json!({
+            "queued":0,"running":0,"completed":0,"failed":0,
+            "cancelled":0,"stopped_budget":0,"stopped_balance":0
+        });
+        let mut total = 0;
+        let mut stmt = db.prepare(
+            "SELECT body->>'status',count(*) FROM runs
+             WHERE (instr(lower(body->>'name'),lower(?1)) OR id=?1)
+             AND (?2 IS NULL OR body->>'project_id'=?2) GROUP BY 1",
+        )?;
+        let mut rows = stmt.query(params![q.q.unwrap_or_default(), q.project_id])?;
+        while let Some(row) = rows.next()? {
+            let n = row.get::<_, i64>(1)?;
+            counts[row.get::<_, String>(0)?] = n.into();
+            total += n;
+        }
+        Ok(Json(json!({"by_status":counts,"total":total})))
+    })
+    .await
+}
+
+async fn show(State(s): State<Workspace>, Path(id): Path<String>) -> Result<Json<Value>> {
+    s.db.transaction(move |db| find(db, &id).map(Json)).await
+}
+
+async fn cancel(State(s): State<Workspace>, Path(id): Path<String>) -> Result<Json<Value>> {
+    let run =
+        s.db.transaction(move |db| {
+            let mut run = find(db, &id)?;
+            if run["finished_at"].is_null() {
+                run["status"] = "cancelled".into();
+                run["phase"] = Value::Null;
+                run["finished_at"] = store::now().into();
+                save(db, &id, &mut run)?;
+            }
+            Ok(Json(run))
+        })
+        .await?;
+    s.wake.notify_one();
+    Ok(run)
+}
+
+#[derive(Deserialize, Default)]
+struct History {
+    cursor: Option<String>,
+    limit: Option<usize>,
+    after_step: Option<i64>,
+    max_points: Option<usize>,
+}
+
+async fn history(s: Workspace, id: String, q: History, metrics: bool) -> Result<Value> {
+    let start = i64::try_from(common::position(q.cursor.as_deref())?)
+        .map_err(|_| grad_store::StoreError::InvalidCursor)?;
+    let limit = q.max_points.or(q.limit).unwrap_or(1000).min(5000);
+    if limit == 0 {
+        return Err(Problem::invalid("limit must be positive."));
+    }
+    s.db.transaction(move |db| {
+        let run = find(db, &id)?;
+        let mut stmt = db.prepare(
+            "SELECT seq,body FROM events WHERE run=? AND seq>?
+             AND (NOT ? OR (body->>'type'='metric' AND body->>'step'>?))
+             ORDER BY seq LIMIT ?",
+        )?;
+        let mut rows = stmt.query(params![
+            id,
+            start,
+            metrics,
+            q.after_step.unwrap_or(-1),
+            (limit + 1) as i64
+        ])?;
+        let mut data = Vec::new();
+        let mut seq = start;
+        let mut more = false;
+        while let Some(row) = rows.next()? {
+            if data.len() == limit {
+                more = true;
+                break;
+            }
+            seq = row.get(0)?;
+            let mut item = row.get::<_, Value>(1)?;
+            item["seq"] = seq.into();
+            if item["type"] == "metric" {
+                item["metric"]["seq"] = seq.into();
+                if metrics {
+                    item = item["metric"].take()
+                }
+            }
+            data.push(item);
+        }
+        if !metrics && !more && !run["finished_at"].is_null() {
+            data.push(json!({
+                "type":"completed","run_id":id,"seq":seq,"attempt":1,
+                "timestamp":run["finished_at"],"status":run["status"],"run":run
+            }));
+        }
+        let tail = common::cursor(seq as u64);
+        Ok(json!({
+            "run_id":id,"status":run["status"],"data":data,
+            "next_cursor":more.then_some(&tail),"tail_cursor":tail
+        }))
+    })
+    .await
+}
+
+async fn metrics(
+    State(s): State<Workspace>,
+    Path(id): Path<String>,
+    Query(q): Query<History>,
+) -> Result<Json<Value>> {
+    history(s, id, q, true).await.map(Json)
+}
+
+async fn events(
+    State(s): State<Workspace>,
+    Path(id): Path<String>,
+    Query(mut q): Query<History>,
+    headers: HeaderMap,
+) -> Result<Response> {
+    if !headers
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|s| s.contains("text/event-stream"))
+    {
+        return Ok(Json(history(s, id, q, false).await?).into_response());
+    }
+    if let Some(seq) = headers
+        .get("last-event-id")
+        .and_then(|h| h.to_str().ok()?.parse().ok())
+    {
+        q.cursor = Some(common::cursor(seq));
+    }
+    let page = history(s.clone(), id.clone(), q, false).await?;
+    Ok(crate::runs::follow(page, LocalEvents { workspace: s, id }))
+}
+
+struct LocalEvents {
+    workspace: Workspace,
+    id: String,
+}
+
+impl crate::runs::EventFeed for LocalEvents {
+    async fn next_page(&mut self, cursor: &str, wait: bool) -> Option<Value> {
+        if wait {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        }
+        let q = History {
+            cursor: Some(cursor.into()),
+            ..Default::default()
+        };
+        history(self.workspace.clone(), self.id.clone(), q, false)
+            .await
+            .ok()
+    }
+}
+
+async fn artifacts(State(s): State<Workspace>, Query(q): Query<List>) -> Result<Json<Value>> {
+    s.db.transaction(move |db| store::list(db, "artifacts", q).map(Json))
+        .await
+}
+
+async fn lookup(s: &Workspace, reference: String) -> Result<Value> {
+    s.db.transaction(move |db| {
+        let name = reference.strip_suffix("@latest").unwrap_or(&reference);
+        let row = db
+            .query_row(
+                "SELECT body FROM artifacts WHERE id=?1 OR body->>'name'=?2
+             ORDER BY rowid DESC LIMIT 1",
+                params![reference, name],
+                |r| r.get(0),
+            )
+            .optional()?;
+        row.ok_or_else(|| Problem::missing("artifact", "artifact_not_found", &reference))
+    })
+    .await
+}
+
+async fn artifact(
+    State(s): State<Workspace>,
+    Path(reference): Path<String>,
+) -> Result<Json<Value>> {
+    lookup(&s, reference).await.map(Json)
+}
+
+async fn grant(s: &Workspace, reference: String) -> Result<Download> {
+    let data = lookup(s, reference).await?;
+    let run = data["run_id"].as_str().ok_or_else(Problem::internal)?;
+    Download::new(
+        &data,
+        format!("runs/{run}/artifact.grad.tar.gz"),
+        grad_store::Objects::local(s.root.as_ref().clone()),
+    )
+}
+
+async fn download_url(
+    State(s): State<Workspace>,
+    Path(reference): Path<String>,
+) -> Result<Json<Value>> {
+    download_ticket(&s.downloads, &s.origin, grant(&s, reference).await?)
+}
+
+async fn download(State(s): State<Workspace>, Path(reference): Path<String>) -> Result<Response> {
+    grant(&s, reference).await?.stream().await
+}
+
+pub(super) async fn receive(
+    State(s): State<Workspace>,
+    Path(token): Path<String>,
+) -> Result<Response> {
+    s.downloads.resolve(&token)?.stream().await
+}

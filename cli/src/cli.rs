@@ -63,7 +63,6 @@ pub const ROOT_HELP_GROUPS: &[(&str, &[&str])] = &[
             "completion",
         ],
     ),
-    ("Local", &["local"]),
 ];
 
 /// Subcommands intentionally hidden from root `--help` (and completions) while remaining callable.
@@ -683,7 +682,7 @@ key (`grad integrations update NAME`) resumes it.")]
     #[command(after_help = "\
 Examples:
   grad ui                         # the runs page
-  grad --profile local ui         # the stack from `grad local up`
+  grad --profile local ui         # open the SQLite workspace
   grad ui --no-open               # print the URL
   grad runs view support-sft      # one run (also datasets, evals, artifacts
                                   # and checkpoints: `grad <resource> view`)
@@ -715,19 +714,6 @@ Examples:
     Completion {
         /// The shell to complete for
         shell: clap_complete::Shell,
-    },
-
-    /// Start or manage the local server, dashboard and training worker
-    #[command(args_conflicts_with_subcommands = true)]
-    Local {
-        /// Training device (auto, cpu, mps, cuda[:N], rocm[:N] or xpu[:N])
-        #[arg(long)]
-        device: Option<String>,
-        /// Port for this server (default 18787)
-        #[arg(long)]
-        port: Option<u16>,
-        #[command(subcommand)]
-        action: Option<LocalCmd>,
     },
 
     /// Start a local OpenAI/Anthropic proxy for BYO evals
@@ -954,6 +940,10 @@ pub struct CheckArgs {
 
 #[derive(Args, Debug)]
 pub struct UiArgs {
+    /// Stop the local workspace API and dashboard, keeping all data
+    #[arg(long, conflicts_with_all=["resource","no_open"])]
+    pub stop: bool,
+
     /// No longer takes a resource: `grad <resource> view` opens one
     #[arg(hide = true)]
     pub resource: Option<String>,
@@ -2931,56 +2921,6 @@ pub struct SourceLimitArgs {
     /// Legacy scheduled-worker publish interval in seconds
     #[arg(long, value_name = "SECS")]
     pub version_interval: Option<u64>,
-}
-
-#[derive(Subcommand, Debug)]
-pub enum LocalCmd {
-    /// Start the local server and dashboard on loopback
-    #[command(after_help = "\
-Examples:
-  grad local up                   # foreground, Ctrl-C to stop
-  grad local up -d --device cpu   # run in the background
-  grad local up -d --port 18790   # use a specific port
-
-Grad automatically provisions its local services on first launch. It saves
-the URL and access key in the local profile. Use GRADIATED_PROFILE=local
-to target it from another terminal.")]
-    Up {
-        /// Training device (auto, cpu, mps, cuda[:N], rocm[:N] or xpu[:N])
-        #[arg(long)]
-        device: Option<String>,
-        /// Run in the background (automatic with --json or --no-wait)
-        #[arg(long, short = 'd')]
-        detach: bool,
-        /// Loopback port for the API and dashboard (default 18787)
-        #[arg(long)]
-        port: Option<u16>,
-        /// Return once the process starts, before the API is ready
-        #[arg(long)]
-        no_wait: bool,
-        /// How long to wait for the background server to become ready
-        #[arg(long, value_name = "SECS", default_value_t = 180)]
-        timeout: u64,
-    },
-    /// Stop the local server gracefully and keep its data
-    Down,
-    /// Show the local server URL, readiness and training device
-    Status,
-    /// Print the background server log
-    Logs {
-        /// Follow log output until the server stops
-        #[arg(long, short = 'f', conflicts_with = "json")]
-        follow: bool,
-        /// Lines from the end of the log
-        #[arg(long, default_value_t = 200)]
-        tail: usize,
-    },
-    /// Stop the server and delete the managed local database and artifacts
-    Reset {
-        /// Confirm deletion without prompting
-        #[arg(long, short = 'y')]
-        yes: bool,
-    },
 }
 
 #[derive(Args, Debug, Clone, Default)]

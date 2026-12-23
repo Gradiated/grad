@@ -33,7 +33,7 @@ impl Executor {
     }
 }
 
-struct Trainer(Child);
+pub(crate) struct Trainer(pub(crate) Child);
 
 #[cfg(unix)]
 impl Trainer {

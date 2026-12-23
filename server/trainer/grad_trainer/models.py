@@ -439,5 +439,5 @@ def describe_model(resolved: ResolvedModel) -> dict[str, Any]:
         "base_model_revision": resolved.revision,
     }
     if resolved.source == "dev":
-        described["test_only"] = True  # random tiny weights (grad local up)
+        described["test_only"] = True  # random tiny weights (local workspace)
     return described
