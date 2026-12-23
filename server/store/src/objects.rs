@@ -1074,12 +1074,15 @@ impl Objects {
                     }
                     // The store refused the bytes it got. If the file no longer
                     // matches what was signed, it changed under the upload.
-                    if status == reqwest::StatusCode::BAD_REQUEST
-                        && BODY_MISMATCH.iter().any(|code| body.contains(code))
-                        && aside(changed(file, size, &digest, attempt_timeout)).await
-                    {
+                    let refused = status == reqwest::StatusCode::BAD_REQUEST
+                        && BODY_MISMATCH.iter().any(|code| body.contains(code));
+                    let why = match refused {
+                        true => aside(changed(file, size, &digest, attempt_timeout)).await,
+                        false => None,
+                    };
+                    if let Some(why) = why {
                         let path = file.display();
-                        eprintln!("S3 PUT {key}: {path} changed after it was hashed ({status})");
+                        eprintln!("S3 PUT {key}: {path} {why} ({status})");
                         return Err(blame(true, store_failed, reached));
                     }
                     // An answer about the body can be the file's failure, and
@@ -1193,30 +1196,41 @@ const BODY_MISMATCH: [&str; 4] = [
     "IncompleteBody",
 ];
 
-/// Whether a file no longer has the size and SHA-256 it was signed with. A
-/// file that can't be read again, or not `within` that time, has changed.
+/// Why a file no longer matches the size and SHA-256 it was signed with, if
+/// it doesn't. A file that can't be read again, or not `within` that time,
+/// counts as changed.
 async fn changed(
     file: &std::path::Path,
     size: u64,
     digest: &[u8; 32],
     within: std::time::Duration,
-) -> bool {
+) -> Option<&'static str> {
+    const CHANGED: &str = "changed after it was hashed";
+    const UNREADABLE: &str = "can't be read again";
     let check = async {
         // A new size needs no reread.
-        if tokio::fs::metadata(file).await.ok()?.len() != size {
-            return Some(true);
+        let Ok(meta) = tokio::fs::metadata(file).await else {
+            return Some(UNREADABLE);
+        };
+        if meta.len() != size {
+            return Some(CHANGED);
         }
-        let (now, sha256) = hash_file(file).await.ok()?;
-        Some(now != size || sha256 != hex::encode(digest))
+        let Ok((now, sha256)) = hash_file(file).await else {
+            return Some(UNREADABLE);
+        };
+        (now != size || sha256 != hex::encode(digest)).then_some(CHANGED)
     };
     in_time(check, within).await
 }
 
-/// A file check's answer, if it gives one `within` its time. A check that
-/// fails or can't finish in time counts the file as changed.
-async fn in_time(check: impl Future<Output = Option<bool>>, within: std::time::Duration) -> bool {
+/// A file check's answer, if it gives one `within` its time. One that can't
+/// finish in time counts the file as changed.
+async fn in_time(
+    check: impl Future<Output = Option<&'static str>>,
+    within: std::time::Duration,
+) -> Option<&'static str> {
     let checked = tokio::time::timeout(within, check).await;
-    checked.ok().flatten().unwrap_or(true)
+    checked.unwrap_or(Some("can't be read again in time"))
 }
 
 /// An upload's source file as a request body. reqwest reports the file's own
@@ -1922,16 +1936,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_file_that_cannot_be_checked_in_time_has_changed() {
+    async fn a_file_with_another_size_or_digest_has_changed() {
         use sha2::{Digest, Sha256};
         use std::time::Duration;
-        let file = tempfile::NamedTempFile::new().unwrap();
-        std::fs::write(file.path(), b"bytes").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("part");
+        std::fs::write(&file, b"bytes").unwrap();
         let digest: [u8; 32] = Sha256::digest(b"bytes").into();
         let time = Duration::from_secs(30);
-        assert!(!changed(file.path(), 5, &digest, time).await);
-        assert!(changed(file.path(), 6, &digest, time).await);
-        assert!(changed(file.path(), 5, &[0; 32], time).await);
+        let changed_after = Some("changed after it was hashed");
+        assert_eq!(changed(&file, 5, &digest, time).await, None);
+        assert_eq!(changed(&file, 6, &digest, time).await, changed_after);
+        assert_eq!(changed(&file, 5, &[0; 32], time).await, changed_after);
+        let gone = dir.path().join("gone");
+        let unreadable = Some("can't be read again");
+        assert_eq!(changed(&gone, 5, &digest, time).await, unreadable);
     }
 
     /// A check that never answers, like a read of a storage mount that
@@ -1942,9 +1961,9 @@ mod tests {
         let within = Duration::from_millis(50);
         let stalled = in_time(std::future::pending(), within);
         let checked = tokio::time::timeout(Duration::from_secs(10), stalled).await;
-        assert_eq!(checked, Ok(true));
-        assert!(!in_time(async { Some(false) }, within).await);
-        assert!(in_time(async { None }, within).await);
+        assert_eq!(checked, Ok(Some("can't be read again in time")));
+        assert_eq!(in_time(async { None }, within).await, None);
+        assert_eq!(in_time(async { Some("x") }, within).await, Some("x"));
     }
 
     #[tokio::test]
