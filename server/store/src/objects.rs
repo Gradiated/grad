@@ -1203,6 +1203,11 @@ impl Objects {
     }
 }
 
+/// The shortest file stall that can make a store give up on an idle upload.
+/// S3 doesn't document its idle timeout; a store's must be far longer than
+/// this for slow clients to work, and a brief network resume far shorter.
+const STALL: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// S3 errors for a body that doesn't match what was signed: its checksum or
 /// its length.
 const BODY_MISMATCH: [&str; 4] = [
@@ -1336,13 +1341,13 @@ impl SourceState {
         self.local_failure(size).or_else(stalled)
     }
     /// How long the file had held the upload up at `at`, if it had: a read
-    /// was waiting on it, and had been for most of the time since the file
-    /// last gave bytes, or since the attempt `began`. A client held up by the
-    /// network instead isn't reading the file.
+    /// was waiting on it, for at least `STALL` and for most of the time since
+    /// the file last gave bytes, or since the attempt `began`. A client held
+    /// up by the network instead isn't reading the file.
     fn stall(&self, began: Instant, at: Instant) -> Option<std::time::Duration> {
         let reading = at.saturating_duration_since(self.reading?);
         let since = at.saturating_duration_since(self.gave.unwrap_or(began));
-        (reading > since / 2).then_some(reading)
+        (reading >= STALL && reading > since / 2).then_some(reading)
     }
     /// Time spent waiting on the file, counting a read still in progress.
     fn waited(&self) -> std::time::Duration {
@@ -2162,6 +2167,14 @@ mod tests {
         };
         assert!(answered(&stalled, bad, timeout).is_some());
         assert!(answered(&stalled, unavailable, timeout).is_none());
+        // A read pending a moment, after the file gave a chunk as the network
+        // resumed, isn't: a stall that idles the store lasts seconds.
+        let brief = SourceState {
+            reading: Some(now - Duration::from_millis(1)),
+            gave: Some(now - Duration::from_micros(1500)),
+            ..SourceState::default()
+        };
+        assert!(answered(&brief, bad, timeout).is_none());
         // A read just begun after the network held the client up isn't.
         let held = SourceState {
             reading: Some(now - Duration::from_millis(10)),
