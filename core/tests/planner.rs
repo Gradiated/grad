@@ -1261,12 +1261,17 @@ fn off_policy_excludes_truncated_images_from_mixed_student_estimates() {
     );
     assert!(mixed["warnings"].to_string().contains("exclude those rows"));
     let assistant = json!({"role":"assistant","content":"previous"});
-    let skipped = json!({"messages":[assistant]});
     let valid = plan(std::slice::from_ref(&image));
     assert!(valid["estimated_tokens"].as_u64().unwrap() > 0);
-    let with_skipped = plan(&[image.clone(), skipped]);
-    assert_eq!(with_skipped["estimated_tokens"], valid["estimated_tokens"]);
-    assert_eq!(with_skipped["estimated_steps"], valid["estimated_steps"]);
+    for skipped in [
+        json!({"messages":[assistant]}),
+        json!({"prompt":[assistant]}),
+        json!({"input":{"messages":[assistant]}}),
+    ] {
+        let with_skipped = plan(&[image.clone(), skipped]);
+        assert_eq!(with_skipped["estimated_tokens"], valid["estimated_tokens"]);
+        assert_eq!(with_skipped["estimated_steps"], valid["estimated_steps"]);
+    }
     let user = json!({"role":"user","content":"question"});
     let trailing = json!({"messages":[user, assistant, image["prompt"][0]]});
     let labeled = json!({"messages":[user, assistant]});

@@ -547,7 +547,9 @@ pub fn measure(
             }
             "distill" if image_distill => {
                 let mut chat = labeling_prompt(r);
-                if chat.is_empty() {
+                // After labeling, split_answer strips the trailing assistant run.
+                // An empty or assistant-only history leaves no student prompt.
+                if chat.iter().all(|turn| turn["role"] == "assistant") {
                     Some("record has no user prompt")
                 } else {
                     // label_records appends the teacher's answer after this history.
