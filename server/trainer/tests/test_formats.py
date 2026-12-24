@@ -111,6 +111,14 @@ class ConnectorTests(unittest.TestCase):
             self.assertEqual(msgs[-1]["role"], "assistant")
 
 
+def _otlp(value: object) -> dict:
+    if isinstance(value, dict):
+        return {"kvlistValue": {"values": [{"key": k, "value": _otlp(v)} for k, v in value.items()]}}
+    if isinstance(value, list):
+        return {"arrayValue": {"values": [_otlp(v) for v in value]}}
+    return {"stringValue": value}
+
+
 class ConnectorEdgeCaseTests(unittest.TestCase):
     def test_sharegpt_turns_keep_content_when_exporters_mix_field_names(self) -> None:
         row = {
@@ -261,17 +269,10 @@ class ConnectorEdgeCaseTests(unittest.TestCase):
             "gen_ai.tool.definitions": definitions,
         }
 
-        def otlp(value: object) -> dict:
-            if isinstance(value, dict):
-                return {"kvlistValue": {"values": [{"key": k, "value": otlp(v)} for k, v in value.items()]}}
-            if isinstance(value, list):
-                return {"arrayValue": {"values": [otlp(v) for v in value]}}
-            return {"stringValue": value}
-
         encodings = {
             "structured": structured,
             "json": {k: json.dumps(v) for k, v in structured.items()},
-            "otlp": [{"key": k, "value": otlp(v)} for k, v in structured.items()],
+            "otlp": [{"key": k, "value": _otlp(v)} for k, v in structured.items()],
         }
 
         def call(name: str, arguments: object, **ids: str) -> dict:
@@ -365,7 +366,25 @@ class ConnectorEdgeCaseTests(unittest.TestCase):
                 "tools": [{"tool": {"json_schema": tool}}],
             }
         }
-        for exporter, attributes in (("openllmetry", openllmetry), ("openinference", openinference), ("nested", nested)):
+        nested_openllmetry = {
+            "gen_ai": {
+                "prompt": [
+                    {"role": "user", "content": "Weather?"},
+                    {"role": "assistant", "tool_calls": [{"id": "c1", "name": "get_weather", "arguments": arguments}]},
+                    {"role": "tool", "content": "rain", "tool_call_id": "c1"},
+                ],
+                "completion": [{"tool_calls": [{"id": "c2", "name": "get_weather", "arguments": arguments}]}],
+            },
+            "llm": {"request": {"functions": [tool["function"]]}},
+        }
+        exporters = {
+            "openllmetry": openllmetry,
+            "openinference": openinference,
+            "nested openllmetry": nested_openllmetry,
+            "nested openinference": nested,
+            "otlp openinference": [{"key": f"llm.{k}", "value": _otlp(v)} for k, v in nested["llm"].items()],
+        }
+        for exporter, attributes in exporters.items():
             with self.subTest(exporter=exporter):
                 rec = normalize_traces([{"attributes": attributes}])[0]
                 user, asked, result, answer = rec["messages"]
@@ -380,6 +399,70 @@ class ConnectorEdgeCaseTests(unittest.TestCase):
                 self.assertEqual(rec["tools"], [tool])
         # With content capture off, a completion is only its finish reason: still no messages.
         self.assertEqual(normalize_traces([{"attributes": {"gen_ai.completion.0.finish_reason": "stop"}}]), [])
+        # A call cut off before its name was not captured either.
+        cut = {"gen_ai.completion.0.role": "assistant", "gen_ai.completion.0.tool_calls.0.id": "c1"}
+        self.assertEqual(normalize_traces([{"attributes": cut}]), [])
+
+    def test_otel_anthropic_blocks_in_indexed_content(self) -> None:
+        """OpenLLMetry writes Anthropic content blocks as a JSON string."""
+        blocks = [
+            [{"type": "text", "text": "First."}, {"type": "text", "text": "Second."}],
+            [{"type": "tool_use", "id": "t1", "name": "f", "input": {"a": 1}}, {"type": "tool_use", "id": "t2", "name": "f", "input": {}}],
+            [
+                {"type": "tool_result", "tool_use_id": "t1", "content": [{"type": "text", "text": "one"}]},
+                {"type": "tool_result", "tool_use_id": "t2", "content": "two"},
+                {"type": "text", "text": "Go on."},
+            ],
+        ]
+        attrs: dict = {"gen_ai.completion.0.role": "assistant", "gen_ai.completion.0.content": '[{"type": "fruit"}]'}
+        for i, role in enumerate(("user", "assistant", "user")):
+            attrs |= {f"gen_ai.prompt.{i}.role": role, f"gen_ai.prompt.{i}.content": json.dumps(blocks[i])}
+        attrs["gen_ai.system_instructions"] = "Be brief."
+        messages = normalize_traces([{"attributes": attrs}])[0]["messages"]
+        self.assertEqual([m["role"] for m in messages], ["system", "user", "assistant", "tool", "tool", "user", "assistant"])
+        self.assertEqual(messages[1]["content"], "First.\nSecond.")
+        self.assertEqual([c["function"]["arguments"] for c in messages[2]["tool_calls"]], [{"a": 1}, {}])
+        self.assertEqual([(m["tool_call_id"], m["content"]) for m in messages[3:5]], [("t1", "one"), ("t2", "two")])
+        self.assertEqual(messages[5]["content"], "Go on.")
+        self.assertEqual(messages[6]["content"], '[{"type": "fruit"}]')  # a reply that is JSON stays text
+
+    def test_otel_tool_definitions(self) -> None:
+        schema = {"type": "object", "properties": {}}
+
+        def tools(attributes: object) -> object:
+            chat = {"gen_ai.prompt.0.role": "user", "gen_ai.prompt.0.content": "q"}
+            return normalize_traces([{"attributes": {**chat, **attributes}}])[0].get("tools")  # type: ignore[dict-item]
+
+        def function(**fields: object) -> list:
+            return [{"type": "function", "function": {"name": "f", **fields}}]
+
+        cases = (
+            ({"name": "f", "parameters": f"\n {json.dumps(schema)}"}, function(parameters=schema)),
+            ({"name": "f", "parameters": '{"type": "obj'}, function()),  # cut off by the exporter
+            ({"type": "function", "function": {"name": "f", "parameters": json.dumps(schema), "strict": True}}, function(parameters=schema, strict=True)),
+            ({"type": "custom", "name": "f", "input_schema": schema}, function(parameters=schema)),  # Anthropic
+            ({"type": "custom", "name": "f", "format": {"type": "text"}}, None),  # OpenAI free-form input
+        )
+        for definition, expected in cases:
+            with self.subTest(definition=definition):
+                self.assertEqual(tools({"gen_ai.tool.definitions": [definition]}), expected)
+        # An OpenInference tool without a schema doesn't hide OpenLLMetry's definitions.
+        both = {"llm.tools.0.tool.name": "f", "llm.request.functions.0.name": "f", "llm.request.functions.0.input_schema": json.dumps(schema)}
+        self.assertEqual(tools(both), function(parameters=schema))
+
+    def test_otel_system_instruction_shapes(self) -> None:
+        part = {"type": "text", "content": "Be brief."}
+        for value in ("Be brief.", ["Be brief."], part, [part], json.dumps(part), json.dumps([part])):
+            with self.subTest(value=value):
+                attrs = {"gen_ai.system_instructions": value, "gen_ai.input.messages": "q"}
+                self.assertEqual(normalize_traces([{"attributes": attrs}])[0]["messages"][0], {"role": "system", "content": "Be brief."})
+        attrs = {"gen_ai.system_instructions": '{"persona": "x"}', "gen_ai.input.messages": "q"}
+        self.assertEqual(normalize_traces([{"attributes": attrs}])[0]["messages"][0]["content"], '{"persona": "x"}')
+
+    def test_otlp_malformed_kvlist_entries_are_skipped(self) -> None:
+        values = [None, {"value": {"stringValue": "x"}}, {"key": "role", "value": {"stringValue": "user"}}, {"key": "content", "value": {"stringValue": "q"}}]
+        attrs = [{"key": "gen_ai.input.messages", "value": {"arrayValue": {"values": [{"kvlistValue": {"values": values}}]}}}]
+        self.assertEqual(normalize_traces([{"attributes": attrs}])[0]["messages"], [{"role": "user", "content": "q"}])
 
     def test_tool_calls_and_anthropic_blocks_are_kept(self) -> None:
         call = [{"id": "c", "type": "function", "function": {"name": "f", "arguments": "{}"}}]
