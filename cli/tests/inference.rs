@@ -392,6 +392,7 @@ weights=pathlib.Path(sys.argv[sys.argv.index('-m')+1])
 if weights.name=='override.gguf':
  if os.environ.get('GGML_TEST')=='fail': sys.exit(1)
  weights.with_suffix('.args').write_text(json.dumps(sys.argv))
+if weights.name in ('override.gguf','revision.gguf'):
  weights.with_suffix('.env').write_text(os.environ.get('GGML_TEST',''))
 if weights.name=='slow.gguf' or weights.with_suffix('.pause').exists():
  gate=weights.with_suffix('.waiting')
@@ -402,6 +403,9 @@ if weights.name=='slow.gguf' or weights.with_suffix('.pause').exists():
   time.sleep(0.02)
 revision=weights.read_text() if weights.name=='revision.gguf' else None
 if revision=='unloadable': sys.exit(1)
+if weights.with_suffix('.fail').exists():
+ with weights.with_suffix('.fail').open('a') as f: f.write('x')
+ sys.exit(1)
 if sys.argv[sys.argv.index('--alias')+1].endswith('.grad.tar.gz'):
  assert os.environ.get('HIP_VISIBLE_DEVICES')=='2'
  assert os.environ.get('GGML_TEST')=='fixture'
@@ -1273,6 +1277,10 @@ async fn dead_worker_uses_new_weights_only_on_explicit_load() {
         assert_eq!(reload.wait().unwrap().success(), valid_port);
         assert_eq!(matching.wait().unwrap().success(), valid_port);
         if retune {
+            assert_eq!(
+                std::fs::read_to_string(model.with_extension("env")).unwrap(),
+                "retuned"
+            );
             assert_eq!(queued.status(), 200);
             continue;
         }
@@ -1298,4 +1306,34 @@ async fn dead_worker_uses_new_weights_only_on_explicit_load() {
     assert_eq!(response.status(), 503);
     assert!(response.text().await.unwrap().contains("weights changed"));
     assert_eq!(run(&["ps"])["data"], serde_json::json!([]));
+
+    // A failed restart with unchanged settings should fail the queue once.
+    serve();
+    kill_worker(run(&["ps"])["data"][0]["pid"].as_u64().unwrap());
+    let failures = model.with_extension("fail");
+    let pause = model.with_extension("pause");
+    let gate = model.with_extension("waiting");
+    std::fs::write(&failures, "").unwrap();
+    std::fs::write(&pause, "").unwrap();
+    let mut first = start_reload(&port, false);
+    wait_for(|| gate.exists(), "restart never began").await;
+    let mut second = start_reload(&port, false);
+    let (queued, ()) = tokio::join!(generate(), async {
+        wait_for(
+            || {
+                let row = &run(&["ps"])["data"][0];
+                row["pending_loads"] == 2 && row["busy"] == true
+            },
+            "requests did not queue",
+        )
+        .await;
+        std::fs::remove_file(pause).unwrap();
+        std::fs::remove_file(gate).unwrap();
+    });
+    assert_eq!(queued.unwrap().status(), 503);
+    assert!(!first.wait().unwrap().success());
+    assert!(!second.wait().unwrap().success());
+    assert_eq!(std::fs::read_to_string(&failures).unwrap(), "x");
+    std::fs::remove_file(failures).unwrap();
+    serve();
 }

@@ -153,8 +153,8 @@ impl Manager {
         if !old.exited() || (public && !old.public()) {
             return Ok(m);
         }
-        // A generation may only revive the exact model. A new serve can
-        // explicitly replace a dead worker without rebinding its live port.
+        // A generation may only revive the exact model. An unowned
+        // endpoint can be repaired without rebinding its port.
         let serving = old.public()
             || matches!(
                 request,
@@ -178,18 +178,25 @@ impl Manager {
         let model_changed = !old.matches(spec, &revision);
         if !allow_change && model_changed {
             if !matches!(request, Recovery::Generate { .. }) {
-                return Err(err("Model is in use with different weights or settings. Finish active sessions or stop it before reloading."));
+                return Err(err("Model is in use with different weights or settings. Close attached sessions and foreground servers or stop the model before reloading."));
             }
             m.evict(id);
             return Err(err("Model weights changed. Serve the model again."));
         }
-        // A reconnect keeps the original launch. An explicit serve may
-        // repair a dead server with new flags or a corrected environment.
+        // Reconnecting to an owned worker keeps its original launch.
         let (spec, env) = if allow_change {
             (spec, env)
         } else {
             (&old.spec, &old.worker_env)
         };
+        let replacing = model_changed || old.spec.managed != spec.managed || &old.worker_env != env;
+        // Pending loads may still repair a failed launch. Don't repeat the
+        // same failed startup for every request waiting on the startup lock.
+        if old.evict_after_loads && !replacing {
+            drop(lifetime);
+            m.evict(id);
+            return Err(err("Model restart failed. Serve the model again."));
+        }
         let (spec, env) = (spec.clone(), env.clone());
         let pending = Pending::new(&spec, &revision, serving);
         // Memory pressure can clear before the next request. Keep the endpoint
@@ -205,11 +212,17 @@ impl Manager {
         drop(lifetime);
         let mut worker = match result {
             Ok(worker) => worker,
-            // A failed load must not revoke the endpoint or other waiters.
-            Err(error) if matches!(request, Recovery::Load { .. }) => return Err(error),
-            Err(_) => {
-                m.evict(id);
-                return Err(err("Model restart failed. Serve the model again."));
+            Err(error) => {
+                // A failed replacement says nothing about the original launch.
+                if !replacing {
+                    m.evict(id);
+                }
+                return Err(match request {
+                    Recovery::Load { .. } => error,
+                    Recovery::Generate { .. } => {
+                        err("Model restart failed. Serve the model again.")
+                    }
+                });
             }
         };
         let old = m.workers.get_mut(id).ok_or_else(stopped)?;

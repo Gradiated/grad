@@ -92,7 +92,7 @@ pub(super) struct Worker {
     owners: BTreeSet<u32>,
     sessions: BTreeSet<u32>,
     detached: bool,
-    evict_after_loads: bool,
+    pub(super) evict_after_loads: bool,
     last: Instant,
 }
 pub(in crate::native) struct Handle {
