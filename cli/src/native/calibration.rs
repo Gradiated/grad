@@ -94,7 +94,7 @@ fn lock_error(error: fs::TryLockError, busy: &str) -> CliError {
 }
 
 #[cfg(unix)]
-pub(super) fn reserve_worker() -> CliResult<fs::File> {
+pub fn reserve_worker() -> CliResult<fs::File> {
     let file = reservation()?;
     file.try_lock_shared()
         .map_err(|e| lock_error(e, "Calibration is in progress. Retry after it finishes."))?;
@@ -104,7 +104,7 @@ pub(super) fn reserve_worker() -> CliResult<fs::File> {
 #[cfg(unix)]
 pub async fn optimize(
     ctx: &Ctx,
-    id: String,
+    model: ModelRef,
     quant: Option<crate::cli::Quantization>,
     context: Option<u32>,
 ) -> CliResult {
@@ -122,44 +122,29 @@ pub async fn optimize(
         engine: Some(LocalEngine::LlamaCpp),
         ..Default::default()
     };
-    let calibration = reservation()?;
-    calibration.try_lock().map_err(|e| {
-        let mut failure = lock_error(
-            e,
-            "Stop local workers or wait for the other calibration to finish.",
-        );
-        // Darwin has no Linux parent-death signal. An orphaned worker can
-        // still own its reservation after an abrupt manager exit.
-        if cfg!(target_os = "macos") {
-            if let Ok(path) = database() {
-                let lock = path.with_extension("lock");
-                failure.message.push_str(&format!(
-                    " If grad ps is empty, check processes using {} with lsof.",
-                    lock.display()
-                ));
-            }
-        }
-        failure
-    })?;
-    let state = snapshot().await;
-    if !state.loaded.is_empty() {
-        return Err(err(
-            "Stop local workers before calibrating. Existing sessions were left alone.",
-        ));
-    }
-    let plan = state.recommend(&id, Usage::Text, &opts)?;
-    if !assets::variant(&id, plan.quant)?.1 {
-        return Err(err(format!(
+    let _reservation = exclusive().await?;
+    let id = model.pinned().to_owned();
+    if matches!(model, ModelRef::Catalog(_)) {
+        let state = snapshot().await;
+        let plan = state.recommend(&id, Usage::Text, &opts)?;
+        if !assets::variant(&id, plan.quant)?.1 {
+            return Err(err(format!(
             "Run grad models pull {id} --engine llama-cpp --quantization {} before calibrating.",
             plan.quant
         )));
+        }
+        // Keep every trial on the exact same context and precision, even if the
+        // machine's available memory changes while verifying weights.
+        opts.quantization = Some(plan.precision());
+        opts.context = Some(plan.context);
+    } else if !matches!(model, ModelRef::Trained { .. }) {
+        return Err(CliError::usage(
+            "Calibrate a catalog model or registered local version",
+        ));
     }
-    // Keep every trial on the exact same context and precision, even if the
-    // machine's available memory changes while verifying weights.
-    opts.quantization = Some(plan.precision());
-    opts.context = Some(plan.context);
-    let model = ModelRef::Catalog(id.clone());
     let base = prepare(ctx, &model, &opts, Usage::Text).await?;
+    let precision = base.quant.clone();
+    let window = base.context;
     let mut candidates = vec![base.clone()];
     match HARDWARE.host {
         Host::AppleSilicon => {
@@ -167,7 +152,10 @@ pub async fn optimize(
                 execution: Execution::Cpu,
                 ..base.clone()
             });
-            if HARDWARE.mlx_installed && assets::mlx::variant(&id, plan.quant)?.1 {
+            if matches!(model, ModelRef::Catalog(_))
+                && HARDWARE.mlx_installed
+                && assets::mlx::variant(&id, &precision)?.1
+            {
                 let mlx = DownloadArgs {
                     engine: Some(LocalEngine::Mlx),
                     ..opts
@@ -224,13 +212,13 @@ pub async fn optimize(
     let winner = choose(&measurements);
     let results = json!(measurements);
     let db = Connection::open(database()?).map_err(err)?;
-    save(&db, &id, plan.quant, plan.context, winner, &results)?;
+    save(&db, &id, &precision, window, winner, &results)?;
     ctx.out.line(format!(
         "Selected {winner:?} for {id} at {} context",
-        plan.context
+        window
     ));
     ctx.out.done(
-        &json!({"model":id,"context":plan.context,"quantization":plan.quant,
+        &json!({"model":id,"context":window,"quantization":&precision,
         "profile":winner,"measurements":results,"hardware":&*HARDWARE}),
     )
 }
@@ -348,4 +336,34 @@ fn results_are_scoped_and_invalidated() {
     db.execute("UPDATE measurements SET host='different'", [])
         .unwrap();
     assert_eq!(get("a", "q4", 2048), None);
+}
+
+#[cfg(unix)]
+pub async fn exclusive() -> CliResult<fs::File> {
+    let calibration = reservation()?;
+    calibration.try_lock().map_err(|e| {
+        let mut failure = lock_error(
+            e,
+            "Stop local workers or wait for the other calibration to finish.",
+        );
+        // Darwin has no Linux parent-death signal. An orphaned worker can
+        // still own its reservation after an abrupt manager exit.
+        if cfg!(target_os = "macos") {
+            if let Ok(path) = database() {
+                let lock = path.with_extension("lock");
+                failure.message.push_str(&format!(
+                    " If grad ps is empty, check processes using {} with lsof.",
+                    lock.display()
+                ));
+            }
+        }
+        failure
+    })?;
+    let state = snapshot().await;
+    if !state.loaded.is_empty() {
+        return Err(err(
+            "Stop local workers before calibrating. Existing sessions were left alone.",
+        ));
+    }
+    Ok(calibration)
 }

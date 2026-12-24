@@ -11,11 +11,13 @@ import signal
 from pathlib import Path
 import sys
 import tempfile
+import time
 from uuid import uuid4
 import warnings
 
 from .errors import GPUOutOfMemoryError
 from .gpu import ALLOC_CONF, release_gpu_memory
+from .local_plan import Measurements, recommend, record_run
 from .local_state import LocalRun, run_lock
 from .placement import Device, preview_metal, resolve_device
 
@@ -93,6 +95,7 @@ def train(args: dict, device: Device, stdout) -> dict:
 
 def _train(args: dict, device: Device, stdout, locks: contextlib.ExitStack) -> dict:
     queued = args["action"] == "execute"
+    samples = None
     if queued:
         config = args["config"]
         run_id = args["run_id"]
@@ -102,6 +105,11 @@ def _train(args: dict, device: Device, stdout, locks: contextlib.ExitStack) -> d
         if args.get("engine") == "mlx":
             _check_mlx(resolved["resolved_config"], device)
             resolved["engine"] = "mlx"
+            if args.get("mlx_bits"):
+                resolved["resolved_config"]["mlx_bits"] = int(args["mlx_bits"])
+        if "local_data" in resolved:
+            samples = Measurements(args, device, resolved["resolved_config"])
+            resolved["local_plan"] = recommend(args, device, resolved, samples)
         if args["plan"]:
             return resolved
         config = resolved["resolved_config"]
@@ -109,6 +117,9 @@ def _train(args: dict, device: Device, stdout, locks: contextlib.ExitStack) -> d
         directory = Path(".grad/runs") / run_id
         local = LocalRun.create(directory, resolved, Path(args["records_path"]), args.get("resume"))
         locks.enter_context(run_lock(directory))
+        if budget := resolved.get("local_plan", {}).get("micro_batch_tokens"):
+            config = {**config, "micro_batch_tokens": budget}
+            print(f"Micro-batch: {budget} tokens ({resolved['local_plan']['source']})", file=sys.stderr)
         print(f"Run directory: {directory}", file=sys.stderr)
 
     from .bundles import bundle_run
@@ -122,11 +133,14 @@ def _train(args: dict, device: Device, stdout, locks: contextlib.ExitStack) -> d
         runner = MLXSFTRunner()
     else:
         runner = get_recipe_runner(config["recipe_kind"])
-    records = json.loads(Path(args["records_path"]).read_text())
+    from .local_data import JsonRows
+    path = Path(args["records_path"])
+    records = JsonRows(path) if path.suffix == ".jsonl" else json.loads(path.read_bytes())
     bundle = directory / "artifact.grad.tar.gz"
 
     resume = None if queued else local.resume
     retried = False
+    started = time.monotonic()
     while True:
         retry_tokens: int | None = None
         with (
@@ -150,7 +164,7 @@ def _train(args: dict, device: Device, stdout, locks: contextlib.ExitStack) -> d
                     workdir=Path(work), resume=resume,
                 )
             except GPUOutOfMemoryError as exc:
-                if queued or retried or not exc.micro_batch_tokens or exc.micro_batch_tokens < 2048:
+                if queued or args.get("micro_batch_tokens") or retried or not exc.micro_batch_tokens or exc.micro_batch_tokens < 2048:
                     if retried:
                         raise RuntimeError(f"{exc} (already retried with micro_batch_tokens halved)") from exc
                     raise
@@ -164,6 +178,8 @@ def _train(args: dict, device: Device, stdout, locks: contextlib.ExitStack) -> d
                 info.path.rename(bundle)
                 if not queued:
                     local.finish()
+                    if samples and not resume and not retried:
+                        record_run(samples, resolved, time.monotonic() - started)
                 break
         # The failed attempt's model and activations are unreachable once the except block exits.
         release_gpu_memory()
@@ -178,6 +194,9 @@ def _train(args: dict, device: Device, stdout, locks: contextlib.ExitStack) -> d
         config = {**config, "micro_batch_tokens": retry_tokens}
         retried = True
     result = {"artifact": str(bundle), "sha256": info.sha256, "format": output.artifact_format}
+    if not queued and samples:
+        result["local_plan"] = resolved["local_plan"]
+        result["actual_micro_batch_tokens"] = config.get("micro_batch_tokens")
     if queued and args.get("report_result"):
         result["manifest"] = info.manifest
         result["eval_report"] = output.eval_report
@@ -294,6 +313,15 @@ def _run(stdout):
                     if args.get("report_result"):
                         print(json.dumps({"result": result}), file=stdout, flush=True)
                     return
+            elif args["action"] == "calibrate":
+                from .calibrate import calibrate
+
+                os.environ["HF_HUB_OFFLINE"] = "1"
+                result = calibrate(args, device)
+            elif args["action"] in ("inspect_bundle", "prepare_bundle"):
+                from .exporter import prepare_bundle
+
+                result = prepare_bundle(args)
             elif args["action"] == "serve":
                 from .exporter import serve
 

@@ -37,7 +37,7 @@ impl Pending {
                 execution: spec.execution,
                 context: spec.context,
                 quant: spec.quant.clone(),
-                estimated_bytes: memory::estimate(&spec.model, revision.bytes, spec.context),
+                estimated_bytes: spec.estimated_bytes(revision.bytes),
                 in_use: true,
             },
         })
@@ -106,7 +106,7 @@ impl Manager {
                     .map(|(port, _)| format!("http://127.0.0.1:{port}/v1"));
                 json!({
                     "engine":w.spec.execution.engine(),"device":w.spec.execution.device(),"profile":w.spec.execution,"model":w.spec.model, "quantization":w.spec.quant, "context":w.spec.context,
-                    "pid":w.pid(), "endpoint":endpoint, "busy":w.busy(),
+                    "version":w.spec.version,"base_model":w.spec.base,"pid":w.pid(), "endpoint":endpoint, "busy":w.busy(),
                     "pending_loads":w.pending_loads()
                 })
             })
@@ -540,6 +540,9 @@ async fn stop_all_invalidates_queued_loads() {
     let guard = startup.lock().await;
     let request = Control::Load {
         spec: Spec {
+            adapter: None,
+            base: None,
+            version: None,
             execution: Execution::default(),
             binary: std::env::current_exe().unwrap(),
             managed: false,
@@ -574,7 +577,7 @@ async fn stop_all_invalidates_queued_loads() {
 pub(super) async fn trial_worker(spec: Spec) -> CliResult<Worker> {
     let revision = Revision::read(&spec)?;
     memory::check(
-        memory::estimate(&spec.model, revision.bytes, spec.context),
+        spec.estimated_bytes(revision.bytes),
         memory::available_memory(0),
     )?;
     Worker::spawn(spec, revision, Default::default(), None).await

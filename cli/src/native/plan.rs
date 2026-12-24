@@ -147,6 +147,14 @@ impl Snapshot {
         )
     }
 
+    fn can_calibrate(&self, id: &str, usage: Usage, opts: &DownloadArgs) -> bool {
+        usage == Usage::Text
+            && !self.loaded.contains_key(id)
+            && matches!(opts.engine, None | Some(crate::cli::LocalEngine::Auto))
+            && opts.device.is_none()
+            && std::env::var_os("GRAD_LLAMA_SERVER").is_none()
+    }
+
     pub fn recommend(
         &self,
         id: &str,
@@ -155,10 +163,7 @@ impl Snapshot {
     ) -> CliResult<Recommendation> {
         let execution = self.execution(id, opts, usage, true)?;
         let plan = self.recommend_for(id, usage, opts, execution)?;
-        let automatic = matches!(opts.engine, None | Some(crate::cli::LocalEngine::Auto))
-            && opts.device.is_none()
-            && std::env::var_os("GRAD_LLAMA_SERVER").is_none();
-        if !automatic || usage != Usage::Text || self.loaded.contains_key(id) {
+        if !self.can_calibrate(id, usage, opts) {
             return Ok(plan);
         }
         let Some(profile) = calibration::lookup(id, plan.quant, plan.context) else {
@@ -252,7 +257,7 @@ pub async fn prepare(
         ModelRef::Catalog(_) => Some(state.recommend(id, usage, opts)?),
         _ => None,
     };
-    let execution = match &plan {
+    let mut execution = match &plan {
         Some(p) => p.execution,
         None => state.execution(id, opts, usage, false)?,
     };
@@ -261,6 +266,8 @@ pub async fn prepare(
             Execution::Mlx => (engine::mlx_binary()?, true),
             _ => assets::binary()?,
         };
+        let mut adapter = None;
+        let mut base = None;
         let (path, quant, context) = match model {
             ModelRef::Catalog(id) => {
                 let plan = plan.expect("catalog plan");
@@ -300,16 +307,29 @@ pub async fn prepare(
                 }
                 (path, "file", context)
             }
-            ModelRef::Bundle(id) => {
+            ModelRef::Bundle(_) | ModelRef::Trained { .. } => {
                 let (context, precision) = state.settings(id, usage, opts);
-                let (path, quant) = bundle::convert(ctx, id, opts, precision, &binary).await?;
-                (path, quant, context)
+                let ready = bundle::convert(ctx, model, opts, precision, &binary).await?;
+                base = ready.base;
+                adapter = ready.adapter;
+                (ready.path, ready.quant, context)
             }
         };
         if execution != Execution::Mlx {
             assets::install(&binary, mode, id, opts).await?;
         }
+        if matches!(model, ModelRef::Trained { .. }) && state.can_calibrate(id, usage, opts) {
+            if let Some(profile) =
+                calibration::lookup(model.pinned(), quant, context).filter(|p| *p != Execution::Mlx)
+            {
+                execution = profile;
+            }
+        }
+        let version = matches!(model, ModelRef::Trained { .. }).then(|| model.pinned().to_owned());
         Ok(Spec {
+            base,
+            adapter,
+            version,
             execution,
             binary,
             managed,

@@ -40,6 +40,16 @@ pub(super) async fn inspect(
     query: Option<String>,
     recipe: Option<String>,
 ) -> CliResult {
+    if target == Target::Local {
+        if let Some(raw) = id.as_deref().filter(|s| !s.contains('/')) {
+            let a = crate::native::library::resolve(raw)?;
+            ctx.out.line(format!(
+                "{}  {}  {}  {} bytes",
+                a.id, a.format, a.base_model, a.size_bytes
+            ));
+            return ctx.out.done(&a);
+        }
+    }
     let id = id.as_deref().map(canonical).transpose()?;
     let recipe = recipe
         .map(|r| {
@@ -91,6 +101,31 @@ pub(super) async fn inspect(
             "quantizations":(target==Target::Local).then(||crate::native::assets::variants(name)),"modalities":["text"],
             "estimated_weights_gb":size(name)?.weights_gb
         }));
+    }
+    if target == Target::Local && id.is_none() && recipe.is_none() {
+        for a in crate::native::library::list()? {
+            if query
+                .as_ref()
+                .is_some_and(|q| !a.id.contains(&q.to_ascii_lowercase()))
+            {
+                continue;
+            }
+            let status = if a.size_bytes == 0 {
+                "missing"
+            } else if a.selected {
+                "selected"
+            } else {
+                ""
+            };
+            ctx.out.line(format!(
+                "{}  {}  {}  {status}",
+                a.id, a.format, a.base_model
+            ));
+            let mut item = serde_json::to_value(&a).map_err(crate::native::err)?;
+            item["target"] = "local".into();
+            item["cached_locally"] = (a.size_bytes > 0).into();
+            rows.push(item);
+        }
     }
     if id.is_some() {
         ctx.out.done(

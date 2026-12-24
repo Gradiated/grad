@@ -1487,3 +1487,63 @@ fn prune_removes_only_unreferenced_unlocked_mlx_snapshots() {
     assert!(!current.exists());
     assert!(unrelated.exists() && copied.exists() && uppercase.exists());
 }
+
+#[cfg(unix)]
+#[test]
+fn queued_versions_share_the_local_resolver_and_protect_active_weights() {
+    use rusqlite::{params, Connection};
+    use sha2::{Digest, Sha256};
+    use std::fs;
+
+    let home = TempDir::new().unwrap();
+    let worker = fake_worker(&home);
+    let _stop = StopWorkers(&home);
+    let run = |args: &[&str]| result(grad(&home).env("GRAD_LLAMA_SERVER", &worker), args);
+    assert_eq!(run(&["ps"])["ok"], true);
+    let local = home.path().join(".local/share/gradiated/local");
+    let workspace = local.join("workspace");
+    fs::create_dir_all(&workspace).unwrap();
+    let db = Connection::open(workspace.join("workspace.sqlite3")).unwrap();
+    db.execute_batch("CREATE TABLE artifacts(id TEXT, run TEXT, body TEXT)")
+        .unwrap();
+    for n in 1..=2 {
+        let id = format!("demo@2026-01-0{n}-1");
+        let run = format!("run_{n}");
+        let bytes = format!("fixture-{n}");
+        let digest = hex::encode(Sha256::digest(bytes.as_bytes()));
+        let body = serde_json::json!({"name":"demo","base_model":"qwen/qwen3.5-0.8b","format":"peft_lora",
+            "created_at":format!("2026-01-0{n}T00:00:00Z"),"sha256":digest});
+        db.execute(
+            "INSERT INTO artifacts VALUES(?,?,?)",
+            params![id, run, body.to_string()],
+        )
+        .unwrap();
+        let dir = workspace.join("runs").join(run);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("artifact.grad.tar.gz"), bytes).unwrap();
+        let cached = local
+            .join("inference-v2/bundles")
+            .join(format!("{digest}-q4_k_m"));
+        fs::create_dir_all(&cached).unwrap();
+        fs::write(cached.join("model.gguf"), b"fixture").unwrap();
+    }
+    let old = "demo@2026-01-01-1";
+    let latest = "demo@2026-01-02-1";
+    assert_eq!(
+        run(&["models", "get", "DEMO", "--local"])["data"]["id"],
+        latest
+    );
+    assert_eq!(run(&["models", "use", old])["ok"], true);
+    let infer = &["infer", "demo", "hello", "--local", "--offline"];
+    assert_eq!(run(infer)["ok"], true);
+    assert_eq!(run(&["ps"])["data"][0]["version"], old);
+    assert_eq!(run(&["models", "use", "demo@latest"])["ok"], true);
+    assert_eq!(run(infer)["ok"], true);
+    assert_eq!(run(&["ps"])["data"][0]["version"], latest);
+    let remove = &["models", "remove", "demo", "--yes"];
+    assert_eq!(run(remove)["error"]["code"], "model_busy");
+    assert_eq!(run(&["stop", "demo"])["ok"], true);
+    assert!(run(remove)["data"]["bytes"].as_u64().unwrap() > 0);
+    assert!(workspace.join("runs/run_2/artifact.grad.tar.gz").exists());
+    assert!(!workspace.join("server.json").exists());
+}

@@ -3,88 +3,13 @@ use crate::commands::Ctx;
 use crate::output::{CliError, CliResult};
 use grad_runtime::Runtime;
 use serde_json::{json, Value};
-use std::fs::File;
-use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::process::Stdio;
 use tokio::io::AsyncWriteExt;
 
-/// Keep the same validated snapshot for preview and execution, even if the source changes.
-async fn prepare(ctx: &Ctx, args: &mut Value, dir: &Path) -> CliResult<Runtime> {
-    let mut request = args["request"].take();
-    let dataset = request["dataset"]
-        .as_str()
-        .ok_or_else(|| CliError::usage("A dataset is required"))?;
-    let remote = dataset.starts_with("hf://");
-    let path = if remote {
-        let path = dir.join("dataset.jsonl");
-        // Fetch needs the training dependencies even for a CPU-only preview.
-        invoke(
-            ctx,
-            &json!({
-                "action": "fetch", "dataset": dataset, "path": path,
-                "device": args["device"], "qlora": args["qlora"],
-            }),
-            Runtime::Standard,
-        )
-        .await?;
-        path
-    } else {
-        Path::new(dataset).to_owned()
-    };
-    let records = crate::commands::data::read_records(&path)?;
-    if args["qlora"] == true {
-        let adapter = &mut request["recipe"]["adapter"];
-        if adapter.is_null() {
-            *adapter = json!({"kind":"lora"});
-        }
-        adapter["quantization"] = json!("nf4");
-    }
-    request["dataset"] = json!("local");
-    let saved_rule = if let Some(previous) = args["resume"].as_str() {
-        let path = Path::new(previous).join("plan.json");
-        let bytes = std::fs::read(&path)
-            .map_err(|e| CliError::usage(format!("Cannot read {} ({e})", path.display())))?;
-        let saved: Value = serde_json::from_slice(&bytes)
-            .map_err(|e| CliError::usage(format!("Invalid {} ({e})", path.display())))?;
-        let rule = saved["resolved_config"]["rule_version"]
-            .as_str()
-            .ok_or_else(|| {
-                CliError::usage(format!("Missing rule_version in {}", path.display()))
-            })?;
-        Some(rule.to_owned())
-    } else {
-        None
-    };
-    args["resolved"] = grad_core::plan_with_rule(&request, &records, 1, saved_rule.as_deref())
-        .map_err(|e| CliError::usage(e.to_string()))?;
-    if args["engine"] == "mlx" && records.iter().any(grad_core::record_has_images) {
-        return Err(CliError::usage(
-            "MLX SFT supports text only. Use the default training engine for media.",
-        ));
-    }
-    if let Some(name) = args["project"].as_str().map(str::to_owned) {
-        args["resolved"]["project"] = name.into();
-    }
-    if args["plan"] != true {
-        let path = dir.join("records.json");
-        let mut writer = BufWriter::new(File::create_new(&path)?);
-        serde_json::to_writer(&mut writer, &records).map_err(std::io::Error::other)?;
-        writer.flush()?;
-        args["records_path"] = json!(path);
-        args["watch_cli"] = json!(true);
-    }
-    Ok(if args["engine"] == "mlx" && args["plan"] != true {
-        Runtime::Mlx
-    } else if args["plan"] != true {
-        Runtime::Standard
-    } else if remote {
-        // Fetch already installed the runtime. Check the real accelerator.
-        Runtime::Probe
-    } else {
-        Runtime::Preview
-    })
-}
+mod training;
+#[cfg(unix)]
+pub use training::calibrate;
 
 async fn invoke(ctx: &Ctx, request: &Value, mode: Runtime) -> CliResult<Option<Value>> {
     invoke_runtime(ctx, request, mode, None).await
@@ -261,8 +186,34 @@ pub(crate) async fn invoke_runtime(
     Ok(Some(data))
 }
 
-pub async fn run(ctx: &Ctx, mut request: Value) -> CliResult {
-    let out = &ctx.out;
+pub async fn register(ctx: &Ctx, raw: &str, bundle: &Path) -> CliResult {
+    let name = crate::native::library::name(raw)?;
+    if !bundle.is_file() {
+        return Err(CliError::usage(format!(
+            "Bundle file not found: {}",
+            bundle.display()
+        )));
+    }
+    let data = invoke(
+        ctx,
+        &json!({"action":"inspect_bundle","bundle":bundle}),
+        Runtime::Standard,
+    )
+    .await?
+    .ok_or_else(|| CliError::usage("No bundle metadata"))?;
+    let id = crate::native::library::register(
+        &name,
+        data["base_model"].as_str().unwrap_or_default(),
+        &data,
+    )?;
+    ctx.out.line(format!("Registered {id}"));
+    ctx.out.done(&json!({"model":name,"version":id}))
+}
+
+pub async fn run(ctx: &Ctx, request: Value) -> CliResult {
+    if request["action"] == "train" {
+        return training::run(ctx, request).await;
+    }
     if request["action"] == "serve" {
         let path = Path::new(
             request["bundle"]
@@ -282,88 +233,18 @@ pub async fn run(ctx: &Ctx, mut request: Value) -> CliResult {
             )));
         }
     }
-    let snapshot;
-    let mode = if request["action"] == "train" {
-        snapshot = tempfile::tempdir()?;
-        prepare(ctx, &mut request, snapshot.path()).await?
-    } else {
-        Runtime::Standard
-    };
-    // uv may outlive this process and keep pipes open. The kernel releases
-    // this private lock even if Grad is killed during an optimizer step.
-    let _lease = if request["watch_cli"] == true {
-        let file = File::options()
-            .read(true)
-            .write(true)
-            .open(request["records_path"].as_str().expect("prepared records"))?;
-        file.lock()?;
-        Some(file)
-    } else {
-        None
-    };
-    let Some(data) = invoke(ctx, &request, mode).await? else {
-        return Ok(());
-    };
-    if let Some(config) = data.get("resolved_config") {
-        out.line(format!(
-            "Local plan for {} on {}",
-            config["name"].as_str().unwrap_or_default(),
-            config["model"].as_str().unwrap_or_default()
-        ));
-        let device = &data["device"];
-        let mut rows = vec![
-            (
-                "device",
-                format!(
-                    "{} · {}",
-                    device["id"].as_str().unwrap_or_default(),
-                    device["name"].as_str().unwrap_or_default()
-                ),
-            ),
-            (
-                "records",
-                format!(
-                    "{} train / {} eval",
-                    config["split"]["train_records"], config["split"]["eval_records"]
-                ),
-            ),
-            ("steps", data["estimated_steps"].to_string()),
-            ("batch size", config["batch_size"].to_string()),
-            ("learning rate", config["lr"].to_string()),
-        ];
-        if let Some(memory) = device["memory_gib"].as_f64() {
-            rows.push(("GPU memory", format!("{memory:.1} GiB scheduling budget")));
-            if let Some(needed) = data["min_gpu_memory_gb"].as_f64() {
-                rows.push(("estimated minimum", format!("{needed} GiB")));
-            }
-        }
-        if config["adapter"]["quantization"] == "nf4" {
-            rows.push(("adapter", "QLoRA · NF4".into()));
-        } else if let (Some(seconds), Some(cost)) = (
-            data["estimated_duration_s"].as_i64(),
-            data["estimated_cost_usd"].as_f64(),
-        ) {
-            rows.push((
-                "Cloud estimate",
-                format!(
-                    "~{} · ~{}",
-                    crate::commands::train::fmt_duration(seconds),
-                    crate::output::usd(cost)
-                ),
-            ));
-        }
-        out.kv(&rows);
-        if let Some(warnings) = data["warnings"].as_array() {
-            for warning in warnings.iter().filter_map(|w| w.as_str()) {
-                out.line(warning);
-            }
-        }
-    } else {
-        for key in ["artifact", "format", "sha256", "export", "repo"] {
-            if let Some(value) = data[key].as_str() {
-                out.line(format!("{key}  {value}"));
-            }
+    if let Some(data) = invoke(ctx, &request, Runtime::Standard).await? {
+        print_result(ctx, &data)?;
+    }
+    Ok(())
+}
+
+fn print_result(ctx: &Ctx, data: &Value) -> CliResult {
+    let out = &ctx.out;
+    for key in ["artifact", "format", "sha256", "export", "repo"] {
+        if let Some(value) = data[key].as_str() {
+            out.line(format!("{key}  {value}"));
         }
     }
-    out.done(&data)
+    out.done(data)
 }

@@ -123,3 +123,12 @@ if __name__ == "__main__":
     import sys
 
     print(select(sys.argv[1]))
+
+
+def token_budget(billions: float, backend: str | None) -> int:
+    """Shared starting budget for previews without torch and actual optimizer batches."""
+    if backend == "mps":
+        return 2048
+    if billions <= 16:
+        return 16384
+    return 8192 if billions <= 24 else 4096

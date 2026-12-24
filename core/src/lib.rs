@@ -221,24 +221,8 @@ impl Catalog {
         dataset_version: u64,
         saved_rule: Option<&str>,
     ) -> Result<Value> {
-        let mut req = Request::parse(request)?;
-        req.recipe.sft_v3 = match (req.recipe.kind.as_str(), saved_rule) {
-            ("sft", Some("auto@3")) => true,
-            (_, Some("auto@2")) => false,
-            (kind, None | Some("auto@4")) => kind == "sft",
-            (kind, Some(rule)) => {
-                return Err(invalid(format!(
-                    "Unsupported saved {} rule '{rule}'. Use the original Grad version and recipe to reproduce this plan.",
-                    kind.to_ascii_uppercase()
-                )))
-            }
-        };
-        if req.recipe.off_policy() {
-            return Err(unsupported(
-                "Off-policy distillation requires an inference endpoint and labeling eval",
-            ));
-        }
-        self.plan_inner(req, records, dataset_version, saved_rule)
+        let req = training_request(request, saved_rule)?;
+        self.plan_inner(req, records, dataset_version, saved_rule, None)
     }
 
     /// Plan student training against the pinned prompts of a server-side labeling
@@ -272,7 +256,7 @@ impl Catalog {
         if !router && !req.recipe.off_policy() {
             return Err(invalid("Expected an off-policy teacher or router rubric"));
         }
-        self.plan_inner(req, records, dataset_version, saved_rule)
+        self.plan_inner(req, records, dataset_version, saved_rule, None)
     }
 
     fn plan_inner(
@@ -281,16 +265,22 @@ impl Catalog {
         records: &[Value],
         dataset_version: u64,
         saved_rule: Option<&str>,
+        snapshot: Option<Snapshot<'_>>,
     ) -> Result<Value> {
         if records.is_empty() {
             return Err(invalid("Dataset has no records"));
         }
         let model = self.model_for(&req)?;
         // Keep both the original schedule and the original media counts on replay.
-        let mut has_images = false;
-        for record in records {
-            has_images |= media::validate(record, &req.recipe, model)?;
-        }
+        let has_images = if let Some(source) = &snapshot {
+            source.has_images
+        } else {
+            let mut images = false;
+            for record in records {
+                images |= media::validate(record, &req.recipe, model)?;
+            }
+            images
+        };
         req.recipe.image_grid = has_images && matches!(saved_rule, None | Some("auto@4"));
         if saved_rule == Some("auto@4") && !has_images {
             return Err(invalid(format!(
@@ -308,7 +298,16 @@ impl Catalog {
             .resolve()?;
         let split = records::Split::new(&req, records);
         let mut warnings = Vec::new();
+        let local = snapshot.is_some();
         let mut counts = match recipe.kind.as_str() {
+            "sft" if local => records::measure_rows(
+                recipe,
+                model,
+                records,
+                &split,
+                &mut warnings,
+                snapshot.map(|s| s.rows),
+            )?,
             "decision" => decision::measure(&params, model, records, &split, &mut warnings)?,
             "router" => {
                 router::measure(recipe, model, records, &split, &mut params, &mut warnings)?
@@ -382,7 +381,7 @@ impl Catalog {
         if let Some(effort) = &recipe.reasoning_effort {
             config["reasoning_effort"] = json!(effort);
         }
-        Ok(json!({
+        let mut plan = json!({
             "resolved_config": config,
             "dataset_version": dataset_version,
             "usable_records": counts.usable,
@@ -403,6 +402,80 @@ impl Catalog {
             },
             "router_summary": counts.router_summary,
             "warnings": warnings,
-        }))
+        });
+        if local {
+            plan["local_data"] = json!({"longest_tokens":counts.longest,"estimated_truncated":counts.truncated,
+                "has_images":has_images,"parameters_b":model["param_billions"]});
+        }
+        Ok(plan)
     }
+}
+
+/// A private, validated JSONL snapshot. Keep only the split keys between passes.
+/// The same split, token accounting and schedule code serves in-memory requests.
+pub fn plan_sft_snapshot(
+    request: &Value,
+    path: &std::path::Path,
+    saved_rule: Option<&str>,
+) -> Result<Value> {
+    use std::io::BufRead;
+    let req = training_request(request, saved_rule)?;
+    if req.recipe.kind != "sft" {
+        return Err(invalid("Expected an SFT recipe"));
+    }
+    let model = CATALOG.model_for(&req)?;
+    let rows = || -> Result<_> {
+        let file = std::fs::File::open(path).map_err(|e| invalid(e.to_string()))?;
+        Ok(std::io::BufReader::new(file).lines().map(|line| {
+            let line = line.map_err(|e| invalid(e.to_string()))?;
+            serde_json::from_str::<Value>(&line).map_err(|e| invalid(e.to_string()))
+        }))
+    };
+    let mut heads = Vec::new();
+    let mut media = false;
+    for row in rows()? {
+        let mut row = row?;
+        media |= media::validate(&row, &req.recipe, model)?;
+        let object = row
+            .as_object_mut()
+            .ok_or_else(|| invalid("Expected a record"))?;
+        object.retain(|key, _| matches!(key.as_str(), "id" | "session_id" | "group_id"));
+        heads.push(row);
+    }
+    CATALOG.plan_inner(
+        req,
+        &heads,
+        1,
+        saved_rule,
+        Some(Snapshot {
+            has_images: media,
+            rows: &mut rows()?,
+        }),
+    )
+}
+
+fn training_request(request: &Value, saved_rule: Option<&str>) -> Result<Request> {
+    let mut req = Request::parse(request)?;
+    req.recipe.sft_v3 = match (req.recipe.kind.as_str(), saved_rule) {
+        ("sft", Some("auto@3")) => true,
+        (_, Some("auto@2")) => false,
+        (kind, None | Some("auto@4")) => kind == "sft",
+        (kind, Some(rule)) => {
+            return Err(invalid(format!(
+                "Unsupported saved {} rule '{rule}'. Use the original Grad version and recipe to reproduce this plan.",
+                kind.to_ascii_uppercase()
+            )))
+        }
+    };
+    if req.recipe.off_policy() {
+        return Err(unsupported(
+            "Off-policy distillation requires an inference endpoint and labeling eval",
+        ));
+    }
+    Ok(req)
+}
+
+struct Snapshot<'a> {
+    has_images: bool,
+    rows: &'a mut dyn Iterator<Item = Result<Value>>,
 }

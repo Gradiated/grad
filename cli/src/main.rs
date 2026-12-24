@@ -35,10 +35,11 @@ async fn dispatch(cli: Cli, ctx: &Ctx) -> CliResult {
         Command::Target { target } => inference::target::command(ctx, target),
         #[cfg(unix)]
         Command::Optimize {
+            training,
             model,
             quantization,
             context,
-        } => inference::optimize(ctx, &model, quantization, context).await,
+        } => inference::optimize(ctx, &model, quantization, context, training).await,
         Command::Infer(args) => inference::infer(ctx, args).await,
         Command::Capabilities { model, target } => {
             inference::capabilities(ctx, &target, model).await

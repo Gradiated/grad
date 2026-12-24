@@ -18,7 +18,7 @@ import torch.utils.checkpoint
 from safetensors.torch import load_file, save_file
 
 from ..config import OptimizerSpec, TrainSpec
-from ..devices import active_accelerator
+from ..devices import active_accelerator, token_budget
 from ..errors import RecipeConfigError
 from ..models import ResolvedModel
 from .lora import DEFAULT_LORA_TARGETS as DEFAULT_LORA_TARGETS, lora_settings as lora_settings
@@ -198,16 +198,7 @@ def default_micro_batch_tokens_for_params(param_count: int, device: torch.device
     memory, so cap its automatic micro-batch chunk at 2,048 tokens (effective batch size stays
     unchanged via gradient accumulation).
     """
-    billions = param_count / 1e9
-    if billions <= 16:
-        tokens = 16384
-    elif billions <= 24:
-        tokens = 8192
-    else:
-        tokens = 4096
-    if device is not None and device.type == "mps":
-        return min(tokens, 2048)
-    return tokens
+    return token_budget(param_count / 1e9, device.type if device is not None else None)
 
 
 def default_micro_batch_tokens(model: torch.nn.Module, device: torch.device | None = None) -> int:

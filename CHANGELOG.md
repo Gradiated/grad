@@ -7,6 +7,10 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
+- Chat with, serve and pin locally trained models by name.
+- Preview SFT memory, stream large datasets and calibrate local PyTorch training.
+- Train experimental MLX adapters with a 4-bit or 8-bit frozen base.
+
 ## [0.10.0] - 2026-12-24
 
 - Choose local inference settings by machine and add experimental Apple MLX support ([#311](https://github.com/Gradiated/grad/pull/311))

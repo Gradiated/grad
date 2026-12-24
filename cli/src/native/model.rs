@@ -5,6 +5,10 @@ use super::*;
 #[derive(Clone, Debug)]
 pub enum ModelRef {
     Catalog(String),
+    Trained {
+        id: String,
+        artifact: Box<library::Artifact>,
+    },
     Gguf(String),
     Bundle(String),
 }
@@ -26,9 +30,15 @@ impl ModelRef {
         Ok(Some(kind(name)))
     }
 
+    pub fn pinned(&self) -> &str {
+        match self {
+            Self::Trained { artifact, .. } => &artifact.id,
+            _ => self.id(),
+        }
+    }
     pub fn id(&self) -> &str {
         match self {
-            Self::Catalog(s) | Self::Gguf(s) | Self::Bundle(s) => s,
+            Self::Trained { id: s, .. } | Self::Catalog(s) | Self::Gguf(s) | Self::Bundle(s) => s,
         }
     }
 }

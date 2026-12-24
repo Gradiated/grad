@@ -1,5 +1,5 @@
-//! Grad's existing exporter validates the artifact and merges PEFT adapters against
-//! the exact base revision. Only a completed GGUF enters the serving cache.
+//! Prepare an immutable training bundle once. A compatible adapter is independent
+//! of the quantization of its base and can share the catalog weight cache.
 use super::*;
 use crate::{
     cli::{DownloadArgs, Quantization},
@@ -7,54 +7,202 @@ use crate::{
 };
 use sha2::{Digest, Sha256};
 
-fn supported() -> bool {
-    std::env::var_os("PATH").is_some_and(|path| {
-        std::env::split_paths(&path).any(|p| p.join("convert_hf_to_gguf.py").is_file())
-    })
+pub(super) struct Prepared {
+    pub path: PathBuf,
+    pub quant: &'static str,
+    pub adapter: Option<PathBuf>,
+    pub base: Option<String>,
 }
 
 pub(super) async fn convert(
     ctx: &Ctx,
-    id: &str,
+    model: &ModelRef,
     opts: &DownloadArgs,
     preference: Quantization,
     binary: &Path,
-) -> CliResult<(PathBuf, &'static str)> {
-    let quant = match preference {
-        Quantization::Q8 => "q8_0",
-        _ => "q4_k_m",
+) -> CliResult<Prepared> {
+    let id = model.id();
+    let (path, expected) = match model {
+        ModelRef::Trained { artifact, .. } => {
+            (artifact.path.as_path(), Some(artifact.sha256.as_str()))
+        }
+        ModelRef::Bundle(path) => (Path::new(path), None),
+        _ => unreachable!(),
     };
-    let path = PathBuf::from(id);
+    let cache = root()?.join("bundles");
+    fs::create_dir_all(&cache)?;
+    let digest = identity(path, expected, &cache).await?;
+    let quant = if matches!(preference, Quantization::Q8) {
+        "q8_0"
+    } else {
+        "q4_k_m"
+    };
+
+    let dest = cache.join(format!("{digest}-{quant}"));
+    let shared = cache.join(format!("{digest}-lora-v1"));
+    let mode = download::mode(ctx);
+    let lock = assets::acquire(&shared, mode, id).await?;
+    let gguf = dest.join("model.gguf");
+    if !gguf.is_file() && !shared.is_dir() {
+        if opts.max_download_gb.is_some() && !opts.offline {
+            return Err(CliError::usage("Preparing a training bundle can require base weights. Use --offline to prohibit downloads."));
+        }
+        let converter = assets::converter(mode, id, opts).await?;
+        assets::install(binary, mode, id, opts).await?;
+        if mode == download::Mode::Json {
+            eprintln!(
+                "{}",
+                json!({"event":"model.preparing","model":id,"version":model.pinned()})
+            );
+        } else {
+            ctx.out.line(format!("Preparing {id} for local inference…"));
+        }
+        let request = json!({"action":"prepare_bundle","bundle":path,"sha256":digest,"converter":converter,
+            "adapter_output":shared,"output":dest,"quant":quant,"offline":opts.offline});
+        crate::direct::export_for_inference(ctx, request, &binary.with_file_name("llama-quantize"))
+            .await?;
+    }
+    if shared.is_dir() && !shared.join("adapter.gguf").is_file() {
+        return Err(err(format!(
+            "Incomplete adapter. Run grad models remove {id} --yes and retry."
+        )));
+    }
+    drop(lock);
+    if shared.is_dir() {
+        let base = fs::read_to_string(shared.join("base"))?;
+        let quant = match preference {
+            Quantization::Q8 => "q8",
+            Quantization::Auto
+                if assets::variant(&base, "q8")?.1 && !assets::variant(&base, "q4")?.1 =>
+            {
+                "q8"
+            }
+            _ => "q4",
+        };
+        let path = assets::materialize(&base, quant, mode, opts).await?;
+        Ok(Prepared {
+            path,
+            quant,
+            base: Some(base),
+            adapter: Some(shared.join("adapter.gguf")),
+        })
+    } else if gguf.is_file() {
+        Ok(Prepared {
+            path: gguf,
+            quant,
+            adapter: None,
+            base: None,
+        })
+    } else {
+        Err(err("No GGUF produced by the Grad exporter"))
+    }
+}
+
+// Imported bundles can be several GB. Only trust an unchanged, verified inode.
+async fn identity(path: &Path, expected: Option<&str>, cache: &Path) -> CliResult<String> {
+    let signature = assets::signature(path)?;
+    if let Some(digest) = expected {
+        if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(err("Invalid training bundle digest"));
+        }
+        if fs::read_to_string(cache.join(format!("{digest}.verified")))
+            .ok()
+            .as_ref()
+            == Some(&signature)
+        {
+            return Ok(digest.into());
+        }
+    }
+    let input = path.to_owned();
     let digest = tokio::task::spawn_blocking(move || -> std::io::Result<String> {
         let mut digest = Sha256::new();
-        std::io::copy(&mut fs::File::open(path)?, &mut digest)?;
+        std::io::copy(&mut fs::File::open(input)?, &mut digest)?;
         Ok(hex::encode(digest.finalize()))
     })
     .await
     .map_err(err)??;
+    if expected.is_some_and(|s| s != digest) || signature != assets::signature(path)? {
+        return Err(err(
+            "Training bundle changed. Restore the original bundle or add it as a new version.",
+        ));
+    }
+    let _ = fs::write(cache.join(format!("{digest}.verified")), signature);
+    Ok(digest)
+}
+
+/// Only delete derived files. Keep the training run, registration, and shared base weights.
+pub async fn cleanup(ctx: &Ctx, artifact: &library::Artifact, apply: bool) -> CliResult {
+    let digest = &artifact.sha256;
+    if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(err("Invalid training bundle digest"));
+    }
     let cache = root()?.join("bundles");
     fs::create_dir_all(&cache)?;
-    let dest = cache.join(format!("{digest}-{quant}"));
-    let gguf = dest.join("model.gguf");
-    if !gguf.is_file() {
-        if !supported() {
-            return Err(CliError::usage(
-                "Install convert_hf_to_gguf.py on PATH to convert this Grad bundle.",
-            ));
+    let adapter = cache.join(format!("{digest}-lora-v1"));
+    let _guard = assets::acquire(&adapter, download::mode(ctx), &artifact.id).await?;
+    let mut files = vec![];
+    let mut locks = vec![];
+    let mut bytes = 0u64;
+    for (suffix, names) in [
+        ("lora-v1", &["adapter.gguf", "base"][..]),
+        ("q4_k_m", &["model.gguf"]),
+        ("q8_0", &["model.gguf"]),
+    ] {
+        let dir = cache.join(format!("{digest}-{suffix}"));
+        if !dir.is_dir() || dir.is_symlink() {
+            continue;
         }
-        if opts.max_download_gb.is_some() && !opts.offline {
-            return Err(CliError::usage("Bundle conversion may load the original base weights. Use --offline with cached training weights to prohibit downloads."));
-        }
-        let _lock = assets::acquire(&dest, download::mode(ctx), id).await?;
-        if !gguf.is_file() {
-            assets::install(binary, download::mode(ctx), id, opts).await?;
-            let quantizer = binary.with_file_name("llama-quantize");
-            let request = json!({"action":"export","bundle":id,"format":"gguf","output":dest,"quant":quant,"offline":opts.offline});
-            crate::direct::export_for_inference(ctx, request, &quantizer).await?;
-            if !gguf.is_file() {
-                return Err(err("No GGUF produced by the Grad exporter"));
+        for name in names {
+            let path = dir.join(name);
+            if !path.is_file() || path.is_symlink() {
+                continue;
             }
+            let file = fs::File::open(&path)?;
+            bytes += file.metadata()?.len();
+            if apply {
+                file.try_lock().map_err(|_|CliError::general(
+                    "model_busy",
+                    "A local worker is using these weights. Check grad ps and stop the worker first.",
+                ))?;
+                locks.push(file);
+            }
+            files.push(path);
         }
     }
-    Ok((gguf, quant))
+    if apply {
+        for path in &files {
+            fs::remove_file(path)?;
+        }
+        for path in &files {
+            let _ = fs::remove_dir(path.parent().unwrap());
+        }
+    }
+    ctx.out.line(format!(
+        "{} {} bytes of prepared weights for {}. Original bundle and base model retained.",
+        if apply {
+            "Removed"
+        } else {
+            "Preview (repeat with --yes to remove)"
+        },
+        bytes,
+        artifact.id
+    ));
+    ctx.out
+        .done(&json!({"model":artifact.id,"paths":files,"bytes":bytes,"applied":apply}))
+}
+
+#[tokio::test]
+async fn bundle_verification_rejects_replaced_weights() {
+    let cache = tempfile::tempdir().unwrap();
+    let bundle = cache.path().join("training.grad.tar.gz");
+    fs::write(&bundle, b"first").unwrap();
+    let id = identity(&bundle, None, cache.path()).await.unwrap();
+    assert_eq!(
+        identity(&bundle, Some(&id), cache.path()).await.unwrap(),
+        id
+    );
+    let next = cache.path().join("next");
+    fs::write(&next, b"other").unwrap();
+    fs::rename(next, &bundle).unwrap();
+    assert!(identity(&bundle, Some(&id), cache.path()).await.is_err());
 }

@@ -43,6 +43,10 @@ pub async fn capabilities(ctx: &Ctx, args: &TargetArgs, model: Option<String>) -
 
 pub async fn models(ctx: &Ctx, action: ModelsCmd) -> CliResult {
     let report = match action {
+        ModelsCmd::Use { model } => return crate::native::library::use_version(ctx, &model),
+        ModelsCmd::Add { name, bundle } => {
+            return crate::direct::register(ctx, &name, &bundle).await
+        }
         ModelsCmd::List { target, recipe } => {
             if !target.local && !target.cloud {
                 return data::list_models(ctx, recipe).await;
@@ -62,9 +66,13 @@ pub async fn models(ctx: &Ctx, action: ModelsCmd) -> CliResult {
             return catalog::inspect(ctx, resolved, None, Some(query), None).await;
         }
         ModelsCmd::Pull { model, download } => {
-            local::pull(ctx, canonical(&model)?, download).await?
+            local::pull(ctx, model_ref(&model)?, download).await?
         }
         ModelsCmd::Recommend {} => local::recommend(ctx).await?,
+        ModelsCmd::Remove { model, yes } if !model.contains('/') => {
+            let artifact = crate::native::library::resolve(&model)?;
+            return crate::native::bundle::cleanup(ctx, &artifact, yes).await;
+        }
         ModelsCmd::Remove { model, yes } => {
             let mut report = local::cleanup(ctx, Some(canonical(&model)?), yes).await?;
             report
@@ -80,6 +88,18 @@ pub async fn models(ctx: &Ctx, action: ModelsCmd) -> CliResult {
 fn model_ref(raw: &str) -> CliResult<ModelRef> {
     match ModelRef::file(raw)? {
         Some(file) => Ok(file),
+        None if !raw.contains('/') => {
+            let artifact = crate::native::library::resolve(raw)?;
+            let id = if raw.contains('@') {
+                artifact.id.clone()
+            } else {
+                artifact.name.clone()
+            };
+            Ok(ModelRef::Trained {
+                id,
+                artifact: Box::new(artifact),
+            })
+        }
         None => Ok(ModelRef::Catalog(canonical(raw)?)),
     }
 }
@@ -90,8 +110,12 @@ pub async fn optimize(
     id: &str,
     quant: Option<crate::cli::Quantization>,
     context: Option<u32>,
+    training: bool,
 ) -> CliResult {
-    crate::native::optimize(ctx, canonical(id)?, quant, context).await
+    if training {
+        return crate::direct::calibrate(ctx, &canonical(id)?).await;
+    }
+    crate::native::optimize(ctx, model_ref(id)?, quant, context).await
 }
 
 pub async fn infer(ctx: &Ctx, args: InferArgs) -> CliResult {
@@ -102,7 +126,10 @@ pub async fn infer(ctx: &Ctx, args: InferArgs) -> CliResult {
     let target = target::current(ctx, &args.target)?.generation()?;
     let route = Route::resolve(target, &model, &args.download)?;
     let prompt = read_prompt(args.prompt).await?;
-    let answer = if target == Target::Local && local::legacy(model.id(), &args.download)? {
+    let answer = if target == Target::Local
+        && matches!(model, ModelRef::Catalog(_))
+        && local::legacy(model.id(), &args.download)?
+    {
         local::legacy_generate(
             ctx,
             Generation {

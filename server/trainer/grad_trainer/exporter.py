@@ -53,7 +53,64 @@ def merged_hf(files, manifest, dest):
     export_merged(model, tokenizer, dest, resolved, processor=load_processor(resolved, tokenizer))
 
 
-def export(bundle: Path, fmt: str, output: Path, quant: str | None = None) -> str:
+def _convert(command, *, managed, env=None):
+    if not managed:
+        subprocess.run(command, check=True, stdout=sys.stderr, env=env)
+        return
+    # The converter prints one line per tensor and can echo the entire chat
+    # template. Keep CLI progress readable and surface only the failing tail.
+    with tempfile.TemporaryFile() as log:
+        result = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, env=env)
+        if result.returncode:
+            log.seek(max(0, log.tell() - 1500))
+            reason = log.read().decode(errors="replace").strip()
+            raise ValueError(f"Local conversion failed ({result.returncode}): {reason}")
+
+
+def prepare_bundle(args: dict) -> dict:
+    """Only attach adapters trained on the exact catalog base. Never guess a revision."""
+    import hashlib
+    from .models import INFERENCE_MODELS, resolve_config
+
+    bundle = Path(args["bundle"])
+    with bundle.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    if args.get("sha256", digest) != digest:
+        raise ValueError("Bundle changed during preparation")
+    inspect = args["action"] == "inspect_bundle"
+    with tempfile.TemporaryDirectory(dir=None if inspect else Path(args["output"]).parent) as tmp:
+        files = Path(tmp) / "files"
+        manifest = unpack(bundle, files)
+        base = manifest["base_model"]
+        if inspect:
+            return dict(artifact=str(bundle), run_id=manifest.get("provenance", {}).get("run_id"), base_model=base, sha256=digest, format=manifest["format"])
+        catalog = INFERENCE_MODELS.get(base)
+        tools = Path(args["converter"])
+        if (catalog and manifest["format"] == "peft_lora"
+                and manifest.get("base_model_revision") == catalog.revision
+                and manifest.get("base_model_repo") == catalog.repo
+                and manifest.get("template_revision") == catalog.template_revision
+                and not manifest.get("adapter", {}).get("train_multimodal_projector")):
+            config = json.loads((files / "adapter_config.json").read_text())
+            resolved, _ = resolve_config(base)
+            if (resolved.revision != catalog.revision or resolved.repo != catalog.repo
+                    or config["base_model_name_or_path"] != catalog.repo):
+                raise ValueError("Adapter and installed base revision do not match")
+            dest = Path(tmp) / "result"
+            dest.mkdir()
+            _convert([sys.executable, "-I", "-B", "-c",
+                            "import sys,runpy; sys.path.insert(0,sys.argv.pop(1)); runpy.run_path(sys.argv.pop(1),run_name='__main__')",
+                            tools, tools / "convert_lora_to_gguf.py", "--base", resolved.path,
+                            "--outfile", dest / "adapter.gguf", files], managed=True)
+            (dest / "base").write_text(base)
+            dest.rename(args["adapter_output"])
+            return {"base": base}
+    return {"export": export(bundle, "gguf", Path(args["output"]), args["quant"], tools=tools,
+                             quantizer_dir=Path(args["quantizer_dir"]))}
+
+
+def export(bundle: Path, fmt: str, output: Path, quant: str | None = None,
+           *, tools: Path | None = None, quantizer_dir: Path | None = None) -> str:
     if output.exists() or output.is_symlink():
         raise FileExistsError(f"Choose a new export directory: {output} already exists")
     if quant and fmt not in ("gguf", "ollama"):
@@ -76,15 +133,21 @@ def export(bundle: Path, fmt: str, output: Path, quant: str | None = None) -> st
                 env["PATH"] = env.pop("GRAD_TOOL_PATH")
             converter = shutil.which("convert_hf_to_gguf.py", path=env.get("PATH"))
             quantizer = shutil.which("llama-quantize", path=env.get("PATH"))
+            if tools and quantizer_dir:
+                converter = tools / "convert_hf_to_gguf.py"
+                quantizer = quantizer_dir / "llama-quantize"
+                variable = "DYLD_LIBRARY_PATH" if sys.platform == "darwin" else "LD_LIBRARY_PATH"
+                env[variable] = os.pathsep.join(filter(None, (str(quantizer_dir), env.get(variable))))
             if not converter or not quantizer:
                 raise ValueError("Install llama.cpp and put convert_hf_to_gguf.py and llama-quantize on PATH")
             hf, fp16 = Path(tmp) / "hf", Path(tmp) / "fp16.gguf"
             merged_hf(files, manifest, hf)
             dest.mkdir()
-            subprocess.run([converter, hf, "--outfile", fp16, "--outtype", "f16"], check=True, stdout=sys.stderr, env=env)
-            subprocess.run(
-                [quantizer, fp16, dest / "model.gguf", (quant or "q4_k_m").upper()], check=True, stdout=sys.stderr, env=env
-            )
+            prefix = [sys.executable, "-B"] if tools else []
+            _convert([*prefix, converter, hf, "--outfile", fp16, "--outtype", "f16"],
+                     managed=bool(tools), env=env)
+            _convert([quantizer, fp16, dest / "model.gguf", (quant or "q4_k_m").upper()],
+                     managed=bool(tools), env=env)
             if fmt == "ollama":
                 (dest / "Modelfile").write_text("FROM ./model.gguf\n")
         else:

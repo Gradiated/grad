@@ -100,27 +100,39 @@ pub(super) struct Report {
     #[serde(flatten)]
     details: BTreeMap<String, serde_json::Value>,
 }
-pub(super) async fn pull(ctx: &Ctx, model: String, download: DownloadArgs) -> CliResult<Report> {
-    if legacy(&model, &download)? {
+pub(super) async fn pull(
+    ctx: &Ctx,
+    source: crate::native::ModelRef,
+    download: DownloadArgs,
+) -> CliResult<Report> {
+    let model = source.id().to_owned();
+    if matches!(source, crate::native::ModelRef::Catalog(_)) && legacy(&model, &download)? {
         return call(ctx, Operation::Pull { model }, Some(download)).await;
     }
-    let spec = crate::native::prepare(
-        ctx,
-        &crate::native::ModelRef::Catalog(model),
-        &download,
-        crate::native::Usage::Pull,
-    )
-    .await?;
-    let summary = format!(
-        "{} ({}) ready at {}",
-        spec.model,
-        spec.quant,
-        spec.path.display()
-    );
+    let spec = crate::native::prepare(ctx, &source, &download, crate::native::Usage::Pull).await?;
+    let summary = if let Some(adapter) = &spec.adapter {
+        format!(
+            "{} ({}) ready with adapter {} on {}",
+            spec.model,
+            spec.quant,
+            adapter.display(),
+            spec.base.as_deref().unwrap_or_default()
+        )
+    } else {
+        format!(
+            "{} ({}) ready at {}",
+            spec.model,
+            spec.quant,
+            spec.path.display()
+        )
+    };
     Ok(Report {
         summary,
         details: BTreeMap::from([
             ("model".into(), spec.model.into()),
+            ("version".into(), spec.version.into()),
+            ("adapter_path".into(), serde_json::json!(spec.adapter)),
+            ("base_model".into(), spec.base.into()),
             ("engine".into(), serde_json::json!(spec.execution.engine())),
             ("path".into(), spec.path.display().to_string().into()),
             ("quantization".into(), spec.quant.into()),

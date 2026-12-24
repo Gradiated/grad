@@ -36,7 +36,7 @@ impl<'a> Route<'a> {
                 Ok(Self::Cloud)
             }
             Target::Cloud => Err(CliError::usage(
-                "Local files and runtime options require --local",
+                "Local files, trained models and runtime options require --local",
             )),
             Target::Server => Err(CliError::usage(
                 "Server profiles require --local or --cloud",

@@ -131,6 +131,9 @@ pub(super) fn worker(
         if let Ok(paths) = std::env::join_paths(dirs) {
             cmd.env(library_var, paths);
         }
+        if let Some(adapter) = &spec.adapter {
+            cmd.arg("--lora").arg(adapter);
+        }
         cmd.arg("-m").arg(&spec.path).arg("--host").arg(path).args([
             "--alias",
             &spec.model,
