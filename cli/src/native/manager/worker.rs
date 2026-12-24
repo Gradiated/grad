@@ -168,7 +168,13 @@ impl Worker {
         self.revision.reservation(self.spec.context)
     }
     pub(super) fn matches(&self, spec: &Spec, revision: &Revision) -> bool {
-        &self.spec == spec && &self.revision == revision
+        // The same executable can be selected automatically or by explicit path.
+        self.spec.binary == spec.binary
+            && self.spec.model == spec.model
+            && self.spec.path == spec.path
+            && self.spec.quant == spec.quant
+            && self.spec.context == spec.context
+            && &self.revision == revision
     }
     pub(super) fn has_clients(&self) -> bool {
         self.active() || !self.sessions.is_empty()

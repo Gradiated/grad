@@ -425,7 +425,7 @@ socketserver.UnixStreamServer(sys.argv[sys.argv.index('--host')+1],Handler).serv
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
-fn explicit_override_of_cached_engine_drops_managed_flags() {
+fn explicit_override_of_cached_engine_shares_served_worker_and_retunes_idle_worker() {
     let home = TempDir::new().unwrap();
     let _stop = StopWorkers(&home);
     let release: Value = serde_json::from_str(include_str!("../src/native/releases.json")).unwrap();
@@ -446,20 +446,52 @@ fn explicit_override_of_cached_engine_drops_managed_flags() {
     std::os::unix::fs::symlink(&binary, &link).unwrap();
     let model = home.path().join("override.gguf");
     std::fs::write(&model, "weights").unwrap();
-    let request = [
-        "infer",
-        model.to_str().unwrap(),
-        "prompt",
-        "--local",
-        "--offline",
-    ];
+    let id = model.to_str().unwrap();
+    let request = ["infer", id, "prompt", "--local", "--offline"];
     let args = || std::fs::read_to_string(model.with_extension("args")).unwrap();
+    let custom = || result(grad(&home).env("GRAD_LLAMA_SERVER", &link), &request);
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+        .to_string();
+    let serve = ["serve", id, "--detach", "--offline", "--port", &port];
+    let pid = || {
+        result(&mut grad(&home), &["ps"])["data"][0]["pid"]
+            .as_u64()
+            .unwrap()
+    };
+    assert_eq!(result(&mut grad(&home), &serve)["ok"], true);
+    assert!(args().contains("--ctx-checkpoints"));
+    let original = pid();
+    let attached = custom();
+    assert_eq!(attached["ok"], true, "{attached}");
+    assert_eq!(pid(), original);
+    assert!(args().contains("--ctx-checkpoints"));
+
+    // Recover the service with its original flags even if an override
+    // triggers the restart.
+    assert!(Command::new("kill")
+        .args(["-KILL", &original.to_string()])
+        .status()
+        .unwrap()
+        .success());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::fs::read_link(format!("/proc/{original}/exe")).is_ok() {
+        assert!(std::time::Instant::now() < deadline, "worker did not exit");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let recovered = custom();
+    assert_eq!(recovered["ok"], true, "{recovered}");
+    assert_ne!(pid(), original);
+    assert!(args().contains("--ctx-checkpoints"));
+
+    // An override should still change the next launch of an idle worker.
+    assert_eq!(result(&mut grad(&home), &["stop", "--all"])["ok"], true);
     assert_eq!(result(&mut grad(&home), &request)["ok"], true);
     assert!(args().contains("--ctx-checkpoints"));
-    assert_eq!(
-        result(grad(&home).env("GRAD_LLAMA_SERVER", link), &request)["ok"],
-        true
-    );
+    assert_eq!(custom()["ok"], true);
     for flag in ["--ctx-checkpoints", "--threads", "--no-repack"] {
         assert!(!args().contains(flag));
     }

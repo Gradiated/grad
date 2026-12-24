@@ -133,6 +133,8 @@ def measure_stream(endpoint, prompt, limit):
                 timings.update(event["timings"])
             if first is None and event.get("choices") and event["choices"][0]["delta"].get("content"):
                 first = time.monotonic()
+    assert {"prompt_tokens", "completion_tokens"} <= usage.keys(), usage
+    assert {"prompt_n", "predicted_per_second"} <= timings.keys(), timings
     tokens = usage["completion_tokens"]
     assert first is not None and 0 < tokens <= limit
     return {
@@ -158,7 +160,7 @@ def measure(endpoint, pid, cold_seconds):
     for sample in (replay, edit):
         evaluated = sample["evaluated_tokens"]
         # A few shared chat-template tokens alone don't count as document reuse.
-        assert evaluated is not None and 0 < evaluated <= sample["prompt_tokens"] - 128, sample
+        assert 0 < evaluated <= sample["prompt_tokens"] - 128, sample
     rss = int(subprocess.check_output(["ps", "-o", "rss=", "-p", str(pid)]))
     report = {
         "host": f"{platform.system()} {platform.machine()}", "model": MODEL,

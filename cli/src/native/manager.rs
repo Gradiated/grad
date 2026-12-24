@@ -187,7 +187,13 @@ impl Manager {
             m.evict(id);
             return Err(err("Model weights changed. Serve the model again."));
         }
-        let (spec, env) = (spec.clone(), env.clone());
+        // A client attaching during recovery must not change the server's
+        // launch flags or environment for the other owners.
+        let (spec, env) = if !replacing && old.pinned() {
+            (old.spec.clone(), old.worker_env.clone())
+        } else {
+            (spec.clone(), env.clone())
+        };
         let pending = Pending::new(&spec, &revision, serving);
         // Memory pressure can clear before the next request. Keep the endpoint
         // and its owners registered while the exited worker reserves no RAM.
@@ -360,7 +366,9 @@ impl Manager {
             return Ok(false);
         };
         if w.matches(spec, revision) {
-            return Ok(true);
+            // Share a live service. Only reload for a launch preference
+            // change when no session or server owns the worker.
+            return Ok(w.pinned() || w.spec.managed == spec.managed);
         }
         if w.pinned() {
             let id = &spec.model;
