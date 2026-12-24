@@ -66,7 +66,11 @@ pub async fn models(ctx: &Ctx, action: ModelsCmd) -> CliResult {
         }
         ModelsCmd::Recommend {} => local::recommend(ctx).await?,
         ModelsCmd::Remove { model, yes } => {
-            local::cleanup(ctx, Some(canonical(&model)?), yes).await?
+            let mut report = local::cleanup(ctx, Some(canonical(&model)?), yes).await?;
+            report
+                .summary
+                .push_str(". Run grad models prune to preview obsolete revisions.");
+            report
         }
         ModelsCmd::Prune { yes } => local::cleanup(ctx, None, yes).await?,
     };

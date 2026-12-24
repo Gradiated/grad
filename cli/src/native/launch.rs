@@ -12,6 +12,42 @@ pub(super) fn isolate(cmd: &mut std::process::Command) {
     }
 }
 
+// Keep the lock until both the manager and the worker release it. This
+// covers cancellation, asynchronous SIGKILL and an unexpected manager exit.
+pub(super) fn inherit_reservation(cmd: &mut Command, file: fs::File) {
+    // SAFETY: the child only calls async-signal-safe fcntl on a descriptor
+    // owned by this closure. The parent's descriptors stay close-on-exec.
+    unsafe {
+        cmd.pre_exec(move || {
+            rustix::io::fcntl_setfd(&file, rustix::io::FdFlags::empty()).map_err(Into::into)
+        });
+    }
+}
+
+#[tokio::test]
+async fn reservation_survives_parent_handle_until_worker_exit() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("reservation");
+    let file = fs::File::create(&path).unwrap();
+    file.try_lock_shared().unwrap();
+    let mut cmd = Command::new("cat");
+    inherit_reservation(&mut cmd, file);
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    drop(cmd);
+    let other = fs::OpenOptions::new().write(true).open(path).unwrap();
+    assert!(matches!(
+        other.try_lock(),
+        Err(fs::TryLockError::WouldBlock)
+    ));
+    drop(child.stdin.take());
+    assert!(child.wait().await.unwrap().success());
+    other.try_lock().unwrap();
+}
+
 pub(super) fn worker(
     spec: &Spec,
     path: &Path,

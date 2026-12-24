@@ -206,6 +206,7 @@ impl Manager {
         {
             return Err(err("A concurrent model restart failed. Retry the request."));
         }
+        let reservation = calibration::reserve_worker()?;
         let (spec, env) = (spec.clone(), env.clone());
         let pending = Pending::new(&spec, &revision, serving);
         // Memory pressure can clear before the next request. Keep the endpoint
@@ -215,7 +216,7 @@ impl Manager {
         drop(m);
         let result = tokio::select! {
             _ = lifetime.changed() => return Err(stopped()),
-            result = Worker::spawn(spec, revision, env) => result,
+            result = Worker::spawn(spec, revision, env, reservation) => result,
         };
         let mut m = state.lock().await;
         drop(lifetime);
@@ -345,6 +346,9 @@ impl Manager {
         if m.reusable(&spec, &revision)? {
             return m.attach(state, &id, access, None);
         }
+        // Keep calibration excluded across replacement, including the gap
+        // between reaping the previous process and starting its successor.
+        let reservation = calibration::reserve_worker()?;
         let socket = m.reserve_port(access)?;
         let pending = Pending::new(&spec, &revision, matches!(access, Access::Serve { .. }));
         let required = pending.settings.estimated_bytes;
@@ -367,7 +371,7 @@ impl Manager {
         memory::check(required, state.lock().await.available(0)).map_err(reload_error)?;
         let worker = tokio::select! {
             _ = cancellation.changed() => return Err(cancelled()),
-            result = Worker::spawn(spec, revision, worker_env) => result.map_err(reload_error)?,
+            result = Worker::spawn(spec, revision, worker_env, reservation) => result.map_err(reload_error)?,
         };
         let mut m = state.lock().await;
         if cancellation.has_changed().unwrap_or(true) {
@@ -573,5 +577,5 @@ pub(super) async fn trial_worker(spec: Spec, reservation: fs::File) -> CliResult
         memory::estimate(&spec.model, revision.bytes, spec.context),
         memory::available_memory(0),
     )?;
-    Worker::spawn_reserved(spec, revision, Default::default(), reservation).await
+    Worker::spawn(spec, revision, Default::default(), reservation).await
 }

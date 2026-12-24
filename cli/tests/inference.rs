@@ -1457,12 +1457,17 @@ fn prune_removes_only_unreferenced_unlocked_mlx_snapshots() {
     let current = cache.join(hex::encode(sha.finalize()));
     let old = cache.join("a".repeat(64));
     let unrelated = cache.join("my-files");
-    for dir in [&current, &old, &unrelated] {
+    let copied = cache.join("b".repeat(64));
+    let uppercase = cache.join("C".repeat(64));
+    for dir in [&current, &old, &unrelated, &copied, &uppercase] {
         fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
             .create(dir)
             .unwrap();
+    }
+    for dir in [&current, &old, &uppercase] {
+        fs::File::create(dir.with_extension("lock")).unwrap();
     }
     let partial = current.join("model.partial");
     fs::write(&partial, "resume me").unwrap();
@@ -1475,5 +1480,5 @@ fn prune_removes_only_unreferenced_unlocked_mlx_snapshots() {
     drop(lock);
     assert_eq!(result(&mut grad(&home), &prune)["ok"], true);
     assert!(!old.exists());
-    assert!(partial.exists() && unrelated.exists());
+    assert!(partial.exists() && unrelated.exists() && copied.exists() && uppercase.exists());
 }

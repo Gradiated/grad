@@ -221,18 +221,6 @@ impl Worker {
         spec: Spec,
         revision: Revision,
         worker_env: BTreeMap<String, String>,
-    ) -> CliResult<Self> {
-        let reservation = calibration::reservation()?;
-        reservation
-            .try_lock_shared()
-            .map_err(|_| err("Calibration is in progress. Retry after it finishes."))?;
-        Self::spawn_reserved(spec, revision, worker_env, reservation).await
-    }
-
-    pub(super) async fn spawn_reserved(
-        spec: Spec,
-        revision: Revision,
-        worker_env: BTreeMap<String, String>,
         reservation: fs::File,
     ) -> CliResult<Self> {
         let weights = fs::File::open(&spec.path)?;
@@ -248,6 +236,7 @@ impl Worker {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .kill_on_drop(true);
+        launch::inherit_reservation(&mut cmd, reservation.try_clone()?);
         let mut child = cmd.spawn()?;
         let deadline = Instant::now() + Duration::from_secs(180);
         loop {

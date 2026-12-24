@@ -77,12 +77,28 @@ fn save(
 // Normal workers share the reservation for their lifetime. Calibration holds
 // it exclusively across all trials, including gaps between measurements.
 #[cfg(unix)]
-pub(super) fn reservation() -> CliResult<fs::File> {
+fn reservation() -> CliResult<fs::File> {
     Ok(fs::File::options()
         .create(true)
         .read(true)
         .append(true)
         .open(database()?.with_extension("lock"))?)
+}
+
+#[cfg(unix)]
+fn lock_error(error: fs::TryLockError, busy: &str) -> CliError {
+    match error {
+        fs::TryLockError::WouldBlock => err(busy),
+        fs::TryLockError::Error(io) => io.into(),
+    }
+}
+
+#[cfg(unix)]
+pub(super) fn reserve_worker() -> CliResult<fs::File> {
+    let file = reservation()?;
+    file.try_lock_shared()
+        .map_err(|e| lock_error(e, "Calibration is in progress. Retry after it finishes."))?;
+    Ok(file)
 }
 
 #[cfg(unix)]
@@ -107,9 +123,12 @@ pub async fn optimize(
         ..Default::default()
     };
     let calibration = reservation()?;
-    calibration
-        .try_lock()
-        .map_err(|_| err("Stop local workers or wait for the other calibration to finish."))?;
+    calibration.try_lock().map_err(|e| {
+        lock_error(
+            e,
+            "Stop local workers or wait for the other calibration to finish.",
+        )
+    })?;
     let state = snapshot().await;
     if !state.loaded.is_empty() {
         return Err(err(

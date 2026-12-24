@@ -187,10 +187,7 @@ impl Hardware {
         } else {
             Execution::LlamaCpp
         };
-        if requested == LlamaCpp {
-            return Ok(default);
-        }
-        let allow_mlx = self.mlx_installed && catalog && usage == Usage::Text;
+        let allow_mlx = requested == Auto && self.mlx_installed && catalog && usage == Usage::Text;
         Ok(match preferred {
             Some(Execution::Mlx) if allow_mlx => Execution::Mlx,
             Some(profile @ (Execution::LlamaCpp | Execution::Cpu | Execution::CompactCpu)) => {
@@ -246,6 +243,20 @@ mod tests {
                 .unwrap(),
             Execution::LlamaCpp
         );
+        opts.engine = Some(LocalEngine::LlamaCpp);
+        for profile in [Execution::LlamaCpp, Execution::Cpu, Execution::CompactCpu] {
+            assert_eq!(
+                hw.select(&opts, Usage::Text, false, true, Some(profile))
+                    .unwrap(),
+                profile
+            );
+        }
+        assert_eq!(
+            hw.select(&opts, Usage::Text, false, true, Some(Execution::Mlx))
+                .unwrap(),
+            Execution::Cpu
+        );
+        opts.engine = None;
         hw.host = Host::AppleSilicon;
         assert_eq!(
             hw.select(&opts, Usage::Pull, false, true, Some(Execution::Mlx))
