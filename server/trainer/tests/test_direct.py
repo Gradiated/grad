@@ -125,10 +125,44 @@ _watch_cli(sys.argv[1])
         self.assertEqual((adapter / "adapter.gguf").read_bytes(), b"adapter")
         self.assertEqual((out / ".DS_Store").read_bytes(), b"keep")
 
-        # Without a matching catalog base the same bundle needs the merged destination.
-        with patch.object(exporter, "_write_export") as write, self.assertRaises(FileExistsError):
+        with (
+            patch.dict(models.INFERENCE_MODELS, {"test/model": base}),
+            patch.object(exporter, "_convert") as convert,
+            self.assertRaisesRegex(FileExistsError, "Move .* out of the cache"),
+        ):
             exporter.prepare_bundle(args)
-        write.assert_not_called()
+        convert.assert_not_called()
+
+    def test_merged_preparation_repairs_only_missing_cache_file(self):
+        from grad_trainer import exporter
+
+        out = self.root / "digest-q4_k_m"
+        out.mkdir()
+        (out / ".DS_Store").write_bytes(b"keep")
+        args = dict(bundle=self.bundle, output=out, action="prepare_bundle", converter=None,
+                    quantizer_dir=self.root, quant="q4_k_m")
+
+        def convert(command, **kwargs):
+            if command[0] == "llama-quantize":
+                Path(command[2]).write_bytes(b"finished")
+
+        with (
+            patch.object(exporter, "merged_hf"),
+            patch.object(exporter, "_convert", side_effect=convert),
+            patch("shutil.which", side_effect=lambda name, **_: name),
+        ):
+            self.assertEqual(exporter.prepare_bundle(args), {"export": str(out)})
+        self.assertEqual((out / "model.gguf").read_bytes(), b"finished")
+        self.assertEqual((out / ".DS_Store").read_bytes(), b"keep")
+
+        link = self.root / "redirect"
+        link.symlink_to(self.root, target_is_directory=True)
+        for blocked in (out, link, out / ".DS_Store"):
+            with self.subTest(path=blocked), patch.object(exporter, "unpack") as unpack:
+                with self.assertRaisesRegex(FileExistsError, "Move .* out of the cache"):
+                    exporter.prepare_bundle(dict(args, output=blocked))
+                unpack.assert_not_called()
+        self.assertFalse((self.root / "model.gguf").exists())
 
     def test_preparation_reuses_verified_files_and_falls_back_to_path_quantizer(self):
         from grad_trainer import exporter

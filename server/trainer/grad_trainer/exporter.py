@@ -85,13 +85,26 @@ class _HashingReader(io.RawIOBase):
         return n
 
 
+def _check_cache_slot(path, *, merged=False):
+    if not os.path.lexists(path):
+        return
+    # Cleanup owns only the weights. Finder and other tools can leave unrelated files.
+    if merged and not path.is_symlink() and path.is_dir() and not os.path.lexists(path / "model.gguf"):
+        return
+    raise FileExistsError(f"Unexpected model cache entry. Move {path} out of the cache and retry.")
+
+
 def prepare_bundle(args: dict) -> dict:
     """Only attach adapters trained on the exact catalog base. Never guess a revision."""
     from .models import INFERENCE_MODELS, resolve_config
 
     bundle = Path(args["bundle"])
     inspect = args["action"] == "inspect_bundle"
-    with tempfile.TemporaryDirectory(dir=None if inspect else Path(args["output"]).parent) as tmp:
+    output = None if inspect else Path(args["output"])
+    tools = Path(args["converter"]) if args.get("converter") else None
+    if output is not None and not tools:
+        _check_cache_slot(output, merged=True)
+    with tempfile.TemporaryDirectory(dir=output.parent if output is not None else None) as tmp:
         files = Path(tmp) / "files"
         with bundle.open("rb") as source, io.BufferedReader(_HashingReader(source)) as stream:
             manifest = unpack(stream, files)
@@ -102,15 +115,16 @@ def prepare_bundle(args: dict) -> dict:
             if args.get("sha256", digest) != digest:
                 raise ValueError("Bundle changed during preparation")
         base = manifest["base_model"]
-        if inspect:
+        if output is None:
             return dict(artifact=str(bundle), run_id=(manifest.get("provenance") or {}).get("run_id"), base_model=base, sha256=digest, format=manifest["format"])
         catalog = INFERENCE_MODELS.get(base)
-        tools = Path(args["converter"]) if args.get("converter") else None
         if (tools and catalog and manifest["format"] == "peft_lora"
                 and manifest.get("base_model_revision") == catalog.revision
                 and manifest.get("base_model_repo") == catalog.repo
                 and manifest.get("template_revision") == catalog.template_revision
                 and not manifest.get("adapter", {}).get("train_multimodal_projector")):
+            adapter = Path(args["adapter_output"])
+            _check_cache_slot(adapter)
             config = json.loads((files / "adapter_config.json").read_text())
             resolved, _ = resolve_config(base)
             if (resolved.revision != catalog.revision or resolved.repo != catalog.repo
@@ -123,12 +137,22 @@ def prepare_bundle(args: dict) -> dict:
                             tools, tools / "convert_lora_to_gguf.py", "--base", resolved.path,
                             "--outfile", dest / "adapter.gguf", files], managed=True)
             (dest / "base").write_text(base)
-            dest.rename(args["adapter_output"])
+            _check_cache_slot(adapter)
+            dest.rename(adapter)
             return {"base": base}
-        output = Path(args["output"])
-        _check_destination(output, "gguf", args["quant"])
-        return {"export": _write_export(files, manifest, "gguf", output, args["quant"],
-                                        tools=tools, quantizer_dir=Path(args["quantizer_dir"]))}
+        _check_cache_slot(output, merged=True)
+        dest = Path(tmp) / "result" if output.is_dir() else output
+        _write_export(files, manifest, "gguf", dest, args["quant"],
+                      tools=tools, quantizer_dir=Path(args["quantizer_dir"]))
+        if dest != output:
+            # Atomically add only the finished model, never following a directory
+            # symlink or replacing an entry created during conversion.
+            fd = os.open(output, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                os.link(dest / "model.gguf", "model.gguf", dst_dir_fd=fd)
+            finally:
+                os.close(fd)
+        return {"export": str(output)}
 
 
 def _check_destination(output, fmt, quant):
