@@ -60,6 +60,8 @@ _THOUSANDS_RE = re.compile(r"(?<![\d.])([1-9]\d{0,2}(?:,\d{3})+)(?!\d)")
 _MIXED_FRAC_RE = re.compile(r"(^|[\s(\[+\-*/=,])(\d+)\s*\\frac\{(\d+)\}\{(\d+)\}")
 # LaTeX takes a single digit as an unbraced argument, so \frac43 is 4/3.
 _FRAC_ARGS_RE = re.compile(r"\\frac\s*+(?:\{([^{}]*)\}|(\d))\s*+(?:\{([^{}]*)\}|(\d))")
+# Stripped before unwrapping, since 30\text{degrees} would otherwise become 30degrees.
+_WRAPPED_DEGREE_RE = re.compile(r"\\(?:text|textrm|mathrm|mbox)\s*+\{\s*+(?i:degrees?|deg)\s*+\}\s*+$")
 _DEGREE_RE = re.compile(r"\^\s*+(?:\{\s*+\\circ\s*+\}|\\circ\b)|°|(?i:\b(?:degrees?|deg)\s*+$)")
 _LEADING_ASSIGN_RE = re.compile(r"[A-Za-z](?:_\{?[A-Za-z0-9]++\}?)?\s*+=([^=]++)")
 _MATH_NUM_RE = re.compile(r"(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?")
@@ -264,6 +266,17 @@ def _unwrap_commands(text: str) -> str:
     return out
 
 
+def _brace_fractions(s: str) -> str:
+    """``\\frac43`` and ``\\frac{ 4 }3`` become ``\\frac{4}{3}``, also inside a braced argument."""
+
+    def braced(m: re.Match[str]) -> str:
+        num = m[1] if m[1] is not None else m[2]
+        den = m[3] if m[3] is not None else m[4]
+        return f"\\frac{{{_brace_fractions(num.strip())}}}{{{_brace_fractions(den.strip())}}}"
+
+    return _FRAC_ARGS_RE.sub(braced, s)
+
+
 def _normalize_math(raw: str) -> str:
     s = raw.strip()
     s = re.sub(r"^\*\*(.*)\*\*$", r"\1", s).strip()
@@ -272,6 +285,7 @@ def _normalize_math(raw: str) -> str:
     s = s.replace("$$", "").replace("\\$", "").replace("$", "")
     s = _SIZING_CMD_RE.sub("", s)
     s = re.sub(r"\\[,;:! ]", " ", s)
+    s = _WRAPPED_DEGREE_RE.sub("", s).strip() or s
     s = _unwrap_commands(s)
     s = s.strip().rstrip(".;").strip()
     for src, dst in (
@@ -287,7 +301,7 @@ def _normalize_math(raw: str) -> str:
         s = s.replace(src, dst)
     s = _DEGREE_RE.sub("", s).strip() or s  # a bare "degrees" is still an answer
     s = re.sub(r"\\(?:d|t|c)frac(?![A-Za-z])", r"\\frac", s)
-    s = _FRAC_ARGS_RE.sub(r"\\frac{\1\2}{\3\4}", s)
+    s = _brace_fractions(s)
     s = re.sub(r"\\(?:cdot|times)\b", "*", s)
     s = re.sub(r"\\div\b", "/", s)
     s = s.replace("\\%", "%")
