@@ -306,6 +306,48 @@ class GradientCheckpointingTests(TorchCase):
 class MemoryTests(TorchCase):
     """r6 GPU run: chunked CE, varlen packing, micro-batch sizing and OOM classification."""
 
+    def test_local_logit_budget(self) -> None:
+        import torch
+        from grad_trainer.backends import torch_common as tc
+
+        # No model allocation needed to check the device policies.
+        head = torch.nn.Linear(8, 248320, device="meta")
+        h = torch.zeros(1, 8)
+        self.assertEqual(tc._ce_rows(head, h, None), 256)
+        self.assertEqual(tc._ce_rows(head, h, 512), 512)
+        self.assertEqual(tc._ce_rows(head, head.weight, None), tc.CE_CHUNK_POSITIONS)
+        self.assertEqual(tc._ce_rows(torch.nn.Identity(), h, None), tc.CE_CHUNK_POSITIONS)
+
+    def test_frozen_projection_preserves_weighted_token_gradients(self) -> None:
+        import torch
+        import torch.nn.functional as F
+        from grad_trainer.backends import torch_common as tc
+
+        torch.manual_seed(7)
+        head = torch.nn.Linear(16, 59).requires_grad_(False)
+        h = torch.randn(13, 16, requires_grad=True)
+        labels = torch.randint(0, 59, (13,))
+        labels[1] = -100
+        scales = torch.randn(13)
+        self.assertTrue(tc._frozen_linear(head, h))
+        for cap, temperature in ((None, 1.0), (3.0, 0.7)):
+            logits = head(h)
+            if cap:
+                logits = (logits / cap).tanh() * cap
+            expected = F.cross_entropy(logits / temperature, labels, reduction="none")
+            losses, correct = tc.chunked_cross_entropy(
+                head, h, labels, chunk=4, softcap=cap, temperature=temperature,
+            )
+            torch.testing.assert_close(losses, expected)
+            torch.testing.assert_close(correct, logits.argmax(-1) == labels)
+            torch.testing.assert_close(
+                torch.autograd.grad(losses, h, scales)[0], torch.autograd.grad(expected, h, scales)[0],
+            )
+        with head.register_forward_hook(lambda module, inputs, result: result):
+            self.assertFalse(tc._frozen_linear(head, h))
+        head.bias.requires_grad_(True)
+        self.assertFalse(tc._frozen_linear(head, h))
+
     def test_chunked_cross_entropy_matches_full_logits_with_gradients(self) -> None:
         import torch
         import torch.nn.functional as F

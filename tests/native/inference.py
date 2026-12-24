@@ -109,6 +109,45 @@ def exercise_api(endpoint):
                 assert text.strip(), (path, stream, text)
 
 
+def measure(endpoint, pid, cold_seconds):
+    """Report warm service latency and worker RSS without timing gates on shared CI."""
+    body = {
+        "model": MODEL, "temperature": 0, "max_tokens": 64, "stream": True,
+        "stream_options": {"include_usage": True},
+        "messages": [{"role": "user", "content": "Write a detailed essay about the lifecycle of a star."}],
+    }
+    request = urllib.request.Request(
+        endpoint + "/v1/chat/completions", json.dumps(body).encode(), {"Content-Type": "application/json"},
+    )
+    start = time.monotonic()
+    first = last = None
+    tokens = 0
+    with HTTP.open(request, timeout=90) as response:
+        for line in response:
+            if not line.startswith(b"data:") or line[5:].strip() == b"[DONE]":
+                continue
+            event = json.loads(line[5:])
+            if event.get("usage"):
+                tokens = event["usage"]["completion_tokens"]
+            if event.get("choices") and event["choices"][0]["delta"].get("content"):
+                last = time.monotonic()
+                if first is None:
+                    first = last
+    assert first is not None and 0 < tokens <= 64
+    rss = int(subprocess.check_output(["ps", "-o", "rss=", "-p", str(pid)]))
+    report = {
+        "host": f"{platform.system()} {platform.machine()}", "model": MODEL,
+        "cold_infer_ms": round(cold_seconds * 1000), "warm_first_text_ms": round((first - start) * 1000),
+        "completion_tokens": tokens, "worker_rss_mib": round(rss / 1024),
+        "decode_tokens_per_sec": round((tokens - 1) / (last - first), 2) if last > first else None,
+    }
+    print(json.dumps(report), flush=True)
+    if summary := os.getenv("GITHUB_STEP_SUMMARY"):
+        with open(summary, "a") as out:
+            print("### Local inference sample (Q4, 2048 context)", "", "```json",
+                  json.dumps(report, indent=2), "```", sep="\n", file=out)
+
+
 def run(home, binary):
     env = {
         "HOME": str(home), "PATH": os.environ["PATH"], "DO_NOT_TRACK": "1",
@@ -128,7 +167,9 @@ def run(home, binary):
     try:
         assert grad("models", "pull", MODEL, *OPTIONS)["quantization"] == "q4"
         assert grad("ps") == []
+        start = time.monotonic()
         answer = grad("infer", MODEL, "--local", *OPTIONS, "--max-tokens", "32", prompt=PROMPT)
+        cold_seconds = time.monotonic() - start
         assert answer["target"] == "local" and answer["model"] == MODEL
         assert answer["text"].strip() and 0 < answer["usage"]["completion_tokens"] <= 32
         worker, = grad("ps")
@@ -148,6 +189,7 @@ def run(home, binary):
         assert server["detached"] and server["endpoint"] == endpoint
         serving, = grad("ps")
         assert serving["pid"] == worker["pid"] and serving["endpoint"] == endpoint + "/v1"
+        measure(endpoint, worker["pid"], cold_seconds)
         exercise_api(endpoint)
         removal = subprocess.run(
             [binary, "--json", "models", "remove", MODEL, "--yes"],

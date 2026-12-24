@@ -860,6 +860,18 @@ def collate_packed(
 
 
 CE_CHUNK_POSITIONS = 1024
+# Cross entropy keeps several vocabulary-sized fp32 buffers alive at once.
+_LOCAL_LOGIT_BYTES = 256 * 1024**2
+
+
+def _ce_rows(head: Any, h: torch.Tensor, chunk: int | None) -> int:
+    if chunk is not None:
+        return chunk
+    vocab = getattr(head, "out_features", None)
+    if h.device.type not in ("cpu", "mps") or not vocab:
+        return CE_CHUNK_POSITIONS
+    rows = _LOCAL_LOGIT_BYTES // (4 * vocab)
+    return min(CE_CHUNK_POSITIONS, max(1, rows // 16 * 16))
 
 
 def logit_softcap(lm: Any) -> float | None:
@@ -908,11 +920,51 @@ def _chunk_cross_entropy_with_entropy(
     return F.cross_entropy(logits, targets, reduction="none"), logits.argmax(-1) == targets, _logits_entropy(logits)
 
 
+class _FrozenLinearLoss(torch.autograd.Function):
+    """First-order VJP for a frozen output projection with independent token rows.
+
+    Each loss depends only on the matching hidden row. Compute that derivative
+    while the logits are live, then save just [tokens, hidden] for backward.
+    """
+
+    @staticmethod
+    def forward(
+        ctx: Any, h: torch.Tensor, head: Any, targets: torch.Tensor, softcap: float | None, temperature: float,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        with torch.enable_grad():
+            part = h.detach().requires_grad_()
+            loss, right = _chunk_cross_entropy(head, part, targets, softcap, temperature)
+            (grad,) = torch.autograd.grad(loss.sum(), part)
+        ctx.save_for_backward(grad)
+        return loss.detach(), right
+
+    @staticmethod
+    @torch.autograd.function.once_differentiable
+    def backward(ctx: Any, scale: torch.Tensor, _right: Any) -> tuple[Any, ...]:
+        (grad,) = ctx.saved_tensors
+        return grad * scale.unsqueeze(-1), None, None, None, None
+
+
+def _frozen_linear(head: Any, h: torch.Tensor) -> bool:
+    # Wrappers or hooks may mix rows or carry their own trainable parameters.
+    return (
+        h.device.type in ("cpu", "mps")
+        and h.dtype == torch.float32
+        and type(head) is torch.nn.Linear
+        and not any(p.requires_grad for p in head.parameters())
+        and "forward" not in vars(head)
+        and not head._forward_hooks
+        and not head._forward_pre_hooks
+        and not head._backward_hooks
+        and not head._backward_pre_hooks
+    )
+
+
 def chunked_cross_entropy(
     lm_head: Any,
     h: torch.Tensor,
     targets: torch.Tensor,
-    chunk: int = CE_CHUNK_POSITIONS,
+    chunk: int | None = None,
     softcap: float | None = None,
     temperature: float = 1.0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -920,14 +972,18 @@ def chunked_cross_entropy(
     then divided by ``temperature``: the distribution ``sample`` draws from at that temperature)
     and whether the argmax is right, ``chunk`` rows at a time.
 
-    Full-vocabulary fp32 logits exist for one chunk at a time: under autograd each chunk is
-    checkpointed, so the backward pass recomputes its logits instead of keeping them.
+    Bound vocabulary buffers by chunk. Local frozen linear projections save only the
+    per-row hidden gradient. Other training heads checkpoint and recompute logits.
     """
+    chunk = _ce_rows(lm_head, h, chunk)
+    frozen = torch.is_grad_enabled() and h.requires_grad and _frozen_linear(lm_head, h)
     losses: list[torch.Tensor] = []
     correct: list[torch.Tensor] = []
     for start in range(0, h.shape[0], chunk):
         part, want = h[start : start + chunk], targets[start : start + chunk]
-        if torch.is_grad_enabled() and part.requires_grad:
+        if frozen:
+            loss, right = _FrozenLinearLoss.apply(part, lm_head, want, softcap, temperature)
+        elif torch.is_grad_enabled() and part.requires_grad:
             loss, right = torch.utils.checkpoint.checkpoint(
                 _chunk_cross_entropy, lm_head, part, want, softcap, temperature, use_reentrant=False
             )
@@ -944,12 +1000,13 @@ def chunked_cross_entropy_with_entropy(
     lm_head: Any,
     h: torch.Tensor,
     targets: torch.Tensor,
-    chunk: int = CE_CHUNK_POSITIONS,
+    chunk: int | None = None,
     softcap: float | None = None,
     temperature: float = 1.0,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Like :func:`chunked_cross_entropy`, also returning exact per-token Shannon entropy
     ``-sum(p * log p)`` over the chunked logits without holding full-sequence logits in memory."""
+    chunk = _ce_rows(lm_head, h, chunk)
     losses: list[torch.Tensor] = []
     correct: list[torch.Tensor] = []
     entropies: list[torch.Tensor] = []

@@ -3,6 +3,26 @@ use super::*;
 use std::{collections::BTreeSet, io::Write};
 use tokio::process::{Child, Command};
 
+// The managed Linux x64 build runs on CPU. On wide hosts decoding is
+// bandwidth bound well before prefill. Keep weights file-backed instead
+// of retaining a second packed copy. Leave custom/GPU engines alone.
+#[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
+fn cpu_args(managed: bool, threads: usize, avx512: bool) -> &'static [&'static str] {
+    if managed && threads >= 16 && avx512 {
+        &["--threads", "8", "--threads-batch", "12", "--no-repack"]
+    } else {
+        &[]
+    }
+}
+
+#[test]
+fn cpu_tuning_is_scoped_to_wide_managed_workers() {
+    assert!(cpu_args(false, 16, true).is_empty());
+    assert!(cpu_args(true, 8, true).is_empty());
+    assert!(cpu_args(true, 16, false).is_empty());
+    assert!(cpu_args(true, 16, true).contains(&"--no-repack"));
+}
+
 #[derive(PartialEq, Eq)]
 pub(super) struct Revision {
     device: u64,
@@ -189,6 +209,12 @@ impl Worker {
         let client = client_at(&path)?;
         let mut cmd = Command::new(binary);
         cmd.envs(&worker_env);
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        cmd.args(cpu_args(
+            assets::managed_binary().is_ok_and(|path| path == *binary),
+            std::thread::available_parallelism().map_or(1, usize::from),
+            std::is_x86_feature_detected!("avx512f"),
+        ));
         let library_var = if cfg!(target_os = "macos") {
             "DYLD_LIBRARY_PATH"
         } else {

@@ -7,6 +7,9 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
+- Reduce peak CPU and Apple Silicon training memory for large vocabularies.
+- Speed up local generation and reduce worker memory on high-core-count AVX-512 Linux machines.
+
 ## [0.9.1] - 2026-12-23
 
 - Pin training snapshots and harden local workspace and inference recovery ([#305](https://github.com/Gradiated/grad/pull/305))
