@@ -385,9 +385,12 @@ impl Manager {
         let Some(w) = self.workers.get_mut(&spec.model) else {
             return Ok(false);
         };
-        // The worker may have died while this load waited for the port.
-        // Leave the registration intact for recovery on the next request.
+        // A worker can exit while this load waits for startup. Only an
+        // idle registration can be replaced without losing owners or waiters.
         if w.exited() {
+            if w.idle() {
+                return Ok(false);
+            }
             return Err(err("Model exited during loading. Retry the request."));
         }
         if w.matches(spec, revision) {

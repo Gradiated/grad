@@ -732,6 +732,79 @@ fn occupied_port_preserves_the_idle_worker_before_reload() {
 
 #[cfg(unix)]
 #[test]
+fn queued_serve_replaces_an_idle_worker_that_exits_during_startup() {
+    use std::{
+        fs, thread,
+        time::{Duration, Instant},
+    };
+    let home = TempDir::new().unwrap();
+    let worker = fake_worker(&home);
+    let _stop = StopWorkers(&home);
+    let model = home.path().join("idle.gguf");
+    let slow = home.path().join("slow.gguf");
+    for path in [&model, &slow] {
+        fs::write(path, "fixture").unwrap();
+    }
+    let mut warm = grad(&home);
+    warm.env("GRAD_LLAMA_SERVER", &worker)
+        .arg("infer")
+        .arg(&model);
+    assert_eq!(
+        result(&mut warm, &["prompt", "--local", "--offline"])["ok"],
+        true
+    );
+    let original = result(&mut grad(&home), &["ps"])["data"][0]["pid"]
+        .as_u64()
+        .unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+        .to_string();
+    let serve = |path: &std::path::Path| {
+        grad(&home)
+            .env("GRAD_LLAMA_SERVER", &worker)
+            .arg("serve")
+            .arg(path)
+            .args([
+                "--detach",
+                "--offline",
+                "--context",
+                "4096",
+                "--port",
+                &port,
+            ])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap()
+    };
+    let mut cold = serve(&slow);
+    let gate = slow.with_extension("waiting");
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while !gate.exists() {
+        assert!(Instant::now() < deadline, "cold start never began");
+        thread::sleep(Duration::from_millis(20));
+    }
+    let mut queued = serve(&model);
+    // Keep the cold start gated while the reload queues for the same port.
+    thread::sleep(Duration::from_millis(150));
+    kill_worker(original);
+    fs::remove_file(gate).unwrap();
+    assert!(cold.wait().unwrap().success());
+    assert!(queued.wait().unwrap().success());
+    let rows = result(&mut grad(&home), &["ps"]);
+    let reloaded = &rows["data"][0];
+    assert_eq!(
+        reloaded["model"],
+        model.canonicalize().unwrap().to_str().unwrap()
+    );
+    assert_eq!(reloaded["context"], 4096);
+    assert_ne!(reloaded["pid"].as_u64().unwrap(), original);
+}
+
+#[cfg(unix)]
+#[test]
 fn replacing_a_gguf_refreshes_idle_workers_but_preserves_served_models() {
     use std::fs;
     let home = TempDir::new().unwrap();
