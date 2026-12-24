@@ -26,6 +26,8 @@ impl<'a> Route<'a> {
             Target::Local => Ok(Self::Local(model, opts)),
             Target::Cloud
                 if matches!(model, ModelRef::Catalog(_))
+                    && opts.engine.is_none()
+                    && opts.device.is_none()
                     && !opts.offline
                     && opts.context.is_none()
                     && opts.quantization.is_none()

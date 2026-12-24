@@ -38,6 +38,12 @@ class LocalRunTest(unittest.TestCase):
     def resume(self):
         return LocalRun.create(self.root / "next", self.plan, self.records, str(self.run.directory))
 
+    def test_resume_rejects_different_training_engine(self):
+        self.save(self.run, 1)
+        self.plan["engine"] = "mlx"
+        with self.assertRaisesRegex(ValueError, "original training engine"):
+            self.resume()
+
     def test_lockless_run_without_a_checkpoint_explains_why(self):
         from grad_trainer.local_state import run_lock
 

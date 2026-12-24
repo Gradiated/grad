@@ -112,14 +112,9 @@ pub(super) async fn generate(handle: Arc<Handle>, path: &str, input: Value) -> R
     };
     let stream = body["stream"] == true;
     let slot = handle.slot.clone().acquire_owned().await.unwrap();
-    let Ok(mut res) = handle
-        .client
-        .post("http://localhost/v1/chat/completions")
-        .json(&body)
-        .send()
-        .await
-    else {
-        return error(path, 502, "Model worker unavailable");
+    let mut res = match handle.client.chat(body).await {
+        Ok(response) => response,
+        Err((code, message)) => return error(path, code, message),
     };
     if !res.status().is_success() {
         return error(
@@ -201,4 +196,39 @@ fn template_combines_agent_instructions_and_preserves_tool_results() {
     assert_eq!(req["messages"][1]["content"], "question");
     assert_eq!(req["messages"][2]["tool_call_id"], "call_1");
     assert!(request(Wire::OpenAiResponses, json!({"store":true})).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn mlx_accepts_plain_text_from_all_frontends() {
+    for (wire, input) in [
+        (
+            Wire::OpenAiChat,
+            json!({"messages":[{"role":"user","content":"Hi"}]}),
+        ),
+        (
+            Wire::AnthropicMessages,
+            json!({"messages":[{"role":"user","content":"Hi"}],"max_tokens":24}),
+        ),
+        (
+            Wire::OpenAiResponses,
+            json!({"input":"Hi", "max_output_tokens":24}),
+        ),
+    ] {
+        for stream in [true, false] {
+            let mut input = input.clone();
+            input["model"] = json!("test");
+            input["stream"] = json!(stream);
+            let mut normalized = request(wire, input).unwrap();
+            assert!(
+                transport::prepare_mlx(&mut normalized).is_ok(),
+                "{normalized}"
+            );
+            if wire != Wire::OpenAiChat {
+                assert_eq!(normalized["max_tokens"], 24);
+            }
+            normalized["tools"] = json!([{"type":"function"}]);
+            assert!(transport::prepare_mlx(&mut normalized).is_err());
+        }
+    }
 }

@@ -1,13 +1,22 @@
 //! Only the per-user manager owns worker processes. Control routes never bind TCP.
 pub mod assets;
 mod bundle;
+mod calibration;
+#[cfg(unix)]
+pub use calibration::optimize;
+mod engine;
+pub use engine::{Execution, HARDWARE};
 pub mod history;
+#[cfg(unix)]
+mod launch;
 #[cfg(unix)]
 mod manager;
 mod memory;
 mod model;
 mod plan;
 mod protocol;
+#[cfg(unix)]
+mod transport;
 
 use model::lookup_id;
 pub use model::ModelRef;
@@ -29,6 +38,8 @@ use std::{
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Spec {
+    #[serde(default)]
+    pub execution: Execution,
     pub binary: PathBuf,
     // A launch preference only. Older clients omit it and start untuned workers.
     #[serde(default)]
@@ -140,12 +151,7 @@ async fn start() -> CliResult {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    cmd.env_clear();
-    for k in ["PATH", "HOME", "XDG_DATA_HOME", "TMPDIR"] {
-        if let Some(v) = std::env::var_os(k) {
-            cmd.env(k, v);
-        }
-    }
+    launch::isolate(&mut cmd);
     let mut child = cmd.spawn()?;
     for _ in 0..100 {
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -163,6 +169,7 @@ async fn start() -> CliResult {
 #[serde(tag = "op", rename_all = "snake_case")]
 enum Control {
     Plan,
+    #[serde(alias = "load_planned")]
     Load {
         worker_env: std::collections::BTreeMap<String, String>,
         spec: Spec,
@@ -180,7 +187,13 @@ enum Control {
 }
 async fn control(op: Control) -> CliResult<Value> {
     let http = client()?;
-    let send = || http.post(format!("{BASE}/control")).json(&op).send();
+    // Older managers ignore unknown spec fields. Fail closed instead of
+    // starting an MLX executable with llama-server arguments.
+    let mut payload = serde_json::to_value(&op).map_err(err)?;
+    if matches!(&op, Control::Load{spec,..} if spec.execution!=Execution::LlamaCpp) {
+        payload["op"] = json!("load_planned");
+    }
+    let send = || http.post(format!("{BASE}/control")).json(&payload).send();
     // An idle manager may exit between the socket probe and the first request.
     // Retry transport failures only, never a response from the manager or a generation.
     let response = match send().await {
@@ -199,6 +212,9 @@ async fn control(op: Control) -> CliResult<Value> {
         }
         Err(e) => return Err(err(e)),
     };
+    if response.status() == 422 && payload["op"] == "load_planned" {
+        return Err(err("A previous Grad manager is active. Stop its models and let the manager exit, then retry."));
+    }
     let v: Value = response.json().await.map_err(err)?;
     if let Some(error) = v["error"].as_str() {
         return Err(err(error));
@@ -283,9 +299,11 @@ pub async fn status(ctx: &Ctx, stop: Option<String>, all: bool) -> CliResult {
         }
         for r in rows {
             ctx.out.line(format!(
-                "{}  {}  context {}  pid {}  {}",
+                "{}  {}  {} ({})  context {}  pid {}  {}",
                 r["model"].as_str().unwrap_or_default(),
                 r["quantization"].as_str().unwrap_or_default(),
+                r["engine"].as_str().unwrap_or("llama-cpp"),
+                r["device"].as_str().unwrap_or("auto"),
                 r["context"],
                 r["pid"],
                 r["endpoint"].as_str().unwrap_or("private")

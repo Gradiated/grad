@@ -32,7 +32,7 @@ fn main() -> io::Result<()> {
     archive.mode(tar::HeaderMode::Deterministic);
     println!("cargo:rerun-if-changed=grad_trainer");
     append(&mut archive, Path::new("grad_trainer"))?;
-    for lock in ["cpu", "gpu", "mps", "rocm", "nf4"] {
+    for lock in ["cpu", "gpu", "mps", "rocm", "nf4", "mlx"] {
         let file = format!("requirements-{lock}.lock");
         println!("cargo:rerun-if-changed={file}");
         append(&mut archive, Path::new(&file))?;

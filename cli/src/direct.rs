@@ -58,6 +58,11 @@ async fn prepare(ctx: &Ctx, args: &mut Value, dir: &Path) -> CliResult<Runtime> 
     };
     args["resolved"] = grad_core::plan_with_rule(&request, &records, 1, saved_rule.as_deref())
         .map_err(|e| CliError::usage(e.to_string()))?;
+    if args["engine"] == "mlx" && records.iter().any(grad_core::record_has_images) {
+        return Err(CliError::usage(
+            "MLX SFT supports text only. Use the default training engine for media.",
+        ));
+    }
     if let Some(name) = args["project"].as_str().map(str::to_owned) {
         args["resolved"]["project"] = name.into();
     }
@@ -69,7 +74,9 @@ async fn prepare(ctx: &Ctx, args: &mut Value, dir: &Path) -> CliResult<Runtime> 
         args["records_path"] = json!(path);
         args["watch_cli"] = json!(true);
     }
-    Ok(if args["plan"] != true {
+    Ok(if args["engine"] == "mlx" && args["plan"] != true {
+        Runtime::Mlx
+    } else if args["plan"] != true {
         Runtime::Standard
     } else if remote {
         // Fetch already installed the runtime. Check the real accelerator.

@@ -35,6 +35,7 @@ pub enum Runtime {
     Probe,
     Standard,
     Nf4,
+    Mlx,
 }
 
 fn isolate(cmd: &mut Command) -> &mut Command {
@@ -147,6 +148,12 @@ impl Backend {
             Self::Auto if os == "linux" && Path::new("/dev/kfd").exists() => "rocm",
             Self::Auto => "cpu",
         };
+        if runtime == Runtime::Mlx && apple && !matches!(self, Self::Mps | Self::Auto) {
+            return Err("MLX training requires --device mps or auto. Check GRAD_TRAINER_DEVICE.");
+        }
+        if runtime == Runtime::Mlx && !apple {
+            return Err("Managed MLX training requires Apple Silicon and macOS 15 or newer.");
+        }
         if runtime == Runtime::Nf4 && lock != "gpu" {
             return Err("QLoRA needs a CUDA GPU. Use --device cuda or omit --qlora.");
         }
@@ -227,6 +234,10 @@ pub fn command_with_offline(
         if !metal_preview && !cpu_probe {
             uv.arg("--with-requirements")
                 .arg(trainer.join(format!("requirements-{lock}.lock")));
+        }
+        if runtime == Runtime::Mlx {
+            uv.arg("--with-requirements")
+                .arg(trainer.join("requirements-mlx.lock"));
         }
         if runtime == Runtime::Nf4 {
             uv.arg("--with-requirements")
@@ -317,6 +328,13 @@ mod tests {
         assert_eq!(mac(Backend::Cpu, Runtime::Standard), "mps");
         assert_eq!(mac(Backend::Mps, Runtime::Preview), "mps");
         assert_eq!(mac(Backend::Auto, Runtime::Standard), "mps");
+        assert_eq!(mac(Backend::Auto, Runtime::Mlx), "mps");
+        assert!(Backend::Cpu
+            .managed_lock("macos", "aarch64", Runtime::Mlx)
+            .is_err());
+        assert!(Backend::Auto
+            .managed_lock("linux", "aarch64", Runtime::Mlx)
+            .is_err());
         assert!(Backend::Mps
             .managed_lock("linux", "aarch64", Runtime::Preview)
             .is_err());
@@ -336,7 +354,7 @@ mod tests {
             .join("grad_trainer/dev_models/qwen3_chat_template.jinja")
             .is_file());
         assert!(!root.join("grad_trainer/__pycache__").exists());
-        for lock in ["cpu", "gpu", "mps", "rocm", "nf4"] {
+        for lock in ["cpu", "gpu", "mps", "rocm", "nf4", "mlx"] {
             assert!(root.join(format!("requirements-{lock}.lock")).is_file());
         }
     }

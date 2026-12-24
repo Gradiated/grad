@@ -112,6 +112,12 @@ fn rejected_inputs_do_not_start_runtime() {
         vec!["infer", model, "hi", "--temperature", "nan"],
         vec!["infer", model, "hi", "--local", "--cloud"],
         vec!["infer", model, "hi", "--cloud", "--offline"],
+        vec!["infer", model, "hi", "--cloud", "--engine", "mlx"],
+        vec!["infer", model, "hi", "--cloud", "--device", "cpu"],
+        vec![
+            "infer", model, "hi", "--local", "--engine", "mlx", "--device", "cpu",
+        ],
+        vec!["optimize", model, "--context", "42"],
         vec!["infer", model, "hi", "--cloud"],
         vec!["models", "pull", model, "--max-download-gb", "-1"],
         vec![
@@ -494,8 +500,21 @@ fn explicit_override_of_cached_engine_shares_served_worker_and_retunes_idle_work
             .as_u64()
             .unwrap()
     };
+    let reservation =
+        std::fs::File::create(dir.parent().unwrap().join("performance.lock")).unwrap();
+    reservation.try_lock().unwrap();
+    let blocked = result(&mut grad(&home), &serve);
+    assert!(
+        blocked["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Calibration"),
+        "{blocked}"
+    );
+    reservation.unlock().unwrap();
     assert_eq!(result(&mut grad(&home), &serve)["ok"], true);
     assert!(args().contains("--ctx-checkpoints"));
+    assert!(reservation.try_lock().is_err());
     let original = pid();
     let attached = custom();
     assert_eq!(attached["ok"], true, "{attached}");
@@ -1415,4 +1434,56 @@ async fn dead_worker_uses_new_weights_only_on_explicit_load() {
     std::fs::remove_file(failures).unwrap();
     assert_eq!(generate().await.unwrap().status(), 200);
     serve();
+}
+
+#[test]
+#[cfg(unix)]
+fn prune_removes_only_unreferenced_unlocked_mlx_snapshots() {
+    use sha2::{Digest, Sha256};
+    use std::fs;
+    use std::os::unix::fs::DirBuilderExt;
+
+    let home = TempDir::new().unwrap();
+    let cache = home
+        .path()
+        .join(".local/share/gradiated/local/inference-v2/mlx");
+    let catalog: Value = serde_json::from_str(include_str!("../src/native/mlx.json")).unwrap();
+    let files = catalog["qwen/qwen3.5-0.8b"]["q4"].as_object().unwrap();
+    let mut sha = Sha256::new();
+    let sorted: std::collections::BTreeMap<_, _> = files.iter().collect();
+    for file in sorted.values() {
+        sha.update(file["sha256"].as_str().unwrap().as_bytes());
+    }
+    let current = cache.join(hex::encode(sha.finalize()));
+    let old = cache.join("a".repeat(64));
+    let unrelated = cache.join("my-files");
+    let copied = cache.join("b".repeat(64));
+    let uppercase = cache.join("C".repeat(64));
+    for dir in [&current, &old, &unrelated, &copied, &uppercase] {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+            .unwrap();
+    }
+    for dir in [&current, &old, &uppercase] {
+        fs::File::create(dir.with_extension("lock")).unwrap();
+    }
+    let partial = current.join("model.partial");
+    fs::write(&partial, "resume me").unwrap();
+    let prune = ["models", "prune", "--yes"];
+    assert_eq!(result(&mut grad(&home), &prune[..2])["ok"], true);
+    let lock = fs::File::open(&old).unwrap();
+    lock.try_lock_shared().unwrap();
+    assert_eq!(result(&mut grad(&home), &prune)["ok"], false);
+    assert!(old.exists());
+    drop(lock);
+    assert_eq!(result(&mut grad(&home), &prune)["ok"], true);
+    assert!(!old.exists());
+    assert!(partial.exists() && unrelated.exists() && copied.exists() && uppercase.exists());
+    fs::remove_file(current.with_extension("lock")).unwrap();
+    let remove = ["models", "remove", "qwen/qwen3.5-0.8b", "--yes"];
+    assert_eq!(result(&mut grad(&home), &remove)["ok"], true);
+    assert!(!current.exists());
+    assert!(unrelated.exists() && copied.exists() && uppercase.exists());
 }

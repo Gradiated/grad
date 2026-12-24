@@ -7,6 +7,9 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
+- Tune local inference with `grad optimize` and inspect the selected engine with `grad ps`.
+- Try experimental MLX text inference and LoRA training on Apple Silicon.
+
 - Limit local chat memory growth by keeping eight recent inference checkpoints. Revisiting older turns may take longer.
 - Reduce peak CPU and Apple Silicon training memory for large vocabularies.
 - Speed up local generation and reduce worker memory on 16-vCPU AVX-512 Linux machines without SMT.

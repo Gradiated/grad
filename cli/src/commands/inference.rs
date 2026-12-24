@@ -66,7 +66,11 @@ pub async fn models(ctx: &Ctx, action: ModelsCmd) -> CliResult {
         }
         ModelsCmd::Recommend {} => local::recommend(ctx).await?,
         ModelsCmd::Remove { model, yes } => {
-            local::cleanup(ctx, Some(canonical(&model)?), yes).await?
+            let mut report = local::cleanup(ctx, Some(canonical(&model)?), yes).await?;
+            report
+                .summary
+                .push_str(". Run grad models prune to preview obsolete revisions.");
+            report
         }
         ModelsCmd::Prune { yes } => local::cleanup(ctx, None, yes).await?,
     };
@@ -78,6 +82,16 @@ fn model_ref(raw: &str) -> CliResult<ModelRef> {
         Some(file) => Ok(file),
         None => Ok(ModelRef::Catalog(canonical(raw)?)),
     }
+}
+
+#[cfg(unix)]
+pub async fn optimize(
+    ctx: &Ctx,
+    id: &str,
+    quant: Option<crate::cli::Quantization>,
+    context: Option<u32>,
+) -> CliResult {
+    crate::native::optimize(ctx, canonical(id)?, quant, context).await
 }
 
 pub async fn infer(ctx: &Ctx, args: InferArgs) -> CliResult {

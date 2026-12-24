@@ -21,16 +21,8 @@ from ..config import OptimizerSpec, TrainSpec
 from ..devices import active_accelerator
 from ..errors import RecipeConfigError
 from ..models import ResolvedModel
-
-DEFAULT_LORA_TARGETS = (
-    "q_proj",
-    "k_proj",
-    "v_proj",
-    "o_proj",
-    "gate_proj",
-    "up_proj",
-    "down_proj",
-)
+from .lora import DEFAULT_LORA_TARGETS as DEFAULT_LORA_TARGETS, lora_settings as lora_settings
+from .text import load_tokenizer as load_tokenizer
 
 # Multimodal-to-language projector/merger submodule path segments (Qwen3.5 visual.merger,
 # Gemma 4 embed_vision/embed_audio, LLaVA/standard multi_modal_projector/mm_projector).
@@ -83,15 +75,6 @@ def library_versions() -> dict[str, str]:
     import transformers
 
     return {"torch": torch.__version__, "transformers": transformers.__version__, "peft": peft.__version__}
-
-
-def load_tokenizer(resolved: ResolvedModel) -> Any:
-    from transformers import AutoTokenizer
-
-    tok = AutoTokenizer.from_pretrained(str(resolved.path), trust_remote_code=False)
-    if tok.pad_token_id is None:
-        tok.pad_token = tok.eos_token
-    return tok
 
 
 def load_causal_lm(
@@ -330,23 +313,6 @@ def text_max_len(config: Any, max_seq_len: int | None = None, cap: int | None = 
 
 def model_max_len(model: Any, spec: TrainSpec, cap: int | None = None) -> int:
     return text_max_len(model.config, spec.max_seq_len, cap=cap)
-
-
-def lora_settings(adapter: dict[str, Any]) -> dict[str, Any]:
-    kind = adapter.get("kind", "lora")
-    if kind != "lora":
-        raise RecipeConfigError(f"This recipe trains LoRA adapters; adapter kind '{kind}' is not supported.")
-    rank = int(adapter.get("rank", 32))
-    alpha = int(adapter.get("alpha", 32))
-    if rank < 1 or alpha < 1:
-        raise RecipeConfigError("LoRA rank and alpha must be positive.")
-    targets = adapter.get("target_modules") or list(DEFAULT_LORA_TARGETS)
-    return {
-        "rank": rank,
-        "alpha": alpha,
-        "target_modules": sorted(str(t) for t in targets),
-        "train_multimodal_projector": bool(adapter.get("train_multimodal_projector", False)),
-    }
 
 
 def _is_linear_or_lora(mod: torch.nn.Module) -> bool:

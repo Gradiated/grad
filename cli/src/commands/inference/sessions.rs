@@ -16,7 +16,11 @@ pub async fn serve(
     let raw = path
         .to_str()
         .ok_or_else(|| CliError::usage("Model paths must be UTF-8"))?;
-    let native_options = detach || download.context.is_some() || download.quantization.is_some();
+    let native_options = detach
+        || download.engine.is_some()
+        || download.device.is_some()
+        || download.context.is_some()
+        || download.quantization.is_some();
     if raw.ends_with(".tar.gz") && !(raw.ends_with(".grad.tar.gz") && native_options) {
         if native_options || download.max_download_gb.is_some() {
             return Err(CliError::usage(
@@ -42,11 +46,12 @@ pub async fn serve(
     }
     let source = model_ref(raw)?;
     let model = source.id();
-    let spec = native::prepare(ctx, &source, &download, Usage::Text).await?;
+    let spec = native::prepare(ctx, &source, &download, Usage::Serve).await?;
     let access = native::Access::Serve {
         port,
         owner: (!detach).then(std::process::id),
     };
+    let execution = spec.execution;
     let quant = spec.quant.clone();
     let context = spec.context;
     let serve = async {
@@ -55,7 +60,7 @@ pub async fn serve(
             .line(format!("Serving {model} ({quant}) on {endpoint}/v1"));
         ctx.out.done(&json!({
             "model":model, "endpoint":endpoint, "detached":detach,
-            "quantization":quant, "context":context
+            "engine":execution.engine(),"device":execution.device(),"quantization":quant, "context":context
         }))?;
         if !detach {
             loop {

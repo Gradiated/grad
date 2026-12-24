@@ -1,9 +1,38 @@
 //! Byte budgets used by both planning and final worker admission.
 use super::{err, CliResult};
-pub fn estimate(bytes: u64, context: u32) -> u64 {
-    bytes.saturating_add(512 * 1024 * 1024 + u64::from(context) * 65536)
+pub(super) const CHECKPOINTS: u64 = 8;
+
+// Qwen3.5 stores K and V in two-byte elements on full attention layers.
+// Budget fp32 recurrent state for the active sequence and eight checkpoints.
+// Keep the original generic estimate for user-provided files.
+pub fn estimate(id: &str, bytes: u64, context: u32) -> u64 {
+    // (transformer blocks, KV heads, recurrent value heads)
+    let layout: Option<(u64, u64, u64)> = match id {
+        "qwen/qwen3.5-0.8b" | "qwen/qwen3.5-2b" => Some((24, 2, 16)),
+        "qwen/qwen3.5-4b" | "qwen/qwen3.5-9b" => Some((32, 4, 32)),
+        "qwen/qwen3.8-27b" => Some((64, 4, 48)),
+        _ => None,
+    };
+    let (per_token, recurrent) = layout.map_or((65536, 0), |(blocks, kv, heads)| {
+        let attention = blocks / 4;
+        let kv_bytes = attention * kv * 256 * 2 * 2;
+        let state_bytes = (blocks - attention) * heads * 128 * 128 * 4;
+        (kv_bytes, state_bytes * (1 + CHECKPOINTS))
+    });
+    bytes.saturating_add(512 * 1024 * 1024 + recurrent + u64::from(context) * per_token)
 }
 
+#[test]
+fn context_cost_uses_only_attention_layers() {
+    for (id, per_token) in [
+        ("qwen/qwen3.5-0.8b", 12288),
+        ("qwen/qwen3.5-4b", 32768),
+        ("file", 65536),
+    ] {
+        assert_eq!(estimate(id, 0, 8193) - estimate(id, 0, 8192), per_token);
+    }
+    assert_eq!(estimate("file", u64::MAX, u32::MAX), u64::MAX);
+}
 pub fn fits(required: u64, available: u64) -> bool {
     available == 0 || required <= available.saturating_mul(9) / 10
 }

@@ -31,12 +31,13 @@ impl Pending {
     fn new(spec: &Spec, revision: &Revision, serving: bool) -> Arc<Self> {
         Arc::new(Self {
             id: spec.model.clone(),
-            reserved: revision.reservation(spec.context),
+            reserved: revision.reservation(spec),
             serving,
             settings: plan::Settings {
+                execution: spec.execution,
                 context: spec.context,
                 quant: spec.quant.clone(),
-                estimated_bytes: memory::estimate(revision.bytes, spec.context),
+                estimated_bytes: memory::estimate(&spec.model, revision.bytes, spec.context),
                 in_use: true,
             },
         })
@@ -104,7 +105,7 @@ impl Manager {
                     .filter(|_| w.public())
                     .map(|(port, _)| format!("http://127.0.0.1:{port}/v1"));
                 json!({
-                    "model":w.spec.model, "quantization":w.spec.quant, "context":w.spec.context,
+                    "engine":w.spec.execution.engine(),"device":w.spec.execution.device(),"profile":w.spec.execution,"model":w.spec.model, "quantization":w.spec.quant, "context":w.spec.context,
                     "pid":w.pid(), "endpoint":endpoint, "busy":w.busy(),
                     "pending_loads":w.pending_loads()
                 })
@@ -173,7 +174,7 @@ impl Manager {
                     ..
                 }
             );
-        let revision = match Revision::read(&spec.path) {
+        let revision = match Revision::read(spec) {
             Ok(revision) => revision,
             Err(error) if matches!(request, Recovery::Load { .. }) => return Err(error),
             Err(_) => {
@@ -205,6 +206,7 @@ impl Manager {
         {
             return Err(err("A concurrent model restart failed. Retry the request."));
         }
+        let reservation = calibration::reserve_worker()?;
         let (spec, env) = (spec.clone(), env.clone());
         let pending = Pending::new(&spec, &revision, serving);
         // Memory pressure can clear before the next request. Keep the endpoint
@@ -214,7 +216,7 @@ impl Manager {
         drop(m);
         let result = tokio::select! {
             _ = lifetime.changed() => return Err(stopped()),
-            result = Worker::spawn(spec, revision, env) => result,
+            result = Worker::spawn(spec, revision, env, Some(reservation)) => result,
         };
         let mut m = state.lock().await;
         drop(lifetime);
@@ -251,7 +253,7 @@ impl Manager {
                 // Both current and older clients may send a symlinked cache path.
                 spec.binary = spec.binary.canonicalize().map_err(|e| {
                     err(format!(
-                        "Cannot resolve llama-server at {}: {e}",
+                        "Cannot resolve model worker at {}: {e}",
                         spec.binary.display()
                     ))
                 })?;
@@ -326,7 +328,7 @@ impl Manager {
             && m.pending.upgrade().is_some_and(|p| p.serving);
         if !waiting_for_port
             && m.workers.contains_key(&id)
-            && m.reusable(&spec, &Revision::read(&spec.path)?)?
+            && m.reusable(&spec, &Revision::read(&spec)?)?
         {
             return m.attach(state, &id, access, None);
         }
@@ -340,10 +342,13 @@ impl Manager {
             return Err(cancelled());
         }
         // Another request may have satisfied this load while we queued.
-        let revision = Revision::read(&spec.path)?;
+        let revision = Revision::read(&spec)?;
         if m.reusable(&spec, &revision)? {
             return m.attach(state, &id, access, None);
         }
+        // Keep calibration excluded across replacement, including the gap
+        // between reaping the previous process and starting its successor.
+        let reservation = calibration::reserve_worker()?;
         let socket = m.reserve_port(access)?;
         let pending = Pending::new(&spec, &revision, matches!(access, Access::Serve { .. }));
         let required = pending.settings.estimated_bytes;
@@ -366,7 +371,7 @@ impl Manager {
         memory::check(required, state.lock().await.available(0)).map_err(reload_error)?;
         let worker = tokio::select! {
             _ = cancellation.changed() => return Err(cancelled()),
-            result = Worker::spawn(spec, revision, worker_env) => result.map_err(reload_error)?,
+            result = Worker::spawn(spec, revision, worker_env, Some(reservation)) => result.map_err(reload_error)?,
         };
         let mut m = state.lock().await;
         if cancellation.has_changed().unwrap_or(true) {
@@ -508,6 +513,7 @@ async fn plans_only_inherit_pending_settings_for_the_lifetime_of_a_load() {
     let pending = Arc::new(Pending {
         id: "reload".into(),
         settings: plan::Settings {
+            execution: Execution::default(),
             context: 16384,
             quant: "file".into(),
             estimated_bytes: 4096,
@@ -534,6 +540,7 @@ async fn stop_all_invalidates_queued_loads() {
     let guard = startup.lock().await;
     let request = Control::Load {
         spec: Spec {
+            execution: Execution::default(),
             binary: std::env::current_exe().unwrap(),
             managed: false,
             path: "unused".into(),
@@ -560,4 +567,15 @@ async fn stop_all_invalidates_queued_loads() {
     drop(guard);
     assert!(pending.await.unwrap_err().message.contains("cancelled"));
     assert!(state.lock().await.public.is_none());
+}
+
+// A short-lived private worker keeps calibration away from the daemon's
+// routing table. Dropping the future also tears down its child and socket.
+pub(super) async fn trial_worker(spec: Spec) -> CliResult<Worker> {
+    let revision = Revision::read(&spec)?;
+    memory::check(
+        memory::estimate(&spec.model, revision.bytes, spec.context),
+        memory::available_memory(0),
+    )?;
+    Worker::spawn(spec, revision, Default::default(), None).await
 }

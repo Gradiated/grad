@@ -1,4 +1,4 @@
-"""Real, isolated llama.cpp smoke test. Run after cargo build --bin grad."""
+"""Real, isolated inference smoke test. Use --mlx on an Apple Silicon Mac with grad-mlx."""
 
 import argparse
 import json
@@ -174,7 +174,7 @@ def measure(endpoint, pid, cold_seconds):
                   json.dumps(report, indent=2), "```", sep="\n", file=out)
 
 
-def run(home, binary):
+def run(home, binary, mlx=False):
     env = {
         "HOME": str(home), "PATH": os.environ["PATH"], "DO_NOT_TRACK": "1",
         "XDG_DATA_HOME": str(home / "data"), "XDG_CONFIG_HOME": str(home / "config"),
@@ -191,17 +191,23 @@ def run(home, binary):
         return output["data"]
 
     try:
-        assert grad("models", "pull", MODEL, *OPTIONS)["quantization"] == "q4"
+        engine = "mlx" if mlx else "llama-cpp"
+        options = (*OPTIONS, "--engine", "mlx") if mlx else OPTIONS
+        if mlx:
+            # Bootstrap the MLX snapshot through the same verified installer as users.
+            grad("models", "pull", MODEL, "--engine", "mlx", "--quantization", "q4")
+        assert grad("models", "pull", MODEL, *options)["quantization"] == "q4"
         assert grad("ps") == []
         start = time.monotonic()
-        answer = grad("infer", MODEL, "--local", *OPTIONS, "--max-tokens", "32", prompt=PROMPT)
+        answer = grad("infer", MODEL, "--local", *options, "--max-tokens", "32", prompt=PROMPT)
         cold_seconds = time.monotonic() - start
         assert answer["target"] == "local" and answer["model"] == MODEL
         assert answer["text"].strip() and 0 < answer["usage"]["completion_tokens"] <= 32
         worker, = grad("ps")
+        assert worker["engine"] == engine
         assert worker["model"] == MODEL and worker["pid"] > 0 and worker["endpoint"] is None
 
-        chat = grad("chat", MODEL, "--local", *OPTIONS, prompt=PROMPT)
+        chat = grad("chat", MODEL, "--local", *options, prompt=PROMPT)
         assert chat["id"] and chat["text"].strip()
         resumed = grad("chat", "--resume", chat["id"], "--offline", prompt="Repeat that word.")
         assert resumed["id"] == chat["id"] and resumed["text"].strip()
@@ -210,12 +216,13 @@ def run(home, binary):
             sock.bind(("127.0.0.1", 0))
             address = sock.getsockname()
         endpoint = f"http://127.0.0.1:{address[1]}"
-        serve = ("serve", MODEL, "--detach", "--port", str(address[1]), *OPTIONS)
+        serve = ("serve", MODEL, "--detach", "--port", str(address[1]), *options)
         server = grad(*serve)
         assert server["detached"] and server["endpoint"] == endpoint
         serving, = grad("ps")
         assert serving["pid"] == worker["pid"] and serving["endpoint"] == endpoint + "/v1"
-        measure(endpoint, worker["pid"], cold_seconds)
+        if not mlx:  # Prompt-cache reuse is specific to llama.cpp.
+            measure(endpoint, worker["pid"], cold_seconds)
         exercise_api(endpoint)
         removal = subprocess.run(
             [binary, "--json", "models", "remove", MODEL, "--yes"],
@@ -253,7 +260,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cache", type=Path, default=ROOT / "target/inference-assets")
     parser.add_argument("--grad", type=Path, default=ROOT / "target/debug/grad")
+    parser.add_argument("--mlx", action="store_true", help="Exercise the Apple Silicon MLX worker")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="grad-inference-") as directory:
-        seed(Path(directory), args.cache)
-        run(Path(directory), args.grad.resolve(strict=True))
+        if not args.mlx:
+            seed(Path(directory), args.cache)
+        run(Path(directory), args.grad.resolve(strict=True), args.mlx)

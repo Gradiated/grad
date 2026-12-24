@@ -1,88 +1,59 @@
-//! One llama-server child and its Unix socket, owners and idle lifetime.
+//! One inference child and its Unix socket, owners and idle lifetime.
 use super::*;
 use std::{collections::BTreeSet, io::Write};
-use tokio::process::{Child, Command};
+use tokio::process::Child;
 
-// This profile was measured on 16 AVX-512 CPUs without SMT. Leave other
-// topologies (including unknown SMT status) to llama.cpp's own thread sizing.
-#[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
-fn tuned_cpu(threads: usize, avx512: bool, smt_active: Option<&str>) -> bool {
-    threads == 16 && avx512 && smt_active.map(str::trim) == Some("0")
-}
-
-fn tune_worker(cmd: &mut Command, managed: bool, tuned_cpu: bool) {
-    if !managed {
-        return;
-    }
-    // Recurrent checkpoints can each cost tens of MiB, even with --cache-ram 0.
-    // Keep recent turns fast and recompute older branches from the prompt.
-    cmd.args(["--ctx-checkpoints", "8"]);
-    if tuned_cpu {
-        // Decode saturates bandwidth before prefill. Keep weights file-backed
-        // instead of retaining a second packed copy on this CPU build.
-        cmd.args(["--threads", "8", "--threads-batch", "12", "--no-repack"]);
-    }
-}
-
-#[test]
-fn managed_workers_bound_checkpoints_independently_of_cpu_tuning() {
-    let args = |managed, tuned| {
-        let mut cmd = Command::new("llama-server");
-        tune_worker(&mut cmd, managed, tuned);
-        cmd.as_std()
-            .get_args()
-            .map(|arg| arg.to_owned())
-            .collect::<Vec<_>>()
-    };
-    assert!(!tuned_cpu(8, true, Some("0")));
-    assert!(!tuned_cpu(96, true, Some("0")));
-    assert!(!tuned_cpu(16, false, Some("0")));
-    assert!(!tuned_cpu(16, true, Some("1")));
-    assert!(!tuned_cpu(16, true, None));
-    assert!(tuned_cpu(16, true, Some("0\n")));
-    assert!(args(false, true).is_empty());
-    assert_eq!(args(true, false), ["--ctx-checkpoints", "8"]);
-    let wide = args(true, true);
-    assert_eq!(&wide[..2], ["--ctx-checkpoints", "8"]);
-    assert_eq!(
-        &wide[2..],
-        ["--threads", "8", "--threads-batch", "12", "--no-repack"]
-    );
+#[derive(PartialEq, Eq)]
+struct FileRevision {
+    device: u64,
+    inode: u64,
+    bytes: u64,
+    changed: (i64, i64),
 }
 
 #[derive(PartialEq, Eq)]
 pub(super) struct Revision {
-    device: u64,
-    inode: u64,
     pub(super) bytes: u64,
-    // Prefer a conservative reload on chmod over silently reusing stale weights
-    // when sync tools restore the original size and modification time.
-    changed: (i64, i64),
+    files: Vec<FileRevision>,
 }
 impl Revision {
-    pub(super) fn reservation(&self, context: u32) -> u64 {
+    pub(super) fn reservation(&self, spec: &Spec) -> u64 {
         if cfg!(target_os = "macos") {
-            memory::estimate(self.bytes, context)
+            memory::estimate(&spec.model, self.bytes, spec.context)
         } else {
             self.bytes
         }
     }
-
-    pub(super) fn read(path: &Path) -> CliResult<Self> {
+    pub(super) fn read(spec: &Spec) -> CliResult<Self> {
         use std::os::unix::fs::MetadataExt;
-        let m = path.metadata()?;
-        Ok(Self {
-            device: m.dev(),
-            inode: m.ino(),
-            bytes: m.len(),
-            changed: (m.ctime(), m.ctime_nsec()),
-        })
+        let mut files = vec![];
+        let mut bytes = 0;
+        let mut add = |path: &Path| -> CliResult {
+            let m = path.metadata()?;
+            bytes += m.len();
+            files.push(FileRevision {
+                device: m.dev(),
+                inode: m.ino(),
+                bytes: m.len(),
+                changed: (m.ctime(), m.ctime_nsec()),
+            });
+            Ok(())
+        };
+        if spec.execution == Execution::Mlx {
+            for name in assets::mlx::members(&spec.model, &spec.quant)? {
+                add(&spec.path.join(name))?;
+            }
+        } else {
+            add(&spec.path)?;
+        }
+        Ok(Self { bytes, files })
     }
 }
-pub(super) struct Worker {
+pub(in crate::native) struct Worker {
     revision: Revision,
     pub(super) worker_env: BTreeMap<String, String>,
     _weights: fs::File,
+    _reservation: Option<fs::File>,
     child: Child,
     // Loads follow the registration. Generations also pin the worker revision.
     pub(super) registration: tokio::sync::watch::Sender<()>,
@@ -98,7 +69,7 @@ pub(super) struct Worker {
     last: Instant,
 }
 pub(in crate::native) struct Handle {
-    pub client: reqwest::Client,
+    pub client: super::super::transport::Client,
     pub slot: Arc<tokio::sync::Semaphore>,
     _directory: tempfile::TempDir,
 }
@@ -107,7 +78,7 @@ impl Worker {
         self.child.id()
     }
 
-    pub(super) fn acquire(&mut self) -> Arc<Handle> {
+    pub(in crate::native) fn acquire(&mut self) -> Arc<Handle> {
         self.last = Instant::now();
         self.handle.clone()
     }
@@ -133,17 +104,18 @@ impl Worker {
         self.owners.remove(&owner) && !self.pinned() && self.pending_loads() == 0
     }
 
-    pub(super) async fn stop(mut self) -> CliResult {
+    pub(in crate::native) async fn stop(mut self) -> CliResult {
         self.child.kill().await?;
         Ok(())
     }
 
     pub(super) fn settings(&self) -> plan::Settings {
         plan::Settings {
+            execution: self.spec.execution,
             context: self.spec.context,
             quant: self.spec.quant.clone(),
             estimated_bytes: self.pid().map_or(0, |_| {
-                memory::estimate(self.revision.bytes, self.spec.context)
+                memory::estimate(&self.spec.model, self.revision.bytes, self.spec.context)
             }),
             in_use: self.pinned(),
         }
@@ -167,11 +139,12 @@ impl Worker {
         if self.pid().is_none() {
             return 0;
         }
-        self.revision.reservation(self.spec.context)
+        self.revision.reservation(&self.spec)
     }
     pub(super) fn matches(&self, spec: &Spec, revision: &Revision) -> bool {
         // The same executable can be selected automatically or by explicit path.
-        self.spec.binary == spec.binary
+        self.spec.execution == spec.execution
+            && self.spec.binary == spec.binary
             && self.spec.model == spec.model
             && self.spec.path == spec.path
             && self.spec.quant == spec.quant
@@ -248,6 +221,7 @@ impl Worker {
         spec: Spec,
         revision: Revision,
         worker_env: BTreeMap<String, String>,
+        reservation: Option<fs::File>,
     ) -> CliResult<Self> {
         let weights = fs::File::open(&spec.path)?;
         weights
@@ -257,77 +231,28 @@ impl Worker {
             .prefix("grad-model-")
             .tempdir_in(socket()?.parent().unwrap())?;
         let path = directory.path().join("model.sock");
-        let binary = &spec.binary;
-        let client = client_at(&path)?;
-        let mut cmd = Command::new(binary);
-        cmd.envs(&worker_env);
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        let tuned = tuned_cpu(
-            std::thread::available_parallelism().map_or(1, usize::from),
-            std::is_x86_feature_detected!("avx512f"),
-            fs::read_to_string("/sys/devices/system/cpu/smt/active")
-                .ok()
-                .as_deref(),
-        );
-        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-        let tuned = false;
-        tune_worker(&mut cmd, spec.managed, tuned);
-        let library_var = if cfg!(target_os = "macos") {
-            "DYLD_LIBRARY_PATH"
-        } else {
-            "LD_LIBRARY_PATH"
-        };
-        let mut dirs = vec![binary
-            .parent()
-            .ok_or_else(|| err("Invalid runtime path"))?
-            .to_owned()];
-        if let Some(existing) = worker_env.get(library_var) {
-            dirs.extend(std::env::split_paths(existing).filter(|p| !p.as_os_str().is_empty()));
-        }
-        // A directory containing ':' cannot be represented in a Unix search path.
-        // Leave the original search path intact and let the runtime use its rpath.
-        if let Ok(paths) = std::env::join_paths(dirs) {
-            cmd.env(library_var, paths);
-        }
-        cmd.arg("-m")
-            .arg(&spec.path)
-            .arg("--host")
-            .arg(&path)
-            .args([
-                "--alias",
-                &spec.model,
-                "--ctx-size",
-                &spec.context.to_string(),
-                "--parallel",
-                "1",
-                "--no-webui",
-                "--no-slots",
-                "--no-mmproj",
-                "--jinja",
-                "--reasoning",
-                "off",
-                "--cache-ram",
-                "0",
-            ])
-            .stdin(Stdio::null())
+        let (mut cmd, client) = launch::worker(&spec, &path, &worker_env)?;
+        cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .kill_on_drop(true);
+        // Custom binaries may spawn long-lived helpers. Only Grad's own
+        // workers should inherit the shared reservation across exec.
+        let shared = reservation
+            .as_ref()
+            .filter(|_| spec.managed)
+            .map(fs::File::try_clone)
+            .transpose()?;
+        launch::bind_lifetime(&mut cmd, shared);
         let mut child = cmd.spawn()?;
         let deadline = Instant::now() + Duration::from_secs(180);
         loop {
             if let Some(exit) = child.try_wait()? {
                 return Err(err(format!(
-                    "llama-server exited during startup ({exit}). Check the GGUF, available memory and runtime compatibility."
+                    "Model worker exited during startup ({exit}). Check the weights, available memory and runtime compatibility."
                 )));
             }
-            if client
-                .get("http://localhost/health")
-                .timeout(Duration::from_secs(1))
-                .send()
-                .await
-                .is_ok_and(|r| r.status().is_success())
-            {
+            if client.ready().await {
                 break;
             }
             if Instant::now() > deadline {
@@ -335,7 +260,7 @@ impl Worker {
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        if Revision::read(&spec.path)? != revision {
+        if Revision::read(&spec)? != revision {
             return Err(err(
                 "Model file changed while loading. Retry with the updated file.",
             ));
@@ -349,6 +274,7 @@ impl Worker {
             generation: Default::default(),
             worker_env,
             _weights: weights,
+            _reservation: reservation,
             revision,
             spec,
             handle: Arc::new(Handle {
