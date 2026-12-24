@@ -74,7 +74,7 @@ fn tuned_cpu(threads: usize, avx512: bool, smt: Option<&str>) -> bool {
 fn apple_host(model: &str, brand: &str) -> Host {
     if model.starts_with("VirtualMac") || brand.contains("(Virtual)") {
         Host::VirtualMac
-    } else if model.starts_with("Mac") && brand.starts_with("Apple ") {
+    } else if brand.starts_with("Apple ") {
         Host::AppleSilicon
     } else {
         Host::Other
@@ -190,10 +190,12 @@ impl Hardware {
         if requested == LlamaCpp {
             return Ok(default);
         }
-        let allow_mlx = self.mlx_installed && text_model && usage != Usage::Serve;
+        let allow_mlx = self.mlx_installed && catalog && usage == Usage::Text;
         Ok(match preferred {
             Some(Execution::Mlx) if allow_mlx => Execution::Mlx,
-            Some(profile @ (Execution::Cpu | Execution::CompactCpu)) => profile,
+            Some(profile @ (Execution::LlamaCpp | Execution::Cpu | Execution::CompactCpu)) => {
+                profile
+            }
             _ => default,
         })
     }
@@ -216,6 +218,8 @@ mod tests {
             apple_host("MacBookPro18,1", "Apple M1 Pro"),
             Host::AppleSilicon
         );
+        assert_eq!(apple_host("iMac21,1", "Apple M1"), Host::AppleSilicon);
+        assert_eq!(apple_host("iMac20,1", "Intel Core i7"), Host::Other);
         assert_eq!(apple_host("", ""), Host::Other);
     }
     #[test]
@@ -237,7 +241,17 @@ mod tests {
             hw.select(&opts, Usage::Text, true, true, None).unwrap(),
             Execution::LlamaCpp
         );
+        assert_eq!(
+            hw.select(&opts, Usage::Text, false, true, Some(Execution::LlamaCpp))
+                .unwrap(),
+            Execution::LlamaCpp
+        );
         hw.host = Host::AppleSilicon;
+        assert_eq!(
+            hw.select(&opts, Usage::Pull, false, true, Some(Execution::Mlx))
+                .unwrap(),
+            Execution::LlamaCpp
+        );
         assert_eq!(
             hw.select(&opts, Usage::Text, false, true, None).unwrap(),
             Execution::LlamaCpp

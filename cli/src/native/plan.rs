@@ -55,6 +55,15 @@ pub struct Recommendation {
     pub bytes: u64,
     pub fits: Option<bool>,
 }
+impl Recommendation {
+    pub(super) fn precision(&self) -> Quantization {
+        if self.quant == "q4" {
+            Quantization::Q4
+        } else {
+            Quantization::Q8
+        }
+    }
+}
 fn context(usage: Usage, explicit: Option<u32>, running: Option<u32>) -> u32 {
     explicit.unwrap_or_else(|| match usage {
         Usage::Agent => running.unwrap_or_default().max(AGENT_CONTEXT),
@@ -68,6 +77,15 @@ fn preference(explicit: Option<Quantization>, active: Option<&str>) -> Quantizat
         (q, _) => q.unwrap_or(Quantization::Auto),
     }
 }
+fn prefer_mlx_cache(quant: Option<Quantization>, cached: impl Fn(Execution, &str) -> bool) -> bool {
+    let available = |engine| match quant {
+        Some(Quantization::Q4) => cached(engine, "q4"),
+        Some(Quantization::Q8) => cached(engine, "q8"),
+        _ => cached(engine, "q4") || cached(engine, "q8"),
+    };
+    !available(Execution::LlamaCpp) && available(Execution::Mlx)
+}
+
 impl Snapshot {
     // A replacement can reclaim its own worker, but no other model's budget.
     // The manager checks again after the old process has actually exited.
@@ -112,11 +130,12 @@ impl Snapshot {
     ) -> CliResult<Execution> {
         let preferred = self.loaded.get(id).map(|w| w.execution).or_else(|| {
             (catalog
-                && matches!(usage, Usage::Text | Usage::Pull)
+                && usage == Usage::Text
                 && HARDWARE.host == engine::Host::AppleSilicon
                 && HARDWARE.mlx_installed
-                && !assets::gguf_cached(id)
-                && assets::mlx::installed(id))
+                && prefer_mlx_cache(opts.quantization, |engine, quant| {
+                    engine.variant(id, quant).is_ok_and(|(_, cached)| cached)
+                }))
             .then_some(Execution::Mlx)
         });
         HARDWARE.select(
@@ -152,8 +171,13 @@ impl Snapshot {
         {
             return Ok(plan);
         }
-        let alternative = self.recommend_for(id, usage, opts, profile)?;
-        if alternative.quant == plan.quant && alternative.fits == Some(true) {
+        let pinned = DownloadArgs {
+            context: Some(plan.context),
+            quantization: Some(plan.precision()),
+            ..Default::default()
+        };
+        let alternative = self.recommend_for(id, usage, &pinned, profile)?;
+        if alternative.fits == Some(true) {
             return Ok(alternative);
         }
         Ok(plan)
@@ -300,6 +324,20 @@ pub async fn prepare(
         assets::event(mode, "failed", id, "setup", 0, 0)
     }
     result
+}
+
+#[test]
+fn cached_engine_respects_requested_precision() {
+    let cached = |engine, q: &str| {
+        matches!(
+            (engine, q),
+            (Execution::Mlx, "q4") | (Execution::LlamaCpp, "q8")
+        )
+    };
+    assert!(prefer_mlx_cache(Some(Quantization::Q4), cached));
+    assert!(!prefer_mlx_cache(Some(Quantization::Q8), cached));
+    assert!(!prefer_mlx_cache(None, cached));
+    assert!(!prefer_mlx_cache(Some(Quantization::Q4), |_, _| true));
 }
 
 #[test]

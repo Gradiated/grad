@@ -162,6 +162,8 @@ class MLXSFTTask(SFTExamples, ChatEncoding):
             r=self.lora["rank"],
             lora_alpha=self.lora["alpha"],
             target_modules=self.lora["target_modules"],
+            exclude_modules=r"(?!model\.language_model\.).*",
+            lora_dropout=0.0,
         )
         (directory / "adapter_config.json").write_text(json.dumps(config))
 

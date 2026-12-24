@@ -3,6 +3,15 @@ use super::*;
 use std::collections::BTreeMap;
 use tokio::process::Command;
 
+pub(super) fn isolate(cmd: &mut std::process::Command) {
+    cmd.env_clear();
+    for k in ["PATH", "HOME", "XDG_DATA_HOME", "TMPDIR"] {
+        if let Some(v) = std::env::var_os(k) {
+            cmd.env(k, v);
+        }
+    }
+}
+
 pub(super) fn worker(
     spec: &Spec,
     path: &Path,
@@ -11,6 +20,7 @@ pub(super) fn worker(
     let client = transport::Client::new(spec.execution, path)?;
     let binary = &spec.binary;
     let mut cmd = Command::new(binary);
+    isolate(cmd.as_std_mut());
     if spec.execution == Execution::Mlx {
         cmd.arg(&spec.path).arg(path).arg(spec.context.to_string());
     } else {

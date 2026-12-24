@@ -148,7 +148,10 @@ impl Backend {
             Self::Auto if os == "linux" && Path::new("/dev/kfd").exists() => "rocm",
             Self::Auto => "cpu",
         };
-        if runtime == Runtime::Mlx && (!apple || !matches!(self, Self::Mps | Self::Auto)) {
+        if runtime == Runtime::Mlx && apple && !matches!(self, Self::Mps | Self::Auto) {
+            return Err("MLX training requires --device mps or auto. Check GRAD_TRAINER_DEVICE.");
+        }
+        if runtime == Runtime::Mlx && !apple {
             return Err("Managed MLX training requires Apple Silicon and macOS 15 or newer.");
         }
         if runtime == Runtime::Nf4 && lock != "gpu" {

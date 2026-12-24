@@ -150,7 +150,7 @@ async fn mlx_response(
         return Err(if error.starts_with("Prompt exceeds") {
             (400, "Prompt exceeds the configured context")
         } else {
-            (502, "Unsupported MLX model event")
+            (502, "MLX generation failed")
         });
     }
     let now = std::time::UNIX_EPOCH.elapsed().unwrap_or_default();

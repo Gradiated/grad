@@ -151,12 +151,7 @@ async fn start() -> CliResult {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    cmd.env_clear();
-    for k in ["PATH", "HOME", "XDG_DATA_HOME", "TMPDIR"] {
-        if let Some(v) = std::env::var_os(k) {
-            cmd.env(k, v);
-        }
-    }
+    launch::isolate(&mut cmd);
     let mut child = cmd.spawn()?;
     for _ in 0..100 {
         tokio::time::sleep(Duration::from_millis(50)).await;

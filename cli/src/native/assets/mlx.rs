@@ -115,24 +115,36 @@ pub(in crate::native) async fn materialize(
 }
 pub(super) fn cleanup(model: Option<&str>, yes: bool) -> CliResult<Vec<PathBuf>> {
     let mut removed = vec![];
+    let root = root()?.join("mlx");
+    if !root.is_dir() {
+        return Ok(removed);
+    }
+    let mut owners = BTreeMap::new();
     for (id, quants) in MODELS.iter() {
         for files in quants.values() {
-            let dir = path(files)?;
-            if !dir.is_dir()
-                || !match model {
-                    Some(name) => name == id,
-                    None => !cached(&dir, files),
-                }
-            {
-                continue;
-            }
-            if yes {
-                let _guard = cache::lock(&dir)?;
-                let _exclusive = exclusive(&dir)?;
-                fs::remove_dir_all(&dir)?;
-            }
-            removed.push(dir);
+            owners.insert(path(files)?, id.as_str());
         }
+    }
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let dir = entry.path();
+        let name = entry.file_name();
+        let hash = name.as_encoded_bytes();
+        // Keep current pins (even partial downloads) on prune. Never follow
+        // symlinks or treat arbitrary directories as managed snapshots.
+        if hash.len() != 64
+            || !hash.iter().all(u8::is_ascii_hexdigit)
+            || !entry.file_type()?.is_dir()
+            || owners.get(&dir).copied() != model
+        {
+            continue;
+        }
+        if yes {
+            let _guard = cache::lock(&dir)?;
+            let _exclusive = exclusive(&dir)?;
+            fs::remove_dir_all(&dir)?;
+        }
+        removed.push(dir);
     }
     Ok(removed)
 }

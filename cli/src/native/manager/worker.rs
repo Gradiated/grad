@@ -53,6 +53,7 @@ pub(in crate::native) struct Worker {
     revision: Revision,
     pub(super) worker_env: BTreeMap<String, String>,
     _weights: fs::File,
+    _reservation: fs::File,
     child: Child,
     // Loads follow the registration. Generations also pin the worker revision.
     pub(super) registration: tokio::sync::watch::Sender<()>,
@@ -221,6 +222,19 @@ impl Worker {
         revision: Revision,
         worker_env: BTreeMap<String, String>,
     ) -> CliResult<Self> {
+        let reservation = calibration::reservation()?;
+        reservation
+            .try_lock_shared()
+            .map_err(|_| err("Calibration is in progress. Retry after it finishes."))?;
+        Self::spawn_reserved(spec, revision, worker_env, reservation).await
+    }
+
+    pub(super) async fn spawn_reserved(
+        spec: Spec,
+        revision: Revision,
+        worker_env: BTreeMap<String, String>,
+        reservation: fs::File,
+    ) -> CliResult<Self> {
         let weights = fs::File::open(&spec.path)?;
         weights
             .try_lock_shared()
@@ -264,6 +278,7 @@ impl Worker {
             generation: Default::default(),
             worker_env,
             _weights: weights,
+            _reservation: reservation,
             revision,
             spec,
             handle: Arc::new(Handle {

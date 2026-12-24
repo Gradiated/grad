@@ -11929,7 +11929,8 @@ paths:
       security: []
       description: |
         Available only on grad serve. Send a full stateless ChatCompletions request for a
-        served model. Supports text, tools and streaming. Media, previous_response_id,
+        served model. Supports text and streaming. Tool calls require llama.cpp.
+        The experimental MLX engine is text-only. Media, previous_response_id,
         store=true and background=true are unsupported.
       requestBody:
         required: true
@@ -11975,7 +11976,8 @@ paths:
       security: []
       description: |
         Available only on grad serve. Send a full stateless Responses request for a
-        served model. Supports text, tools and streaming. Media, previous_response_id,
+        served model. Supports text and streaming. Tool calls require llama.cpp.
+        The experimental MLX engine is text-only. Media, previous_response_id,
         store=true and background=true are unsupported.
       requestBody:
         required: true
@@ -12019,7 +12021,8 @@ paths:
       security: []
       description: |
         Available only on grad serve. Send a full stateless Messages request for a
-        served model. Supports text, tools and streaming. Media, previous_response_id,
+        served model. Supports text and streaming. Tool calls require llama.cpp.
+        The experimental MLX engine is text-only. Media, previous_response_id,
         store=true and background=true are unsupported.
       requestBody:
         required: true

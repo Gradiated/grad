@@ -74,6 +74,17 @@ fn save(
     Ok(())
 }
 
+// Normal workers share the reservation for their lifetime. Calibration holds
+// it exclusively across all trials, including gaps between measurements.
+#[cfg(unix)]
+pub(super) fn reservation() -> CliResult<fs::File> {
+    Ok(fs::File::options()
+        .create(true)
+        .read(true)
+        .append(true)
+        .open(database()?.with_extension("lock"))?)
+}
+
 #[cfg(unix)]
 pub async fn optimize(
     ctx: &Ctx,
@@ -81,7 +92,7 @@ pub async fn optimize(
     quant: Option<crate::cli::Quantization>,
     context: Option<u32>,
 ) -> CliResult {
-    use crate::cli::{DownloadArgs, LocalEngine, Quantization};
+    use crate::cli::{DownloadArgs, LocalEngine};
     use engine::Host;
     if std::env::var_os("GRAD_LLAMA_SERVER").is_some() {
         return Err(CliError::usage(
@@ -95,13 +106,10 @@ pub async fn optimize(
         engine: Some(LocalEngine::LlamaCpp),
         ..Default::default()
     };
-    let calibration = fs::File::options()
-        .create(true)
-        .append(true)
-        .open(database()?.with_extension("lock"))?;
+    let calibration = reservation()?;
     calibration
         .try_lock()
-        .map_err(|_| err("Another calibration is in progress."))?;
+        .map_err(|_| err("Stop local workers or wait for the other calibration to finish."))?;
     let state = snapshot().await;
     if !state.loaded.is_empty() {
         return Err(err(
@@ -111,18 +119,13 @@ pub async fn optimize(
     let plan = state.recommend(&id, Usage::Text, &opts)?;
     if !assets::variant(&id, plan.quant)?.1 {
         return Err(err(format!(
-            "Run grad models pull {id} --quantization {} before calibrating.",
+            "Run grad models pull {id} --engine llama-cpp --quantization {} before calibrating.",
             plan.quant
         )));
     }
-    let precision = if plan.quant == "q4" {
-        Quantization::Q4
-    } else {
-        Quantization::Q8
-    };
     // Keep every trial on the exact same context and precision, even if the
     // machine's available memory changes while verifying weights.
-    opts.quantization = Some(precision);
+    opts.quantization = Some(plan.precision());
     opts.context = Some(plan.context);
     let model = ModelRef::Catalog(id.clone());
     let base = prepare(ctx, &model, &opts, Usage::Text).await?;
@@ -166,7 +169,7 @@ pub async fn optimize(
         ctx.out.line(format!("Measuring {profile:?}"));
         let trial = tokio::select! {
             _=shutdown.recv()=>return Err(CliError::interrupted("Calibration interrupted")),
-            result=tokio::time::timeout(Duration::from_secs(240),measure(spec))=>result.unwrap_or_else(|_| Err(err("Calibration timed out"))),
+            result=tokio::time::timeout(Duration::from_secs(240),measure(spec, &calibration))=>result.unwrap_or_else(|_| Err(err("Calibration timed out"))),
         };
         let measurement = match trial {
             Ok(measurement) => measurement,
@@ -209,11 +212,11 @@ struct Measurement {
 }
 
 #[cfg(unix)]
-async fn measure(spec: Spec) -> CliResult<Measurement> {
+async fn measure(spec: Spec, calibration: &fs::File) -> CliResult<Measurement> {
     use std::time::Instant;
     let profile = spec.execution;
     let model = spec.model.clone();
-    let mut worker = manager::trial_worker(spec).await?;
+    let mut worker = manager::trial_worker(spec, calibration.try_clone()?).await?;
     let mut short = [0.; 3];
     let mut prefill = [0.; 3];
     // Warm up once, then interleave short and context-heavy samples. Vary

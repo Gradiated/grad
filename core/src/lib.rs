@@ -5,7 +5,7 @@ pub use catalog::Catalog;
 mod decision;
 mod distill;
 mod media;
-pub use media::ImageEstimate;
+pub use media::{record_has_images, ImageEstimate};
 mod records;
 mod render;
 mod request;

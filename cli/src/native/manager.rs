@@ -567,11 +567,11 @@ async fn stop_all_invalidates_queued_loads() {
 
 // A short-lived private worker keeps calibration away from the daemon's
 // routing table. Dropping the future also tears down its child and socket.
-pub(super) async fn trial_worker(spec: Spec) -> CliResult<Worker> {
+pub(super) async fn trial_worker(spec: Spec, reservation: fs::File) -> CliResult<Worker> {
     let revision = Revision::read(&spec)?;
     memory::check(
         memory::estimate(&spec.model, revision.bytes, spec.context),
         memory::available_memory(0),
     )?;
-    Worker::spawn(spec, revision, Default::default()).await
+    Worker::spawn_reserved(spec, revision, Default::default(), reservation).await
 }
