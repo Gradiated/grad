@@ -161,7 +161,7 @@ pub async fn prepare(
     let state = snapshot().await;
     let result = async {
         // Resolve platform support and custom binary paths before fetching weights.
-        let binary = assets::binary()?;
+        let (binary, managed) = assets::binary()?;
         let (path, quant, context) = match model {
             ModelRef::Catalog(id) => {
                 let plan = state.recommend(id, usage, opts)?;
@@ -205,6 +205,7 @@ pub async fn prepare(
         assets::install(&binary, mode, id, opts).await?;
         Ok(Spec {
             binary,
+            managed,
             model: id.to_owned(),
             path,
             quant: quant.into(),

@@ -500,6 +500,7 @@ async fn stop_all_invalidates_queued_loads() {
     let request = Control::Load {
         spec: Spec {
             binary: "unused".into(),
+            managed: false,
             path: "unused".into(),
             model: "queued".into(),
             quant: "q4".into(),

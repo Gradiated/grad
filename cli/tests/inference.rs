@@ -389,6 +389,8 @@ fn fake_worker(home: &TempDir) -> std::path::PathBuf {
     fs::write(&worker,r#"#!/usr/bin/env python3
 import sys,socketserver,http.server,json,os,pathlib,time
 weights=pathlib.Path(sys.argv[sys.argv.index('-m')+1])
+if weights.name=='override.gguf':
+ weights.with_suffix('.args').write_text(json.dumps(sys.argv))
 if weights.name=='slow.gguf' or weights.with_suffix('.pause').exists():
  gate=weights.with_suffix('.waiting')
  gate.touch()
@@ -419,6 +421,48 @@ socketserver.UnixStreamServer(sys.argv[sys.argv.index('--host')+1],Handler).serv
 "#).unwrap();
     fs::set_permissions(&worker, fs::Permissions::from_mode(0o700)).unwrap();
     worker
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn explicit_override_of_cached_engine_drops_managed_flags() {
+    let home = TempDir::new().unwrap();
+    let _stop = StopWorkers(&home);
+    let release: Value = serde_json::from_str(include_str!("../src/native/releases.json")).unwrap();
+    let hash = release["engines"]["ubuntu-x64"]["sha256"].as_str().unwrap();
+    let dir = home
+        .path()
+        .join(".local/share/gradiated/local/inference-v2")
+        .join(hash);
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)
+        .unwrap();
+    let binary = dir.join("llama-server");
+    std::fs::rename(fake_worker(&home), &binary).unwrap();
+    let link = home.path().join("custom");
+    std::os::unix::fs::symlink(&binary, &link).unwrap();
+    let model = home.path().join("override.gguf");
+    std::fs::write(&model, "weights").unwrap();
+    let request = [
+        "infer",
+        model.to_str().unwrap(),
+        "prompt",
+        "--local",
+        "--offline",
+    ];
+    let args = || std::fs::read_to_string(model.with_extension("args")).unwrap();
+    assert_eq!(result(&mut grad(&home), &request)["ok"], true);
+    assert!(args().contains("--ctx-checkpoints"));
+    assert_eq!(
+        result(grad(&home).env("GRAD_LLAMA_SERVER", link), &request)["ok"],
+        true
+    );
+    for flag in ["--ctx-checkpoints", "--threads", "--no-repack"] {
+        assert!(!args().contains(flag));
+    }
 }
 
 #[cfg(unix)]

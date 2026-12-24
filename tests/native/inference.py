@@ -119,9 +119,9 @@ def measure_stream(endpoint, prompt, limit):
         endpoint + "/v1/chat/completions", json.dumps(body).encode(), {"Content-Type": "application/json"},
     )
     start = time.monotonic()
-    first = last = None
+    first = None
     usage = {}
-    evaluated = None
+    timings = {}
     with HTTP.open(request, timeout=90) as response:
         for line in response:
             if not line.startswith(b"data:") or line[5:].strip() == b"[DONE]":
@@ -130,18 +130,17 @@ def measure_stream(endpoint, prompt, limit):
             if event.get("usage"):
                 usage = event["usage"]
             if event.get("timings"):
-                evaluated = event["timings"].get("prompt_n", evaluated)
-            if event.get("choices") and event["choices"][0]["delta"].get("content"):
-                last = time.monotonic()
-                if first is None:
-                    first = last
+                timings.update(event["timings"])
+            if first is None and event.get("choices") and event["choices"][0]["delta"].get("content"):
+                first = time.monotonic()
     tokens = usage["completion_tokens"]
     assert first is not None and 0 < tokens <= limit
     return {
         "first_text_ms": round((first - start) * 1000),
-        "prompt_tokens": usage["prompt_tokens"], "evaluated_tokens": evaluated,
+        "prompt_tokens": usage["prompt_tokens"], "evaluated_tokens": timings["prompt_n"],
         "completion_tokens": tokens,
-        "decode_tokens_per_sec": round((tokens - 1) / (last - first), 2) if last > first else None,
+        # SSE frames may arrive together. Only the worker measures decode time.
+        "decode_tokens_per_sec": round(timings["predicted_per_second"], 2),
     }
 
 

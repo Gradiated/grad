@@ -65,14 +65,11 @@ pub fn variants(id: &str) -> Value {
     }
     result
 }
-pub(super) fn binary() -> CliResult<PathBuf> {
+pub(super) fn binary() -> CliResult<(PathBuf, bool)> {
     if let Some(path) = std::env::var_os("GRAD_LLAMA_SERVER") {
-        return Ok(fs::canonicalize(path)?);
+        return Ok((fs::canonicalize(path)?, false));
     }
-    managed_binary()
-}
-pub(super) fn managed_binary() -> CliResult<PathBuf> {
-    Ok(root()?.join(&engine()?.sha256).join("llama-server"))
+    Ok((root()?.join(&engine()?.sha256).join("llama-server"), true))
 }
 pub(super) async fn install(bin: &Path, mode: Mode, id: &str, opts: &DownloadArgs) -> CliResult {
     if bin.is_file() {

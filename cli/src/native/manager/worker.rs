@@ -3,14 +3,21 @@ use super::*;
 use std::{collections::BTreeSet, io::Write};
 use tokio::process::{Child, Command};
 
-fn tune_worker(cmd: &mut Command, managed: bool, threads: usize, linux_avx512: bool) {
+// This profile was measured on 16 AVX-512 CPUs without SMT. Leave other
+// topologies (including unknown SMT status) to llama.cpp's own thread sizing.
+#[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
+fn tuned_cpu(threads: usize, avx512: bool, smt_active: Option<&str>) -> bool {
+    threads == 16 && avx512 && smt_active.map(str::trim) == Some("0")
+}
+
+fn tune_worker(cmd: &mut Command, managed: bool, tuned_cpu: bool) {
     if !managed {
         return;
     }
     // Recurrent checkpoints can each cost tens of MiB, even with --cache-ram 0.
     // Keep recent turns fast and recompute older branches from the prompt.
     cmd.args(["--ctx-checkpoints", "8"]);
-    if linux_avx512 && threads >= 16 {
+    if tuned_cpu {
         // Decode saturates bandwidth before prefill. Keep weights file-backed
         // instead of retaining a second packed copy on this CPU build.
         cmd.args(["--threads", "8", "--threads-batch", "12", "--no-repack"]);
@@ -19,18 +26,23 @@ fn tune_worker(cmd: &mut Command, managed: bool, threads: usize, linux_avx512: b
 
 #[test]
 fn managed_workers_bound_checkpoints_independently_of_cpu_tuning() {
-    let args = |managed, threads, linux_avx512| {
+    let args = |managed, tuned| {
         let mut cmd = Command::new("llama-server");
-        tune_worker(&mut cmd, managed, threads, linux_avx512);
+        tune_worker(&mut cmd, managed, tuned);
         cmd.as_std()
             .get_args()
             .map(|arg| arg.to_owned())
             .collect::<Vec<_>>()
     };
-    assert!(args(false, 16, true).is_empty());
-    assert_eq!(args(true, 8, true), ["--ctx-checkpoints", "8"]);
-    assert_eq!(args(true, 16, false), ["--ctx-checkpoints", "8"]);
-    let wide = args(true, 16, true);
+    assert!(!tuned_cpu(8, true, Some("0")));
+    assert!(!tuned_cpu(96, true, Some("0")));
+    assert!(!tuned_cpu(16, false, Some("0")));
+    assert!(!tuned_cpu(16, true, Some("1")));
+    assert!(!tuned_cpu(16, true, None));
+    assert!(tuned_cpu(16, true, Some("0\n")));
+    assert!(args(false, true).is_empty());
+    assert_eq!(args(true, false), ["--ctx-checkpoints", "8"]);
+    let wide = args(true, true);
     assert_eq!(&wide[..2], ["--ctx-checkpoints", "8"]);
     assert_eq!(
         &wide[2..],
@@ -225,15 +237,16 @@ impl Worker {
         let mut cmd = Command::new(binary);
         cmd.envs(&worker_env);
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        let linux_avx512 = std::is_x86_feature_detected!("avx512f");
-        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-        let linux_avx512 = false;
-        tune_worker(
-            &mut cmd,
-            assets::managed_binary().is_ok_and(|path| path == *binary),
+        let tuned = tuned_cpu(
             std::thread::available_parallelism().map_or(1, usize::from),
-            linux_avx512,
+            std::is_x86_feature_detected!("avx512f"),
+            fs::read_to_string("/sys/devices/system/cpu/smt/active")
+                .ok()
+                .as_deref(),
         );
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        let tuned = false;
+        tune_worker(&mut cmd, spec.managed, tuned);
         let library_var = if cfg!(target_os = "macos") {
             "DYLD_LIBRARY_PATH"
         } else {

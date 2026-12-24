@@ -30,6 +30,9 @@ use std::{
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Spec {
     pub binary: PathBuf,
+    // Older clients omit provenance. Preserve their existing launch arguments.
+    #[serde(default)]
+    pub managed: bool,
     pub model: String,
     pub path: PathBuf,
     pub quant: String,
