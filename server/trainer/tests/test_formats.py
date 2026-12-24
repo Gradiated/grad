@@ -426,6 +426,37 @@ class ConnectorEdgeCaseTests(unittest.TestCase):
         self.assertEqual(messages[5]["content"], "Go on.")
         self.assertEqual(messages[6]["content"], '[{"type": "fruit"}]')  # a reply that is JSON stays text
 
+    def test_otel_indexed_content_keeps_literal_json_and_complete_calls(self) -> None:
+        literal = '[{"type": "text", "text": "hello"}]'
+        openinference = {"llm.output_messages.0.message.role": "assistant", "llm.output_messages.0.message.content": literal}
+        self.assertEqual(normalize_traces([{"attributes": openinference}])[0]["messages"], [{"role": "assistant", "content": literal}])
+        # The indexed copy of t1 lost its name; t2 is only indexed.
+        partial = {
+            "gen_ai.completion.0.content": json.dumps([{"type": "tool_use", "id": "t1", "name": "f", "input": {"a": 1}}]),
+            "gen_ai.completion.0.tool_calls.0.id": "t1",
+            "gen_ai.completion.0.tool_calls.1.id": "t2",
+            "gen_ai.completion.0.tool_calls.1.name": "g",
+        }
+        calls = normalize_traces([{"attributes": partial}])[0]["messages"][0]["tool_calls"]
+        self.assertEqual([(c["id"], c["function"]) for c in calls], [("t1", {"name": "f", "arguments": {"a": 1}}), ("t2", {"name": "g", "arguments": {}})])
+
+    def test_otel_reasoning_only_reply_is_not_an_empty_message(self) -> None:
+        question = {"role": "user", "parts": [{"type": "text", "content": "q"}]}
+        thinking = [{"type": "thinking", "thinking": "hm"}, {"type": "redacted_thinking", "data": "x"}]
+        block = "llm.output_messages.0.message.contents.0.message_content"
+        for attrs in (
+            {"gen_ai.prompt.0.content": "q", "gen_ai.completion.0.role": "assistant", "gen_ai.completion.0.content": json.dumps(thinking)},
+            {"llm.input_messages.0.message.content": "q", f"{block}.type": "reasoning", f"{block}.text": "hm"},
+            {"gen_ai.input.messages": [question], "gen_ai.output.messages": [{"role": "assistant", "parts": [{"type": "reasoning", "content": "hm"}]}]},
+        ):
+            with self.subTest(attrs=attrs):
+                self.assertEqual(normalize_traces([{"attributes": attrs}])[0]["messages"], [{"role": "user", "content": "q"}])
+
+    def test_otlp_single_message_object(self) -> None:
+        turns = {"gen_ai.input.messages": {"role": "user", "content": "q"}, "gen_ai.output.messages": {"role": "assistant", "content": "a"}}
+        attrs = [{"key": k, "value": _otlp(v)} for k, v in turns.items()]
+        self.assertEqual(normalize_traces([{"attributes": attrs}])[0]["messages"], list(turns.values()))
+
     def test_otel_tool_definitions(self) -> None:
         schema = {"type": "object", "properties": {}}
 

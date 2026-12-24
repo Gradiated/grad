@@ -209,7 +209,7 @@ def _otlp_value(value: Any) -> Any:
 
 # Lists of objects that flatten to ``name.0.field`` keys, and objects that stay whole.
 _INDEXED_LISTS = ("prompt", "completion", "input_messages", "output_messages", "tool_calls", "contents", "tools", "functions")
-_WHOLE_FIELDS = ("arguments", "parameters", "input_schema", "json_schema", "system_instructions")
+_WHOLE_FIELDS = ("arguments", "parameters", "input_schema", "json_schema", "system_instructions", "input.messages", "output.messages")
 
 
 def _flatten(value: dict[str, Any], prefix: str = "") -> dict[str, Any]:
@@ -254,16 +254,19 @@ def _tool_call(call: dict[str, Any]) -> dict[str, Any]:
     return out if call.get("id") is None else {"id": str(call["id"]), **out}
 
 
-def _content_parts(content: Any) -> list[dict[str, Any]]:
-    """Indexed message content as typed parts. OpenLLMetry writes Anthropic content blocks as a JSON
-    string; any other JSON is the message's own text."""
-    blocks = maybe_json(content)
+def _is_blocks(content: Any) -> bool:
     kinds = ("text", "tool_use", "tool_result", "thinking", "redacted_thinking")
-    if not (isinstance(blocks, list) and blocks and all(isinstance(b, dict) and b.get("type") in kinds for b in blocks)):
+    return isinstance(content, list) and bool(content) and all(isinstance(b, dict) and b.get("type") in kinds for b in content)
+
+
+def _content_parts(content: Any) -> list[dict[str, Any]]:
+    """Indexed message content as typed parts. Anthropic content blocks are mapped; anything else is
+    the message's own text."""
+    if not _is_blocks(content):
         text = json.dumps(content, ensure_ascii=False) if isinstance(content, (dict, list)) else content
         return [] if text is None else [{"type": "text", "content": text}]
     parts = []
-    for block in blocks:
+    for block in content:
         if block["type"] == "text":
             parts.append({"type": "text", "content": block.get("text")})
         elif block["type"] == "tool_use":
@@ -271,6 +274,8 @@ def _content_parts(content: Any) -> list[dict[str, Any]]:
         elif block["type"] == "tool_result":
             result = message({"content": block.get("content")}, "tool")["content"]
             parts.append({"type": "tool_call_response", "id": block.get("tool_use_id"), "response": result})
+        else:
+            parts.append({"type": "reasoning"})
     return parts
 
 
@@ -287,13 +292,17 @@ def _indexed_messages(attrs: dict[str, Any], prefix: str, default_role: str) -> 
         blocks = _indexed(msg, "contents")
         if not (calls or blocks or "role" in msg or "content" in msg):
             continue  # only a finish reason: the exporter didn't capture content
-        parts = _content_parts(msg.get("content") or None)
+        content = msg.get("content") or None
+        if prefix.startswith("gen_ai."):  # OpenLLMetry writes content blocks as a JSON string
+            decoded = maybe_json(content)
+            content = decoded if _is_blocks(decoded) else content
+        parts = _content_parts(content)
         parts = parts or [
             {"type": b.get("message_content.type", "text"), "content": b.get("message_content.text")} for b in blocks
         ]
-        if calls:
-            parts = [p for p in parts if p["type"] != "tool_call"]
-        parts += [{**call, "type": "tool_call"} for call in calls]
+        # The same calls may be in the content blocks, which are never cut off part-way.
+        in_blocks = {p.get("id") for p in parts if p["type"] == "tool_call"}
+        parts += [{**c, "type": "tool_call"} for c in calls if not in_blocks or c.get("id") not in {None, *in_blocks}]
         messages.extend(_parts_messages({**msg, "parts": parts}, default_role))
     return messages
 
@@ -308,11 +317,12 @@ def _parts_messages(msg: dict[str, Any], default_role: str) -> list[dict[str, An
             result = part.get("response", part.get("result"))  # Pydantic AI writes ``result``
             content = result if result is None or isinstance(result, str) else json.dumps(result, ensure_ascii=False)
             out.append(message({"content": content, "tool_call_id": part.get("id"), "name": part.get("name")}, "tool"))
-    traced = [p for p in parts if p.get("type") == "tool_call"]
-    calls = [_tool_call(p) for p in traced if p.get("name")]
+    calls = [_tool_call(p) for p in parts if p.get("type") == "tool_call" and p.get("name")]
     text = "\n".join(str(p["content"]) for p in parts if p.get("type") == "text" and p.get("content"))
-    if text or calls or not (out or traced):  # a call without its name wasn't captured
-        role = msg.get("role", default_role)
+    role = msg.get("role", default_role)
+    # Reasoning, or a call without its name: the turn wasn't empty, so don't import it as an empty reply.
+    omitted = role == "assistant" and any(p.get("type") not in ("text", "tool_call_response") for p in parts)
+    if text or calls or not (out or omitted):
         turn = {"role": role, "content": text or (None if calls else ""), "tool_calls": calls}
         out.append(message({**turn, "tool_call_id": msg.get("tool_call_id"), "name": msg.get("name")}, role))
     return out
