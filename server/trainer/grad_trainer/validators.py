@@ -35,6 +35,7 @@ _MAX_SCORED_CHARS = 16_384
 _ABS_TOL = 1e-9
 _REL_TOL = 1e-6
 _MAX_MATH_DEPTH = 48
+_MAX_SHORTHAND_CHARS = 4096  # evals reject longer answers; here they skip the shorthand pass
 
 _NUMBER_RE = re.compile(r"(?<!\d)-?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)")
 # The possessive *+ repeats match the same text as plain ones here, without cubic backtracking
@@ -58,11 +59,10 @@ _SIZING_CMD_RE = re.compile(
 )
 _THOUSANDS_RE = re.compile(r"(?<![\d.])([1-9]\d{0,2}(?:,\d{3})+)(?!\d)")
 _MIXED_FRAC_RE = re.compile(r"(^|[\s(\[+\-*/=,])(\d+)\s*\\frac\{(\d+)\}\{(\d+)\}")
-# LaTeX takes a single digit as an unbraced argument, so \frac43 is 4/3.
-_FRAC_ARGS_RE = re.compile(r"\\frac\s*+(?:\{([^{}]*)\}|(\d))\s*+(?:\{([^{}]*)\}|(\d))")
+_LATEX_CMD_RE = re.compile(r"\\[A-Za-z]+")
 # Stripped before unwrapping, since 30\text{degrees} would otherwise become 30degrees.
 _WRAPPED_DEGREE_RE = re.compile(r"\\(?:text|textrm|mathrm|mbox)\s*+\{\s*+(?i:degrees?|deg)\s*+\}\s*+$")
-_DEGREE_RE = re.compile(r"\^\s*+(?:\{\s*+\\circ\s*+\}|\\circ\b)|°|(?i:\b(?:degrees?|deg)\s*+$)")
+_DEGREE_RE = re.compile(r"\^\s*+(?:\{\s*+\\circ\s*+\}|\\circ\b)|\\circ\b|°|(?i:\b(?:degrees?|deg)\s*+$)")
 _LEADING_ASSIGN_RE = re.compile(r"[A-Za-z](?:_\{?[A-Za-z0-9]++\}?)?\s*+=([^=]++)")
 _MATH_NUM_RE = re.compile(r"(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?")
 _LATEX_IDENT_RE = re.compile(r"\\([A-Za-z]+)")
@@ -266,15 +266,79 @@ def _unwrap_commands(text: str) -> str:
     return out
 
 
-def _brace_fractions(s: str) -> str:
-    """``\\frac43`` and ``\\frac{ 4 }3`` become ``\\frac{4}{3}``, also inside a braced argument."""
+def _brace_pairs(text: str) -> dict[int, int]:
+    """Where each ``{`` of ``text`` closes (the index after its ``}``), found in one pass."""
+    pairs: dict[int, int] = {}
+    stack: list[int] = []
+    i, n = 0, len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if ch == "{":
+            stack.append(i)
+        elif ch == "}" and stack:
+            pairs[stack.pop()] = i + 1
+        i += 1
+    return pairs
 
-    def braced(m: re.Match[str]) -> str:
-        num = m[1] if m[1] is not None else m[2]
-        den = m[3] if m[3] is not None else m[4]
-        return f"\\frac{{{_brace_fractions(num.strip())}}}{{{_brace_fractions(den.strip())}}}"
 
-    return _FRAC_ARGS_RE.sub(braced, s)
+def _latex_arg(text: str, pos: int, pairs: dict[int, int]) -> tuple[str, int] | None:
+    """One TeX argument at ``pos``: a brace group, a command or a single letter or digit."""
+    while pos < len(text) and text[pos].isspace():
+        pos += 1
+    if pos >= len(text):
+        return None
+    if text[pos] == "{":
+        end = pairs.get(pos)
+        return (text[pos + 1 : end - 1], end) if end is not None else None
+    if text[pos] == "\\" and (m := _LATEX_CMD_RE.match(text, pos)):
+        return m[0], m.end()
+    # A letter or digit, as in \frac43; anything else, such as \frac(4)(2), is left as written.
+    return (text[pos], pos + 1) if text[pos].isascii() and text[pos].isalnum() else None
+
+
+def _brace_shorthand(text: str, depth: int = 0) -> str:
+    """Brace every ``\\frac`` and ``\\sqrt`` argument, as evals do. TeX takes one token as an
+    unbraced argument, so ``\\frac43`` is 4/3, ``\\frac\\pi12`` is 2pi and ``\\sqrt23`` is 3 sqrt(2)."""
+    if depth > 16:
+        return text
+    for cmd, arity in (("\\frac", 2), ("\\sqrt", 1)):
+        pairs = _brace_pairs(text)
+        out: list[str] = []
+        i = 0
+        next_bracket = None  # the "]" that closes \sqrt[n]; one search serves every \sqrt[ before it
+        while (j := text.find(cmd, i)) >= 0:
+            out.append(text[i:j])
+            pos = j + len(cmd)
+            if pos < len(text) and text[pos].isascii() and text[pos].isalpha():  # \fracture, \sqrtx
+                out.append(cmd)
+                i = pos
+                continue
+            index = ""
+            if arity == 1:
+                k = pos
+                while k < len(text) and text[k].isspace():
+                    k += 1
+                if k < len(text) and text[k] == "[":
+                    if next_bracket is None or 0 <= next_bracket < k:
+                        next_bracket = text.find("]", k)
+                    if next_bracket >= 0:
+                        index, pos = text[k : next_bracket + 1], next_bracket + 1
+            args = []
+            while len(args) < arity and (arg := _latex_arg(text, pos, pairs)) is not None:
+                args.append(arg[0])
+                pos = arg[1]
+            if len(args) < arity:
+                out.append(cmd)
+                i = j + len(cmd)
+                continue
+            out.append(cmd + index + "".join(f"{{{_brace_shorthand(a.strip(), depth + 1)}}}" for a in args))
+            i = pos
+        out.append(text[i:])
+        text = "".join(out)
+    return text
 
 
 def _normalize_math(raw: str) -> str:
@@ -301,7 +365,8 @@ def _normalize_math(raw: str) -> str:
         s = s.replace(src, dst)
     s = _DEGREE_RE.sub("", s).strip() or s  # a bare "degrees" is still an answer
     s = re.sub(r"\\(?:d|t|c)frac(?![A-Za-z])", r"\\frac", s)
-    s = _brace_fractions(s)
+    if len(s) <= _MAX_SHORTHAND_CHARS:
+        s = _brace_shorthand(s)
     s = re.sub(r"\\(?:cdot|times)\b", "*", s)
     s = re.sub(r"\\div\b", "/", s)
     s = s.replace("\\%", "%")
@@ -510,6 +575,15 @@ def math_equivalence_matches(output: str, reference: str | None) -> bool:
     want = _normalize_math(want_raw)
     if ("=" in got) != ("=" in want):  # "x = 5" against "5"
         got, want = _strip_leading_assignment(got), _strip_leading_assignment(want)
+    elif got.count("=") == 1 and want.count("=") == 1:  # "x = 1/2" against "x = 0.5", either way round
+        (g0, g1), (w0, w1) = got.split("="), want.split("=")
+        if _math_equal(g0, w0) and _math_equal(g1, w1) or _math_equal(g0, w1) and _math_equal(g1, w0):
+            return True
+    return _math_equal(got, want)
+
+
+def _math_equal(got: str, want: str) -> bool:
+    got, want = got.strip(), want.strip()
     if not got or not want:
         return False
     if re.sub(r"\s+", "", got).lower() == re.sub(r"\s+", "", want).lower():
