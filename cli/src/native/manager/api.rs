@@ -64,7 +64,7 @@ pub(super) fn api(state: Shared, public: bool) -> Router {
                         };
                         worker.acquire()
                     };
-                    protocol::generate(handle, path, input).await
+                    protocol::generate(handle, path, input, key).await
                 },
             ),
         );

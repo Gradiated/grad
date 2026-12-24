@@ -100,16 +100,33 @@ fn request(wire: Wire, input: Value) -> Result<Value, &'static str> {
     Ok(body)
 }
 #[cfg(unix)]
-pub(super) async fn generate(handle: Arc<Handle>, path: &str, input: Value) -> Response {
+pub(super) async fn generate(
+    handle: Arc<Handle>,
+    path: &str,
+    input: Value,
+    key: String,
+) -> Response {
+    // Translate the alias at the Chat Completions boundary so all frontends
+    // see the requested name and only the worker sees its immutable ID.
+    let alias = input["model"]
+        .as_str()
+        .filter(|name| *name != key)
+        .map(str::to_owned);
+    let restore_alias = move |value: &mut Value| {
+        if let (Some(name), Some(field)) = (&alias, value.get_mut("model")) {
+            *field = json!(name);
+        }
+    };
     let wire = match path {
         "/v1/messages" => Wire::AnthropicMessages,
         "/v1/responses" => Wire::OpenAiResponses,
         _ => Wire::OpenAiChat,
     };
-    let body = match request(wire, input) {
+    let mut body = match request(wire, input) {
         Ok(v) => v,
         Err(e) => return error(path, 400, e),
     };
+    body["model"] = Value::String(key);
     let stream = body["stream"] == true;
     let slot = handle.slot.clone().acquire_owned().await.unwrap();
     let mut res = match handle.client.chat(body).await {
@@ -124,9 +141,10 @@ pub(super) async fn generate(handle: Arc<Handle>, path: &str, input: Value) -> R
         );
     }
     if !stream {
-        let Ok(value) = res.json::<Value>().await else {
+        let Ok(mut value) = res.json::<Value>().await else {
             return error(path, 502, "Invalid worker output");
         };
+        restore_alias(&mut value);
         if wire == Wire::OpenAiChat {
             return Json(value).into_response();
         }
@@ -152,7 +170,8 @@ pub(super) async fn generate(handle: Arc<Handle>, path: &str, input: Value) -> R
                 let line:Vec<u8>=buffer.drain(..=index).collect();
                 let Some(data)=line.strip_prefix(b"data:") else{continue};
                 if data.trim_ascii()==b"[DONE]" { done=true;break }
-                let chunk:Value=serde_json::from_slice(data).map_err(std::io::Error::other)?;
+                let mut chunk:Value=serde_json::from_slice(data).map_err(std::io::Error::other)?;
+                restore_alias(&mut chunk);
                 if wire==Wire::OpenAiChat{yield frame(wire,chunk)}
                 else{
                     let frames=ENGINE.translate_event(&mut state,Wire::OpenAiChat,wire,&chunk).map_err(std::io::Error::other)?;

@@ -79,17 +79,17 @@ def stream_text(response, path):
     return "".join(e["delta"]["text"] for e in events if e["type"] == "content_block_delta")
 
 
-def exercise_api(endpoint):
+def exercise_api(endpoint, *, model=MODEL, prompt=PROMPT, expected=None):
     with HTTP.open(endpoint + "/health", timeout=5) as response:
         assert json.load(response)["status"] == "ok"
     with HTTP.open(endpoint + "/v1/models", timeout=5) as response:
-        assert [m["id"] for m in json.load(response)["data"]] == [MODEL]
+        assert [m["id"] for m in json.load(response)["data"]] == [model]
     for path in ("chat/completions", "responses", "messages"):
-        body = {"model": MODEL, "temperature": 0}
+        body = {"model": model, "temperature": 0}
         if path == "responses":
-            body.update(input=PROMPT, max_output_tokens=32)
+            body.update(input=prompt, max_output_tokens=32)
         else:
-            body.update(messages=[{"role": "user", "content": PROMPT}], max_tokens=32)
+            body.update(messages=[{"role": "user", "content": prompt}], max_tokens=32)
         for stream in (False, True):
             print(f"POST /v1/{path} stream={stream}", flush=True)
             payload = json.dumps(dict(body, stream=stream)).encode()
@@ -99,7 +99,7 @@ def exercise_api(endpoint):
                     text = stream_text(response, path)
                 else:
                     reply = json.load(response)
-                    assert reply["model"] == MODEL, reply
+                    assert reply["model"] == model, reply
                     if path == "chat/completions":
                         text = reply["choices"][0]["message"]["content"]
                     elif path == "responses":
@@ -107,6 +107,8 @@ def exercise_api(endpoint):
                     else:
                         text = reply["content"][0]["text"]
                 assert text.strip(), (path, stream, text)
+                if expected is not None:
+                    assert expected in text.lower(), (path, stream, text)
 
 
 def measure_stream(endpoint, prompt, limit):

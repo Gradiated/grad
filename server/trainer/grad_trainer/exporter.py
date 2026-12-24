@@ -91,6 +91,8 @@ def prepare_bundle(args: dict) -> dict:
 
     bundle = Path(args["bundle"])
     inspect = args["action"] == "inspect_bundle"
+    if not inspect:
+        _check_destination(Path(args["output"]), "gguf", args["quant"])
     with tempfile.TemporaryDirectory(dir=None if inspect else Path(args["output"]).parent) as tmp:
         files = Path(tmp) / "files"
         with bundle.open("rb") as source, io.BufferedReader(_HashingReader(source)) as stream:
@@ -129,7 +131,15 @@ def prepare_bundle(args: dict) -> dict:
                                         tools=tools, quantizer_dir=Path(args["quantizer_dir"]))}
 
 
+def _check_destination(output, fmt, quant):
+    if output.exists() or output.is_symlink():
+        raise FileExistsError(f"Choose a new export directory: {output} already exists")
+    if quant and fmt not in ("gguf", "ollama"):
+        raise ValueError("--quant requires gguf or ollama")
+
+
 def export(bundle: Path, fmt: str, output: Path, quant: str | None = None) -> str:
+    _check_destination(output, fmt, quant)
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
         files = Path(tmp) / "files"
@@ -137,10 +147,6 @@ def export(bundle: Path, fmt: str, output: Path, quant: str | None = None) -> st
 
 
 def _write_export(files, manifest, fmt, output, quant, *, tools=None, quantizer_dir=None):
-    if output.exists() or output.is_symlink():
-        raise FileExistsError(f"Choose a new export directory: {output} already exists")
-    if quant and fmt not in ("gguf", "ollama"):
-        raise ValueError("--quant requires gguf or ollama")
     with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
         dest = Path(tmp) / "result"
         if fmt == "peft_dir":
@@ -179,6 +185,7 @@ def _write_export(files, manifest, fmt, output, quant, *, tools=None, quantizer_
                 (dest / "Modelfile").write_text("FROM ./model.gguf\n")
         else:
             raise ValueError(f"Unknown export format {fmt}")
+        _check_destination(output, fmt, quant)
         dest.rename(output)
     return str(output)
 

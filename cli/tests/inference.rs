@@ -424,8 +424,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
   self.end_headers()
  def do_POST(self):
   req=json.loads(self.rfile.read(int(self.headers['content-length'])))
+  if req["model"] != sys.argv[sys.argv.index("--alias")+1]:
+   self.send_error(404)
+   return
   self.send_response(200)
   self.end_headers()
+  if req.get('stream'):
+   chunk={'model':req['model'],'object':'chat.completion.chunk','choices':[{'index':0,'delta':{'content':req['model']}}]}
+   self.wfile.write(('data: '+json.dumps(chunk)+'\n\ndata: [DONE]\n\n').encode())
+   return
   msg={'role':'assistant','content':revision or str(len(req['messages']))}
   self.wfile.write(json.dumps({'model':req['model'],'object':'chat.completion','id':'chatcmpl-fixture','created':1,'choices':[{'index':0,'message':msg,'finish_reason':'stop'}],'usage':{'prompt_tokens':3,'completion_tokens':1,'total_tokens':4}}).encode())
  def log_message(self,*args): pass
@@ -1546,7 +1553,24 @@ fn queued_versions_share_the_local_resolver_and_protect_active_weights() {
         .to_string();
     let serve = &["serve", "demo", "--port", &port, "--detach", "--offline"];
     assert_eq!(run(serve)["data"]["version"], old);
+    tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+        let c = reqwest::Client::builder().no_proxy().build().unwrap();
+        let url = format!("http://127.0.0.1:{port}/v1/chat/completions");
+        for stream in [false, true] {
+            let body = serde_json::json!({"model":"demo","stream":stream,"messages":[{"role":"user","content":"test"}]});
+            let res = c.post(&url).json(&body).send().await.unwrap().error_for_status().unwrap();
+            let text = res.text().await.unwrap();
+            let data = if stream { text.lines().next().unwrap().strip_prefix("data: ").unwrap() } else { &text };
+            let obj: Value = serde_json::from_str(data).unwrap();
+            assert_eq!(obj["model"], "demo");
+            if stream {
+                assert_eq!(obj["choices"][0]["delta"]["content"], old);
+            }
+        }
+    });
     assert_eq!(run(&["models", "use", "demo@latest"])["ok"], true);
+    assert_eq!(run(serve)["ok"], false);
+    assert_eq!(run(&["logs", "demo"])["data"].as_array().unwrap().len(), 1);
     assert_eq!(run(infer)["ok"], true);
     let both = run(&["ps"]);
     let rows = both["data"].as_array().unwrap();
@@ -1562,8 +1586,54 @@ fn queued_versions_share_the_local_resolver_and_protect_active_weights() {
     assert_eq!(run(&["ps"])["data"][0]["version"], latest);
     let remove = &["models", "remove", "demo", "--yes"];
     assert_eq!(run(remove)["error"]["code"], "model_busy");
+    assert_eq!(
+        run(&["infer", old, "hello", "--local", "--offline"])["ok"],
+        true
+    );
+    let warm = run(&["ps"]);
+    assert_eq!(warm["data"].as_array().unwrap().len(), 1);
+    assert_eq!(warm["data"][0]["version"], old);
     assert_eq!(run(&["stop", "demo"])["ok"], true);
     assert!(run(remove)["data"]["bytes"].as_u64().unwrap() > 0);
     assert!(workspace.join("runs/run_2/artifact.grad.tar.gz").exists());
+    let logs = run(&["logs", "demo"]);
+    assert!(logs["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["model"] == latest));
+    assert!(run(&["logs", old])["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|e| e["model"] == old));
+    assert_eq!(run(&["models", "use", old])["ok"], true);
+    for n in 1..=2 {
+        fs::remove_file(workspace.join(format!("runs/run_{n}/artifact.grad.tar.gz"))).unwrap();
+    }
+    let unpin = run(&["models", "use", "demo@latest"]);
+    assert_eq!(unpin["ok"], true);
+    assert!(unpin["data"]["version"].is_null());
+    assert_eq!(
+        run(&["models", "get", "demo", "--local"])["data"]["id"],
+        latest
+    );
+    assert_eq!(run(infer)["error"]["code"], "missing_bundle");
+    assert_eq!(run(remove)["data"]["model"], latest);
+    assert!(
+        run(&["models", "remove", old, "--yes"])["data"]["bytes"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+    fs::write(
+        workspace.join("runs/run_2/artifact.grad.tar.gz"),
+        "fixture-2",
+    )
+    .unwrap();
+    assert_eq!(
+        run(&["models", "get", "demo", "--local"])["data"]["id"],
+        latest
+    );
     assert!(!workspace.join("server.json").exists());
 }

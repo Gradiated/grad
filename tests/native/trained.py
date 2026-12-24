@@ -10,9 +10,8 @@ from pathlib import Path
 import socket
 import subprocess
 import tempfile
-import urllib.request
 
-from inference import HTTP, MODEL, OPTIONS, seed
+from inference import MODEL, OPTIONS, exercise_api, seed
 
 
 def exercise(home, grad, cache):
@@ -85,14 +84,7 @@ def exercise(home, grad, cache):
         cli("models", "use", first["version"])
         assert "violet" in infer("flowers")
         assert {w["version"] for w in cli("ps")} == {first["version"], second["version"]}
-        with HTTP.open(server["endpoint"] + "/v1/models", timeout=10) as response:
-            assert [m["id"] for m in json.load(response)["data"]] == ["flowers"]
-        body = {"model": "flowers", "messages": [{"role": "user", "content": query}], "temperature": 0,
-                "max_tokens": 18, "chat_template_kwargs": {"enable_thinking": False}}
-        request = urllib.request.Request(server["endpoint"] + "/v1/chat/completions",
-                                         data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
-        with HTTP.open(request, timeout=90) as response:
-            assert "rose" in json.load(response)["choices"][0]["message"]["content"].lower()
+        exercise_api(server["endpoint"], model="flowers", prompt=query, expected="rose")
         cli("stop", "flowers")
         assert cli("ps")[0]["version"] == first["version"]
         cli("stop", first["version"])

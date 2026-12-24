@@ -186,7 +186,7 @@ async fn start() -> CliResult {
 #[serde(tag = "op", rename_all = "snake_case")]
 enum Control {
     Plan,
-    #[serde(alias = "load_planned", alias = "load_adapter")]
+    #[serde(alias = "load_planned", alias = "load_adapter", alias = "load_named")]
     Load {
         worker_env: std::collections::BTreeMap<String, String>,
         spec: Spec,
@@ -207,7 +207,16 @@ async fn control(op: Control) -> CliResult<Value> {
     // Older managers ignore unknown spec fields. Fail closed instead of
     // starting an MLX executable with llama-server arguments.
     let mut payload = serde_json::to_value(&op).map_err(err)?;
-    if matches!(&op, Control::Load{spec,..} if spec.version.is_some() || spec.adapter.is_some()) {
+    if matches!(
+        &op,
+        Control::Load {
+            access: Access::Serve { named: true, .. },
+            ..
+        }
+    ) {
+        payload["op"] = json!("load_named");
+    } else if matches!(&op, Control::Load{spec,..} if spec.version.is_some() || spec.adapter.is_some())
+    {
         payload["op"] = json!("load_adapter");
     } else if matches!(&op, Control::Load{spec,..} if spec.execution!=Execution::LlamaCpp) {
         payload["op"] = json!("load_planned");
@@ -234,7 +243,7 @@ async fn control(op: Control) -> CliResult<Value> {
     if response.status() == 422
         && matches!(
             payload["op"].as_str(),
-            Some("load_planned" | "load_adapter")
+            Some("load_planned" | "load_adapter" | "load_named")
         )
     {
         return Err(err("A previous Grad manager is active. Stop its models and let the manager exit, then retry."));
@@ -361,7 +370,13 @@ pub fn logs(ctx: &Ctx, model: Option<String>) -> CliResult {
         .lines()
         .rev()
         .filter_map(|s| serde_json::from_str::<Value>(s).ok())
-        .filter(|v| model.as_ref().is_none_or(|m| v["model"] == m.as_str()))
+        .filter(|v| {
+            model.as_deref().is_none_or(|filter| {
+                v["model"]
+                    .as_str()
+                    .is_some_and(|id| id == filter || model::version_name(id) == Some(filter))
+            })
+        })
         .take(100)
         .collect();
     for row in rows.iter().rev() {

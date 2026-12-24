@@ -60,6 +60,12 @@ fn file_id(path: &Path, suffix: &str) -> std::io::Result<PathBuf> {
         _ => Err(std::io::Error::other("Expected a model file")),
     }
 }
+// Only trained IDs have a bare name. An @ in a file path is literal.
+pub(super) fn version_name(id: &str) -> Option<&str> {
+    let (name, _) = id.split_once('@')?;
+    (!id.contains('/')).then_some(name)
+}
+
 pub(super) fn lookup_id(raw: String) -> String {
     match ModelRef::file(&raw) {
         Ok(Some(model)) => model.id().to_owned(),

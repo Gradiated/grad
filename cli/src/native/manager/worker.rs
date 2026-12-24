@@ -91,7 +91,7 @@ impl Worker {
     // and saved chats always address the immutable worker registration.
     pub(super) fn id(&self, public: bool) -> &str {
         if public && self.named && self.public() {
-            if let Some((name, _)) = self.spec.model.split_once('@') {
+            if let Some(name) = model::version_name(&self.spec.model) {
                 return name;
             }
         }

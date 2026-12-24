@@ -84,8 +84,9 @@ _watch_cli(sys.argv[1])
         dest = self.root / "peft"
         export(self.bundle, "peft_dir", dest)
         self.assertEqual({p.name for p in dest.iterdir()}, {"adapter_config.json", "adapter_model.safetensors"})
-        with self.assertRaises(FileExistsError):
+        with patch("grad_trainer.exporter.unpack") as unpack, self.assertRaises(FileExistsError):
             export(self.bundle, "peft_dir", dest)
+        unpack.assert_not_called()
         self.assertEqual(self.bundle.read_bytes(), before)
         manifest, files = read_artifact_bundle(self.bundle)
         self.assertEqual(manifest["provenance"]["run_id"], "run_local")

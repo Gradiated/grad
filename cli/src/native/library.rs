@@ -176,40 +176,68 @@ fn select(rows: &mut [Artifact], pins: &mut BTreeMap<String, String>) {
     }
 }
 
+/// Keep missing registrations addressable for inspection and cache cleanup.
+/// Model loading separately requires the resolved bundle to exist.
 pub fn resolve(raw: &str) -> CliResult<Artifact> {
     let id = raw.trim().to_ascii_lowercase();
     let latest = id.strip_suffix("@latest");
-    list()?
-        .into_iter()
-        .find(|a| {
-            a.id == id
-                || (a.name == id && a.selected)
-                || (a.size_bytes > 0 && latest == Some(a.name.as_str()))
-        })
-        .ok_or_else(|| {
-            CliError::general("unknown_model", format!("Unknown local model '{id}'"))
-                .hint("Run grad models list --local")
-        })
+    let mut missing = None;
+    for row in list()? {
+        if row.id == id
+            || (row.name == id && row.selected)
+            || (row.size_bytes > 0 && latest == Some(row.name.as_str()))
+        {
+            return Ok(row);
+        }
+        if missing.is_none()
+            && row.size_bytes == 0
+            && (row.name == id || latest == Some(row.name.as_str()))
+        {
+            missing = Some(row);
+        }
+    }
+    missing.ok_or_else(|| {
+        CliError::general("unknown_model", format!("Unknown local model '{id}'"))
+            .hint("Run grad models list --local")
+    })
 }
 
 pub fn use_version(ctx: &Ctx, raw: &str) -> CliResult {
-    let a = resolve(raw)?;
     let db = index()?;
-    if raw.trim().to_ascii_lowercase().ends_with("@latest") {
-        db.execute("DELETE FROM pins WHERE name=?", [&a.name])
+    let normalized = raw.trim().to_ascii_lowercase();
+    if let Some(name) = normalized.strip_suffix("@latest") {
+        let rows = list()?;
+        let latest = rows.iter().find(|a| a.name == name && a.size_bytes > 0);
+        let cleared = db
+            .execute("DELETE FROM pins WHERE name=?", [name])
             .map_err(err)?;
-    } else {
-        if a.size_bytes == 0 {
-            return Err(err(
-                "This bundle is missing. Restore the original training run first.",
-            ));
+        if latest.is_none() {
+            if cleared == 0 && !rows.iter().any(|a| a.name == name) {
+                return Err(CliError::general(
+                    "unknown_model",
+                    format!("Unknown local model '{name}'"),
+                ));
+            }
+            ctx.out
+                .line(format!("{name} will follow the next available version."));
+            return ctx.out.done(&json!({"model":name,"version":null}));
         }
-        db.execute(
-            "INSERT OR REPLACE INTO pins VALUES(?,?)",
-            params![a.name, a.id],
-        )
-        .map_err(err)?;
+        let version = latest.map(|a| &a.id);
+        ctx.out
+            .line(format!("{name} now follows the latest available version."));
+        return ctx.out.done(&json!({"model":name,"version":version}));
     }
+    let a = resolve(raw)?;
+    if a.size_bytes == 0 {
+        return Err(err(
+            "This bundle is missing. Restore the original training run first.",
+        ));
+    }
+    db.execute(
+        "INSERT OR REPLACE INTO pins VALUES(?,?)",
+        params![a.name, a.id],
+    )
+    .map_err(err)?;
     ctx.out
         .line(format!("{} now selects {} for new sessions.", a.name, a.id));
     ctx.out.done(&json!({"model":a.name,"version":a.id}))
