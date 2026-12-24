@@ -50,6 +50,8 @@ class LocalRun:
             if (prior / "artifact.grad.tar.gz").exists():
                 raise ValueError("This run has already finished.")
             saved = json.loads((prior / "plan.json").read_text())
+            if saved.get("engine", "torch") != plan.get("engine", "torch"):
+                raise ValueError("Resume requires the original training engine.")
             before, after = saved["resolved_config"], plan["resolved_config"]
             changed = sorted(key for key in before.keys() | after.keys()
                              if key not in before or key not in after or before[key] != after[key])

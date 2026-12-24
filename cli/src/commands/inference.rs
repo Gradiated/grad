@@ -80,6 +80,16 @@ fn model_ref(raw: &str) -> CliResult<ModelRef> {
     }
 }
 
+#[cfg(unix)]
+pub async fn optimize(
+    ctx: &Ctx,
+    id: &str,
+    quant: Option<crate::cli::Quantization>,
+    context: Option<u32>,
+) -> CliResult {
+    crate::native::optimize(ctx, canonical(id)?, quant, context).await
+}
+
 pub async fn infer(ctx: &Ctx, args: InferArgs) -> CliResult {
     let model = model_ref(&args.model)?;
     if !(0.0..=2.0).contains(&args.temperature) {

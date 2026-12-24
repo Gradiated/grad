@@ -112,6 +112,12 @@ fn rejected_inputs_do_not_start_runtime() {
         vec!["infer", model, "hi", "--temperature", "nan"],
         vec!["infer", model, "hi", "--local", "--cloud"],
         vec!["infer", model, "hi", "--cloud", "--offline"],
+        vec!["infer", model, "hi", "--cloud", "--engine", "mlx"],
+        vec!["infer", model, "hi", "--cloud", "--device", "cpu"],
+        vec![
+            "infer", model, "hi", "--local", "--engine", "mlx", "--device", "cpu",
+        ],
+        vec!["optimize", model, "--context", "42"],
         vec!["infer", model, "hi", "--cloud"],
         vec!["models", "pull", model, "--max-download-gb", "-1"],
         vec![

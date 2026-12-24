@@ -121,6 +121,7 @@ pub(super) async fn pull(ctx: &Ctx, model: String, download: DownloadArgs) -> Cl
         summary,
         details: BTreeMap::from([
             ("model".into(), spec.model.into()),
+            ("engine".into(), serde_json::json!(spec.execution.engine())),
             ("path".into(), spec.path.display().to_string().into()),
             ("quantization".into(), spec.quant.into()),
         ]),
@@ -140,19 +141,28 @@ pub(super) async fn recommend(_ctx: &Ctx) -> CliResult<Report> {
             Some(false) => "too large",
             None => "unknown",
         };
-        lines.push(format!("{id}  {q}  {:.1} GB  {label}", bytes as f64 / 1e9));
+        lines.push(format!(
+            "{id}  {q}  {:.1} GB  {label}  {} ({})",
+            bytes as f64 / 1e9,
+            plan.execution.engine(),
+            plan.execution.device()
+        ));
         rows.push(
-            serde_json::json!({"model":id,"estimated_bytes":bytes,"context":plan.context,"fits":fits,"quantization":q}),
+            serde_json::json!({"model":id,"engine":plan.execution.engine(),"profile":plan.execution,"device":plan.execution.device(),"estimated_bytes":bytes,"context":plan.context,"fits":fits,"quantization":q}),
         );
     }
     Ok(Report {
         summary: lines.join("\n"),
         details: BTreeMap::from([
             ("memory_bytes".into(), available.into()),
+            (
+                "hardware".into(),
+                serde_json::json!(&*crate::native::HARDWARE),
+            ),
             ("models".into(), rows.into()),
             (
                 "device".into(),
-                if cfg!(target_os = "macos") {
+                if cfg!(target_os = "macos") && !crate::native::HARDWARE.virtual_mac() {
                     "metal"
                 } else {
                     "cpu"
@@ -214,6 +224,8 @@ pub(super) async fn cleanup(ctx: &Ctx, model: Option<String>, yes: bool) -> CliR
 
 pub(super) fn legacy(model: &str, opts: &DownloadArgs) -> CliResult<bool> {
     if !super::catalog::ids().any(|id| id == model)
+        || opts.engine.is_some()
+        || opts.device.is_some()
         || opts.context.is_some()
         || matches!(
             opts.quantization,

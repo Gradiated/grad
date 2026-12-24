@@ -53,6 +53,22 @@ def plan(resolved: dict, device: Device) -> dict:
     return resolved
 
 
+def _check_mlx(config: dict, device: Device) -> None:
+    if device.id != "mps":
+        raise ValueError("MLX training requires an Apple Silicon Mac with Metal available.")
+    if config["recipe_kind"] != "sft" or config["model"] not in {
+        "qwen/qwen3.5-0.8b", "qwen/qwen3.5-2b", "qwen/qwen3.5-4b", "qwen/qwen3.5-9b"
+    }:
+        raise ValueError("MLX training supports local Qwen3.5 text SFT only.")
+    from .backends.lora import DEFAULT_LORA_TARGETS, lora_settings
+
+    adapter = config.get("adapter") or {}
+    if set(lora_settings(adapter)["target_modules"]) - set(DEFAULT_LORA_TARGETS):
+        raise ValueError("MLX SFT supports standard attention and MLP LoRA projections only.")
+    if any(adapter.get(k) for k in ("quantization", "merge_on_export", "train_multimodal_projector")):
+        raise ValueError("MLX SFT requires an unquantized base and PEFT LoRA export.")
+
+
 def _step_summary(metric: dict, total: int | None) -> str:
     step = metric["step"]
     fields = [f"step {step}/{total}" if total else f"step {step}"]
@@ -83,6 +99,9 @@ def _train(args: dict, device: Device, stdout, locks: contextlib.ExitStack) -> d
         directory = Path(args["directory"])
     else:
         resolved = plan(args["resolved"], device)
+        if args.get("engine") == "mlx":
+            _check_mlx(resolved["resolved_config"], device)
+            resolved["engine"] = "mlx"
         if args["plan"]:
             return resolved
         config = resolved["resolved_config"]
@@ -97,7 +116,12 @@ def _train(args: dict, device: Device, stdout, locks: contextlib.ExitStack) -> d
     from .runner_types import Budget, RunCallbacks
 
     print(f"Training on {device.id} · {device.name}", file=sys.stderr)
-    runner = get_recipe_runner(config["recipe_kind"])
+    if not queued and resolved.get("engine") == "mlx":
+        from .recipes.mlx_sft import MLXSFTRunner
+
+        runner = MLXSFTRunner()
+    else:
+        runner = get_recipe_runner(config["recipe_kind"])
     records = json.loads(Path(args["records_path"]).read_text())
     bundle = directory / "artifact.grad.tar.gz"
 

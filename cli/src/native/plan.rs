@@ -14,6 +14,7 @@ const AGENT_CONTEXT: u32 = 32768;
 pub enum Usage {
     Text,
     Agent,
+    Serve,
     Pull,
 }
 
@@ -24,6 +25,8 @@ pub struct Snapshot {
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Settings {
+    #[serde(default)]
+    pub execution: Execution,
     pub context: u32,
     pub quant: String,
     pub estimated_bytes: u64,
@@ -46,6 +49,7 @@ pub async fn snapshot() -> Snapshot {
     }
 }
 pub struct Recommendation {
+    pub execution: Execution,
     pub quant: &'static str,
     pub context: u32,
     pub bytes: u64,
@@ -54,7 +58,7 @@ pub struct Recommendation {
 fn context(usage: Usage, explicit: Option<u32>, running: Option<u32>) -> u32 {
     explicit.unwrap_or_else(|| match usage {
         Usage::Agent => running.unwrap_or_default().max(AGENT_CONTEXT),
-        Usage::Text | Usage::Pull => running.unwrap_or(TEXT_CONTEXT),
+        Usage::Serve | Usage::Text | Usage::Pull => running.unwrap_or(TEXT_CONTEXT),
     })
 }
 fn preference(explicit: Option<Quantization>, active: Option<&str>) -> Quantization {
@@ -86,7 +90,11 @@ impl Snapshot {
     #[cfg(any(unix, test))]
     fn check_replacement(&self, id: &str, plan: &Recommendation) -> CliResult {
         if let Some(active) = self.loaded.get(id) {
-            if active.in_use && (active.context != plan.context || active.quant != plan.quant) {
+            if active.in_use
+                && (active.context != plan.context
+                    || active.quant != plan.quant
+                    || active.execution != plan.execution)
+            {
                 return Err(err(format!(
                     "{id} is in use with different settings. Finish the session or run grad stop {id} before reloading."
                 )));
@@ -95,17 +103,73 @@ impl Snapshot {
         Ok(())
     }
 
+    fn execution(
+        &self,
+        id: &str,
+        opts: &DownloadArgs,
+        usage: Usage,
+        catalog: bool,
+    ) -> CliResult<Execution> {
+        let preferred = self.loaded.get(id).map(|w| w.execution).or_else(|| {
+            (catalog
+                && matches!(usage, Usage::Text | Usage::Pull)
+                && HARDWARE.host == engine::Host::AppleSilicon
+                && HARDWARE.mlx_installed
+                && !assets::gguf_cached(id)
+                && assets::mlx::installed(id))
+            .then_some(Execution::Mlx)
+        });
+        HARDWARE.select(
+            opts,
+            usage,
+            std::env::var_os("GRAD_LLAMA_SERVER").is_some(),
+            catalog,
+            preferred,
+        )
+    }
+
     pub fn recommend(
         &self,
         id: &str,
         usage: Usage,
         opts: &DownloadArgs,
     ) -> CliResult<Recommendation> {
+        let execution = self.execution(id, opts, usage, true)?;
+        let plan = self.recommend_for(id, usage, opts, execution)?;
+        let automatic = matches!(opts.engine, None | Some(crate::cli::LocalEngine::Auto))
+            && opts.device.is_none()
+            && std::env::var_os("GRAD_LLAMA_SERVER").is_none();
+        if !automatic || usage != Usage::Text || self.loaded.contains_key(id) {
+            return Ok(plan);
+        }
+        let Some(profile) = calibration::lookup(id, plan.quant, plan.context) else {
+            return Ok(plan);
+        };
+        // A stored preference never triggers a different download or overrides admission.
+        if profile == execution
+            || (profile == Execution::Mlx && !HARDWARE.mlx_installed)
+            || !profile.variant(id, plan.quant)?.1
+        {
+            return Ok(plan);
+        }
+        let alternative = self.recommend_for(id, usage, opts, profile)?;
+        if alternative.quant == plan.quant && alternative.fits == Some(true) {
+            return Ok(alternative);
+        }
+        Ok(plan)
+    }
+    fn recommend_for(
+        &self,
+        id: &str,
+        usage: Usage,
+        opts: &DownloadArgs,
+        execution: Execution,
+    ) -> CliResult<Recommendation> {
         let (context, preference) = self.settings(id, usage, opts);
         let available = self.capacity(id);
-        let (q4, cached4) = assets::variant(id, "q4")?;
-        let (q8, cached8) = assets::variant(id, "q8")?;
-        let high = memory::estimate(q8, context);
+        let (q4, cached4) = execution.variant(id, "q4")?;
+        let (q8, cached8) = execution.variant(id, "q8")?;
+        let high = memory::estimate(id, q8, context);
         let use_high = match preference {
             Quantization::Q4 => false,
             // Inherited Q8 is a preference when a larger context needs more RAM.
@@ -120,18 +184,18 @@ impl Snapshot {
         let (quant, bytes) = if use_high {
             ("q8", high)
         } else {
-            ("q4", memory::estimate(q4, context))
+            ("q4", memory::estimate(id, q4, context))
         };
-        let fits = if self
-            .loaded
-            .get(id)
-            .is_some_and(|s| s.context == context && s.quant == quant)
-        {
-            Some(true)
-        } else {
-            (available != 0).then(|| memory::fits(bytes, available))
-        };
+        let fits =
+            if self.loaded.get(id).is_some_and(|s| {
+                s.context == context && s.quant == quant && s.execution == execution
+            }) {
+                Some(true)
+            } else {
+                (available != 0).then(|| memory::fits(bytes, available))
+            };
         Ok(Recommendation {
+            execution,
             quant,
             context,
             bytes,
@@ -159,12 +223,23 @@ pub async fn prepare(
     let id = model.id();
     let mode = download::mode(ctx);
     let state = snapshot().await;
+    // Resolve platform support and custom binary paths before fetching weights.
+    let plan = match model {
+        ModelRef::Catalog(_) => Some(state.recommend(id, usage, opts)?),
+        _ => None,
+    };
+    let execution = match &plan {
+        Some(p) => p.execution,
+        None => state.execution(id, opts, usage, false)?,
+    };
     let result = async {
-        // Resolve platform support and custom binary paths before fetching weights.
-        let (binary, managed) = assets::binary()?;
+        let (binary, managed) = match execution {
+            Execution::Mlx => (engine::mlx_binary()?, true),
+            _ => assets::binary()?,
+        };
         let (path, quant, context) = match model {
             ModelRef::Catalog(id) => {
-                let plan = state.recommend(id, usage, opts)?;
+                let plan = plan.expect("catalog plan");
                 // Pull is also useful for preparing files for another machine.
                 if usage != Usage::Pull {
                     state.check_replacement(id, &plan)?;
@@ -173,7 +248,12 @@ pub async fn prepare(
                     }
                 }
                 (
-                    assets::materialize(id, plan.quant, mode, opts).await?,
+                    match execution {
+                        Execution::Mlx => {
+                            assets::mlx::materialize(id, plan.quant, mode, opts).await?
+                        }
+                        _ => assets::materialize(id, plan.quant, mode, opts).await?,
+                    },
                     plan.quant,
                     plan.context,
                 )
@@ -186,7 +266,7 @@ pub async fn prepare(
                 }
                 let path = Path::new(path).canonicalize()?;
                 let (context, _) = state.settings(id, usage, opts);
-                let required = memory::estimate(path.metadata()?.len(), context);
+                let required = memory::estimate(id, path.metadata()?.len(), context);
                 if !state
                     .loaded
                     .get(id)
@@ -202,8 +282,11 @@ pub async fn prepare(
                 (path, quant, context)
             }
         };
-        assets::install(&binary, mode, id, opts).await?;
+        if execution != Execution::Mlx {
+            assets::install(&binary, mode, id, opts).await?;
+        }
         Ok(Spec {
+            execution,
             binary,
             managed,
             model: id.to_owned(),
@@ -241,13 +324,14 @@ fn growing_agent_context_can_downshift_inherited_q8_but_respects_explicit_q8() {
     let id = "qwen/qwen3.5-4b";
     let q8 = assets::variant(id, "q8").unwrap().0;
     let active = Settings {
+        execution: Execution::default(),
         context: TEXT_CONTEXT,
         quant: "q8".into(),
-        estimated_bytes: memory::estimate(q8, TEXT_CONTEXT),
+        estimated_bytes: memory::estimate(id, q8, TEXT_CONTEXT),
         in_use: false,
     };
     let mut snapshot = Snapshot {
-        available: 7 * 1024 * 1024 * 1024 - active.estimated_bytes,
+        available: memory::estimate(id, q8, AGENT_CONTEXT) - active.estimated_bytes,
         loaded: BTreeMap::from([(id.into(), active)]),
     };
     let mut opts = DownloadArgs::default();

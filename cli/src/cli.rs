@@ -29,6 +29,8 @@ pub const ROOT_HELP_GROUPS: &[(&str, &[&str])] = &[
             "papers",
             "train",
             "infer",
+            #[cfg(unix)]
+            "optimize",
             "chat",
             "launch",
             "ps",
@@ -364,6 +366,18 @@ Credentials are written to $XDG_CONFIG_HOME/gradiated/config.json (mode 0600).")
 
     /// Generate one answer from a catalog model (prompt argument or piped stdin)
     Infer(InferArgs),
+    /// Compare installed local runtime settings and remember the fastest for this machine
+    #[cfg(unix)]
+    Optimize {
+        /// Catalog model with previously downloaded weights
+        model: String,
+        /// Match a specific installed quantization
+        #[arg(long, value_enum)]
+        quantization: Option<Quantization>,
+        /// Context window in tokens to calibrate
+        #[arg(long, value_parser = clap::value_parser!(u32).range(512..=262144))]
+        context: Option<u32>,
+    },
     /// Chat with a local or hosted model, or resume a conversation
     Chat(ChatArgs),
     /// Show active local models and the loopback endpoint
@@ -1032,8 +1046,27 @@ pub struct TargetArgs {
     pub cloud: bool,
 }
 
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocalEngine {
+    Auto,
+    LlamaCpp,
+    Mlx,
+}
+
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InferenceDevice {
+    Auto,
+    Cpu,
+}
+
 #[derive(Args, Debug, Default)]
 pub struct DownloadArgs {
+    /// Local runtime (MLX is experimental and text-only on Apple Silicon)
+    #[arg(long, value_enum)]
+    pub engine: Option<LocalEngine>,
+    /// Force CPU placement or use the engine's default
+    #[arg(long, value_enum)]
+    pub device: Option<InferenceDevice>,
     /// Local weights (auto selects the best fit)
     #[arg(long, value_enum)]
     pub quantization: Option<Quantization>,
@@ -1659,6 +1692,9 @@ pub struct TrainArgs {
         value_name = "RUN_DIR"
     )]
     pub resume: Option<PathBuf>,
+    /// Experimental MLX for local text SFT on Apple Silicon
+    #[arg(long, requires="direct", value_parser=["mlx"], conflicts_with="qlora")]
+    pub engine: Option<String>,
     /// Training device on this host (auto, cpu, mps, cuda[:N] or rocm[:N])
     #[arg(long, requires = "direct")]
     pub device: Option<String>,

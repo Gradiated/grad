@@ -69,7 +69,9 @@ async fn prepare(ctx: &Ctx, args: &mut Value, dir: &Path) -> CliResult<Runtime> 
         args["records_path"] = json!(path);
         args["watch_cli"] = json!(true);
     }
-    Ok(if args["plan"] != true {
+    Ok(if args["engine"] == "mlx" && args["plan"] != true {
+        Runtime::Mlx
+    } else if args["plan"] != true {
         Runtime::Standard
     } else if remote {
         // Fetch already installed the runtime. Check the real accelerator.

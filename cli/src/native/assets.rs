@@ -2,6 +2,7 @@
 use super::*;
 use crate::{cli::DownloadArgs, download::Mode};
 mod cache;
+pub(super) mod mlx;
 use cache::fetch;
 pub(super) use cache::{acquire, event};
 use std::{collections::BTreeMap, fs, sync::LazyLock};
@@ -49,7 +50,19 @@ impl Asset {
         file(self).is_ok_and(|p| p.metadata().is_ok_and(|m| m.len() == self.bytes))
     }
 }
+impl Execution {
+    pub(super) fn variant(self, id: &str, quant: &str) -> CliResult<(u64, bool)> {
+        match self {
+            Self::Mlx => mlx::variant(id, quant),
+            _ => variant(id, quant),
+        }
+    }
+}
+
 pub fn cached(id: &str) -> bool {
+    gguf_cached(id) || mlx::installed(id)
+}
+pub(super) fn gguf_cached(id: &str) -> bool {
     RELEASES
         .models
         .get(id)
@@ -62,6 +75,9 @@ pub fn variants(id: &str) -> Value {
     let mut result = json!({});
     for (q, a) in variants {
         result[q] = json!({"bytes":a.bytes,"cached":a.cached()});
+        if let Ok((bytes, cached)) = mlx::variant(id, q) {
+            result[q]["mlx"] = json!({"bytes":bytes,"cached":cached});
+        }
     }
     result
 }
@@ -125,7 +141,7 @@ pub(super) fn worker_env() -> CliResult<BTreeMap<String, String>> {
     Ok(vars)
 }
 pub fn cleanup(model: Option<&str>, yes: bool) -> CliResult<Vec<PathBuf>> {
-    let mut removed = vec![];
+    let mut removed = mlx::cleanup(model, yes)?;
     if !weights()?.is_dir() {
         return Ok(removed);
     }

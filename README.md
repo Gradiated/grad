@@ -321,11 +321,38 @@ grad infer qwen/qwen3.5-0.8b "What is two plus two?" --local
 echo "What is two plus two?" | grad infer qwen/qwen3.5-0.8b --local --offline --json
 ```
 
-A fresh install runs locally. The first local call downloads a pinned llama.cpp build and verified GGUF weights. Apple Silicon uses Metal. The managed Linux x86-64 and arm64 builds use CPU. Set `GRAD_LLAMA_SERVER` to an installed `llama-server` for other builds. These native builds run catalog models without Python. On other platforms, plain `grad infer` and `grad models pull` fall back to the Python runtime where supported. On Intel Macs, set `GRAD_TRAINER_PYTHON` to a compatible environment for that fallback. Pause with Ctrl+C and repeat to resume. To download ahead of time, run `grad models pull qwen/qwen3.5-0.8b`. Use `--max-download-gb 2` to limit uncached model files to 2 GB. Runtime dependencies are separate. Use `grad models remove MODEL` or `grad models prune` to preview cleanup, then repeat with `--yes` to apply.
+A fresh install runs locally. The first local call downloads a pinned llama.cpp build and verified GGUF weights. Physical Apple Silicon Macs default to Metal. Grad uses CPU on virtual Macs that advertise a paravirtual GPU. The managed Linux x86-64 and arm64 builds use CPU. Set `GRAD_LLAMA_SERVER` to an installed `llama-server` for other builds. These native builds run catalog models without Python. On other platforms, plain `grad infer` and `grad models pull` fall back to the Python runtime where supported. On Intel Macs, set `GRAD_TRAINER_PYTHON` to a compatible environment for that fallback. Pause with Ctrl+C and repeat to resume. To download ahead of time, run `grad models pull qwen/qwen3.5-0.8b`. Use `--max-download-gb 2` to limit uncached model files to 2 GB. Runtime dependencies are separate. Use `grad models remove MODEL` or `grad models prune` to preview cleanup, then repeat with `--yes` to apply.
 
 `cached_locally` indicates that the pinned files are present at the expected sizes. Pull and inference verify changed files before use. Concurrent pulls and inference for the same model wait for the active operation. Set `GRAD_MODEL_LOCK_TIMEOUT_SECONDS` to bound the wait, or use `0` to fail immediately if busy.
 
 `grad target` shows where inference runs. Signing in with `grad login` selects Cloud only when the login grants inference access and no target is saved. Training-only logins leave the target unchanged. A saved local target survives login and logout. A Cloud API key also selects Cloud when no target is saved. Cloud requests send the prompt to Gradiated and can incur charges. Use `grad target local` or `grad target cloud` to switch persistently, or pass `--local` or `--cloud` to override once. These settings apply to inference. Unflagged `grad models list` and `grad models get` query the training server. Use `--local` or `--cloud` for the inference catalog, or `grad capabilities` for the active inference target.
+
+### Tune local inference
+
+`grad models recommend --json` shows the detected hardware and each model's estimated memory at the selected context and quantization. `grad ps --json` shows the running engine and profile. Use `--device cpu` to force managed CPU inference or `--device auto` to leave placement to llama.cpp. An explicit `GRAD_LLAMA_SERVER` keeps its own launch settings.
+
+```sh
+MODEL=qwen/qwen3.5-0.8b
+grad models pull "$MODEL" --quantization q4
+grad optimize "$MODEL" --quantization q4 --context 8192
+grad infer "$MODEL" "What is two plus two?" --local --quantization q4 --context 8192
+```
+
+Run `grad optimize` on an idle machine after stopping local workers. It uses installed files and synthetic prompts offline. Each candidate gets a warmup and three 24-token replies per workload. Grad switches profiles when the average relative latency across short and longer prompts improves by more than 10% and neither workload slows by more than 5%. The preference stays on this machine in SQLite and applies to new automatic local infer and chat sessions at the same model, precision and context. Active sessions and explicit settings take precedence. Re-run after hardware or runtime upgrades.
+
+### Experimental MLX on Apple Silicon
+
+The native Swift worker uses separate, verified MLX weights. Pull both formats at the same precision to include MLX in calibration on physical Apple Silicon. MLX supports plain text for catalog models. Public serving defaults to llama.cpp for tool compatibility. Coding agents, GGUF files and Grad bundles use llama.cpp.
+
+```sh
+grad models pull qwen/qwen3.5-0.8b --engine mlx --quantization q4
+grad infer qwen/qwen3.5-0.8b "What is two plus two?" --local --engine mlx --offline
+grad serve qwen/qwen3.5-0.8b --engine mlx --detach
+```
+
+From a source checkout with Xcode 26 and the Metal toolchain, build the CLI with `cargo build --locked --bin grad`, run `bash cli/mlx/build.sh`, then copy `target/grad-mlx/{grad-mlx,mlx.metallib}` beside `target/debug/grad`. Run `python3 tests/native/inference.py --mlx` for the isolated end-to-end test.
+
+For text SFT, add `--engine mlx` to `grad train --local` on Apple Silicon with macOS 15 or newer. This uses the managed Python training environment with MLX, the unquantized Qwen3.5 base (0.8B, 2B, 4B or 9B) and PEFT LoRA export. Resume with the same engine. The default trainer remains PyTorch. Use it for media, other recipes, merged exports or continuing from an existing adapter.
 
 ### Chat, serve and launch coding agents
 
