@@ -348,6 +348,30 @@ class MemoryTests(TorchCase):
         head.bias.requires_grad_(True)
         self.assertFalse(tc._frozen_linear(head, h))
 
+    def test_global_hooks_preserve_frozen_projection_gradients(self) -> None:
+        import torch
+        import torch.nn.functional as F
+        from grad_trainer.backends import torch_common as tc
+
+        torch.manual_seed(7)
+        head = torch.nn.Linear(8, 17).requires_grad_(False)
+        h = torch.randn(5, 8, requires_grad=True)
+        labels = torch.tensor([2, 0, -100, 5, 11])
+        scales = torch.randn(5)
+        hooks = torch.nn.modules.module
+        for register, hook in (
+            (hooks.register_module_forward_hook, lambda m, args, out: out * 2 if m is head else None),
+            (hooks.register_module_forward_pre_hook, lambda m, args: (args[0] * 2,) if m is head else None),
+        ):
+            with self.subTest(hook=register.__name__), register(hook):
+                expected = F.cross_entropy(head(h), labels, reduction="none")
+                actual, _ = tc.chunked_cross_entropy(head, h, labels, chunk=3)
+                torch.testing.assert_close(actual, expected)
+                torch.testing.assert_close(
+                    torch.autograd.grad(actual, h, scales)[0], torch.autograd.grad(expected, h, scales)[0],
+                )
+        self.assertTrue(tc._frozen_linear(head, h))
+
     def test_frozen_cpu_projection_handles_extreme_logits_and_ignored_rows(self) -> None:
         import torch
         import torch.nn.functional as F

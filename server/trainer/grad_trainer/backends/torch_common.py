@@ -972,6 +972,8 @@ class _FrozenLinearLoss(torch.autograd.Function):
 
 def _frozen_linear(head: Any, h: torch.Tensor) -> bool:
     # Wrappers or hooks may mix rows or carry their own trainable parameters.
+    # Check global hooks at each call because they can change after model setup.
+    hooks = torch.nn.modules.module
     return (
         h.device.type in ("cpu", "mps")
         and h.dtype == torch.float32
@@ -982,6 +984,10 @@ def _frozen_linear(head: Any, h: torch.Tensor) -> bool:
         and not head._forward_pre_hooks
         and not head._backward_hooks
         and not head._backward_pre_hooks
+        and not hooks._global_forward_hooks
+        and not hooks._global_forward_pre_hooks
+        and not hooks._global_backward_hooks
+        and not hooks._global_backward_pre_hooks
     )
 
 
