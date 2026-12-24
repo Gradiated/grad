@@ -247,35 +247,52 @@ def _indexed(attrs: dict[str, Any], prefix: str) -> list[dict[str, Any]]:
     return [items[i] for i in sorted(items)]
 
 
-def _tool_call(call: dict[str, Any]) -> dict[str, Any]:
+def _json_object(value: Any) -> dict[str, Any] | None:
+    value = maybe_json(value.strip()) if isinstance(value, str) else value
+    return value if isinstance(value, dict) else None
+
+
+def _tool_call(call: dict[str, Any]) -> dict[str, Any] | None:
+    """An OpenAI tool call, or None when the trace has no name for it or its arguments are cut off."""
     arguments = call.get("arguments")
-    function = {"name": str(call["name"]), "arguments": {} if arguments in (None, "") else arguments}
-    out = {"type": "function", "function": function}
+    if arguments is None or (isinstance(arguments, str) and not arguments.strip()):
+        arguments = {}
+    if not call.get("name") or _json_object(arguments) is None:
+        return None
+    out = {"type": "function", "function": {"name": str(call["name"]), "arguments": arguments}}
     return out if call.get("id") is None else {"id": str(call["id"]), **out}
 
 
+_BLOCK_TYPES = {"text", "tool_use", "tool_result", "thinking", "redacted_thinking", "image", "document", "image_url", "input_audio"}
+
+
 def _is_blocks(content: Any) -> bool:
-    kinds = ("text", "tool_use", "tool_result", "thinking", "redacted_thinking")
-    return isinstance(content, list) and bool(content) and all(isinstance(b, dict) and b.get("type") in kinds for b in content)
+    return (
+        isinstance(content, list)
+        and all(isinstance(b, dict) and isinstance(b.get("type"), str) for b in content)
+        and any(b["type"] in _BLOCK_TYPES for b in content)
+    )
 
 
 def _content_parts(content: Any) -> list[dict[str, Any]]:
-    """Indexed message content as typed parts. Anthropic content blocks are mapped; anything else is
-    the message's own text."""
+    """Indexed message content as typed parts. Content blocks are mapped one by one; anything else
+    is the message's own text."""
     if not _is_blocks(content):
         text = json.dumps(content, ensure_ascii=False) if isinstance(content, (dict, list)) else content
-        return [] if text is None else [{"type": "text", "content": text}]
+        return [] if text in (None, "") else [{"type": "text", "content": text}]
     parts = []
     for block in content:
         if block["type"] == "text":
             parts.append({"type": "text", "content": block.get("text")})
+        elif block["type"] == "thinking":
+            parts.append({"type": "reasoning", "content": block.get("thinking")})
         elif block["type"] == "tool_use":
             parts.append({"type": "tool_call", "id": block.get("id"), "name": block.get("name"), "arguments": block.get("input")})
         elif block["type"] == "tool_result":
             result = message({"content": block.get("content")}, "tool")["content"]
             parts.append({"type": "tool_call_response", "id": block.get("tool_use_id"), "response": result})
         else:
-            parts.append({"type": "reasoning"})
+            parts.append({"type": block["type"]})  # media and hosted tools have no place in the record
     return parts
 
 
@@ -292,7 +309,7 @@ def _indexed_messages(attrs: dict[str, Any], prefix: str, default_role: str) -> 
         blocks = _indexed(msg, "contents")
         if not (calls or blocks or "role" in msg or "content" in msg):
             continue  # only a finish reason: the exporter didn't capture content
-        content = msg.get("content") or None
+        content = msg.get("content")
         if prefix.startswith("gen_ai."):  # OpenLLMetry writes content blocks as a JSON string
             decoded = maybe_json(content)
             content = decoded if _is_blocks(decoded) else content
@@ -303,13 +320,13 @@ def _indexed_messages(attrs: dict[str, Any], prefix: str, default_role: str) -> 
         # The same calls may be in the content blocks, which are never cut off part-way.
         in_blocks = {p.get("id") for p in parts if p["type"] == "tool_call"}
         parts += [{**c, "type": "tool_call"} for c in calls if not in_blocks or c.get("id") not in {None, *in_blocks}]
-        messages.extend(_parts_messages({**msg, "parts": parts}, default_role))
+        messages.extend(_parts_messages({**msg, "parts": parts}, default_role, separator="\n"))
     return messages
 
 
-def _parts_messages(msg: dict[str, Any], default_role: str) -> list[dict[str, Any]]:
+def _parts_messages(msg: dict[str, Any], default_role: str, separator: str = "") -> list[dict[str, Any]]:
     """A semantic conventions message (``role`` and typed ``parts``): each tool response becomes a
-    ``tool`` message of its own, followed by the message's text and tool calls."""
+    ``tool`` message of its own, followed by the message's text, reasoning and tool calls."""
     parts = [p for p in msg["parts"] if isinstance(p, dict)]
     out = []
     for part in parts:
@@ -317,13 +334,19 @@ def _parts_messages(msg: dict[str, Any], default_role: str) -> list[dict[str, An
             result = part.get("response", part.get("result"))  # Pydantic AI writes ``result``
             content = result if result is None or isinstance(result, str) else json.dumps(result, ensure_ascii=False)
             out.append(message({"content": content, "tool_call_id": part.get("id"), "name": part.get("name")}, "tool"))
-    calls = [_tool_call(p) for p in parts if p.get("type") == "tool_call" and p.get("name")]
-    text = "\n".join(str(p["content"]) for p in parts if p.get("type") == "text" and p.get("content"))
+    calls = [call for p in parts if p.get("type") == "tool_call" and (call := _tool_call(p))]
+
+    def text_of(*types: str) -> str:
+        return separator.join(str(p["content"]) for p in parts if p.get("type") in types and p.get("content") not in (None, ""))
+
+    text = text_of("text")
     role = msg.get("role", default_role)
-    # Reasoning, or a call without its name: the turn wasn't empty, so don't import it as an empty reply.
+    # Reasoning alone, or a call that was cut off: the turn wasn't empty, so don't import it as an empty reply.
     omitted = role == "assistant" and any(p.get("type") not in ("text", "tool_call_response") for p in parts)
     if text or calls or not (out or omitted):
         turn = {"role": role, "content": text or (None if calls else ""), "tool_calls": calls}
+        if role == "assistant" and (reasoning := text_of("reasoning", "thinking")):  # Pydantic AI writes ``thinking``
+            turn["reasoning_content"] = reasoning
         out.append(message({**turn, "tool_call_id": msg.get("tool_call_id"), "name": msg.get("name")}, role))
     return out
 
@@ -363,37 +386,36 @@ def otel_messages(attrs: dict[str, Any]) -> list[dict[str, Any]]:
 def _system_instructions(value: Any) -> str:
     """The instructions' text: a string, a part or a list of either, possibly as JSON."""
     decoded = maybe_json(value)
+    if isinstance(decoded, dict) and decoded.get("type") != "text":  # a prompt that is itself JSON
+        return value if isinstance(value, str) else json.dumps(decoded, ensure_ascii=False)
     parts = decoded if isinstance(decoded, list) else [decoded]
     texts = [p.get("content") if isinstance(p, dict) and p.get("type") == "text" else p for p in parts]
-    if isinstance(value, str) and isinstance(decoded, dict) and texts == [decoded]:
-        return value  # a plain prompt that happens to be JSON
     return "\n".join(t for t in texts if isinstance(t, str) and t)
 
 
-def _json_object(value: Any) -> dict[str, Any] | None:
-    value = maybe_json(value.strip()) if isinstance(value, str) else value
-    return value if isinstance(value, dict) else None
-
-
 def otel_tools(attrs: dict[str, Any]) -> list[dict[str, Any]]:
-    """The span's function tools in OpenAI format. Exporters write each tool as its provider does:
-    OpenAI's nested or flat form, or Anthropic's ``input_schema``."""
-    raw = maybe_json(attrs.get("gen_ai.tool.definitions"))
-    if not isinstance(raw, list):
-        raw = [t["tool.json_schema"] for t in _indexed(attrs, "llm.tools") if t.get("tool.json_schema")]  # OpenInference
-        raw = raw or _indexed(attrs, "llm.request.functions")  # OpenLLMetry
+    """The span's function tools in OpenAI format, from the first exporter's keys that have any."""
+    definitions = maybe_json(attrs.get("gen_ai.tool.definitions"))
+    sources = (
+        definitions if isinstance(definitions, list) else [],
+        [t.get("tool.json_schema") for t in _indexed(attrs, "llm.tools")],  # OpenInference
+        _indexed(attrs, "llm.request.functions"),  # OpenLLMetry
+    )
+    return next((tools for source in sources if (tools := _function_tools(source))), [])
+
+
+def _function_tools(definitions: list[Any]) -> list[dict[str, Any]]:
+    """Exporters write each tool as its provider does: OpenAI's nested or flat form, or Anthropic's
+    ``input_schema``. Hosted tools and OpenAI's free-form custom tools take no JSON arguments."""
     tools = []
-    for tool in filter(None, map(_json_object, raw)):
-        nested = tool.get("function")
-        fn = nested if isinstance(nested, dict) else tool
-        # Hosted tools and OpenAI's free-form custom tools aren't called with JSON arguments.
-        callable_ = fn is nested or tool.get("type", "function") == "function" or tool.get("input_schema") is not None
-        if not (callable_ and fn.get("name")):
+    for tool in filter(None, map(_json_object, definitions)):
+        nested = isinstance(tool.get("function"), dict)
+        fn = tool["function"] if nested else tool
+        schema = fn.get("input_schema") if fn.get("parameters") is None else fn["parameters"]
+        if not fn.get("name") or not (nested or tool.get("type", "function") == "function" or tool.get("input_schema") is not None):
             continue
-        parameters = _json_object(fn.get("parameters", fn.get("input_schema")))
-        extra = {k: v for k, v in fn.items() if k not in ("name", "description", "parameters")} if fn is nested else {}
-        function = {"name": fn["name"], **drop_none(description=fn.get("description"), parameters=parameters), **extra}
-        tools.append({"type": "function", "function": function})
+        fields = drop_none(description=fn.get("description"), parameters=_json_object(schema), strict=fn.get("strict"))
+        tools.append({"type": "function", "function": {"name": fn["name"], **fields}})
     return tools
 
 

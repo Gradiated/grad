@@ -452,6 +452,48 @@ class ConnectorEdgeCaseTests(unittest.TestCase):
             with self.subTest(attrs=attrs):
                 self.assertEqual(normalize_traces([{"attributes": attrs}])[0]["messages"], [{"role": "user", "content": "q"}])
 
+    def test_otel_reasoning_is_kept_beside_the_reply(self) -> None:
+        block = "llm.output_messages.0.message.contents"
+        parts = [{"type": "thinking", "content": "hm"}, {"type": "text", "content": "a"}]
+        for attrs in (
+            {"gen_ai.completion.0.content": json.dumps([{"type": "thinking", "thinking": "hm"}, {"type": "text", "text": "a"}])},
+            {f"{block}.0.message_content.type": "reasoning", f"{block}.0.message_content.text": "hm", f"{block}.1.message_content.text": "a"},
+            {"gen_ai.input.messages": [], "gen_ai.output.messages": [{"role": "assistant", "parts": parts}]},
+        ):
+            with self.subTest(attrs=attrs):
+                expected = [{"role": "assistant", "content": "a", "reasoning_content": "hm"}]
+                self.assertEqual(normalize_traces([{"attributes": attrs}])[0]["messages"], expected)
+
+    def test_otel_calls_with_cut_off_arguments_are_dropped(self) -> None:
+        """The chat templates refuse arguments that aren't a JSON object, which would fail the training run."""
+        call = "gen_ai.completion.0.tool_calls"
+        attrs = {
+            "gen_ai.prompt.0.content": "q",
+            f"{call}.0.name": "f",
+            f"{call}.0.arguments": '{"city": "Par',
+            f"{call}.1.name": "f",
+            f"{call}.1.arguments": '{"city": "Lyon"}',
+        }
+        calls = normalize_traces([{"attributes": attrs}])[0]["messages"][1]["tool_calls"]
+        self.assertEqual([c["function"]["arguments"] for c in calls], ['{"city": "Lyon"}'])
+        del attrs[f"{call}.1.name"]
+        self.assertEqual(normalize_traces([{"attributes": attrs}])[0]["messages"], [{"role": "user", "content": "q"}])
+
+    def test_otel_message_text(self) -> None:
+        # Semantic conventions parts are joined as they are.
+        parts = [{"type": "text", "content": "Hel"}, {"type": "text", "content": "lo"}]
+        rec = normalize_traces([{"attributes": {"gen_ai.input.messages": [{"role": "user", "parts": parts}]}}])[0]
+        self.assertEqual(rec["messages"], [{"role": "user", "content": "Hello"}])
+        # An image block doesn't turn the message into its raw JSON, and a result of 0 is not empty.
+        blocks = [{"type": "image", "source": {"data": "aGk="}}, {"type": "text", "text": "What is this?"}]
+        attrs = {
+            "gen_ai.prompt.0.role": "user",
+            "gen_ai.prompt.0.content": json.dumps(blocks),
+            "gen_ai.prompt.1.role": "tool",
+            "gen_ai.prompt.1.content": 0,
+        }
+        self.assertEqual([m["content"] for m in normalize_traces([{"attributes": attrs}])[0]["messages"]], ["What is this?", "0"])
+
     def test_otlp_single_message_object(self) -> None:
         turns = {"gen_ai.input.messages": {"role": "user", "content": "q"}, "gen_ai.output.messages": {"role": "assistant", "content": "a"}}
         attrs = [{"key": k, "value": _otlp(v)} for k, v in turns.items()]
@@ -471,15 +513,18 @@ class ConnectorEdgeCaseTests(unittest.TestCase):
             ({"name": "f", "parameters": f"\n {json.dumps(schema)}"}, function(parameters=schema)),
             ({"name": "f", "parameters": '{"type": "obj'}, function()),  # cut off by the exporter
             ({"type": "function", "function": {"name": "f", "parameters": json.dumps(schema), "strict": True}}, function(parameters=schema, strict=True)),
+            ({"type": "function", "name": "f", "parameters": schema, "strict": True}, function(parameters=schema, strict=True)),
+            ({"name": "f", "parameters": None, "input_schema": schema}, function(parameters=schema)),
             ({"type": "custom", "name": "f", "input_schema": schema}, function(parameters=schema)),  # Anthropic
             ({"type": "custom", "name": "f", "format": {"type": "text"}}, None),  # OpenAI free-form input
         )
         for definition, expected in cases:
             with self.subTest(definition=definition):
                 self.assertEqual(tools({"gen_ai.tool.definitions": [definition]}), expected)
-        # An OpenInference tool without a schema doesn't hide OpenLLMetry's definitions.
-        both = {"llm.tools.0.tool.name": "f", "llm.request.functions.0.name": "f", "llm.request.functions.0.input_schema": json.dumps(schema)}
-        self.assertEqual(tools(both), function(parameters=schema))
+        # An OpenInference tool with no schema, or one that was cut off, doesn't hide OpenLLMetry's definitions.
+        openllmetry = {"llm.request.functions.0.name": "f", "llm.request.functions.0.input_schema": json.dumps(schema)}
+        for tool in ({"llm.tools.0.tool.name": "f"}, {"llm.tools.0.tool.json_schema": '{"type": "function", "fu'}):
+            self.assertEqual(tools({**tool, **openllmetry}), function(parameters=schema))
 
     def test_otel_system_instruction_shapes(self) -> None:
         part = {"type": "text", "content": "Be brief."}
@@ -487,8 +532,9 @@ class ConnectorEdgeCaseTests(unittest.TestCase):
             with self.subTest(value=value):
                 attrs = {"gen_ai.system_instructions": value, "gen_ai.input.messages": "q"}
                 self.assertEqual(normalize_traces([{"attributes": attrs}])[0]["messages"][0], {"role": "system", "content": "Be brief."})
-        attrs = {"gen_ai.system_instructions": '{"persona": "x"}', "gen_ai.input.messages": "q"}
-        self.assertEqual(normalize_traces([{"attributes": attrs}])[0]["messages"][0]["content"], '{"persona": "x"}')
+        for value in ('{"persona": "x"}', {"persona": "x"}):  # a prompt that is itself JSON
+            attrs = {"gen_ai.system_instructions": value, "gen_ai.input.messages": "q"}
+            self.assertEqual(normalize_traces([{"attributes": attrs}])[0]["messages"][0]["content"], '{"persona": "x"}')
 
     def test_otlp_malformed_kvlist_entries_are_skipped(self) -> None:
         values = [None, {"value": {"stringValue": "x"}}, {"key": "role", "value": {"stringValue": "user"}}, {"key": "content", "value": {"stringValue": "q"}}]
