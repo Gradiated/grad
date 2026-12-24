@@ -7,6 +7,11 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
+## [0.10.0] - 2026-12-24
+
+- Choose local inference settings by machine and add experimental Apple MLX support ([#311](https://github.com/Gradiated/grad/pull/311))
+- Reduce local training memory and tune high-core Linux inference ([#310](https://github.com/Gradiated/grad/pull/310))
+
 - Tune local inference with `grad optimize` and inspect the selected engine with `grad ps`.
 - Try experimental MLX text inference and LoRA training on Apple Silicon.
 
