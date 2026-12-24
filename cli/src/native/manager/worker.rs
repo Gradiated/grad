@@ -3,24 +3,39 @@ use super::*;
 use std::{collections::BTreeSet, io::Write};
 use tokio::process::{Child, Command};
 
-// The managed Linux x64 build runs on CPU. On wide hosts decoding is
-// bandwidth bound well before prefill. Keep weights file-backed instead
-// of retaining a second packed copy. Leave custom/GPU engines alone.
-#[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
-fn cpu_args(managed: bool, threads: usize, avx512: bool) -> &'static [&'static str] {
-    if managed && threads >= 16 && avx512 {
-        &["--threads", "8", "--threads-batch", "12", "--no-repack"]
-    } else {
-        &[]
+fn tune_worker(cmd: &mut Command, managed: bool, threads: usize, linux_avx512: bool) {
+    if !managed {
+        return;
+    }
+    // Recurrent checkpoints can each cost tens of MiB, even with --cache-ram 0.
+    // Keep recent turns fast and recompute older branches from the prompt.
+    cmd.args(["--ctx-checkpoints", "8"]);
+    if linux_avx512 && threads >= 16 {
+        // Decode saturates bandwidth before prefill. Keep weights file-backed
+        // instead of retaining a second packed copy on this CPU build.
+        cmd.args(["--threads", "8", "--threads-batch", "12", "--no-repack"]);
     }
 }
 
 #[test]
-fn cpu_tuning_is_scoped_to_wide_managed_workers() {
-    assert!(cpu_args(false, 16, true).is_empty());
-    assert!(cpu_args(true, 8, true).is_empty());
-    assert!(cpu_args(true, 16, false).is_empty());
-    assert!(cpu_args(true, 16, true).contains(&"--no-repack"));
+fn managed_workers_bound_checkpoints_independently_of_cpu_tuning() {
+    let args = |managed, threads, linux_avx512| {
+        let mut cmd = Command::new("llama-server");
+        tune_worker(&mut cmd, managed, threads, linux_avx512);
+        cmd.as_std()
+            .get_args()
+            .map(|arg| arg.to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert!(args(false, 16, true).is_empty());
+    assert_eq!(args(true, 8, true), ["--ctx-checkpoints", "8"]);
+    assert_eq!(args(true, 16, false), ["--ctx-checkpoints", "8"]);
+    let wide = args(true, 16, true);
+    assert_eq!(&wide[..2], ["--ctx-checkpoints", "8"]);
+    assert_eq!(
+        &wide[2..],
+        ["--threads", "8", "--threads-batch", "12", "--no-repack"]
+    );
 }
 
 #[derive(PartialEq, Eq)]
@@ -210,11 +225,15 @@ impl Worker {
         let mut cmd = Command::new(binary);
         cmd.envs(&worker_env);
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        cmd.args(cpu_args(
+        let linux_avx512 = std::is_x86_feature_detected!("avx512f");
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        let linux_avx512 = false;
+        tune_worker(
+            &mut cmd,
             assets::managed_binary().is_ok_and(|path| path == *binary),
             std::thread::available_parallelism().map_or(1, usize::from),
-            std::is_x86_feature_detected!("avx512f"),
-        ));
+            linux_avx512,
+        );
         let library_var = if cfg!(target_os = "macos") {
             "DYLD_LIBRARY_PATH"
         } else {
@@ -260,7 +279,9 @@ impl Worker {
         let deadline = Instant::now() + Duration::from_secs(180);
         loop {
             if let Some(exit) = child.try_wait()? {
-                return Err(err(format!("llama-server exited during startup ({exit}). Check the GGUF, available memory and runtime compatibility.")));
+                return Err(err(format!(
+                    "llama-server exited during startup ({exit}). Check the GGUF, available memory and runtime compatibility."
+                )));
             }
             if client
                 .get("http://localhost/health")

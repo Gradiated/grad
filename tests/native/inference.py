@@ -109,37 +109,62 @@ def exercise_api(endpoint):
                 assert text.strip(), (path, stream, text)
 
 
-def measure(endpoint, pid, cold_seconds):
-    """Report warm service latency and worker RSS without timing gates on shared CI."""
+def measure_stream(endpoint, prompt, limit):
     body = {
-        "model": MODEL, "temperature": 0, "max_tokens": 64, "stream": True,
+        "model": MODEL, "temperature": 0, "max_tokens": limit, "stream": True,
         "stream_options": {"include_usage": True},
-        "messages": [{"role": "user", "content": "Write a detailed essay about the lifecycle of a star."}],
+        "messages": [{"role": "user", "content": prompt}],
     }
     request = urllib.request.Request(
         endpoint + "/v1/chat/completions", json.dumps(body).encode(), {"Content-Type": "application/json"},
     )
     start = time.monotonic()
     first = last = None
-    tokens = 0
+    usage = {}
+    evaluated = None
     with HTTP.open(request, timeout=90) as response:
         for line in response:
             if not line.startswith(b"data:") or line[5:].strip() == b"[DONE]":
                 continue
             event = json.loads(line[5:])
             if event.get("usage"):
-                tokens = event["usage"]["completion_tokens"]
+                usage = event["usage"]
+            if event.get("timings"):
+                evaluated = event["timings"].get("prompt_n", evaluated)
             if event.get("choices") and event["choices"][0]["delta"].get("content"):
                 last = time.monotonic()
                 if first is None:
                     first = last
-    assert first is not None and 0 < tokens <= 64
+    tokens = usage["completion_tokens"]
+    assert first is not None and 0 < tokens <= limit
+    return {
+        "first_text_ms": round((first - start) * 1000),
+        "prompt_tokens": usage["prompt_tokens"], "evaluated_tokens": evaluated,
+        "completion_tokens": tokens,
+        "decode_tokens_per_sec": round((tokens - 1) / (last - first), 2) if last > first else None,
+    }
+
+
+def measure(endpoint, pid, cold_seconds):
+    """Check actual prefix reuse without timing gates on shared CI runners."""
+    prefix = "".join(f"Observation {i}: The probe detected hydrogen in the atmosphere.\n" for i in range(64))
+    prompt = prefix + "Write a detailed essay about the lifecycle of a star."
+    initial = measure_stream(endpoint, prompt, 64)
+    replay = measure_stream(endpoint, prompt, 8)
+    edit = measure_stream(endpoint, prefix + "Write a detailed essay about the lifecycle of a planet.", 8)
+    # Exceed a default 512-token microbatch, so even the edited document
+    # should be able to resume from a checkpoint inside the shared prefix.
+    assert initial["prompt_tokens"] > 512
+    assert replay["prompt_tokens"] == initial["prompt_tokens"]
+    for sample in (replay, edit):
+        evaluated = sample["evaluated_tokens"]
+        # A few shared chat-template tokens alone don't count as document reuse.
+        assert evaluated is not None and 0 < evaluated <= sample["prompt_tokens"] - 128, sample
     rss = int(subprocess.check_output(["ps", "-o", "rss=", "-p", str(pid)]))
     report = {
         "host": f"{platform.system()} {platform.machine()}", "model": MODEL,
-        "cold_infer_ms": round(cold_seconds * 1000), "warm_first_text_ms": round((first - start) * 1000),
-        "completion_tokens": tokens, "worker_rss_mib": round(rss / 1024),
-        "decode_tokens_per_sec": round((tokens - 1) / (last - first), 2) if last > first else None,
+        "cold_infer_ms": round(cold_seconds * 1000), "worker_rss_mib": round(rss / 1024),
+        "initial": initial, "replay": replay, "edited_suffix": edit,
     }
     print(json.dumps(report), flush=True)
     if summary := os.getenv("GITHUB_STEP_SUMMARY"):

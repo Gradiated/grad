@@ -7,6 +7,7 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
+- Limit local chat memory growth by keeping eight recent inference checkpoints. Revisiting older turns may take longer.
 - Reduce peak CPU and Apple Silicon training memory for large vocabularies.
 - Speed up local generation and reduce worker memory on high-core-count AVX-512 Linux machines.
 
