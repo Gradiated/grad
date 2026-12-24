@@ -920,6 +920,22 @@ def _chunk_cross_entropy_with_entropy(
     return F.cross_entropy(logits, targets, reduction="none"), logits.argmax(-1) == targets, _logits_entropy(logits)
 
 
+def _cpu_linear_loss(
+    head: torch.nn.Linear, h: torch.Tensor, targets: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Reuse the fresh FP32 projection for log probabilities, then d(loss)/d(logits)."""
+    logits = head(h)
+    correct = logits.argmax(-1) == targets
+    torch.log_softmax(logits, dim=-1, out=logits)
+    loss = F.nll_loss(logits, targets, reduction="none")
+    # Cross entropy has gradient p - one_hot(target). Route ignored targets
+    # to a valid index for scatter and then zero their whole row.
+    logits.exp_()
+    logits.scatter_add_(1, targets.clamp_min(0)[:, None], -torch.ones_like(loss[:, None]))
+    logits.masked_fill_(targets.eq(-100)[:, None], 0)
+    return loss, correct, logits @ head.weight
+
+
 class _FrozenLinearLoss(torch.autograd.Function):
     """First-order VJP for a frozen output projection with independent token rows.
 
@@ -931,10 +947,19 @@ class _FrozenLinearLoss(torch.autograd.Function):
     def forward(
         ctx: Any, h: torch.Tensor, head: Any, targets: torch.Tensor, softcap: float | None, temperature: float,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        with torch.enable_grad():
-            part = h.detach().requires_grad_()
-            loss, right = _chunk_cross_entropy(head, part, targets, softcap, temperature)
-            (grad,) = torch.autograd.grad(loss.sum(), part)
+        if (
+            h.device.type == "cpu"
+            and targets.dtype == torch.long
+            and not softcap
+            and temperature == 1.0
+            and not torch.is_autocast_enabled("cpu")
+        ):
+            loss, right, grad = _cpu_linear_loss(head, h, targets)
+        else:
+            with torch.enable_grad():
+                part = h.detach().requires_grad_()
+                loss, right = _chunk_cross_entropy(head, part, targets, softcap, temperature)
+                (grad,) = torch.autograd.grad(loss.sum(), part)
         ctx.save_for_backward(grad)
         return loss.detach(), right
 

@@ -330,7 +330,7 @@ class MemoryTests(TorchCase):
         labels[1] = -100
         scales = torch.randn(13)
         self.assertTrue(tc._frozen_linear(head, h))
-        for cap, temperature in ((None, 1.0), (3.0, 0.7)):
+        for cap, temperature in ((None, 1.0), (None, 0.7), (3.0, 0.7)):
             logits = head(h)
             if cap:
                 logits = (logits / cap).tanh() * cap
@@ -347,6 +347,23 @@ class MemoryTests(TorchCase):
             self.assertFalse(tc._frozen_linear(head, h))
         head.bias.requires_grad_(True)
         self.assertFalse(tc._frozen_linear(head, h))
+
+    def test_frozen_cpu_projection_handles_extreme_logits_and_ignored_rows(self) -> None:
+        import torch
+        import torch.nn.functional as F
+        from grad_trainer.backends import torch_common as tc
+
+        head = torch.nn.Linear(2, 2, bias=False).requires_grad_(False)
+        head.weight.copy_(torch.eye(2))
+        h = torch.tensor([[1000., -1000.], [1., 1.], [0., 0.], [-1000., 1000.]], requires_grad=True)
+        labels = torch.tensor([-100, -100, 1, 0])
+        expected = F.cross_entropy(head(h), labels, reduction="none")
+        loss, correct = tc.chunked_cross_entropy(head, h, labels, chunk=2)
+        torch.testing.assert_close(loss, expected)
+        torch.testing.assert_close(correct, torch.tensor([False, False, False, False]))
+        torch.testing.assert_close(
+            torch.autograd.grad(loss.sum(), h)[0], torch.autograd.grad(expected.sum(), h)[0],
+        )
 
     def test_chunked_cross_entropy_matches_full_logits_with_gradients(self) -> None:
         import torch
