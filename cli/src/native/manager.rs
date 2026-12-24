@@ -130,6 +130,7 @@ impl Manager {
         }
         // A waiting load rechecks the port, spec and weights in load().
         // A generation follows the same model revision across launch-only changes.
+        let failures_at_entry = worker.restart_failures;
         let mut lifetime = match request {
             Recovery::Load { .. } => worker.registration.subscribe(),
             Recovery::Generate { .. } => worker.generation.subscribe(),
@@ -155,6 +156,10 @@ impl Manager {
         }
         // A generation may only revive the exact model. An unowned
         // endpoint can be repaired without rebinding its port.
+        let (spec, env, allow_change) = match request {
+            Recovery::Generate { .. } => (&old.spec, &old.worker_env, false),
+            Recovery::Load { spec, env, access } => (spec, env, old.can_replace(access)),
+        };
         let serving = old.public()
             || matches!(
                 request,
@@ -163,10 +168,6 @@ impl Manager {
                     ..
                 }
             );
-        let (spec, env, allow_change) = match request {
-            Recovery::Generate { .. } => (&old.spec, &old.worker_env, false),
-            Recovery::Load { spec, env, access } => (spec, env, old.can_replace(access)),
-        };
         let revision = match Revision::read(&spec.path) {
             Ok(revision) => revision,
             Err(error) if matches!(request, Recovery::Load { .. }) => return Err(error),
@@ -190,12 +191,10 @@ impl Manager {
             (&old.spec, &old.worker_env)
         };
         let replacing = model_changed || old.spec.managed != spec.managed || &old.worker_env != env;
-        // Pending loads may still repair a failed launch. Don't repeat the
-        // same failed startup for every request waiting on the startup lock.
-        if old.evict_after_loads && !replacing {
-            drop(lifetime);
-            m.evict(id);
-            return Err(err("Model restart failed. Serve the model again."));
+        // Share a failed startup only with requests already waiting for
+        // that launch. A metadata error never counts as a startup attempt.
+        if !replacing && old.restart_failures != failures_at_entry {
+            return Err(err("A concurrent model restart failed. Retry the request."));
         }
         let (spec, env) = (spec.clone(), env.clone());
         let pending = Pending::new(&spec, &revision, serving);
@@ -210,22 +209,22 @@ impl Manager {
         };
         let mut m = state.lock().await;
         drop(lifetime);
+        let old = m.workers.get_mut(id).ok_or_else(stopped)?;
         let mut worker = match result {
             Ok(worker) => worker,
             Err(error) => {
-                // A failed replacement says nothing about the original launch.
                 if !replacing {
-                    m.evict(id);
+                    old.restart_failures += 1;
                 }
-                return Err(match request {
-                    Recovery::Load { .. } => error,
-                    Recovery::Generate { .. } => {
-                        err("Model restart failed. Serve the model again.")
-                    }
-                });
+                // A failed load cannot revoke another client's listener.
+                // A generation with no working model still triggers eviction.
+                if matches!(request, Recovery::Load { .. }) {
+                    return Err(error);
+                }
+                m.evict(id);
+                return Err(err("Model restart failed. Serve the model again."));
             }
         };
-        let old = m.workers.get_mut(id).ok_or_else(stopped)?;
         worker.inherit_owners(old);
         *old = worker;
         Ok(m)

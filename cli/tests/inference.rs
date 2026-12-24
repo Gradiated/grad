@@ -1334,6 +1334,12 @@ async fn dead_worker_uses_new_weights_only_on_explicit_load() {
     assert!(!first.wait().unwrap().success());
     assert!(!second.wait().unwrap().success());
     assert_eq!(std::fs::read_to_string(&failures).unwrap(), "x");
+    // A failed load must leave the detached listener available to fresh requests.
+    assert_eq!(
+        run(&["ps"])["data"][0]["endpoint"],
+        format!("http://127.0.0.1:{port}/v1")
+    );
     std::fs::remove_file(failures).unwrap();
+    assert_eq!(generate().await.unwrap().status(), 200);
     serve();
 }
