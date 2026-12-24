@@ -29,7 +29,7 @@ pub(super) async fn bridge(connection: Connection, id: &str) -> CliResult<Bridge
     let auth = format!("Bearer {key}");
     let secret = key.clone();
     let model = id.to_owned();
-    let handler = move |uri: Uri, headers: HeaderMap, Json(body): Json<Value>| {
+    let handler = move |uri: Uri, headers: HeaderMap, Json(mut body): Json<Value>| {
         let connection = connection.clone();
         let allowed = headers
             .get("authorization")
@@ -48,6 +48,9 @@ pub(super) async fn bridge(connection: Connection, id: &str) -> CliResult<Bridge
             let path = uri.path();
             if !allowed || !matches {
                 return protocol_error(path, 403, "Invalid session or model");
+            }
+            if !cloud {
+                body["model"] = connection.address(&model);
             }
             let mut req = connection
                 .client()

@@ -1785,7 +1785,7 @@ checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
 
 [[package]]
 name = "grad-cli"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "assert_cmd",
  "async-stream",
@@ -1824,7 +1824,7 @@ dependencies = [
 
 [[package]]
 name = "grad-core"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "base64 0.22.1",
  "imagesize",
@@ -1837,7 +1837,7 @@ dependencies = [
 
 [[package]]
 name = "grad-runtime"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "flate2",
  "hex",
@@ -1849,7 +1849,7 @@ dependencies = [
 
 [[package]]
 name = "grad-sdk"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "flate2",
  "futures-core",
@@ -1871,7 +1871,7 @@ dependencies = [
 
 [[package]]
 name = "grad-server"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "aes-gcm",
  "async-stream",
@@ -1919,7 +1919,7 @@ dependencies = [
 
 [[package]]
 name = "grad-store"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "arrow-array",
  "aws-credential-types",

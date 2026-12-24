@@ -9,6 +9,7 @@ from typing import Any, Sequence
 from ..config import TrainSpec, parse_train_spec
 from ..errors import GPUOutOfMemoryError, RecipeConfigError
 from ..gpu import describe_gpu, is_out_of_memory
+from ..local_data import JsonRows
 from ..runner_types import BaseArtifact, Budget, ResumeState, RunCallbacks, RunOutput
 from ..records import MergedDataset
 from ..run_examples import collect_examples
@@ -95,7 +96,7 @@ class RecipeRunner:
         )
         train: Sequence[dict[str, Any]]
         held_out: Sequence[dict[str, Any]]
-        if isinstance(prepared, MergedDataset):
+        if isinstance(prepared, (MergedDataset, JsonRows)):
             train, held_out = prepared.select(train_idx), prepared.select(eval_idx)
         else:
             train, held_out = [prepared[i] for i in train_idx], [prepared[i] for i in eval_idx]

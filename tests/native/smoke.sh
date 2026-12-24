@@ -261,6 +261,7 @@ if [[ ${GRAD_SMOKE_TRAIN:-0} == 1 ]]; then
   grad_cli --json runs inspect smoke > run.json
   grad_cli --json runs metrics smoke > metrics.json
   grad_cli --json artifacts get smoke@latest > artifact.json
+  grad_cli --json models get smoke --local > trained.json
   grad_cli artifacts download smoke@latest --output ./adapter
   python3 - <<'PY'
 import json
@@ -268,6 +269,8 @@ from pathlib import Path
 run = json.loads(Path("run.json").read_text())["data"]
 assert run["status"] == "completed" and run["artifact_id"].startswith("smoke@")
 assert run["project_id"] and run["dataset_version"] == 1
+trained = json.loads(Path("trained.json").read_text())["data"]
+assert trained["id"] == run["artifact_id"] and trained["size_bytes"] > 0 and trained["selected"]
 assert run["current_step"] == run["total_steps"] > 0
 assert json.loads(Path("metrics.json").read_text())["data"]["data"][-1]["step"] == run["total_steps"]
 assert json.loads(Path("artifact.json").read_text())["data"]["manifest"] == json.loads(Path("adapter/manifest.json").read_text())

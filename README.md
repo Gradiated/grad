@@ -321,11 +321,38 @@ grad infer qwen/qwen3.5-0.8b "What is two plus two?" --local
 echo "What is two plus two?" | grad infer qwen/qwen3.5-0.8b --local --offline --json
 ```
 
-A fresh install runs locally. The first local call downloads a pinned llama.cpp build and verified GGUF weights. Apple Silicon uses Metal. The managed Linux x86-64 and arm64 builds use CPU. Set `GRAD_LLAMA_SERVER` to an installed `llama-server` for other builds. These native builds run catalog models without Python. On other platforms, plain `grad infer` and `grad models pull` fall back to the Python runtime where supported. On Intel Macs, set `GRAD_TRAINER_PYTHON` to a compatible environment for that fallback. Pause with Ctrl+C and repeat to resume. To download ahead of time, run `grad models pull qwen/qwen3.5-0.8b`. Use `--max-download-gb 2` to limit uncached model files to 2 GB. Runtime dependencies are separate. Use `grad models remove MODEL` or `grad models prune` to preview cleanup, then repeat with `--yes` to apply.
+A fresh install runs locally. The first local call downloads a pinned llama.cpp build and verified GGUF weights. Physical Apple Silicon Macs default to Metal. Grad uses CPU on virtual Macs that advertise a paravirtual GPU. The managed Linux x86-64 and arm64 builds use CPU. Set `GRAD_LLAMA_SERVER` to an installed `llama-server` for other builds. These native builds run catalog models without Python. On other platforms, plain `grad infer` and `grad models pull` fall back to the Python runtime where supported. On Intel Macs, set `GRAD_TRAINER_PYTHON` to a compatible environment for that fallback. Pause with Ctrl+C and repeat to resume. To download ahead of time, run `grad models pull qwen/qwen3.5-0.8b`. Use `--max-download-gb 2` to limit uncached model files to 2 GB. Runtime dependencies are separate. Use `grad models remove MODEL` or `grad models prune` to preview cleanup, then repeat with `--yes` to apply.
 
 `cached_locally` indicates that the pinned files are present at the expected sizes. Pull and inference verify changed files before use. Concurrent pulls and inference for the same model wait for the active operation. Set `GRAD_MODEL_LOCK_TIMEOUT_SECONDS` to bound the wait, or use `0` to fail immediately if busy.
 
 `grad target` shows where inference runs. Signing in with `grad login` selects Cloud only when the login grants inference access and no target is saved. Training-only logins leave the target unchanged. A saved local target survives login and logout. A Cloud API key also selects Cloud when no target is saved. Cloud requests send the prompt to Gradiated and can incur charges. Use `grad target local` or `grad target cloud` to switch persistently, or pass `--local` or `--cloud` to override once. These settings apply to inference. Unflagged `grad models list` and `grad models get` query the training server. Use `--local` or `--cloud` for the inference catalog, or `grad capabilities` for the active inference target.
+
+### Tune local inference
+
+`grad models recommend --json` shows the detected hardware and each model's estimated memory at the selected context and quantization. `grad ps --json` shows the running engine and profile. Use `--device cpu` to force managed CPU inference or `--device auto` to leave placement to llama.cpp. An explicit `GRAD_LLAMA_SERVER` keeps its own launch settings.
+
+```sh
+MODEL=qwen/qwen3.5-0.8b
+grad models pull "$MODEL" --quantization q4
+grad optimize "$MODEL" --quantization q4 --context 8192
+grad infer "$MODEL" "What is two plus two?" --local --quantization q4 --context 8192
+```
+
+Run `grad optimize` on an idle machine after stopping local workers. It uses installed files and synthetic prompts offline. Each candidate gets a warmup and three 24-token replies per workload. Grad switches profiles when the average relative latency across short and longer prompts improves by more than 10% and neither workload slows by more than 5%. The preference stays on this machine in SQLite and applies to new automatic local infer and chat sessions at the same model, precision and context. Active sessions and explicit settings take precedence. Re-run after hardware or runtime upgrades.
+
+### Experimental MLX on Apple Silicon
+
+Apple Silicon release archives and Homebrew installs include the Swift worker. It uses separate, verified MLX weights. Pull both formats at the same precision to include MLX in calibration on physical Apple Silicon. MLX supports plain text for catalog models. Public serving defaults to llama.cpp for tool compatibility. Coding agents, GGUF files and Grad bundles use llama.cpp.
+
+```sh
+grad models pull qwen/qwen3.5-0.8b --engine mlx --quantization q4
+grad infer qwen/qwen3.5-0.8b "What is two plus two?" --local --engine mlx --offline
+grad serve qwen/qwen3.5-0.8b --engine mlx --detach
+```
+
+From a source checkout with Xcode 26 and the Metal toolchain, build the CLI with `cargo build --locked --bin grad`, run `bash cli/mlx/build.sh`, then copy `target/grad-mlx/{grad-mlx,mlx.metallib}` beside `target/debug/grad`. Run `python3 tests/native/inference.py --mlx` for the isolated end-to-end test. Manually triggering CI also exercises MLX on the macOS runner.
+
+For text SFT, add `--engine mlx` to `grad train --local` on Apple Silicon with macOS 15 or newer. This uses the managed Python training environment with MLX, a Qwen3.5 base (0.8B, 2B, 4B or 9B) and PEFT LoRA export. The base keeps its original precision by default. Add `--mlx-bits 4` or `--mlx-bits 8` to quantize the frozen weights during loading. This still requires the source model. Resume with the same engine and precision. The default trainer remains PyTorch. Use it for media, other recipes, merged exports or continuing from an existing adapter.
 
 ### Chat, serve and launch coding agents
 
@@ -363,7 +390,26 @@ curl http://127.0.0.1:8000/v1/chat/completions \
 
 The API supports `GET /health`, `GET /v1/models` and streaming or nonstreaming text and tool requests at `POST /v1/chat/completions`, `POST /v1/responses` and `POST /v1/messages`. Send the full conversation each time. Server-side response storage, background responses and media inputs are unsupported. Tool quality depends on the model.
 
-For final `.grad.tar.gz` adapters and merged artifacts, install `convert_hf_to_gguf.py` on PATH with its Python dependencies. Grad uses the training runtime to merge adapters and the llama.cpp quantizer to cache a converted copy. Conversion can require the original full-precision weights, substantial RAM and temporary disk space. Plain `grad serve BUNDLE` keeps the training runtime and the `local` model alias. Pass `--detach`, `--context` or `--quantization` to opt into native bundle serving.
+### Use your trained model locally
+
+A completed local SFT run makes its final adapter or merged model available under the run name. Direct training registers the original bundle in place. The SQLite workspace exposes queued artifacts without starting the dashboard. To bring in an older or downloaded bundle, run `grad models add support ./artifact.grad.tar.gz`. Keep that file in place.
+
+```sh
+grad train --local --name support --recipe sft --dataset ./support.jsonl --model qwen/qwen3.5-0.8b
+grad models list --local
+grad models get support --local --json
+grad infer support --local "How do I reset my password?"
+grad chat support --local
+grad serve support --detach
+grad ps
+grad stop support
+```
+
+A name follows the newest successful version with a nonempty bundle on disk. Explicit pins and saved chats never fall back to another version. Copy the full version ID from the listing into `grad models use VERSION` to pin it. Use `grad models use support@latest` to follow new runs again. Saved chats retain their exact version. A running endpoint keeps its original version when you switch the name for new sessions. Use `grad stop support` to stop the named endpoint or `grad stop VERSION` for one specific worker. Use the same name or version with `grad launch codex --model support --local` or `grad optimize support`.
+
+Grad prepares weights on first use, or ahead of time with `grad models pull support`. The managed converter runs locally. A compatible LoRA uses a small adapter file with the exact catalog base in the shared GGUF cache. Other bundles can require full-precision weights, substantial RAM and temporary disk for merging and quantization. Trained versions use llama.cpp. Use `--offline` once the required files and runtime are cached. If the managed converter is missing offline, Grad can merge with the original training weights and an installed `convert_hf_to_gguf.py` and `llama-quantize`. Preview removal with `grad models remove support` and add `--yes` to delete prepared copies while retaining the original run and shared base.
+
+Plain `grad serve BUNDLE.grad.tar.gz` preserves the Python server and its `local` alias. Use a trained name or add `--detach`, `--context` or `--quantization` for native serving.
 
 ## Train locally
 
@@ -371,7 +417,11 @@ Install the Grad release. The Rust CLI includes the training planner and Python 
 
 Use `grad train --local` (also available as `--direct`) with `--plan` to see the selected device, record counts, steps and Cloud estimates. Add `--json` to read `data.device`. Grad detects one local device automatically. Pin it with `--device cpu`, `--device mps`, `--device cuda:0` or `--device rocm:0`. The flag overrides `GRAD_TRAINER_DEVICE` and fails if the device is unavailable. GPU indices follow the runtime's visible device order. Use the same selection when starting the run.
 
-For SFT on a supported CUDA GPU, add `--qlora` to train a LoRA adapter on a frozen 4-bit NF4 base. This requires the CUDA dependencies and a compatible model. Grad omits uncalibrated memory estimates for this mode. For Cloud, use `grad train --cloud` with a registered dataset and a Cloud login. Cloud assigns hardware automatically and estimates duration and cost. Switching targets does not upload a local file. Import it explicitly into the destination workspace first.
+For direct SFT, `--plan` also shows estimated memory, sequence length, truncation and the micro-batch choice. Treat memory and time estimates as guidance. The effective batch stays fixed as Grad varies how many tokens it processes at once. Override the PyTorch budget with `--micro-batch-tokens 1024`. One long example can exceed that budget. Grad streams JSONL through a temporary snapshot and spills large token caches to temporary disk. Leave space for the input snapshot, encoded examples and checkpoint.
+
+Once the PyTorch runtime and original model weights are installed, run `grad optimize qwen/qwen3.5-0.8b --training` on an idle machine. It uses synthetic text, a zero learning rate and no network. The selected token budget applies to matching short local SFT workloads (batch up to four and estimated length up to 256). Explicit overrides take priority. Successful runs also inform duration estimates for similar batches and lengths. The local measurements database stores hashed settings and numbers only. Read `data.local_plan` and `data.local_data` with `--json`.
+
+For SFT on a supported CUDA GPU, add `--qlora` to train a LoRA adapter on a frozen 4-bit NF4 base. This requires the CUDA dependencies and a compatible model. For Cloud, use `grad train --cloud` with a registered dataset and a Cloud login. Cloud assigns hardware automatically and estimates duration and cost. Switching targets does not upload a local file. Import it explicitly into the destination workspace first.
 
 Try a full training and export cycle with a tiny randomly initialized test model. Its outputs only check the pipeline.
 
@@ -439,7 +489,7 @@ Read through the [self-hosting guide](https://gradiated.com/docs/training/self-h
 | TypeScript | `npm install @gradiated/grad` ([npm](https://www.npmjs.com/package/@gradiated/grad)) | [`sdks/typescript/README.md`](sdks/typescript/README.md) |
 | Go | `go get github.com/Gradiated/grad/sdks/go@latest` ([pkg.go.dev](https://pkg.go.dev/github.com/Gradiated/grad/sdks/go)) | [`sdks/go/README.md`](sdks/go/README.md) |
 | Rust | `cargo add grad-sdk` ([crates.io](https://crates.io/crates/grad-sdk)) | [`sdks/rust/README.md`](sdks/rust/README.md) |
-| CLI | `brew install gradiated/tap/grad`, `cargo install --locked grad-cli@0.9.1`, or [GitHub Releases](https://github.com/Gradiated/grad/releases) | [CLI reference](https://gradiated.com/docs/reference/cli/) |
+| CLI | `brew install gradiated/tap/grad`, `cargo install --locked grad-cli@0.10.0`, or [GitHub Releases](https://github.com/Gradiated/grad/releases) | [CLI reference](https://gradiated.com/docs/reference/cli/) |
 
 The CLI is designed to be agent friendly, all commands support `--json` for scripts and running `--help` on any command will explain how to use it. The docs are also built in at `grad docs list`.
 

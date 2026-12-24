@@ -5,12 +5,12 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import dataclass
 import fcntl
-import hashlib
 import json
 from pathlib import Path
 import re
 import shutil
 
+from .local_data import snapshot_digest
 from .runner_types import ResumeState
 
 
@@ -42,14 +42,15 @@ class LocalRun:
     def create(cls, directory: Path, plan: dict, records: Path, previous: str | None) -> LocalRun:
         # Hash the actual ordered input. Equal row counts and a matching recipe
         # are insufficient when a dataset has been edited in place.
-        with records.open("rb") as stream:
-            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        digest = snapshot_digest(records)
         resume = None
         if previous:
             prior = Path(previous)
             if (prior / "artifact.grad.tar.gz").exists():
                 raise ValueError("This run has already finished.")
             saved = json.loads((prior / "plan.json").read_text())
+            if saved.get("engine", "torch") != plan.get("engine", "torch"):
+                raise ValueError("Resume requires the original training engine.")
             before, after = saved["resolved_config"], plan["resolved_config"]
             changed = sorted(key for key in before.keys() | after.keys()
                              if key not in before or key not in after or before[key] != after[key])

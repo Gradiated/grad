@@ -1,4 +1,4 @@
-"""Real, isolated llama.cpp smoke test. Run after cargo build --bin grad."""
+"""Real, isolated inference smoke test. Use --mlx on an Apple Silicon Mac with grad-mlx."""
 
 import argparse
 import json
@@ -79,17 +79,17 @@ def stream_text(response, path):
     return "".join(e["delta"]["text"] for e in events if e["type"] == "content_block_delta")
 
 
-def exercise_api(endpoint):
+def exercise_api(endpoint, *, model=MODEL, prompt=PROMPT, expected=None):
     with HTTP.open(endpoint + "/health", timeout=5) as response:
         assert json.load(response)["status"] == "ok"
     with HTTP.open(endpoint + "/v1/models", timeout=5) as response:
-        assert [m["id"] for m in json.load(response)["data"]] == [MODEL]
+        assert [m["id"] for m in json.load(response)["data"]] == [model]
     for path in ("chat/completions", "responses", "messages"):
-        body = {"model": MODEL, "temperature": 0}
+        body = {"model": model, "temperature": 0}
         if path == "responses":
-            body.update(input=PROMPT, max_output_tokens=32)
+            body.update(input=prompt, max_output_tokens=32)
         else:
-            body.update(messages=[{"role": "user", "content": PROMPT}], max_tokens=32)
+            body.update(messages=[{"role": "user", "content": prompt}], max_tokens=32)
         for stream in (False, True):
             print(f"POST /v1/{path} stream={stream}", flush=True)
             payload = json.dumps(dict(body, stream=stream)).encode()
@@ -99,7 +99,7 @@ def exercise_api(endpoint):
                     text = stream_text(response, path)
                 else:
                     reply = json.load(response)
-                    assert reply["model"] == MODEL, reply
+                    assert reply["model"] == model, reply
                     if path == "chat/completions":
                         text = reply["choices"][0]["message"]["content"]
                     elif path == "responses":
@@ -107,9 +107,76 @@ def exercise_api(endpoint):
                     else:
                         text = reply["content"][0]["text"]
                 assert text.strip(), (path, stream, text)
+                if expected is not None:
+                    assert expected in text.lower(), (path, stream, text)
 
 
-def run(home, binary):
+def measure_stream(endpoint, prompt, limit):
+    body = {
+        "model": MODEL, "temperature": 0, "max_tokens": limit, "stream": True,
+        "stream_options": {"include_usage": True},
+        "messages": [{"role": "user", "content": prompt}],
+    }
+    request = urllib.request.Request(
+        endpoint + "/v1/chat/completions", json.dumps(body).encode(), {"Content-Type": "application/json"},
+    )
+    start = time.monotonic()
+    first = None
+    usage = {}
+    timings = {}
+    with HTTP.open(request, timeout=90) as response:
+        for line in response:
+            if not line.startswith(b"data:") or line[5:].strip() == b"[DONE]":
+                continue
+            event = json.loads(line[5:])
+            if event.get("usage"):
+                usage = event["usage"]
+            if event.get("timings"):
+                timings.update(event["timings"])
+            if first is None and event.get("choices") and event["choices"][0]["delta"].get("content"):
+                first = time.monotonic()
+    assert {"prompt_tokens", "completion_tokens"} <= usage.keys(), usage
+    assert {"prompt_n", "predicted_per_second"} <= timings.keys(), timings
+    tokens = usage["completion_tokens"]
+    assert first is not None and 0 < tokens <= limit
+    return {
+        "first_text_ms": round((first - start) * 1000),
+        "prompt_tokens": usage["prompt_tokens"], "evaluated_tokens": timings["prompt_n"],
+        "completion_tokens": tokens,
+        # SSE frames may arrive together. Only the worker measures decode time.
+        "decode_tokens_per_sec": round(timings["predicted_per_second"], 2),
+    }
+
+
+def measure(endpoint, pid, cold_seconds):
+    """Check actual prefix reuse without timing gates on shared CI runners."""
+    prefix = "".join(f"Observation {i}: The probe detected hydrogen in the atmosphere.\n" for i in range(64))
+    prompt = prefix + "Write a detailed essay about the lifecycle of a star."
+    initial = measure_stream(endpoint, prompt, 64)
+    replay = measure_stream(endpoint, prompt, 8)
+    edit = measure_stream(endpoint, prefix + "Write a detailed essay about the lifecycle of a planet.", 8)
+    # Exceed a default 512-token microbatch, so even the edited document
+    # should be able to resume from a checkpoint inside the shared prefix.
+    assert initial["prompt_tokens"] > 512
+    assert replay["prompt_tokens"] == initial["prompt_tokens"]
+    for sample in (replay, edit):
+        evaluated = sample["evaluated_tokens"]
+        # A few shared chat-template tokens alone don't count as document reuse.
+        assert 0 < evaluated <= sample["prompt_tokens"] - 128, sample
+    rss = int(subprocess.check_output(["ps", "-o", "rss=", "-p", str(pid)]))
+    report = {
+        "host": f"{platform.system()} {platform.machine()}", "model": MODEL,
+        "cold_infer_ms": round(cold_seconds * 1000), "worker_rss_mib": round(rss / 1024),
+        "initial": initial, "replay": replay, "edited_suffix": edit,
+    }
+    print(json.dumps(report), flush=True)
+    if summary := os.getenv("GITHUB_STEP_SUMMARY"):
+        with open(summary, "a") as out:
+            print("### Local inference sample (Q4, 2048 context)", "", "```json",
+                  json.dumps(report, indent=2), "```", sep="\n", file=out)
+
+
+def run(home, binary, mlx=False):
     env = {
         "HOME": str(home), "PATH": os.environ["PATH"], "DO_NOT_TRACK": "1",
         "XDG_DATA_HOME": str(home / "data"), "XDG_CONFIG_HOME": str(home / "config"),
@@ -126,15 +193,23 @@ def run(home, binary):
         return output["data"]
 
     try:
-        assert grad("models", "pull", MODEL, *OPTIONS)["quantization"] == "q4"
+        engine = "mlx" if mlx else "llama-cpp"
+        options = (*OPTIONS, "--engine", "mlx") if mlx else OPTIONS
+        if mlx:
+            # Bootstrap the MLX snapshot through the same verified installer as users.
+            grad("models", "pull", MODEL, "--engine", "mlx", "--quantization", "q4")
+        assert grad("models", "pull", MODEL, *options)["quantization"] == "q4"
         assert grad("ps") == []
-        answer = grad("infer", MODEL, "--local", *OPTIONS, "--max-tokens", "32", prompt=PROMPT)
+        start = time.monotonic()
+        answer = grad("infer", MODEL, "--local", *options, "--max-tokens", "32", prompt=PROMPT)
+        cold_seconds = time.monotonic() - start
         assert answer["target"] == "local" and answer["model"] == MODEL
         assert answer["text"].strip() and 0 < answer["usage"]["completion_tokens"] <= 32
         worker, = grad("ps")
+        assert worker["engine"] == engine
         assert worker["model"] == MODEL and worker["pid"] > 0 and worker["endpoint"] is None
 
-        chat = grad("chat", MODEL, "--local", *OPTIONS, prompt=PROMPT)
+        chat = grad("chat", MODEL, "--local", *options, prompt=PROMPT)
         assert chat["id"] and chat["text"].strip()
         resumed = grad("chat", "--resume", chat["id"], "--offline", prompt="Repeat that word.")
         assert resumed["id"] == chat["id"] and resumed["text"].strip()
@@ -143,11 +218,13 @@ def run(home, binary):
             sock.bind(("127.0.0.1", 0))
             address = sock.getsockname()
         endpoint = f"http://127.0.0.1:{address[1]}"
-        serve = ("serve", MODEL, "--detach", "--port", str(address[1]), *OPTIONS)
+        serve = ("serve", MODEL, "--detach", "--port", str(address[1]), *options)
         server = grad(*serve)
         assert server["detached"] and server["endpoint"] == endpoint
         serving, = grad("ps")
         assert serving["pid"] == worker["pid"] and serving["endpoint"] == endpoint + "/v1"
+        if not mlx:  # Prompt-cache reuse is specific to llama.cpp.
+            measure(endpoint, worker["pid"], cold_seconds)
         exercise_api(endpoint)
         removal = subprocess.run(
             [binary, "--json", "models", "remove", MODEL, "--yes"],
@@ -185,7 +262,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cache", type=Path, default=ROOT / "target/inference-assets")
     parser.add_argument("--grad", type=Path, default=ROOT / "target/debug/grad")
+    parser.add_argument("--mlx", action="store_true", help="Exercise the Apple Silicon MLX worker")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="grad-inference-") as directory:
-        seed(Path(directory), args.cache)
-        run(Path(directory), args.grad.resolve(strict=True))
+        if not args.mlx:
+            seed(Path(directory), args.cache)
+        run(Path(directory), args.grad.resolve(strict=True), args.mlx)

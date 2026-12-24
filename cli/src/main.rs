@@ -33,6 +33,13 @@ async fn dispatch(cli: Cli, ctx: &Ctx) -> CliResult {
         Command::Whoami => auth::whoami(ctx).await,
         Command::Config { action } => auth::config(ctx, action),
         Command::Target { target } => inference::target::command(ctx, target),
+        #[cfg(unix)]
+        Command::Optimize {
+            training,
+            model,
+            quantization,
+            context,
+        } => inference::optimize(ctx, &model, quantization, context, training).await,
         Command::Infer(args) => inference::infer(ctx, args).await,
         Command::Capabilities { model, target } => {
             inference::capabilities(ctx, &target, model).await

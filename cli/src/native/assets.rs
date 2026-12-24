@@ -2,8 +2,9 @@
 use super::*;
 use crate::{cli::DownloadArgs, download::Mode};
 mod cache;
+pub(super) mod mlx;
 use cache::fetch;
-pub(super) use cache::{acquire, event};
+pub(super) use cache::{acquire, event, signature};
 use std::{collections::BTreeMap, fs, sync::LazyLock};
 
 #[derive(Deserialize)]
@@ -49,7 +50,19 @@ impl Asset {
         file(self).is_ok_and(|p| p.metadata().is_ok_and(|m| m.len() == self.bytes))
     }
 }
+impl Execution {
+    pub(super) fn variant(self, id: &str, quant: &str) -> CliResult<(u64, bool)> {
+        match self {
+            Self::Mlx => mlx::variant(id, quant),
+            _ => variant(id, quant),
+        }
+    }
+}
+
 pub fn cached(id: &str) -> bool {
+    gguf_cached(id) || mlx::installed(id)
+}
+pub(super) fn gguf_cached(id: &str) -> bool {
     RELEASES
         .models
         .get(id)
@@ -62,14 +75,17 @@ pub fn variants(id: &str) -> Value {
     let mut result = json!({});
     for (q, a) in variants {
         result[q] = json!({"bytes":a.bytes,"cached":a.cached()});
+        if let Ok((bytes, cached)) = mlx::variant(id, q) {
+            result[q]["mlx"] = json!({"bytes":bytes,"cached":cached});
+        }
     }
     result
 }
-pub(super) fn binary() -> CliResult<PathBuf> {
+pub(super) fn binary() -> CliResult<(PathBuf, bool)> {
     if let Some(path) = std::env::var_os("GRAD_LLAMA_SERVER") {
-        return Ok(fs::canonicalize(path)?);
+        return Ok((fs::canonicalize(path)?, false));
     }
-    Ok(root()?.join(&engine()?.sha256).join("llama-server"))
+    Ok((root()?.join(&engine()?.sha256).join("llama-server"), true))
 }
 pub(super) async fn install(bin: &Path, mode: Mode, id: &str, opts: &DownloadArgs) -> CliResult {
     if bin.is_file() {
@@ -125,7 +141,7 @@ pub(super) fn worker_env() -> CliResult<BTreeMap<String, String>> {
     Ok(vars)
 }
 pub fn cleanup(model: Option<&str>, yes: bool) -> CliResult<Vec<PathBuf>> {
-    let mut removed = vec![];
+    let mut removed = mlx::cleanup(model, yes)?;
     if !weights()?.is_dir() {
         return Ok(removed);
     }
@@ -200,4 +216,64 @@ pub(super) async fn materialize(
 fn managed_platforms() {
     assert_eq!(platform("macos", "aarch64"), Some("macos-arm64"));
     assert_eq!(platform("macos", "x86_64"), None);
+}
+
+// Keep the converter matched to the managed llama.cpp release. Use its own
+// GGUF writer and the trainer's locked Python environment.
+pub(super) async fn converter(
+    mode: Mode,
+    id: &str,
+    opts: &DownloadArgs,
+) -> CliResult<Option<PathBuf>> {
+    let source = Asset {
+        url: "https://codeload.github.com/ggml-org/llama.cpp/tar.gz/refs/tags/b13638".into(),
+        sha256: "4a79ae503113cef1fd0b8d7f27c42f29b6f5ba11fb67728a36f6cb0b4092da35".into(),
+        bytes: 41775987,
+    };
+    let path = root()?.join(format!("converter-{}", source.sha256));
+    let _lock = acquire(&path, mode, id).await?;
+    if !path.is_dir() {
+        // An offline user may have the original full-merge tools installed.
+        // Leave PATH lookup to the exporter in the caller's tool environment.
+        if opts.offline
+            && std::env::var_os("PATH").is_some_and(|path| {
+                std::env::split_paths(&path).any(|p| p.join("convert_hf_to_gguf.py").is_file())
+            })
+        {
+            return Ok(None);
+        }
+        let archive = path.with_extension("tgz");
+        fetch(&source, &archive, mode, id, "converter", opts).await?;
+        let dest = path.clone();
+        tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+            let tmp = tempfile::tempdir_in(dest.parent().unwrap())?;
+            let mut tar =
+                tar::Archive::new(flate2::read::GzDecoder::new(fs::File::open(&archive)?));
+            for entry in tar.entries()? {
+                let mut entry = entry?;
+                let member = entry.path()?;
+                let Some(component) = member.components().nth(1) else {
+                    continue;
+                };
+                if matches!(
+                    component.as_os_str().to_str(),
+                    Some(
+                        "conversion"
+                            | "gguf-py"
+                            | "convert_hf_to_gguf.py"
+                            | "convert_lora_to_gguf.py"
+                    )
+                ) && entry.header().entry_type().is_file()
+                {
+                    entry.unpack_in(tmp.path())?;
+                }
+            }
+            fs::rename(tmp.path().join("llama.cpp-b13638"), dest)?;
+            let _ = fs::remove_file(archive);
+            Ok(())
+        })
+        .await
+        .map_err(err)??;
+    }
+    Ok(Some(path))
 }

@@ -103,7 +103,7 @@ jobs:
           - { os: ubuntu-24.04, target: x86_64-unknown-linux-musl }
           - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
           - { os: macos-15-intel, target: x86_64-apple-darwin }
-          - { os: macos-15, target: aarch64-apple-darwin }
+          - { os: macos-26, target: aarch64-apple-darwin }
     env:
       TARGET: ${{ matrix.target }}
     steps:
@@ -134,11 +134,20 @@ jobs:
           pnpm -C server/ui exec vite build
           GRAD_UI_ASSETS="$PWD/server/ui/dist" cargo build --release --locked --bin grad --bin grad-server --target "$TARGET"
 
+      - name: Build the native MLX worker
+        if: matrix.target == 'aarch64-apple-darwin'
+        run: |
+          xcrun metal -v || xcodebuild -downloadComponent MetalToolchain
+          bash cli/mlx/build.sh
+
       - name: Package
         run: |
           dir="grad-$TARGET"
           mkdir "$dir"
           cp "target/$TARGET/release/grad" "target/$TARGET/release/grad-server" LICENSE README.md "$dir/"
+          if [[ "$TARGET" == aarch64-apple-darwin ]]; then
+            cp target/grad-mlx/{grad-mlx,mlx.metallib} "$dir/"
+          fi
           "$dir/grad" --version
           "$dir/grad-server" --help
           GRAD_BIN="$PWD/$dir/grad" tests/native/smoke.sh

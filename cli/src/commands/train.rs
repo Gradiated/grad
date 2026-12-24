@@ -659,6 +659,11 @@ pub async fn train(ctx: &Ctx, a: TrainArgs) -> CliResult {
         ));
     }
     if a.direct {
+        if a.engine.is_some() && !matches!(a.device.as_deref(), None | Some("auto" | "mps")) {
+            return Err(CliError::usage(
+                "Use --device mps or auto for MLX training.",
+            ));
+        }
         let request = build_request(&a.spec)?;
         if request.dataset_snapshot.is_some() {
             return Err(CliError::usage("Use a workspace for the pinned dataset or override it with --dataset FILE for direct training."));
@@ -679,7 +684,7 @@ pub async fn train(ctx: &Ctx, a: TrainArgs) -> CliResult {
         let project = super::projects::selection(a.spec.project, a.spec.file.as_deref())?;
         return crate::direct::run(
             ctx,
-            json!({"action":"train","project":project,"device":a.device,"qlora":a.qlora,"resume":a.resume,"request":request,"plan":a.plan,"export":a.export}),
+            json!({"action":"train","project":project,"engine":a.engine,"mlx_bits":a.mlx_bits,"micro_batch_tokens":a.micro_batch_tokens,"device":a.device,"qlora":a.qlora,"resume":a.resume,"request":request,"plan":a.plan,"export":a.export}),
         ).await;
     }
     if a.plan {

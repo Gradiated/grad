@@ -1,0 +1,336 @@
+//! Direct training owns the snapshot and leases for the lifetime of the trainer.
+//! Keep recipe identity separate from hardware-dependent execution settings.
+use super::{invoke, json, print_result, CliError, CliResult, Ctx, Path, Runtime, Value};
+use std::fs::File;
+use std::io::{BufWriter, Write};
+
+/// Keep the same validated snapshot for preview and execution, even if the source changes.
+async fn prepare(ctx: &Ctx, args: &mut Value, dir: &Path) -> CliResult<Runtime> {
+    let mut request = args["request"].take();
+    if request["recipe"]["kind"] == "sft" {
+        if let Some(name) = request["name"].as_str() {
+            crate::native::library::name(name)?;
+        }
+    }
+    let dataset = request["dataset"]
+        .as_str()
+        .ok_or_else(|| CliError::usage("A dataset is required"))?;
+    let remote = dataset.starts_with("hf://");
+    let path = if remote {
+        let path = dir.join("dataset.jsonl");
+        // Fetch needs the training dependencies even for a CPU-only preview.
+        invoke(
+            ctx,
+            &json!({
+                "action": "fetch", "dataset": dataset, "path": path,
+                "device": args["device"], "qlora": args["qlora"],
+            }),
+            Runtime::Standard,
+        )
+        .await?;
+        path
+    } else {
+        Path::new(dataset).to_owned()
+    };
+
+    if args["qlora"] == true {
+        let adapter = &mut request["recipe"]["adapter"];
+        if adapter.is_null() {
+            *adapter = json!({"kind":"lora"});
+        }
+        adapter["quantization"] = json!("nf4");
+    }
+    request["dataset"] = json!("local");
+    let saved_rule = if let Some(previous) = args["resume"].as_str() {
+        let path = Path::new(previous).join("plan.json");
+        let bytes = std::fs::read(&path)
+            .map_err(|e| CliError::usage(format!("Cannot read {} ({e})", path.display())))?;
+        let saved: Value = serde_json::from_slice(&bytes)
+            .map_err(|e| CliError::usage(format!("Invalid {} ({e})", path.display())))?;
+        let rule = saved["resolved_config"]["rule_version"]
+            .as_str()
+            .ok_or_else(|| {
+                CliError::usage(format!("Missing rule_version in {}", path.display()))
+            })?;
+        Some(rule.to_owned())
+    } else {
+        None
+    };
+    let sft = request["recipe"]["kind"] == "sft";
+    let snapshot = dir.join(if sft { "records.jsonl" } else { "records.json" });
+    let mut writer = BufWriter::new(File::create_new(&snapshot)?);
+    let plan = if sft {
+        for row in crate::commands::data::rows(&path)? {
+            let (_, row) = row?;
+            serde_json::to_writer(&mut writer, &row).map_err(std::io::Error::other)?;
+            writer.write_all(b"\n")?;
+        }
+        writer.flush()?;
+        grad_core::plan_sft_snapshot(&request, &snapshot, saved_rule.as_deref())
+    } else {
+        let records = crate::commands::data::read_records(&path)?;
+        if args["plan"] != true {
+            serde_json::to_writer(&mut writer, &records).map_err(std::io::Error::other)?;
+            writer.flush()?;
+        }
+        grad_core::plan_with_rule(&request, &records, 1, saved_rule.as_deref())
+    };
+    args["resolved"] = plan.map_err(|e| CliError::usage(e.to_string()))?;
+    if sft {
+        training_host(args).await;
+    } else if !args["micro_batch_tokens"].is_null() {
+        return Err(CliError::usage("--micro-batch-tokens requires local SFT"));
+    }
+    if args["engine"] == "mlx" && args["resolved"]["local_data"]["has_images"] == true {
+        return Err(CliError::usage(
+            "MLX SFT supports text only. Use the default training engine for media.",
+        ));
+    }
+    if let Some(name) = args["project"].as_str().map(str::to_owned) {
+        args["resolved"]["project"] = name.into();
+    }
+    if args["plan"] != true {
+        args["records_path"] = json!(snapshot);
+        args["watch_cli"] = json!(true);
+    }
+    Ok(if args["engine"] == "mlx" && args["plan"] != true {
+        Runtime::Mlx
+    } else if args["plan"] != true {
+        Runtime::Standard
+    } else if remote {
+        // Fetch already installed the runtime. Check the real accelerator.
+        Runtime::Probe
+    } else {
+        Runtime::Preview
+    })
+}
+
+async fn training_host(args: &mut Value) {
+    args["local_memory_bytes"] = json!(crate::native::snapshot().await.available);
+    args["performance_db"] = json!(crate::native::root()
+        .ok()
+        .map(|p| p.join("training.sqlite3")));
+    args["grad_version"] = json!(env!("CARGO_PKG_VERSION"));
+}
+
+#[cfg(unix)]
+pub async fn calibrate(ctx: &Ctx, model: &str) -> CliResult {
+    let _lease = crate::native::calibration_lease().await?;
+    let records:Vec<_>=(0..4).map(|i|json!({"id":i.to_string(),"messages":[
+        {"role":"user","content":format!("{} Example {i}","Summarize this short local training example. ".repeat(6))},
+        {"role":"assistant","content":"This is a synthetic training example."}
+    ]})).collect();
+    let request = json!({"name":"calibration","dataset":"local","recipe":{"kind":"sft","model":model,"batch_size":4}});
+    let resolved =
+        grad_core::plan(&request, &records, 1).map_err(|e| CliError::usage(e.to_string()))?;
+    let mut args =
+        json!({"action":"calibrate","offline":true,"resolved":resolved,"records":records});
+    training_host(&mut args).await;
+    ctx.out.line(format!(
+        "Calibrating {model} with synthetic examples. No runs or adapters will be saved."
+    ));
+    let Some(data) = invoke(ctx, &args, Runtime::Standard).await? else {
+        return Ok(());
+    };
+    ctx.out.line(format!(
+        "Selected {} tokens per micro-batch for {model}.",
+        data["micro_batch_tokens"]
+    ));
+    ctx.out.done(&data)
+}
+
+pub(super) async fn run(ctx: &Ctx, mut request: Value) -> CliResult {
+    let snapshot = tempfile::tempdir()?;
+    let mode = prepare(ctx, &mut request, snapshot.path()).await?;
+    // uv may outlive this process and keep pipes open. The kernel releases
+    // this private lock even if Grad is killed during an optimizer step.
+    let _lease = if request["watch_cli"] == true {
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .open(request["records_path"].as_str().expect("prepared records"))?;
+        file.lock()?;
+        Some(file)
+    } else {
+        None
+    };
+    #[cfg(unix)]
+    let _training = if request["plan"] != true {
+        Some(crate::native::training_lease()?)
+    } else {
+        None
+    };
+    let Some(mut data) = invoke(ctx, &request, mode).await? else {
+        return Ok(());
+    };
+    if let Some(config) = data.get("resolved_config") {
+        show_plan(ctx, &data, config);
+        return ctx.out.done(&data);
+    }
+    publish(ctx, &request["resolved"]["resolved_config"], &mut data);
+    print_result(ctx, &data)
+}
+
+fn show_plan(ctx: &Ctx, data: &Value, config: &Value) {
+    let out = &ctx.out;
+    out.line(format!(
+        "Local plan for {} on {}",
+        config["name"].as_str().unwrap_or_default(),
+        config["model"].as_str().unwrap_or_default()
+    ));
+    let device = &data["device"];
+    let mut rows = vec![
+        (
+            "device",
+            format!(
+                "{} · {}",
+                device["id"].as_str().unwrap_or_default(),
+                device["name"].as_str().unwrap_or_default()
+            ),
+        ),
+        (
+            "records",
+            format!(
+                "{} train / {} eval",
+                config["split"]["train_records"], config["split"]["eval_records"]
+            ),
+        ),
+        ("steps", data["estimated_steps"].to_string()),
+        ("batch size", config["batch_size"].to_string()),
+        ("learning rate", config["lr"].to_string()),
+    ];
+    if let Some(local) = data.get("local_plan") {
+        rows.push((
+            "local engine",
+            format!(
+                "{} · {}",
+                local["engine"].as_str().unwrap_or_default(),
+                local["precision"].as_str().unwrap_or_default()
+            ),
+        ));
+        rows.push((
+            "sequence",
+            format!(
+                "~{} tokens longest · ~{} truncated",
+                data["local_data"]["longest_tokens"], data["local_data"]["estimated_truncated"]
+            ),
+        ));
+        if let Some(n) = local["micro_batch_tokens"].as_u64() {
+            rows.push((
+                "micro-batch",
+                format!(
+                    "{n} tokens · {}",
+                    local["source"].as_str().unwrap_or_default()
+                ),
+            ));
+        }
+        rows.push((
+            "memory estimate",
+            format!(
+                "~{} GiB · {}",
+                local["estimated_gib"],
+                local["fit"].as_str().unwrap_or_default()
+            ),
+        ));
+        if let Some(peak) = local["previous_peak_rss_gib"].as_f64() {
+            rows.push(("previous peak RSS", format!("{peak:.2} GiB")));
+        }
+        if let Some(seconds) = local["estimated_seconds"].as_i64() {
+            rows.push((
+                "local duration",
+                format!(
+                    "~{} from previous runs",
+                    crate::commands::train::fmt_duration(seconds)
+                ),
+            ));
+        }
+    }
+    if let Some(memory) = device["memory_gib"].as_f64() {
+        rows.push(("GPU memory", format!("{memory:.1} GiB scheduling budget")));
+        if let Some(needed) = data["min_gpu_memory_gb"].as_f64() {
+            rows.push(("estimated minimum", format!("{needed} GiB")));
+        }
+    }
+    if config["adapter"]["quantization"] == "nf4" {
+        rows.push(("adapter", "QLoRA · NF4".into()));
+    } else if let (Some(seconds), Some(cost)) = (
+        data["estimated_duration_s"].as_i64(),
+        data["estimated_cost_usd"].as_f64(),
+    ) {
+        rows.push((
+            "Cloud estimate",
+            format!(
+                "~{} · ~{}",
+                crate::commands::train::fmt_duration(seconds),
+                crate::output::usd(cost)
+            ),
+        ));
+    }
+    out.kv(&rows);
+    if let Some(warnings) = data["warnings"].as_array() {
+        for warning in warnings.iter().filter_map(|w| w.as_str()) {
+            out.line(warning);
+        }
+    }
+}
+
+fn publish(ctx: &Ctx, config: &Value, data: &mut Value) {
+    let Some(base) = config["model"].as_str() else {
+        return;
+    };
+    if base.starts_with("test/")
+        || !matches!(
+            data["format"].as_str(),
+            Some("peft_lora" | "merged_safetensors")
+        )
+    {
+        return;
+    }
+    let name = config["name"].as_str().unwrap_or_default();
+    let id = match crate::native::library::register(name, base, data) {
+        Ok(id) => id,
+        Err(e) => {
+            eprintln!(
+                "Training succeeded. Could not register the bundle: {}",
+                e.message
+            );
+            data["registration_warning"] = e.message.into();
+            return;
+        }
+    };
+    data["version"] = json!(id);
+    data["model"] = json!(name);
+    ctx.out.line(format!("Saved {id}"));
+    let chosen = crate::native::library::resolve(name).ok();
+    let target = if chosen.is_some_and(|a| a.id == id) {
+        name
+    } else {
+        &id
+    };
+    ctx.out.line(format!(
+        "Try grad chat {target} --local or grad serve {target}"
+    ));
+}
+
+#[test]
+fn snapshot_and_in_memory_recipes_agree() {
+    let request = json!({"name":"trial","dataset":"local","recipe":{"kind":"sft","model":"qwen/qwen3.5-0.8b"}});
+    let records:Vec<_>=(0..23).map(|i|json!({"id":i.to_string(),"session_id":format!("s{}",i/2),"messages":[{"role":"user","content":"Hello"},{"role":"assistant","content":format!("Hi {i}")}]})).collect();
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("records.jsonl");
+    let mut writer = File::create(&file).unwrap();
+    for row in &records {
+        writeln!(writer, "{row}").unwrap();
+    }
+    for rule in [None, Some("auto@2"), Some("auto@3")] {
+        let expected = grad_core::plan_with_rule(&request, &records, 1, rule).unwrap();
+        let mut actual = grad_core::plan_sft_snapshot(&request, &file, rule).unwrap();
+        let data = actual
+            .as_object_mut()
+            .unwrap()
+            .remove("local_data")
+            .unwrap();
+        assert!(data["longest_tokens"].as_u64().unwrap() > 0);
+        assert_eq!(actual, expected);
+    }
+}

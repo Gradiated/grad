@@ -23,7 +23,7 @@ pub(super) fn api(state: Shared, public: bool) -> Router {
                     .lock()
                     .await
                     .visible(public)
-                    .map(|w| json!({"id":w.spec.model,"object":"model","owned_by":"grad"}))
+                    .map(|w| json!({"id":w.id(public),"object":"model","owned_by":"grad"}))
                     .collect();
                 Json(json!({"object":"list","data":data}))
             }),
@@ -39,25 +39,32 @@ pub(super) fn api(state: Shared, public: bool) -> Router {
             post(
                 move |State(state): State<Shared>, Json(input): Json<Value>| async move {
                     let model = input["model"].as_str().unwrap_or_default();
-                    let handle = {
-                        let mut m = match Manager::ready(
-                            &state,
-                            model,
-                            Recovery::Generate { public },
-                        )
-                        .await
-                        {
-                            Ok(m) => m,
-                            Err(error) => return protocol::error(path, 503, &error.message),
+                    let key = if public {
+                        let manager = state.lock().await;
+                        let Some(id) = manager.public_key(model) else {
+                            return protocol::error(path, 404, "Model is not loaded");
                         };
-                        let Some(worker) =
-                            m.workers.get_mut(model).filter(|w| !public || w.public())
+                        id.to_owned()
+                    } else {
+                        model.to_owned()
+                    };
+                    let handle = {
+                        let mut m =
+                            match Manager::ready(&state, &key, Recovery::Generate { public }).await
+                            {
+                                Ok(m) => m,
+                                Err(error) => return protocol::error(path, 503, &error.message),
+                            };
+                        let Some(worker) = m
+                            .workers
+                            .get_mut(&key)
+                            .filter(|w| !public || (w.public() && w.id(true) == model))
                         else {
                             return protocol::error(path, 404, "Model is not loaded");
                         };
                         worker.acquire()
                     };
-                    protocol::generate(handle, path, input).await
+                    protocol::generate(handle, path, input, key).await
                 },
             ),
         );

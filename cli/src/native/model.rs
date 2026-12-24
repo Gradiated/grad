@@ -5,6 +5,10 @@ use super::*;
 #[derive(Clone, Debug)]
 pub enum ModelRef {
     Catalog(String),
+    Trained {
+        id: String,
+        artifact: Box<library::Artifact>,
+    },
     Gguf(String),
     Bundle(String),
 }
@@ -26,9 +30,15 @@ impl ModelRef {
         Ok(Some(kind(name)))
     }
 
+    pub fn pinned(&self) -> &str {
+        match self {
+            Self::Trained { artifact, .. } => &artifact.id,
+            _ => self.id(),
+        }
+    }
     pub fn id(&self) -> &str {
         match self {
-            Self::Catalog(s) | Self::Gguf(s) | Self::Bundle(s) => s,
+            Self::Trained { id: s, .. } | Self::Catalog(s) | Self::Gguf(s) | Self::Bundle(s) => s,
         }
     }
 }
@@ -50,6 +60,12 @@ fn file_id(path: &Path, suffix: &str) -> std::io::Result<PathBuf> {
         _ => Err(std::io::Error::other("Expected a model file")),
     }
 }
+// Only trained IDs have a bare name. An @ in a file path is literal.
+pub(super) fn version_name(id: &str) -> Option<&str> {
+    let (name, _) = id.split_once('@')?;
+    (!id.contains('/')).then_some(name)
+}
+
 pub(super) fn lookup_id(raw: String) -> String {
     match ModelRef::file(&raw) {
         Ok(Some(model)) => model.id().to_owned(),
