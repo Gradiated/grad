@@ -9,6 +9,8 @@ import unittest
 from unittest import mock
 
 from grad_trainer.import_runner import detect_source, normalize_traces, normalize_traces_with_stats, parse_row
+from grad_trainer.records import coerce_messages
+from grad_trainer.templates import render_chat
 
 
 PNG = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYGAAAAAEAAH2FzhVAAAAAElFTkSuQmCC"
@@ -1357,6 +1359,51 @@ class ConnectorEdgeCaseTests(unittest.TestCase):
         # OpenAI's developer role is a system prompt; the record schema and renderer know only system.
         dev = {"request": {"messages": [{"role": "developer", "content": "be brief"}, {"role": "user", "content": "hi"}]}, "response": {"choices": [{"message": {"role": "assistant", "content": "ok"}}]}}
         self.assertEqual([m["role"] for m in normalize_traces([dev])[0]["messages"]], ["system", "user", "assistant"])
+
+    def test_anthropic_tool_results_stay_separate_messages(self) -> None:
+        turns = [
+            {"role": "user", "content": "Compare Paris and Rome."},
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "tool_use", "id": "t1", "name": "weather", "input": {"city": "Paris"}},
+                    {"type": "tool_use", "id": "t2", "name": "population", "input": {"city": "Rome"}},
+                ],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {"type": "tool_result", "tool_use_id": "t1", "content": "18C"},
+                    {"type": "tool_result", "tool_use_id": "t2", "content": [{"type": "text", "text": "2.7M"}]},
+                    {"type": "text", "text": "Answer in one line."},
+                ],
+            },
+        ]
+        expected = [
+            {"role": "tool", "content": "18C", "tool_call_id": "t1"},
+            {"role": "tool", "content": "2.7M", "tool_call_id": "t2"},
+            {"role": "user", "content": "Answer in one line."},
+        ]
+        answer = {"role": "assistant", "content": "Paris 18C, Rome 2.7M."}
+        rows = {
+            "native": {"messages": [*turns, answer]},
+            "langfuse": {"traceId": "t", "input": {"messages": turns}, "output": answer},
+            "gateway": {"request": {"messages": turns}, "response": {"choices": [{"message": answer}]}},
+        }
+        for source, row in rows.items():
+            with self.subTest(source):
+                messages = normalize_traces([row])[0]["messages"]
+                self.assertEqual(messages[2:-1], expected)
+                self.assertEqual([c["id"] for c in messages[1]["tool_calls"]], ["t1", "t2"])
+        # A result without content is still an answer to its call.
+        empty = {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1"}]}
+        self.assertEqual(coerce_messages([empty]), [{"role": "tool", "content": "", "tool_call_id": "t1"}])
+
+        # Templates name each result after its call, so an unmatched one renders as "unknown".
+        messages = normalize_traces([rows["native"]])[0]["messages"]
+        text = "".join(s.text for s in render_chat(messages, template_revision="gemma4@1").segments)
+        self.assertIn("response:weather", text)
+        self.assertIn("response:population", text)
 
     def test_native_records_pass_through(self) -> None:
         rows = [

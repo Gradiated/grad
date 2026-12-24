@@ -166,6 +166,35 @@ def message(item: dict[str, Any], default_role: str) -> dict[str, Any]:
     return msg
 
 
+def turn_messages(item: dict[str, Any], default_role: str) -> list[dict[str, Any]]:
+    """One provider turn as chat messages. Anthropic puts the results of parallel tool calls, and any
+    text the user adds, in one user turn: each ``tool_result`` block becomes its own ``tool`` message
+    with its call's id, and the blocks around them keep the turn's role."""
+    content = item.get("content")
+    if not isinstance(content, list) or not any(isinstance(b, dict) and b.get("type") == "tool_result" for b in content):
+        return [message(item, default_role)]
+    base = {k: v for k, v in item.items() if k != "tool_calls"}
+    out: list[dict[str, Any]] = []
+    rest: list[Any] = []
+
+    def flush() -> None:
+        if rest:
+            turn = message({**base, "content": list(rest)}, default_role)
+            if turn["content"]:
+                out.append(turn)
+            rest.clear()
+
+    for block in content:
+        if isinstance(block, dict) and block.get("type") == "tool_result":
+            flush()
+            call_id = block.get("tool_use_id") or item.get("tool_call_id")
+            out.append(message({**base, "role": "tool", "content": block.get("content") or "", "tool_call_id": call_id}, "tool"))
+        else:
+            rest.append(block)
+    flush()
+    return out
+
+
 def coerce_messages(value: Any, default_role: str = "user", depth: int = 0) -> list[dict[str, Any]]:
     """Chat messages from the many shapes providers use: a string, a message, a list of
     messages, ``{"messages": [...]}``, ``{"message": ...}`` or ``{"content": ...}``."""
@@ -175,19 +204,19 @@ def coerce_messages(value: Any, default_role: str = "user", depth: int = 0) -> l
         return [{"role": default_role, "content": value}]
     if isinstance(value, dict):
         if "role" in value:
-            return [message(value, default_role)]
+            return turn_messages(value, default_role)
         if isinstance(value.get("messages"), list):
             return coerce_messages(value["messages"], default_role, depth + 1)
         if "message" in value:
             return coerce_messages(value["message"], default_role, depth + 1)
         if isinstance(value.get("content"), (str, list)):
-            return [message({"role": default_role, **value}, default_role)]
+            return turn_messages({"role": default_role, **value}, default_role)
         return [{"role": default_role, "content": json.dumps(value, sort_keys=True)}]
     if isinstance(value, list):
         out: list[dict[str, Any]] = []
         for item in value:
             if isinstance(item, dict) and "role" in item:
-                out.append(message(item, default_role))
+                out.extend(turn_messages(item, default_role))
             elif isinstance(item, dict) and "message" in item:
                 out.extend(coerce_messages(item["message"], default_role, depth + 1))
             elif isinstance(item, str):
