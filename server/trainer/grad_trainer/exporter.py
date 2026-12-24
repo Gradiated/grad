@@ -91,8 +91,6 @@ def prepare_bundle(args: dict) -> dict:
 
     bundle = Path(args["bundle"])
     inspect = args["action"] == "inspect_bundle"
-    if not inspect:
-        _check_destination(Path(args["output"]), "gguf", args["quant"])
     with tempfile.TemporaryDirectory(dir=None if inspect else Path(args["output"]).parent) as tmp:
         files = Path(tmp) / "files"
         with bundle.open("rb") as source, io.BufferedReader(_HashingReader(source)) as stream:
@@ -127,7 +125,9 @@ def prepare_bundle(args: dict) -> dict:
             (dest / "base").write_text(base)
             dest.rename(args["adapter_output"])
             return {"base": base}
-        return {"export": _write_export(files, manifest, "gguf", Path(args["output"]), args["quant"],
+        output = Path(args["output"])
+        _check_destination(output, "gguf", args["quant"])
+        return {"export": _write_export(files, manifest, "gguf", output, args["quant"],
                                         tools=tools, quantizer_dir=Path(args["quantizer_dir"]))}
 
 

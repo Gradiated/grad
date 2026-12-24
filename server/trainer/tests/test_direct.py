@@ -102,6 +102,34 @@ _watch_cli(sys.argv[1])
             export(self.bundle, "peft_dir", dest)
         self.assertFalse(dest.exists())
 
+    def test_adapter_preparation_ignores_stale_merged_output(self):
+        from grad_trainer import exporter, models
+
+        out = self.root / "digest-q4_k_m"
+        out.mkdir()
+        (out / ".DS_Store").write_bytes(b"keep")
+        adapter = self.root / "digest-lora-v1"
+        args = dict(bundle=self.bundle, output=out, adapter_output=adapter, action="prepare_bundle",
+                    converter=self.root, quantizer_dir=self.root, quant="q4_k_m")
+        base = types.SimpleNamespace(repo="test/model", revision=None, template_revision=None, path=self.root)
+
+        def convert(command, **kwargs):
+            Path(command[command.index("--outfile") + 1]).write_bytes(b"adapter")
+
+        with (
+            patch.dict(models.INFERENCE_MODELS, {"test/model": base}),
+            patch.object(models, "resolve_config", return_value=(base, {})),
+            patch.object(exporter, "_convert", side_effect=convert),
+        ):
+            self.assertEqual(exporter.prepare_bundle(args), {"base": "test/model"})
+        self.assertEqual((adapter / "adapter.gguf").read_bytes(), b"adapter")
+        self.assertEqual((out / ".DS_Store").read_bytes(), b"keep")
+
+        # Without a matching catalog base the same bundle needs the merged destination.
+        with patch.object(exporter, "_write_export") as write, self.assertRaises(FileExistsError):
+            exporter.prepare_bundle(args)
+        write.assert_not_called()
+
     def test_preparation_reuses_verified_files_and_falls_back_to_path_quantizer(self):
         from grad_trainer import exporter
 
