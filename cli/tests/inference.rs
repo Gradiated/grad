@@ -1059,6 +1059,68 @@ fn serve_cannot_change_weights_under_a_live_agent_after_worker_exit() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn foreground_owner_keeps_its_launch_environment_after_a_crash() {
+    use std::time::Duration;
+    let home = TempDir::new().unwrap();
+    let worker = fake_worker(&home);
+    let _stop = StopWorkers(&home);
+    let model = home.path().join("override.gguf");
+    std::fs::write(&model, "fixture").unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+        .to_string();
+    let serve = || {
+        let mut cmd = grad(&home);
+        cmd.env("GRAD_LLAMA_SERVER", &worker).args([
+            "serve",
+            model.to_str().unwrap(),
+            "--offline",
+            "--port",
+            &port,
+        ]);
+        cmd
+    };
+    let mut owner = tokio::process::Command::from(serve())
+        .kill_on_drop(true)
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let pid = || result(&mut grad(&home), &["ps"])["data"][0]["pid"].as_u64();
+    let original = tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            if let Some(pid) = pid() {
+                break pid;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(Command::new("kill")
+        .args(["-KILL", &original.to_string()])
+        .status()
+        .unwrap()
+        .success());
+    // Wait for the manager to reap the dead process while the owner stays attached.
+    tokio::time::timeout(Duration::from_secs(6), async {
+        while pid().is_some() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let joined = result(serve().env("GGML_TEST", "fail"), &["--detach"]);
+    assert_eq!(joined["ok"], true, "{joined}");
+    assert_ne!(pid().unwrap(), original);
+    assert!(owner.try_wait().unwrap().is_none());
+    owner.kill().await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn dead_worker_uses_new_weights_only_on_explicit_load() {
     let home = TempDir::new().unwrap();
     let worker = fake_worker(&home);
@@ -1076,7 +1138,7 @@ async fn dead_worker_uses_new_weights_only_on_explicit_load() {
         let response = run(&["serve", id, "--detach", "--offline", "--port", &port]);
         assert_eq!(response["ok"], true, "{response}");
     };
-    let replace = |value: &str| {
+    let kill = || {
         let row = run(&["ps"])["data"][0].clone();
         let pid = row["pid"].as_u64().unwrap();
         assert!(Command::new("kill")
@@ -1084,6 +1146,9 @@ async fn dead_worker_uses_new_weights_only_on_explicit_load() {
             .status()
             .unwrap()
             .success());
+    };
+    let replace = |value: &str| {
+        kill();
         std::fs::write(&model, value).unwrap();
     };
     std::fs::write(&model, "first").unwrap();
@@ -1121,18 +1186,22 @@ async fn dead_worker_uses_new_weights_only_on_explicit_load() {
     let slow = home.path().join("slow.gguf");
     std::fs::write(&slow, "fixture").unwrap();
     let waiting = slow.with_extension("waiting");
-    let start_reload = |serve_port: &str| {
-        grad(&home)
-            .env("GRAD_LLAMA_SERVER", &worker)
+    let start_reload = |serve_port: &str, retune: bool| {
+        let mut cmd = grad(&home);
+        if retune {
+            cmd.env("GGML_TEST", "retuned");
+        }
+        cmd.env("GRAD_LLAMA_SERVER", &worker)
             .args(["serve", id, "--detach", "--offline", "--port", serve_port])
             .stdout(std::process::Stdio::null())
             .spawn()
             .unwrap()
     };
-    for (generation_first, serve_port) in [
-        (false, port.as_str()),
-        (true, port.as_str()),
-        (true, other_port),
+    for (generation_first, serve_port, retune) in [
+        (false, port.as_str(), false),
+        (true, port.as_str(), false),
+        (true, other_port, false),
+        (false, port.as_str(), true),
     ] {
         let weights = if serve_port != port {
             "refused revision"
@@ -1141,7 +1210,10 @@ async fn dead_worker_uses_new_weights_only_on_explicit_load() {
         } else {
             "replacement"
         };
-        if generation_first {
+        if retune {
+            // Keep the installed weights unchanged. Only the launch environment differs.
+            kill();
+        } else if generation_first {
             replace(weights);
         } else {
             std::fs::write(&model, weights).unwrap();
@@ -1168,7 +1240,10 @@ async fn dead_worker_uses_new_weights_only_on_explicit_load() {
                 if generation_first {
                     wait_for(busy, "generation did not queue").await;
                 }
-                let reloads = (start_reload(serve_port), start_reload(serve_port));
+                let reloads = (
+                    start_reload(serve_port, retune),
+                    start_reload(serve_port, retune),
+                );
                 wait_for(|| busy() && loads(), "requests did not queue").await;
                 std::fs::remove_file(&waiting).unwrap();
                 reloads
@@ -1179,6 +1254,10 @@ async fn dead_worker_uses_new_weights_only_on_explicit_load() {
         let valid_port = serve_port == port;
         assert_eq!(reload.wait().unwrap().success(), valid_port);
         assert_eq!(matching.wait().unwrap().success(), valid_port);
+        if retune {
+            assert_eq!(queued.status(), 200);
+            continue;
+        }
         assert_eq!(queued.status(), 503);
         if !valid_port {
             // Neither waiting load can repair the failed registration.

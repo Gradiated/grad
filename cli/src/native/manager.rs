@@ -129,7 +129,7 @@ impl Manager {
             return Ok(m);
         }
         // A waiting load rechecks the port, spec and weights in load().
-        // A generation must never follow a change of weights or settings.
+        // A generation follows the same model revision across launch-only changes.
         let mut lifetime = match request {
             Recovery::Load { .. } => worker.registration.subscribe(),
             Recovery::Generate { .. } => worker.generation.subscribe(),
@@ -165,11 +165,7 @@ impl Manager {
             );
         let (spec, env, allow_change) = match request {
             Recovery::Generate { .. } => (&old.spec, &old.worker_env, false),
-            Recovery::Load { spec, env, access } => {
-                let allow_change =
-                    !old.has_clients() && (!old.public() || matches!(access, Access::Serve { .. }));
-                (spec, env, allow_change)
-            }
+            Recovery::Load { spec, env, access } => (spec, env, old.can_replace(access)),
         };
         let revision = match Revision::read(&spec.path) {
             Ok(revision) => revision,
@@ -194,7 +190,6 @@ impl Manager {
         } else {
             (&old.spec, &old.worker_env)
         };
-        let replacing = model_changed || old.spec.managed != spec.managed || &old.worker_env != env;
         let (spec, env) = (spec.clone(), env.clone());
         let pending = Pending::new(&spec, &revision, serving);
         // Memory pressure can clear before the next request. Keep the endpoint
@@ -210,20 +205,15 @@ impl Manager {
         drop(lifetime);
         let mut worker = match result {
             Ok(worker) => worker,
-            // A refused replacement must not revoke the previous owners.
-            Err(error) if replacing => return Err(error),
-            Err(error) => {
+            // A failed load must not revoke the endpoint or other waiters.
+            Err(error) if matches!(request, Recovery::Load { .. }) => return Err(error),
+            Err(_) => {
                 m.evict(id);
-                return Err(match request {
-                    Recovery::Generate { .. } => {
-                        err("Model restart failed. Serve the model again.")
-                    }
-                    Recovery::Load { .. } => error,
-                });
+                return Err(err("Model restart failed. Serve the model again."));
             }
         };
         let old = m.workers.get_mut(id).ok_or_else(stopped)?;
-        worker.inherit_owners(old, replacing);
+        worker.inherit_owners(old);
         *old = worker;
         Ok(m)
     }
@@ -238,7 +228,12 @@ impl Manager {
                 access,
             } => {
                 // Both current and older clients may send a symlinked cache path.
-                spec.binary = spec.binary.canonicalize()?;
+                spec.binary = spec.binary.canonicalize().map_err(|e| {
+                    err(format!(
+                        "Cannot resolve llama-server at {}: {e}",
+                        spec.binary.display()
+                    ))
+                })?;
                 Self::ready(
                     &state,
                     &spec.model,

@@ -176,7 +176,15 @@ impl Worker {
             && self.spec.context == spec.context
             && &self.revision == revision
     }
-    pub(super) fn has_clients(&self) -> bool {
+    // Only an explicit serve may reconfigure a detached endpoint. A
+    // foreground owner or an attached session keeps its original launch.
+    pub(super) fn can_replace(&self, access: Access) -> bool {
+        self.owners.is_empty()
+            && !self.has_clients()
+            && (!self.detached || matches!(access, Access::Serve { .. }))
+    }
+
+    fn has_clients(&self) -> bool {
         self.active() || !self.sessions.is_empty()
     }
     // Only owners and acquired clients pin a revision. Queued work
@@ -200,12 +208,14 @@ impl Worker {
         self.child.try_wait().ok().flatten().is_some()
     }
 
-    pub(super) fn inherit_owners(&mut self, old: &mut Self, replacing: bool) {
+    pub(super) fn inherit_owners(&mut self, old: &mut Self) {
         self.owners = std::mem::take(&mut old.owners);
         self.sessions = std::mem::take(&mut old.sessions);
         self.detached = old.detached;
         std::mem::swap(&mut self.registration, &mut old.registration);
-        if !replacing {
+        // Queued requests follow the same model through launch-only changes.
+        // Never forward one to different weights, context or executable.
+        if self.matches(&old.spec, &old.revision) {
             std::mem::swap(&mut self.generation, &mut old.generation);
         }
     }
