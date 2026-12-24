@@ -342,7 +342,7 @@ Run `grad optimize` on an idle machine after stopping local workers. It uses ins
 
 ### Experimental MLX on Apple Silicon
 
-The native Swift worker uses separate, verified MLX weights. Pull both formats at the same precision to include MLX in calibration on physical Apple Silicon. MLX supports plain text for catalog models. Public serving defaults to llama.cpp for tool compatibility. Coding agents, GGUF files and Grad bundles use llama.cpp.
+Apple Silicon release archives and Homebrew installs include the Swift worker. It uses separate, verified MLX weights. Pull both formats at the same precision to include MLX in calibration on physical Apple Silicon. MLX supports plain text for catalog models. Public serving defaults to llama.cpp for tool compatibility. Coding agents, GGUF files and Grad bundles use llama.cpp.
 
 ```sh
 grad models pull qwen/qwen3.5-0.8b --engine mlx --quantization q4
@@ -350,7 +350,7 @@ grad infer qwen/qwen3.5-0.8b "What is two plus two?" --local --engine mlx --offl
 grad serve qwen/qwen3.5-0.8b --engine mlx --detach
 ```
 
-From a source checkout with Xcode 26 and the Metal toolchain, build the CLI with `cargo build --locked --bin grad`, run `bash cli/mlx/build.sh`, then copy `target/grad-mlx/{grad-mlx,mlx.metallib}` beside `target/debug/grad`. Run `python3 tests/native/inference.py --mlx` for the isolated end-to-end test.
+From a source checkout with Xcode 26 and the Metal toolchain, build the CLI with `cargo build --locked --bin grad`, run `bash cli/mlx/build.sh`, then copy `target/grad-mlx/{grad-mlx,mlx.metallib}` beside `target/debug/grad`. Run `python3 tests/native/inference.py --mlx` for the isolated end-to-end test. Manually triggering CI also exercises MLX on the macOS runner.
 
 For text SFT, add `--engine mlx` to `grad train --local` on Apple Silicon with macOS 15 or newer. This uses the managed Python training environment with MLX, the unquantized Qwen3.5 base (0.8B, 2B, 4B or 9B) and PEFT LoRA export. Resume with the same engine. The default trainer remains PyTorch. Use it for media, other recipes, merged exports or continuing from an existing adapter.
 
