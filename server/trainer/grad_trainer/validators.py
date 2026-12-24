@@ -35,6 +35,7 @@ _MAX_SCORED_CHARS = 16_384
 _ABS_TOL = 1e-9
 _REL_TOL = 1e-6
 _MAX_MATH_DEPTH = 48
+_MAX_SHORTHAND_CHARS = 4096  # evals reject longer answers; here they get only digit shorthand
 
 _NUMBER_RE = re.compile(r"(?<!\d)-?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)")
 # The possessive *+ repeats match the same text as plain ones here, without cubic backtracking
@@ -57,7 +58,21 @@ _SIZING_CMD_RE = re.compile(
     r"\\(?:displaystyle|textstyle|scriptstyle|left|right|bigl|bigr|Bigl|Bigr|bigg|Bigg|quad|qquad)\b"
 )
 _THOUSANDS_RE = re.compile(r"(?<![\d.])([1-9]\d{0,2}(?:,\d{3})+)(?!\d)")
-_MIXED_FRAC_RE = re.compile(r"(^|[\s(\[+\-*/=,])(\d+)\s*\\frac\{(\d+)\}\{(\d+)\}")
+_MIXED_FRAC_RE = re.compile(r"(^|[\s(\[{+\-*/=,])(\d+)\s*\\frac\{(\d+)\}\{(\d+)\}")
+_LATEX_CMD_RE = re.compile(r"\\[A-Za-z]+")
+_SHORTHAND_CMD_RE = re.compile(r"\\(?:frac|sqrt)(?![A-Za-z])")
+# For answers too long for the shorthand pass: \frac43 and flat brace groups only.
+_FRAC_ARGS_RE = re.compile(r"\\frac\s*+(?:\{([^{}]*)\}|(\d))\s*+(?:\{([^{}]*)\}|(\d))")
+_EQUALS_RE = re.compile(r"(?<![<>!=])=(?!=)")
+# Degree marks after a number, as in 30^\circ, 30\circ, 30° and 30 degrees; \circ after anything but
+# a digit is composition, as in (f+g)\circ h. The wrapped form goes before unwrapping, since 30\text{degrees} becomes 30degrees.
+_AFTER_NUMBER = r"(?<=[\d})])\s*+"
+_AFTER_DIGIT = r"(?<=\d)\s*+"
+_WRAPPED_DEGREE_RE = re.compile(_AFTER_NUMBER + r"\\(?:text|textrm|mathrm|mbox)\s*+\{\s*+(?i:degrees?|deg)\s*+\}[\s.;]*+$")
+_DEGREE_RE = re.compile(
+    r"\^\s*+(?:\{\s*+\\circ\s*+\}|\\circ\b)|°|" + _AFTER_DIGIT + r"\\circ(?![A-Za-z])|" + _AFTER_NUMBER + r"(?i:degrees?|deg)\s*+$"
+)
+_LEADING_ASSIGN_RE = re.compile(r"[A-Za-z](?:_\{?[A-Za-z0-9]++\}?)?\s*+=([^=]++)")
 _MATH_NUM_RE = re.compile(r"(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?")
 _LATEX_IDENT_RE = re.compile(r"\\([A-Za-z]+)")
 _ALPHA_RUN_RE = re.compile(r"[A-Za-z]+")
@@ -260,6 +275,76 @@ def _unwrap_commands(text: str) -> str:
     return out
 
 
+def _brace_pairs(text: str) -> dict[int, int]:
+    """Where each ``{`` of ``text`` closes (the index after its ``}``), found in one pass."""
+    pairs: dict[int, int] = {}
+    stack: list[int] = []
+    i, n = 0, len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if ch == "{":
+            stack.append(i)
+        elif ch == "}" and stack:
+            pairs[stack.pop()] = i + 1
+        i += 1
+    return pairs
+
+
+def _latex_arg(text: str, pos: int, pairs: dict[int, int]) -> tuple[str, int] | None:
+    """One TeX argument at ``pos``: a brace group, a command or a single letter or digit."""
+    while pos < len(text) and text[pos].isspace():
+        pos += 1
+    if pos >= len(text):
+        return None
+    if text[pos] == "{":
+        end = pairs.get(pos)
+        return (text[pos + 1 : end - 1], end) if end is not None else None
+    if text[pos] == "\\" and (m := _LATEX_CMD_RE.match(text, pos)):
+        return m[0], m.end()
+    # A letter or digit, as in \frac43; anything else, such as \frac(4)(2), is left as written.
+    ch = text[pos]
+    return (ch, pos + 1) if ch.isdecimal() or ch.isascii() and ch.isalpha() else None
+
+
+def _brace_shorthand(text: str, depth: int = 0) -> str:
+    """Brace every ``\\frac`` and ``\\sqrt`` argument, as evals do. TeX takes one token as an
+    unbraced argument, so ``\\frac43`` is 4/3, ``\\frac\\pi12`` is 2pi and ``\\sqrt23`` is 3 sqrt(2).
+    One pass, left to right, so each argument is normalized once however deeply they nest."""
+    if depth > 16 or "\\" not in text:
+        return text
+    pairs = _brace_pairs(text)
+    out: list[str] = []
+    i = 0
+    next_bracket = None  # the "]" that closes \sqrt[n]; one search serves every \sqrt[ before it
+    while (m := _SHORTHAND_CMD_RE.search(text, i)) is not None:
+        pos = m.end()
+        index = ""
+        if m[0] == "\\sqrt":
+            k = pos
+            while k < len(text) and text[k].isspace():
+                k += 1
+            if k < len(text) and text[k] == "[":
+                if next_bracket is None or 0 <= next_bracket < k:
+                    next_bracket = text.find("]", k)
+                if next_bracket >= 0:
+                    index, pos = text[k : next_bracket + 1], next_bracket + 1
+        args = []
+        while len(args) < (2 if m[0] == "\\frac" else 1) and (arg := _latex_arg(text, pos, pairs)) is not None:
+            args.append(arg[0])
+            pos = arg[1]
+        if len(args) < (2 if m[0] == "\\frac" else 1):
+            out.append(text[i : m.end()])
+            i = m.end()
+            continue
+        out.append(text[i : m.start()] + m[0] + index + "".join(f"{{{_brace_shorthand(a.strip(), depth + 1)}}}" for a in args))
+        i = pos
+    out.append(text[i:])
+    return "".join(out)
+
+
 def _normalize_math(raw: str) -> str:
     s = raw.strip()
     s = re.sub(r"^\*\*(.*)\*\*$", r"\1", s).strip()
@@ -268,6 +353,7 @@ def _normalize_math(raw: str) -> str:
     s = s.replace("$$", "").replace("\\$", "").replace("$", "")
     s = _SIZING_CMD_RE.sub("", s)
     s = re.sub(r"\\[,;:! ]", " ", s)
+    s = _WRAPPED_DEGREE_RE.sub("", s).strip() or s
     s = _unwrap_commands(s)
     s = s.strip().rstrip(".;").strip()
     for src, dst in (
@@ -278,10 +364,15 @@ def _normalize_math(raw: str) -> str:
         ("\u00b7", "*"),
         ("\u00f7", "/"),
         ("\u03c0", "\\pi"),
-        ("\u221a", "\\sqrt"),
     ):
         s = s.replace(src, dst)
-    s = re.sub(r"\\(?:d|t|c)frac\b", r"\\frac", s)
+    s = _DEGREE_RE.sub("", s).strip() or s  # a bare "degrees" is still an answer
+    s = re.sub(r"\\(?:d|t|c)frac(?![A-Za-z])", r"\\frac", s)
+    if len(s) <= _MAX_SHORTHAND_CHARS:
+        s = _brace_shorthand(s)
+    else:
+        s = _FRAC_ARGS_RE.sub(r"\\frac{\1\2}{\3\4}", s)
+    s = s.replace("\u221a", "\\sqrt")  # after the TeX rule: √100, √1e2 and √10,000 are whole numbers
     s = re.sub(r"\\(?:cdot|times)\b", "*", s)
     s = re.sub(r"\\div\b", "/", s)
     s = s.replace("\\%", "%")
@@ -300,7 +391,8 @@ def _tokenize_math(expr: str) -> list[tuple[str, Any]] | None:
             continue
         if ch.isdigit() or (ch == "." and i + 1 < n and expr[i + 1].isdigit()):
             m = _MATH_NUM_RE.match(expr, i)
-            assert m is not None
+            if m is None:  # a digit \d does not match, such as a superscript
+                return None
             tokens.append(("num", float(m.group(0))))
             i += len(m.group(0))
             continue
@@ -332,6 +424,7 @@ def _eval_math(expr: str) -> float | None:
         return None
     pos = 0
     depth = 0
+    unary_depth = 0
     n = len(tokens)
 
     def match_op(op: str) -> bool:
@@ -393,16 +486,25 @@ def _eval_math(expr: str) -> float | None:
         return left
 
     def parse_unary() -> float | None:
-        sign = 1.0
-        while True:
-            if match_op("+"):
-                continue
-            if match_op("-"):
-                sign = -sign
-                continue
-            break
-        val = parse_power()
-        return None if val is None else sign * val
+        # Exponents and unbraced \frac and \sqrt arguments nest through here, not parse_expr.
+        nonlocal unary_depth
+        unary_depth += 1
+        if unary_depth > _MAX_MATH_DEPTH:
+            unary_depth -= 1
+            return None
+        try:
+            sign = 1.0
+            while True:
+                if match_op("+"):
+                    continue
+                if match_op("-"):
+                    sign = -sign
+                    continue
+                break
+            val = parse_power()
+            return None if val is None else sign * val
+        finally:
+            unary_depth -= 1
 
     def parse_power() -> float | None:
         base = parse_postfix()
@@ -475,6 +577,11 @@ def _eval_math(expr: str) -> float | None:
     return result
 
 
+def _strip_leading_assignment(s: str) -> str:
+    m = _LEADING_ASSIGN_RE.fullmatch(s)
+    return m[1].strip() if m else s
+
+
 def math_equivalence_matches(output: str, reference: str | None) -> bool:
     """Math equivalence for GSM8K (``####``) and MATH-500 (``\\boxed{...}``) answers."""
     if reference is None:
@@ -483,9 +590,24 @@ def math_equivalence_matches(output: str, reference: str | None) -> bool:
     want_raw = extract_math_answer(reference)
     got = _normalize_math(got_raw)
     want = _normalize_math(want_raw)
+    if ("=" in got) != ("=" in want):  # "x = 5" against "5"
+        got, want = _strip_leading_assignment(got), _strip_leading_assignment(want)
+    elif got.count("=") == want.count("=") == 1 and _EQUALS_RE.search(got) and _EQUALS_RE.search(want):
+        # "x = 1/2" against "x = 0.5", either way round; the variables' case must match.
+        (g0, g1), (w0, w1) = got.split("="), want.split("=")
+        return any(
+            _math_equal(a0, b0, fold_case=False) and _math_equal(a1, b1, fold_case=False)
+            for (a0, a1), (b0, b1) in (((g0, g1), (w0, w1)), ((g0, g1), (w1, w0)))
+        )
+    return _math_equal(got, want)
+
+
+def _math_equal(got: str, want: str, fold_case: bool = True) -> bool:
+    got, want = got.strip(), want.strip()
     if not got or not want:
         return False
-    if re.sub(r"\s+", "", got).lower() == re.sub(r"\s+", "", want).lower():
+    bare_got, bare_want = re.sub(r"\s+", "", got), re.sub(r"\s+", "", want)
+    if bare_got == bare_want or fold_case and bare_got.lower() == bare_want.lower():
         return True
     got_val = _eval_math(got)
     want_val = _eval_math(want)

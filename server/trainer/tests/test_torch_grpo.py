@@ -250,6 +250,68 @@ class ValidatorTests(unittest.TestCase):
         self.assertEqual(m_scorer("#### 72", "Natalia...\n#### 72"), 1.0)
         self.assertEqual(m_scorer("#### 70", "#### 72"), 0.0)
 
+    def test_math_accepts_the_answer_notation_evals_accept(self) -> None:
+        for output, reference in (
+            ("30", r"30^\circ"),
+            (r"30^{\circ}", "30"),
+            ("30°", "30 degrees"),
+            ("30 deg", "30"),
+            ("degrees", "degrees"),
+            (r"\frac{4}{3}", r"\frac43"),
+            (r"\frac{5}{9}", r"\frac 59"),
+            ("0.25", r"\dfrac14"),
+            (r"\frac{270}{7}", r"\frac{270}7\text{ degrees}"),
+            ("2.5", r"\frac 12 5"),
+            (r"2\frac12", "2.5"),
+            ("5", "x=5"),
+            ("y = -2x", "-2x"),
+            ("x_{1} = 3", "3"),
+            ("30", r"30\text{degrees}"),
+            ("2.5", r"2\dfrac1{ 2 }"),
+            ("0.25", r"\frac{\frac12}{2}"),
+            (r"2\pi", r"\frac\pi12"),
+            (r"3\sqrt{2}", r"\sqrt23"),
+            (r"\frac{\sqrt{3}}{2}3", r"\frac{\sqrt{3}}23"),
+            ("30", r"30\circ"),
+            (r"x=\frac12", "x=0.5"),
+            ("0.5 = x", "x=0.5"),
+            ("10", "√100"),
+            (r"\sqrt{2.5}", "√2.5"),
+            ("10", "√1e2"),
+            ("100", "√10,000"),
+            ("30", "30degrees"),
+            ("30", r"30\text{degrees}."),
+            ("0.5", r"\frac{ 2\frac{1}{2}}{5}"),
+            ("0.5", r"\frac١٢"),
+            ("0.5", r"\frac12" + "+0" * 2_050),
+        ):
+            with self.subTest(output=output, reference=reference):
+                self.assertTrue(math_equivalence_matches(rf"\boxed{{{output}}}", reference))
+        for output, reference in (
+            ("31", r"30^\circ"),
+            ("30", r"30^\CIRC"),
+            ("2.4", r"\frac 12 5"),
+            (r"\frac{3}{4}", r"\frac43"),
+            ("x=5", "y=5"),
+            ("6", "x=5"),
+            ("5", "2x=5"),
+            ("5", "x=y=5"),
+            ("1", r"2\dfrac1{ 2 }"),
+            (r"\frac{\pi}{12}", r"\frac\pi12"),
+            (r"\sqrt{23}", r"\sqrt23"),
+            ("x=0.5", "y=0.5"),
+            ("0", "√100"),
+            ("fg", r"f\circ g"),
+            ("second", r"\text{second degree}"),
+            ("X = 0.5", "x = 1/2"),
+            ("X = 0.5", "x = 0.5"),
+            ("(f+g) h", r"(f+g)\circ h"),
+            ("0.5 = x <", "x <= 1/2"),
+            ("x = 2²", "x = 4"),
+        ):
+            with self.subTest(output=output, reference=reference):
+                self.assertFalse(math_equivalence_matches(rf"\boxed{{{output}}}", reference))
+
 
 class GRPOUnitTests(unittest.TestCase):
     def test_reference_reads_text_parts_of_a_trailing_assistant_turn(self) -> None:
