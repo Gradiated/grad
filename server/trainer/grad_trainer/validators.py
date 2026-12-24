@@ -63,14 +63,14 @@ _LATEX_CMD_RE = re.compile(r"\\[A-Za-z]+")
 _SHORTHAND_CMD_RE = re.compile(r"\\(?:frac|sqrt)(?![A-Za-z])")
 # For answers too long for the shorthand pass: \frac43 and flat brace groups only.
 _FRAC_ARGS_RE = re.compile(r"\\frac\s*+(?:\{([^{}]*)\}|(\d))\s*+(?:\{([^{}]*)\}|(\d))")
-_UNICODE_ROOT_RE = re.compile(r"\u221a\s*+(\d+(?:\.\d+)?)")
 _EQUALS_RE = re.compile(r"(?<![<>!=])=(?!=)")
-# Degree marks after a number, as in 30^\circ, 30\circ, 30° and 30 degrees; \circ between operands
-# is composition. The wrapped form goes before unwrapping, since 30\text{degrees} becomes 30degrees.
+# Degree marks after a number, as in 30^\circ, 30\circ, 30° and 30 degrees; \circ after anything but
+# a digit is composition, as in (f+g)\circ h. The wrapped form goes before unwrapping, since 30\text{degrees} becomes 30degrees.
 _AFTER_NUMBER = r"(?<=[\d})])\s*+"
+_AFTER_DIGIT = r"(?<=\d)\s*+"
 _WRAPPED_DEGREE_RE = re.compile(_AFTER_NUMBER + r"\\(?:text|textrm|mathrm|mbox)\s*+\{\s*+(?i:degrees?|deg)\s*+\}[\s.;]*+$")
 _DEGREE_RE = re.compile(
-    r"\^\s*+(?:\{\s*+\\circ\s*+\}|\\circ\b)|°|" + _AFTER_NUMBER + r"(?:\\circ(?![A-Za-z])|(?i:degrees?|deg)\s*+$)"
+    r"\^\s*+(?:\{\s*+\\circ\s*+\}|\\circ\b)|°|" + _AFTER_DIGIT + r"\\circ(?![A-Za-z])|" + _AFTER_NUMBER + r"(?i:degrees?|deg)\s*+$"
 )
 _LEADING_ASSIGN_RE = re.compile(r"[A-Za-z](?:_\{?[A-Za-z0-9]++\}?)?\s*+=([^=]++)")
 _MATH_NUM_RE = re.compile(r"(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?")
@@ -356,7 +356,6 @@ def _normalize_math(raw: str) -> str:
     s = _WRAPPED_DEGREE_RE.sub("", s).strip() or s
     s = _unwrap_commands(s)
     s = s.strip().rstrip(".;").strip()
-    s = _UNICODE_ROOT_RE.sub(r"\\sqrt{\1}", s)  # √100 is the root of 100, not \sqrt{1}00
     for src, dst in (
         ("\u2212", "-"),
         ("\u2013", "-"),
@@ -365,7 +364,6 @@ def _normalize_math(raw: str) -> str:
         ("\u00b7", "*"),
         ("\u00f7", "/"),
         ("\u03c0", "\\pi"),
-        ("\u221a", "\\sqrt"),
     ):
         s = s.replace(src, dst)
     s = _DEGREE_RE.sub("", s).strip() or s  # a bare "degrees" is still an answer
@@ -374,6 +372,7 @@ def _normalize_math(raw: str) -> str:
         s = _brace_shorthand(s)
     else:
         s = _FRAC_ARGS_RE.sub(r"\\frac{\1\2}{\3\4}", s)
+    s = s.replace("\u221a", "\\sqrt")  # after the TeX rule: √100, √1e2 and √10,000 are whole numbers
     s = re.sub(r"\\(?:cdot|times)\b", "*", s)
     s = re.sub(r"\\div\b", "/", s)
     s = s.replace("\\%", "%")
@@ -596,9 +595,10 @@ def math_equivalence_matches(output: str, reference: str | None) -> bool:
     elif got.count("=") == want.count("=") == 1 and _EQUALS_RE.search(got) and _EQUALS_RE.search(want):
         # "x = 1/2" against "x = 0.5", either way round; the variables' case must match.
         (g0, g1), (w0, w1) = got.split("="), want.split("=")
-        for (a0, a1), (b0, b1) in (((g0, g1), (w0, w1)), ((g0, g1), (w1, w0))):
-            if _math_equal(a0, b0, fold_case=False) and _math_equal(a1, b1, fold_case=False):
-                return True
+        return any(
+            _math_equal(a0, b0, fold_case=False) and _math_equal(a1, b1, fold_case=False)
+            for (a0, a1), (b0, b1) in (((g0, g1), (w0, w1)), ((g0, g1), (w1, w0)))
+        )
     return _math_equal(got, want)
 
 

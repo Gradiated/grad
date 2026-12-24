@@ -277,6 +277,8 @@ class ValidatorTests(unittest.TestCase):
             ("0.5 = x", "x=0.5"),
             ("10", "√100"),
             (r"\sqrt{2.5}", "√2.5"),
+            ("10", "√1e2"),
+            ("100", "√10,000"),
             ("30", "30degrees"),
             ("30", r"30\text{degrees}."),
             ("0.5", r"\frac{ 2\frac{1}{2}}{5}"),
@@ -302,6 +304,8 @@ class ValidatorTests(unittest.TestCase):
             ("fg", r"f\circ g"),
             ("second", r"\text{second degree}"),
             ("X = 0.5", "x = 1/2"),
+            ("X = 0.5", "x = 0.5"),
+            ("(f+g) h", r"(f+g)\circ h"),
             ("0.5 = x <", "x <= 1/2"),
             ("x = 2²", "x = 4"),
         ):
