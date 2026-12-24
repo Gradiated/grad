@@ -92,9 +92,9 @@ pub(super) struct Worker {
     owners: BTreeSet<u32>,
     sessions: BTreeSet<u32>,
     detached: bool,
-    evict_after_loads: bool,
-    // Snapshot before queuing so fresh requests can retry a failed launch.
-    pub(super) restart_failures: u64,
+    pub(super) evict_after_loads: bool,
+    // Local to this launch. A replacement starts with a clean retry history.
+    pub(super) last_restart_failure: Option<Instant>,
     last: Instant,
 }
 pub(in crate::native) struct Handle {
@@ -216,7 +216,6 @@ impl Worker {
         self.owners = std::mem::take(&mut old.owners);
         self.sessions = std::mem::take(&mut old.sessions);
         self.detached = old.detached;
-        self.restart_failures = old.restart_failures;
         std::mem::swap(&mut self.registration, &mut old.registration);
         // Queued requests follow the same model through launch-only changes.
         // Never forward one to different weights, context or executable.
@@ -345,7 +344,7 @@ impl Worker {
         Ok(Self {
             child,
             evict_after_loads: false,
-            restart_failures: 0,
+            last_restart_failure: None,
             registration: Default::default(),
             generation: Default::default(),
             worker_env,

@@ -130,7 +130,7 @@ impl Manager {
         }
         // A waiting load rechecks the port, spec and weights in load().
         // A generation follows the same model revision across launch-only changes.
-        let failures_at_entry = worker.restart_failures;
+        let queued_at = Instant::now();
         let mut lifetime = match request {
             Recovery::Load { .. } => worker.registration.subscribe(),
             Recovery::Generate { .. } => worker.generation.subscribe(),
@@ -153,6 +153,11 @@ impl Manager {
         let old = m.workers.get_mut(id).ok_or_else(stopped)?;
         if !old.exited() || (public && !old.public()) {
             return Ok(m);
+        }
+        // Only a load may repair a registration awaiting eviction. A
+        // generation cannot race the sweep by starting another worker.
+        if old.evict_after_loads && matches!(request, Recovery::Generate { .. }) {
+            return Err(err("Model recovery failed. Serve the model again."));
         }
         // A generation may only revive the exact model. An unowned
         // endpoint can be repaired without rebinding its port.
@@ -193,7 +198,11 @@ impl Manager {
         let replacing = model_changed || old.spec.managed != spec.managed || &old.worker_env != env;
         // Share a failed startup only with requests already waiting for
         // that launch. A metadata error never counts as a startup attempt.
-        if !replacing && old.restart_failures != failures_at_entry {
+        if !replacing
+            && old
+                .last_restart_failure
+                .is_some_and(|failed| failed > queued_at)
+        {
             return Err(err("A concurrent model restart failed. Retry the request."));
         }
         let (spec, env) = (spec.clone(), env.clone());
@@ -214,7 +223,7 @@ impl Manager {
             Ok(worker) => worker,
             Err(error) => {
                 if !replacing {
-                    old.restart_failures += 1;
+                    old.last_restart_failure = Some(Instant::now());
                 }
                 // A failed load cannot revoke another client's listener.
                 // A generation with no working model still triggers eviction.
@@ -372,10 +381,15 @@ impl Manager {
         result
     }
 
-    fn reusable(&self, spec: &Spec, revision: &Revision) -> CliResult<bool> {
-        let Some(w) = self.workers.get(&spec.model) else {
+    fn reusable(&mut self, spec: &Spec, revision: &Revision) -> CliResult<bool> {
+        let Some(w) = self.workers.get_mut(&spec.model) else {
             return Ok(false);
         };
+        // The worker may have died while this load waited for the port.
+        // Leave the registration intact for recovery on the next request.
+        if w.exited() {
+            return Err(err("Model exited during loading. Retry the request."));
+        }
         if w.matches(spec, revision) {
             // Retuning an idle worker must not cancel queued work.
             return Ok(!w.idle() || w.spec.managed == spec.managed);
