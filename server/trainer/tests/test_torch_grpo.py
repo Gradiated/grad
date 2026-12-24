@@ -275,6 +275,13 @@ class ValidatorTests(unittest.TestCase):
             ("30", r"30\circ"),
             (r"x=\frac12", "x=0.5"),
             ("0.5 = x", "x=0.5"),
+            ("10", "√100"),
+            (r"\sqrt{2.5}", "√2.5"),
+            ("30", "30degrees"),
+            ("30", r"30\text{degrees}."),
+            ("0.5", r"\frac{ 2\frac{1}{2}}{5}"),
+            ("0.5", r"\frac١٢"),
+            ("0.5", r"\frac12" + "+0" * 2_050),
         ):
             with self.subTest(output=output, reference=reference):
                 self.assertTrue(math_equivalence_matches(rf"\boxed{{{output}}}", reference))
@@ -291,6 +298,12 @@ class ValidatorTests(unittest.TestCase):
             (r"\frac{\pi}{12}", r"\frac\pi12"),
             (r"\sqrt{23}", r"\sqrt23"),
             ("x=0.5", "y=0.5"),
+            ("0", "√100"),
+            ("fg", r"f\circ g"),
+            ("second", r"\text{second degree}"),
+            ("X = 0.5", "x = 1/2"),
+            ("0.5 = x <", "x <= 1/2"),
+            ("x = 2²", "x = 4"),
         ):
             with self.subTest(output=output, reference=reference):
                 self.assertFalse(math_equivalence_matches(rf"\boxed{{{output}}}", reference))
