@@ -10,7 +10,7 @@ use serde_json::Value;
 
 #[derive(Clone)]
 pub(super) enum Connection {
-    Local(reqwest::Client),
+    Local(reqwest::Client, String),
     Cloud(reqwest::Client, crate::oauth::InferenceAuth),
 }
 
@@ -65,7 +65,10 @@ impl<'a> Route<'a> {
                     ctx,
                     spec,
                     access,
-                    operation(Connection::Local(native::client()?)),
+                    operation(Connection::Local(
+                        native::client()?,
+                        model.pinned().to_owned(),
+                    )),
                 )
                 .await
             }
@@ -74,25 +77,32 @@ impl<'a> Route<'a> {
 }
 
 impl Connection {
+    pub fn address(&self, requested: &str) -> Value {
+        match self {
+            Self::Local(_, key) => json!(key),
+            Self::Cloud(..) => json!(requested),
+        }
+    }
+
     pub fn client(&self) -> &reqwest::Client {
         match self {
-            Self::Local(http) | Self::Cloud(http, _) => http,
+            Self::Local(http, _) | Self::Cloud(http, _) => http,
         }
     }
     pub fn base(&self) -> &'static str {
         match self {
-            Self::Local(_) => native::BASE,
+            Self::Local(..) => native::BASE,
             Self::Cloud(..) => DEFAULT_BASE_URL,
         }
     }
     pub async fn token(&self) -> CliResult<Option<String>> {
         Ok(match self {
-            Self::Local(_) => None,
+            Self::Local(..) => None,
             Self::Cloud(_, auth) => Some(auth.token().await?),
         })
     }
     pub async fn complete(&self, model: &str, mut body: Value) -> CliResult<Answer> {
-        body["model"] = json!(model);
+        body["model"] = self.address(model);
         body["stream"] = json!(false);
         let (target, result) = if let Some(token) = self.token().await? {
             (
@@ -130,13 +140,13 @@ impl Connection {
 
     pub async fn interactive(self, id: &str, session: Option<Session>) -> CliResult {
         let endpoint = format!("{}/v1/chat/completions", self.base());
-        let (http, surface) = match self {
-            Self::Local(http) => (http, playground::Surface::Local),
-            Self::Cloud(http, auth) => (http, playground::Surface::Cloud(auth)),
+        let (http, surface, call_as) = match self {
+            Self::Local(http, key) => (http, playground::Surface::Local, key),
+            Self::Cloud(http, auth) => (http, playground::Surface::Cloud(auth), id.into()),
         };
         let cfg = playground::PlaygroundConfig {
             served: id.into(),
-            call_as: id.into(),
+            call_as,
             surface,
             endpoint,
             chat_template_kwargs: Some(json!({"enable_thinking":false})),

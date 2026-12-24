@@ -49,6 +49,7 @@ pub async fn serve(
     let spec = native::prepare(ctx, &source, &download, Usage::Serve).await?;
     let access = native::Access::Serve {
         port,
+        named: model != source.pinned(),
         owner: (!detach).then(std::process::id),
     };
     let execution = spec.execution;

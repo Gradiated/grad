@@ -95,6 +95,33 @@ impl Manager {
             .filter(move |w| !public_only || w.public())
     }
 
+    fn public_key(&self, alias: &str) -> Option<&str> {
+        self.visible(true)
+            .find(|w| w.id(true) == alias)
+            .map(|w| w.id(false))
+    }
+
+    fn stop_key(&self, model: &str) -> CliResult<String> {
+        if self.workers.contains_key(model) {
+            return Ok(model.to_owned());
+        }
+        if let Some(key) = self.public_key(model) {
+            return Ok(key.to_owned());
+        }
+        let mut versions = self
+            .workers
+            .values()
+            .filter_map(|w| w.spec.version.as_deref())
+            .filter(|id| id.split_once('@').is_some_and(|(name, _)| name == model));
+        let key = versions.next().ok_or_else(|| err("Model is not running"))?;
+        if versions.next().is_some() {
+            return Err(err(
+                "Multiple versions are running. Use grad ps and stop a specific version.",
+            ));
+        }
+        Ok(key.to_owned())
+    }
+
     fn list(&self) -> Value {
         let rows: Vec<_> = self
             .visible(false)
@@ -105,7 +132,7 @@ impl Manager {
                     .filter(|_| w.public())
                     .map(|(port, _)| format!("http://127.0.0.1:{port}/v1"));
                 json!({
-                    "engine":w.spec.execution.engine(),"device":w.spec.execution.device(),"profile":w.spec.execution,"model":w.spec.model, "quantization":w.spec.quant, "context":w.spec.context,
+                    "engine":w.spec.execution.engine(),"device":w.spec.execution.device(),"profile":w.spec.execution,"model":w.id(true), "quantization":w.spec.quant, "context":w.spec.context,
                     "version":w.spec.version,"base_model":w.spec.base,"pid":w.pid(), "endpoint":endpoint, "busy":w.busy(),
                     "pending_loads":w.pending_loads()
                 })
@@ -304,9 +331,8 @@ impl Manager {
                 m.workers.clear();
             }
             Control::Stop { model } => {
-                if m.workers.remove(&model).is_none() {
-                    return Err(err("Model is not running"));
-                }
+                let key = m.stop_key(&model)?;
+                m.workers.remove(&key);
             }
             Control::List => (),
         }
@@ -442,7 +468,18 @@ impl Manager {
         access: Access,
         reserved: Option<TcpSocket>,
     ) -> CliResult<Value> {
-        if let Access::Serve { port, .. } = access {
+        if let Access::Serve { port, named, .. } = access {
+            let alias = if named {
+                id.split_once('@').map_or(id, |(name, _)| name)
+            } else {
+                id
+            };
+            let current = &self.workers[id];
+            if (current.public() && current.id(true) != alias)
+                || self.public_key(alias).is_some_and(|key| key != id)
+            {
+                return Err(err(format!("Another version or alias is already served. Check grad ps and stop it before serving {alias}.")));
+            }
             // A shared listener may have closed while this worker was starting.
             let socket = match reserved {
                 Some(socket) => Some(socket),
@@ -554,6 +591,7 @@ async fn stop_all_invalidates_queued_loads() {
         worker_env: Default::default(),
         access: Access::Serve {
             port: 8000,
+            named: false,
             owner: None,
         },
     };

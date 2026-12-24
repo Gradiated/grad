@@ -8,6 +8,7 @@ import unittest
 
 import numpy as np
 
+from grad_trainer.calibrate import _measure
 from grad_trainer.local_data import JsonRows, snapshot_digest
 from grad_trainer.local_plan import Measurements, recommend, rate_key, record_run
 from grad_trainer.placement import Device
@@ -43,11 +44,36 @@ class TrainingTests(unittest.TestCase):
             store.append((np.arange(i, dtype=np.int32), np.arange(i) % 2 == 0))
         self.assertIsNotNone(store.file)
         self.assertEqual(len(store), 20)
+        store.file.seek(0)
+        self.assertEqual([store.tokens(i) for i in range(20)], list(range(1, 21)))
+        self.assertEqual(store.file.tell(), 0)
         for i in (0, 18, 19, 0, 10):
             ids, mask = store[i]
             np.testing.assert_array_equal(ids, np.arange(i + 1))
             np.testing.assert_array_equal(mask, ids % 2 == 0)
         self.assertEqual(len(store[-3:]), 3)
+
+    def test_partial_calibration_survives_oom_only(self):
+        def step(tokens):
+            if tokens > 128:
+                raise RuntimeError("MPS backend out of memory")
+            return 1.0
+
+        self.assertEqual(_measure(step, 64), {64: [1.0], 128: [1.0]})
+        with self.assertRaisesRegex(RuntimeError, "out of memory"):
+            _measure(step, 256)
+        def broken(tokens):
+            if tokens > 64:
+                raise RuntimeError("unknown error")
+            return 1.0
+        with self.assertRaisesRegex(RuntimeError, "unknown error"):
+            _measure(broken, 64)
+
+    def test_capped_length_drives_memory_estimate(self):
+        self.plan["local_data"].update(longest_tokens=100_000, longest_capped_tokens=512, estimated_truncated=1)
+        result = recommend(self.args, self.device, self.plan, self.samples)
+        self.assertEqual(result["fit"], "likely fits")
+        self.assertIn("truncated", self.plan["warnings"][0])
 
     def test_calibration_scope_and_explicit_precedence(self):
         self.assertTrue(self.samples.save("calibration", 256))

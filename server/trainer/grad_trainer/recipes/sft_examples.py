@@ -97,7 +97,7 @@ class SFTExamples:
         return len(self.train_examples)
 
     def item_tokens(self, index: int) -> int:
-        return len(self.train_examples[index][0])
+        return self.train_examples.tokens(index)
 
     def evaluate(self) -> EvalResult | None:
         if not self.eval_examples:
@@ -124,7 +124,7 @@ class SFTExamples:
 
     def final_report(self) -> dict[str, Any]:
         result = self.evaluate()
-        total = sum(len(e[0]) for e in self.train_examples)
+        total = sum(self.item_tokens(i) for i in range(self.num_train_items()))
         trained = sum(int(e[1][1:].sum()) for e in self.train_examples)
         report: dict[str, Any] = {
             "eval_loss": None if result is None else result.score,

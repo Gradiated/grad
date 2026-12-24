@@ -7,6 +7,11 @@ use std::io::{BufWriter, Write};
 /// Keep the same validated snapshot for preview and execution, even if the source changes.
 async fn prepare(ctx: &Ctx, args: &mut Value, dir: &Path) -> CliResult<Runtime> {
     let mut request = args["request"].take();
+    if request["recipe"]["kind"] == "sft" {
+        if let Some(name) = request["name"].as_str() {
+            crate::native::library::name(name)?;
+        }
+    }
     let dataset = request["dataset"]
         .as_str()
         .ok_or_else(|| CliError::usage("A dataset is required"))?;

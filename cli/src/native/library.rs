@@ -42,7 +42,7 @@ pub fn name(raw: &str) -> CliResult<String> {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
     {
-        return Err(CliError::usage("Use a local model name with letters, digits, dots, underscores or hyphens, starting with a letter or digit."));
+        return Err(CliError::usage("Use a local model name with letters, digits, dots, underscores or hyphens, starting with a letter or digit. The suffixes .gguf and .tar.gz are reserved for files."));
     }
     Ok(s)
 }
@@ -159,7 +159,16 @@ pub fn list() -> CliResult<Vec<Artifact>> {
 fn select(rows: &mut [Artifact], pins: &mut BTreeMap<String, String>) {
     rows.sort_by(|a, b| b.created.cmp(&a.created).then_with(|| b.id.cmp(&a.id)));
     for row in rows {
-        row.size_bytes = row.path.metadata().map_or(0, |m| m.len());
+        row.size_bytes = row
+            .path
+            .metadata()
+            .ok()
+            .filter(|m| m.is_file())
+            .map_or(0, |m| m.len());
+        if row.size_bytes == 0 && !pins.contains_key(&row.name) {
+            row.selected = false;
+            continue;
+        }
         row.selected = *pins
             .entry(row.name.clone())
             .or_insert_with(|| row.id.clone())
@@ -172,7 +181,11 @@ pub fn resolve(raw: &str) -> CliResult<Artifact> {
     let latest = id.strip_suffix("@latest");
     list()?
         .into_iter()
-        .find(|a| a.id == id || (a.name == id && a.selected) || latest == Some(a.name.as_str()))
+        .find(|a| {
+            a.id == id
+                || (a.name == id && a.selected)
+                || (a.size_bytes > 0 && latest == Some(a.name.as_str()))
+        })
         .ok_or_else(|| {
             CliError::general("unknown_model", format!("Unknown local model '{id}'"))
                 .hint("Run grad models list --local")
@@ -215,7 +228,7 @@ fn selection_is_per_name_and_never_redirects_a_missing_pin() {
             run_id: String::new(),
             size_bytes: 0,
             selected: false,
-            path: PathBuf::new(),
+            path: std::env::current_exe().unwrap(),
         }
     }
     let mut entries = [artifact("red", 1), artifact("blue", 3), artifact("red", 2)];
@@ -228,6 +241,18 @@ fn selection_is_per_name_and_never_redirects_a_missing_pin() {
             .collect::<Vec<_>>(),
         ["blue@3", "red@2"]
     );
+    entries[1].path = PathBuf::new();
+    select(&mut entries, &mut BTreeMap::new());
+    assert_eq!(
+        entries
+            .iter()
+            .find(|a| a.selected && a.name == "red")
+            .unwrap()
+            .id,
+        "red@1"
+    );
+    entries[1].path = std::env::current_exe().unwrap();
+    entries[2].path = PathBuf::new();
     select(
         &mut entries,
         &mut BTreeMap::from([

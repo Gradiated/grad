@@ -66,6 +66,7 @@ pub(in crate::native) struct Worker {
     owners: BTreeSet<u32>,
     sessions: BTreeSet<u32>,
     detached: bool,
+    named: bool,
     pub(super) evict_after_loads: bool,
     // Local to this launch. A replacement starts with a clean retry history.
     pub(super) last_restart_failure: Option<Instant>,
@@ -86,7 +87,21 @@ impl Worker {
         self.handle.clone()
     }
 
+    // Only the public listener resolves a mutable name. Internal requests
+    // and saved chats always address the immutable worker registration.
+    pub(super) fn id(&self, public: bool) -> &str {
+        if public && self.named && self.public() {
+            if let Some((name, _)) = self.spec.model.split_once('@') {
+                return name;
+            }
+        }
+        &self.spec.model
+    }
+
     pub(super) fn attach(&mut self, access: Access) {
+        if let Access::Serve { named, .. } = access {
+            self.named = named;
+        }
         match access {
             Access::Session { owner } => {
                 self.sessions.insert(owner);
@@ -194,6 +209,7 @@ impl Worker {
         self.owners = std::mem::take(&mut old.owners);
         self.sessions = std::mem::take(&mut old.sessions);
         self.detached = old.detached;
+        self.named = old.named;
         std::mem::swap(&mut self.registration, &mut old.registration);
         // Queued requests follow the same model through launch-only changes.
         // Never forward one to different weights, context or executable.
@@ -293,6 +309,7 @@ impl Worker {
             owners: Default::default(),
             sessions: Default::default(),
             detached: false,
+            named: false,
             last: Instant::now(),
         })
     }

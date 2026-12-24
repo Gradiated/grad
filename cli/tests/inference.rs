@@ -1536,9 +1536,29 @@ fn queued_versions_share_the_local_resolver_and_protect_active_weights() {
     assert_eq!(run(&["models", "use", old])["ok"], true);
     let infer = &["infer", "demo", "hello", "--local", "--offline"];
     assert_eq!(run(infer)["ok"], true);
-    assert_eq!(run(&["ps"])["data"][0]["version"], old);
+    let first = &run(&["ps"])["data"][0];
+    assert_eq!(first["version"], old);
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+        .to_string();
+    let serve = &["serve", "demo", "--port", &port, "--detach", "--offline"];
+    assert_eq!(run(serve)["data"]["version"], old);
     assert_eq!(run(&["models", "use", "demo@latest"])["ok"], true);
     assert_eq!(run(infer)["ok"], true);
+    let both = run(&["ps"]);
+    let rows = both["data"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows
+        .iter()
+        .any(|w| w["version"] == old && w["pid"] == first["pid"] && w["model"] == "demo"));
+    assert!(rows
+        .iter()
+        .any(|w| w["version"] == latest && w["endpoint"].is_null()));
+    assert_eq!(run(serve)["ok"], false);
+    assert_eq!(run(&["stop", "demo"])["ok"], true);
     assert_eq!(run(&["ps"])["data"][0]["version"], latest);
     let remove = &["models", "remove", "demo", "--yes"];
     assert_eq!(run(remove)["error"]["code"], "model_busy");

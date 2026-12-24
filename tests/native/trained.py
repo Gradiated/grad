@@ -71,14 +71,22 @@ def exercise(home, grad, cache):
         cli("stop", first["version"])
         cli("models", "use", first["version"])
         assert "violet" in infer("flowers")
+        cli("stop", "flowers")
         cli("models", "use", "flowers@latest")
         assert "rose" in infer("flowers")
+        rose_pid = cli("ps")[0]["pid"]
         cli("infer", "flowers", "--cloud", prompt=query, fail=True)
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
         server = cli("serve", "flowers", "--detach", "--port", str(port), *OPTIONS)
         assert server["version"] == second["version"]
+        assert cli("ps")[0]["pid"] == rose_pid
+        cli("models", "use", first["version"])
+        assert "violet" in infer("flowers")
+        assert {w["version"] for w in cli("ps")} == {first["version"], second["version"]}
+        with HTTP.open(server["endpoint"] + "/v1/models", timeout=10) as response:
+            assert [m["id"] for m in json.load(response)["data"]] == ["flowers"]
         body = {"model": "flowers", "messages": [{"role": "user", "content": query}], "temperature": 0,
                 "max_tokens": 18, "chat_template_kwargs": {"enable_thinking": False}}
         request = urllib.request.Request(server["endpoint"] + "/v1/chat/completions",
@@ -86,6 +94,9 @@ def exercise(home, grad, cache):
         with HTTP.open(request, timeout=90) as response:
             assert "rose" in json.load(response)["choices"][0]["message"]["content"].lower()
         cli("stop", "flowers")
+        assert cli("ps")[0]["version"] == first["version"]
+        cli("stop", first["version"])
+        cli("models", "use", "flowers@latest")
         assert cli("models", "remove", "flowers", "--yes")["bytes"] > 0
         assert (home / second["artifact"]).is_file()
         assert "rose" in infer("flowers")

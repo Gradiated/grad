@@ -50,9 +50,13 @@ class Measurements:
             return False
 
 
+def _length(data):
+    return max(1, data.get("longest_capped_tokens", data["longest_tokens"]))
+
+
 def rate_key(resolved, budget):
     config = resolved["resolved_config"]
-    length = resolved["local_data"]["longest_tokens"]
+    length = _length(resolved["local_data"])
     return f"rate/{config['batch_size']}/{budget}/{int(length).bit_length()}"
 
 
@@ -103,7 +107,7 @@ def recommend(args, device, resolved, samples):
     if device.id == "mps" and device.memory_gib:
         available = min(available or device.memory_gib, device.memory_gib)
     per_token = math.sqrt(billions) * (0.0004 if mlx or accelerator else 0.0008)
-    longest = max(1, data["longest_tokens"])
+    longest = _length(data)
     cap = token_budget(billions, device.id)
     if available:
         while cap > 512 and fixed + cap * per_token > .85 * available:

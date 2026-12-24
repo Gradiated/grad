@@ -404,7 +404,7 @@ impl Catalog {
             "warnings": warnings,
         });
         if local {
-            plan["local_data"] = json!({"longest_tokens":counts.longest,"estimated_truncated":counts.truncated,
+            plan["local_data"] = json!({"longest_tokens":counts.longest, "longest_capped_tokens":counts.longest.min(counts.limit),"estimated_truncated":counts.truncated,
                 "has_images":has_images,"parameters_b":model["param_billions"]});
         }
         Ok(plan)

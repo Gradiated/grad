@@ -45,6 +45,15 @@ class TokenStore:
     def __len__(self):
         return len(self.memory) if self.file is None else len(self.offsets) - 1
 
+    def tokens(self, index):
+        if self.file is None:
+            return len(self.memory[index][0])
+        if index < 0:
+            index += len(self)
+        if not 0 <= index < len(self):
+            raise IndexError(index)
+        return (self.offsets[index + 1] - self.offsets[index]) // sum(d.itemsize for d in self.dtypes)
+
     def __getitem__(self, index):
         if self.file is None:
             return self.memory[index]

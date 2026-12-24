@@ -207,7 +207,7 @@ async fn control(op: Control) -> CliResult<Value> {
     // Older managers ignore unknown spec fields. Fail closed instead of
     // starting an MLX executable with llama-server arguments.
     let mut payload = serde_json::to_value(&op).map_err(err)?;
-    if matches!(&op, Control::Load{spec,..} if spec.adapter.is_some()) {
+    if matches!(&op, Control::Load{spec,..} if spec.version.is_some() || spec.adapter.is_some()) {
         payload["op"] = json!("load_adapter");
     } else if matches!(&op, Control::Load{spec,..} if spec.execution!=Execution::LlamaCpp) {
         payload["op"] = json!("load_planned");
@@ -247,8 +247,15 @@ async fn control(op: Control) -> CliResult<Value> {
 }
 #[derive(Clone, Copy, Serialize, Deserialize)]
 pub enum Access {
-    Session { owner: u32 },
-    Serve { port: u16, owner: Option<u32> },
+    Session {
+        owner: u32,
+    },
+    Serve {
+        port: u16,
+        owner: Option<u32>,
+        #[serde(default)]
+        named: bool,
+    },
 }
 impl Access {
     fn owner(self) -> Option<u32> {

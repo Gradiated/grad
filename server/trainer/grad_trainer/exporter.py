@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import io
 import json
 import os
 from http.server import ThreadingHTTPServer
@@ -15,7 +17,7 @@ from .artifact_formats import ADAPTER_FILES, FORMAT_VERSIONS, validate_bundle
 from .bundles import extract_bundle
 
 
-def unpack(bundle: Path, files: Path) -> dict:
+def unpack(bundle: Path | io.BufferedReader, files: Path) -> dict:
     manifest = extract_bundle(bundle, files)
     validate_bundle(manifest, files)
     if manifest["kind"] != "final" or manifest["format"] not in ("peft_lora", "merged_safetensors"):
@@ -67,26 +69,44 @@ def _convert(command, *, managed, env=None):
             raise ValueError(f"Local conversion failed ({result.returncode}): {reason}")
 
 
+class _HashingReader(io.RawIOBase):
+    """Hash the compressed bytes consumed by the extractor, without a second copy."""
+
+    def __init__(self, source):
+        self.source = source
+        self.digest = hashlib.sha256()
+
+    def readable(self):
+        return True
+
+    def readinto(self, buffer):
+        n = self.source.readinto(buffer)
+        self.digest.update(memoryview(buffer)[:n])
+        return n
+
+
 def prepare_bundle(args: dict) -> dict:
     """Only attach adapters trained on the exact catalog base. Never guess a revision."""
-    import hashlib
     from .models import INFERENCE_MODELS, resolve_config
 
     bundle = Path(args["bundle"])
-    with bundle.open("rb") as stream:
-        digest = hashlib.file_digest(stream, "sha256").hexdigest()
-    if args.get("sha256", digest) != digest:
-        raise ValueError("Bundle changed during preparation")
     inspect = args["action"] == "inspect_bundle"
     with tempfile.TemporaryDirectory(dir=None if inspect else Path(args["output"]).parent) as tmp:
         files = Path(tmp) / "files"
-        manifest = unpack(bundle, files)
+        with bundle.open("rb") as source, io.BufferedReader(_HashingReader(source)) as stream:
+            manifest = unpack(stream, files)
+            # tarfile stops at its end marker. Include any remaining bytes.
+            while stream.read(1024 * 1024):
+                pass
+            digest = stream.raw.digest.hexdigest()
+            if args.get("sha256", digest) != digest:
+                raise ValueError("Bundle changed during preparation")
         base = manifest["base_model"]
         if inspect:
-            return dict(artifact=str(bundle), run_id=manifest.get("provenance", {}).get("run_id"), base_model=base, sha256=digest, format=manifest["format"])
+            return dict(artifact=str(bundle), run_id=(manifest.get("provenance") or {}).get("run_id"), base_model=base, sha256=digest, format=manifest["format"])
         catalog = INFERENCE_MODELS.get(base)
-        tools = Path(args["converter"])
-        if (catalog and manifest["format"] == "peft_lora"
+        tools = Path(args["converter"]) if args.get("converter") else None
+        if (tools and catalog and manifest["format"] == "peft_lora"
                 and manifest.get("base_model_revision") == catalog.revision
                 and manifest.get("base_model_repo") == catalog.repo
                 and manifest.get("template_revision") == catalog.template_revision
@@ -105,20 +125,24 @@ def prepare_bundle(args: dict) -> dict:
             (dest / "base").write_text(base)
             dest.rename(args["adapter_output"])
             return {"base": base}
-    return {"export": export(bundle, "gguf", Path(args["output"]), args["quant"], tools=tools,
-                             quantizer_dir=Path(args["quantizer_dir"]))}
+        return {"export": _write_export(files, manifest, "gguf", Path(args["output"]), args["quant"],
+                                        tools=tools, quantizer_dir=Path(args["quantizer_dir"]))}
 
 
-def export(bundle: Path, fmt: str, output: Path, quant: str | None = None,
-           *, tools: Path | None = None, quantizer_dir: Path | None = None) -> str:
+def export(bundle: Path, fmt: str, output: Path, quant: str | None = None) -> str:
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
+        files = Path(tmp) / "files"
+        return _write_export(files, unpack(bundle, files), fmt, output, quant)
+
+
+def _write_export(files, manifest, fmt, output, quant, *, tools=None, quantizer_dir=None):
     if output.exists() or output.is_symlink():
         raise FileExistsError(f"Choose a new export directory: {output} already exists")
     if quant and fmt not in ("gguf", "ollama"):
         raise ValueError("--quant requires gguf or ollama")
-    output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
-        files, dest = Path(tmp) / "files", Path(tmp) / "result"
-        manifest = unpack(bundle, files)
+        dest = Path(tmp) / "result"
         if fmt == "peft_dir":
             if manifest["format"] != "peft_lora":
                 raise ValueError("A merged model cannot be converted back into a LoRA adapter")
@@ -133,11 +157,14 @@ def export(bundle: Path, fmt: str, output: Path, quant: str | None = None,
                 env["PATH"] = env.pop("GRAD_TOOL_PATH")
             converter = shutil.which("convert_hf_to_gguf.py", path=env.get("PATH"))
             quantizer = shutil.which("llama-quantize", path=env.get("PATH"))
-            if tools and quantizer_dir:
+            if tools:
                 converter = tools / "convert_hf_to_gguf.py"
-                quantizer = quantizer_dir / "llama-quantize"
-                variable = "DYLD_LIBRARY_PATH" if sys.platform == "darwin" else "LD_LIBRARY_PATH"
-                env[variable] = os.pathsep.join(filter(None, (str(quantizer_dir), env.get(variable))))
+            if quantizer_dir:
+                sibling = quantizer_dir / "llama-quantize"
+                if sibling.is_file() and os.access(sibling, os.X_OK):
+                    quantizer = sibling
+                    variable = "DYLD_LIBRARY_PATH" if sys.platform == "darwin" else "LD_LIBRARY_PATH"
+                    env[variable] = os.pathsep.join(filter(None, (str(quantizer_dir), env.get(variable))))
             if not converter or not quantizer:
                 raise ValueError("Install llama.cpp and put convert_hf_to_gguf.py and llama-quantize on PATH")
             hf, fp16 = Path(tmp) / "hf", Path(tmp) / "fp16.gguf"

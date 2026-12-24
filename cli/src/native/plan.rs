@@ -249,7 +249,7 @@ pub async fn prepare(
     {
         return Err(CliError::usage("--max-download-gb must be nonnegative"));
     }
-    let id = model.id();
+    let id = model.pinned();
     let mode = download::mode(ctx);
     let state = snapshot().await;
     // Resolve platform support and custom binary paths before fetching weights.

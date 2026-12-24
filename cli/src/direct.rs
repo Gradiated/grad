@@ -53,6 +53,9 @@ pub(crate) async fn invoke_runtime(
         "GRAD_DEV_MODELS",
         std::env::var("GRAD_DEV_MODELS").unwrap_or_else(|_| "1".into()),
     );
+    if request["offline"] == true {
+        cmd.env("GRAD_MIRROR_CACHE_ONLY", "1");
+    }
     // uv prepends its own interpreter to PATH. External conversion tools need
     // the caller's Python environment, including any installed dependencies.
     if let Some(path) = std::env::var_os("PATH") {

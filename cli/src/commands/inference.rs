@@ -90,6 +90,9 @@ fn model_ref(raw: &str) -> CliResult<ModelRef> {
         Some(file) => Ok(file),
         None if !raw.contains('/') => {
             let artifact = crate::native::library::resolve(raw)?;
+            if artifact.size_bytes == 0 {
+                return Err(CliError::general("missing_bundle", format!("The bundle for {} is missing. Restore the original file or select another version with grad models use.", artifact.id)));
+            }
             let id = if raw.contains('@') {
                 artifact.id.clone()
             } else {

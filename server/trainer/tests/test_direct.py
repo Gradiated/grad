@@ -101,6 +101,53 @@ _watch_cli(sys.argv[1])
             export(self.bundle, "peft_dir", dest)
         self.assertFalse(dest.exists())
 
+    def test_preparation_reuses_verified_files_and_falls_back_to_path_quantizer(self):
+        from grad_trainer import exporter
+
+        out = self.root / "out"
+        args = dict(bundle=self.bundle, output=out, action="prepare_bundle", converter=self.root,
+                    quantizer_dir=self.root, quant="q4_k_m")
+        with (
+            patch.object(exporter, "unpack", wraps=exporter.unpack) as unpack,
+            patch.object(exporter, "merged_hf"),
+            patch.object(exporter, "_convert") as convert,
+            patch("shutil.which", return_value="/tools/llama-quantize"),
+        ):
+            exporter.prepare_bundle(args)
+        unpack.assert_called_once()
+        self.assertEqual(convert.call_args.args[0][0], "/tools/llama-quantize")
+
+    def test_offline_preparation_can_use_installed_tools_without_managed_scripts(self):
+        from grad_trainer import exporter
+
+        args = dict(bundle=self.bundle, output=self.root / "out", action="prepare_bundle", converter=None,
+                    quantizer_dir=self.root, quant="q4_k_m", offline=True)
+        with (
+            patch.object(exporter, "merged_hf"),
+            patch.object(exporter, "_convert") as convert,
+            patch("shutil.which", side_effect=lambda name, **_: "/tools/" + name),
+        ):
+            exporter.prepare_bundle(args)
+        self.assertEqual([call.args[0][0] for call in convert.call_args_list],
+                         ["/tools/convert_hf_to_gguf.py", "/tools/llama-quantize"])
+
+    def test_changed_archive_is_rejected_before_publication(self):
+        from grad_trainer import exporter
+
+        import hashlib
+
+        expected = hashlib.sha256(self.bundle.read_bytes()).hexdigest()
+        original = exporter.unpack
+
+        def change(stream, files):
+            with self.bundle.open("ab") as bundle:
+                bundle.write(b"changed")
+            return original(stream, files)
+
+        with patch.object(exporter, "unpack", side_effect=change):
+            with self.assertRaisesRegex(ValueError, "changed"):
+                exporter.prepare_bundle(dict(bundle=self.bundle, action="inspect_bundle", sha256=expected))
+
     def test_ollama_uses_explicit_quantization(self):
         def run(cmd, **kwargs):
             self.assertEqual(kwargs["env"]["PATH"], "/caller/bin")

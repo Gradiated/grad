@@ -345,11 +345,11 @@ impl Counts {
         }
     }
     fn add(&mut self, seq: Tokens, eval: bool) {
+        self.longest = self.longest.max(seq.total);
         if eval {
             self.eval_tokens += seq.total.min(self.limit);
             return;
         }
-        self.longest = self.longest.max(seq.total);
         self.tokens += seq.total.min(self.limit);
         self.trained += seq.trained.min(self.limit);
         self.truncated += usize::from(seq.total > self.limit);
@@ -695,6 +695,7 @@ pub(super) fn measure_rows(
         reasons.push("trajectory group has only a chosen or only a rejected side");
     }
     if uncertain.usable > 0 {
+        let longest = counts.longest.max(uncertain.longest);
         let basis = if counts.items == 0 && uncertain.items > 0 {
             counts = Counts {
                 usable: counts.usable,
@@ -708,6 +709,7 @@ pub(super) fn measure_rows(
             counts.truncated += uncertain.truncated;
             "Step and token estimates exclude those rows."
         };
+        counts.longest = longest;
         warnings.push(format!(
             "{} of {} records may lose all trained tokens or part of their media at the {limit}-token limit. {basis} The trainer checks the actual tokenization.",
             uncertain.usable, records.len()
@@ -791,4 +793,26 @@ fn splits_match_shared_trainer_fixtures() {
             case["options"]
         );
     }
+}
+
+#[test]
+fn memory_plan_includes_held_out_examples_without_changing_training_counts() {
+    let mut counts = Counts::new(1024);
+    counts.add(
+        Tokens {
+            total: 42,
+            ..Default::default()
+        },
+        false,
+    );
+    counts.add(
+        Tokens {
+            total: 4096,
+            ..Default::default()
+        },
+        true,
+    );
+    assert_eq!(counts.longest, 4096);
+    assert_eq!(counts.tokens, 42);
+    assert_eq!(counts.eval_tokens, 1024);
 }

@@ -45,7 +45,7 @@ pub(super) async fn convert(
     let gguf = dest.join("model.gguf");
     if !gguf.is_file() && !shared.is_dir() {
         if opts.max_download_gb.is_some() && !opts.offline {
-            return Err(CliError::usage("Preparing a training bundle can require base weights. Use --offline to prohibit downloads."));
+            return Err(CliError::usage("Preparation may download the converter, runtime and full base weights. Run grad models pull without a cap first, or use --offline with cached weights and cached or installed conversion tools."));
         }
         let converter = assets::converter(mode, id, opts).await?;
         assets::install(binary, mode, id, opts).await?;
@@ -64,7 +64,8 @@ pub(super) async fn convert(
     }
     if shared.is_dir() && !shared.join("adapter.gguf").is_file() {
         return Err(err(format!(
-            "Incomplete adapter. Run grad models remove {id} --yes and retry."
+            "Incomplete adapter. Move {} out of the cache and retry.",
+            shared.display()
         )));
     }
     drop(lock);

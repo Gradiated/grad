@@ -8,6 +8,28 @@ import time
 
 from .config import parse_train_spec
 from .local_plan import Measurements
+from .gpu import is_out_of_memory
+
+
+def _measure(step, length):
+    """Stop at the first allocation failure. A failed step may leave partial gradients."""
+    step(length)
+    budgets = [length * count for count in (1, 2, 4)]
+    trials = {}
+    for tokens in budgets + budgets[::-1]:
+        try:
+            seconds = step(tokens)
+        except (RuntimeError, MemoryError) as exc:
+            if not isinstance(exc, MemoryError) and not is_out_of_memory(exc):
+                raise
+            trials.pop(tokens, None)
+            if not trials:
+                raise
+            print(f"Insufficient memory at {tokens} tokens. Keeping completed trials.", file=sys.stderr)
+            break
+        trials.setdefault(tokens, []).append(seconds)
+        print(f"{tokens} tokens per micro-batch · {seconds:.2f}s per step", file=sys.stderr, flush=True)
+    return trials
 
 
 def calibrate(args, device):
@@ -29,13 +51,10 @@ def calibrate(args, device):
                 raise ValueError("Non-finite training loss during calibration.")
             return time.perf_counter() - start
 
-        step(length)
-        trials = {length * count: [] for count in (1, 2, 4)}
-        for order in (trials, reversed(trials)):
-            for tokens in order:
-                seconds = step(tokens)
-                trials[tokens].append(seconds)
-                print(f"{tokens} tokens per micro-batch · {seconds:.2f}s per step", file=sys.stderr, flush=True)
+        try:
+            trials = _measure(step, length)
+        finally:
+            task.close()
         medians = {tokens: statistics.median(times) for tokens, times in trials.items()}
         # Prefer lower peak memory if elapsed times are within five percent.
         winner = min(n for n, t in medians.items() if t <= 1.05 * min(medians.values()))

@@ -220,7 +220,11 @@ fn managed_platforms() {
 
 // Keep the converter matched to the managed llama.cpp release. Use its own
 // GGUF writer and the trainer's locked Python environment.
-pub(super) async fn converter(mode: Mode, id: &str, opts: &DownloadArgs) -> CliResult<PathBuf> {
+pub(super) async fn converter(
+    mode: Mode,
+    id: &str,
+    opts: &DownloadArgs,
+) -> CliResult<Option<PathBuf>> {
     let source = Asset {
         url: "https://codeload.github.com/ggml-org/llama.cpp/tar.gz/refs/tags/b13638".into(),
         sha256: "4a79ae503113cef1fd0b8d7f27c42f29b6f5ba11fb67728a36f6cb0b4092da35".into(),
@@ -229,6 +233,15 @@ pub(super) async fn converter(mode: Mode, id: &str, opts: &DownloadArgs) -> CliR
     let path = root()?.join(format!("converter-{}", source.sha256));
     let _lock = acquire(&path, mode, id).await?;
     if !path.is_dir() {
+        // An offline user may have the original full-merge tools installed.
+        // Leave PATH lookup to the exporter in the caller's tool environment.
+        if opts.offline
+            && std::env::var_os("PATH").is_some_and(|path| {
+                std::env::split_paths(&path).any(|p| p.join("convert_hf_to_gguf.py").is_file())
+            })
+        {
+            return Ok(None);
+        }
         let archive = path.with_extension("tgz");
         fetch(&source, &archive, mode, id, "converter", opts).await?;
         let dest = path.clone();
@@ -262,5 +275,5 @@ pub(super) async fn converter(mode: Mode, id: &str, opts: &DownloadArgs) -> CliR
         .await
         .map_err(err)??;
     }
-    Ok(path)
+    Ok(Some(path))
 }
