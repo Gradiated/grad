@@ -124,10 +124,22 @@ pub async fn optimize(
     };
     let calibration = reservation()?;
     calibration.try_lock().map_err(|e| {
-        lock_error(
+        let mut failure = lock_error(
             e,
             "Stop local workers or wait for the other calibration to finish.",
-        )
+        );
+        // Darwin has no Linux parent-death signal. An orphaned worker can
+        // still own its reservation after an abrupt manager exit.
+        if cfg!(target_os = "macos") {
+            if let Ok(path) = database() {
+                let lock = path.with_extension("lock");
+                failure.message.push_str(&format!(
+                    " If grad ps is empty, check processes using {} with lsof.",
+                    lock.display()
+                ));
+            }
+        }
+        failure
     })?;
     let state = snapshot().await;
     if !state.loaded.is_empty() {
@@ -188,7 +200,7 @@ pub async fn optimize(
         ctx.out.line(format!("Measuring {profile:?}"));
         let trial = tokio::select! {
             _=shutdown.recv()=>return Err(CliError::interrupted("Calibration interrupted")),
-            result=tokio::time::timeout(Duration::from_secs(240),measure(spec, &calibration))=>result.unwrap_or_else(|_| Err(err("Calibration timed out"))),
+            result=tokio::time::timeout(Duration::from_secs(240),measure(spec))=>result.unwrap_or_else(|_| Err(err("Calibration timed out"))),
         };
         let measurement = match trial {
             Ok(measurement) => measurement,
@@ -231,11 +243,11 @@ struct Measurement {
 }
 
 #[cfg(unix)]
-async fn measure(spec: Spec, calibration: &fs::File) -> CliResult<Measurement> {
+async fn measure(spec: Spec) -> CliResult<Measurement> {
     use std::time::Instant;
     let profile = spec.execution;
     let model = spec.model.clone();
-    let mut worker = manager::trial_worker(spec, calibration.try_clone()?).await?;
+    let mut worker = manager::trial_worker(spec).await?;
     let mut short = [0.; 3];
     let mut prefill = [0.; 3];
     // Warm up once, then interleave short and context-heavy samples. Vary

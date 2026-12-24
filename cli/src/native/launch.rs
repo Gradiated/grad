@@ -12,14 +12,28 @@ pub(super) fn isolate(cmd: &mut std::process::Command) {
     }
 }
 
-// Keep the lock until both the manager and the worker release it. This
-// covers cancellation, asynchronous SIGKILL and an unexpected manager exit.
-pub(super) fn inherit_reservation(cmd: &mut Command, file: fs::File) {
-    // SAFETY: the child only calls async-signal-safe fcntl on a descriptor
-    // owned by this closure. The parent's descriptors stay close-on-exec.
+// Shared reservations follow managed workers through asynchronous shutdown.
+// The exclusive calibration lock must never escape the calibrating CLI.
+pub(super) fn bind_lifetime(cmd: &mut Command, shared: Option<fs::File>) {
+    #[cfg(target_os = "linux")]
+    let parent = rustix::process::getpid();
+    // SAFETY: only syscall wrappers run after fork. The closure owns the
+    // descriptor, and the parent's descriptors stay close-on-exec.
     unsafe {
         cmd.pre_exec(move || {
-            rustix::io::fcntl_setfd(&file, rustix::io::FdFlags::empty()).map_err(Into::into)
+            #[cfg(target_os = "linux")]
+            {
+                use rustix::process::{getppid, set_parent_process_death_signal, Signal};
+                set_parent_process_death_signal(Some(Signal::KILL))?;
+                // The manager could have died between fork and prctl.
+                if getppid() != Some(parent) {
+                    return Err(std::io::ErrorKind::Interrupted.into());
+                }
+            }
+            if let Some(file) = &shared {
+                rustix::io::fcntl_setfd(file, rustix::io::FdFlags::empty())?;
+            }
+            Ok(())
         });
     }
 }
@@ -31,7 +45,7 @@ async fn reservation_survives_parent_handle_until_worker_exit() {
     let file = fs::File::create(&path).unwrap();
     file.try_lock_shared().unwrap();
     let mut cmd = Command::new("cat");
-    inherit_reservation(&mut cmd, file);
+    bind_lifetime(&mut cmd, Some(file));
     let mut child = cmd
         .stdin(Stdio::piped())
         .kill_on_drop(true)
@@ -46,6 +60,35 @@ async fn reservation_survives_parent_handle_until_worker_exit() {
     drop(child.stdin.take());
     assert!(child.wait().await.unwrap().success());
     other.try_lock().unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn worker_exits_when_spawning_thread_dies() {
+    // PR_SET_PDEATHSIG follows the spawning thread. Its exit exercises the
+    // same kernel path as killing the manager, without signalling the test runner.
+    let runtime = tokio::runtime::Handle::current();
+    let mut child = std::thread::spawn(move || {
+        let _entered = runtime.enter();
+        let mut cmd = Command::new("cat");
+        bind_lifetime(&mut cmd, None);
+        cmd.stdin(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap()
+    })
+    .join()
+    .unwrap();
+    use std::os::unix::process::ExitStatusExt;
+    let _input = child.stdin.take().unwrap();
+    let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        status.signal(),
+        Some(rustix::process::Signal::KILL.as_raw())
+    );
 }
 
 pub(super) fn worker(

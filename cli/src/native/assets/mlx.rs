@@ -130,20 +130,26 @@ pub(super) fn cleanup(model: Option<&str>, yes: bool) -> CliResult<Vec<PathBuf>>
         let dir = entry.path();
         let name = entry.file_name();
         let hash = name.as_encoded_bytes();
-        // Materialization creates the sibling lock before the snapshot.
-        // A hash-shaped directory on its own is not evidence of ownership.
+        // A current pin identifies the model even after a weights-only
+        // restore. For obsolete revisions require the materializer's lock.
         if hash.len() != 64
             || !hash
                 .iter()
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
             || !entry.file_type()?.is_dir()
-            || !dir
-                .with_extension("lock")
-                .symlink_metadata()
-                .is_ok_and(|m| m.is_file())
             || owners.get(&dir).copied() != model
         {
             continue;
+        }
+        match dir.with_extension("lock").symlink_metadata() {
+            Ok(meta) if !meta.is_file() => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if model.is_none() {
+                    continue;
+                }
+            }
+            Err(e) => return Err(e.into()),
+            Ok(_) => {}
         }
         if yes {
             let _guard = cache::lock(&dir)?;

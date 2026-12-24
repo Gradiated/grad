@@ -1481,4 +1481,9 @@ fn prune_removes_only_unreferenced_unlocked_mlx_snapshots() {
     assert_eq!(result(&mut grad(&home), &prune)["ok"], true);
     assert!(!old.exists());
     assert!(partial.exists() && unrelated.exists() && copied.exists() && uppercase.exists());
+    fs::remove_file(current.with_extension("lock")).unwrap();
+    let remove = ["models", "remove", "qwen/qwen3.5-0.8b", "--yes"];
+    assert_eq!(result(&mut grad(&home), &remove)["ok"], true);
+    assert!(!current.exists());
+    assert!(unrelated.exists() && copied.exists() && uppercase.exists());
 }

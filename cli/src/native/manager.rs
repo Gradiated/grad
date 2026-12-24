@@ -216,7 +216,7 @@ impl Manager {
         drop(m);
         let result = tokio::select! {
             _ = lifetime.changed() => return Err(stopped()),
-            result = Worker::spawn(spec, revision, env, reservation) => result,
+            result = Worker::spawn(spec, revision, env, Some(reservation)) => result,
         };
         let mut m = state.lock().await;
         drop(lifetime);
@@ -371,7 +371,7 @@ impl Manager {
         memory::check(required, state.lock().await.available(0)).map_err(reload_error)?;
         let worker = tokio::select! {
             _ = cancellation.changed() => return Err(cancelled()),
-            result = Worker::spawn(spec, revision, worker_env, reservation) => result.map_err(reload_error)?,
+            result = Worker::spawn(spec, revision, worker_env, Some(reservation)) => result.map_err(reload_error)?,
         };
         let mut m = state.lock().await;
         if cancellation.has_changed().unwrap_or(true) {
@@ -571,11 +571,11 @@ async fn stop_all_invalidates_queued_loads() {
 
 // A short-lived private worker keeps calibration away from the daemon's
 // routing table. Dropping the future also tears down its child and socket.
-pub(super) async fn trial_worker(spec: Spec, reservation: fs::File) -> CliResult<Worker> {
+pub(super) async fn trial_worker(spec: Spec) -> CliResult<Worker> {
     let revision = Revision::read(&spec)?;
     memory::check(
         memory::estimate(&spec.model, revision.bytes, spec.context),
         memory::available_memory(0),
     )?;
-    Worker::spawn(spec, revision, Default::default(), reservation).await
+    Worker::spawn(spec, revision, Default::default(), None).await
 }

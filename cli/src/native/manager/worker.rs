@@ -53,7 +53,7 @@ pub(in crate::native) struct Worker {
     revision: Revision,
     pub(super) worker_env: BTreeMap<String, String>,
     _weights: fs::File,
-    _reservation: fs::File,
+    _reservation: Option<fs::File>,
     child: Child,
     // Loads follow the registration. Generations also pin the worker revision.
     pub(super) registration: tokio::sync::watch::Sender<()>,
@@ -221,7 +221,7 @@ impl Worker {
         spec: Spec,
         revision: Revision,
         worker_env: BTreeMap<String, String>,
-        reservation: fs::File,
+        reservation: Option<fs::File>,
     ) -> CliResult<Self> {
         let weights = fs::File::open(&spec.path)?;
         weights
@@ -236,7 +236,14 @@ impl Worker {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .kill_on_drop(true);
-        launch::inherit_reservation(&mut cmd, reservation.try_clone()?);
+        // Custom binaries may spawn long-lived helpers. Only Grad's own
+        // workers should inherit the shared reservation across exec.
+        let shared = reservation
+            .as_ref()
+            .filter(|_| spec.managed)
+            .map(fs::File::try_clone)
+            .transpose()?;
+        launch::bind_lifetime(&mut cmd, shared);
         let mut child = cmd.spawn()?;
         let deadline = Instant::now() + Duration::from_secs(180);
         loop {
