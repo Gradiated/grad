@@ -246,7 +246,7 @@ def _from_mirror(model_id: str, repo: str | None, mirror: str) -> ResolvedModel 
         cache = Path(os.environ.get("GRAD_MODELS_CACHE", Path.home() / ".cache" / "grad" / "models"))
         for name in names:
             dest = cache / name
-            if not _synced(dest):
+            if not _synced(dest) and os.environ.get("GRAD_MIRROR_CACHE_ONLY") != "1":
                 with _sync_lock(dest):
                     if not _synced(dest) and _sync_s3_prefix(f"{mirror.rstrip('/')}/{name}", dest):
                         (dest / SYNCED_MARKER).touch()

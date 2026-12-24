@@ -1128,6 +1128,11 @@ pub fn extract_command_meta(cmd: &Command, global: &Global) -> CommandMeta {
             skip_telemetry: true,
             ..Default::default()
         },
+        #[cfg(unix)]
+        Command::Optimize { .. } => CommandMeta {
+            skip_telemetry: true,
+            ..Default::default()
+        },
         Command::Models { action } => CommandMeta {
             command: match action {
                 ModelsCmd::List { .. } => "models list",

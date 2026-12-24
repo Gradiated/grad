@@ -32,8 +32,8 @@ If the previous server is running, the new CLI can still use it with `--profile 
 
 ```bash
 grad --profile local datasets download mini --output ./mini.jsonl
-# After verifying your exports, stop the old server.
-grad ui --stop
+# Older servers cannot check for active jobs. Finish them and verify exports first.
+grad ui --stop --force
 # The next local workspace command starts SQLite.
 grad --profile local datasets push mini ./mini.jsonl
 ```
@@ -415,7 +415,7 @@ kubectl -n grad create secret generic grad \
 ### 2. Install the chart
 
 ```bash
-GRAD_VERSION=0.9.0
+GRAD_VERSION=0.10.0
 helm upgrade --install grad oci://registry-1.docker.io/gradiated/grad --version "$GRAD_VERSION" \
   --namespace grad \
   --set secrets.create=false --set secrets.existingSecret=grad \

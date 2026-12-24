@@ -33,6 +33,13 @@ async fn dispatch(cli: Cli, ctx: &Ctx) -> CliResult {
         Command::Whoami => auth::whoami(ctx).await,
         Command::Config { action } => auth::config(ctx, action),
         Command::Target { target } => inference::target::command(ctx, target),
+        #[cfg(unix)]
+        Command::Optimize {
+            training,
+            model,
+            quantization,
+            context,
+        } => inference::optimize(ctx, &model, quantization, context, training).await,
         Command::Infer(args) => inference::infer(ctx, args).await,
         Command::Capabilities { model, target } => {
             inference::capabilities(ctx, &target, model).await
@@ -81,7 +88,7 @@ async fn dispatch(cli: Cli, ctx: &Ctx) -> CliResult {
         Command::Usage(a) => usage::usage(ctx, a).await,
         Command::Integrations { action } => integrations::integrations(ctx, action).await,
         Command::Sources { action } => sources::sources(ctx, action).await,
-        Command::Ui(a) if a.stop => local::stop(ctx).await,
+        Command::Ui(a) if a.stop => local::stop(ctx, a.force).await,
         Command::Ui(a) => ui::ui(ctx, a).await,
         Command::Doctor => doctor::doctor(ctx).await,
         Command::Proxy(a) => proxy::proxy(ctx, a).await,
@@ -189,6 +196,18 @@ async fn main_cli(argv: Vec<String>) -> ExitCode {
                     0
                 };
                 return ExitCode::from(code as u8);
+            }
+            if e.kind() == ErrorKind::InvalidSubcommand
+                && argv
+                    .iter()
+                    .skip(1)
+                    .find(|a| !a.starts_with('-'))
+                    .is_some_and(|a| a == "local")
+                && matches!(e.get(clap::error::ContextKind::InvalidSubcommand),
+                    Some(clap::error::ContextValue::String(command)) if command == "local")
+            {
+                print_error(&CliError::usage("grad local was removed. The SQLite workspace starts automatically. Use grad ui to open it or grad ui --stop to stop it. Previous PostgreSQL data stays separate."), json_requested);
+                return ExitCode::from(output::EXIT_USAGE as u8);
             }
             if json_requested {
                 let msg = e.render().to_string();

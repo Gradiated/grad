@@ -1,13 +1,23 @@
 //! Only the per-user manager owns worker processes. Control routes never bind TCP.
 pub mod assets;
-mod bundle;
+pub mod bundle;
+mod calibration;
+#[cfg(unix)]
+pub use calibration::{exclusive as calibration_lease, optimize, reserve_worker as training_lease};
+mod engine;
+pub use engine::{Execution, HARDWARE};
 pub mod history;
+#[cfg(unix)]
+mod launch;
+pub mod library;
 #[cfg(unix)]
 mod manager;
 mod memory;
 mod model;
 mod plan;
 mod protocol;
+#[cfg(unix)]
+mod transport;
 
 use model::lookup_id;
 pub use model::ModelRef;
@@ -27,14 +37,35 @@ use std::{
     time::Duration,
 };
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Spec {
+    #[serde(default)]
+    pub adapter: Option<PathBuf>,
+    #[serde(default)]
+    pub base: Option<String>,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub execution: Execution,
     pub binary: PathBuf,
+    // A launch preference only. Older clients omit it and start untuned workers.
+    #[serde(default)]
+    pub managed: bool,
     pub model: String,
     pub path: PathBuf,
     pub quant: String,
     pub context: u32,
 }
+impl Spec {
+    fn estimated_bytes(&self, bytes: u64) -> u64 {
+        memory::estimate(
+            self.base.as_ref().unwrap_or(&self.model),
+            bytes,
+            self.context,
+        )
+    }
+}
+
 pub(crate) fn err(e: impl std::fmt::Display) -> CliError {
     CliError::general("native_runtime", e.to_string())
 }
@@ -137,12 +168,7 @@ async fn start() -> CliResult {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    cmd.env_clear();
-    for k in ["PATH", "HOME", "XDG_DATA_HOME", "TMPDIR"] {
-        if let Some(v) = std::env::var_os(k) {
-            cmd.env(k, v);
-        }
-    }
+    launch::isolate(&mut cmd);
     let mut child = cmd.spawn()?;
     for _ in 0..100 {
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -160,6 +186,7 @@ async fn start() -> CliResult {
 #[serde(tag = "op", rename_all = "snake_case")]
 enum Control {
     Plan,
+    #[serde(alias = "load_planned", alias = "load_adapter", alias = "load_named")]
     Load {
         worker_env: std::collections::BTreeMap<String, String>,
         spec: Spec,
@@ -177,7 +204,24 @@ enum Control {
 }
 async fn control(op: Control) -> CliResult<Value> {
     let http = client()?;
-    let send = || http.post(format!("{BASE}/control")).json(&op).send();
+    // Older managers ignore unknown spec fields. Fail closed instead of
+    // starting an MLX executable with llama-server arguments.
+    let mut payload = serde_json::to_value(&op).map_err(err)?;
+    if matches!(
+        &op,
+        Control::Load {
+            access: Access::Serve { named: true, .. },
+            ..
+        }
+    ) {
+        payload["op"] = json!("load_named");
+    } else if matches!(&op, Control::Load{spec,..} if spec.version.is_some() || spec.adapter.is_some())
+    {
+        payload["op"] = json!("load_adapter");
+    } else if matches!(&op, Control::Load{spec,..} if spec.execution!=Execution::LlamaCpp) {
+        payload["op"] = json!("load_planned");
+    }
+    let send = || http.post(format!("{BASE}/control")).json(&payload).send();
     // An idle manager may exit between the socket probe and the first request.
     // Retry transport failures only, never a response from the manager or a generation.
     let response = match send().await {
@@ -196,6 +240,14 @@ async fn control(op: Control) -> CliResult<Value> {
         }
         Err(e) => return Err(err(e)),
     };
+    if response.status() == 422
+        && matches!(
+            payload["op"].as_str(),
+            Some("load_planned" | "load_adapter" | "load_named")
+        )
+    {
+        return Err(err("A previous Grad manager is active. Stop its models and let the manager exit, then retry."));
+    }
     let v: Value = response.json().await.map_err(err)?;
     if let Some(error) = v["error"].as_str() {
         return Err(err(error));
@@ -204,8 +256,15 @@ async fn control(op: Control) -> CliResult<Value> {
 }
 #[derive(Clone, Copy, Serialize, Deserialize)]
 pub enum Access {
-    Session { owner: u32 },
-    Serve { port: u16, owner: Option<u32> },
+    Session {
+        owner: u32,
+    },
+    Serve {
+        port: u16,
+        owner: Option<u32>,
+        #[serde(default)]
+        named: bool,
+    },
 }
 impl Access {
     fn owner(self) -> Option<u32> {
@@ -280,13 +339,21 @@ pub async fn status(ctx: &Ctx, stop: Option<String>, all: bool) -> CliResult {
         }
         for r in rows {
             ctx.out.line(format!(
-                "{}  {}  context {}  pid {}  {}",
+                "{}  {}  {} ({})  context {}  pid {}  {}",
                 r["model"].as_str().unwrap_or_default(),
                 r["quantization"].as_str().unwrap_or_default(),
+                r["engine"].as_str().unwrap_or("llama-cpp"),
+                r["device"].as_str().unwrap_or("auto"),
                 r["context"],
                 r["pid"],
                 r["endpoint"].as_str().unwrap_or("private")
-            ))
+            ));
+            if let Some(version) = r["version"].as_str() {
+                ctx.out.line(format!(
+                    "  {version} · {}",
+                    r["base_model"].as_str().unwrap_or("merged")
+                ));
+            }
         }
     }
     ctx.out.done(&v)
@@ -303,7 +370,13 @@ pub fn logs(ctx: &Ctx, model: Option<String>) -> CliResult {
         .lines()
         .rev()
         .filter_map(|s| serde_json::from_str::<Value>(s).ok())
-        .filter(|v| model.as_ref().is_none_or(|m| v["model"] == m.as_str()))
+        .filter(|v| {
+            model.as_deref().is_none_or(|filter| {
+                v["model"]
+                    .as_str()
+                    .is_some_and(|id| id == filter || model::version_name(id) == Some(filter))
+            })
+        })
         .take(100)
         .collect();
     for row in rows.iter().rev() {

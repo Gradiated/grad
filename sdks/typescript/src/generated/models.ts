@@ -519,6 +519,11 @@ export interface DatasetRecordsPage {
   nextCursor: string | null;
 }
 
+export interface DatasetSnapshot {
+  id: string;
+  version: number;
+}
+
 export interface DatasetVersionSummary {
   version: number;
   state: "pending" | "ready" | "superseded";
@@ -1638,8 +1643,9 @@ export interface PlanEvalResponse {
 export interface PlanRunRequest {
   /** Workspace project slug. Required when several projects exist. */
   project?: string | null | undefined;
-  /** Dataset to train on. The run pins its current version. */
+  /** Dataset to train on. Defaults to its current version. */
   dataset: string;
+  datasetSnapshot?: DatasetSnapshot | undefined;
   /** Run name; the artifact it produces is released as `name@version`. */
   name: string;
   recipe: RecipeSpec;

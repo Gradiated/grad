@@ -373,6 +373,20 @@ class ModelResolutionTests(TempDirCase):
                 resolve_model("qwen/qwen3.5-9b")
         self.assertFalse(ctx.exception.transient)
 
+    def test_offline_cli_uses_only_completed_mirror_copies(self):
+        from grad_trainer import models
+
+        cache = self.tmpdir()
+        os.environ.update(GRAD_MODELS_CACHE=str(cache), GRAD_MIRROR_CACHE_ONLY="1")
+        args = ("qwen/qwen3.5-4b", None, "s3://bucket/models")
+        with mock.patch.object(models, "_sync_s3_prefix", side_effect=AssertionError):
+            self.assertIsNone(models._from_mirror(*args))
+            dest = cache / args[0]
+            dest.mkdir(parents=True)
+            (dest / "config.json").write_text("{}")
+            (dest / models.SYNCED_MARKER).touch()
+            self.assertEqual(models._from_mirror(*args).path, dest)
+
     def test_s3_mirror(self) -> None:
         objects = {"models/qwen/qwen3.5-4b/config.json": b"{}", "models/qwen/qwen3.5-4b/model.safetensors": b"w"}
 

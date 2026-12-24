@@ -27,6 +27,35 @@ struct Pending {
     serving: bool,
 }
 
+impl Pending {
+    fn new(spec: &Spec, revision: &Revision, serving: bool) -> Arc<Self> {
+        Arc::new(Self {
+            id: spec.model.clone(),
+            reserved: revision.reservation(spec),
+            serving,
+            settings: plan::Settings {
+                execution: spec.execution,
+                context: spec.context,
+                quant: spec.quant.clone(),
+                estimated_bytes: spec.estimated_bytes(revision.bytes),
+                in_use: true,
+            },
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Recovery<'a> {
+    Generate {
+        public: bool,
+    },
+    Load {
+        spec: &'a Spec,
+        env: &'a BTreeMap<String, String>,
+        access: Access,
+    },
+}
+
 #[derive(Default)]
 struct Manager {
     startup: Arc<Mutex<()>>,
@@ -45,6 +74,14 @@ impl Manager {
         memory::available_memory(reserved)
     }
 
+    fn evict(&mut self, id: &str) {
+        if self.workers.get_mut(id).is_some_and(Worker::defer_eviction) {
+            return;
+        }
+        self.workers.remove(id);
+        self.close_unused();
+    }
+
     fn close_unused(&mut self) {
         if !self.workers.values().any(Worker::public) {
             if let Some((_, task)) = self.public.take() {
@@ -58,6 +95,33 @@ impl Manager {
             .filter(move |w| !public_only || w.public())
     }
 
+    fn public_key(&self, alias: &str) -> Option<&str> {
+        self.visible(true)
+            .find(|w| w.id(true) == alias)
+            .map(|w| w.id(false))
+    }
+
+    fn stop_key(&self, model: &str) -> CliResult<String> {
+        if self.workers.contains_key(model) {
+            return Ok(model.to_owned());
+        }
+        if let Some(key) = self.public_key(model) {
+            return Ok(key.to_owned());
+        }
+        let mut versions = self
+            .workers
+            .values()
+            .filter_map(|w| w.spec.version.as_deref())
+            .filter(|id| model::version_name(id) == Some(model));
+        let key = versions.next().ok_or_else(|| err("Model is not running"))?;
+        if versions.next().is_some() {
+            return Err(err(
+                "Multiple versions are running. Use grad ps and stop a specific version.",
+            ));
+        }
+        Ok(key.to_owned())
+    }
+
     fn list(&self) -> Value {
         let rows: Vec<_> = self
             .visible(false)
@@ -68,16 +132,172 @@ impl Manager {
                     .filter(|_| w.public())
                     .map(|(port, _)| format!("http://127.0.0.1:{port}/v1"));
                 json!({
-                    "model":w.spec.model, "quantization":w.spec.quant, "context":w.spec.context,
-                    "pid":w.pid(), "endpoint":endpoint, "busy":w.active()
+                    "engine":w.spec.execution.engine(),"device":w.spec.execution.device(),"profile":w.spec.execution,"model":w.id(true), "quantization":w.spec.quant, "context":w.spec.context,
+                    "version":w.spec.version,"base_model":w.spec.base,"pid":w.pid(), "endpoint":endpoint, "busy":w.busy(),
+                    "pending_loads":w.pending_loads()
                 })
             })
             .collect();
         json!(rows)
     }
 
-    async fn apply(state: Shared, op: Control) -> CliResult<Value> {
+    // A worker can exit between sweeps. Restart on demand, retaining the
+    // listener and owners. Never replay a generation that already started.
+    async fn ready<'a>(
+        state: &'a Shared,
+        id: &str,
+        request: Recovery<'_>,
+    ) -> CliResult<tokio::sync::MutexGuard<'a, Manager>> {
         let mut m = state.lock().await;
+        let public = matches!(request, Recovery::Generate { public: true });
+        let Some(worker) = m.workers.get_mut(id) else {
+            return Ok(m);
+        };
+        if (public && !worker.public()) || !worker.exited() {
+            return Ok(m);
+        }
+        // A waiting load rechecks the port, spec and weights in load().
+        // A generation follows the same model revision across launch-only changes.
+        let queued_at = Instant::now();
+        let mut lifetime = match request {
+            Recovery::Load { .. } => worker.registration.subscribe(),
+            Recovery::Generate { .. } => worker.generation.subscribe(),
+        };
+        let startup = m.startup.clone();
+        drop(m);
+        let stopped = || err("Model stopped or replaced during recovery");
+        let _guard = tokio::select! {
+            _ = lifetime.changed() => return Err(stopped()),
+            guard = startup.lock() => guard,
+        };
+        let mut m = state.lock().await;
+        lifetime.has_changed().map_err(|_| stopped())?;
+        // Never replace a served model on a port the caller didn't select.
+        if let Recovery::Load { access, .. } = request {
+            m.check_alias(id, access)?;
+            if m.public.is_some() {
+                m.reserve_port(access)?;
+            }
+        }
+        let old = m.workers.get_mut(id).ok_or_else(stopped)?;
+        if !old.exited() || (public && !old.public()) {
+            return Ok(m);
+        }
+        // Only a load may repair a registration awaiting eviction. A
+        // generation cannot race the sweep by starting another worker.
+        if old.evict_after_loads && matches!(request, Recovery::Generate { .. }) {
+            return Err(err("Model recovery failed. Serve the model again."));
+        }
+        // A generation may only revive the exact model. An unowned
+        // endpoint can be repaired without rebinding its port.
+        let (spec, env, allow_change) = match request {
+            Recovery::Generate { .. } => (&old.spec, &old.worker_env, false),
+            Recovery::Load { spec, env, access } => (spec, env, old.can_replace(access)),
+        };
+        let serving = old.public()
+            || matches!(
+                request,
+                Recovery::Load {
+                    access: Access::Serve { .. },
+                    ..
+                }
+            );
+        let revision = match Revision::read(spec) {
+            Ok(revision) => revision,
+            Err(error) if matches!(request, Recovery::Load { .. }) => return Err(error),
+            Err(_) => {
+                m.evict(id);
+                return Err(err("Model weights are unavailable. Serve the model again."));
+            }
+        };
+        let model_changed = !old.matches(spec, &revision);
+        if !allow_change && model_changed {
+            if !matches!(request, Recovery::Generate { .. }) {
+                return Err(err("Model is in use with different weights or settings. Close attached sessions and foreground servers or stop the model before reloading."));
+            }
+            m.evict(id);
+            return Err(err("Model weights changed. Serve the model again."));
+        }
+        // Reconnecting to an owned worker keeps its original launch.
+        let (spec, env) = if allow_change {
+            (spec, env)
+        } else {
+            (&old.spec, &old.worker_env)
+        };
+        let replacing = model_changed || old.spec.managed != spec.managed || &old.worker_env != env;
+        // Share a failed startup only with requests already waiting for
+        // that launch. A metadata error never counts as a startup attempt.
+        if !replacing
+            && old
+                .last_restart_failure
+                .is_some_and(|failed| failed > queued_at)
+        {
+            return Err(err("A concurrent model restart failed. Retry the request."));
+        }
+        let reservation = calibration::reserve_worker()?;
+        let (spec, env) = (spec.clone(), env.clone());
+        let pending = Pending::new(&spec, &revision, serving);
+        // Memory pressure can clear before the next request. Keep the endpoint
+        // and its owners registered while the exited worker reserves no RAM.
+        memory::check(pending.settings.estimated_bytes, m.available(0))?;
+        m.pending = Arc::downgrade(&pending);
+        drop(m);
+        let result = tokio::select! {
+            _ = lifetime.changed() => return Err(stopped()),
+            result = Worker::spawn(spec, revision, env, Some(reservation)) => result,
+        };
+        let mut m = state.lock().await;
+        drop(lifetime);
+        let old = m.workers.get_mut(id).ok_or_else(stopped)?;
+        let mut worker = match result {
+            Ok(worker) => worker,
+            Err(error) => {
+                if !replacing {
+                    old.last_restart_failure = Some(Instant::now());
+                }
+                // A failed load cannot revoke another client's listener.
+                // A generation with no working model still triggers eviction.
+                if matches!(request, Recovery::Load { .. }) {
+                    return Err(error);
+                }
+                m.evict(id);
+                return Err(err("Model restart failed. Serve the model again."));
+            }
+        };
+        worker.inherit_owners(old);
+        *old = worker;
+        Ok(m)
+    }
+
+    async fn apply(state: Shared, mut op: Control) -> CliResult<Value> {
+        // Keep the guard through handoff so stop cannot slip between
+        // recovery and subscribing to cancellation for an ordinary load.
+        let mut m = match &mut op {
+            Control::Load {
+                spec,
+                worker_env,
+                access,
+            } => {
+                // Both current and older clients may send a symlinked cache path.
+                spec.binary = spec.binary.canonicalize().map_err(|e| {
+                    err(format!(
+                        "Cannot resolve model worker at {}: {e}",
+                        spec.binary.display()
+                    ))
+                })?;
+                Self::ready(
+                    &state,
+                    &spec.model,
+                    Recovery::Load {
+                        spec,
+                        env: worker_env,
+                        access: *access,
+                    },
+                )
+                .await?
+            }
+            _ => state.lock().await,
+        };
         match op {
             Control::Plan => {
                 let mut loaded: BTreeMap<_, _> = m
@@ -112,9 +332,8 @@ impl Manager {
                 m.workers.clear();
             }
             Control::Stop { model } => {
-                if m.workers.remove(&model).is_none() {
-                    return Err(err("Model is not running"));
-                }
+                let key = m.stop_key(&model)?;
+                m.workers.remove(&key);
             }
             Control::List => (),
         }
@@ -136,7 +355,7 @@ impl Manager {
             && m.pending.upgrade().is_some_and(|p| p.serving);
         if !waiting_for_port
             && m.workers.contains_key(&id)
-            && m.reusable(&spec, &Revision::read(&spec.path)?)?
+            && m.reusable(&spec, &Revision::read(&spec)?)?
         {
             return m.attach(state, &id, access, None);
         }
@@ -145,35 +364,31 @@ impl Manager {
         drop(m);
         let _guard = startup.lock().await;
         let cancelled = || err("Model startup cancelled by grad stop --all");
+        let mut m = state.lock().await;
         if cancellation.has_changed().unwrap_or(true) {
             return Err(cancelled());
         }
-        let mut m = state.lock().await;
         // Another request may have satisfied this load while we queued.
-        let revision = Revision::read(&spec.path)?;
+        m.check_alias(&id, access)?;
+        let revision = Revision::read(&spec)?;
         if m.reusable(&spec, &revision)? {
             return m.attach(state, &id, access, None);
         }
+        // Keep calibration excluded across replacement, including the gap
+        // between reaping the previous process and starting its successor.
+        let reservation = calibration::reserve_worker()?;
         let socket = m.reserve_port(access)?;
-        let required = memory::estimate(revision.bytes, spec.context);
-        let pending = Arc::new(Pending {
-            id: id.clone(),
-            reserved: revision.reservation(spec.context),
-            serving: matches!(access, Access::Serve { .. }),
-            settings: plan::Settings {
-                context: spec.context,
-                quant: spec.quant.clone(),
-                estimated_bytes: required,
-                in_use: true,
-            },
-        });
+        let pending = Pending::new(&spec, &revision, matches!(access, Access::Serve { .. }));
+        let required = pending.settings.estimated_bytes;
         m.pending = Arc::downgrade(&pending);
-        let previous = m.workers.remove(&id);
+        let previous = m.take_replaced(&spec);
         drop(m);
-        let replacing = previous.is_some();
-        if let Some(old) = previous {
-            // Both copies may not fit. Release the old mappings before loading.
-            old.stop().await?;
+        let replacing = !previous.is_empty();
+        for mut old in previous {
+            // Reap the old processes before measuring available memory.
+            if !old.exited() {
+                old.stop().await?;
+            }
         }
         let reload_error = |mut error: CliError| {
             if replacing {
@@ -186,7 +401,7 @@ impl Manager {
         memory::check(required, state.lock().await.available(0)).map_err(reload_error)?;
         let worker = tokio::select! {
             _ = cancellation.changed() => return Err(cancelled()),
-            result = Worker::spawn(spec, revision, worker_env) => result.map_err(reload_error)?,
+            result = Worker::spawn(spec, revision, worker_env, Some(reservation)) => result.map_err(reload_error)?,
         };
         let mut m = state.lock().await;
         if cancellation.has_changed().unwrap_or(true) {
@@ -201,14 +416,36 @@ impl Manager {
         result
     }
 
-    fn reusable(&self, spec: &Spec, revision: &Revision) -> CliResult<bool> {
-        let Some(w) = self.workers.get(&spec.model) else {
+    // Keep at most one warm, unused version of a trained name on a cold load.
+    // Public endpoints, active sessions and queued recovery keep their own weights.
+    fn take_replaced(&mut self, spec: &Spec) -> Vec<Worker> {
+        let mut previous: Vec<_> = self.workers.remove(&spec.model).into_iter().collect();
+        if let Some(name) = spec.version.as_deref().and_then(model::version_name) {
+            let idle = self.workers.extract_if(.., |_, w| {
+                w.spec.version.as_deref().and_then(model::version_name) == Some(name) && w.idle()
+            });
+            previous.extend(idle.map(|(_, w)| w));
+        }
+        previous
+    }
+
+    fn reusable(&mut self, spec: &Spec, revision: &Revision) -> CliResult<bool> {
+        let Some(w) = self.workers.get_mut(&spec.model) else {
             return Ok(false);
         };
-        if w.matches(spec, revision) {
-            return Ok(true);
+        // A worker can exit while this load waits for startup. Only an
+        // idle registration can be replaced without losing owners or waiters.
+        if w.exited() {
+            if w.idle() {
+                return Ok(false);
+            }
+            return Err(err("Model exited during loading. Retry the request."));
         }
-        if w.in_use() {
+        if w.matches(spec, revision) {
+            // Retuning an idle worker must not cancel queued work.
+            return Ok(!w.idle() || w.spec.managed == spec.managed);
+        }
+        if w.pinned() {
             let id = &spec.model;
             return Err(err(format!(
                 "{id} is in use with different weights or settings (current context {}, requested {}). Stop it with grad stop {id} before reloading.",
@@ -216,6 +453,26 @@ impl Manager {
             )));
         }
         Ok(false)
+    }
+
+    fn check_alias(&self, id: &str, access: Access) -> CliResult {
+        let Access::Serve { named, .. } = access else {
+            return Ok(());
+        };
+        let alias = if named {
+            model::version_name(id).unwrap_or(id)
+        } else {
+            id
+        };
+        if self
+            .workers
+            .get(id)
+            .is_some_and(|w| w.public() && w.id(true) != alias)
+            || self.public_key(alias).is_some_and(|key| key != id)
+        {
+            return Err(err(format!("Another version or alias is already served. Check grad ps and stop it before serving {alias}.")));
+        }
+        Ok(())
     }
 
     fn reserve_port(&self, access: Access) -> CliResult<Option<TcpSocket>> {
@@ -249,6 +506,7 @@ impl Manager {
         reserved: Option<TcpSocket>,
     ) -> CliResult<Value> {
         if let Access::Serve { port, .. } = access {
+            self.check_alias(id, access)?;
             // A shared listener may have closed while this worker was starting.
             let socket = match reserved {
                 Some(socket) => Some(socket),
@@ -319,6 +577,7 @@ async fn plans_only_inherit_pending_settings_for_the_lifetime_of_a_load() {
     let pending = Arc::new(Pending {
         id: "reload".into(),
         settings: plan::Settings {
+            execution: Execution::default(),
             context: 16384,
             quant: "file".into(),
             estimated_bytes: 4096,
@@ -345,7 +604,12 @@ async fn stop_all_invalidates_queued_loads() {
     let guard = startup.lock().await;
     let request = Control::Load {
         spec: Spec {
-            binary: "unused".into(),
+            adapter: None,
+            base: None,
+            version: None,
+            execution: Execution::default(),
+            binary: std::env::current_exe().unwrap(),
+            managed: false,
             path: "unused".into(),
             model: "queued".into(),
             quant: "q4".into(),
@@ -354,6 +618,7 @@ async fn stop_all_invalidates_queued_loads() {
         worker_env: Default::default(),
         access: Access::Serve {
             port: 8000,
+            named: false,
             owner: None,
         },
     };
@@ -370,4 +635,15 @@ async fn stop_all_invalidates_queued_loads() {
     drop(guard);
     assert!(pending.await.unwrap_err().message.contains("cancelled"));
     assert!(state.lock().await.public.is_none());
+}
+
+// A short-lived private worker keeps calibration away from the daemon's
+// routing table. Dropping the future also tears down its child and socket.
+pub(super) async fn trial_worker(spec: Spec) -> CliResult<Worker> {
+    let revision = Revision::read(&spec)?;
+    memory::check(
+        spec.estimated_bytes(revision.bytes),
+        memory::available_memory(0),
+    )?;
+    Worker::spawn(spec, revision, Default::default(), None).await
 }

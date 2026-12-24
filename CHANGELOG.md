@@ -7,7 +7,32 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
-- The GRPO `math` validator now accepts degrees, unbraced fractions such as `\frac43` and a leading `x =`, as evals already do. Rewards can go up on datasets that use them.
+- Chat with, serve and pin locally trained models by name.
+- Preview SFT memory, stream large datasets and calibrate local PyTorch training.
+- Train experimental MLX adapters with a 4-bit or 8-bit frozen base.
+
+## [0.10.0] - 2026-12-24
+
+- Choose local inference settings by machine and add experimental Apple MLX support ([#311](https://github.com/Gradiated/grad/pull/311))
+- Reduce local training memory and tune high-core Linux inference ([#310](https://github.com/Gradiated/grad/pull/310))
+
+- Tune local inference with `grad optimize` and inspect the selected engine with `grad ps`.
+- Try experimental MLX text inference and LoRA training on Apple Silicon.
+
+- Limit local chat memory growth by keeping eight recent inference checkpoints. Revisiting older turns may take longer.
+- Reduce peak CPU and Apple Silicon training memory for large vocabularies.
+- Speed up local generation and reduce worker memory on 16-vCPU AVX-512 Linux machines without SMT.
+
+## [0.9.1] - 2026-12-23
+
+- Pin training snapshots and harden local workspace and inference recovery ([#305](https://github.com/Gradiated/grad/pull/305))
+- Estimate training and eval image costs by model and preserve saved plans ([#303](https://github.com/Gradiated/grad/pull/303))
+- Keep inline payloads out of training startup sorts ([#304](https://github.com/Gradiated/grad/pull/304))
+
+- Pin dataset snapshots in exported run YAML and record cursors. Protect referenced local data, validate projects during planning and support local dataset downloads, filters and rendering.
+- Guard workspace shutdown during training, stop orphaned direct trainers and reject simultaneous resume attempts. Distinguish SQLite contention from storage exhaustion.
+- Recover a detached model on the next request, prevent removal of active weights, show download speed and time remaining, and preserve the requested model ID in Cloud agent responses.
+
 - Training and eval plans estimate Qwen and Gemma 4 image tokens from inline image dimensions. Eval estimates exclude media that a judge cannot receive.
 - Stream already merged delta files at training startup so large inline images need no second sort.
 

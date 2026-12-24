@@ -568,6 +568,14 @@ DatasetRecordsPage = TypedDict(
     },
 )
 
+DatasetSnapshot = TypedDict(
+    "DatasetSnapshot",
+    {
+        "id": "str",
+        "version": "int",
+    },
+)
+
 DatasetVersionSummary = TypedDict(
     "DatasetVersionSummary",
     {
@@ -1446,6 +1454,7 @@ PlanRunRequest = TypedDict(
     {
         "project": "NotRequired[str | None]",
         "dataset": "str",
+        "dataset_snapshot": "NotRequired[DatasetSnapshot]",
         "name": "str",
         "recipe": "RecipeSpec",
         "split": "NotRequired[SplitSpec]",
@@ -3379,6 +3388,7 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "DatasetReadPlan": frozenset({"base", "bucket_bits", "deltas", "format", "record_count", "version"}),
     "DatasetRecord": frozenset({"chosen", "completion", "expected_output", "group_id", "id", "input", "messages", "metadata", "metrics", "negatives", "output", "positive", "prompt", "query", "questions", "raw", "rejected", "role", "schema", "scores", "session_id", "source", "state", "timestamp", "tools"}),
     "DatasetRecordsPage": frozenset({"data", "dataset", "next_cursor", "total", "version"}),
+    "DatasetSnapshot": frozenset({"id", "version"}),
     "DatasetVersionSummary": frozenset({"counts", "created_at", "eval_id", "job_id", "kind", "provider", "ready_at", "record_count", "record_count_exact", "state", "version"}),
     "DecisionAnswer": frozenset({"confidence", "correct", "expected", "gold", "gold_soft", "predicted", "probabilities"}),
     "DecisionExample": frozenset({"answers"}),
@@ -3439,7 +3449,7 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "PlanCostBreakdown": frozenset({"eval_usd", "teacher_usd", "train_usd"}),
     "PlanEvalRequest": frozenset({"baseline", "baseline_eval", "dataset", "dataset_version", "env", "gate", "limit", "max_tokens", "models", "name", "pass_threshold", "rubric", "samples", "temperature"}),
     "PlanEvalResponse": frozenset({"dataset_version", "estimated_cost_usd", "estimated_judge_calls", "estimated_model_calls", "estimated_tasks", "judge_models", "local_scorers", "pass_threshold", "task_source_kind", "warnings"}),
-    "PlanRunRequest": frozenset({"dataset", "max_cost_usd", "name", "project", "recipe", "split"}),
+    "PlanRunRequest": frozenset({"dataset", "dataset_snapshot", "max_cost_usd", "name", "project", "recipe", "split"}),
     "PlanRunResponse": frozenset({"cost_breakdown", "dataset_version", "estimated_cost_usd", "estimated_duration_s", "estimated_steps", "estimated_tokens", "labeling", "min_gpu_memory_gb", "price_per_million_tokens", "resolved_config", "router_summary", "teacher", "total_records", "trained_token_fraction", "usable_records", "warnings"}),
     "PoolingSpec": frozenset({"kind"}),
     "PostEvalOutputsRequest": frozenset({"outputs"}),

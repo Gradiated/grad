@@ -18,6 +18,39 @@ const DATASET: &str = "SELECT jsonb_build_object(
     'record_count', record_count, 'metadata', metadata, 'created_at',created_at, 'updated_at',updated_at
 ) FROM grad_datasets j WHERE true";
 
+pub async fn encode_export(
+    mut records: Vec<Value>,
+    format: &str,
+    include_raw: bool,
+) -> Result<Vec<u8>, StoreError> {
+    use std::io::Write;
+    let parquet = match format {
+        "parquet" => true,
+        "jsonl" => false,
+        _ => return Err(StoreError::InvalidRecord),
+    };
+    tokio::task::spawn_blocking(move || {
+        if !include_raw {
+            for record in &mut records {
+                if let Some(m) = record.as_object_mut() {
+                    m.remove("raw");
+                }
+            }
+        }
+        if parquet {
+            return segments::encode(&records, true);
+        }
+        let mut writer = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        for record in &records {
+            serde_json::to_writer(&mut writer, record).map_err(|_| StoreError::Storage)?;
+            writer.write_all(b"\n")?;
+        }
+        Ok(writer.finish()?)
+    })
+    .await
+    .map_err(|_| StoreError::Storage)?
+}
+
 impl Store {
     pub async fn dataset(
         &self,
@@ -322,28 +355,35 @@ impl Store {
                     let bytes = if local {
                         let path = self.object_path(
                             ws,
-                            digest.as_deref().ok_or(StoreError::Storage)?,
+                            digest.as_deref().ok_or(StoreError::InvalidPart)?,
                             &key,
                             "jsonl.gz",
                         )?;
-                        tokio::fs::read(path).await?
+                        tokio::fs::read(path).await.map_err(|error| {
+                            if error.kind() == std::io::ErrorKind::NotFound {
+                                StoreError::InvalidPart
+                            } else {
+                                StoreError::Storage
+                            }
+                        })?
                     } else {
                         self.objects()?.get(&key).await?
                     };
                     let mut raw = Vec::new();
                     flate2::read::MultiGzDecoder::new(bytes.as_slice())
                         .take(limit as u64 + 1)
-                        .read_to_end(&mut raw)?;
+                        .read_to_end(&mut raw)
+                        .map_err(|_| StoreError::InvalidPart)?;
                     budget = Some(
                         limit
                             .checked_sub(raw.len())
                             .ok_or(StoreError::PreviewTooLarge)?,
                     );
                     if local && Some(hash(&raw)) != digest {
-                        return Err(StoreError::Storage);
+                        return Err(StoreError::InvalidPart);
                     }
                     for item in serde_json::Deserializer::from_slice(&raw).into_iter::<Value>() {
-                        records.push(item.map_err(|_| StoreError::Storage)?);
+                        records.push(item.map_err(|_| StoreError::InvalidPart)?);
                     }
                 }
                 "jsonl" if key.ends_with(".jsonl.gz") && !key.contains('/') => {
@@ -624,7 +664,127 @@ impl Store {
     }
 }
 
+// Parquet stores scores as doubles, while JSONL can contain integers.
+// Compare other fields exactly, including user-supplied record IDs.
+fn same_view_rows(saved: &[Value], expected: &[Value]) -> bool {
+    fn normalized(row: &Value) -> Value {
+        let mut row = row.clone();
+        if let Some(scores) = row.get_mut("scores").and_then(Value::as_object_mut) {
+            for score in scores.values_mut() {
+                // Never round distinct JSON integers onto the same double.
+                if let Some(value) = score.as_i64().filter(|n| n.unsigned_abs() <= 1 << 53) {
+                    *score = json!(value as f64);
+                }
+            }
+        }
+        row
+    }
+    saved.len() == expected.len()
+        && saved
+            .iter()
+            .zip(expected)
+            .all(|(a, b)| a == b || normalized(a) == normalized(b))
+}
+
+#[test]
+fn legacy_score_comparison_preserves_record_identity() {
+    let source = [json!({"id":"r","scores":{"value":1}})];
+    let parquet = [json!({"id":"r","scores":{"value":1.0}})];
+    assert!(same_view_rows(&source, &parquet));
+    assert!(!same_view_rows(
+        &[json!({"scores":{"value":9007199254740992_u64}})],
+        &[json!({"scores":{"value":9007199254740993_u64}})]
+    ));
+    assert!(!same_view_rows(
+        &source,
+        &[json!({"id":"s","scores":{"value":1.0}})]
+    ));
+    assert!(!same_view_rows(
+        &source,
+        &[json!({"id":"r","scores":{"value":0.0}})]
+    ));
+}
+
 impl Store {
+    /// Legacy metadata has no source ID. A replacement dataset with the
+    /// same name would postdate the saved view, even at version zero.
+    pub async fn legacy_view(
+        &self,
+        ws: &str,
+        name: &str,
+        source_id: &str,
+        view: &Value,
+        records: &[Value],
+    ) -> Result<Option<Value>, StoreError> {
+        let sql = format!(
+            "{DATASET} AND workspace_id=$1 AND name=$2 AND metadata->'view'=$4::jsonb
+             AND EXISTS (SELECT 1 FROM grad_datasets src
+                         WHERE src.workspace_id=j.workspace_id AND src.id=$3
+                         AND src.created_at <= j.created_at)"
+        );
+        let Some(row) = self
+            .db()
+            .await?
+            .query_opt(&sql, &[&ws, &name, &source_id, &view])
+            .await?
+        else {
+            return Ok(None);
+        };
+        let saved: Value = row.try_get(0)?;
+        let id = text(&saved, "id")?;
+        // Asynchronous filters started with a placeholder. The job records
+        // both the resolved source ID and the version that published matches.
+        let job = self
+            .db()
+            .await?
+            .query_opt(
+                r#"SELECT status, payload FROM grad_jobs
+               WHERE workspace_id=$1 AND kind='dataset' AND payload->>'op'='filter'
+                 AND payload->>'dataset_id'=$2
+               ORDER BY created_at DESC, id COLLATE "C" DESC LIMIT 1"#,
+                &[&ws, &id],
+            )
+            .await?;
+        let ready = saved["ready_version"]
+            .as_u64()
+            .ok_or(StoreError::InvalidRecord)?;
+        if let Some(job) = job {
+            let payload: Value = job.try_get("payload")?;
+            // Before jobs recorded result.version, completion and the v2
+            // append committed together. Version one was just a placeholder.
+            let output = &payload["result"]["version"];
+            let version = if output.is_null() {
+                Some(2)
+            } else {
+                output.as_u64()
+            };
+            let published = job.try_get::<_, &str>("status")? == "completed"
+                && payload["params"]["source_dataset_id"] == source_id
+                && payload["params"]["version"] == view["version"]
+                && version.is_some_and(|v| v > 0 && v <= ready);
+            return Ok(published.then_some(saved));
+        }
+        // Synchronous filters committed the view and its matches together.
+        // Early writers skipped the first append entirely for empty results.
+        if ready == 0 {
+            return Ok((saved["version"] == 0 && records.is_empty()).then_some(saved));
+        }
+        // A push can copy metadata.view. Verify the original publication
+        // for every synchronous view, independent of later appends.
+        // Storage outages must abort the request, not create another view.
+        match self.preview_records(ws, id, Some(1)).await {
+            Ok(Some(ds)) if ds.id == id && same_view_rows(&ds.records, records) => Ok(Some(saved)),
+            Ok(_)
+            | Err(
+                StoreError::PreviewTooLarge
+                | StoreError::InvalidPart
+                | StoreError::Unsupported
+                | StoreError::NotFound,
+            ) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     pub async fn save_view(
         &self,
         ws: &str,
@@ -719,37 +879,12 @@ impl Store {
     pub async fn create_export(
         &self,
         ws: &str,
-        mut ds: DatasetRecords,
+        ds: DatasetRecords,
         format: &str,
         include_raw: bool,
     ) -> Result<Value, StoreError> {
-        use std::io::Write;
-        let parquet = match format {
-            "parquet" => true,
-            "jsonl" => false,
-            _ => return Err(StoreError::InvalidRecord),
-        };
         let rows = ds.records.len();
-        let data = tokio::task::spawn_blocking(move || {
-            if !include_raw {
-                for record in &mut ds.records {
-                    if let Some(m) = record.as_object_mut() {
-                        m.remove("raw");
-                    }
-                }
-            }
-            if parquet {
-                return segments::encode(&ds.records, true);
-            }
-            let mut writer = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
-            for record in &ds.records {
-                serde_json::to_writer(&mut writer, record).map_err(|_| StoreError::Storage)?;
-                writer.write_all(b"\n")?;
-            }
-            Ok(writer.finish()?)
-        })
-        .await
-        .map_err(|_| StoreError::Storage)??;
+        let data = encode_export(ds.records, format, include_raw).await?;
         let id = new_id("djob");
         let key = crate::queue::job_blob(ws, &id, 1, &hash(&data));
         let payload = json!({"op":"export","dataset_id":ds.id,"params":{"source_dataset_id":ds.id,

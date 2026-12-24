@@ -29,6 +29,8 @@ pub const ROOT_HELP_GROUPS: &[(&str, &[&str])] = &[
             "papers",
             "train",
             "infer",
+            #[cfg(unix)]
+            "optimize",
             "chat",
             "launch",
             "ps",
@@ -362,8 +364,23 @@ Credentials are written to $XDG_CONFIG_HOME/gradiated/config.json (mode 0600).")
         action: ConfigCmd,
     },
 
-    /// Generate one answer from a catalog model (prompt argument or piped stdin)
+    /// Generate one answer from a catalog or trained model (prompt argument or piped stdin)
     Infer(InferArgs),
+    /// Compare installed local runtime settings and remember the fastest for this machine
+    #[cfg(unix)]
+    Optimize {
+        /// Measure local PyTorch SFT using synthetic examples and installed weights
+        #[arg(long, conflicts_with_all=["context","quantization"])]
+        training: bool,
+        /// Installed catalog model or trained local version
+        model: String,
+        /// Match a specific installed quantization
+        #[arg(long, value_enum)]
+        quantization: Option<Quantization>,
+        /// Context window in tokens to calibrate
+        #[arg(long, value_parser = clap::value_parser!(u32).range(512..=262144))]
+        context: Option<u32>,
+    },
     /// Chat with a local or hosted model, or resume a conversation
     Chat(ChatArgs),
     /// Show active local models and the loopback endpoint
@@ -387,7 +404,7 @@ Credentials are written to $XDG_CONFIG_HOME/gradiated/config.json (mode 0600).")
         /// Installed coding agent to start
         #[arg(value_enum)]
         agent: CodingAgent,
-        /// Model ID or local GGUF path
+        /// Catalog ID, trained local model or GGUF path
         #[arg(long)]
         model: String,
         #[command(flatten)]
@@ -956,6 +973,10 @@ pub struct UiArgs {
     #[arg(long, conflicts_with_all=["resource","no_open"])]
     pub stop: bool,
 
+    /// Interrupt running workspace training. Its progress cannot be resumed
+    #[arg(long, requires = "stop")]
+    pub force: bool,
+
     /// No longer takes a resource: `grad <resource> view` opens one
     #[arg(hide = true)]
     pub resource: Option<String>,
@@ -1028,8 +1049,27 @@ pub struct TargetArgs {
     pub cloud: bool,
 }
 
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocalEngine {
+    Auto,
+    LlamaCpp,
+    Mlx,
+}
+
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InferenceDevice {
+    Auto,
+    Cpu,
+}
+
 #[derive(Args, Debug, Default)]
 pub struct DownloadArgs {
+    /// Local runtime (MLX is experimental and text-only on Apple Silicon)
+    #[arg(long, value_enum)]
+    pub engine: Option<LocalEngine>,
+    /// Force CPU placement or use the engine's default
+    #[arg(long, value_enum)]
+    pub device: Option<InferenceDevice>,
     /// Local weights (auto selects the best fit)
     #[arg(long, value_enum)]
     pub quantization: Option<Quantization>,
@@ -1064,7 +1104,19 @@ pub struct InferArgs {
 
 #[derive(Subcommand, Debug)]
 pub enum ModelsCmd {
-    /// Download a supported base model for local use
+    /// Pin a trained local version, or follow new successful runs with NAME@latest
+    Use {
+        /// Trained version from grad models list --local, or NAME@latest
+        model: String,
+    },
+    /// Register a downloaded Grad bundle in place under a local name
+    Add {
+        /// Local name for the trained model
+        name: String,
+        /// Path to a final .grad.tar.gz training bundle
+        bundle: PathBuf,
+    },
+    /// Prepare a base model or trained version for local use
     Pull {
         /// Catalog model ID
         model: String,
@@ -1655,6 +1707,15 @@ pub struct TrainArgs {
         value_name = "RUN_DIR"
     )]
     pub resume: Option<PathBuf>,
+    /// Experimental MLX for local text SFT on Apple Silicon
+    #[arg(long, requires="direct", value_parser=["mlx"], conflicts_with="qlora")]
+    pub engine: Option<String>,
+    /// Quantize the frozen MLX base during loading (4 or 8 bits)
+    #[arg(long, requires="engine", value_parser=["4","8"])]
+    pub mlx_bits: Option<String>,
+    /// Override the local PyTorch SFT token budget per micro-batch
+    #[arg(long, requires="direct", conflicts_with="engine", value_parser=clap::value_parser!(u32).range(1..))]
+    pub micro_batch_tokens: Option<u32>,
     /// Training device on this host (auto, cpu, mps, cuda[:N] or rocm[:N])
     #[arg(long, requires = "direct")]
     pub device: Option<String>,
@@ -3372,7 +3433,7 @@ pub enum CodingAgent {
 
 #[derive(Args, Debug)]
 pub struct ChatArgs {
-    /// Model ID or local GGUF path
+    /// Catalog ID, trained local model or GGUF path
     pub model: Option<String>,
     /// Resume by ID or continue the most recent chat
     #[arg(long,num_args=0..=1,default_missing_value="latest", conflicts_with_all=["ephemeral","model","list"])]

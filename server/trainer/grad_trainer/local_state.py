@@ -2,14 +2,34 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
-import hashlib
+import fcntl
 import json
 from pathlib import Path
 import re
 import shutil
 
+from .local_data import snapshot_digest
 from .runner_types import ResumeState
+
+
+@contextmanager
+def run_lock(directory: Path, *, resume: bool = False):
+    """Resumes only read the source. Writers need a writable descriptor on NFS."""
+    path = directory / ".run.lock"
+    # Older runs predate locks. Leave validation of their plan, inputs and
+    # checkpoint to LocalRun.create without modifying the source directory.
+    if resume and not path.exists():
+        yield
+        return
+    with path.open("rb" if resume else "ab") as lock:
+        try:
+            mode = fcntl.LOCK_SH if resume else fcntl.LOCK_EX
+            fcntl.flock(lock, mode | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise ValueError("This run is still in use. Stop the active trainer before resuming.") from error
+        yield
 
 
 @dataclass
@@ -22,14 +42,15 @@ class LocalRun:
     def create(cls, directory: Path, plan: dict, records: Path, previous: str | None) -> LocalRun:
         # Hash the actual ordered input. Equal row counts and a matching recipe
         # are insufficient when a dataset has been edited in place.
-        with records.open("rb") as stream:
-            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        digest = snapshot_digest(records)
         resume = None
         if previous:
             prior = Path(previous)
             if (prior / "artifact.grad.tar.gz").exists():
                 raise ValueError("This run has already finished.")
             saved = json.loads((prior / "plan.json").read_text())
+            if saved.get("engine", "torch") != plan.get("engine", "torch"):
+                raise ValueError("Resume requires the original training engine.")
             before, after = saved["resolved_config"], plan["resolved_config"]
             changed = sorted(key for key in before.keys() | after.keys()
                              if key not in before or key not in after or before[key] != after[key])
@@ -58,6 +79,9 @@ class LocalRun:
             if not resume.checkpoint_dir.is_dir():
                 raise ValueError("Missing or invalid local checkpoint.")
         directory.mkdir(mode=0o700, parents=True)
+        # The CLI reads plan.json before resuming. Publish the lock file first
+        # so a new run is never mistaken for a lockless archive.
+        (directory / ".run.lock").touch()
         (directory / "plan.json").write_text(json.dumps(plan, indent=2))
         (directory / "records.sha256").write_text(digest)
         if resume:

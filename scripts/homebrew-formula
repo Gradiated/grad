@@ -58,6 +58,7 @@ def formula(version: str, directory: pathlib.Path) -> str:
         "",
         "  def install",
         '    bin.install "grad", "grad-server"',
+        '    bin.install "grad-mlx", "mlx.metallib" if File.exist?("grad-mlx")',
         '    generate_completions_from_executable(bin/"grad", "completion")',
         "  end",
         "",

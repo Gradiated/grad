@@ -334,7 +334,7 @@ jobs:
 
   native-macos:
     name: Native local lifecycle (macOS arm64)
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 40
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
@@ -359,6 +359,30 @@ jobs:
         run: |
           cargo build --locked --bin grad --bin grad-server
           GRAD_BIN="$PWD/target/debug/grad" tests/native/smoke.sh
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/inference-assets
+          key: inference-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('cli/src/native/releases.json') }}
+
+      - name: Exercise local inference on Apple Silicon
+        timeout-minutes: 10
+        env:
+          TMPDIR: /tmp
+        run: python3 tests/native/inference.py --cache "$RUNNER_TEMP/inference-assets"
+
+      # Full Swift + Metal builds are expensive. Run on manual validation
+      # and keep the standard llama.cpp smoke test on every pull request.
+      - name: Exercise the MLX worker through the CLI
+        if: github.event_name == 'workflow_dispatch'
+        timeout-minutes: 25
+        env:
+          TMPDIR: /tmp
+        run: |
+          xcrun metal -v || xcodebuild -downloadComponent MetalToolchain
+          bash cli/mlx/build.sh
+          cp target/grad-mlx/{grad-mlx,mlx.metallib} target/debug/
+          python3 tests/native/inference.py --mlx
 
       - name: Save the Rust build cache
         if: github.ref == 'refs/heads/main' && steps.rust-cache.outputs.hit != 'true'

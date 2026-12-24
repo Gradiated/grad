@@ -16,7 +16,11 @@ pub async fn serve(
     let raw = path
         .to_str()
         .ok_or_else(|| CliError::usage("Model paths must be UTF-8"))?;
-    let native_options = detach || download.context.is_some() || download.quantization.is_some();
+    let native_options = detach
+        || download.engine.is_some()
+        || download.device.is_some()
+        || download.context.is_some()
+        || download.quantization.is_some();
     if raw.ends_with(".tar.gz") && !(raw.ends_with(".grad.tar.gz") && native_options) {
         if native_options || download.max_download_gb.is_some() {
             return Err(CliError::usage(
@@ -32,7 +36,7 @@ pub async fn serve(
     if raw.ends_with(".grad.tar.gz") && !path.is_file() {
         return Err(CliError::usage(format!("Bundle file not found: {raw}")));
     }
-    if path.is_dir() {
+    if path.is_dir() && (raw.contains('/') || matches!(raw, "." | "..")) {
         return Err(CliError::usage(
             "Expected a model ID, GGUF or local bundle file",
         ));
@@ -42,20 +46,24 @@ pub async fn serve(
     }
     let source = model_ref(raw)?;
     let model = source.id();
-    let spec = native::prepare(ctx, &source, &download, Usage::Text).await?;
+    let spec = native::prepare(ctx, &source, &download, Usage::Serve).await?;
     let access = native::Access::Serve {
         port,
+        named: model != source.pinned(),
         owner: (!detach).then(std::process::id),
     };
+    let execution = spec.execution;
     let quant = spec.quant.clone();
     let context = spec.context;
+    let version = spec.version.clone();
+    let base = spec.base.clone();
     let serve = async {
         let endpoint = format!("http://127.0.0.1:{port}");
         ctx.out
             .line(format!("Serving {model} ({quant}) on {endpoint}/v1"));
         ctx.out.done(&json!({
-            "model":model, "endpoint":endpoint, "detached":detach,
-            "quantization":quant, "context":context
+            "model":model,"version":version,"base_model":base, "endpoint":endpoint, "detached":detach,
+            "engine":execution.engine(),"device":execution.device(),"quantization":quant, "context":context
         }))?;
         if !detach {
             loop {
@@ -91,7 +99,10 @@ pub async fn chat(ctx: &Ctx, args: ChatArgs) -> CliResult {
                 .as_deref()
                 .ok_or_else(|| CliError::usage("Provide a model or use --resume"))?,
         )?;
-        (Session::new(model.id().to_owned(), target.name())?, model)
+        (
+            Session::new(model.pinned().to_owned(), target.name())?,
+            model,
+        )
     };
     let route = Route::resolve(target, &model, &args.download)?;
     let prompt = if !std::io::stdin().is_terminal()
@@ -129,7 +140,7 @@ pub async fn chat(ctx: &Ctx, args: ChatArgs) -> CliResult {
             }
             ctx.out.line(&answer.text);
             ctx.out.done(&json!({
-                "id":(!args.ephemeral).then_some(session.id), "model":id,
+                "id":(!args.ephemeral).then_some(session.id), "model":id, "version":session.model,
                 "text":answer.text, "usage":answer.usage
             }))
         })

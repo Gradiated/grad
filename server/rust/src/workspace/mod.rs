@@ -6,7 +6,22 @@ mod jobs;
 mod runs;
 mod store;
 mod trainer;
+mod views;
 pub use trainer::supervise;
+
+/// The control socket is served outside the HTTP API and needs no user profile.
+pub fn has_pending_training(root: &std::path::Path) -> rusqlite::Result<bool> {
+    let db = rusqlite::Connection::open_with_flags(
+        root.join("workspace.sqlite3"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    db.busy_timeout(std::time::Duration::from_millis(250))?;
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM runs WHERE body->>'status' IN ('queued','running'))",
+        [],
+        |row| row.get(0),
+    )
+}
 
 use crate::{
     auth,
@@ -41,6 +56,8 @@ struct Workspace {
     staging: Arc<tokio::sync::Mutex<()>>,
     tickets: Tickets<Ticket>,
     downloads: Tickets<crate::artifacts::Download>,
+    exports: Tickets<views::ExportFile>,
+    export_lock: Arc<tokio::sync::Mutex<()>>,
     origin: Arc<str>,
 }
 
@@ -68,6 +85,8 @@ pub async fn serve(
         wake: Default::default(),
         tickets: Tickets::new(),
         downloads: Tickets::new(),
+        exports: Tickets::new(),
+        export_lock: Default::default(),
         origin: format!("http://{}", listener.local_addr()?).into(),
     };
     let api = Router::new()
@@ -78,6 +97,7 @@ pub async fn serve(
         )
         .merge(crate::projects::routes(state.db.clone()))
         .merge(datasets::routes())
+        .merge(views::routes())
         .merge(runs::routes())
         .fallback(|| async {
             Problem::unsupported("This operation requires a hosted Grad server.")
@@ -92,6 +112,7 @@ pub async fn serve(
         .route("/health/live", get(|| async { StatusCode::OK }))
         .route("/uploads/{ticket}", put(datasets::receive))
         .route("/downloads/{ticket}", get(runs::receive))
+        .route("/exports/{ticket}", get(views::receive))
         .fallback(move |req: Request| async move { ui.response(req) })
         .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
         .layer(middleware::from_fn(error::envelope))

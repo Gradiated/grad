@@ -671,6 +671,14 @@ pub struct DatasetRecordsPage {
     pub next_cursor: Option<String>,
 }
 
+/// Generated from the OpenAPI schema `DatasetSnapshot`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DatasetSnapshot {
+    pub id: String,
+    pub version: i64,
+}
+
 /// Generated from the OpenAPI schema `DatasetVersionSummary`.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -2224,8 +2232,10 @@ pub struct PlanRunRequest {
     /// Workspace project slug. Required when several projects exist.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
-    /// Dataset to train on. The run pins its current version.
+    /// Dataset to train on. Defaults to its current version.
     pub dataset: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dataset_snapshot: Option<DatasetSnapshot>,
     /// Run name; the artifact it produces is released as `name@version`.
     pub name: String,
     pub recipe: RecipeSpec,

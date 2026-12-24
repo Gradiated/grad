@@ -14,6 +14,8 @@ pub(crate) struct Server {
     pub port: u16,
     pub device: String,
     socket: PathBuf,
+    #[serde(default)]
+    guarded_stop: bool,
 }
 
 impl Server {
@@ -34,6 +36,24 @@ impl Server {
             .send()
             .await
             .is_ok_and(|r| r.status().is_success())
+    }
+
+    #[cfg(unix)]
+    async fn stop_if_idle(&self) -> CliResult {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        if !self.guarded_stop {
+            return Err(CliError::usage("An older workspace cannot check active jobs. Finish training, then use grad ui --stop --force."));
+        }
+        let mut peer = tokio::net::UnixStream::connect(&self.socket).await?;
+        peer.write_all(b"stopidle").await?;
+        let reply = tokio::time::timeout(Duration::from_secs(8), peer.read_u8())
+            .await
+            .map_err(|_| CliError::general("local_shutdown", "The workspace did not respond."))??;
+        match reply {
+            0 => Ok(()),
+            1 => Err(CliError::general("workspace_busy","Local training is running or queued. Check grad runs list and wait or cancel it first. To interrupt training and lose active progress, use grad ui --stop --force.")),
+            _ => Err(CliError::general("local_shutdown","Could not check active training. Retry after checking grad runs list.")),
+        }
     }
 
     #[cfg(unix)]
@@ -109,10 +129,17 @@ pub(super) fn running_at(dir: &Path) -> CliResult<Option<Server>> {
     Ok(None)
 }
 
-pub(super) async fn stop_at(dir: &Path) -> CliResult {
+pub(super) async fn stop_at(dir: &Path, force: bool) -> CliResult {
     let Some(active) = running_at(dir)? else {
         return Ok(());
     };
+    #[cfg(unix)]
+    if force {
+        active.shutdown()?;
+    } else {
+        active.stop_if_idle().await?;
+    }
+    #[cfg(not(unix))]
     active.shutdown()?;
     let deadline = Instant::now() + Duration::from_secs(60);
     while running_at(dir)?.is_some_and(|s| s.pid == active.pid) {

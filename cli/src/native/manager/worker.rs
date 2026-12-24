@@ -1,49 +1,79 @@
-//! One llama-server child and its Unix socket, owners and idle lifetime.
+//! One inference child and its Unix socket, owners and idle lifetime.
 use super::*;
 use std::{collections::BTreeSet, io::Write};
-use tokio::process::{Child, Command};
+use tokio::process::Child;
+
+#[derive(PartialEq, Eq)]
+struct FileRevision {
+    device: u64,
+    inode: u64,
+    bytes: u64,
+    changed: (i64, i64),
+}
 
 #[derive(PartialEq, Eq)]
 pub(super) struct Revision {
-    device: u64,
-    inode: u64,
     pub(super) bytes: u64,
-    // Prefer a conservative reload on chmod over silently reusing stale weights
-    // when sync tools restore the original size and modification time.
-    changed: (i64, i64),
+    files: Vec<FileRevision>,
 }
 impl Revision {
-    pub(super) fn reservation(&self, context: u32) -> u64 {
+    pub(super) fn reservation(&self, spec: &Spec) -> u64 {
         if cfg!(target_os = "macos") {
-            memory::estimate(self.bytes, context)
+            spec.estimated_bytes(self.bytes)
         } else {
             self.bytes
         }
     }
-
-    pub(super) fn read(path: &Path) -> CliResult<Self> {
+    pub(super) fn read(spec: &Spec) -> CliResult<Self> {
         use std::os::unix::fs::MetadataExt;
-        let m = path.metadata()?;
-        Ok(Self {
-            device: m.dev(),
-            inode: m.ino(),
-            bytes: m.len(),
-            changed: (m.ctime(), m.ctime_nsec()),
-        })
+        let mut files = vec![];
+        let mut bytes = 0;
+        let mut add = |path: &Path| -> CliResult {
+            let m = path.metadata()?;
+            bytes += m.len();
+            files.push(FileRevision {
+                device: m.dev(),
+                inode: m.ino(),
+                bytes: m.len(),
+                changed: (m.ctime(), m.ctime_nsec()),
+            });
+            Ok(())
+        };
+        if spec.execution == Execution::Mlx {
+            for name in assets::mlx::members(&spec.model, &spec.quant)? {
+                add(&spec.path.join(name))?;
+            }
+        } else {
+            add(&spec.path)?;
+            if let Some(path) = &spec.adapter {
+                add(path)?;
+            }
+        }
+        Ok(Self { bytes, files })
     }
 }
-pub(super) struct Worker {
+pub(in crate::native) struct Worker {
     revision: Revision,
+    pub(super) worker_env: BTreeMap<String, String>,
+    _weights: Vec<fs::File>,
+    _reservation: Option<fs::File>,
     child: Child,
+    // Loads follow the registration. Generations also pin the worker revision.
+    pub(super) registration: tokio::sync::watch::Sender<()>,
+    pub(super) generation: tokio::sync::watch::Sender<()>,
     handle: Arc<Handle>,
     pub(super) spec: Spec,
     owners: BTreeSet<u32>,
     sessions: BTreeSet<u32>,
     detached: bool,
+    named: bool,
+    pub(super) evict_after_loads: bool,
+    // Local to this launch. A replacement starts with a clean retry history.
+    pub(super) last_restart_failure: Option<Instant>,
     last: Instant,
 }
 pub(in crate::native) struct Handle {
-    pub client: reqwest::Client,
+    pub client: super::super::transport::Client,
     pub slot: Arc<tokio::sync::Semaphore>,
     _directory: tempfile::TempDir,
 }
@@ -52,12 +82,26 @@ impl Worker {
         self.child.id()
     }
 
-    pub(super) fn acquire(&mut self) -> Arc<Handle> {
+    pub(in crate::native) fn acquire(&mut self) -> Arc<Handle> {
         self.last = Instant::now();
         self.handle.clone()
     }
 
+    // Only the public listener resolves a mutable name. Internal requests
+    // and saved chats always address the immutable worker registration.
+    pub(super) fn id(&self, public: bool) -> &str {
+        if public && self.named && self.public() {
+            if let Some(name) = model::version_name(&self.spec.model) {
+                return name;
+            }
+        }
+        &self.spec.model
+    }
+
     pub(super) fn attach(&mut self, access: Access) {
+        if let Access::Serve { named, .. } = access {
+            self.named = named;
+        }
         match access {
             Access::Session { owner } => {
                 self.sessions.insert(owner);
@@ -75,120 +119,164 @@ impl Worker {
     /// The last foreground server exits immediately unless a client still owns the worker.
     pub(super) fn release(&mut self, owner: u32) -> bool {
         self.sessions.remove(&owner);
-        self.owners.remove(&owner) && !self.in_use()
+        self.owners.remove(&owner) && !self.pinned() && self.pending_loads() == 0
     }
 
-    pub(super) async fn stop(mut self) -> CliResult {
+    pub(in crate::native) async fn stop(mut self) -> CliResult {
         self.child.kill().await?;
         Ok(())
     }
 
     pub(super) fn settings(&self) -> plan::Settings {
         plan::Settings {
+            execution: self.spec.execution,
             context: self.spec.context,
             quant: self.spec.quant.clone(),
-            estimated_bytes: memory::estimate(self.revision.bytes, self.spec.context),
-            in_use: self.in_use(),
+            estimated_bytes: self
+                .pid()
+                .map_or(0, |_| self.spec.estimated_bytes(self.revision.bytes)),
+            in_use: self.pinned(),
         }
     }
 
     pub(super) fn public(&self) -> bool {
         self.detached || !self.owners.is_empty()
     }
-    pub(super) fn active(&self) -> bool {
+    fn active(&self) -> bool {
         Arc::strong_count(&self.handle) > 1
     }
+    // A queued generation is visible in ps, but owns no handle yet.
+    // Replacing the revision cancels it instead of blocking the reload.
+    pub(super) fn busy(&self) -> bool {
+        self.active() || self.generation.receiver_count() > 0
+    }
+    pub(super) fn pending_loads(&self) -> usize {
+        self.registration.receiver_count()
+    }
     pub(super) fn reserved(&self) -> u64 {
-        self.revision.reservation(self.spec.context)
+        if self.pid().is_none() {
+            return 0;
+        }
+        self.revision.reservation(&self.spec)
     }
     pub(super) fn matches(&self, spec: &Spec, revision: &Revision) -> bool {
-        &self.spec == spec && &self.revision == revision
+        // The same executable can be selected automatically or by explicit path.
+        self.spec.execution == spec.execution
+            && self.spec.binary == spec.binary
+            && self.spec.model == spec.model
+            && self.spec.path == spec.path
+            && self.spec.adapter == spec.adapter
+            && self.spec.version == spec.version
+            && self.spec.quant == spec.quant
+            && self.spec.context == spec.context
+            && &self.revision == revision
     }
-    pub(super) fn in_use(&self) -> bool {
-        self.public() || self.active() || !self.sessions.is_empty()
+    // Only an explicit serve may reconfigure a detached endpoint. A
+    // foreground owner or an attached session keeps its original launch.
+    pub(super) fn can_replace(&mut self, access: Access) -> bool {
+        // Recovery can race the periodic sweep after a foreground process dies.
+        self.reap_owners();
+        self.owners.is_empty()
+            && !self.has_clients()
+            && (!self.detached || matches!(access, Access::Serve { .. }))
     }
-    pub(super) fn retain(&mut self) -> bool {
-        if self.child.try_wait().ok().flatten().is_some() {
-            return false;
+
+    fn has_clients(&self) -> bool {
+        self.active() || !self.sessions.is_empty()
+    }
+    // Only owners and acquired clients pin a revision. Queued work
+    // keeps the registration alive but can be cancelled by replacement.
+    pub(super) fn pinned(&self) -> bool {
+        self.public() || self.has_clients()
+    }
+
+    pub(super) fn idle(&self) -> bool {
+        !self.pinned() && self.pending_loads() == 0 && self.generation.receiver_count() == 0
+    }
+
+    // An explicit load can still supply new weights. A successful load
+    // replaces this worker, otherwise the sweep finishes eviction even
+    // when the final waiter is cancelled or fails validation.
+    pub(super) fn defer_eviction(&mut self) -> bool {
+        self.evict_after_loads = self.pending_loads() > 0;
+        self.evict_after_loads
+    }
+    pub(super) fn exited(&mut self) -> bool {
+        self.child.try_wait().ok().flatten().is_some()
+    }
+
+    pub(super) fn inherit_owners(&mut self, old: &mut Self) {
+        self.owners = std::mem::take(&mut old.owners);
+        self.sessions = std::mem::take(&mut old.sessions);
+        self.detached = old.detached;
+        self.named = old.named;
+        std::mem::swap(&mut self.registration, &mut old.registration);
+        // Queued requests follow the same model through launch-only changes.
+        // Never forward one to different weights, context or executable.
+        if self.matches(&old.spec, &old.revision) {
+            std::mem::swap(&mut self.generation, &mut old.generation);
         }
+    }
+
+    fn reap_owners(&mut self) {
         let alive = |pid: &u32| {
             rustix::process::Pid::from_raw(*pid as i32)
                 .is_some_and(|p| rustix::process::test_kill_process(p).is_ok())
         };
         self.owners.retain(alive);
         self.sessions.retain(alive);
-        if self.active() || !self.sessions.is_empty() {
+    }
+
+    pub(super) fn retain(&mut self) -> bool {
+        self.reap_owners();
+        if self.evict_after_loads {
+            return self.pending_loads() > 0;
+        }
+        if self.has_clients() {
             self.last = Instant::now()
         }
-        self.public() || self.last.elapsed() < Duration::from_secs(300)
+        let exited = self.exited();
+        !self.idle() || (!exited && self.last.elapsed() < Duration::from_secs(300))
     }
     pub(super) async fn spawn(
         spec: Spec,
         revision: Revision,
         worker_env: BTreeMap<String, String>,
+        reservation: Option<fs::File>,
     ) -> CliResult<Self> {
+        let mut weights = Vec::new();
+        for path in std::iter::once(&spec.path).chain(spec.adapter.iter()) {
+            let file = fs::File::open(path)?;
+            file.try_lock_shared()
+                .map_err(|_| err("Model weights are being removed. Retry the load."))?;
+            weights.push(file);
+        }
         let directory = tempfile::Builder::new()
             .prefix("grad-model-")
             .tempdir_in(socket()?.parent().unwrap())?;
         let path = directory.path().join("model.sock");
-        let binary = &spec.binary;
-        let client = client_at(&path)?;
-        let mut cmd = Command::new(binary);
-        cmd.envs(&worker_env);
-        let library_var = if cfg!(target_os = "macos") {
-            "DYLD_LIBRARY_PATH"
-        } else {
-            "LD_LIBRARY_PATH"
-        };
-        let mut dirs = vec![binary
-            .parent()
-            .ok_or_else(|| err("Invalid runtime path"))?
-            .to_owned()];
-        if let Some(existing) = worker_env.get(library_var) {
-            dirs.extend(std::env::split_paths(existing).filter(|p| !p.as_os_str().is_empty()));
-        }
-        // A directory containing ':' cannot be represented in a Unix search path.
-        // Leave the original search path intact and let the runtime use its rpath.
-        if let Ok(paths) = std::env::join_paths(dirs) {
-            cmd.env(library_var, paths);
-        }
-        cmd.arg("-m")
-            .arg(&spec.path)
-            .arg("--host")
-            .arg(&path)
-            .args([
-                "--alias",
-                &spec.model,
-                "--ctx-size",
-                &spec.context.to_string(),
-                "--parallel",
-                "1",
-                "--no-webui",
-                "--no-slots",
-                "--no-mmproj",
-                "--jinja",
-                "--reasoning",
-                "off",
-                "--cache-ram",
-                "0",
-            ])
-            .stdin(Stdio::null())
+        let (mut cmd, client) = launch::worker(&spec, &path, &worker_env)?;
+        cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .kill_on_drop(true);
+        // Custom binaries may spawn long-lived helpers. Only Grad's own
+        // workers should inherit the shared reservation across exec.
+        let shared = reservation
+            .as_ref()
+            .filter(|_| spec.managed)
+            .map(fs::File::try_clone)
+            .transpose()?;
+        launch::bind_lifetime(&mut cmd, shared);
         let mut child = cmd.spawn()?;
         let deadline = Instant::now() + Duration::from_secs(180);
         loop {
             if let Some(exit) = child.try_wait()? {
-                return Err(err(format!("llama-server exited during startup ({exit}). Check the GGUF, available memory and runtime compatibility.")));
+                return Err(err(format!(
+                    "Model worker exited during startup ({exit}). Check the weights, available memory and runtime compatibility."
+                )));
             }
-            if client
-                .get("http://localhost/health")
-                .timeout(Duration::from_secs(1))
-                .send()
-                .await
-                .is_ok_and(|r| r.status().is_success())
-            {
+            if client.ready().await {
                 break;
             }
             if Instant::now() > deadline {
@@ -196,7 +284,7 @@ impl Worker {
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        if Revision::read(&spec.path)? != revision {
+        if Revision::read(&spec)? != revision {
             return Err(err(
                 "Model file changed while loading. Retry with the updated file.",
             ));
@@ -204,6 +292,13 @@ impl Worker {
         record(&spec.model, "loaded");
         Ok(Self {
             child,
+            evict_after_loads: false,
+            last_restart_failure: None,
+            registration: Default::default(),
+            generation: Default::default(),
+            worker_env,
+            _weights: weights,
+            _reservation: reservation,
             revision,
             spec,
             handle: Arc::new(Handle {
@@ -214,6 +309,7 @@ impl Worker {
             owners: Default::default(),
             sessions: Default::default(),
             detached: false,
+            named: false,
             last: Instant::now(),
         })
     }
