@@ -37,7 +37,7 @@ impl Pending {
                 execution: spec.execution,
                 context: spec.context,
                 quant: spec.quant.clone(),
-                estimated_bytes: memory::estimate(&spec.model, revision.bytes, spec.context),
+                estimated_bytes: spec.estimated_bytes(revision.bytes),
                 in_use: true,
             },
         })
@@ -95,6 +95,33 @@ impl Manager {
             .filter(move |w| !public_only || w.public())
     }
 
+    fn public_key(&self, alias: &str) -> Option<&str> {
+        self.visible(true)
+            .find(|w| w.id(true) == alias)
+            .map(|w| w.id(false))
+    }
+
+    fn stop_key(&self, model: &str) -> CliResult<String> {
+        if self.workers.contains_key(model) {
+            return Ok(model.to_owned());
+        }
+        if let Some(key) = self.public_key(model) {
+            return Ok(key.to_owned());
+        }
+        let mut versions = self
+            .workers
+            .values()
+            .filter_map(|w| w.spec.version.as_deref())
+            .filter(|id| model::version_name(id) == Some(model));
+        let key = versions.next().ok_or_else(|| err("Model is not running"))?;
+        if versions.next().is_some() {
+            return Err(err(
+                "Multiple versions are running. Use grad ps and stop a specific version.",
+            ));
+        }
+        Ok(key.to_owned())
+    }
+
     fn list(&self) -> Value {
         let rows: Vec<_> = self
             .visible(false)
@@ -105,8 +132,8 @@ impl Manager {
                     .filter(|_| w.public())
                     .map(|(port, _)| format!("http://127.0.0.1:{port}/v1"));
                 json!({
-                    "engine":w.spec.execution.engine(),"device":w.spec.execution.device(),"profile":w.spec.execution,"model":w.spec.model, "quantization":w.spec.quant, "context":w.spec.context,
-                    "pid":w.pid(), "endpoint":endpoint, "busy":w.busy(),
+                    "engine":w.spec.execution.engine(),"device":w.spec.execution.device(),"profile":w.spec.execution,"model":w.id(true), "quantization":w.spec.quant, "context":w.spec.context,
+                    "version":w.spec.version,"base_model":w.spec.base,"pid":w.pid(), "endpoint":endpoint, "busy":w.busy(),
                     "pending_loads":w.pending_loads()
                 })
             })
@@ -147,6 +174,7 @@ impl Manager {
         lifetime.has_changed().map_err(|_| stopped())?;
         // Never replace a served model on a port the caller didn't select.
         if let Recovery::Load { access, .. } = request {
+            m.check_alias(id, access)?;
             if m.public.is_some() {
                 m.reserve_port(access)?;
             }
@@ -304,9 +332,8 @@ impl Manager {
                 m.workers.clear();
             }
             Control::Stop { model } => {
-                if m.workers.remove(&model).is_none() {
-                    return Err(err("Model is not running"));
-                }
+                let key = m.stop_key(&model)?;
+                m.workers.remove(&key);
             }
             Control::List => (),
         }
@@ -342,6 +369,7 @@ impl Manager {
             return Err(cancelled());
         }
         // Another request may have satisfied this load while we queued.
+        m.check_alias(&id, access)?;
         let revision = Revision::read(&spec)?;
         if m.reusable(&spec, &revision)? {
             return m.attach(state, &id, access, None);
@@ -353,12 +381,14 @@ impl Manager {
         let pending = Pending::new(&spec, &revision, matches!(access, Access::Serve { .. }));
         let required = pending.settings.estimated_bytes;
         m.pending = Arc::downgrade(&pending);
-        let previous = m.workers.remove(&id);
+        let previous = m.take_replaced(&spec);
         drop(m);
-        let replacing = previous.is_some();
-        if let Some(old) = previous {
-            // Both copies may not fit. Release the old mappings before loading.
-            old.stop().await?;
+        let replacing = !previous.is_empty();
+        for mut old in previous {
+            // Reap the old processes before measuring available memory.
+            if !old.exited() {
+                old.stop().await?;
+            }
         }
         let reload_error = |mut error: CliError| {
             if replacing {
@@ -386,6 +416,19 @@ impl Manager {
         result
     }
 
+    // Keep at most one warm, unused version of a trained name on a cold load.
+    // Public endpoints, active sessions and queued recovery keep their own weights.
+    fn take_replaced(&mut self, spec: &Spec) -> Vec<Worker> {
+        let mut previous: Vec<_> = self.workers.remove(&spec.model).into_iter().collect();
+        if let Some(name) = spec.version.as_deref().and_then(model::version_name) {
+            let idle = self.workers.extract_if(.., |_, w| {
+                w.spec.version.as_deref().and_then(model::version_name) == Some(name) && w.idle()
+            });
+            previous.extend(idle.map(|(_, w)| w));
+        }
+        previous
+    }
+
     fn reusable(&mut self, spec: &Spec, revision: &Revision) -> CliResult<bool> {
         let Some(w) = self.workers.get_mut(&spec.model) else {
             return Ok(false);
@@ -410,6 +453,26 @@ impl Manager {
             )));
         }
         Ok(false)
+    }
+
+    fn check_alias(&self, id: &str, access: Access) -> CliResult {
+        let Access::Serve { named, .. } = access else {
+            return Ok(());
+        };
+        let alias = if named {
+            model::version_name(id).unwrap_or(id)
+        } else {
+            id
+        };
+        if self
+            .workers
+            .get(id)
+            .is_some_and(|w| w.public() && w.id(true) != alias)
+            || self.public_key(alias).is_some_and(|key| key != id)
+        {
+            return Err(err(format!("Another version or alias is already served. Check grad ps and stop it before serving {alias}.")));
+        }
+        Ok(())
     }
 
     fn reserve_port(&self, access: Access) -> CliResult<Option<TcpSocket>> {
@@ -443,6 +506,7 @@ impl Manager {
         reserved: Option<TcpSocket>,
     ) -> CliResult<Value> {
         if let Access::Serve { port, .. } = access {
+            self.check_alias(id, access)?;
             // A shared listener may have closed while this worker was starting.
             let socket = match reserved {
                 Some(socket) => Some(socket),
@@ -540,6 +604,9 @@ async fn stop_all_invalidates_queued_loads() {
     let guard = startup.lock().await;
     let request = Control::Load {
         spec: Spec {
+            adapter: None,
+            base: None,
+            version: None,
             execution: Execution::default(),
             binary: std::env::current_exe().unwrap(),
             managed: false,
@@ -551,6 +618,7 @@ async fn stop_all_invalidates_queued_loads() {
         worker_env: Default::default(),
         access: Access::Serve {
             port: 8000,
+            named: false,
             owner: None,
         },
     };
@@ -574,7 +642,7 @@ async fn stop_all_invalidates_queued_loads() {
 pub(super) async fn trial_worker(spec: Spec) -> CliResult<Worker> {
     let revision = Revision::read(&spec)?;
     memory::check(
-        memory::estimate(&spec.model, revision.bytes, spec.context),
+        spec.estimated_bytes(revision.bytes),
         memory::available_memory(0),
     )?;
     Worker::spawn(spec, revision, Default::default(), None).await

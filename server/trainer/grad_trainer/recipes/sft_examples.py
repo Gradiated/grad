@@ -3,13 +3,12 @@ from __future__ import annotations
 
 from typing import Any
 
-import numpy as np
-
 from ..errors import RecipeDataError
 from ..multimodal import MediaItem, MediaTruncationError
 from ..telemetry import setup_step
 from ..trainer import EvalResult
 from .data import record_id, record_messages
+from .token_store import TokenStore
 
 
 # Chats per tokenizer call: large enough to keep every core busy, small enough that the
@@ -39,14 +38,21 @@ class SFTExamples:
             raise RecipeDataError("SFT needs at least one training record with a trained assistant turn.")
         self.artifact_format = "peft_lora"
 
+    def close(self):
+        self.train_examples.close()
+        self.eval_examples.close()
+
     def _encode(
         self, records: list[dict[str, Any]]
-    ) -> tuple[list[tuple[np.ndarray, np.ndarray]], list[tuple[MediaItem, ...]]]:
-        out: list[tuple[np.ndarray, np.ndarray]] = []
+    ) -> tuple[TokenStore, list[tuple[MediaItem, ...]]]:
+        out = TokenStore()
         media_out: list[tuple[MediaItem, ...]] = []
         text_batch = []
+        characters = 0
 
         def flush_text() -> None:
+            nonlocal characters
+            characters = 0
             if not text_batch:
                 return
             for tok in self.tokenize_batch(text_batch, self.max_len):
@@ -81,15 +87,17 @@ class SFTExamples:
                     media_out.append(tok.media)
                 else:
                     text_batch.append(chat)
-            if len(text_batch) == ENCODE_BATCH or index == len(records) - 1:
+                    characters += sum(len(s.text) for s in chat.segments)
+            if len(text_batch) == ENCODE_BATCH or characters >= 1 << 20:
                 flush_text()
+        flush_text()
         return out, media_out
 
     def num_train_items(self) -> int:
         return len(self.train_examples)
 
     def item_tokens(self, index: int) -> int:
-        return len(self.train_examples[index][0])
+        return self.train_examples.tokens(index)
 
     def evaluate(self) -> EvalResult | None:
         if not self.eval_examples:
@@ -116,7 +124,7 @@ class SFTExamples:
 
     def final_report(self) -> dict[str, Any]:
         result = self.evaluate()
-        total = sum(len(e[0]) for e in self.train_examples)
+        total = sum(self.item_tokens(i) for i in range(self.num_train_items()))
         trained = sum(int(e[1][1:].sum()) for e in self.train_examples)
         report: dict[str, Any] = {
             "eval_loss": None if result is None else result.score,

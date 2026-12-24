@@ -81,7 +81,7 @@ pub(in crate::native) fn event(
     }
 }
 #[cfg(unix)]
-fn signature(p: &Path) -> CliResult<String> {
+pub(in crate::native) fn signature(p: &Path) -> CliResult<String> {
     use std::os::unix::fs::MetadataExt;
     let m = p.metadata()?;
     Ok(format!(
@@ -241,6 +241,6 @@ pub(super) async fn fetch(
 }
 
 #[cfg(not(unix))]
-fn signature(_: &Path) -> CliResult<String> {
+pub(in crate::native) fn signature(_: &Path) -> CliResult<String> {
     Err(unsupported())
 }

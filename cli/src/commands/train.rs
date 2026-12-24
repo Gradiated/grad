@@ -684,7 +684,7 @@ pub async fn train(ctx: &Ctx, a: TrainArgs) -> CliResult {
         let project = super::projects::selection(a.spec.project, a.spec.file.as_deref())?;
         return crate::direct::run(
             ctx,
-            json!({"action":"train","project":project,"engine":a.engine,"device":a.device,"qlora":a.qlora,"resume":a.resume,"request":request,"plan":a.plan,"export":a.export}),
+            json!({"action":"train","project":project,"engine":a.engine,"mlx_bits":a.mlx_bits,"micro_batch_tokens":a.micro_batch_tokens,"device":a.device,"qlora":a.qlora,"resume":a.resume,"request":request,"plan":a.plan,"export":a.export}),
         ).await;
     }
     if a.plan {

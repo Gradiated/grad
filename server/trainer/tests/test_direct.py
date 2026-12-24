@@ -84,8 +84,9 @@ _watch_cli(sys.argv[1])
         dest = self.root / "peft"
         export(self.bundle, "peft_dir", dest)
         self.assertEqual({p.name for p in dest.iterdir()}, {"adapter_config.json", "adapter_model.safetensors"})
-        with self.assertRaises(FileExistsError):
+        with patch("grad_trainer.exporter.unpack") as unpack, self.assertRaises(FileExistsError):
             export(self.bundle, "peft_dir", dest)
+        unpack.assert_not_called()
         self.assertEqual(self.bundle.read_bytes(), before)
         manifest, files = read_artifact_bundle(self.bundle)
         self.assertEqual(manifest["provenance"]["run_id"], "run_local")
@@ -100,6 +101,115 @@ _watch_cli(sys.argv[1])
         with self.assertRaises(tarfile.ReadError):
             export(self.bundle, "peft_dir", dest)
         self.assertFalse(dest.exists())
+
+    def test_adapter_preparation_ignores_stale_merged_output(self):
+        from grad_trainer import exporter, models
+
+        out = self.root / "digest-q4_k_m"
+        out.mkdir()
+        (out / ".DS_Store").write_bytes(b"keep")
+        adapter = self.root / "digest-lora-v1"
+        args = dict(bundle=self.bundle, output=out, adapter_output=adapter, action="prepare_bundle",
+                    converter=self.root, quantizer_dir=self.root, quant="q4_k_m")
+        base = types.SimpleNamespace(repo="test/model", revision=None, template_revision=None, path=self.root)
+
+        def convert(command, **kwargs):
+            Path(command[command.index("--outfile") + 1]).write_bytes(b"adapter")
+
+        with (
+            patch.dict(models.INFERENCE_MODELS, {"test/model": base}),
+            patch.object(models, "resolve_config", return_value=(base, {})),
+            patch.object(exporter, "_convert", side_effect=convert),
+        ):
+            self.assertEqual(exporter.prepare_bundle(args), {"base": "test/model"})
+        self.assertEqual((adapter / "adapter.gguf").read_bytes(), b"adapter")
+        self.assertEqual((out / ".DS_Store").read_bytes(), b"keep")
+
+        with (
+            patch.dict(models.INFERENCE_MODELS, {"test/model": base}),
+            patch.object(exporter, "_convert") as convert,
+            self.assertRaisesRegex(FileExistsError, "Move .* out of the cache"),
+        ):
+            exporter.prepare_bundle(args)
+        convert.assert_not_called()
+
+    def test_merged_preparation_repairs_only_missing_cache_file(self):
+        from grad_trainer import exporter
+
+        out = self.root / "digest-q4_k_m"
+        out.mkdir()
+        (out / ".DS_Store").write_bytes(b"keep")
+        args = dict(bundle=self.bundle, output=out, action="prepare_bundle", converter=None,
+                    quantizer_dir=self.root, quant="q4_k_m")
+
+        def convert(command, **kwargs):
+            if command[0] == "llama-quantize":
+                Path(command[2]).write_bytes(b"finished")
+
+        with (
+            patch.object(exporter, "merged_hf"),
+            patch.object(exporter, "_convert", side_effect=convert),
+            patch("shutil.which", side_effect=lambda name, **_: name),
+        ):
+            self.assertEqual(exporter.prepare_bundle(args), {"export": str(out)})
+        self.assertEqual((out / "model.gguf").read_bytes(), b"finished")
+        self.assertEqual((out / ".DS_Store").read_bytes(), b"keep")
+
+        link = self.root / "redirect"
+        link.symlink_to(self.root, target_is_directory=True)
+        for blocked in (out, link, out / ".DS_Store"):
+            with self.subTest(path=blocked), patch.object(exporter, "unpack") as unpack:
+                with self.assertRaisesRegex(FileExistsError, "Move .* out of the cache"):
+                    exporter.prepare_bundle(dict(args, output=blocked))
+                unpack.assert_not_called()
+        self.assertFalse((self.root / "model.gguf").exists())
+
+    def test_preparation_reuses_verified_files_and_falls_back_to_path_quantizer(self):
+        from grad_trainer import exporter
+
+        out = self.root / "out"
+        args = dict(bundle=self.bundle, output=out, action="prepare_bundle", converter=self.root,
+                    quantizer_dir=self.root, quant="q4_k_m")
+        with (
+            patch.object(exporter, "unpack", wraps=exporter.unpack) as unpack,
+            patch.object(exporter, "merged_hf"),
+            patch.object(exporter, "_convert") as convert,
+            patch("shutil.which", return_value="/tools/llama-quantize"),
+        ):
+            exporter.prepare_bundle(args)
+        unpack.assert_called_once()
+        self.assertEqual(convert.call_args.args[0][0], "/tools/llama-quantize")
+
+    def test_offline_preparation_can_use_installed_tools_without_managed_scripts(self):
+        from grad_trainer import exporter
+
+        args = dict(bundle=self.bundle, output=self.root / "out", action="prepare_bundle", converter=None,
+                    quantizer_dir=self.root, quant="q4_k_m", offline=True)
+        with (
+            patch.object(exporter, "merged_hf"),
+            patch.object(exporter, "_convert") as convert,
+            patch("shutil.which", side_effect=lambda name, **_: "/tools/" + name),
+        ):
+            exporter.prepare_bundle(args)
+        self.assertEqual([call.args[0][0] for call in convert.call_args_list],
+                         ["/tools/convert_hf_to_gguf.py", "/tools/llama-quantize"])
+
+    def test_changed_archive_is_rejected_before_publication(self):
+        from grad_trainer import exporter
+
+        import hashlib
+
+        expected = hashlib.sha256(self.bundle.read_bytes()).hexdigest()
+        original = exporter.unpack
+
+        def change(stream, files):
+            with self.bundle.open("ab") as bundle:
+                bundle.write(b"changed")
+            return original(stream, files)
+
+        with patch.object(exporter, "unpack", side_effect=change):
+            with self.assertRaisesRegex(ValueError, "changed"):
+                exporter.prepare_bundle(dict(bundle=self.bundle, action="inspect_bundle", sha256=expected))
 
     def test_ollama_uses_explicit_quantization(self):
         def run(cmd, **kwargs):

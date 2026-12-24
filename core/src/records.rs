@@ -324,6 +324,7 @@ pub struct Counts {
     pub tokens: usize,
     pub trained: usize,
     pub truncated: usize,
+    pub longest: usize,
     pub eval_tokens: usize,
     pub limit: usize,
     /// GRPO image prompts estimated not to fit: the trainer skips such a prompt whole
@@ -344,6 +345,7 @@ impl Counts {
         }
     }
     fn add(&mut self, seq: Tokens, eval: bool) {
+        self.longest = self.longest.max(seq.total);
         if eval {
             self.eval_tokens += seq.total.min(self.limit);
             return;
@@ -478,6 +480,17 @@ pub fn measure(
     split: &Split,
     warnings: &mut Vec<String>,
 ) -> Result<Counts> {
+    measure_rows(recipe, model, records, split, warnings, None)
+}
+
+pub(super) fn measure_rows(
+    recipe: &Recipe,
+    model: &Value,
+    records: &[Value],
+    split: &Split,
+    warnings: &mut Vec<String>,
+    mut snapshot: Option<&mut dyn Iterator<Item = Result<Value>>>,
+) -> Result<Counts> {
     let mut render = Renderer::new(recipe, model)?;
     let limit = recipe
         .max_seq_len
@@ -496,7 +509,16 @@ pub fn measure(
     let mut examples = Vec::new();
     let mut reasons = Vec::new();
     let mut groups = BTreeMap::new();
-    for (i, (r, &eval)) in records.iter().zip(&split.held).enumerate() {
+    for (i, &eval) in split.held.iter().enumerate() {
+        let row;
+        let r = if let Some(source) = &mut snapshot {
+            row = source
+                .next()
+                .ok_or_else(|| invalid("Incomplete training snapshot"))??;
+            &row
+        } else {
+            &records[i]
+        };
         let reason = match recipe.kind.as_str() {
             "grpo" => counts.grpo(&render, r, recipe, eval)?,
             "embedding" => {
@@ -530,15 +552,15 @@ pub fn measure(
                     } else {
                         Some("record has no assistant answer")
                     }
-                } else if let Some(id) = r["group_id"]
+                } else if let Some(id) = records[i]["group_id"]
                     .as_str()
                     .filter(|_| r["role"] == "chosen" || r["role"] == "rejected")
                 {
                     let group = groups.entry((id, eval)).or_insert_with(Group::default);
                     if r["role"] == "chosen" {
-                        group.chosen.push(r);
+                        group.chosen.push(&records[i]);
                     } else {
-                        group.rejected.push(r);
+                        group.rejected.push(&records[i]);
                     }
                     continue;
                 } else {
@@ -673,6 +695,7 @@ pub fn measure(
         reasons.push("trajectory group has only a chosen or only a rejected side");
     }
     if uncertain.usable > 0 {
+        let longest = counts.longest.max(uncertain.longest);
         let basis = if counts.items == 0 && uncertain.items > 0 {
             counts = Counts {
                 usable: counts.usable,
@@ -686,6 +709,7 @@ pub fn measure(
             counts.truncated += uncertain.truncated;
             "Step and token estimates exclude those rows."
         };
+        counts.longest = longest;
         warnings.push(format!(
             "{} of {} records may lose all trained tokens or part of their media at the {limit}-token limit. {basis} The trainer checks the actual tokenization.",
             uncertain.usable, records.len()
@@ -769,4 +793,26 @@ fn splits_match_shared_trainer_fixtures() {
             case["options"]
         );
     }
+}
+
+#[test]
+fn memory_plan_includes_held_out_examples_without_changing_training_counts() {
+    let mut counts = Counts::new(1024);
+    counts.add(
+        Tokens {
+            total: 42,
+            ..Default::default()
+        },
+        false,
+    );
+    counts.add(
+        Tokens {
+            total: 4096,
+            ..Default::default()
+        },
+        true,
+    );
+    assert_eq!(counts.longest, 4096);
+    assert_eq!(counts.tokens, 42);
+    assert_eq!(counts.eval_tokens, 1024);
 }

@@ -352,7 +352,7 @@ grad serve qwen/qwen3.5-0.8b --engine mlx --detach
 
 From a source checkout with Xcode 26 and the Metal toolchain, build the CLI with `cargo build --locked --bin grad`, run `bash cli/mlx/build.sh`, then copy `target/grad-mlx/{grad-mlx,mlx.metallib}` beside `target/debug/grad`. Run `python3 tests/native/inference.py --mlx` for the isolated end-to-end test. Manually triggering CI also exercises MLX on the macOS runner.
 
-For text SFT, add `--engine mlx` to `grad train --local` on Apple Silicon with macOS 15 or newer. This uses the managed Python training environment with MLX, the unquantized Qwen3.5 base (0.8B, 2B, 4B or 9B) and PEFT LoRA export. Resume with the same engine. The default trainer remains PyTorch. Use it for media, other recipes, merged exports or continuing from an existing adapter.
+For text SFT, add `--engine mlx` to `grad train --local` on Apple Silicon with macOS 15 or newer. This uses the managed Python training environment with MLX, a Qwen3.5 base (0.8B, 2B, 4B or 9B) and PEFT LoRA export. The base keeps its original precision by default. Add `--mlx-bits 4` or `--mlx-bits 8` to quantize the frozen weights during loading. This still requires the source model. Resume with the same engine and precision. The default trainer remains PyTorch. Use it for media, other recipes, merged exports or continuing from an existing adapter.
 
 ### Chat, serve and launch coding agents
 
@@ -390,7 +390,26 @@ curl http://127.0.0.1:8000/v1/chat/completions \
 
 The API supports `GET /health`, `GET /v1/models` and streaming or nonstreaming text and tool requests at `POST /v1/chat/completions`, `POST /v1/responses` and `POST /v1/messages`. Send the full conversation each time. Server-side response storage, background responses and media inputs are unsupported. Tool quality depends on the model.
 
-For final `.grad.tar.gz` adapters and merged artifacts, install `convert_hf_to_gguf.py` on PATH with its Python dependencies. Grad uses the training runtime to merge adapters and the llama.cpp quantizer to cache a converted copy. Conversion can require the original full-precision weights, substantial RAM and temporary disk space. Plain `grad serve BUNDLE` keeps the training runtime and the `local` model alias. Pass `--detach`, `--context` or `--quantization` to opt into native bundle serving.
+### Use your trained model locally
+
+A completed local SFT run makes its final adapter or merged model available under the run name. Direct training registers the original bundle in place. The SQLite workspace exposes queued artifacts without starting the dashboard. To bring in an older or downloaded bundle, run `grad models add support ./artifact.grad.tar.gz`. Keep that file in place.
+
+```sh
+grad train --local --name support --recipe sft --dataset ./support.jsonl --model qwen/qwen3.5-0.8b
+grad models list --local
+grad models get support --local --json
+grad infer support --local "How do I reset my password?"
+grad chat support --local
+grad serve support --detach
+grad ps
+grad stop support
+```
+
+A name follows the newest successful version with a nonempty bundle on disk. Explicit pins and saved chats never fall back to another version. Copy the full version ID from the listing into `grad models use VERSION` to pin it. Use `grad models use support@latest` to follow new runs again. Saved chats retain their exact version. A running endpoint keeps its original version when you switch the name for new sessions. Use `grad stop support` to stop the named endpoint or `grad stop VERSION` for one specific worker. Use the same name or version with `grad launch codex --model support --local` or `grad optimize support`.
+
+Grad prepares weights on first use, or ahead of time with `grad models pull support`. The managed converter runs locally. A compatible LoRA uses a small adapter file with the exact catalog base in the shared GGUF cache. Other bundles can require full-precision weights, substantial RAM and temporary disk for merging and quantization. Trained versions use llama.cpp. Use `--offline` once the required files and runtime are cached. If the managed converter is missing offline, Grad can merge with the original training weights and an installed `convert_hf_to_gguf.py` and `llama-quantize`. Preview removal with `grad models remove support` and add `--yes` to delete prepared copies while retaining the original run and shared base.
+
+Plain `grad serve BUNDLE.grad.tar.gz` preserves the Python server and its `local` alias. Use a trained name or add `--detach`, `--context` or `--quantization` for native serving.
 
 ## Train locally
 
@@ -398,7 +417,11 @@ Install the Grad release. The Rust CLI includes the training planner and Python 
 
 Use `grad train --local` (also available as `--direct`) with `--plan` to see the selected device, record counts, steps and Cloud estimates. Add `--json` to read `data.device`. Grad detects one local device automatically. Pin it with `--device cpu`, `--device mps`, `--device cuda:0` or `--device rocm:0`. The flag overrides `GRAD_TRAINER_DEVICE` and fails if the device is unavailable. GPU indices follow the runtime's visible device order. Use the same selection when starting the run.
 
-For SFT on a supported CUDA GPU, add `--qlora` to train a LoRA adapter on a frozen 4-bit NF4 base. This requires the CUDA dependencies and a compatible model. Grad omits uncalibrated memory estimates for this mode. For Cloud, use `grad train --cloud` with a registered dataset and a Cloud login. Cloud assigns hardware automatically and estimates duration and cost. Switching targets does not upload a local file. Import it explicitly into the destination workspace first.
+For direct SFT, `--plan` also shows estimated memory, sequence length, truncation and the micro-batch choice. Treat memory and time estimates as guidance. The effective batch stays fixed as Grad varies how many tokens it processes at once. Override the PyTorch budget with `--micro-batch-tokens 1024`. One long example can exceed that budget. Grad streams JSONL through a temporary snapshot and spills large token caches to temporary disk. Leave space for the input snapshot, encoded examples and checkpoint.
+
+Once the PyTorch runtime and original model weights are installed, run `grad optimize qwen/qwen3.5-0.8b --training` on an idle machine. It uses synthetic text, a zero learning rate and no network. The selected token budget applies to matching short local SFT workloads (batch up to four and estimated length up to 256). Explicit overrides take priority. Successful runs also inform duration estimates for similar batches and lengths. The local measurements database stores hashed settings and numbers only. Read `data.local_plan` and `data.local_data` with `--json`.
+
+For SFT on a supported CUDA GPU, add `--qlora` to train a LoRA adapter on a frozen 4-bit NF4 base. This requires the CUDA dependencies and a compatible model. For Cloud, use `grad train --cloud` with a registered dataset and a Cloud login. Cloud assigns hardware automatically and estimates duration and cost. Switching targets does not upload a local file. Import it explicitly into the destination workspace first.
 
 Try a full training and export cycle with a tiny randomly initialized test model. Its outputs only check the pipeline.
 

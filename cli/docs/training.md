@@ -42,3 +42,16 @@ Choose `--device cpu`, `--device mps`, `--device cuda:0` or `--device rocm:0` to
 The `local` profile starts a SQLite workspace on demand. Use `grad --profile local ui` for the dashboard or add `--no-open` to start the API for SDK clients. Set `GRAD_TRAINER_DEVICE=cuda:0` before launch to pin training to one device. The API stays available until `grad ui --stop` or shutdown.
 
 Use `grad train --cloud` with a registered Cloud dataset for automatic placement and time and cost estimates. Import local files separately before switching to Cloud.
+
+## Train and try a local model
+
+```sh
+grad train --local --recipe sft --model qwen/qwen3.5-0.8b --dataset ./support.jsonl --name support --plan
+grad train --local --recipe sft --model qwen/qwen3.5-0.8b --dataset ./support.jsonl --name support
+grad models get support --local
+grad chat support --local
+```
+
+Check the estimated memory and truncation in the plan. Use `--micro-batch-tokens` to set the PyTorch chunk size independently of the optimizer batch. With the original weights installed, `grad optimize qwen/qwen3.5-0.8b --training` calibrates short PyTorch SFT batches offline. Apple Silicon users can try `--engine mlx --mlx-bits 4` for Qwen3.5 text SFT. Keep the same precision when resuming.
+
+Use `grad models list --local` to see trained versions. Pin one with `grad models use VERSION` or follow new successful runs with `grad models use support@latest`. Existing chats retain their original version. Register an existing bundle with `grad models add support ./artifact.grad.tar.gz`. Keep the bundle in place.

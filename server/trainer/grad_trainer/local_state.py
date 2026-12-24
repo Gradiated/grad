@@ -5,12 +5,12 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import dataclass
 import fcntl
-import hashlib
 import json
 from pathlib import Path
 import re
 import shutil
 
+from .local_data import snapshot_digest
 from .runner_types import ResumeState
 
 
@@ -42,8 +42,7 @@ class LocalRun:
     def create(cls, directory: Path, plan: dict, records: Path, previous: str | None) -> LocalRun:
         # Hash the actual ordered input. Equal row counts and a matching recipe
         # are insufficient when a dataset has been edited in place.
-        with records.open("rb") as stream:
-            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        digest = snapshot_digest(records)
         resume = None
         if previous:
             prior = Path(previous)

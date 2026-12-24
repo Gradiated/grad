@@ -26,6 +26,13 @@ CONFIG = {
 
 
 class MLXTests(TempDirCase):
+    @unittest.skipUnless(os.environ.get("GRAD_TEST_MLX") == "1", "requires MLX and local Qwen3.5 weights")
+    def test_quantized_checkpoint_resume_and_peft(self):
+        from unittest.mock import patch
+
+        with patch.dict(CONFIG, mlx_bits=4):
+            self.test_real_checkpoint_resume_and_peft()
+
     def test_preview_rejects_unsupported_plans(self):
         mac = Device("mps", "Apple")
         _check_mlx(CONFIG, mac)

@@ -11,7 +11,7 @@ import mlx.nn as nn
 import mlx.optimizers as optim
 from mlx.utils import tree_flatten, tree_map, tree_unflatten
 from mlx_lm.tuner.lora import LoRALinear
-from mlx_lm.utils import load_model
+from mlx_lm.utils import load_model, quantize_model
 import numpy as np
 
 from ..backends.lora import lora_settings
@@ -61,6 +61,10 @@ class MLXSFTTask(SFTExamples, ChatEncoding):
         self.tokenizer = load_tokenizer(self.resolved)
         self.lora = lora_settings(spec.adapter)
         self.model, config = load_model(self.resolved.path, lazy=True)
+        if bits := spec.raw.get("mlx_bits"):
+            if bits not in (4, 8):
+                raise RecipeConfigError("MLX LoRA supports 4-bit or 8-bit frozen weights.")
+            self.model, config = quantize_model(self.model, config, group_size=64, bits=bits)
         if config["model_type"] != "qwen3_5":
             raise RecipeConfigError("MLX SFT requires Qwen3.5 text layers.")
         limit = config["text_config"]["max_position_embeddings"]
@@ -74,7 +78,7 @@ class MLXSFTTask(SFTExamples, ChatEncoding):
             (key, LoRALinear.from_base(layer, r=rank, scale=self.lora["alpha"] / rank))
             for key, layer in self.model.named_modules()
             if key.startswith("language_model.model.layers.")
-            and isinstance(layer, nn.Linear)
+            and isinstance(layer, (nn.Linear, nn.QuantizedLinear))
             and key.rsplit(".", 1)[-1] in targets
         ]
         if targets != {key.rsplit(".", 1)[-1] for key, _ in layers}:

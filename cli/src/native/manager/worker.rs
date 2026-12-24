@@ -19,7 +19,7 @@ pub(super) struct Revision {
 impl Revision {
     pub(super) fn reservation(&self, spec: &Spec) -> u64 {
         if cfg!(target_os = "macos") {
-            memory::estimate(&spec.model, self.bytes, spec.context)
+            spec.estimated_bytes(self.bytes)
         } else {
             self.bytes
         }
@@ -45,6 +45,9 @@ impl Revision {
             }
         } else {
             add(&spec.path)?;
+            if let Some(path) = &spec.adapter {
+                add(path)?;
+            }
         }
         Ok(Self { bytes, files })
     }
@@ -52,7 +55,7 @@ impl Revision {
 pub(in crate::native) struct Worker {
     revision: Revision,
     pub(super) worker_env: BTreeMap<String, String>,
-    _weights: fs::File,
+    _weights: Vec<fs::File>,
     _reservation: Option<fs::File>,
     child: Child,
     // Loads follow the registration. Generations also pin the worker revision.
@@ -63,6 +66,7 @@ pub(in crate::native) struct Worker {
     owners: BTreeSet<u32>,
     sessions: BTreeSet<u32>,
     detached: bool,
+    named: bool,
     pub(super) evict_after_loads: bool,
     // Local to this launch. A replacement starts with a clean retry history.
     pub(super) last_restart_failure: Option<Instant>,
@@ -83,7 +87,21 @@ impl Worker {
         self.handle.clone()
     }
 
+    // Only the public listener resolves a mutable name. Internal requests
+    // and saved chats always address the immutable worker registration.
+    pub(super) fn id(&self, public: bool) -> &str {
+        if public && self.named && self.public() {
+            if let Some(name) = model::version_name(&self.spec.model) {
+                return name;
+            }
+        }
+        &self.spec.model
+    }
+
     pub(super) fn attach(&mut self, access: Access) {
+        if let Access::Serve { named, .. } = access {
+            self.named = named;
+        }
         match access {
             Access::Session { owner } => {
                 self.sessions.insert(owner);
@@ -114,9 +132,9 @@ impl Worker {
             execution: self.spec.execution,
             context: self.spec.context,
             quant: self.spec.quant.clone(),
-            estimated_bytes: self.pid().map_or(0, |_| {
-                memory::estimate(&self.spec.model, self.revision.bytes, self.spec.context)
-            }),
+            estimated_bytes: self
+                .pid()
+                .map_or(0, |_| self.spec.estimated_bytes(self.revision.bytes)),
             in_use: self.pinned(),
         }
     }
@@ -147,6 +165,8 @@ impl Worker {
             && self.spec.binary == spec.binary
             && self.spec.model == spec.model
             && self.spec.path == spec.path
+            && self.spec.adapter == spec.adapter
+            && self.spec.version == spec.version
             && self.spec.quant == spec.quant
             && self.spec.context == spec.context
             && &self.revision == revision
@@ -189,6 +209,7 @@ impl Worker {
         self.owners = std::mem::take(&mut old.owners);
         self.sessions = std::mem::take(&mut old.sessions);
         self.detached = old.detached;
+        self.named = old.named;
         std::mem::swap(&mut self.registration, &mut old.registration);
         // Queued requests follow the same model through launch-only changes.
         // Never forward one to different weights, context or executable.
@@ -223,10 +244,13 @@ impl Worker {
         worker_env: BTreeMap<String, String>,
         reservation: Option<fs::File>,
     ) -> CliResult<Self> {
-        let weights = fs::File::open(&spec.path)?;
-        weights
-            .try_lock_shared()
-            .map_err(|_| err("Model weights are being removed. Retry the load."))?;
+        let mut weights = Vec::new();
+        for path in std::iter::once(&spec.path).chain(spec.adapter.iter()) {
+            let file = fs::File::open(path)?;
+            file.try_lock_shared()
+                .map_err(|_| err("Model weights are being removed. Retry the load."))?;
+            weights.push(file);
+        }
         let directory = tempfile::Builder::new()
             .prefix("grad-model-")
             .tempdir_in(socket()?.parent().unwrap())?;
@@ -285,6 +309,7 @@ impl Worker {
             owners: Default::default(),
             sessions: Default::default(),
             detached: false,
+            named: false,
             last: Instant::now(),
         })
     }
