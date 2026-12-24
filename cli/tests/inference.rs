@@ -390,6 +390,7 @@ fn fake_worker(home: &TempDir) -> std::path::PathBuf {
 import sys,socketserver,http.server,json,os,pathlib,time
 weights=pathlib.Path(sys.argv[sys.argv.index('-m')+1])
 if weights.name=='override.gguf':
+ if os.environ.get('GGML_TEST')=='fail': sys.exit(1)
  weights.with_suffix('.args').write_text(json.dumps(sys.argv))
 if weights.name=='slow.gguf' or weights.with_suffix('.pause').exists():
  gate=weights.with_suffix('.waiting')
@@ -430,9 +431,11 @@ fn explicit_override_of_cached_engine_shares_served_worker_and_retunes_idle_work
     let _stop = StopWorkers(&home);
     let release: Value = serde_json::from_str(include_str!("../src/native/releases.json")).unwrap();
     let hash = release["engines"]["ubuntu-x64"]["sha256"].as_str().unwrap();
-    let dir = home
-        .path()
-        .join(".local/share/gradiated/local/inference-v2")
+    let storage = home.path().join("storage");
+    std::fs::create_dir(&storage).unwrap();
+    std::os::unix::fs::symlink(&storage, home.path().join(".local")).unwrap();
+    let dir = storage
+        .join("share/gradiated/local/inference-v2")
         .join(hash);
     use std::os::unix::fs::DirBuilderExt;
     std::fs::DirBuilder::new()
@@ -472,20 +475,41 @@ fn explicit_override_of_cached_engine_shares_served_worker_and_retunes_idle_work
 
     // Recover the service with its original flags even if an override
     // triggers the restart.
-    assert!(Command::new("kill")
-        .args(["-KILL", &original.to_string()])
-        .status()
-        .unwrap()
-        .success());
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while std::fs::read_link(format!("/proc/{original}/exe")).is_ok() {
-        assert!(std::time::Instant::now() < deadline, "worker did not exit");
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
+    let kill_worker = |original: u64| {
+        assert!(Command::new("kill")
+            .args(["-KILL", &original.to_string()])
+            .status()
+            .unwrap()
+            .success());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::fs::read_link(format!("/proc/{original}/exe")).is_ok() {
+            assert!(std::time::Instant::now() < deadline, "worker did not exit");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    };
+    kill_worker(original);
     let recovered = custom();
     assert_eq!(recovered["ok"], true, "{recovered}");
     assert_ne!(pid(), original);
     assert!(args().contains("--ctx-checkpoints"));
+
+    // Explicit serve can repair a dead server with new launch options.
+    // Failed attempts must preserve the endpoint for the next client.
+    kill_worker(pid());
+    let refused = result(
+        grad(&home)
+            .env("GRAD_LLAMA_SERVER", &link)
+            .env("GGML_TEST", "fail"),
+        &serve,
+    );
+    assert_eq!(refused["ok"], false, "{refused}");
+    assert_eq!(
+        result(&mut grad(&home), &["ps"])["data"][0]["endpoint"],
+        format!("http://127.0.0.1:{port}/v1")
+    );
+    let replaced = result(grad(&home).env("GRAD_LLAMA_SERVER", &link), &serve);
+    assert_eq!(replaced["ok"], true, "{replaced}");
+    assert!(!args().contains("--ctx-checkpoints"));
 
     // An override should still change the next launch of an idle worker.
     assert_eq!(result(&mut grad(&home), &["stop", "--all"])["ok"], true);

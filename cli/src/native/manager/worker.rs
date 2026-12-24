@@ -185,6 +185,10 @@ impl Worker {
         self.public() || self.has_clients()
     }
 
+    pub(super) fn idle(&self) -> bool {
+        !self.pinned() && self.pending_loads() == 0 && self.generation.receiver_count() == 0
+    }
+
     // An explicit load can still supply new weights. A successful load
     // replaces this worker, otherwise the sweep finishes eviction even
     // when the final waiter is cancelled or fails validation.
@@ -196,12 +200,12 @@ impl Worker {
         self.child.try_wait().ok().flatten().is_some()
     }
 
-    pub(super) fn inherit_owners(&mut self, old: &mut Self) {
+    pub(super) fn inherit_owners(&mut self, old: &mut Self, replacing: bool) {
         self.owners = std::mem::take(&mut old.owners);
         self.sessions = std::mem::take(&mut old.sessions);
         self.detached = old.detached;
         std::mem::swap(&mut self.registration, &mut old.registration);
-        if self.matches(&old.spec, &old.revision) {
+        if !replacing {
             std::mem::swap(&mut self.generation, &mut old.generation);
         }
     }
@@ -220,10 +224,7 @@ impl Worker {
             self.last = Instant::now()
         }
         let exited = self.exited();
-        self.pinned()
-            || self.pending_loads() > 0
-            || self.generation.receiver_count() > 0
-            || (!exited && self.last.elapsed() < Duration::from_secs(300))
+        !self.idle() || (!exited && self.last.elapsed() < Duration::from_secs(300))
     }
     pub(super) async fn spawn(
         spec: Spec,

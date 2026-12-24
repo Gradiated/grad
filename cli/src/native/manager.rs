@@ -179,21 +179,23 @@ impl Manager {
                 return Err(err("Model weights are unavailable. Serve the model again."));
             }
         };
-        let replacing = !old.matches(spec, &revision);
-        if !allow_change && replacing {
+        let model_changed = !old.matches(spec, &revision);
+        if !allow_change && model_changed {
             if !matches!(request, Recovery::Generate { .. }) {
                 return Err(err("Model is in use with different weights or settings. Finish active sessions or stop it before reloading."));
             }
             m.evict(id);
             return Err(err("Model weights changed. Serve the model again."));
         }
-        // A client attaching during recovery must not change the server's
-        // launch flags or environment for the other owners.
-        let (spec, env) = if !replacing && old.pinned() {
-            (old.spec.clone(), old.worker_env.clone())
+        // A reconnect keeps the original launch. An explicit serve may
+        // repair a dead server with new flags or a corrected environment.
+        let (spec, env) = if allow_change {
+            (spec, env)
         } else {
-            (spec.clone(), env.clone())
+            (&old.spec, &old.worker_env)
         };
+        let replacing = model_changed || old.spec.managed != spec.managed || &old.worker_env != env;
+        let (spec, env) = (spec.clone(), env.clone());
         let pending = Pending::new(&spec, &revision, serving);
         // Memory pressure can clear before the next request. Keep the endpoint
         // and its owners registered while the exited worker reserves no RAM.
@@ -221,20 +223,22 @@ impl Manager {
             }
         };
         let old = m.workers.get_mut(id).ok_or_else(stopped)?;
-        worker.inherit_owners(old);
+        worker.inherit_owners(old, replacing);
         *old = worker;
         Ok(m)
     }
 
-    async fn apply(state: Shared, op: Control) -> CliResult<Value> {
+    async fn apply(state: Shared, mut op: Control) -> CliResult<Value> {
         // Keep the guard through handoff so stop cannot slip between
         // recovery and subscribing to cancellation for an ordinary load.
-        let mut m = match &op {
+        let mut m = match &mut op {
             Control::Load {
                 spec,
                 worker_env,
                 access,
             } => {
+                // Both current and older clients may send a symlinked cache path.
+                spec.binary = spec.binary.canonicalize()?;
                 Self::ready(
                     &state,
                     &spec.model,
@@ -366,9 +370,8 @@ impl Manager {
             return Ok(false);
         };
         if w.matches(spec, revision) {
-            // Share a live service. Only reload for a launch preference
-            // change when no session or server owns the worker.
-            return Ok(w.pinned() || w.spec.managed == spec.managed);
+            // Retuning an idle worker must not cancel queued work.
+            return Ok(!w.idle() || w.spec.managed == spec.managed);
         }
         if w.pinned() {
             let id = &spec.model;
@@ -507,7 +510,7 @@ async fn stop_all_invalidates_queued_loads() {
     let guard = startup.lock().await;
     let request = Control::Load {
         spec: Spec {
-            binary: "unused".into(),
+            binary: std::env::current_exe().unwrap(),
             managed: false,
             path: "unused".into(),
             model: "queued".into(),
