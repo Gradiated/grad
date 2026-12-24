@@ -392,6 +392,7 @@ weights=pathlib.Path(sys.argv[sys.argv.index('-m')+1])
 if weights.name=='override.gguf':
  if os.environ.get('GGML_TEST')=='fail': sys.exit(1)
  weights.with_suffix('.args').write_text(json.dumps(sys.argv))
+ weights.with_suffix('.env').write_text(os.environ.get('GGML_TEST',''))
 if weights.name=='slow.gguf' or weights.with_suffix('.pause').exists():
  gate=weights.with_suffix('.waiting')
  gate.touch()
@@ -422,6 +423,30 @@ socketserver.UnixStreamServer(sys.argv[sys.argv.index('--host')+1],Handler).serv
 "#).unwrap();
     fs::set_permissions(&worker, fs::Permissions::from_mode(0o700)).unwrap();
     worker
+}
+
+#[cfg(unix)]
+fn kill_worker(pid: u64) {
+    let pid = pid.to_string();
+    assert!(Command::new("kill")
+        .args(["-KILL", &pid])
+        .status()
+        .unwrap()
+        .success());
+    // The manager may not have reaped the worker yet.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let status = Command::new("ps")
+            .args(["-p", &pid, "-o", "stat="])
+            .output()
+            .unwrap();
+        let state = String::from_utf8_lossy(&status.stdout);
+        if state.trim().is_empty() || state.trim_start().starts_with('Z') {
+            return;
+        }
+        assert!(std::time::Instant::now() < deadline, "worker did not exit");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -475,18 +500,6 @@ fn explicit_override_of_cached_engine_shares_served_worker_and_retunes_idle_work
 
     // Recover the service with its original flags even if an override
     // triggers the restart.
-    let kill_worker = |original: u64| {
-        assert!(Command::new("kill")
-            .args(["-KILL", &original.to_string()])
-            .status()
-            .unwrap()
-            .success());
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while std::fs::read_link(format!("/proc/{original}/exe")).is_ok() {
-            assert!(std::time::Instant::now() < deadline, "worker did not exit");
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-    };
     kill_worker(original);
     let recovered = custom();
     assert_eq!(recovered["ok"], true, "{recovered}");
@@ -1099,11 +1112,7 @@ async fn foreground_owner_keeps_its_launch_environment_after_a_crash() {
     })
     .await
     .unwrap();
-    assert!(Command::new("kill")
-        .args(["-KILL", &original.to_string()])
-        .status()
-        .unwrap()
-        .success());
+    kill_worker(original);
     // Wait for the manager to reap the dead process while the owner stays attached.
     tokio::time::timeout(Duration::from_secs(6), async {
         while pid().is_some() {
@@ -1117,6 +1126,15 @@ async fn foreground_owner_keeps_its_launch_environment_after_a_crash() {
     assert_ne!(pid().unwrap(), original);
     assert!(owner.try_wait().unwrap().is_none());
     owner.kill().await.unwrap();
+
+    // A detached restart before the next sweep must honor the new environment.
+    kill_worker(pid().unwrap());
+    let restarted = result(serve().env("GGML_TEST", "fresh"), &["--detach"]);
+    assert_eq!(restarted["ok"], true, "{restarted}");
+    assert_eq!(
+        std::fs::read_to_string(model.with_extension("env")).unwrap(),
+        "fresh"
+    );
 }
 
 #[cfg(unix)]

@@ -178,7 +178,9 @@ impl Worker {
     }
     // Only an explicit serve may reconfigure a detached endpoint. A
     // foreground owner or an attached session keeps its original launch.
-    pub(super) fn can_replace(&self, access: Access) -> bool {
+    pub(super) fn can_replace(&mut self, access: Access) -> bool {
+        // Recovery can race the periodic sweep after a foreground process dies.
+        self.reap_owners();
         self.owners.is_empty()
             && !self.has_clients()
             && (!self.detached || matches!(access, Access::Serve { .. }))
@@ -220,13 +222,17 @@ impl Worker {
         }
     }
 
-    pub(super) fn retain(&mut self) -> bool {
+    fn reap_owners(&mut self) {
         let alive = |pid: &u32| {
             rustix::process::Pid::from_raw(*pid as i32)
                 .is_some_and(|p| rustix::process::test_kill_process(p).is_ok())
         };
         self.owners.retain(alive);
         self.sessions.retain(alive);
+    }
+
+    pub(super) fn retain(&mut self) -> bool {
+        self.reap_owners();
         if self.evict_after_loads {
             return self.pending_loads() > 0;
         }
