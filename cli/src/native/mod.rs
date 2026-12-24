@@ -27,9 +27,12 @@ use std::{
     time::Duration,
 };
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Spec {
     pub binary: PathBuf,
+    // A launch preference only. Older clients omit it and start untuned workers.
+    #[serde(default)]
+    pub managed: bool,
     pub model: String,
     pub path: PathBuf,
     pub quant: String,

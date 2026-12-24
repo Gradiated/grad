@@ -360,6 +360,17 @@ jobs:
           cargo build --locked --bin grad --bin grad-server
           GRAD_BIN="$PWD/target/debug/grad" tests/native/smoke.sh
 
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/inference-assets
+          key: inference-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('cli/src/native/releases.json') }}
+
+      - name: Exercise local inference on Apple Silicon
+        timeout-minutes: 10
+        env:
+          TMPDIR: /tmp
+        run: python3 tests/native/inference.py --cache "$RUNNER_TEMP/inference-assets"
+
       - name: Save the Rust build cache
         if: github.ref == 'refs/heads/main' && steps.rust-cache.outputs.hit != 'true'
         continue-on-error: true

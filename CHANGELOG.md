@@ -7,6 +7,10 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
+- Limit local chat memory growth by keeping eight recent inference checkpoints. Revisiting older turns may take longer.
+- Reduce peak CPU and Apple Silicon training memory for large vocabularies.
+- Speed up local generation and reduce worker memory on 16-vCPU AVX-512 Linux machines without SMT.
+
 ## [0.9.1] - 2026-12-23
 
 - Pin training snapshots and harden local workspace and inference recovery ([#305](https://github.com/Gradiated/grad/pull/305))

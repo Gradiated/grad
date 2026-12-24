@@ -129,7 +129,8 @@ impl Manager {
             return Ok(m);
         }
         // A waiting load rechecks the port, spec and weights in load().
-        // A generation must never follow a change of weights or settings.
+        // A generation follows the same model revision across launch-only changes.
+        let queued_at = Instant::now();
         let mut lifetime = match request {
             Recovery::Load { .. } => worker.registration.subscribe(),
             Recovery::Generate { .. } => worker.generation.subscribe(),
@@ -153,8 +154,17 @@ impl Manager {
         if !old.exited() || (public && !old.public()) {
             return Ok(m);
         }
-        // A generation may only revive the exact model. A new serve can
-        // explicitly replace a dead worker without rebinding its live port.
+        // Only a load may repair a registration awaiting eviction. A
+        // generation cannot race the sweep by starting another worker.
+        if old.evict_after_loads && matches!(request, Recovery::Generate { .. }) {
+            return Err(err("Model recovery failed. Serve the model again."));
+        }
+        // A generation may only revive the exact model. An unowned
+        // endpoint can be repaired without rebinding its port.
+        let (spec, env, allow_change) = match request {
+            Recovery::Generate { .. } => (&old.spec, &old.worker_env, false),
+            Recovery::Load { spec, env, access } => (spec, env, old.can_replace(access)),
+        };
         let serving = old.public()
             || matches!(
                 request,
@@ -163,14 +173,6 @@ impl Manager {
                     ..
                 }
             );
-        let (spec, env, allow_change) = match request {
-            Recovery::Generate { .. } => (&old.spec, &old.worker_env, false),
-            Recovery::Load { spec, env, access } => {
-                let allow_change =
-                    !old.has_clients() && (!old.public() || matches!(access, Access::Serve { .. }));
-                (spec, env, allow_change)
-            }
-        };
         let revision = match Revision::read(&spec.path) {
             Ok(revision) => revision,
             Err(error) if matches!(request, Recovery::Load { .. }) => return Err(error),
@@ -179,13 +181,29 @@ impl Manager {
                 return Err(err("Model weights are unavailable. Serve the model again."));
             }
         };
-        let replacing = !old.matches(spec, &revision);
-        if !allow_change && replacing {
+        let model_changed = !old.matches(spec, &revision);
+        if !allow_change && model_changed {
             if !matches!(request, Recovery::Generate { .. }) {
-                return Err(err("Model is in use with different weights or settings. Finish active sessions or stop it before reloading."));
+                return Err(err("Model is in use with different weights or settings. Close attached sessions and foreground servers or stop the model before reloading."));
             }
             m.evict(id);
             return Err(err("Model weights changed. Serve the model again."));
+        }
+        // Reconnecting to an owned worker keeps its original launch.
+        let (spec, env) = if allow_change {
+            (spec, env)
+        } else {
+            (&old.spec, &old.worker_env)
+        };
+        let replacing = model_changed || old.spec.managed != spec.managed || &old.worker_env != env;
+        // Share a failed startup only with requests already waiting for
+        // that launch. A metadata error never counts as a startup attempt.
+        if !replacing
+            && old
+                .last_restart_failure
+                .is_some_and(|failed| failed > queued_at)
+        {
+            return Err(err("A concurrent model restart failed. Retry the request."));
         }
         let (spec, env) = (spec.clone(), env.clone());
         let pending = Pending::new(&spec, &revision, serving);
@@ -200,35 +218,43 @@ impl Manager {
         };
         let mut m = state.lock().await;
         drop(lifetime);
+        let old = m.workers.get_mut(id).ok_or_else(stopped)?;
         let mut worker = match result {
             Ok(worker) => worker,
-            // A refused replacement must not revoke the previous owners.
-            Err(error) if replacing => return Err(error),
             Err(error) => {
+                if !replacing {
+                    old.last_restart_failure = Some(Instant::now());
+                }
+                // A failed load cannot revoke another client's listener.
+                // A generation with no working model still triggers eviction.
+                if matches!(request, Recovery::Load { .. }) {
+                    return Err(error);
+                }
                 m.evict(id);
-                return Err(match request {
-                    Recovery::Generate { .. } => {
-                        err("Model restart failed. Serve the model again.")
-                    }
-                    Recovery::Load { .. } => error,
-                });
+                return Err(err("Model restart failed. Serve the model again."));
             }
         };
-        let old = m.workers.get_mut(id).ok_or_else(stopped)?;
         worker.inherit_owners(old);
         *old = worker;
         Ok(m)
     }
 
-    async fn apply(state: Shared, op: Control) -> CliResult<Value> {
+    async fn apply(state: Shared, mut op: Control) -> CliResult<Value> {
         // Keep the guard through handoff so stop cannot slip between
         // recovery and subscribing to cancellation for an ordinary load.
-        let mut m = match &op {
+        let mut m = match &mut op {
             Control::Load {
                 spec,
                 worker_env,
                 access,
             } => {
+                // Both current and older clients may send a symlinked cache path.
+                spec.binary = spec.binary.canonicalize().map_err(|e| {
+                    err(format!(
+                        "Cannot resolve llama-server at {}: {e}",
+                        spec.binary.display()
+                    ))
+                })?;
                 Self::ready(
                     &state,
                     &spec.model,
@@ -355,12 +381,21 @@ impl Manager {
         result
     }
 
-    fn reusable(&self, spec: &Spec, revision: &Revision) -> CliResult<bool> {
-        let Some(w) = self.workers.get(&spec.model) else {
+    fn reusable(&mut self, spec: &Spec, revision: &Revision) -> CliResult<bool> {
+        let Some(w) = self.workers.get_mut(&spec.model) else {
             return Ok(false);
         };
+        // A worker can exit while this load waits for startup. Only an
+        // idle registration can be replaced without losing owners or waiters.
+        if w.exited() {
+            if w.idle() {
+                return Ok(false);
+            }
+            return Err(err("Model exited during loading. Retry the request."));
+        }
         if w.matches(spec, revision) {
-            return Ok(true);
+            // Retuning an idle worker must not cancel queued work.
+            return Ok(!w.idle() || w.spec.managed == spec.managed);
         }
         if w.pinned() {
             let id = &spec.model;
@@ -499,7 +534,8 @@ async fn stop_all_invalidates_queued_loads() {
     let guard = startup.lock().await;
     let request = Control::Load {
         spec: Spec {
-            binary: "unused".into(),
+            binary: std::env::current_exe().unwrap(),
+            managed: false,
             path: "unused".into(),
             model: "queued".into(),
             quant: "q4".into(),

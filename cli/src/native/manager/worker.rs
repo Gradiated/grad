@@ -3,6 +3,53 @@ use super::*;
 use std::{collections::BTreeSet, io::Write};
 use tokio::process::{Child, Command};
 
+// This profile was measured on 16 AVX-512 CPUs without SMT. Leave other
+// topologies (including unknown SMT status) to llama.cpp's own thread sizing.
+#[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
+fn tuned_cpu(threads: usize, avx512: bool, smt_active: Option<&str>) -> bool {
+    threads == 16 && avx512 && smt_active.map(str::trim) == Some("0")
+}
+
+fn tune_worker(cmd: &mut Command, managed: bool, tuned_cpu: bool) {
+    if !managed {
+        return;
+    }
+    // Recurrent checkpoints can each cost tens of MiB, even with --cache-ram 0.
+    // Keep recent turns fast and recompute older branches from the prompt.
+    cmd.args(["--ctx-checkpoints", "8"]);
+    if tuned_cpu {
+        // Decode saturates bandwidth before prefill. Keep weights file-backed
+        // instead of retaining a second packed copy on this CPU build.
+        cmd.args(["--threads", "8", "--threads-batch", "12", "--no-repack"]);
+    }
+}
+
+#[test]
+fn managed_workers_bound_checkpoints_independently_of_cpu_tuning() {
+    let args = |managed, tuned| {
+        let mut cmd = Command::new("llama-server");
+        tune_worker(&mut cmd, managed, tuned);
+        cmd.as_std()
+            .get_args()
+            .map(|arg| arg.to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert!(!tuned_cpu(8, true, Some("0")));
+    assert!(!tuned_cpu(96, true, Some("0")));
+    assert!(!tuned_cpu(16, false, Some("0")));
+    assert!(!tuned_cpu(16, true, Some("1")));
+    assert!(!tuned_cpu(16, true, None));
+    assert!(tuned_cpu(16, true, Some("0\n")));
+    assert!(args(false, true).is_empty());
+    assert_eq!(args(true, false), ["--ctx-checkpoints", "8"]);
+    let wide = args(true, true);
+    assert_eq!(&wide[..2], ["--ctx-checkpoints", "8"]);
+    assert_eq!(
+        &wide[2..],
+        ["--threads", "8", "--threads-batch", "12", "--no-repack"]
+    );
+}
+
 #[derive(PartialEq, Eq)]
 pub(super) struct Revision {
     device: u64,
@@ -45,7 +92,9 @@ pub(super) struct Worker {
     owners: BTreeSet<u32>,
     sessions: BTreeSet<u32>,
     detached: bool,
-    evict_after_loads: bool,
+    pub(super) evict_after_loads: bool,
+    // Local to this launch. A replacement starts with a clean retry history.
+    pub(super) last_restart_failure: Option<Instant>,
     last: Instant,
 }
 pub(in crate::native) struct Handle {
@@ -121,15 +170,35 @@ impl Worker {
         self.revision.reservation(self.spec.context)
     }
     pub(super) fn matches(&self, spec: &Spec, revision: &Revision) -> bool {
-        &self.spec == spec && &self.revision == revision
+        // The same executable can be selected automatically or by explicit path.
+        self.spec.binary == spec.binary
+            && self.spec.model == spec.model
+            && self.spec.path == spec.path
+            && self.spec.quant == spec.quant
+            && self.spec.context == spec.context
+            && &self.revision == revision
     }
-    pub(super) fn has_clients(&self) -> bool {
+    // Only an explicit serve may reconfigure a detached endpoint. A
+    // foreground owner or an attached session keeps its original launch.
+    pub(super) fn can_replace(&mut self, access: Access) -> bool {
+        // Recovery can race the periodic sweep after a foreground process dies.
+        self.reap_owners();
+        self.owners.is_empty()
+            && !self.has_clients()
+            && (!self.detached || matches!(access, Access::Serve { .. }))
+    }
+
+    fn has_clients(&self) -> bool {
         self.active() || !self.sessions.is_empty()
     }
     // Only owners and acquired clients pin a revision. Queued work
     // keeps the registration alive but can be cancelled by replacement.
     pub(super) fn pinned(&self) -> bool {
         self.public() || self.has_clients()
+    }
+
+    pub(super) fn idle(&self) -> bool {
+        !self.pinned() && self.pending_loads() == 0 && self.generation.receiver_count() == 0
     }
 
     // An explicit load can still supply new weights. A successful load
@@ -148,18 +217,24 @@ impl Worker {
         self.sessions = std::mem::take(&mut old.sessions);
         self.detached = old.detached;
         std::mem::swap(&mut self.registration, &mut old.registration);
+        // Queued requests follow the same model through launch-only changes.
+        // Never forward one to different weights, context or executable.
         if self.matches(&old.spec, &old.revision) {
             std::mem::swap(&mut self.generation, &mut old.generation);
         }
     }
 
-    pub(super) fn retain(&mut self) -> bool {
+    fn reap_owners(&mut self) {
         let alive = |pid: &u32| {
             rustix::process::Pid::from_raw(*pid as i32)
                 .is_some_and(|p| rustix::process::test_kill_process(p).is_ok())
         };
         self.owners.retain(alive);
         self.sessions.retain(alive);
+    }
+
+    pub(super) fn retain(&mut self) -> bool {
+        self.reap_owners();
         if self.evict_after_loads {
             return self.pending_loads() > 0;
         }
@@ -167,10 +242,7 @@ impl Worker {
             self.last = Instant::now()
         }
         let exited = self.exited();
-        self.pinned()
-            || self.pending_loads() > 0
-            || self.generation.receiver_count() > 0
-            || (!exited && self.last.elapsed() < Duration::from_secs(300))
+        !self.idle() || (!exited && self.last.elapsed() < Duration::from_secs(300))
     }
     pub(super) async fn spawn(
         spec: Spec,
@@ -189,6 +261,17 @@ impl Worker {
         let client = client_at(&path)?;
         let mut cmd = Command::new(binary);
         cmd.envs(&worker_env);
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        let tuned = tuned_cpu(
+            std::thread::available_parallelism().map_or(1, usize::from),
+            std::is_x86_feature_detected!("avx512f"),
+            fs::read_to_string("/sys/devices/system/cpu/smt/active")
+                .ok()
+                .as_deref(),
+        );
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        let tuned = false;
+        tune_worker(&mut cmd, spec.managed, tuned);
         let library_var = if cfg!(target_os = "macos") {
             "DYLD_LIBRARY_PATH"
         } else {
@@ -234,7 +317,9 @@ impl Worker {
         let deadline = Instant::now() + Duration::from_secs(180);
         loop {
             if let Some(exit) = child.try_wait()? {
-                return Err(err(format!("llama-server exited during startup ({exit}). Check the GGUF, available memory and runtime compatibility.")));
+                return Err(err(format!(
+                    "llama-server exited during startup ({exit}). Check the GGUF, available memory and runtime compatibility."
+                )));
             }
             if client
                 .get("http://localhost/health")
@@ -259,6 +344,7 @@ impl Worker {
         Ok(Self {
             child,
             evict_after_loads: false,
+            last_restart_failure: None,
             registration: Default::default(),
             generation: Default::default(),
             worker_env,
