@@ -7,6 +7,10 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
+## [0.10.1] - 2026-12-25
+
+- Train, calibrate and run versioned local models from the CLI ([#314](https://github.com/Gradiated/grad/pull/314))
+
 - Chat with, serve and pin locally trained models by name.
 - Preview SFT memory, stream large datasets and calibrate local PyTorch training.
 - Train experimental MLX adapters with a 4-bit or 8-bit frozen base.
