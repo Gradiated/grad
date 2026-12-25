@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 from typing import Any, Callable
 
+from .errors import RecipeDataError
 from .records import NATIVE_FIELDS, coerce_messages, coerce_scores, drop_none, maybe_json, message, record_metadata
 
 _SHAREGPT_ROLES: dict[str, str] = {
@@ -305,9 +306,18 @@ def _is_blocks(content: Any) -> bool:
     )
 
 
+def _result_blocks(result: Any) -> Any:
+    """A tool result, refused when it has media that a record can't hold."""
+    if _is_blocks(result) and any(b["type"] in _UNSUPPORTED_MEDIA for b in result):
+        raise IncompleteSpan("a tool result has media that records can't hold")
+    return result
+
+
 def _content_parts(content: Any) -> list[dict[str, Any]]:
     """Indexed message content as typed parts. Content blocks are mapped one by one; anything else
     is the message's own text."""
+    if isinstance(content, list) and all(isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("content"), str) for b in content):
+        return list(content)  # semantic conventions text parts, or an empty list
     if not _is_blocks(content):
         text = json.dumps(content, ensure_ascii=False) if isinstance(content, (dict, list)) else content
         return [] if text in (None, "") else [{"type": "text", "content": text}]
@@ -318,7 +328,8 @@ def _content_parts(content: Any) -> list[dict[str, Any]]:
         elif block["type"] == "tool_use":
             parts.append({"type": "tool_call", "id": block.get("id"), "name": block.get("name"), "arguments": block.get("input")})
         elif block["type"] == "tool_result":
-            result = message({"content": block.get("content")}, "tool")["content"]
+            result = _result_blocks(block.get("content"))
+            result = message({"content": result}, "tool")["content"]
             parts.append({"type": "tool_call_response", "id": block.get("tool_use_id"), "response": result})
         else:
             parts.append(block)
@@ -349,16 +360,20 @@ def _indexed_messages(attrs: dict[str, Any], prefix: str, default_role: str) -> 
         in_blocks = [p for p in parts if p["type"] == "tool_call"]
         for call in calls:
             copy = next((p for p in in_blocks if _same_call(p, call)), None)
+            if copy is None and not _usable_call(call):  # cut off here, but the blocks may have all of it
+                copy = next((p for p in in_blocks if p.get("name") == call.get("name") and None in (p.get("id"), call.get("id"))), None)
             if copy is None and (not in_blocks or call.get("name")):
                 parts.append({**call, "type": "tool_call"})
             elif copy is not None and not _usable_call(copy):
-                copy.update(call)
+                copy.update({**call, "type": "tool_call"})
         messages.extend(_parts_messages({**msg, "parts": parts}, default_role, separator="\n"))
     return messages
 
 
 def _part_text(part: dict[str, Any]) -> str:
     text = part.get("content", part.get("text"))
+    if isinstance(text, (dict, list)):
+        return json.dumps(text, ensure_ascii=False)
     return "" if text is None else str(text)
 
 
@@ -395,7 +410,9 @@ def _parts_messages(msg: dict[str, Any], default_role: str, separator: str = "")
         if turns[-1]:
             flush(turns[-1])
         result = part.get("response", part.get("result"))  # Pydantic AI writes ``result``
-        content = result if result is None or isinstance(result, str) else json.dumps(result, ensure_ascii=False)
+        result = _result_blocks(result)
+        media = _is_blocks(result) and any(b["type"] in ("image_url", "input_audio") for b in result)
+        content = result if media or result is None or isinstance(result, str) else json.dumps(result, ensure_ascii=False)
         out.append(message({"content": content, "tool_call_id": part.get("id"), "name": part.get("name")}, "tool"))
         turns.append([])
     if turns[-1] or not out:
@@ -429,10 +446,10 @@ def otel_messages(attrs: dict[str, Any]) -> list[dict[str, Any]]:
     if not messages and "gen_ai.input.messages" in attrs:  # current GenAI semantic conventions
         messages = _json_messages(attrs["gen_ai.input.messages"], "user")
         messages += _json_messages(attrs.get("gen_ai.output.messages"), "assistant")
-    for m in messages:
-        _check_media(m)
+    _check_media(messages)
     # A reply with no text or calls wasn't captured, or is only reasoning: never train on it as an empty one.
-    while messages and _is_empty_reply(messages[-1]):
+    # After an earlier answer it stays, masked, or training on the last reply would pick that answer instead.
+    while messages and _is_empty_reply(messages[-1]) and not any(m["role"] == "assistant" and not _is_empty_reply(m) for m in messages):
         messages.pop()
     messages = [{**m, "train": False} if _is_empty_reply(m) else m for m in messages]
     system = _system_instructions(attrs.get("gen_ai.system_instructions"))
@@ -441,29 +458,33 @@ def otel_messages(attrs: dict[str, Any]) -> list[dict[str, Any]]:
     return messages
 
 
-# Image and audio parts the trainer can load: inline data or uploaded media. It doesn't fetch URLs,
-# and only user and tool messages may hold media.
-_MEDIA_URL_PREFIXES = ("data:", "grad://")
-_MEDIA_ROLES = ("user", "tool")
-
-
-def _check_media(msg: dict[str, Any]) -> None:
-    content = msg.get("content")
-    if not isinstance(content, list):
+def _check_media(messages: list[dict[str, Any]]) -> None:
+    """Skip the span if dataset training would refuse its media: it takes inline PNG, JPEG, WebP and
+    WAV in user and tool messages, and resolves neither URLs nor uploaded media."""
+    found = [
+        (m["role"], part)
+        for m in messages
+        if isinstance(m.get("content"), list)
+        for part in m["content"]
+        if isinstance(part, dict) and part.get("type") in ("image_url", "input_audio")
+    ]
+    if not found:
         return
-    for part in content:
-        kind = part.get("type") if isinstance(part, dict) else None
-        if kind not in ("image_url", "input_audio"):
-            continue
-        if msg["role"] not in _MEDIA_ROLES:
-            raise IncompleteSpan(f"a {msg['role']} message has media")
-        if kind == "image_url":
-            image = part.get("image_url")
-            url = image.get("url") if isinstance(image, dict) else None
-            if not isinstance(url, str) or not url.startswith(_MEDIA_URL_PREFIXES):
-                raise IncompleteSpan("an image is a remote URL, which the trainer doesn't fetch")
-        elif not isinstance(part.get("input_audio"), dict):
-            raise IncompleteSpan("an audio part has no data")
+    from .multimodal import MediaItem, check_media_counts  # needs numpy, which text imports don't
+
+    items = []
+    try:
+        for role, part in found:
+            if role not in ("user", "tool"):
+                raise IncompleteSpan(f"a {role} message has media")
+            if part["type"] == "image_url":
+                image = part.get("image_url")
+                items.append(MediaItem.from_data_uri(image.get("url") if isinstance(image, dict) else None))
+            else:
+                items.append(MediaItem.from_audio_part(part.get("input_audio")))
+        check_media_counts(items)
+    except RecipeDataError as exc:
+        raise IncompleteSpan(str(exc)) from exc
 
 
 def _is_empty_reply(msg: dict[str, Any]) -> bool:
@@ -501,7 +522,7 @@ def _function_tools(definitions: list[Any]) -> list[dict[str, Any]]:
         schema = fn.get("input_schema") if fn.get("parameters") is None else fn["parameters"]
         if not fn.get("name") or not (nested or tool.get("type", "function") == "function" or tool.get("input_schema") is not None):
             continue
-        fields = drop_none(description=fn.get("description"), parameters=_json_object(schema), strict=fn.get("strict"), response=fn.get("response"))
+        fields = drop_none(description=fn.get("description"), parameters=_json_object(schema), strict=fn.get("strict"), response=_json_object(fn.get("response")))
         tools.append({"type": "function", "function": {"name": fn["name"], **fields}})
     return tools
 

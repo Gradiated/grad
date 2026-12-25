@@ -500,22 +500,29 @@ class ConnectorEdgeCaseTests(unittest.TestCase):
                 self.assertEqual(normalize_traces_with_stats([{"attributes": attrs}]), ([], {"otel:incomplete": 1}))
 
     def test_otel_spans_with_media_the_trainer_cannot_load_are_skipped(self) -> None:
-        """The trainer doesn't fetch image URLs and takes media only in user and tool messages."""
+        """Dataset training takes inline media it can decode, in user and tool messages only."""
 
         def attrs(role: str, url: str) -> dict[str, str]:
             blocks = [{"type": "text", "text": "What is this?"}, {"type": "image_url", "image_url": {"url": url}}]
             return {"gen_ai.prompt.0.role": role, "gen_ai.prompt.0.content": json.dumps(blocks), "gen_ai.completion.0.content": "A cat."}
 
-        for url in ("data:image/png;base64,aGk=", "grad://media/med_0123456789abcdef01234567"):
-            with self.subTest(url=url):
-                records, skipped = normalize_traces_with_stats([{"attributes": attrs("user", url)}])
+        def audio(value: object) -> dict[str, object]:
+            content = [{"type": "input_audio", "input_audio": value}]
+            return {"gen_ai.input.messages": [{"role": "user", "content": content}], "gen_ai.output.messages": [{"role": "assistant", "content": "a"}]}
+
+        for row in (attrs("user", "data:image/png;base64,aGk="), audio({"format": "wav", "data": "aGk="})):
+            with self.subTest(row=row):
+                records, skipped = normalize_traces_with_stats([{"attributes": row}])
                 self.assertEqual((len(records), skipped), (1, {}))
-        audio = [{"type": "input_audio", "input_audio": "aGk="}]
         for row in (
             attrs("user", "https://example.com/cat.png"),
             attrs("user", ""),
+            attrs("user", "data:image/gif;base64,aGk="),
+            attrs("user", "grad://media/med_0123456789abcdef01234567"),
             attrs("assistant", "data:image/png;base64,aGk="),
-            {"gen_ai.input.messages": [{"role": "user", "content": audio}], "gen_ai.output.messages": [{"role": "assistant", "content": "a"}]},
+            audio("aGk="),
+            audio({"format": "mp3", "data": "aGk="}),
+            audio({"format": "wav", "media_id": "med_0123456789abcdef01234567"}),
         ):
             with self.subTest(row=row):
                 self.assertEqual(normalize_traces_with_stats([{"attributes": row}]), ([], {"otel:incomplete": 1}))
@@ -562,6 +569,49 @@ class ConnectorEdgeCaseTests(unittest.TestCase):
             [{"role": "user", "content": "q"}, {"role": "assistant", "content": "", "train": False}, {"role": "user", "content": "go on"}],
         )
 
+    def test_otel_cut_off_copy_of_a_call_gives_way_to_the_complete_one(self) -> None:
+        def call(block: dict[str, object], attr: dict[str, object]) -> list[tuple[str, object]]:
+            reply = {"role": "assistant", "content": json.dumps([{"type": "tool_use", **block}]), "tool_calls": [attr]}
+            attrs = {"gen_ai.prompt": [{"role": "user", "content": "q"}], "gen_ai.completion": [reply]}
+            calls = normalize_traces([{"attributes": attrs}])[0]["messages"][-1]["tool_calls"]
+            return [(c["function"]["name"], c["function"]["arguments"]) for c in calls]
+
+        openai = {"id": "t1", "type": "function", "function": {"name": "f", "arguments": '{"a": 1}'}}
+        self.assertEqual(call({"id": "t1", "input": '{"a":'}, openai), [("f", '{"a": 1}')])
+        self.assertEqual(call({"name": "f", "input": {"a": 1}}, {"function": {"name": "f", "arguments": '{"a":'}}), [("f", {"a": 1})])
+
+    def test_otel_tool_result_media(self) -> None:
+        def row(result: list[dict[str, object]], semconv: bool) -> dict[str, object]:
+            if semconv:
+                parts = [{"type": "tool_call_response", "id": "t1", "response": result}]
+                return {"gen_ai.input.messages": [{"role": "tool", "parts": parts}], "gen_ai.output.messages": [{"role": "assistant", "content": "a"}]}
+            blocks = [{"type": "tool_result", "tool_use_id": "t1", "content": result}]
+            return {"gen_ai.prompt.0.content": json.dumps(blocks), "gen_ai.completion.0.content": "a"}
+
+        image = [{"type": "image_url", "image_url": {"url": "data:image/png;base64,aGk="}}]
+        for semconv in (False, True):
+            with self.subTest(semconv=semconv):
+                self.assertEqual(normalize_traces([{"attributes": row(image, semconv)}])[0]["messages"][0]["content"], image)
+                unsupported = row([{"type": "image", "source": {"type": "base64", "data": "aGk="}}], semconv)
+                self.assertEqual(normalize_traces_with_stats([{"attributes": unsupported}]), ([], {"otel:incomplete": 1}))
+
+    def test_otel_undecoded_content_lists(self) -> None:
+        prompt = [{"role": "user", "content": [{"type": "text", "content": "hello"}]}]
+        attrs = {"gen_ai.prompt": prompt, "gen_ai.completion": [{"role": "assistant", "content": []}]}
+        self.assertEqual(normalize_traces([{"attributes": attrs}])[0]["messages"], [{"role": "user", "content": "hello"}])
+
+    def test_otel_missing_final_reply_does_not_promote_an_earlier_answer(self) -> None:
+        attrs = {
+            "gen_ai.prompt.0.content": "q",
+            "gen_ai.prompt.1.role": "assistant",
+            "gen_ai.prompt.1.content": "earlier",
+            "gen_ai.prompt.2.content": "go on",
+            "gen_ai.completion.0.role": "assistant",
+        }
+        messages = normalize_traces([{"attributes": attrs}])[0]["messages"]
+        self.assertEqual(messages[1], {"role": "assistant", "content": "earlier"})
+        self.assertEqual(messages[-1], {"role": "assistant", "content": "", "train": False})
+
     def test_otlp_single_message_object(self) -> None:
         turns = {"gen_ai.input.messages": {"role": "user", "content": "q"}, "gen_ai.output.messages": {"role": "assistant", "content": "a"}}
         attrs = [{"key": k, "value": _otlp(v)} for k, v in turns.items()]
@@ -582,6 +632,7 @@ class ConnectorEdgeCaseTests(unittest.TestCase):
             ({"name": "f", "parameters": '{"type": "obj'}, function()),  # cut off by the exporter
             ({"type": "function", "function": {"name": "f", "parameters": json.dumps(schema), "strict": True}}, function(parameters=schema, strict=True)),
             ({"type": "function", "function": {"name": "f", "response": {"type": "string"}}}, function(response={"type": "string"})),
+            ({"type": "function", "function": {"name": "f", "response": '{"type": "string"}'}}, function(response={"type": "string"})),
             ({"type": "function", "name": "f", "parameters": schema, "strict": True}, function(parameters=schema, strict=True)),
             ({"name": "f", "parameters": None, "input_schema": schema}, function(parameters=schema)),
             ({"type": "custom", "name": "f", "input_schema": schema}, function(parameters=schema)),  # Anthropic
