@@ -14,6 +14,7 @@ Provider formats (Langfuse, LangSmith, ...) live in ``grad_trainer.providers``, 
 from __future__ import annotations
 
 import json
+import re
 from typing import Any, Callable
 
 from .errors import RecipeDataError
@@ -211,13 +212,14 @@ def _otlp_value(value: Any) -> Any:
 # Lists of objects that flatten to ``name.0.field`` keys, and objects that stay whole.
 _INDEXED_LISTS = ("prompt", "completion", "input_messages", "output_messages", "tool_calls", "contents", "tools", "functions")
 _WHOLE_FIELDS = ("arguments", "parameters", "input_schema", "json_schema", "system_instructions", "input.messages", "output.messages")
+_MESSAGE_CONTENT = re.compile(r"\.\d+\.(message\.)?content$")  # a tool result can be an object
 
 
 def _flatten(value: dict[str, Any], prefix: str = "") -> dict[str, Any]:
     out: dict[str, Any] = {}
     for key, val in value.items():
         name = f"{prefix}{key}"
-        if isinstance(val, dict) and not name.endswith(_WHOLE_FIELDS):
+        if isinstance(val, dict) and not name.endswith(_WHOLE_FIELDS) and not _MESSAGE_CONTENT.search(name):
             out.update(_flatten(val, f"{name}."))
         elif isinstance(val, list) and val and all(isinstance(v, dict) for v in val) and key.endswith(_INDEXED_LISTS):
             for i, item in enumerate(val):
@@ -295,7 +297,7 @@ _BLOCK_FIELDS = {
     "input_audio": "input_audio",
 }
 # Parts a record can't hold: Anthropic's, the semantic conventions' and Pydantic AI's media.
-_UNSUPPORTED_MEDIA = {"image", "document", "blob", "uri", "file", "binary", "image-url", "audio-url", "video-url", "document-url"}
+_UNSUPPORTED_MEDIA = {"image", "document", "blob", "uri", "file", "binary", "audio", "image-url", "audio-url", "video-url", "document-url"}
 
 
 def _is_blocks(content: Any) -> bool:
@@ -366,6 +368,8 @@ def _indexed_messages(attrs: dict[str, Any], prefix: str, default_role: str) -> 
                 parts.append({**call, "type": "tool_call"})
             elif copy is not None and not _usable_call(copy):
                 copy.update({**call, "type": "tool_call"})
+            elif copy is not None and copy.get("id") is None:
+                copy["id"] = call.get("id")  # results refer to the call by it
         messages.extend(_parts_messages({**msg, "parts": parts}, default_role, separator="\n"))
     return messages
 
@@ -470,7 +474,7 @@ def _check_media(messages: list[dict[str, Any]]) -> None:
     ]
     if not found:
         return
-    from .multimodal import MediaItem, check_media_counts  # needs numpy, which text imports don't
+    from .multimodal import MediaItem, check_media_counts, decode_image, decode_wav_bytes  # needs numpy, which text imports don't
 
     items = []
     try:
@@ -483,6 +487,11 @@ def _check_media(messages: list[dict[str, Any]]) -> None:
             else:
                 items.append(MediaItem.from_audio_part(part.get("input_audio")))
         check_media_counts(items)
+        for item in items:
+            if item.kind == "image":
+                decode_image(item)
+            else:
+                decode_wav_bytes(item.raw_bytes, target_sr=None)
     except RecipeDataError as exc:
         raise IncompleteSpan(str(exc)) from exc
 

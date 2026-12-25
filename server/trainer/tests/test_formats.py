@@ -2,10 +2,19 @@
 
 from __future__ import annotations
 
+import base64
 import json
+import struct
 import unittest
 
 from grad_trainer.import_runner import detect_source, normalize_traces, normalize_traces_with_stats, parse_row
+
+
+PNG = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYGAAAAAEAAH2FzhVAAAAAElFTkSuQmCC"
+# 0.1 s of silence, 8 kHz mono PCM16.
+WAV = base64.b64encode(
+    struct.pack("<4sI4s4sIHHIIHH4sI", b"RIFF", 1636, b"WAVE", b"fmt ", 16, 1, 1, 8000, 16000, 2, 16, b"data", 1600) + bytes(1600)
+).decode()
 
 
 class ConnectorTests(unittest.TestCase):
@@ -510,7 +519,7 @@ class ConnectorEdgeCaseTests(unittest.TestCase):
             content = [{"type": "input_audio", "input_audio": value}]
             return {"gen_ai.input.messages": [{"role": "user", "content": content}], "gen_ai.output.messages": [{"role": "assistant", "content": "a"}]}
 
-        for row in (attrs("user", "data:image/png;base64,aGk="), audio({"format": "wav", "data": "aGk="})):
+        for row in (attrs("user", PNG), audio({"format": "wav", "data": WAV})):
             with self.subTest(row=row):
                 records, skipped = normalize_traces_with_stats([{"attributes": row}])
                 self.assertEqual((len(records), skipped), (1, {}))
@@ -519,7 +528,9 @@ class ConnectorEdgeCaseTests(unittest.TestCase):
             attrs("user", ""),
             attrs("user", "data:image/gif;base64,aGk="),
             attrs("user", "grad://media/med_0123456789abcdef01234567"),
-            attrs("assistant", "data:image/png;base64,aGk="),
+            attrs("assistant", PNG),
+            attrs("user", "data:image/png;base64,aGk="),  # not an image
+            audio({"format": "wav", "data": "aGk="}),  # not a WAV file
             audio("aGk="),
             audio({"format": "mp3", "data": "aGk="}),
             audio({"format": "wav", "media_id": "med_0123456789abcdef01234567"}),
@@ -533,7 +544,7 @@ class ConnectorEdgeCaseTests(unittest.TestCase):
         rec = normalize_traces([{"attributes": {"gen_ai.input.messages": [{"role": "user", "parts": parts}]}}])[0]
         self.assertEqual(rec["messages"], [{"role": "user", "content": "Hello"}])
         # Media the templates support stays in the message, a result of 0 is not empty, and a JSON reply is text.
-        blocks = [{"type": "text", "text": "What is this?"}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,aGk="}}]
+        blocks = [{"type": "text", "text": "What is this?"}, {"type": "image_url", "image_url": {"url": PNG}}]
         reply = '[{"type": "image", "count": 2}]'
         attrs = {
             "gen_ai.prompt.0.role": "user",
@@ -580,6 +591,33 @@ class ConnectorEdgeCaseTests(unittest.TestCase):
         self.assertEqual(call({"id": "t1", "input": '{"a":'}, openai), [("f", '{"a": 1}')])
         self.assertEqual(call({"name": "f", "input": {"a": 1}}, {"function": {"name": "f", "arguments": '{"a":'}}), [("f", {"a": 1})])
 
+    def test_otel_call_takes_its_id_from_the_other_copy(self) -> None:
+        attrs = {
+            "gen_ai.prompt.0.content": "q",
+            "gen_ai.completion.0.content": json.dumps([{"type": "tool_use", "name": "f", "input": {"a": 1}}]),
+            "gen_ai.completion.0.tool_calls.0.id": "t1",
+            "gen_ai.completion.0.tool_calls.0.name": "f",
+            "gen_ai.completion.0.tool_calls.0.arguments": '{"a": 1}',
+        }
+        calls = normalize_traces([{"attributes": attrs}])[0]["messages"][-1]["tool_calls"]
+        self.assertEqual([c["id"] for c in calls], ["t1"])
+
+    def test_otel_object_tool_result(self) -> None:
+        prompt = [{"role": "tool", "tool_call_id": "t1", "content": {"temperature": 7}}]
+        attrs = {"gen_ai.prompt": prompt, "gen_ai.completion.0.content": "a"}
+        self.assertEqual(normalize_traces([{"attributes": attrs}])[0]["messages"][0]["content"], '{"temperature": 7}')
+
+    def test_openinference_audio_is_skipped(self) -> None:
+        contents = [
+            {"message_content": {"type": "text", "text": "What was said?"}},
+            {"message_content": {"type": "audio", "audio": {"audio": {"url": "https://example.com/a.wav"}}}},
+        ]
+        attrs = {
+            "llm.input_messages": [{"message": {"role": "user", "contents": contents}}],
+            "llm.output_messages": [{"message": {"role": "assistant", "content": "hi"}}],
+        }
+        self.assertEqual(normalize_traces_with_stats([{"attributes": attrs}]), ([], {"otel:incomplete": 1}))
+
     def test_otel_tool_result_media(self) -> None:
         def row(result: list[dict[str, object]], semconv: bool) -> dict[str, object]:
             if semconv:
@@ -588,7 +626,7 @@ class ConnectorEdgeCaseTests(unittest.TestCase):
             blocks = [{"type": "tool_result", "tool_use_id": "t1", "content": result}]
             return {"gen_ai.prompt.0.content": json.dumps(blocks), "gen_ai.completion.0.content": "a"}
 
-        image = [{"type": "image_url", "image_url": {"url": "data:image/png;base64,aGk="}}]
+        image = [{"type": "image_url", "image_url": {"url": PNG}}]
         for semconv in (False, True):
             with self.subTest(semconv=semconv):
                 self.assertEqual(normalize_traces([{"attributes": row(image, semconv)}])[0]["messages"][0]["content"], image)
