@@ -252,25 +252,55 @@ def _json_object(value: Any) -> dict[str, Any] | None:
     return value if isinstance(value, dict) else None
 
 
-def _tool_call(call: dict[str, Any]) -> dict[str, Any] | None:
-    """An OpenAI tool call, or None when the trace has no name for it or its arguments are cut off."""
+class _IncompleteSpan(ValueError):
+    """Part of the span's conversation is missing, so training on the rest would teach the wrong reply."""
+
+
+def _blank_arguments(arguments: Any) -> bool:
+    return arguments is None or (isinstance(arguments, str) and not arguments.strip())
+
+
+def _usable_call(call: dict[str, Any]) -> bool:
+    """False when the exporter cut the call off. Chat templates refuse arguments that aren't an object."""
     arguments = call.get("arguments")
-    if arguments is None or (isinstance(arguments, str) and not arguments.strip()):
-        arguments = {}
-    if not call.get("name") or _json_object(arguments) is None:
-        return None
-    out = {"type": "function", "function": {"name": str(call["name"]), "arguments": arguments}}
+    return bool(call.get("name")) and (_blank_arguments(arguments) or _json_object(arguments) is not None)
+
+
+def _tool_call(call: dict[str, Any]) -> dict[str, Any]:
+    if not _usable_call(call):
+        raise _IncompleteSpan("a tool call has no name or its arguments are cut off")
+    arguments = call.get("arguments")
+    out = {"type": "function", "function": {"name": str(call["name"]), "arguments": {} if _blank_arguments(arguments) else arguments}}
     return out if call.get("id") is None else {"id": str(call["id"]), **out}
 
 
-_BLOCK_TYPES = {"text", "tool_use", "tool_result", "thinking", "redacted_thinking", "image", "document", "image_url", "input_audio"}
+def _same_call(a: dict[str, Any], b: dict[str, Any]) -> bool:
+    if a.get("id") is not None and b.get("id") is not None:
+        return a["id"] == b["id"]
+    return a.get("name") == b.get("name") and (_json_object(a.get("arguments")) or {}) == (_json_object(b.get("arguments")) or {})
+
+
+# Content blocks of the OpenAI and Anthropic APIs, by the field that holds each one's payload.
+_BLOCK_FIELDS = {
+    "text": "text",
+    "tool_use": "input",
+    "tool_result": "tool_use_id",
+    "thinking": "thinking",
+    "redacted_thinking": "data",
+    "image": "source",
+    "document": "source",
+    "image_url": "image_url",
+    "input_audio": "input_audio",
+}
+# Parts a record can't hold: Anthropic's, the semantic conventions' and Pydantic AI's media.
+_UNSUPPORTED_MEDIA = {"image", "document", "blob", "uri", "file", "binary", "image-url", "audio-url", "video-url", "document-url"}
 
 
 def _is_blocks(content: Any) -> bool:
     return (
         isinstance(content, list)
         and all(isinstance(b, dict) and isinstance(b.get("type"), str) for b in content)
-        and any(b["type"] in _BLOCK_TYPES for b in content)
+        and any(_BLOCK_FIELDS.get(b["type"]) in b for b in content)
     )
 
 
@@ -282,9 +312,7 @@ def _content_parts(content: Any) -> list[dict[str, Any]]:
         return [] if text in (None, "") else [{"type": "text", "content": text}]
     parts = []
     for block in content:
-        if block["type"] == "text":
-            parts.append({"type": "text", "content": block.get("text")})
-        elif block["type"] == "thinking":
+        if block["type"] == "thinking":
             parts.append({"type": "reasoning", "content": block.get("thinking")})
         elif block["type"] == "tool_use":
             parts.append({"type": "tool_call", "id": block.get("id"), "name": block.get("name"), "arguments": block.get("input")})
@@ -292,7 +320,7 @@ def _content_parts(content: Any) -> list[dict[str, Any]]:
             result = message({"content": block.get("content")}, "tool")["content"]
             parts.append({"type": "tool_call_response", "id": block.get("tool_use_id"), "response": result})
         else:
-            parts.append({"type": block["type"]})  # media and hosted tools have no place in the record
+            parts.append(block)
     return parts
 
 
@@ -317,37 +345,60 @@ def _indexed_messages(attrs: dict[str, Any], prefix: str, default_role: str) -> 
         parts = parts or [
             {"type": b.get("message_content.type", "text"), "content": b.get("message_content.text")} for b in blocks
         ]
-        # The same calls may be in the content blocks, which are never cut off part-way.
-        in_blocks = {p.get("id") for p in parts if p["type"] == "tool_call"}
-        parts += [{**c, "type": "tool_call"} for c in calls if not in_blocks or c.get("id") not in {None, *in_blocks}]
+        in_blocks = [p for p in parts if p["type"] == "tool_call"]
+        for call in calls:
+            copy = next((p for p in in_blocks if _same_call(p, call)), None)
+            if copy is None and (not in_blocks or call.get("name")):
+                parts.append({**call, "type": "tool_call"})
+            elif copy is not None and not _usable_call(copy):
+                copy.update(call)
         messages.extend(_parts_messages({**msg, "parts": parts}, default_role, separator="\n"))
     return messages
 
 
+def _part_text(part: dict[str, Any]) -> str:
+    text = part.get("content", part.get("text"))
+    return "" if text is None else str(text)
+
+
 def _parts_messages(msg: dict[str, Any], default_role: str, separator: str = "") -> list[dict[str, Any]]:
-    """A semantic conventions message (``role`` and typed ``parts``): each tool response becomes a
-    ``tool`` message of its own, followed by the message's text, reasoning and tool calls."""
-    parts = [p for p in msg["parts"] if isinstance(p, dict)]
-    out = []
-    for part in parts:
-        if part.get("type") == "tool_call_response":
-            result = part.get("response", part.get("result"))  # Pydantic AI writes ``result``
-            content = result if result is None or isinstance(result, str) else json.dumps(result, ensure_ascii=False)
-            out.append(message({"content": content, "tool_call_id": part.get("id"), "name": part.get("name")}, "tool"))
-    calls = [call for p in parts if p.get("type") == "tool_call" and (call := _tool_call(p))]
-
-    def text_of(*types: str) -> str:
-        return separator.join(str(p["content"]) for p in parts if p.get("type") in types and p.get("content") not in (None, ""))
-
-    text = text_of("text")
+    """A message with typed ``parts`` as chat messages. Each tool response is a ``tool`` message of
+    its own, and the parts before and after it are separate turns, so results stay after their calls."""
     role = msg.get("role", default_role)
-    # Reasoning alone, or a call that was cut off: the turn wasn't empty, so don't import it as an empty reply.
-    omitted = role == "assistant" and any(p.get("type") not in ("text", "tool_call_response") for p in parts)
-    if text or calls or not (out or omitted):
-        turn = {"role": role, "content": text or (None if calls else ""), "tool_calls": calls}
-        if role == "assistant" and (reasoning := text_of("reasoning", "thinking")):  # Pydantic AI writes ``thinking``
-            turn["reasoning_content"] = reasoning
-        out.append(message({**turn, "tool_call_id": msg.get("tool_call_id"), "name": msg.get("name")}, role))
+    fields = {"role": role, "tool_call_id": msg.get("tool_call_id"), "name": msg.get("name")}
+    turns: list[list[dict[str, Any]]] = [[]]
+    out = []
+
+    def flush(parts: list[dict[str, Any]]) -> None:
+        texts = [t for p in parts if p.get("type") == "text" and (t := _part_text(p))]
+        calls = [_tool_call(p) for p in parts if p.get("type") == "tool_call"]
+        media = [p for p in parts if p.get("type") in ("image_url", "input_audio")]
+        reasoning = [t for p in parts if p.get("type") in ("reasoning", "thinking") and (t := _part_text(p))]
+        turn: dict[str, Any] = {**fields, "content": separator.join(texts) or (None if calls else ""), "tool_calls": calls}
+        if media:
+            shown = [p for p in parts if p in media or (p.get("type") == "text" and _part_text(p))]
+            turn["content"] = [p if p in media else {"type": "text", "text": _part_text(p)} for p in shown]
+        if reasoning and role == "assistant":
+            turn["reasoning_content"] = "\n".join(reasoning)
+        if texts or calls or media or "reasoning_content" in turn or not out:
+            out.append(message(turn, role))
+
+    for part in msg["parts"]:
+        if not isinstance(part, dict):
+            continue
+        if part.get("type") in _UNSUPPORTED_MEDIA:
+            raise _IncompleteSpan("a message has media that records can't hold")
+        if part.get("type") != "tool_call_response":
+            turns[-1].append(part)
+            continue
+        if turns[-1]:
+            flush(turns[-1])
+        result = part.get("response", part.get("result"))  # Pydantic AI writes ``result``
+        content = result if result is None or isinstance(result, str) else json.dumps(result, ensure_ascii=False)
+        out.append(message({"content": content, "tool_call_id": part.get("id"), "name": part.get("name")}, "tool"))
+        turns.append([])
+    if turns[-1] or not out:
+        flush(turns[-1])
     return out
 
 
@@ -377,10 +428,18 @@ def otel_messages(attrs: dict[str, Any]) -> list[dict[str, Any]]:
     if not messages and "gen_ai.input.messages" in attrs:  # current GenAI semantic conventions
         messages = _json_messages(attrs["gen_ai.input.messages"], "user")
         messages += _json_messages(attrs.get("gen_ai.output.messages"), "assistant")
+    # A reply with no text or calls wasn't captured, or is only reasoning: never train on it as an empty one.
+    while messages and _is_empty_reply(messages[-1]):
+        messages.pop()
+    messages = [{**m, "train": False} if _is_empty_reply(m) else m for m in messages]
     system = _system_instructions(attrs.get("gen_ai.system_instructions"))
     if system and messages and messages[0]["role"] != "system":
         messages.insert(0, {"role": "system", "content": system})
     return messages
+
+
+def _is_empty_reply(msg: dict[str, Any]) -> bool:
+    return msg["role"] == "assistant" and not msg.get("content") and not msg.get("tool_calls")
 
 
 def _system_instructions(value: Any) -> str:
@@ -389,7 +448,7 @@ def _system_instructions(value: Any) -> str:
     if isinstance(decoded, dict) and decoded.get("type") != "text":  # a prompt that is itself JSON
         return value if isinstance(value, str) else json.dumps(decoded, ensure_ascii=False)
     parts = decoded if isinstance(decoded, list) else [decoded]
-    texts = [p.get("content") if isinstance(p, dict) and p.get("type") == "text" else p for p in parts]
+    texts = [_part_text(p) if isinstance(p, dict) and p.get("type") == "text" else p for p in parts]
     return "\n".join(t for t in texts if isinstance(t, str) and t)
 
 
@@ -414,14 +473,17 @@ def _function_tools(definitions: list[Any]) -> list[dict[str, Any]]:
         schema = fn.get("input_schema") if fn.get("parameters") is None else fn["parameters"]
         if not fn.get("name") or not (nested or tool.get("type", "function") == "function" or tool.get("input_schema") is not None):
             continue
-        fields = drop_none(description=fn.get("description"), parameters=_json_object(schema), strict=fn.get("strict"))
+        fields = drop_none(description=fn.get("description"), parameters=_json_object(schema), strict=fn.get("strict"), response=fn.get("response"))
         tools.append({"type": "function", "function": {"name": fn["name"], **fields}})
     return tools
 
 
 def parse_otel(row: dict[str, Any]) -> dict[str, Any]:
     attrs = otel_attributes(row)
-    record: dict[str, Any] = {"messages": otel_messages(attrs)}
+    try:
+        record: dict[str, Any] = {"messages": otel_messages(attrs)}
+    except _IncompleteSpan:
+        return {"messages": []}  # skipped, and counted as such
     tools = otel_tools(attrs)
     if tools:
         record["tools"] = tools
