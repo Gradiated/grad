@@ -92,7 +92,7 @@ api:
   replicaCount: 1
   image:
     repository: docker.io/gradiated/grad-server
-    tag: "0.10.0"
+    tag: "0.10.1"
     pullPolicy: IfNotPresent
   service:
     type: ClusterIP
@@ -321,7 +321,7 @@ workers:
     lowPriority: true
     replicaCount: 1
     image:
-      tag: "0.10.0-gpu"
+      tag: "0.10.1-gpu"
     gpuCount: 1 # one per pod: a worker trains one run; add GPUs with replicaCount (or KEDA)
     supplementalGroups: [] # numeric device GIDs on the worker nodes
     gpuResource: nvidia.com/gpu # use amd.com/gpu with the matching -rocm image
@@ -348,7 +348,7 @@ workers:
     kinds: [import, eval]
     replicaCount: 1
     image:
-      tag: "0.10.0"
+      tag: "0.10.1"
     gpuCount: 0
     terminationGracePeriodSeconds: 60
     env: {}
