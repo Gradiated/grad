@@ -497,7 +497,28 @@ class ConnectorEdgeCaseTests(unittest.TestCase):
             {"gen_ai.input.messages": blob, "gen_ai.output.messages": [{"role": "assistant", "content": "a"}]},
         ):
             with self.subTest(attrs=attrs):
-                self.assertEqual(normalize_traces_with_stats([{"attributes": attrs}]), ([], {"otel:no_messages": 1}))
+                self.assertEqual(normalize_traces_with_stats([{"attributes": attrs}]), ([], {"otel:incomplete": 1}))
+
+    def test_otel_spans_with_media_the_trainer_cannot_load_are_skipped(self) -> None:
+        """The trainer doesn't fetch image URLs and takes media only in user and tool messages."""
+
+        def attrs(role: str, url: str) -> dict[str, str]:
+            blocks = [{"type": "text", "text": "What is this?"}, {"type": "image_url", "image_url": {"url": url}}]
+            return {"gen_ai.prompt.0.role": role, "gen_ai.prompt.0.content": json.dumps(blocks), "gen_ai.completion.0.content": "A cat."}
+
+        for url in ("data:image/png;base64,aGk=", "grad://media/med_0123456789abcdef01234567"):
+            with self.subTest(url=url):
+                records, skipped = normalize_traces_with_stats([{"attributes": attrs("user", url)}])
+                self.assertEqual((len(records), skipped), (1, {}))
+        audio = [{"type": "input_audio", "input_audio": "aGk="}]
+        for row in (
+            attrs("user", "https://example.com/cat.png"),
+            attrs("user", ""),
+            attrs("assistant", "data:image/png;base64,aGk="),
+            {"gen_ai.input.messages": [{"role": "user", "content": audio}], "gen_ai.output.messages": [{"role": "assistant", "content": "a"}]},
+        ):
+            with self.subTest(row=row):
+                self.assertEqual(normalize_traces_with_stats([{"attributes": row}]), ([], {"otel:incomplete": 1}))
 
     def test_otel_message_text_and_media(self) -> None:
         # Semantic conventions parts are joined as they are.

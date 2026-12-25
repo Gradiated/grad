@@ -252,8 +252,9 @@ def _json_object(value: Any) -> dict[str, Any] | None:
     return value if isinstance(value, dict) else None
 
 
-class _IncompleteSpan(ValueError):
-    """Part of the span's conversation is missing, so training on the rest would teach the wrong reply."""
+class IncompleteSpan(ValueError):
+    """Part of the span's conversation is missing or can't be trained on, so training on the rest
+    would teach the wrong reply. The import skips the span and counts it as ``otel:incomplete``."""
 
 
 def _blank_arguments(arguments: Any) -> bool:
@@ -268,7 +269,7 @@ def _usable_call(call: dict[str, Any]) -> bool:
 
 def _tool_call(call: dict[str, Any]) -> dict[str, Any]:
     if not _usable_call(call):
-        raise _IncompleteSpan("a tool call has no name or its arguments are cut off")
+        raise IncompleteSpan("a tool call has no name or its arguments are cut off")
     arguments = call.get("arguments")
     out = {"type": "function", "function": {"name": str(call["name"]), "arguments": {} if _blank_arguments(arguments) else arguments}}
     return out if call.get("id") is None else {"id": str(call["id"]), **out}
@@ -387,7 +388,7 @@ def _parts_messages(msg: dict[str, Any], default_role: str, separator: str = "")
         if not isinstance(part, dict):
             continue
         if part.get("type") in _UNSUPPORTED_MEDIA:
-            raise _IncompleteSpan("a message has media that records can't hold")
+            raise IncompleteSpan("a message has media that records can't hold")
         if part.get("type") != "tool_call_response":
             turns[-1].append(part)
             continue
@@ -428,6 +429,8 @@ def otel_messages(attrs: dict[str, Any]) -> list[dict[str, Any]]:
     if not messages and "gen_ai.input.messages" in attrs:  # current GenAI semantic conventions
         messages = _json_messages(attrs["gen_ai.input.messages"], "user")
         messages += _json_messages(attrs.get("gen_ai.output.messages"), "assistant")
+    for m in messages:
+        _check_media(m)
     # A reply with no text or calls wasn't captured, or is only reasoning: never train on it as an empty one.
     while messages and _is_empty_reply(messages[-1]):
         messages.pop()
@@ -436,6 +439,31 @@ def otel_messages(attrs: dict[str, Any]) -> list[dict[str, Any]]:
     if system and messages and messages[0]["role"] != "system":
         messages.insert(0, {"role": "system", "content": system})
     return messages
+
+
+# Image and audio parts the trainer can load: inline data or uploaded media. It doesn't fetch URLs,
+# and only user and tool messages may hold media.
+_MEDIA_URL_PREFIXES = ("data:", "grad://")
+_MEDIA_ROLES = ("user", "tool")
+
+
+def _check_media(msg: dict[str, Any]) -> None:
+    content = msg.get("content")
+    if not isinstance(content, list):
+        return
+    for part in content:
+        kind = part.get("type") if isinstance(part, dict) else None
+        if kind not in ("image_url", "input_audio"):
+            continue
+        if msg["role"] not in _MEDIA_ROLES:
+            raise IncompleteSpan(f"a {msg['role']} message has media")
+        if kind == "image_url":
+            image = part.get("image_url")
+            url = image.get("url") if isinstance(image, dict) else None
+            if not isinstance(url, str) or not url.startswith(_MEDIA_URL_PREFIXES):
+                raise IncompleteSpan("an image is a remote URL, which the trainer doesn't fetch")
+        elif not isinstance(part.get("input_audio"), dict):
+            raise IncompleteSpan("an audio part has no data")
 
 
 def _is_empty_reply(msg: dict[str, Any]) -> bool:
@@ -480,10 +508,7 @@ def _function_tools(definitions: list[Any]) -> list[dict[str, Any]]:
 
 def parse_otel(row: dict[str, Any]) -> dict[str, Any]:
     attrs = otel_attributes(row)
-    try:
-        record: dict[str, Any] = {"messages": otel_messages(attrs)}
-    except _IncompleteSpan:
-        return {"messages": []}  # skipped, and counted as such
+    record: dict[str, Any] = {"messages": otel_messages(attrs)}  # raises IncompleteSpan to skip the span
     tools = otel_tools(attrs)
     if tools:
         record["tools"] = tools
