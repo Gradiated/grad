@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable
 
 from .errors import InvalidManifestError, SourceUnavailableError
-from .formats import FORMATS, is_otel, is_standard_layout
+from .formats import FORMATS, IncompleteSpan, is_otel, is_standard_layout
 from .providers import PROVIDERS, SyncEngine, build_provider
 from .providers.langfuse_manifest import LangfuseManifestProvider
 from .providers.merge_sync import Lookup, MergeSync
@@ -61,7 +61,10 @@ def parse_row(row: Any, source: str = "auto") -> tuple[dict[str, Any] | None, st
     if not isinstance(row, dict):
         return None, "not_an_object"
     name = detect_source(row) if source == "auto" else source
-    record = FORMATS[name](row) if name in FORMATS else PROVIDERS[name]().to_record(row)
+    try:
+        record = FORMATS[name](row) if name in FORMATS else PROVIDERS[name]().to_record(row)
+    except IncompleteSpan:
+        return None, f"{name}:incomplete"
     if record is None:
         return None, f"{name}:no_messages"
     # A score update (metadata.score_update, an id, scores) overlays an earlier record.

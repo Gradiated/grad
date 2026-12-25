@@ -2,9 +2,19 @@
 
 from __future__ import annotations
 
+import base64
+import json
+import struct
 import unittest
 
 from grad_trainer.import_runner import detect_source, normalize_traces, normalize_traces_with_stats, parse_row
+
+
+PNG = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYGAAAAAEAAH2FzhVAAAAAElFTkSuQmCC"
+# 0.1 s of silence, 8 kHz mono PCM16.
+WAV = base64.b64encode(
+    struct.pack("<4sI4s4sIHHIIHH4sI", b"RIFF", 1636, b"WAVE", b"fmt ", 16, 1, 1, 8000, 16000, 2, 16, b"data", 1600) + bytes(1600)
+).decode()
 
 
 class ConnectorTests(unittest.TestCase):
@@ -108,6 +118,14 @@ class ConnectorTests(unittest.TestCase):
             self.assertGreaterEqual(len(msgs), 2, expected_source)
             self.assertEqual(msgs[0]["role"], "user")
             self.assertEqual(msgs[-1]["role"], "assistant")
+
+
+def _otlp(value: object) -> dict:
+    if isinstance(value, dict):
+        return {"kvlistValue": {"values": [{"key": k, "value": _otlp(v)} for k, v in value.items()]}}
+    if isinstance(value, list):
+        return {"arrayValue": {"values": [_otlp(v) for v in value]}}
+    return {"stringValue": value}
 
 
 class ConnectorEdgeCaseTests(unittest.TestCase):
@@ -230,6 +248,519 @@ class ConnectorEdgeCaseTests(unittest.TestCase):
         self.assertEqual(rec["session_id"], "c1")
         plain = {"attributes": {"gen_ai.input.messages": "just text"}}
         self.assertEqual(normalize_traces([plain])[0]["messages"], [{"role": "user", "content": "just text"}])
+
+    def test_otel_genai_semconv_tool_calls(self) -> None:
+        """Every part of a tool-calling exchange is mapped (semantic conventions v1.37+)."""
+        inputs = [
+            {"role": "user", "parts": [{"type": "text", "content": "Weather in Paris?"}]},
+            {"role": "assistant", "parts": [{"type": "tool_call", "id": "c1", "name": "get_weather", "arguments": {"city": "Paris"}}]},
+            {"role": "tool", "parts": [
+                {"type": "tool_call_response", "id": "c1", "response": {"sky": "pluie légère"}},
+                {"type": "tool_call_response", "id": "c0", "result": "ok"},  # Pydantic AI's key
+            ]},
+        ]
+        outputs = [{"role": "assistant", "finish_reason": "tool_call", "parts": [
+            {"type": "text", "content": "Checking again."},
+            {"type": "tool_call", "id": "c2", "name": "get_weather", "arguments": '{"city": "Lyon"}'},
+            {"type": "tool_call", "name": "get_time"},
+        ]}]
+        parameters = {"type": "object", "properties": {"city": {"type": "string"}}}
+        definitions = [
+            {"type": "function", "name": "get_weather", "description": "Weather", "parameters": parameters},
+            {"name": "get_time", "input_schema": parameters},
+            {"type": "web_search", "name": "web_search"},
+        ]
+        system = [{"type": "text", "content": "Be brief."}, {"type": "text", "content": "Use tools."}]
+        structured = {
+            "gen_ai.system_instructions": system,
+            "gen_ai.input.messages": inputs,
+            "gen_ai.output.messages": outputs,
+            "gen_ai.tool.definitions": definitions,
+        }
+
+        encodings = {
+            "structured": structured,
+            "json": {k: json.dumps(v) for k, v in structured.items()},
+            "otlp": [{"key": k, "value": _otlp(v)} for k, v in structured.items()],
+        }
+
+        def call(name: str, arguments: object, **ids: str) -> dict:
+            return {**ids, "type": "function", "function": {"name": name, "arguments": arguments}}
+
+        for encoding, attributes in encodings.items():
+            with self.subTest(encoding=encoding):
+                rec = normalize_traces([{"attributes": attributes}])[0]
+                self.assertEqual(
+                    rec["messages"],
+                    [
+                        {"role": "system", "content": "Be brief.\nUse tools."},
+                        {"role": "user", "content": "Weather in Paris?"},
+                        {"role": "assistant", "content": None, "tool_calls": [call("get_weather", {"city": "Paris"}, id="c1")]},
+                        {"role": "tool", "content": '{"sky": "pluie légère"}', "tool_call_id": "c1"},
+                        {"role": "tool", "content": "ok", "tool_call_id": "c0"},
+                        {
+                            "role": "assistant",
+                            "content": "Checking again.",
+                            "tool_calls": [call("get_weather", '{"city": "Lyon"}', id="c2"), call("get_time", {})],
+                        },
+                    ],
+                )
+                self.assertEqual(
+                    rec["tools"],
+                    [
+                        {"type": "function", "function": {"name": "get_weather", "description": "Weather", "parameters": parameters}},
+                        {"type": "function", "function": {"name": "get_time", "parameters": parameters}},
+                    ],
+                )
+
+    def test_otel_system_instructions_do_not_repeat_or_stand_alone(self) -> None:
+        chat = [{"role": "system", "content": "from history"}, {"role": "user", "content": "q"}]
+        rec = normalize_traces([{"attributes": {"gen_ai.system_instructions": "s", "gen_ai.input.messages": chat}}])[0]
+        self.assertEqual(rec["messages"], chat)
+        self.assertEqual(normalize_traces([{"attributes": {"gen_ai.system_instructions": "s"}}]), [])
+
+    def test_otel_indexed_tool_calls(self) -> None:
+        """OpenLLMetry and OpenInference write one attribute per field of each tool call."""
+        parameters = {"type": "object", "properties": {"city": {"type": "string"}}}
+        tool = {"type": "function", "function": {"name": "get_weather", "description": "Weather", "parameters": parameters}}
+        arguments = '{"city": "Paris"}'
+        openllmetry = {
+            "gen_ai.prompt.0.role": "user",
+            "gen_ai.prompt.0.content": "Weather?",
+            "gen_ai.prompt.1.role": "assistant",
+            "gen_ai.prompt.1.tool_calls.0.id": "c1",
+            "gen_ai.prompt.1.tool_calls.0.name": "get_weather",
+            "gen_ai.prompt.1.tool_calls.0.arguments": arguments,
+            "gen_ai.prompt.2.role": "tool",
+            "gen_ai.prompt.2.content": "rain",
+            "gen_ai.prompt.2.tool_call_id": "c1",
+            "gen_ai.completion.0.finish_reason": "tool_calls",
+            "gen_ai.completion.0.tool_calls.0.id": "c2",
+            "gen_ai.completion.0.tool_calls.0.name": "get_weather",
+            "gen_ai.completion.0.tool_calls.0.arguments": arguments,
+            "llm.request.functions.0.name": "get_weather",
+            "llm.request.functions.0.description": "Weather",
+            "llm.request.functions.0.parameters": json.dumps(parameters),
+        }
+        call = "message.tool_calls.0.tool_call"
+        openinference = {
+            "llm.input_messages.0.message.role": "user",
+            "llm.input_messages.0.message.contents.0.message_content.type": "text",
+            "llm.input_messages.0.message.contents.0.message_content.text": "Weather?",
+            f"llm.input_messages.1.{call}.id": "c1",
+            f"llm.input_messages.1.{call}.function.name": "get_weather",
+            f"llm.input_messages.1.{call}.function.arguments": arguments,
+            "llm.input_messages.1.message.role": "assistant",
+            "llm.input_messages.2.message.role": "tool",
+            "llm.input_messages.2.message.content": "rain",
+            "llm.input_messages.2.message.tool_call_id": "c1",
+            "llm.output_messages.0.message.role": "assistant",
+            f"llm.output_messages.0.{call}.id": "c2",
+            f"llm.output_messages.0.{call}.function.name": "get_weather",
+            f"llm.output_messages.0.{call}.function.arguments": arguments,
+            "llm.tools.0.tool.json_schema": json.dumps(tool),
+        }
+
+        def nested_call(call_id: str) -> dict:
+            return {"role": "assistant", "tool_calls": [{"tool_call": {"id": call_id, "function": {"name": "get_weather", "arguments": arguments}}}]}
+
+        nested = {
+            "llm": {
+                "input_messages": [
+                    {"message": {"role": "user", "contents": [{"message_content": {"type": "text", "text": "Weather?"}}]}},
+                    {"message": nested_call("c1")},
+                    {"message": {"role": "tool", "content": "rain", "tool_call_id": "c1"}},
+                ],
+                "output_messages": [{"message": nested_call("c2")}],
+                "tools": [{"tool": {"json_schema": tool}}],
+            }
+        }
+        nested_openllmetry = {
+            "gen_ai": {
+                "prompt": [
+                    {"role": "user", "content": "Weather?"},
+                    {"role": "assistant", "tool_calls": [{"id": "c1", "name": "get_weather", "arguments": arguments}]},
+                    {"role": "tool", "content": "rain", "tool_call_id": "c1"},
+                ],
+                "completion": [{"tool_calls": [{"id": "c2", "name": "get_weather", "arguments": arguments}]}],
+            },
+            "llm": {"request": {"functions": [tool["function"]]}},
+        }
+        exporters = {
+            "openllmetry": openllmetry,
+            "openinference": openinference,
+            "nested openllmetry": nested_openllmetry,
+            "nested openinference": nested,
+            "otlp openinference": [{"key": f"llm.{k}", "value": _otlp(v)} for k, v in nested["llm"].items()],
+        }
+        for exporter, attributes in exporters.items():
+            with self.subTest(exporter=exporter):
+                rec = normalize_traces([{"attributes": attributes}])[0]
+                user, asked, result, answer = rec["messages"]
+                self.assertEqual(user, {"role": "user", "content": "Weather?"})
+                self.assertEqual(result, {"role": "tool", "content": "rain", "tool_call_id": "c1"})
+                for msg, call_id in ((asked, "c1"), (answer, "c2")):
+                    self.assertEqual(msg["role"], "assistant")
+                    self.assertEqual(
+                        msg["tool_calls"],
+                        [{"id": call_id, "type": "function", "function": {"name": "get_weather", "arguments": arguments}}],
+                    )
+                self.assertEqual(rec["tools"], [tool])
+        # With content capture off, a completion is only its finish reason: still no messages.
+        self.assertEqual(normalize_traces([{"attributes": {"gen_ai.completion.0.finish_reason": "stop"}}]), [])
+        # A call cut off before its name was not captured either.
+        cut = {"gen_ai.completion.0.role": "assistant", "gen_ai.completion.0.tool_calls.0.id": "c1"}
+        self.assertEqual(normalize_traces([{"attributes": cut}]), [])
+
+    def test_otel_anthropic_blocks_in_indexed_content(self) -> None:
+        """OpenLLMetry writes Anthropic content blocks as a JSON string."""
+        blocks = [
+            [{"type": "text", "text": "First."}, {"type": "text", "text": "Second."}],
+            [{"type": "tool_use", "id": "t1", "name": "f", "input": {"a": 1}}, {"type": "tool_use", "id": "t2", "name": "f", "input": {}}],
+            [
+                {"type": "tool_result", "tool_use_id": "t1", "content": [{"type": "text", "text": "one"}]},
+                {"type": "tool_result", "tool_use_id": "t2", "content": "two"},
+                {"type": "text", "text": "Go on."},
+            ],
+        ]
+        attrs: dict = {"gen_ai.completion.0.role": "assistant", "gen_ai.completion.0.content": '[{"type": "fruit"}]'}
+        for i, role in enumerate(("user", "assistant", "user")):
+            attrs |= {f"gen_ai.prompt.{i}.role": role, f"gen_ai.prompt.{i}.content": json.dumps(blocks[i])}
+        attrs["gen_ai.system_instructions"] = "Be brief."
+        messages = normalize_traces([{"attributes": attrs}])[0]["messages"]
+        self.assertEqual([m["role"] for m in messages], ["system", "user", "assistant", "tool", "tool", "user", "assistant"])
+        self.assertEqual(messages[1]["content"], "First.\nSecond.")
+        self.assertEqual([c["function"]["arguments"] for c in messages[2]["tool_calls"]], [{"a": 1}, {}])
+        self.assertEqual([(m["tool_call_id"], m["content"]) for m in messages[3:5]], [("t1", "one"), ("t2", "two")])
+        self.assertEqual(messages[5]["content"], "Go on.")
+        self.assertEqual(messages[6]["content"], '[{"type": "fruit"}]')  # a reply that is JSON stays text
+
+    def test_otel_indexed_content_keeps_literal_json_and_complete_calls(self) -> None:
+        literal = '[{"type": "text", "text": "hello"}]'
+        openinference = {"llm.output_messages.0.message.role": "assistant", "llm.output_messages.0.message.content": literal}
+        self.assertEqual(normalize_traces([{"attributes": openinference}])[0]["messages"], [{"role": "assistant", "content": literal}])
+        # The indexed copy of t1 lost its name; t2 is only indexed.
+        partial = {
+            "gen_ai.completion.0.content": json.dumps([{"type": "tool_use", "id": "t1", "name": "f", "input": {"a": 1}}]),
+            "gen_ai.completion.0.tool_calls.0.id": "t1",
+            "gen_ai.completion.0.tool_calls.1.id": "t2",
+            "gen_ai.completion.0.tool_calls.1.name": "g",
+        }
+        calls = normalize_traces([{"attributes": partial}])[0]["messages"][0]["tool_calls"]
+        self.assertEqual([(c["id"], c["function"]) for c in calls], [("t1", {"name": "f", "arguments": {"a": 1}}), ("t2", {"name": "g", "arguments": {}})])
+        # Without IDs, an equal call is the same one and a different call is kept.
+        partial = {
+            "gen_ai.completion.0.content": json.dumps([{"type": "tool_use", "id": "t1", "name": "f", "input": {"a": 1}}]),
+            "gen_ai.completion.0.tool_calls.0.name": "f",
+            "gen_ai.completion.0.tool_calls.0.arguments": '{"a": 1}',
+            "gen_ai.completion.0.tool_calls.1.name": "g",
+        }
+        calls = normalize_traces([{"attributes": partial}])[0]["messages"][0]["tool_calls"]
+        self.assertEqual([c["function"]["name"] for c in calls], ["f", "g"])
+
+    def test_otel_reasoning_only_reply_is_not_an_empty_message(self) -> None:
+        question = {"role": "user", "parts": [{"type": "text", "content": "q"}]}
+        thinking = [{"type": "thinking", "thinking": "hm"}, {"type": "redacted_thinking", "data": "x"}]
+        block = "llm.output_messages.0.message.contents.0.message_content"
+        for attrs in (
+            {"gen_ai.prompt.0.content": "q", "gen_ai.completion.0.role": "assistant", "gen_ai.completion.0.content": json.dumps(thinking)},
+            {"llm.input_messages.0.message.content": "q", f"{block}.type": "reasoning", f"{block}.text": "hm"},
+            {"gen_ai.input.messages": [question], "gen_ai.output.messages": [{"role": "assistant", "parts": [{"type": "reasoning", "content": "hm"}]}]},
+        ):
+            with self.subTest(attrs=attrs):
+                self.assertEqual(normalize_traces([{"attributes": attrs}])[0]["messages"], [{"role": "user", "content": "q"}])
+
+    def test_otel_reasoning_is_kept_beside_the_reply(self) -> None:
+        block = "llm.output_messages.0.message.contents"
+        parts = [{"type": "thinking", "content": "hm"}, {"type": "text", "content": "a"}]
+        for attrs in (
+            {"gen_ai.completion.0.content": json.dumps([{"type": "thinking", "thinking": "hm"}, {"type": "text", "text": "a"}])},
+            {f"{block}.0.message_content.type": "reasoning", f"{block}.0.message_content.text": "hm", f"{block}.1.message_content.text": "a"},
+            {"gen_ai.input.messages": [], "gen_ai.output.messages": [{"role": "assistant", "parts": parts}]},
+        ):
+            with self.subTest(attrs=attrs):
+                expected = [{"role": "assistant", "content": "a", "reasoning_content": "hm"}]
+                self.assertEqual(normalize_traces([{"attributes": attrs}])[0]["messages"], expected)
+
+    def test_otel_spans_with_a_cut_off_call_or_missing_media_are_skipped(self) -> None:
+        """What is left would teach the wrong reply: a result without its call, or an answer about an unseen image."""
+        call = "gen_ai.prompt.1.tool_calls.0"
+        history = {
+            "gen_ai.prompt.0.content": "q",
+            "gen_ai.prompt.1.role": "assistant",
+            f"{call}.id": "c1",
+            f"{call}.name": "f",
+            f"{call}.arguments": '{"city": "Paris"}',
+            "gen_ai.prompt.2.role": "tool",
+            "gen_ai.prompt.2.content": "rain",
+            "gen_ai.prompt.2.tool_call_id": "c1",
+            "gen_ai.completion.0.content": "It rains.",
+        }
+        self.assertEqual(len(normalize_traces([{"attributes": history}])[0]["messages"]), 4)
+        image = [{"type": "image", "source": {"type": "base64", "data": "aGk="}}, {"type": "text", "text": "What is this?"}]
+        blob = [{"role": "user", "parts": [{"type": "blob", "modality": "image", "content": "aGk="}, {"type": "text", "content": "What is this?"}]}]
+        for attrs in (
+            {**history, f"{call}.arguments": '{"city": "Par'},
+            {**history, f"{call}.name": None},
+            {**history, "gen_ai.prompt.0.content": json.dumps(image)},
+            {"gen_ai.input.messages": blob, "gen_ai.output.messages": [{"role": "assistant", "content": "a"}]},
+            # The same in messages with the provider's own fields instead of parts.
+            {"gen_ai.input.messages": [{"role": "user", "content": image}], "gen_ai.output.messages": [{"role": "assistant", "content": "a"}]},
+            {
+                "gen_ai.input.messages": "q",
+                "gen_ai.output.messages": [{"role": "assistant", "content": None, "tool_calls": [{"id": "c1", "function": {"name": "f", "arguments": '{"a":'}}]}],
+            },
+            {"gen_ai.system_instructions": blob[0]["parts"], "gen_ai.input.messages": "q", "gen_ai.output.messages": "a"},
+        ):
+            with self.subTest(attrs=attrs):
+                self.assertEqual(normalize_traces_with_stats([{"attributes": attrs}]), ([], {"otel:incomplete": 1}))
+
+    def test_otel_semconv_messages_in_provider_format(self) -> None:
+        """Some exporters put OpenAI or Anthropic messages in the semantic conventions attributes."""
+        fn = {"name": "f", "arguments": {"a": 1}}
+        call = {"role": "assistant", "content": None, "tool_calls": [{"id": "t1", "type": "function", "function": fn}]}
+        results = [{"role": "tool", "content": "7", "tool_call_id": "t1"}, {"role": "user", "content": "go on"}]
+        anthropic = [
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "f", "input": {"a": 1}}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "7"}, {"type": "text", "text": "go on"}]},
+        ]
+        for history in ([call, *results], anthropic):
+            with self.subTest(history=history):
+                attrs = {"gen_ai.input.messages": json.dumps(history), "gen_ai.output.messages": [{**call, "reasoning_content": "hm"}]}
+                messages = normalize_traces([{"attributes": attrs}])[0]["messages"]
+                self.assertEqual(messages, [call, *results, {**call, "reasoning_content": "hm"}])
+        for content, expected in (
+            (["a", "b"], "a\nb"),
+            ([{"type": "input_text", "text": "a"}, {"type": "text", "text": "b"}, {"text": "c"}], "a\nb\nc"),
+            ({"k": 1}, '{"k": 1}'),
+        ):
+            with self.subTest(content=content):
+                attrs = {"gen_ai.input.messages": [{"role": "user", "content": content}], "gen_ai.output.messages": "a"}
+                self.assertEqual(normalize_traces([{"attributes": attrs}])[0]["messages"][0]["content"], expected)
+        # A refusal block has no text to train on, and an image isn't dropped from its question.
+        attrs = {"gen_ai.input.messages": "q", "gen_ai.output.messages": [{"role": "assistant", "content": [{"type": "refusal", "refusal": "no"}]}]}
+        self.assertEqual(normalize_traces([{"attributes": attrs}])[0]["messages"], [{"role": "user", "content": "q"}])
+        attrs = {"gen_ai.input.messages": [{"role": "user", "content": [{"type": "input_image", "image_url": PNG}]}], "gen_ai.output.messages": "a"}
+        self.assertEqual(normalize_traces_with_stats([{"attributes": attrs}]), ([], {"otel:incomplete": 1}))
+
+    def test_otel_single_message_with_parts(self) -> None:
+        attrs = {
+            "gen_ai.input.messages": {"role": "user", "parts": [{"type": "text", "content": "q"}]},
+            "gen_ai.output.messages": json.dumps({"role": "assistant", "parts": [{"type": "thinking", "thinking": "hm"}, {"type": "text", "content": "a"}]}),
+        }
+        messages = normalize_traces([{"attributes": attrs}])[0]["messages"]
+        self.assertEqual(messages, [{"role": "user", "content": "q"}, {"role": "assistant", "content": "a", "reasoning_content": "hm"}])
+
+    def test_otel_only_the_first_of_several_choices_is_kept(self) -> None:
+        choices = [{"role": "assistant", "parts": [{"type": "text", "content": t}], "finish_reason": "stop"} for t in ("one", "two")]
+        for value in (choices, json.dumps(choices)):
+            attrs = {"gen_ai.input.messages": "q", "gen_ai.output.messages": value}
+            messages = normalize_traces([{"attributes": attrs}])[0]["messages"]
+            self.assertEqual([m["content"] for m in messages], ["q", "one"])
+
+    def test_otel_spans_with_media_the_trainer_cannot_load_are_skipped(self) -> None:
+        """Dataset training takes inline media it can decode, in user and tool messages only."""
+
+        def attrs(role: str, url: str) -> dict[str, str]:
+            blocks = [{"type": "text", "text": "What is this?"}, {"type": "image_url", "image_url": {"url": url}}]
+            return {"gen_ai.prompt.0.role": role, "gen_ai.prompt.0.content": json.dumps(blocks), "gen_ai.completion.0.content": "A cat."}
+
+        def audio(value: object) -> dict[str, object]:
+            content = [{"type": "input_audio", "input_audio": value}]
+            return {"gen_ai.input.messages": [{"role": "user", "content": content}], "gen_ai.output.messages": [{"role": "assistant", "content": "a"}]}
+
+        for row in (attrs("user", PNG), audio({"format": "wav", "data": WAV})):
+            with self.subTest(row=row):
+                records, skipped = normalize_traces_with_stats([{"attributes": row}])
+                self.assertEqual((len(records), skipped), (1, {}))
+        for row in (
+            attrs("user", "https://example.com/cat.png"),
+            attrs("user", ""),
+            attrs("user", "data:image/gif;base64,aGk="),
+            attrs("user", "grad://media/med_0123456789abcdef01234567"),
+            attrs("assistant", PNG),
+            attrs("user", "data:image/png;base64,aGk="),  # not an image
+            audio({"format": "wav", "data": "aGk="}),  # not a WAV file
+            audio("aGk="),
+            audio({"format": "mp3", "data": "aGk="}),
+            audio({"format": "wav", "media_id": "med_0123456789abcdef01234567"}),
+        ):
+            with self.subTest(row=row):
+                self.assertEqual(normalize_traces_with_stats([{"attributes": row}]), ([], {"otel:incomplete": 1}))
+
+    def test_otel_message_text_and_media(self) -> None:
+        # Semantic conventions parts are joined as they are.
+        parts = [{"type": "text", "content": "Hel"}, {"type": "text", "content": "lo"}]
+        rec = normalize_traces([{"attributes": {"gen_ai.input.messages": [{"role": "user", "parts": parts}]}}])[0]
+        self.assertEqual(rec["messages"], [{"role": "user", "content": "Hello"}])
+        # Media the templates support stays in the message, a result of 0 is not empty, and a JSON reply is text.
+        blocks = [{"type": "text", "text": "What is this?"}, {"type": "image_url", "image_url": {"url": PNG}}]
+        reply = '[{"type": "image", "count": 2}]'
+        attrs = {
+            "gen_ai.prompt.0.role": "user",
+            "gen_ai.prompt.0.content": json.dumps(blocks),
+            "gen_ai.prompt.1.role": "tool",
+            "gen_ai.prompt.1.content": 0,
+            "gen_ai.completion.0.content": reply,
+        }
+        self.assertEqual([m["content"] for m in normalize_traces([{"attributes": attrs}])[0]["messages"]], [blocks, "0", reply])
+
+    def test_otel_tool_results_follow_their_calls(self) -> None:
+        """Pydantic AI writes a built-in tool's call and result as parts of one assistant message."""
+        parts = [
+            {"type": "tool_call", "id": "b1", "name": "f", "arguments": {}},
+            {"type": "tool_call_response", "id": "b1", "result": "r"},
+            {"type": "text", "content": "Answer"},
+        ]
+        attrs = {"gen_ai.input.messages": "q", "gen_ai.output.messages": [{"role": "assistant", "parts": parts}]}
+        messages = normalize_traces([{"attributes": attrs}])[0]["messages"]
+        self.assertEqual([m["role"] for m in messages], ["user", "assistant", "tool", "assistant"])
+        self.assertEqual((messages[1]["tool_calls"][0]["id"], messages[2]["tool_call_id"], messages[3]["content"]), ("b1", "b1", "Answer"))
+
+    def test_otel_uncaptured_replies_are_not_trained(self) -> None:
+        attrs = {
+            "gen_ai.prompt.0.content": "q",
+            "gen_ai.prompt.1.role": "assistant",
+            "gen_ai.prompt.2.content": "go on",
+            "gen_ai.completion.0.role": "assistant",
+            "gen_ai.completion.0.finish_reason": "stop",
+        }
+        self.assertEqual(
+            normalize_traces([{"attributes": attrs}])[0]["messages"],
+            [{"role": "user", "content": "q"}, {"role": "assistant", "content": "", "train": False}, {"role": "user", "content": "go on"}],
+        )
+
+    def test_otel_cut_off_copy_of_a_call_gives_way_to_the_complete_one(self) -> None:
+        def call(block: dict[str, object], attr: dict[str, object]) -> list[tuple[str, object]]:
+            reply = {"role": "assistant", "content": json.dumps([{"type": "tool_use", **block}]), "tool_calls": [attr]}
+            attrs = {"gen_ai.prompt": [{"role": "user", "content": "q"}], "gen_ai.completion": [reply]}
+            calls = normalize_traces([{"attributes": attrs}])[0]["messages"][-1]["tool_calls"]
+            return [(c["function"]["name"], c["function"]["arguments"]) for c in calls]
+
+        openai = {"id": "t1", "type": "function", "function": {"name": "f", "arguments": '{"a": 1}'}}
+        self.assertEqual(call({"id": "t1", "input": '{"a":'}, openai), [("f", '{"a": 1}')])
+        self.assertEqual(call({"name": "f", "input": {"a": 1}}, {"function": {"name": "f", "arguments": '{"a":'}}), [("f", {"a": 1})])
+
+    def test_otel_call_takes_its_id_from_the_other_copy(self) -> None:
+        attrs = {
+            "gen_ai.prompt.0.content": "q",
+            "gen_ai.completion.0.content": json.dumps([{"type": "tool_use", "name": "f", "input": {"a": 1}}]),
+            "gen_ai.completion.0.tool_calls.0.id": "t1",
+            "gen_ai.completion.0.tool_calls.0.name": "f",
+            "gen_ai.completion.0.tool_calls.0.arguments": '{"a": 1}',
+        }
+        calls = normalize_traces([{"attributes": attrs}])[0]["messages"][-1]["tool_calls"]
+        self.assertEqual([c["id"] for c in calls], ["t1"])
+
+    def test_otel_object_tool_result(self) -> None:
+        prompt = [{"role": "tool", "tool_call_id": "t1", "content": {"temperature": 7}}]
+        attrs = {"gen_ai.prompt": prompt, "gen_ai.completion.0.content": "a"}
+        self.assertEqual(normalize_traces([{"attributes": attrs}])[0]["messages"][0]["content"], '{"temperature": 7}')
+
+    def test_openinference_audio_is_skipped(self) -> None:
+        contents = [
+            {"message_content": {"type": "text", "text": "What was said?"}},
+            {"message_content": {"type": "audio", "audio": {"audio": {"url": "https://example.com/a.wav"}}}},
+        ]
+        attrs = {
+            "llm.input_messages": [{"message": {"role": "user", "contents": contents}}],
+            "llm.output_messages": [{"message": {"role": "assistant", "content": "hi"}}],
+        }
+        self.assertEqual(normalize_traces_with_stats([{"attributes": attrs}]), ([], {"otel:incomplete": 1}))
+        # Nor is it lost when the exporter also writes the text as plain content, which is kept once.
+        attrs["llm.input_messages"] = [{"message": {"role": "user", "content": "What was said?", "contents": contents}}]
+        self.assertEqual(normalize_traces_with_stats([{"attributes": attrs}]), ([], {"otel:incomplete": 1}))
+        attrs["llm.input_messages"] = [{"message": {"role": "user", "content": "What was said?", "contents": contents[:1]}}]
+        self.assertEqual(normalize_traces([{"attributes": attrs}])[0]["messages"][0]["content"], "What was said?")
+
+    def test_otel_tool_result_media(self) -> None:
+        def row(result: list[dict[str, object]], semconv: bool) -> dict[str, object]:
+            if semconv:
+                parts = [{"type": "tool_call_response", "id": "t1", "response": result}]
+                return {"gen_ai.input.messages": [{"role": "tool", "parts": parts}], "gen_ai.output.messages": [{"role": "assistant", "content": "a"}]}
+            blocks = [{"type": "tool_result", "tool_use_id": "t1", "content": result}]
+            return {"gen_ai.prompt.0.content": json.dumps(blocks), "gen_ai.completion.0.content": "a"}
+
+        image = [{"type": "image_url", "image_url": {"url": PNG}}]
+        for semconv in (False, True):
+            with self.subTest(semconv=semconv):
+                self.assertEqual(normalize_traces([{"attributes": row(image, semconv)}])[0]["messages"][0]["content"], image)
+                unsupported = row([{"type": "image", "source": {"type": "base64", "data": "aGk="}}], semconv)
+                self.assertEqual(normalize_traces_with_stats([{"attributes": unsupported}]), ([], {"otel:incomplete": 1}))
+
+    def test_otel_undecoded_content_lists(self) -> None:
+        prompt = [{"role": "user", "content": [{"type": "text", "content": "hello"}]}]
+        attrs = {"gen_ai.prompt": prompt, "gen_ai.completion": [{"role": "assistant", "content": []}]}
+        self.assertEqual(normalize_traces([{"attributes": attrs}])[0]["messages"], [{"role": "user", "content": "hello"}])
+
+    def test_otel_missing_final_reply_does_not_promote_an_earlier_answer(self) -> None:
+        attrs = {
+            "gen_ai.prompt.0.content": "q",
+            "gen_ai.prompt.1.role": "assistant",
+            "gen_ai.prompt.1.content": "earlier",
+            "gen_ai.prompt.2.content": "go on",
+            "gen_ai.completion.0.role": "assistant",
+        }
+        messages = normalize_traces([{"attributes": attrs}])[0]["messages"]
+        self.assertEqual(messages[1], {"role": "assistant", "content": "earlier"})
+        self.assertEqual(messages[-1], {"role": "assistant", "content": "", "train": False})
+
+    def test_otlp_single_message_object(self) -> None:
+        turns = {"gen_ai.input.messages": {"role": "user", "content": "q"}, "gen_ai.output.messages": {"role": "assistant", "content": "a"}}
+        attrs = [{"key": k, "value": _otlp(v)} for k, v in turns.items()]
+        self.assertEqual(normalize_traces([{"attributes": attrs}])[0]["messages"], list(turns.values()))
+
+    def test_otel_tool_definitions(self) -> None:
+        schema = {"type": "object", "properties": {}}
+
+        def tools(attributes: object) -> object:
+            chat = {"gen_ai.prompt.0.role": "user", "gen_ai.prompt.0.content": "q"}
+            return normalize_traces([{"attributes": {**chat, **attributes}}])[0].get("tools")  # type: ignore[dict-item]
+
+        def function(**fields: object) -> list:
+            return [{"type": "function", "function": {"name": "f", **fields}}]
+
+        cases = (
+            ({"name": "f", "parameters": f"\n {json.dumps(schema)}"}, function(parameters=schema)),
+            ({"name": "f", "parameters": '{"type": "obj'}, function()),  # cut off by the exporter
+            ({"type": "function", "function": {"name": "f", "parameters": json.dumps(schema), "strict": True}}, function(parameters=schema, strict=True)),
+            ({"type": "function", "function": {"name": "f", "response": {"type": "string"}}}, function(response={"type": "string"})),
+            ({"type": "function", "function": {"name": "f", "response": '{"type": "string"}'}}, function(response={"type": "string"})),
+            ({"type": "function", "name": "f", "parameters": schema, "strict": True}, function(parameters=schema, strict=True)),
+            ({"name": "f", "parameters": None, "input_schema": schema}, function(parameters=schema)),
+            ({"type": "custom", "name": "f", "input_schema": schema}, function(parameters=schema)),  # Anthropic
+            ({"type": "custom", "name": "f", "format": {"type": "text"}}, None),  # OpenAI free-form input
+        )
+        for definition, expected in cases:
+            with self.subTest(definition=definition):
+                self.assertEqual(tools({"gen_ai.tool.definitions": [definition]}), expected)
+        # An OpenInference tool with no schema, or one that was cut off, doesn't hide OpenLLMetry's definitions.
+        openllmetry = {"llm.request.functions.0.name": "f", "llm.request.functions.0.input_schema": json.dumps(schema)}
+        for tool in ({"llm.tools.0.tool.name": "f"}, {"llm.tools.0.tool.json_schema": '{"type": "function", "fu'}):
+            self.assertEqual(tools({**tool, **openllmetry}), function(parameters=schema))
+
+    def test_otel_system_instruction_shapes(self) -> None:
+        part = {"type": "text", "content": "Be brief."}
+        anthropic = json.dumps([{"type": "text", "text": "Be brief.", "cache_control": {"type": "ephemeral"}}])
+        for value in ("Be brief.", ["Be brief."], anthropic, part, [part], json.dumps(part), json.dumps([part])):
+            with self.subTest(value=value):
+                attrs = {"gen_ai.system_instructions": value, "gen_ai.input.messages": "q"}
+                self.assertEqual(normalize_traces([{"attributes": attrs}])[0]["messages"][0], {"role": "system", "content": "Be brief."})
+        for value, expected in (  # a prompt that is itself JSON
+            ('{"persona": "x"}', '{"persona": "x"}'),
+            ({"persona": "x"}, '{"persona": "x"}'),
+            ("[1, 2]", "[1, 2]"),
+            ([{"rule": "x"}], '[{"rule": "x"}]'),
+            ([{"type": "input_text", "text": "Be brief."}], "Be brief."),  # OpenAI's Responses API
+        ):
+            with self.subTest(value=value):
+                attrs = {"gen_ai.system_instructions": value, "gen_ai.input.messages": "q"}
+                self.assertEqual(normalize_traces([{"attributes": attrs}])[0]["messages"][0], {"role": "system", "content": expected})
+
+    def test_otlp_malformed_kvlist_entries_are_skipped(self) -> None:
+        values = [None, {"value": {"stringValue": "x"}}, {"key": "role", "value": {"stringValue": "user"}}, {"key": "content", "value": {"stringValue": "q"}}]
+        attrs = [{"key": "gen_ai.input.messages", "value": {"arrayValue": {"values": [{"kvlistValue": {"values": values}}]}}}]
+        self.assertEqual(normalize_traces([{"attributes": attrs}])[0]["messages"], [{"role": "user", "content": "q"}])
 
     def test_tool_calls_and_anthropic_blocks_are_kept(self) -> None:
         call = [{"id": "c", "type": "function", "function": {"name": "f", "arguments": "{}"}}]
