@@ -504,9 +504,59 @@ class ConnectorEdgeCaseTests(unittest.TestCase):
             {**history, f"{call}.name": None},
             {**history, "gen_ai.prompt.0.content": json.dumps(image)},
             {"gen_ai.input.messages": blob, "gen_ai.output.messages": [{"role": "assistant", "content": "a"}]},
+            # The same in messages with the provider's own fields instead of parts.
+            {"gen_ai.input.messages": [{"role": "user", "content": image}], "gen_ai.output.messages": [{"role": "assistant", "content": "a"}]},
+            {
+                "gen_ai.input.messages": "q",
+                "gen_ai.output.messages": [{"role": "assistant", "content": None, "tool_calls": [{"id": "c1", "function": {"name": "f", "arguments": '{"a":'}}]}],
+            },
+            {"gen_ai.system_instructions": blob[0]["parts"], "gen_ai.input.messages": "q", "gen_ai.output.messages": "a"},
         ):
             with self.subTest(attrs=attrs):
                 self.assertEqual(normalize_traces_with_stats([{"attributes": attrs}]), ([], {"otel:incomplete": 1}))
+
+    def test_otel_semconv_messages_in_provider_format(self) -> None:
+        """Some exporters put OpenAI or Anthropic messages in the semantic conventions attributes."""
+        fn = {"name": "f", "arguments": {"a": 1}}
+        call = {"role": "assistant", "content": None, "tool_calls": [{"id": "t1", "type": "function", "function": fn}]}
+        results = [{"role": "tool", "content": "7", "tool_call_id": "t1"}, {"role": "user", "content": "go on"}]
+        anthropic = [
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "f", "input": {"a": 1}}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "7"}, {"type": "text", "text": "go on"}]},
+        ]
+        for history in ([call, *results], anthropic):
+            with self.subTest(history=history):
+                attrs = {"gen_ai.input.messages": json.dumps(history), "gen_ai.output.messages": [{**call, "reasoning_content": "hm"}]}
+                messages = normalize_traces([{"attributes": attrs}])[0]["messages"]
+                self.assertEqual(messages, [call, *results, {**call, "reasoning_content": "hm"}])
+        for content, expected in (
+            (["a", "b"], "a\nb"),
+            ([{"type": "input_text", "text": "a"}, {"type": "text", "text": "b"}, {"text": "c"}], "a\nb\nc"),
+            ({"k": 1}, '{"k": 1}'),
+        ):
+            with self.subTest(content=content):
+                attrs = {"gen_ai.input.messages": [{"role": "user", "content": content}], "gen_ai.output.messages": "a"}
+                self.assertEqual(normalize_traces([{"attributes": attrs}])[0]["messages"][0]["content"], expected)
+        # A refusal block has no text to train on, and an image isn't dropped from its question.
+        attrs = {"gen_ai.input.messages": "q", "gen_ai.output.messages": [{"role": "assistant", "content": [{"type": "refusal", "refusal": "no"}]}]}
+        self.assertEqual(normalize_traces([{"attributes": attrs}])[0]["messages"], [{"role": "user", "content": "q"}])
+        attrs = {"gen_ai.input.messages": [{"role": "user", "content": [{"type": "input_image", "image_url": PNG}]}], "gen_ai.output.messages": "a"}
+        self.assertEqual(normalize_traces_with_stats([{"attributes": attrs}]), ([], {"otel:incomplete": 1}))
+
+    def test_otel_single_message_with_parts(self) -> None:
+        attrs = {
+            "gen_ai.input.messages": {"role": "user", "parts": [{"type": "text", "content": "q"}]},
+            "gen_ai.output.messages": json.dumps({"role": "assistant", "parts": [{"type": "thinking", "thinking": "hm"}, {"type": "text", "content": "a"}]}),
+        }
+        messages = normalize_traces([{"attributes": attrs}])[0]["messages"]
+        self.assertEqual(messages, [{"role": "user", "content": "q"}, {"role": "assistant", "content": "a", "reasoning_content": "hm"}])
+
+    def test_otel_only_the_first_of_several_choices_is_kept(self) -> None:
+        choices = [{"role": "assistant", "parts": [{"type": "text", "content": t}], "finish_reason": "stop"} for t in ("one", "two")]
+        for value in (choices, json.dumps(choices)):
+            attrs = {"gen_ai.input.messages": "q", "gen_ai.output.messages": value}
+            messages = normalize_traces([{"attributes": attrs}])[0]["messages"]
+            self.assertEqual([m["content"] for m in messages], ["q", "one"])
 
     def test_otel_spans_with_media_the_trainer_cannot_load_are_skipped(self) -> None:
         """Dataset training takes inline media it can decode, in user and tool messages only."""
@@ -617,6 +667,11 @@ class ConnectorEdgeCaseTests(unittest.TestCase):
             "llm.output_messages": [{"message": {"role": "assistant", "content": "hi"}}],
         }
         self.assertEqual(normalize_traces_with_stats([{"attributes": attrs}]), ([], {"otel:incomplete": 1}))
+        # Nor is it lost when the exporter also writes the text as plain content, which is kept once.
+        attrs["llm.input_messages"] = [{"message": {"role": "user", "content": "What was said?", "contents": contents}}]
+        self.assertEqual(normalize_traces_with_stats([{"attributes": attrs}]), ([], {"otel:incomplete": 1}))
+        attrs["llm.input_messages"] = [{"message": {"role": "user", "content": "What was said?", "contents": contents[:1]}}]
+        self.assertEqual(normalize_traces([{"attributes": attrs}])[0]["messages"][0]["content"], "What was said?")
 
     def test_otel_tool_result_media(self) -> None:
         def row(result: list[dict[str, object]], semconv: bool) -> dict[str, object]:
@@ -691,9 +746,16 @@ class ConnectorEdgeCaseTests(unittest.TestCase):
             with self.subTest(value=value):
                 attrs = {"gen_ai.system_instructions": value, "gen_ai.input.messages": "q"}
                 self.assertEqual(normalize_traces([{"attributes": attrs}])[0]["messages"][0], {"role": "system", "content": "Be brief."})
-        for value in ('{"persona": "x"}', {"persona": "x"}):  # a prompt that is itself JSON
-            attrs = {"gen_ai.system_instructions": value, "gen_ai.input.messages": "q"}
-            self.assertEqual(normalize_traces([{"attributes": attrs}])[0]["messages"][0]["content"], '{"persona": "x"}')
+        for value, expected in (  # a prompt that is itself JSON
+            ('{"persona": "x"}', '{"persona": "x"}'),
+            ({"persona": "x"}, '{"persona": "x"}'),
+            ("[1, 2]", "[1, 2]"),
+            ([{"rule": "x"}], '[{"rule": "x"}]'),
+            ([{"type": "input_text", "text": "Be brief."}], "Be brief."),  # OpenAI's Responses API
+        ):
+            with self.subTest(value=value):
+                attrs = {"gen_ai.system_instructions": value, "gen_ai.input.messages": "q"}
+                self.assertEqual(normalize_traces([{"attributes": attrs}])[0]["messages"][0], {"role": "system", "content": expected})
 
     def test_otlp_malformed_kvlist_entries_are_skipped(self) -> None:
         values = [None, {"value": {"stringValue": "x"}}, {"key": "role", "value": {"stringValue": "user"}}, {"key": "content", "value": {"stringValue": "q"}}]
