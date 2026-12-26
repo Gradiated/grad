@@ -1895,7 +1895,11 @@ class Evals(_Resource):
         return posted
 
     def wait(self, eval_id: str, *, timeout: float | None = None, rubric: Any = None, raise_on_failure: bool = True, poll_interval: float = 0.5) -> Eval:
-        """Block until the eval completes, scoring local Python scorers when it awaits them."""
+        """Block until the eval completes, scoring local Python scorers when it awaits them.
+
+        Raises :class:`grad.EvalFailedError` for ``failed`` and ``cancelled`` evals (unless
+        ``raise_on_failure=False``) and :class:`grad.WaitTimeoutError` after ``timeout`` seconds.
+        """
         deadline = self._deadline(timeout)
         backoff = h.Backoff(poll_interval)
         while True:
@@ -1909,8 +1913,13 @@ class Evals(_Resource):
                         backoff.reset(poll_interval)
                         continue
                 elif ev.status in TERMINAL_EVAL_STATUSES:
-                    if ev.status == "failed" and raise_on_failure:
-                        raise EvalFailedError(f"Eval {ev.id} ({ev.name}) failed: {ev.error or 'no error reported'}", resource=ev, error=ev.error)
+                    if ev.status != "completed" and raise_on_failure:
+                        raise EvalFailedError(
+                            f"Eval {ev.id} ({ev.name}) ended {ev.status}: {ev.error or 'no error reported'}",
+                            resource=ev,
+                            error=ev.error,
+                            code=f"eval_{ev.status}",
+                        )
                     ev._local_rubric = rubric
                     return ev
             if self._expired(deadline):

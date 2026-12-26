@@ -202,7 +202,7 @@ class ArtifactImportFailedError(JobFailedError):
 
 
 class EvalFailedError(JobFailedError):
-    """An evaluation failed. ``eval`` is the final :class:`grad.Eval`."""
+    """An evaluation ended ``failed`` or ``cancelled`` (code ``eval_<status>``). ``eval`` is the final :class:`grad.Eval`."""
 
     @property
     def eval(self) -> Any:
