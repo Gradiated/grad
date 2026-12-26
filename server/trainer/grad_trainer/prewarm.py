@@ -242,14 +242,12 @@ def _exclusive(path: Path) -> Any:
 
 def _child_path() -> list[str]:
     """Where the child finds what ``-I`` hides from it, all of it configured, none of it guessed:
-    the worker's PYTHONPATH and user site-packages (when the worker uses them), then the
-    directories the worker imports torch, triton, fla and transformers from. Never the worker's
+    the directories the worker imports torch, triton, fla and transformers from, then its
+    PYTHONPATH and user site-packages (when the worker uses them). Never the worker's
     script directory or current directory, unless one of those packages lives there."""
+    # The kernel packages' own directories first: they are where the worker's imports resolved,
+    # so the child gets the same builds whatever order the configured paths come in.
     paths: list[str] = []
-    if not sys.flags.ignore_environment:
-        paths += [os.path.abspath(p) for p in os.environ.get("PYTHONPATH", "").split(os.pathsep) if p]
-    if site.ENABLE_USER_SITE:
-        paths.append(site.getusersitepackages())
     for name in _MODULES:
         try:
             spec = importlib.util.find_spec(name)
@@ -258,6 +256,10 @@ def _child_path() -> list[str]:
         locations = list(spec.submodule_search_locations or []) if spec is not None else []
         if locations:
             paths.append(os.path.dirname(os.path.abspath(locations[0])))
+    if not sys.flags.ignore_environment:
+        paths += [os.path.abspath(p) for p in os.environ.get("PYTHONPATH", "").split(os.pathsep) if p]
+    if site.ENABLE_USER_SITE:
+        paths.append(site.getusersitepackages())
     return list(dict.fromkeys(p for p in paths if isinstance(p, str) and p))
 
 
