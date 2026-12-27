@@ -787,33 +787,34 @@ def _check_calls(messages: list[dict[str, Any]], attrs: dict[str, Any]) -> None:
 
 
 def _join_tool_results(history: list[dict[str, Any]], reply: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Join overlapping batches of parallel results once per call, preserving first-seen order."""
-    start = len(history) - 1
+    """Match results to their preceding assistant calls before joining exporters."""
+    start = len(history)
     while start and history[start - 1]["role"] == "tool":
         start -= 1
     end = next(i for i, msg in enumerate(reply) if msg["role"] != "tool")
-    results = history[start:] + reply[:end]
-    if any(not m.get("tool_call_id") for m in results):
-        if history[-end:] != reply[:end]:
-            raise IncompleteSpan("ambiguous overlapping tool results")
-        return history + reply[end:]
+    if not start or history[start - 1]["role"] != "assistant":
+        raise IncompleteSpan("tool results without a preceding assistant turn")
+    calls = history[start - 1].get("tool_calls", [])
+    names = {call.get("id"): call["function"]["name"] for call in calls}
+    if not calls or (len(calls) > 1 and None in names):
+        raise IncompleteSpan("cannot identify the tool calls for overlapping results")
 
-    calls = history[start - 1].get("tool_calls", []) if start else []
-    names = {call["id"]: call["function"]["name"] for call in calls if call.get("id")}
     merged = {}
-    for result in results:
-        cid = result["tool_call_id"]
+    for result in history[start:] + reply[:end]:
+        cid = result.get("tool_call_id")
+        if cid not in names:
+            raise IncompleteSpan("unmatched tool result")
         old = merged.setdefault(cid, result.copy())
         if old["content"] != result["content"]:
             raise IncompleteSpan("conflicting tool results")
         if result.get("name"):
-            expected = names.get(cid) or old.get("name")
-            if expected and result["name"] != expected:
+            if result["name"] != names[cid]:
                 raise IncompleteSpan("conflicting tool result names")
             old["name"] = result["name"]
-    if calls and len(names) == len(calls) and names.keys() != merged.keys():
+    if names.keys() != merged.keys():
         raise IncompleteSpan("tool results do not match the captured calls")
-    return history[:start] + list(merged.values()) + reply[end:]
+    # Templates that omit result IDs rely on the order of the calls.
+    return history[:start] + [merged[cid] for cid in names] + reply[end:]
 
 
 def _span_history(attrs: dict[str, Any]) -> list[dict[str, Any]]:
@@ -853,7 +854,7 @@ def _span_history(attrs: dict[str, Any]) -> list[dict[str, Any]]:
     # from this span, checking the media budget for the assembled history.
     if history and reply:
         # The second source may repeat the tool results before its answer.
-        if history[-1]["role"] == reply[0]["role"] == "tool":
+        if history[-1]["role"] == "tool" or reply[0]["role"] == "tool":
             messages = _join_tool_results(history, reply)
         else:
             messages = history + reply
@@ -983,26 +984,25 @@ def otel_tools(attrs: dict[str, Any], messages: list[dict[str, Any]]) -> list[di
                 malformed = True
                 continue
             schema = fn.get("parameters") if fn.get("parameters") is not None else fn.get("input_schema")
-            if name in tools and name not in missing:
-                # A complete fallback list need not introduce a new tool.
-                if all(value is None or _json_object(value) is not None for value in (schema, fn.get("response"))):
-                    recovered = True
-                continue
             fields = tools.setdefault(name, {"type": "function", "function": {"name": name}})["function"]
             for field in ("description", "strict"):
                 if fn.get(field) is not None:
                     fields.setdefault(field, fn[field])
+            valid_copy = True
             for key, raw_schema in (("parameters", schema), ("response", fn.get("response"))):
-                if raw_schema is not None and key not in fields:
-                    parsed = _json_object(raw_schema)
-                    if parsed is None:
+                if raw_schema is None:
+                    continue
+                parsed = _json_object(raw_schema)
+                if parsed is None:
+                    valid_copy = False
+                    if key not in fields:
                         missing.setdefault(name, set()).add(key)
-                    else:
-                        fields[key] = parsed
+                else:
+                    fields.setdefault(key, parsed)
             if name in missing and not missing[name].issubset(fields):
                 continue
             missing.pop(name, None)
-            recovered = True
+            recovered |= valid_copy
         # A truncated entry may not even have a readable name. In recovery
         # mode, keep looking until every captured function is accounted for.
         if recovered and not missing and not malformed and (not incomplete or called.issubset(tools)):

@@ -1207,6 +1207,29 @@ class ConnectorEdgeCaseTests(unittest.TestCase):
         tools = normalize_traces([{"attributes": attrs}])[0]["tools"]
         self.assertEqual([t["function"] for t in tools], [lookup, other])
 
+        # A damaged duplicate can be ignored only when we already have that field.
+        attrs["gen_ai.tool.definitions"][0] = {"name": "lookup"}
+        self.assertEqual(normalize_traces_with_stats([{"attributes": attrs}]), ([], {"otel:incomplete": 1}))
+        attrs["llm.request.functions.0.name"] = "lookup"
+        attrs["llm.request.functions.0.parameters"] = lookup["parameters"]
+        tools = normalize_traces([{"attributes": attrs}])[0]["tools"]
+        self.assertEqual([t["function"] for t in tools], [lookup, other])
+
+    def test_otel_join_requires_matching_assistant_calls(self) -> None:
+        call = {"name": "lookup", "arguments": {}}
+        b = {"role": "tool", "tool_call_id": "b", "content": "rain"}
+        c = {"role": "tool", "tool_call_id": "c", "content": "sun"}
+        answer = {"role": "assistant", "content": "summary"}
+        question = {"role": "user", "content": "q"}
+        for history in (
+            [question],
+            [question, {"role": "assistant", "tool_calls": [{**call, "id": "a"}, call]}],
+            [{**question, "tool_calls": [{**call, "id": "b"}, {**call, "id": "c"}]}],
+        ):
+            with self.subTest(history=history):
+                attrs = {"gen_ai.prompt": history, "gen_ai.completion": [b], "gen_ai.output.messages": [c, answer]}
+                self.assertEqual(normalize_traces_with_stats([{"attributes": attrs}]), ([], {"otel:incomplete": 1}))
+
     def test_otel_parallel_tool_results_across_exporters(self) -> None:
         calls = [{"id": cid, "name": "lookup", "arguments": {"q": cid}} for cid in ("a", "b")]
         a = {"role": "tool", "tool_call_id": "a", "content": "rain"}
@@ -1218,6 +1241,9 @@ class ConnectorEdgeCaseTests(unittest.TestCase):
                 attrs["gen_ai.output.messages"] = [*results, answer]
                 messages = normalize_traces([{"attributes": attrs}])[0]["messages"]
                 self.assertEqual([m["content"] for m in messages[1:]], ["rain", "sun", "summary"])
+        attrs["gen_ai.output.messages"] = [a, b, answer]
+        messages = normalize_traces([{"attributes": {**attrs, "gen_ai.completion": [b]}}])[0]["messages"]
+        self.assertEqual([m["content"] for m in messages[1:]], ["rain", "sun", "summary"])
         for bad in ([a], [{**a, "content": "snow"}, b], [{**a, "name": "wrong"}, b], [{**b, "tool_call_id": "unknown"}]):
             attrs["gen_ai.output.messages"] = [*bad, answer]
             self.assertEqual(normalize_traces_with_stats([{"attributes": attrs}]), ([], {"otel:incomplete": 1}))
