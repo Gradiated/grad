@@ -708,6 +708,7 @@ async fn plan(
     if worker.is_some() {
         plan.estimated_cost_usd = 0.0;
         plan.price_per_million_tokens = 0.0;
+        plan.cost_breakdown = Default::default();
     }
     spinner.finish();
     print_plan(out, ctx.global.plain, &req, &plan, from_flag);

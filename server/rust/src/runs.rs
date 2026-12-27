@@ -308,6 +308,8 @@ pub(super) async fn resolve(
     if private {
         plan["price_per_million_tokens"] = Value::from(0.0);
         plan["estimated_cost_usd"] = Value::from(0.0);
+        plan["cost_breakdown"] =
+            serde_json::json!({"train_usd":0.0,"teacher_usd":0.0,"eval_usd":0.0});
     } else if !replay {
         state.billing.prices().await?.training(&mut plan, budget)?;
         if let Some(labels) = &labels {

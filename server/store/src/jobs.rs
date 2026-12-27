@@ -25,11 +25,11 @@ pub struct Claim {
 }
 
 impl Claim {
-    async fn lock(&self, tx: &Transaction<'_>) -> Result<(), StoreError> {
-        tx.query_opt("SELECT id FROM grad_jobs WHERE id=$1 AND workspace_id=$2 AND worker_id=$3 AND attempt=$4
+    async fn lock(&self, tx: &Transaction<'_>) -> Result<Option<String>, StoreError> {
+        let row = tx.query_opt("SELECT payload->>'owner' FROM grad_jobs WHERE id=$1 AND workspace_id=$2 AND worker_id=$3 AND attempt=$4
             AND status='running' AND lease_expires_at>now() FOR UPDATE",
             &[&self.id,&self.workspace_id,&self.worker_id,&self.attempt]).await?.ok_or(StoreError::Conflict)?;
-        Ok(())
+        Ok(row.try_get(0)?)
     }
 }
 
@@ -597,7 +597,7 @@ impl Store {
         key: &str,
         bytes: u64,
     ) -> Result<(), StoreError> {
-        let payload = crate::device::result_payload(
+        let mut payload = crate::device::result_payload(
             &claim.id,
             text(&claim.config, "name")?,
             text(&claim.config, "model")?,
@@ -607,7 +607,10 @@ impl Store {
         );
         let mut client = self.db().await?;
         let tx = client.transaction().await?;
-        claim.lock(&tx).await?;
+        let owner = claim.lock(&tx).await?.ok_or(StoreError::Conflict)?;
+        // Managed importers validate the bytes, but the queue slot
+        // belongs to the submitting owner, just like the original job.
+        payload["private_owner"] = json!(owner);
         // This is the validation phase of an already admitted job. A
         // queued successor must never block completion of its predecessor.
         self.insert_import(&tx, &claim.workspace_id, &payload, None)

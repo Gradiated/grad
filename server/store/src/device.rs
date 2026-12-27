@@ -218,8 +218,16 @@ impl Store {
         let row=tx.query_opt("INSERT INTO grad_artifacts (workspace_id,id,kind,run_id,attempt,step,base_model,recipe_kind,storage_key,sha256,size_bytes,manifest,created_at,expires_at)
             VALUES($1,$2,'checkpoint',$3,1,$4,$5,'sft',$6,$7,$8,'{}',now(),now()+make_interval(days=>$9))
             ON CONFLICT(run_id,attempt,step) WHERE kind='checkpoint' DO UPDATE SET step=excluded.step
-              WHERE grad_artifacts.sha256=excluded.sha256 RETURNING id",
-            &[&ws,&crate::new_id("ckpt"),&run,&step,&model,&key,&sha,&(size as i64),&ttl.clamp(1,365)]).await?.ok_or(StoreError::CheckpointExists)?;
+              RETURNING id,sha256,expired_at IS NOT NULL OR coalesce(expires_at<=now(),false)",
+            &[&ws,&crate::new_id("ckpt"),&run,&step,&model,&key,&sha,&(size as i64),&ttl.clamp(1,365)]).await?.ok_or(StoreError::Conflict)?;
+        // Only a live checkpoint can acknowledge a duplicate step. An
+        // expired row must never tell the CLI to discard recovery bytes.
+        if row.try_get::<_, bool>(2)? {
+            return Err(StoreError::Conflict);
+        }
+        if row.try_get::<_, &str>(1)? != sha {
+            return Err(StoreError::CheckpointExists);
+        }
         let id: &str = row.try_get(0)?;
         if state.try_get::<_, &str>(0)? == "running" {
             crate::checkpoints::trim(&tx, run).await?;

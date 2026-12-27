@@ -1218,13 +1218,19 @@ class TrainerWorker:
         jobs_run = 0
         drain = os.environ.get("GRAD_DRAIN_PATH")
         generation = os.environ.pop("GRAD_WORKER_START_ID", None)
-        if drain and generation:
-            Path(drain).with_name("ready").write_text(generation)
         while not self._shutdown.is_set():
             if drain and Path(drain).exists():
                 _log("Drained private machine.")
                 return 0
             try:
+                if drain and generation:
+                    # Authenticate even when inference owns the device. An
+                    # empty poll cannot lease work or advertise capacity.
+                    self.client.post_json(
+                        "/v1/trainer-jobs/claim", {"worker_id": self.worker_id, "kinds": []}, attempts=1
+                    )
+                    Path(drain).with_name("ready").write_text(generation)
+                    generation = None
                 result = self._poll()
             except WorkerAuthError as exc:
                 if drain:

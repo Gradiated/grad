@@ -346,6 +346,8 @@ grad worker list
 
 Choosing a registered machine authorizes saving the input file to the workspace. Check the destination and file size with `--plan`. A worker needs outbound HTTPS access to the API, signed storage URLs, and the sources of any uncached dependencies and base weights. No inbound port or connection between the two machines is required. Loopback HTTP is supported for development. The worker polls with a separate revocable training credential. Run it under a dedicated OS account on a machine you trust with the training data.
 
+With `--detach`, the CLI waits for the worker to authenticate. Interrupting the wait leaves the worker running. Omit `--detach` to tie the worker to the foreground command.
+
 A private worker reserves this user's local runtime before claiming work. A conflicting Grad training, calibration or inference session keeps the assignment queued. Other users, containers and applications can still use the same GPU. Dedicate the GPU to your worker where possible.
 
 Run `grad worker drain lab-gpu` on the worker machine to stop after the current job. Restart with the original start command. Run `grad worker revoke lab-gpu` from either machine to invalidate its credential and cancel unfinished jobs. Revocation cannot erase downloaded data on that machine. Signing out of the submitting CLI leaves the worker registered.
@@ -492,7 +494,7 @@ grad train --local --dataset demo.jsonl --recipe sft --name demo --model test/ti
 grad train --local --dataset demo.jsonl --recipe sft --name demo --model test/tiny-qwen3 --export peft_dir
 ```
 
-Signed-in local text SFT also saves recovery checkpoints when your account has artifact upload access. While offline, Grad keeps up to three pending recovery steps per run. Leave space for those snapshots and the next save. Use `grad runs sync` to finish transfers. On another machine signed into the same account, run `grad runs checkpoints RUN_ID`, then `grad checkpoints restore CHECKPOINT_ID --output ./resume`. Repeat the original local training command with `--resume ./resume`, the same input records, settings and engine. This starts a new run. Only the original account can restore the optimizer state. Other members can use the validated final model.
+Signed-in local text SFT also saves recovery checkpoints when your account has artifact upload access. If you signed in before checkpoint backup was added, run `grad login` once to refresh permissions. While offline, Grad keeps up to three pending recovery steps per run. Leave space for those snapshots and the next save. Use `grad runs sync` to finish transfers. On another machine signed into the same account, run `grad runs checkpoints RUN_ID`, then `grad checkpoints restore CHECKPOINT_ID --output ./resume`. Repeat the original local training command with `--resume ./resume`, the same input records, settings and engine. This starts a new run. Only the original account can restore the optimizer state. Other members can use the validated final model.
 
 Pass a JSONL file of Grad records or `hf://owner/dataset@revision` for the default configuration's train split. Records must fit in memory. Server-side labeling, checkpoint eval jobs and Cloud budgets require a queued run. The plan reports Cloud estimates for comparison. Direct training incurs no Grad charges.
 

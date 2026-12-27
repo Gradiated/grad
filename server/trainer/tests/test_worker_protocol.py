@@ -1001,6 +1001,18 @@ class WorkerProtocolTests(unittest.TestCase):
         self.assertEqual(complete["status"], "abandoned")
         self.assertEqual(len(srv.calls("claim")), 1)
 
+    def test_rejected_private_worker_never_announces_ready(self) -> None:
+        srv = self.server()
+        srv.api_key = "revoked"
+        worker = self.worker(srv)
+        with tempfile.TemporaryDirectory() as root:
+            with mock.patch.dict(os.environ, {
+                "GRAD_DRAIN_PATH": str(Path(root) / "drain"),
+                "GRAD_WORKER_START_ID": "generation",
+            }):
+                self.assertEqual(worker._serve(), 2)
+            self.assertFalse((Path(root) / "ready").exists())
+
     def test_auth_failure_exits_with_clear_message(self) -> None:
         srv = self.server()
         srv.api_key = "other-key"

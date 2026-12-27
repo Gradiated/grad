@@ -77,15 +77,11 @@ pub(crate) async fn historical(
     let mut job = if dir.join("state.json").try_exists()? {
         let mut saved: Delivery =
             serde_json::from_slice(&fs::read(dir.join("state.json"))?).map_err(io::Error::other)?;
-        if saved.report.project != project
-            && saved.report.offset == 0
-            && dir.join("rejected").is_file()
-        {
-            match client.runs().get(&run_id).await {
-                Err(e) if e.status() == 404 => saved.report.project = project.clone(),
-                Err(e) => return Err(e.into()),
-                Ok(_) => {}
-            }
+        // A fresh device may have guessed the wrong project for a
+        // partial import. Until the first ACK, let the server validate
+        // a corrected choice against the immutable run identity.
+        if saved.report.offset == 0 {
+            saved.report.project = project.clone();
         }
         if !saved.owner.matches(&account)
             || saved.bundle_sha.as_ref() != Some(&sha)

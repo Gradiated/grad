@@ -4718,6 +4718,25 @@ async fn device_reports_are_isolated_monotone_and_never_runnable() {
         sha
     );
     assert!(s.promote_checkpoint("a", ckpt, None).await.is_err());
+    let other = b"new recovery data".to_vec();
+    let digest = blobs::hash(&other);
+    s.objects()
+        .unwrap()
+        .put("staging/other", other)
+        .await
+        .unwrap();
+    let replay = || s.save_device_checkpoint("a", "owner", id, 1, &digest, "staging/other");
+    assert!(matches!(replay().await, Err(StoreError::CheckpointExists)));
+    s.db()
+        .await
+        .unwrap()
+        .execute(
+            "UPDATE grad_artifacts SET expired_at=now() WHERE id=$1",
+            &[&ckpt],
+        )
+        .await
+        .unwrap();
+    assert!(matches!(replay().await, Err(StoreError::Conflict)));
     assert!(!s.request_device_cancel("a", id, "intruder").await.unwrap());
     assert!(s.claim_run("worker").await.unwrap().is_none());
     assert!(s.request_device_cancel("a", id, "owner").await.unwrap());
@@ -4956,6 +4975,18 @@ async fn registered_worker_assignments_are_fenced() {
             .unwrap()["id"],
         next["id"]
     );
+    // The pending validation still counts against its original owner.
+    assert!(matches!(
+        limited.create_run("a", &ds, &cfg, None, None).await,
+        Err(StoreError::QueueLimit { .. })
+    ));
+    let two = s.clone().with_queue_limits(QueueLimits {
+        queued: 2,
+        ..Default::default()
+    });
+    two.create_run("a", &ds, &plan("managed-second"), None, None)
+        .await
+        .unwrap();
     s.revoke_worker("a", "owner", new["id"].as_str().unwrap())
         .await
         .unwrap();

@@ -257,8 +257,6 @@ async fn start(
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
     }
-    #[cfg(unix)]
-    let mut shutdown = ctx.shutdown.subscribe();
     if detach {
         cmd.stderr(
             fs::OpenOptions::new()
@@ -267,9 +265,21 @@ async fn start(
                 .open(&log)?,
         );
     }
-    let mut child = tokio::process::Command::from(cmd).spawn()?;
-    let input =
+    // The launcher may be uv. Let Python observe this CLI's lifetime
+    // directly even on an abrupt SSH disconnect or SIGKILL.
+    let mut input =
         json!({"action":"local_worker","url":url,"key":token,"device":device,"registered":true});
+    let _lifetime = if detach {
+        None
+    } else {
+        let lock = tempfile::NamedTempFile::new_in(&dir)?;
+        lock.as_file().lock()?;
+        input["parent_lock"] = json!(lock.path());
+        Some(lock)
+    };
+    let mut child = tokio::process::Command::from(cmd)
+        .kill_on_drop(!detach)
+        .spawn()?;
     child
         .stdin
         .take()
@@ -303,6 +313,8 @@ async fn start(
             log.display()
         )));
     }
+    #[cfg(unix)]
+    let mut shutdown = ctx.shutdown.subscribe();
     #[cfg(unix)]
     let status = loop {
         tokio::select! {

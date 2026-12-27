@@ -64,7 +64,9 @@ pub(super) async fn upload(
 ) -> CliResult {
     let mut failure = None;
     for file in pending(dir)? {
-        if !account.checkpoints
+        // Earlier journals used the model grant for both uploads.
+        // Only replay existing archives under a verified checkpoint grant.
+        if !(account.checkpoints || account.models)
             || !owner(client).is_some_and(|o| account.matches(&o) && o.checkpoints)
         {
             return Err(CliError::usage(

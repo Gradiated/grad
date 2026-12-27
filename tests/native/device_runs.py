@@ -116,6 +116,35 @@ def exercise(home, args):
             import fcntl
             lock = home / "observer/data/gradiated/local/inference-v2/performance.lock"
             lock.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            # A foreground worker must release its registration even when
+            # the launcher disappears without forwarding a shutdown signal.
+            foreground = cli("worker", "start", "--name", "probe", "--device", "cpu",
+                             user="observer", background=True)
+            try:
+                for _ in range(120):
+                    assert foreground.poll() is None
+                    if any(w.get("last_seen_at") for w in cli("worker", "list")["data"]):
+                        break
+                    time.sleep(.5)
+                else:
+                    raise RuntimeError("Foreground worker did not poll")
+                foreground.kill()
+                foreground.wait(timeout=10)
+                worker_lock, = (lock.parent.parent / "workers").glob("*/jobs/worker.lock")
+                with worker_lock.open("ab") as lease:
+                    for _ in range(100):
+                        try:
+                            fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            break
+                        except BlockingIOError:
+                            time.sleep(.1)
+                    else:
+                        raise RuntimeError("Orphaned foreground worker")
+            finally:
+                if foreground.poll() is None:
+                    foreground.kill()
+                    foreground.wait(timeout=10)
+                cli("worker", "revoke", "probe")
             try:
                 with lock.open("ab") as held:
                     fcntl.flock(held, fcntl.LOCK_SH)
@@ -181,6 +210,13 @@ def exercise(home, args):
         stdout, _ = training.communicate(timeout=300)
         if args.drop:
             assert not json.loads(stdout)["data"]["sharing"]["delivered"]
+            # Replay a delivery journal from before separate checkpoint
+            # grants. The current login must still authorize the upload.
+            journal = device / "data/gradiated/local/device-reports" / run_id / "state.json"
+            saved = json.loads(journal.read_text())
+            assert saved["owner"].pop("checkpoints") and saved["owner"]["models"]
+            assert list(journal.parent.glob("*.recovery"))
+            journal.write_text(json.dumps(saved))
             process = start()
             assert cli("runs", "sync")["delivered"] == 1
             assert cli("runs", "sync")["delivered"] == 0

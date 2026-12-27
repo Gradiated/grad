@@ -235,23 +235,27 @@ def main():
         _run(stdout)
 
 
-def _watch_cli(records_path: str) -> None:
+def _watch_cli(lock_path: str) -> None:
     # Rust holds the only other lock until this process exits. No PID reuse
     # race, polling or dependence on how uv forwards signals and pipes.
     import fcntl
 
-    with open(records_path, "rb") as records:
-        fcntl.flock(records, fcntl.LOCK_SH)
-    os._exit(1)
+    try:
+        with open(lock_path, "rb") as lock:
+            fcntl.flock(lock, fcntl.LOCK_SH)
+    finally:
+        # Also stop if the launcher removed the lock before we opened it.
+        os._exit(1)
 
 
 def _run(stdout):
     os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", ALLOC_CONF)
     args = json.load(sys.stdin)
-    if args.get("watch_cli"):
+    parent_lock = args["records_path"] if args.get("watch_cli") else args.get("parent_lock")
+    if parent_lock:
         import threading
 
-        threading.Thread(target=_watch_cli, args=(args["records_path"],), daemon=True).start()
+        threading.Thread(target=_watch_cli, args=(parent_lock,), daemon=True).start()
     # This process runs one CLI request. Torch imports distributed logging even
     # for single-device training, and PEFT still probes the old property name.
     if sys.platform == "darwin":
