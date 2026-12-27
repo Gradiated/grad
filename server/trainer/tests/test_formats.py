@@ -928,6 +928,28 @@ class ConnectorEdgeCaseTests(unittest.TestCase):
                 bad = {"attributes": [{"key": "gen_ai.prompt.0.content", "value": value}, reply]}
                 self.assertEqual(normalize_traces_with_stats([bad, good]), (normalize_traces([good]), {"otel:incomplete": 1}))
 
+    def test_otel_null_fragment_does_not_promote_partial_replies(self) -> None:
+        text = {"content": "Let me check"}
+        for fragments in (
+            [{"content": None, "finish_reason": "tool_calls"}],
+            [{"finish_reason": "tool_calls"}],
+            [{"content": None, "finish_reason": "stop"}, {"content": "other answer", "finish_reason": "stop"}],
+            [{"content": None, "finish_reason": "tool_use"}, text],
+            [text, {"finish_reason": "tool_use"}],
+            [{"role": "tool", "content": None}, text],
+        ):
+            with self.subTest(fragments=fragments):
+                attrs = {"gen_ai.prompt.0.content": "q", "gen_ai.completion": fragments}
+                self.assertEqual(normalize_traces_with_stats([{"attributes": attrs}]), ([], {"otel:incomplete": 1}))
+
+        # A null text field is valid when the call itself was captured.
+        call = {"name": "lookup", "arguments": {}}
+        attrs = {"gen_ai.completion": [{"content": None, "finish_reason": "tool_calls", "tool_calls": [call]}]}
+        messages = normalize_traces([{"attributes": attrs}])[0]["messages"]
+        self.assertEqual(messages[0]["tool_calls"][0]["function"], call)
+        choices = [{"content": "first", "finish_reason": "stop"}, {"content": None, "finish_reason": "stop"}]
+        self.assertEqual(normalize_traces([{"attributes": {"gen_ai.completion": choices}}])[0]["messages"][0]["content"], "first")
+
     def test_otlp_null_role_and_container(self) -> None:
         attrs = [
             {"key": "gen_ai.prompt.0.role", "value": {}},

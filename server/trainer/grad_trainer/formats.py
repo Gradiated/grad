@@ -575,21 +575,28 @@ def _indexed_messages(attrs: dict[str, Any], prefix: str, default_role: str) -> 
     )
     if not alternatives and indexed and max(indexed) != len(indexed) - 1:
         raise IncompleteSpan("missing entry in indexed history")
+    stream_reasons = ("tool_use", "end_turn", "max_tokens", "stop_sequence", "pause_turn")
     for index in sorted(indexed):
         item = indexed[index]
         msg = {key.removeprefix("message."): val for key, val in item.items()}
         if msg.get("content") is not None or _indexed(msg, "tool_calls") or _indexed(msg, "contents"):
             items.append(msg)
-        elif "tool_call_id" in msg or (default_role == "user" and msg.get("role") != "assistant"):
+            if alternatives:
+                break  # Only the selected choice needs to be complete.
+        elif "content" in msg or "tool_call_id" in msg or msg.get("role") == "tool":
+            # A present but undecodable payload cannot be discarded as metadata.
             raise IncompleteSpan("missing indexed message content")
         elif default_role == "user":
+            if msg.get("role") != "assistant":
+                raise IncompleteSpan("missing indexed message content")
             items.append(msg)  # keep uncaptured assistant turns in the input history
+        elif msg.get("finish_reason") == "tool_calls" or (prefix == "gen_ai.completion" and msg.get("finish_reason") in stream_reasons):
+            raise IncompleteSpan("missing completion payload")
     # OpenLLMetry indexes Anthropic streaming blocks separately, with one
     # shared stop reason. These are fragments of a single response.
     if not items:
         return []
     reason = items[0].get("finish_reason")
-    stream_reasons = ("tool_use", "end_turn", "max_tokens", "stop_sequence", "pause_turn")
     if prefix == "gen_ai.completion" and len(items) < len(indexed) and any(m.get("finish_reason") in stream_reasons for m in items):
         raise IncompleteSpan("missing streamed completion fragment")
     split_reply = (
