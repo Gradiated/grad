@@ -1842,6 +1842,7 @@ dependencies = [
  "flate2",
  "hex",
  "reqwest",
+ "rustix",
  "sha2 0.10.9",
  "tar",
  "tempfile",

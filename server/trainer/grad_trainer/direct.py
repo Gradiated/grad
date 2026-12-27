@@ -251,12 +251,6 @@ def _watch_cli(lock_path: str) -> None:
 def _run(stdout):
     os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", ALLOC_CONF)
     args = json.load(sys.stdin)
-    if args.get("registered"):
-        # uv has finished installing. Index and mirror URLs may contain
-        # credentials, so keep them out of training and its subprocesses.
-        for key in list(os.environ):
-            if key.startswith("UV_"):
-                del os.environ[key]
     parent_lock = args["records_path"] if args.get("watch_cli") else args.get("parent_lock")
     if parent_lock:
         import threading

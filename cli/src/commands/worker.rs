@@ -196,6 +196,11 @@ async fn start(
     }
     let existing = c.workers().await?.data.into_iter().find(|w| w.name == name);
     let key = dir.join("credential");
+    if std::env::var_os("GRAD_TRAINER_PYTHON").is_none() {
+        ctx.out.note(
+            "Preparing the training environment. The first run may download Python and PyTorch.",
+        );
+    }
     let mut cmd =
         crate::direct::trainer_command(device.as_deref(), grad_runtime::Runtime::Worker, false)
             .await?;
@@ -246,8 +251,7 @@ async fn start(
                 .open(&log)?,
         );
     }
-    // The launcher may be uv. Let Python observe this CLI's lifetime
-    // directly even on an abrupt SSH disconnect or SIGKILL.
+    // Let Python detect an abrupt SSH disconnect or SIGKILL of the CLI.
     let mut input =
         json!({"action":"local_worker","url":url,"key":token,"device":device,"registered":true});
     let _lifetime = if detach {

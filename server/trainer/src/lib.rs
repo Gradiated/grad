@@ -60,8 +60,7 @@ fn isolate(cmd: &mut Command) -> &mut Command {
     cmd.env("PYTHONDONTWRITEBYTECODE", "1")
 }
 
-// The interpreter check and the eventual worker must see the same paths,
-// visibility masks and uv configuration. Keep unrelated CLI secrets out.
+// The installer and worker share paths and device masks, but only uv needs index access.
 fn launcher(program: impl AsRef<std::ffi::OsStr>, runtime: Runtime) -> Command {
     let mut cmd = Command::new(program);
     if runtime != Runtime::Worker {
@@ -87,9 +86,6 @@ fn launcher(program: impl AsRef<std::ffi::OsStr>, runtime: Runtime) -> Command {
         "NO_PROXY",
         "https_proxy",
         "no_proxy",
-        "UV_CACHE_DIR",
-        "UV_OFFLINE",
-        "UV_PYTHON_INSTALL_DIR",
         "GRAD_OFFLINE",
         "HF_HUB_OFFLINE",
         "TRANSFORMERS_OFFLINE",
@@ -108,6 +104,9 @@ fn uv_launcher(program: impl AsRef<std::ffi::OsStr>, runtime: Runtime) -> Comman
     // Private package indexes are for uv, never a custom Python executable.
     if runtime == Runtime::Worker {
         for key in [
+            "UV_CACHE_DIR",
+            "UV_OFFLINE",
+            "UV_PYTHON_INSTALL_DIR",
             "UV_PYTHON",
             "UV_PYTHON_PREFERENCE",
             "UV_PYTHON_INSTALL_MIRROR",
@@ -123,6 +122,27 @@ fn uv_launcher(program: impl AsRef<std::ffi::OsStr>, runtime: Runtime) -> Comman
         ] {
             if let Some(value) = std::env::var_os(key) {
                 cmd.env(key, value);
+            }
+        }
+        // Only forward credentials for named indexes in this invocation.
+        let indexes = std::env::var("UV_INDEX").unwrap_or_default();
+        for index in indexes.split_whitespace() {
+            let Some((name, _)) = index.split_once('=') else {
+                continue;
+            };
+            if name.is_empty()
+                || !name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+            {
+                continue;
+            }
+            let name = name.to_ascii_uppercase().replace(['-', '.'], "_");
+            for field in ["USERNAME", "PASSWORD"] {
+                let key = format!("UV_INDEX_{name}_{field}");
+                if let Some(value) = std::env::var_os(&key) {
+                    cmd.env(key, value);
+                }
             }
         }
     }
@@ -251,21 +271,15 @@ impl Backend {
     }
 }
 
-fn keep_installed_python() -> bool {
-    // Don't override the operator's interpreter policy or require a new
-    // interpreter when the environment was provisioned for offline use.
-    std::env::var_os("UV_PYTHON_PREFERENCE").is_some()
-        || std::env::var("UV_PYTHON_DOWNLOADS")
-            .is_ok_and(|v| matches!(v.as_str(), "never" | "manual"))
-        || [
-            "UV_OFFLINE",
-            "GRAD_OFFLINE",
-            "HF_HUB_OFFLINE",
-            "TRANSFORMERS_OFFLINE",
-        ]
-        .iter()
-        .any(|key| {
-            std::env::var(key).is_ok_and(|value| {
+fn keep_installed_python(get: impl Fn(&str) -> Option<String>) -> bool {
+    // Hub offline mode controls model downloads independently of Python.
+    get("UV_PYTHON_PREFERENCE").is_some()
+        || matches!(
+            get("UV_PYTHON_DOWNLOADS").as_deref(),
+            Some("never" | "manual")
+        )
+        || ["UV_OFFLINE", "GRAD_OFFLINE"].iter().any(|key| {
+            get(key).is_some_and(|value| {
                 matches!(
                     value.trim().to_ascii_lowercase().as_str(),
                     "true" | "1" | "yes" | "on"
@@ -295,6 +309,89 @@ fn configure_python(uv: &mut Command, lock: &str, runtime: Runtime, offline: boo
         // Older uv releases don't recognize the --managed-python flag.
         uv.env("UV_PYTHON_PREFERENCE", "only-managed");
     }
+}
+
+// A long-lived uv run supervisor would retain installer credentials in
+// its initial environment. Finish setup before starting the private worker.
+fn worker_python(
+    mut uv: Command,
+    cache: &Path,
+    requirements: &Path,
+    offline: bool,
+) -> io::Result<Command> {
+    let installer = |cmd: &mut Command, step: &str| -> io::Result<Vec<u8>> {
+        if offline {
+            cmd.env("UV_OFFLINE", "1");
+        }
+        let output = cmd.output()?;
+        if !output.status.success() {
+            // Installer diagnostics can contain authenticated URLs.
+            return Err(io::Error::other(format!(
+                "Could not {step} for the training worker. Check uv's Python and package index settings, offline cache and disk space, or set GRAD_TRAINER_PYTHON."
+            )));
+        }
+        Ok(output.stdout)
+    };
+    let program = uv.get_program().to_owned();
+    let resolved = installer(
+        uv.args([
+            "python",
+            "-I",
+            "-S",
+            "-c",
+            "import sys; print(sys.executable)",
+        ]),
+        "resolve Python",
+    )?;
+    let python = Path::new(
+        std::str::from_utf8(&resolved)
+            .map_err(io::Error::other)?
+            .trim_end(),
+    );
+    if !python.is_absolute() || !python.is_file() {
+        return Err(io::Error::other(
+            "uv did not return a usable Python interpreter.",
+        ));
+    }
+    // Never update a running worker's packages when its backend or lock changes.
+    let mut hash = Sha256::new();
+    hash.update(python.canonicalize()?.as_os_str().as_encoded_bytes());
+    hash.update(std::fs::read(requirements)?);
+    let root = cache.join("workers").join(hex::encode(hash.finalize()));
+    std::fs::create_dir_all(&root)?;
+    #[cfg(unix)]
+    let _guard = {
+        let file = std::fs::File::create(root.join("install.lock"))?;
+        rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive)?;
+        file
+    };
+    let env = root.join("venv");
+    let bin = env.join("bin");
+    let exe = bin.join("python");
+    if !exe.is_file() {
+        installer(
+            uv_launcher(&program, Runtime::Worker)
+                .args(["venv", "--no-config", "--python"])
+                .arg(python)
+                .arg(&env),
+            "create the Python environment",
+        )?;
+    }
+    installer(
+        uv_launcher(&program, Runtime::Worker)
+            .args(["pip", "sync", "--no-config", "--require-hashes", "--python"])
+            .arg(&exe)
+            .arg(requirements),
+        "install training packages",
+    )?;
+    let mut cmd = launcher(exe, Runtime::Worker);
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    cmd.env("VIRTUAL_ENV", env).env(
+        "PATH",
+        std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&path)))
+            .map_err(io::Error::other)?,
+    );
+    Ok(cmd)
 }
 
 fn device_selector<'a>(requested: Option<&'a str>, inherited: Option<&'a str>) -> &'a str {
@@ -355,25 +452,35 @@ pub fn command_with_offline(
         }
         let mut uv = uv_launcher(uv::resolve(cache, offline)?, runtime);
         uv.args(["run", "--no-project", "--no-config"]);
-        configure_python(&mut uv, lock, runtime, offline || keep_installed_python());
+        configure_python(
+            &mut uv,
+            lock,
+            runtime,
+            offline || keep_installed_python(|k| std::env::var(k).ok()),
+        );
         // Preview can ask Metal directly. A worker probe still needs to
         // exercise PyTorch and its optimizer before advertising GPU support.
         metal_preview = runtime == Runtime::Preview && lock == "mps";
         let cpu_probe = matches!(runtime, Runtime::Preview | Runtime::Probe) && device == "cpu";
-        if !metal_preview && !cpu_probe {
-            uv.arg("--with-requirements")
-                .arg(trainer.join(format!("requirements-{lock}.lock")));
-        }
-        if runtime == Runtime::Mlx {
-            uv.arg("--with-requirements")
-                .arg(trainer.join("requirements-mlx.lock"));
-        }
-        if runtime == Runtime::Nf4 {
-            uv.arg("--with-requirements")
-                .arg(trainer.join("requirements-nf4.lock"));
-        }
-        uv.arg("python");
-        (uv, trainer)
+        let requirements = trainer.join(format!("requirements-{lock}.lock"));
+        let cmd = if runtime == Runtime::Worker {
+            worker_python(uv, cache, &requirements, offline)?
+        } else {
+            if !metal_preview && !cpu_probe {
+                uv.arg("--with-requirements").arg(requirements);
+            }
+            if runtime == Runtime::Mlx {
+                uv.arg("--with-requirements")
+                    .arg(trainer.join("requirements-mlx.lock"));
+            }
+            if runtime == Runtime::Nf4 {
+                uv.arg("--with-requirements")
+                    .arg(trainer.join("requirements-nf4.lock"));
+            }
+            uv.arg("python");
+            uv
+        };
+        (cmd, trainer)
     };
     const ENTRY_POINT: &str =
         "import sys; sys.path.insert(0, sys.argv[1]); from grad_trainer.direct import main; main()";
@@ -429,6 +536,22 @@ mod tests {
         ] {
             assert!(Backend::parse(selector).is_ok(), "{selector}");
         }
+    }
+
+    #[test]
+    fn only_installer_policy_or_grad_offline_prevents_python_provisioning() {
+        let keep = |key: &str, value: &str| {
+            keep_installed_python(|k| (k == key).then(|| value.to_owned()))
+        };
+        for key in ["HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE"] {
+            assert!(!keep(key, "1"));
+        }
+        for key in ["GRAD_OFFLINE", "UV_OFFLINE"] {
+            assert!(keep(key, "true"));
+            assert!(!keep(key, "0"));
+        }
+        assert!(keep("UV_PYTHON_DOWNLOADS", "never"));
+        assert!(keep("UV_PYTHON_PREFERENCE", "only-system"));
     }
 
     #[cfg(unix)]

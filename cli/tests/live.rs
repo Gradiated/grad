@@ -1514,13 +1514,7 @@ if request['action'] == 'local_worker':
     assert os.environ['GRAD_WORKER_KINDS'] == 'train'
     assert pathlib.Path(os.environ['XDG_DATA_HOME']) == pathlib.Path.home() / 'custom-data'
     assert 'PERSONAL_TOKEN' not in os.environ
-    if pathlib.Path(sys.argv[0]).name == 'uv':
-        assert os.environ["UV_PYTHON_INSTALL_MIRROR"] == "https://mirror.invalid/python"
-        assert os.environ["UV_PYTHON_DOWNLOADS"] == "never"
-        assert os.environ["UV_PYTHON_PREFERENCE"] == "only-system"
-        assert os.environ["UV_DEFAULT_INDEX"] == "https://mirror.invalid/simple"
-    else:
-        assert 'UV_DEFAULT_INDEX' not in os.environ
+    assert not any(key.startswith('UV_') for key in os.environ)
     sys.exit(0)
 out = pathlib.Path('.grad/runs') / request['run_id']
 out.mkdir(parents=True)
@@ -1701,32 +1695,74 @@ print('{}')
     assert_eq!(run(&home, &["runs", "sync"])["delivered"], 0);
 
     let start = ["worker", "start", "--name", "lab", "--device", "cpu"];
+    // Intel Macs support the custom trainer below, but have no managed training lock.
+    #[cfg(any(not(target_os = "macos"), target_arch = "aarch64"))]
+    {
+        fs::copy(&runtime, other.dir.join("runtime")).unwrap();
+        let uv = other.dir.join("uv");
+        fs::write(
+            &uv,
+            r#"#!/usr/bin/env python3
+import os, pathlib, sys
+assert 'PERSONAL_TOKEN' not in os.environ
+assert 'GRAD_WORKER_ID' not in os.environ
+assert os.environ["UV_PYTHON_INSTALL_MIRROR"] == "https://mirror.invalid/python"
+assert os.environ["UV_PYTHON_DOWNLOADS"] == "never"
+assert os.environ["UV_PYTHON_PREFERENCE"] == "only-system"
+assert os.environ["UV_DEFAULT_INDEX"] == "https://mirror.invalid/simple"
+assert os.environ["UV_INDEX_LAB_GPU_USERNAME"] == "fixture"
+assert os.environ["UV_INDEX_LAB_GPU_PASSWORD"] == "fixture"
+assert "UV_INDEX_OTHER_PASSWORD" not in os.environ
+if sys.argv[1] == "run":
+    print(sys.executable)
+elif sys.argv[1] == "venv":
+    bin_dir = pathlib.Path(sys.argv[-1]) / "bin"
+    bin_dir.mkdir(parents=True)
+    (bin_dir / "python").symlink_to(pathlib.Path(__file__).with_name("runtime"))
+else:
+    assert sys.argv[1:3] == ["pip", "sync"]
+    assert "--require-hashes" in sys.argv
+    if os.environ.get("UV_NO_INDEX") == "1":
+        sys.exit("installer-private-diagnostic")
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&uv, fs::Permissions::from_mode(0o700)).unwrap();
+        let path = std::env::join_paths(
+            std::iter::once(other.dir.clone())
+                .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+        )
+        .unwrap();
+        let mut managed = grad_command(&other, &start);
+        managed
+            .env_remove("GRAD_TRAINER_PYTHON")
+            .env("XDG_DATA_HOME", other.dir.join("custom-data"))
+            .env("PATH", path)
+            .env("PERSONAL_TOKEN", "must-stay-with-cli")
+            .env("UV_PYTHON_INSTALL_MIRROR", "https://mirror.invalid/python")
+            .env("UV_PYTHON_DOWNLOADS", "never")
+            .env("UV_PYTHON_PREFERENCE", "only-system")
+            .env("UV_INDEX", "lab-gpu=https://lab.invalid/simple")
+            .env("UV_INDEX_LAB_GPU_USERNAME", "fixture")
+            .env("UV_INDEX_LAB_GPU_PASSWORD", "fixture")
+            .env("UV_INDEX_OTHER_PASSWORD", "unrelated")
+            .env("UV_DEFAULT_INDEX", "https://mirror.invalid/simple");
+        let failed = managed.env("UV_NO_INDEX", "1").output().unwrap();
+        assert!(!failed.status.success());
+        let error = String::from_utf8_lossy(&failed.stderr);
+        assert!(error.contains("install training packages"), "{error}");
+        assert!(!error.contains("installer-private-diagnostic"));
+        assert_eq!(run(&home, &["worker", "list"])["data"], json!([]));
+        let retry = managed.env_remove("UV_NO_INDEX").output().unwrap();
+        assert!(
+            retry.status.success(),
+            "{}",
+            String::from_utf8_lossy(&retry.stderr)
+        );
+    }
     let worker = run(&other, &start);
     assert_eq!(worker["name"], "lab");
     assert_eq!(run(&other, &start)["id"], worker["id"]);
-    // Reuse the registration through a stand-in for managed uv.
-    fs::copy(&runtime, other.dir.join("uv")).unwrap();
-    let path = std::env::join_paths(
-        std::iter::once(other.dir.clone())
-            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
-    )
-    .unwrap();
-    let managed = grad_command(&other, &start)
-        .env_remove("GRAD_TRAINER_PYTHON")
-        .env("XDG_DATA_HOME", other.dir.join("custom-data"))
-        .env("PATH", path)
-        .env("PERSONAL_TOKEN", "must-stay-with-cli")
-        .env("UV_PYTHON_INSTALL_MIRROR", "https://mirror.invalid/python")
-        .env("UV_PYTHON_DOWNLOADS", "never")
-        .env("UV_PYTHON_PREFERENCE", "only-system")
-        .env("UV_DEFAULT_INDEX", "https://mirror.invalid/simple")
-        .output()
-        .unwrap();
-    assert!(
-        managed.status.success(),
-        "{}",
-        String::from_utf8_lossy(&managed.stderr)
-    );
     assert_eq!(
         run(&home, &["worker", "list"])["data"][0]["id"],
         worker["id"]
