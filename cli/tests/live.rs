@@ -1732,6 +1732,9 @@ else:
         pathlib.Path("installing").write_text(str(os.getpid()))
         time.sleep(15)
         sys.exit("installer outlived cancellation")
+    # The successful retry starts with nohup's ignored disposition.
+    import signal
+    assert signal.getsignal(signal.SIGHUP) == signal.SIG_IGN
 "#,
         )
         .unwrap();
@@ -1765,6 +1768,14 @@ else:
         assert!(!error.contains("installer-private-diagnostic"));
         assert_eq!(run(&home, &["worker", "list"])["data"], json!([]));
         use rustix::process::{kill_process, test_kill_process, Pid, Signal};
+        use std::os::unix::process::CommandExt;
+        // SAFETY: signal is async-signal-safe and only changes the child.
+        unsafe {
+            managed.pre_exec(|| {
+                libc::signal(libc::SIGHUP, libc::SIG_DFL);
+                Ok(())
+            });
+        }
         let marker = other.dir.join("installing");
         for (signal, exit, code) in [
             (Signal::TERM, 143, "terminated"),
@@ -1803,6 +1814,13 @@ else:
             assert!(sent.elapsed() < Duration::from_secs(5));
             assert_eq!(test_kill_process(installer), Err(rustix::io::Errno::SRCH));
             assert_eq!(run(&home, &["worker", "list"])["data"], json!([]));
+        }
+        // SAFETY: same as above, this time simulating nohup.
+        unsafe {
+            managed.pre_exec(|| {
+                libc::signal(libc::SIGHUP, libc::SIG_IGN);
+                Ok(())
+            });
         }
         let retry = managed.env_remove("UV_OFFLINE").output().unwrap();
         assert!(
