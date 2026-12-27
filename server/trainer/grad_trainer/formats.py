@@ -578,7 +578,7 @@ def _indexed_messages(attrs: dict[str, Any], prefix: str, default_role: str) -> 
     for index in sorted(indexed):
         item = indexed[index]
         msg = {key.removeprefix("message."): val for key, val in item.items()}
-        if "content" in msg or _indexed(msg, "tool_calls") or _indexed(msg, "contents"):
+        if msg.get("content") is not None or _indexed(msg, "tool_calls") or _indexed(msg, "contents"):
             items.append(msg)
         elif "tool_call_id" in msg or (default_role == "user" and msg.get("role") != "assistant"):
             raise IncompleteSpan("missing indexed message content")

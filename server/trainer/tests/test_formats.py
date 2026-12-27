@@ -920,6 +920,14 @@ class ConnectorEdgeCaseTests(unittest.TestCase):
         attrs["gen_ai.completion.0.tool_calls.0.arguments"] = '{"city":'
         self.assertEqual(normalize_traces_with_stats([{"attributes": attrs}]), ([], {"otel:incomplete": 1}))
 
+    def test_otlp_undecodable_prompt_cannot_train_an_answer(self) -> None:
+        reply = {"key": "gen_ai.completion.0.content", "value": {"stringValue": "answer"}}
+        good = {"attributes": [{"key": "gen_ai.prompt.0.content", "value": {"stringValue": "question"}}, reply]}
+        for value in ({"bytesValue": "cQ=="}, {}, {"intValue": "bad"}):
+            with self.subTest(value=value):
+                bad = {"attributes": [{"key": "gen_ai.prompt.0.content", "value": value}, reply]}
+                self.assertEqual(normalize_traces_with_stats([bad, good]), (normalize_traces([good]), {"otel:incomplete": 1}))
+
     def test_otlp_null_role_and_container(self) -> None:
         attrs = [
             {"key": "gen_ai.prompt.0.role", "value": {}},
