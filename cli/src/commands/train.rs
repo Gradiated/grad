@@ -642,7 +642,7 @@ fn plan_file(ctx: &Ctx, req: &PlanRunRequest, file: DatasetFile) -> CliResult {
     } else {
         let c = ctx.client_sync()?;
         let url = c.base_url().trim_end_matches('/');
-        let compute = if url == grad_sdk::config::DEFAULT_BASE_URL {
+        let compute = if super::cloud_endpoint(url) {
             "cloud"
         } else {
             "server"
@@ -686,7 +686,7 @@ async fn plan(ctx: &Ctx, spec: RunSpecArgs, mut req: PlanRunRequest, from_flag: 
 
 pub async fn train(ctx: &Ctx, a: TrainArgs) -> CliResult {
     if a.compute() == Some(crate::cli::Compute::Cloud)
-        && ctx.client_sync()?.base_url().trim_end_matches('/') != grad_sdk::config::DEFAULT_BASE_URL
+        && !super::cloud_endpoint(ctx.client_sync()?.base_url())
     {
         return Err(CliError::usage(
             "The selected endpoint is not Grad Cloud. Select a Cloud profile with --profile.",
@@ -700,6 +700,8 @@ pub async fn train(ctx: &Ctx, a: TrainArgs) -> CliResult {
         Some(crate::cli::Compute::Cloud) => false,
         None => {
             ctx.global.profile.is_none()
+                && a.validate_mode(true).is_ok()
+                && req.max_cost_usd.is_none()
                 && req.dataset_snapshot.is_none()
                 && (looks_like_file(&req.dataset) || req.dataset.starts_with("hf://"))
                 && crate::local::selected(&ctx.global)?
@@ -751,7 +753,7 @@ pub async fn train(ctx: &Ctx, a: TrainArgs) -> CliResult {
         }
     }
     let c = ctx.client().await?;
-    let cloud = c.base_url().trim_end_matches('/') == grad_sdk::config::DEFAULT_BASE_URL;
+    let cloud = super::cloud_endpoint(c.base_url());
     if !cloud && a.compute() == Some(crate::cli::Compute::Cloud) {
         return Err(CliError::usage(
             "The selected endpoint changed. Retry with --profile.",

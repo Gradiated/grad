@@ -34,10 +34,18 @@ fn index() -> CliResult<Connection> {
 }
 
 pub fn name(raw: &str) -> CliResult<String> {
+    let s = workspace_name(raw)?;
+    if s.ends_with(".gguf") || s.ends_with(".tar.gz") {
+        return Err(CliError::usage(
+            "The suffixes .gguf and .tar.gz are reserved for files.",
+        ));
+    }
+    Ok(s)
+}
+
+pub fn workspace_name(raw: &str) -> CliResult<String> {
     let s = raw.trim().to_ascii_lowercase();
     if !s.starts_with(|c: char| c.is_ascii_alphanumeric())
-        || s.ends_with(".gguf")
-        || s.ends_with(".tar.gz")
         || !s
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
@@ -48,7 +56,16 @@ pub fn name(raw: &str) -> CliResult<String> {
 }
 
 pub fn register(raw: &str, base: &str, data: &Value) -> CliResult<String> {
-    let name = name(raw)?;
+    insert(name(raw)?, base, data, false)
+}
+
+// A downloaded copy is available by digest. It must not change the default
+// or @latest for a locally trained model, even when fetched years later.
+pub(super) fn cache(raw: &str, base: &str, data: &Value) -> CliResult<String> {
+    insert(workspace_name(raw)?, base, data, true)
+}
+
+fn insert(name: String, base: &str, data: &Value, cached: bool) -> CliResult<String> {
     let digest = data["sha256"]
         .as_str()
         .ok_or_else(|| err("Missing bundle checksum"))?;
@@ -73,9 +90,9 @@ pub fn register(raw: &str, base: &str, data: &Value) -> CliResult<String> {
     index()?
         .execute(
             "INSERT INTO bundles(id,name,base,format,digest,run,path,created)
-         VALUES(?1,?2,?3,?4,?5,?6,?7,CAST(unixepoch('subsec')*1000 AS INTEGER))
-         ON CONFLICT(id) DO UPDATE SET path=excluded.path, run=excluded.run",
-            params![id, name, base, data["format"].as_str(), digest, run, path],
+         VALUES(?1,?2,?3,?4,?5,?6,?7,CASE WHEN ?8 THEN 0 ELSE CAST(unixepoch('subsec')*1000 AS INTEGER) END)
+         ON CONFLICT(id) DO UPDATE SET path=excluded.path, run=excluded.run,created=CASE WHEN bundles.created=0 THEN excluded.created ELSE bundles.created END",
+            params![id, name, base, data["format"].as_str(), digest, run, path, cached],
         )
         .map_err(err)?;
     Ok(id)
@@ -269,6 +286,9 @@ fn selection_is_per_name_and_never_redirects_a_missing_pin() {
             .collect::<Vec<_>>(),
         ["blue@3", "red@2"]
     );
+    let mut copies = [artifact("red", 0), artifact("red", 1)];
+    select(&mut copies, &mut BTreeMap::new());
+    assert_eq!(copies.iter().find(|r| r.selected).unwrap().id, "red@1");
     entries[1].path = PathBuf::new();
     select(&mut entries, &mut BTreeMap::new());
     assert_eq!(

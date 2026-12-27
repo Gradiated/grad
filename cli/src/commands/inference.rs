@@ -132,9 +132,20 @@ pub async fn infer(ctx: &Ctx, args: InferArgs) -> CliResult {
         return Err(CliError::usage("Temperature must be between 0 and 2"));
     }
     let target = target::current(ctx, &args.target)?.generation()?;
+    // Validate the target first. A local workspace lookup may download
+    // gigabytes, so it must wait for a valid prompt.
+    let mut prompt = args.prompt;
+    let input = if target == Target::Local {
+        Some(read_prompt(prompt.take()).await?)
+    } else {
+        None
+    };
     let route = Route::resolve(ctx, target, &args.model, &args.download, false).await?;
     let id = route.id().to_owned();
-    let prompt = read_prompt(args.prompt).await?;
+    let prompt = match input {
+        Some(s) => s,
+        None => read_prompt(prompt).await?,
+    };
     let answer = if matches!(&route, Route::Local(ModelRef::Catalog(_), _))
         && local::legacy(&id, &args.download)?
     {

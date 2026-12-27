@@ -601,3 +601,17 @@ pub fn in_range(v: Option<f64>, flag: &str, lo: f64, hi: f64) -> CliResult<Optio
         other => Ok(other),
     }
 }
+
+/// Compare using the same URL parser as the HTTP client (including the
+/// default HTTPS port, host casing and dot segments).
+pub(super) fn cloud_endpoint(raw: &str) -> bool {
+    url::Url::parse(&grad_sdk::config::normalize_base_url(raw))
+        .is_ok_and(|u| u.as_str().trim_end_matches('/') == grad_sdk::config::DEFAULT_BASE_URL)
+}
+
+#[test]
+fn cloud_budget_follows_the_parsed_destination() {
+    assert!(cloud_endpoint("https://API.gradiated.com:443/v1/"));
+    assert!(!cloud_endpoint("https://api.gradiated.com:8443"));
+    assert!(!cloud_endpoint("https://api.gradiated.com.test"));
+}

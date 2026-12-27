@@ -215,6 +215,7 @@ pub async fn fetch(
     ctx: &Ctx,
     client: &grad_sdk::Client,
     artifact: &grad_sdk::Artifact,
+    capped: bool,
 ) -> CliResult<library::Artifact> {
     let digest = &artifact.sha256;
     if digest.len() != 64
@@ -223,20 +224,29 @@ pub async fn fetch(
     {
         return Err(err("Invalid workspace model metadata"));
     }
-    let id = format!("{}@{digest}", library::name(&artifact.name)?);
-    if let Some(local) = library::list()?
-        .into_iter()
-        .find(|row| row.id == id && row.size_bytes > 0)
-    {
-        return Ok(local);
-    }
     let size = artifact.size_bytes as u64;
     let dir = root()?.join("downloads");
     fs::create_dir_all(&dir)?;
-    let path = dir.join(format!("{digest}.grad.tar.gz"));
+    let mut path = dir.join(format!("{digest}.grad.tar.gz"));
     let mode = download::mode(ctx);
     let _guard = assets::acquire(&path, mode, &artifact.id).await?;
+    // Reuse verified bytes, never a queue's mutable date-based reference.
+    for row in library::list()? {
+        if row.name == artifact.name
+            && row.sha256 == *digest
+            && row.size_bytes == size
+            && identity(&row.path, Some(digest), &dir).await.is_ok()
+        {
+            path = row.path;
+            break;
+        }
+    }
     if !path.is_file() || identity(&path, Some(digest), &dir).await.is_err() {
+        if capped {
+            return Err(CliError::usage(
+                "Pull this workspace bundle without a download cap first.",
+            ));
+        }
         let pending = tempfile::tempdir_in(&dir)?;
         let tmp = pending.path().join("model.grad.tar.gz");
         assets::event(mode, "started", &artifact.id, "artifact", 0, size);
@@ -252,7 +262,7 @@ pub async fn fetch(
         fs::rename(tmp, &path)?;
         assets::event(mode, "completed", &artifact.id, "artifact", size, size);
     }
-    let id = library::register(
+    let id = library::cache(
         &artifact.name,
         &artifact.base_model,
         &json!({

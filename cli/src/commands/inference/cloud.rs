@@ -1,6 +1,6 @@
 use super::{CliError, CliResult, Ctx};
 use crate::oauth::InferenceAuth;
-use grad_sdk::{config::DEFAULT_BASE_URL, ConfigFile};
+use grad_sdk::ConfigFile;
 use serde_json::{json, Value};
 
 fn login_required() -> CliError {
@@ -18,7 +18,7 @@ pub(super) fn credentials(ctx: &Ctx, file: &ConfigFile) -> CliResult<InferenceAu
 pub(super) fn access(ctx: &Ctx, file: &ConfigFile) -> CliResult<(InferenceAuth, grad_sdk::Client)> {
     let cloud = super::target::cloud_context(ctx, file);
     let (client, login) = cloud.client_with_login()?;
-    if client.base_url().trim_end_matches('/') != DEFAULT_BASE_URL {
+    if !crate::commands::cloud_endpoint(client.base_url()) {
         return Err(CliError::usage("Refusing to send Cloud inference to a non-Cloud endpoint. Check your profile and GRADIATED_BASE_URL."));
     }
     let auth = match login {

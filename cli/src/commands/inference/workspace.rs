@@ -6,7 +6,7 @@ use grad_sdk::{Artifact, ArtifactFormat, Client, Deployments};
 
 fn reference(raw: &str) -> CliResult<String> {
     let (name, version) = raw.trim().split_once('@').unwrap_or((raw, "latest"));
-    let name = library::name(name)?;
+    let name = library::workspace_name(name)?;
     if version.is_empty()
         || !version
             .bytes()
@@ -68,16 +68,22 @@ pub(super) async fn local_model(ctx: &Ctx, raw: &str, opts: &DownloadArgs) -> Cl
     if login.is_none() && client.resolved_config().api_key.is_none() {
         return local;
     }
-    if opts.max_download_gb.is_some() {
-        return Err(CliError::usage("Preparing a workspace bundle may require full base weights. Pull it without a download cap first."));
-    }
-    let remote = lookup(&client, raw).await?;
-    if let Ok(ModelRef::Trained { artifact, .. }) = &local {
-        if artifact.sha256 == remote.sha256 {
-            return local;
+    let remote = match lookup(&client, raw).await {
+        Ok(remote) => remote,
+        Err(e)
+            if local.is_ok()
+                && ctx.global.profile.is_none()
+                && ctx.global.base_url.is_none()
+                && e.exit == crate::output::EXIT_NOT_FOUND =>
+        {
+            return local
         }
-    }
-    let artifact = bundle::fetch(ctx, &client, &remote).await?;
+        Err(e) if local.is_ok() => {
+            return Err(e.hint("Use --offline to select the standalone version on this device."))
+        }
+        Err(e) => return Err(e),
+    };
+    let artifact = bundle::fetch(ctx, &client, &remote, opts.max_download_gb.is_some()).await?;
     Ok(ModelRef::Trained {
         id: if raw.contains('@') {
             artifact.id.clone()

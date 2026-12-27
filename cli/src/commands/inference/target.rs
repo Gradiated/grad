@@ -74,7 +74,7 @@ pub(super) fn cloud_context(ctx: &Ctx, file: &ConfigFile) -> Ctx {
 }
 
 fn endpoint(url: &str) -> Target {
-    if config::normalize_base_url(url) == DEFAULT_BASE_URL {
+    if crate::commands::cloud_endpoint(url) {
         Target::Cloud
     } else {
         Target::Server
