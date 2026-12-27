@@ -62,7 +62,7 @@ fn owner(client: &Client) -> Option<Owner> {
     let file = ConfigFile::load(r.config_path.as_deref()?).ok()?;
     let profile = file.profiles.get(&r.profile)?;
     let saved = profile.api_key.as_ref().or(profile.access_token.as_ref())?;
-    if r.api_key.as_ref() != Some(saved)
+    if client.current_token().as_ref() != Some(saved)
         || (profile.api_key.is_some() && !matches!(r.api_key_source, Source::Profile(_)))
     {
         return None;
@@ -195,6 +195,9 @@ impl Delivery {
                     if let Some(expected) = &self.bundle_sha {
                         let path = self.directory.join("artifact.grad.tar.gz");
                         let snapshot = model_snapshot(path, expected.clone()).await?;
+                        if owner(client).as_ref() != Some(&self.owner) {
+                            return Err(CliError::usage("Login changed during model backup."));
+                        }
                         let import = client
                             .runs()
                             .save_device_model(
@@ -206,6 +209,7 @@ impl Delivery {
                         self.validation = Some(import.id);
                     }
                     fs::remove_file(dir.join("state.json"))?;
+                    let _ = fs::remove_file(dir.join("delivery.lock"));
                     let _ = fs::remove_dir(dir);
                 }
                 return Ok(ack.cancel_requested);
@@ -259,7 +263,7 @@ pub(super) async fn execute(
     private_dir(&root)?;
     let dir = root.join(&run_id);
     private_dir(&dir)?;
-    let guard = File::open(&dir)?;
+    let guard = File::create_new(dir.join("delivery.lock"))?;
     guard.try_lock().map_err(io::Error::other)?;
     let report = DeviceRunReport {
         run_id: run_id.clone(),
@@ -318,6 +322,7 @@ pub(super) async fn execute(
     }
     let delivered = if !job.directory.join("records.sha256").is_file() {
         let _ = fs::remove_file(dir.join("state.json"));
+        let _ = fs::remove_file(dir.join("delivery.lock"));
         let _ = fs::remove_dir(&dir);
         false
     } else {
@@ -416,7 +421,9 @@ pub(crate) async fn sync(client: &Client) -> CliResult<usize> {
             continue;
         }
         let dir = entry.path();
-        let Ok(lock) = File::open(&dir) else { continue };
+        let Ok(lock) = File::options().write(true).open(dir.join("delivery.lock")) else {
+            continue;
+        };
         if lock.try_lock().is_err() {
             continue;
         }
