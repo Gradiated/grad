@@ -26,6 +26,8 @@ export const RUST_MODELS = [
   "DeviceModelRequest",
   "DeviceRunAck",
   "DeviceRunReport",
+  "TrainingInputRequest",
+  "TrainingInputResult",
   "Environment",
   "EnvironmentTaskMeta",
   "EvalOutput",

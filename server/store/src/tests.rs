@@ -4744,3 +4744,34 @@ async fn device_reports_are_isolated_monotone_and_never_runnable() {
     drop(c);
     db.cleanup().await;
 }
+
+#[tokio::test]
+async fn training_input_is_workspace_scoped_and_never_appends() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    let sha = "a".repeat(64);
+    let records = [
+        json!({"id":"row:0","messages":[{"role":"user","content":"Hi"},{"role":"assistant","content":"Hello"}]}),
+    ];
+    assert!(s.training_input("a", &sha, None).await.unwrap().is_none());
+    let insert = || s.training_input("a", &sha, Some(&records));
+    let (a, b) = tokio::join!(insert(), insert());
+    let a = a.unwrap().unwrap();
+    let b = b.unwrap().unwrap();
+    assert_eq!(a["version"], 1);
+    assert_eq!(a["id"], b["id"]);
+    assert_eq!(
+        s.training_input("a", &sha, None).await.unwrap().unwrap()["id"],
+        a["id"]
+    );
+    assert!(s.training_input("b", &sha, None).await.unwrap().is_none());
+    let other = format!("{}bbbbbbbbbbbbbbbb", &sha[..48]);
+    assert!(matches!(
+        s.training_input("a", &other, Some(&records)).await,
+        Err(StoreError::Conflict)
+    ));
+    db.cleanup().await;
+}

@@ -261,6 +261,39 @@ pub(super) fn push_response(
     )
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct TrainingInput {
+    sha256: String,
+    commit: bool,
+}
+
+pub(super) async fn training_input(
+    State(state): State<AppState>,
+    Extension(user): Extension<Principal>,
+    Json(body): Json<TrainingInput>,
+) -> Result<Json<Value>> {
+    let ws = user.require("datasets:write")?;
+    let sha = &body.sha256;
+    crate::uploads::staging(ws, sha)?;
+    let mut existing = state.store.training_input(ws, sha, None).await?;
+    if existing.is_none() && body.commit {
+        let rows = crate::uploads::read_records(&state, ws, sha, Some("jsonl")).await?;
+        let mut records = validate(rows).await?;
+        // Match the planner's fallback split key when the file has no IDs.
+        for (i, row) in records.iter_mut().enumerate() {
+            if row.get("id").is_none() {
+                row["id"] = json!(format!("row:{i}"));
+            }
+        }
+        existing = state.store.training_input(ws, sha, Some(&records)).await?;
+    }
+    Ok(Json(match existing {
+        Some(dataset) => json!({"upload_required":false,"dataset":dataset}),
+        None => json!({"upload_required":true}),
+    }))
+}
+
 pub(super) async fn push(
     State(state): State<AppState>,
     Extension(user): Extension<Principal>,

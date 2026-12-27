@@ -1938,6 +1938,21 @@ func (c *Client) ScoreDataset(ctx context.Context, name string, body *ScoreDatas
 	return &out, nil
 }
 
+// StageTrainingInput calls POST /v1/training-inputs.
+//
+// Resolve a file-backed training input in the active workspace. Always train on version 1. Requires datasets:write.
+func (c *Client) StageTrainingInput(ctx context.Context, body *TrainingInputRequest, opts ...RequestOption) (*TrainingInputResult, error) {
+	if body == nil {
+		return nil, &GradError{Code: "invalid_request", Message: "StageTrainingInput: body is required"}
+	}
+	spec := RequestSpec{Method: "POST", Path: "/v1/training-inputs", Body: body}
+	var out TrainingInputResult
+	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
 // StreamTrainerOp opens GET /v1/trainers/{id}/ops/{op_id}/stream as a Server-Sent Events stream (resume with WithLastEventID).
 func (c *Client) StreamTrainerOp(ctx context.Context, id string, opID string, opts ...RequestOption) (*SSEStream, error) {
 	p0, err := EscapePathParam("id", id)

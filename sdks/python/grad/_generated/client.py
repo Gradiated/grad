@@ -3055,6 +3055,22 @@ TrainerWorkerStats = TypedDict(
     },
 )
 
+TrainingInputRequest = TypedDict(
+    "TrainingInputRequest",
+    {
+        "sha256": "str",
+        "commit": "bool",
+    },
+)
+
+TrainingInputResult = TypedDict(
+    "TrainingInputResult",
+    {
+        "upload_required": "bool",
+        "dataset": "NotRequired[Dataset]",
+    },
+)
+
 TrajectoryInput = TypedDict(
     "TrajectoryInput",
     {
@@ -3626,6 +3642,8 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "TrainerWorkerOp": frozenset({"adapter_format", "adapter_key", "adapter_url", "id", "media_urls", "request", "request_url", "seq", "type"}),
     "TrainerWorkerSampleOp": frozenset({"id", "media_urls", "request", "request_url", "snapshot_seq"}),
     "TrainerWorkerStats": frozenset({"gpu_memory_used_bytes", "gpu_utilization", "phase", "tokens_per_second"}),
+    "TrainingInputRequest": frozenset({"commit", "sha256"}),
+    "TrainingInputResult": frozenset({"dataset", "upload_required"}),
     "TrajectoryInput": frozenset({"features", "media", "messages", "payload", "tools"}),
     "TrajectoryOutput": frozenset({"payload", "turns"}),
     "UpdateCheckpointRequest": frozenset({"metadata", "ttl_s"}),
@@ -3776,6 +3794,7 @@ OPERATIONS: dict[str, tuple[str, str]] = {
     "sample_trainer_snapshot": ("POST", "/v1/trainers/{id}/snapshots/{seq}/sample"),
     "save_device_model": ("POST", "/v1/device-runs/model"),
     "score_dataset": ("POST", "/v1/datasets/{name}/score"),
+    "stage_training_input": ("POST", "/v1/training-inputs"),
     "stream_trainer_op": ("GET", "/v1/trainers/{id}/ops/{op_id}/stream"),
     "sync_source": ("POST", "/v1/sources/{id}/sync"),
     "test_integration": ("POST", "/v1/integrations/{name}/test"),
@@ -4204,6 +4223,10 @@ class GeneratedApiClient:
     def score_dataset(self, name: str, body: ScoreDatasetRequest | Mapping[str, Any], *, idempotency_key: str | None = None, timeout: float | None = None) -> EvalRun:
         """Score a dataset's records with a rubric (async; the scores become the next version)."""
         return cast("EvalRun", self._t.request("POST", f"/v1/datasets/{quote_path_param(name, 'name')}/score", json_body=body, headers={"Idempotency-Key": idempotency_key or new_idempotency_key()}, timeout=timeout))
+
+    def stage_training_input(self, body: TrainingInputRequest | Mapping[str, Any], *, timeout: float | None = None) -> TrainingInputResult:
+        """Resolve a file-backed training input in the active workspace. Always train on version 1. Requires datasets:write.."""
+        return cast("TrainingInputResult", self._t.request("POST", "/v1/training-inputs", json_body=body, timeout=timeout))
 
     def stream_trainer_op(self, id: str, op_id: str, *, timeout: float | None = None) -> Any:
         """Stream incremental token deltas of a sample op as Server-Sent Events."""

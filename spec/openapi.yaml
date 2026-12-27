@@ -3550,6 +3550,26 @@ components:
         tokens_per_sec:
           type: number
       required: [step, tokens, loss]
+    TrainingInputRequest:
+      type: object
+      additionalProperties: false
+      required: [sha256, commit]
+      properties:
+        sha256:
+          type: string
+          pattern: ^[0-9a-f]{64}$
+          description: Digest of the validated UTF-8 JSONL snapshot.
+        commit:
+          type: boolean
+          description: If absent in this workspace, consume the existing staged upload with this digest.
+    TrainingInputResult:
+      type: object
+      required: [upload_required]
+      properties:
+        upload_required:
+          type: boolean
+        dataset:
+          $ref: "#/components/schemas/Dataset"
     DeviceRunReport:
       type: object
       additionalProperties: false
@@ -14915,6 +14935,72 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/RunProject"
+        "400":
+          description: Malformed request.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "401":
+          description: Authentication required.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "403":
+          description: Insufficient scope.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "404":
+          description: Resource not found.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "409":
+          description: Conflict.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          description: Validation failed.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "500":
+          description: Internal error.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "503":
+          description: Dependency unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+  /v1/training-inputs:
+    post:
+      operationId: stageTrainingInput
+      summary: Resolve a file-backed training input in the active workspace. Always train on version 1. Requires datasets:write.
+      tags: *a3
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TrainingInputRequest"
+      responses:
+        "200":
+          description: Existing or newly created dataset, or an instruction to stage the JSONL file.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TrainingInputResult"
         "400":
           description: Malformed request.
           content:

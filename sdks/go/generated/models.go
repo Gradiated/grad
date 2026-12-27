@@ -6115,6 +6115,20 @@ type TrainerUtilization struct {
 	ReadyS  float64 `json:"ready_s"`
 }
 
+// TrainingInputRequest is generated from the OpenAPI schema.
+type TrainingInputRequest struct {
+	// SHA256 Digest of the validated UTF-8 JSONL snapshot.
+	SHA256 string `json:"sha256"`
+	// Commit If absent in this workspace, consume the existing staged upload with this digest.
+	Commit bool `json:"commit"`
+}
+
+// TrainingInputResult is generated from the OpenAPI schema.
+type TrainingInputResult struct {
+	UploadRequired bool     `json:"upload_required"`
+	Dataset        *Dataset `json:"dataset,omitempty"`
+}
+
 // TrajectoryInput is generated from the OpenAPI schema.
 type TrajectoryInput struct {
 	Messages []ChatMessage    `json:"messages,omitzero"`

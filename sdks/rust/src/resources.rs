@@ -441,6 +441,18 @@ impl Datasets<'_> {
         get(self.c, Req::post("/v1/datasets").json(b)).await
     }
 
+    /// Resolve or commit a single file snapshot, without appending to a named dataset.
+    pub async fn training_input(
+        &self,
+        request: &TrainingInputRequest,
+    ) -> Result<TrainingInputResult> {
+        get(
+            self.c,
+            Req::post("/v1/training-inputs").json(body(request)?),
+        )
+        .await
+    }
+
     /// Append records as a new dataset version (creates the dataset if needed).
     /// Small pushes go inline; pushes exceeding inline limits are gzipped, uploaded via
     /// `/v1/uploads`, and committed atomically as a single version.

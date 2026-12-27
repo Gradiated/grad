@@ -240,6 +240,7 @@ fn router(
             "/device-runs",
             post(device::report).layer(DefaultBodyLimit::max(128 * 1024)),
         )
+        .route("/training-inputs", post(datasets::training_input))
         .route("/device-runs/model", post(device::save_model))
         .route("/runs", get(runs::list).post(runs::create))
         .merge(projects::routes(state.store.clone()))

@@ -4211,6 +4211,25 @@ pub struct TrainerUtilization {
     pub ready_s: f64,
 }
 
+/// Generated from the OpenAPI schema `TrainingInputRequest`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TrainingInputRequest {
+    /// Digest of the validated UTF-8 JSONL snapshot.
+    pub sha256: String,
+    /// If absent in this workspace, consume the existing staged upload with this digest.
+    pub commit: bool,
+}
+
+/// Generated from the OpenAPI schema `TrainingInputResult`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TrainingInputResult {
+    pub upload_required: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dataset: Option<Dataset>,
+}
+
 /// Generated from the OpenAPI schema `TrajectoryInput`.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]

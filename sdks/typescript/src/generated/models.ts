@@ -3012,6 +3012,18 @@ export interface TrainerUsage {
   sampledTokens?: number | undefined;
 }
 
+export interface TrainingInputRequest {
+  /** Digest of the validated UTF-8 JSONL snapshot. */
+  sha256: string;
+  /** If absent in this workspace, consume the existing staged upload with this digest. */
+  commit: boolean;
+}
+
+export interface TrainingInputResult {
+  uploadRequired: boolean;
+  dataset?: Dataset | undefined;
+}
+
 export interface TrajectoryInput {
   messages?: Array<ChatMessage> | undefined;
   tools?: Array<Record<string, unknown>> | undefined;

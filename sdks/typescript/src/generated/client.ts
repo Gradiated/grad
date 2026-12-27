@@ -96,6 +96,8 @@ import type {
   TrainerOp,
   TrainerRenderRequest,
   TrainerSessionsResponse,
+  TrainingInputRequest,
+  TrainingInputResult,
   UpdateCheckpointRequest,
   UpdateIntegrationRequest,
   UpdateSourceRequest,
@@ -262,6 +264,7 @@ export const CODEC: CodecTable = {
   "TrainerSessionTrajectory": { o: [["rolloutId", "rollout_id", 0], ["sessionId", "session_id", 0], ["segments", "segments", { a: "TrainerSessionSegment" }], ["finishReason", "finish_reason", 0], ["usage", "usage", { o: [["promptTokens", "prompt_tokens", 0], ["completionTokens", "completion_tokens", 0], ["costUsd", "cost_usd", 0]] }]] },
   "TrainerSessionsResponse": { o: [["data", "data", { a: "TrainerSessionTrajectory" }]] },
   "TrainerUsage": { o: [["costUsd", "cost_usd", 0], ["promptTokens", "prompt_tokens", 0], ["sampledTokens", "sampled_tokens", 0]] },
+  "TrainingInputResult": { o: [["uploadRequired", "upload_required", 0], ["dataset", "dataset", "Dataset"]] },
   "TrajectoryInput": { o: [["messages", "messages", { a: "ChatMessage" }]] },
   "TrajectoryOutput": { o: [["turns", "turns", { a: "ChatMessage" }]] },
   "UpdateCheckpointRequest": { o: [["ttlS", "ttl_s", 0]] },
@@ -1624,6 +1627,16 @@ export class ApiClient {
   async scoreDataset(name: string, body: ScoreDatasetRequest, options?: RequestOptions): Promise<EvalRun> {
     const data = await this.transport.json({ method: "POST", path: `/v1/datasets/${encodePathParam(name, "name")}/score`, json: body, idempotent: true }, options);
     return convertKeys(CODEC, "EvalRun", data, "decode") as EvalRun;
+  }
+
+  /**
+   * Resolve a file-backed training input in the active workspace. Always train on version 1. Requires datasets:write.
+   *
+   * `POST /v1/training-inputs`
+   */
+  async stageTrainingInput(body: TrainingInputRequest, options?: RequestOptions): Promise<TrainingInputResult> {
+    const data = await this.transport.json({ method: "POST", path: `/v1/training-inputs`, json: body }, options);
+    return convertKeys(CODEC, "TrainingInputResult", data, "decode") as TrainingInputResult;
   }
 
   /**
