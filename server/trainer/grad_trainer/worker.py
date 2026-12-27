@@ -478,6 +478,7 @@ class _JobState:
     setup_progress: "_SetupProgress | None" = None
     # The step report in flight (sent while the next step trains).
     progress: Future[dict[str, Any]] | None = None
+    tracker_logged: threading.Event = field(default_factory=threading.Event)
     reports: SimpleQueue[tuple[dict[str, Any], Future[dict[str, Any]]] | None] = field(default_factory=SimpleQueue)
     # Per attempt, owned by the single reporting thread until completion.
     pending_metrics: deque[dict[str, Any]] = field(default_factory=lambda: deque(maxlen=64))
@@ -1008,6 +1009,7 @@ class TrainerWorker:
             # work behind it. The hand-back carries this step's token count.
             return True
 
+        state.tracker_logged.clear()
         state.progress = Future()
         state.reports.put((point, state.progress))
         if state.step_seconds is None or state.step_seconds >= self.background_report_max_step_s:
@@ -1019,7 +1021,10 @@ class TrainerWorker:
         while (report := state.reports.get()) is not None:
             point, result = report
             try:
-                trackers.log(point)
+                try:
+                    trackers.log(point)
+                finally:
+                    state.tracker_logged.set()
                 if len(pending) == pending.maxlen:
                     # The connection may have recovered just as the buffer filled.
                     reply = self._flush_progress(state)
@@ -1558,12 +1563,24 @@ class TrainerWorker:
         finally:
             state.reports.put(None)
             self._settle_progress(state, quiet=True)
-            # Even on reclaim, never finish a tracker concurrently with log().
-            pending = state.progress
-            if pending is None:
-                trackers.finish(state.final_status)
-            else:
-                pending.add_done_callback(lambda _: trackers.finish(state.final_status))
+            self._finish_trackers(state, trackers)
+
+    def _finish_trackers(self, state: _JobState, trackers: Loggers) -> None:
+        if not trackers.active:
+            return
+        if not self._shutdown.is_set() and state.progress is None:
+            trackers.finish(state.final_status)
+            return
+
+        # On reclaim, wait only for log(), not the subsequent Grad POST. Both
+        # logging and finalization share at most two seconds of remaining grace.
+        now = time.monotonic()
+        deadline = min(now + 2.0, state.reclaim_deadline or now)
+        if state.progress is not None and not state.tracker_logged.wait(max(0.0, deadline - now)):
+            return
+        finish = threading.Thread(target=trackers.finish, args=(state.final_status,), daemon=True)
+        finish.start()
+        finish.join(max(0.0, deadline - time.monotonic()))
 
     def _train(
         self,

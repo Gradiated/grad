@@ -584,9 +584,41 @@ class WorkerProtocolTests(unittest.TestCase):
         self.assertNotIn("spot", json.dumps(events).lower())
         self.assertNotIn("preempt", json.dumps(events).lower())
 
-    def test_sigterm_exits_before_a_stalled_progress_reply(self) -> None:
+    def test_tracker_shutdown_respects_remaining_grace_and_never_races_log(self) -> None:
+        worker = self.worker(self.server())
+        worker.request_shutdown()
+        state = worker_module._JobState(job_id="run_1", attempt=1, final_status="abandoned")
+        state.progress = Future()
+        trackers = mock.Mock()
+        state.reclaim_deadline = time.monotonic()
+        worker._finish_trackers(state, trackers)
+        trackers.finish.assert_not_called()  # log() is still running
+
+        state.tracker_logged.set()
         release = threading.Event()
-        srv = self.server(jobs=[train_job()], gates={"progress": release}, fail_next={"progress": [0]})
+        trackers.finish.side_effect = lambda _: release.wait(5)
+        state.reclaim_deadline = time.monotonic() + 0.2
+        try:
+            thread = threading.Thread(target=worker._finish_trackers, args=(state, trackers), daemon=True)
+            thread.start()
+            thread.join(1)
+            self.assertFalse(thread.is_alive())
+            trackers.finish.assert_called_once_with("abandoned")
+        finally:
+            release.set()
+
+    def test_sigterm_exits_before_a_stalled_progress_reply(self) -> None:
+        from test_loggers import FakeTracker, LOOPBACK_ALLOWED, MLFLOW_REPLIES, WANDB_REPLIES
+
+        tracker = FakeTracker({**MLFLOW_REPLIES, **WANDB_REPLIES})
+        self.addCleanup(tracker.close)
+        job = train_job()
+        job["loggers"] = [
+            {"kind": "mlflow", "tracking_uri": tracker.url},
+            {"kind": "wandb", "host": tracker.url, "project": "test", "api_key": "test"},
+        ]
+        release = threading.Event()
+        srv = self.server(jobs=[job], gates={"progress": release}, fail_next={"progress": [0]})
         # Only a subprocess exercises Python's interpreter shutdown hooks.
         script = """
 import sys
@@ -601,6 +633,7 @@ sys.exit(worker.serve_forever())
 """
         with subprocess.Popen(
             [sys.executable, "-c", script, srv.base_url, self.tmp.name, KEY],
+            env={**os.environ, **LOOPBACK_ALLOWED},
             cwd=Path(__file__).resolve().parents[1],
         ) as process:
             try:
@@ -612,6 +645,11 @@ sys.exit(worker.serve_forever())
                 process.terminate()
                 self.assertEqual(process.wait(timeout=5), 0)
                 self.assert_reclaimed(srv, 1)
+                updates = tracker.bodies("/api/2.0/mlflow/runs/update")
+                self.assertEqual([u["status"] for u in updates], ["KILLED"])
+                history, end = tracker.bodies("/files/team/test/")
+                self.assertIn("wandb-history.jsonl", history["files"])
+                self.assertEqual(end, {"complete": True, "exitcode": 1})
             finally:
                 release.set()
                 if process.poll() is None:
