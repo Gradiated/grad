@@ -37,7 +37,6 @@ pub struct Config {
     pub(crate) migrate: bool,
     pub(crate) storage_dir: PathBuf,
     pub(crate) worker: bool,
-    pub(crate) advertise_registered_job_api: bool,
     pub(crate) device: Option<String>,
     device_info: Option<DeviceInfo>,
     pub(crate) ui_enabled: bool,
@@ -73,7 +72,6 @@ impl Config {
             migrate: true,
             storage_dir: PathBuf::from(".grad/storage"),
             worker: false,
-            advertise_registered_job_api: false,
             device: None,
             device_info: None,
             ui_enabled: true,
@@ -287,7 +285,6 @@ impl Config {
         config.include_dev = flag("GRAD_DEV_MODELS", false)?;
         config.migrate = flag("MIGRATE_ON_BOOT", true)?;
         config.worker = flag("GRAD_LOCAL_WORKER", false)?;
-        config.advertise_registered_job_api = flag("GRAD_ADVERTISE_REGISTERED_JOB_API", false)?;
         config.device = value("GRAD_TRAINER_DEVICE");
         if config.worker {
             if let Some(raw) = value("GRAD_LOCAL_DEVICE_INFO") {
@@ -390,7 +387,6 @@ mod tests {
             ("GRAD_PUBLIC_URL", "https://example.test/invalid/path"),
             ("PORT", "0"),
             ("GRAD_LOCAL_WORKER", "yes"),
-            ("GRAD_ADVERTISE_REGISTERED_JOB_API", "invalid"),
             ("REDIS_REQUIRED_AT_STARTUP", "1"),
             ("GRAD_MAX_RUNNING_PER_WORKSPACE_EVAL", "-1"),
             ("GRAD_MAX_QUEUED_PER_WORKSPACE", "0"),

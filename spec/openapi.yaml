@@ -3619,12 +3619,6 @@ components:
         last_seen_at:
           type: string
           nullable: true
-        dedicated_job_api:
-          type: boolean
-          description: >-
-            Returned on registration. When true, use the training operations of the
-            worker protocol at /v1/workers/trainer-jobs/ with the registered worker
-            credential. When absent or false, use /v1/trainer-jobs/ over a trusted network.
     WorkerList:
       type: object
       required: [data]

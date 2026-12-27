@@ -70,12 +70,8 @@ fn attempt(req: &Value) -> Result<i32> {
         .ok_or_else(|| Problem::invalid("Expected an attempt number."))
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct DedicatedApi;
-
 async fn claim(
     State(s): State<AppState>,
-    dedicated: Option<Extension<DedicatedApi>>,
     Extension(w): Extension<Worker>,
     Json(mut body): Json<Value>,
 ) -> Result<Json<Value>> {
@@ -167,15 +163,6 @@ async fn claim(
                     _ => (),
                 }
                 return Err(error);
-            }
-            if dedicated.is_some() {
-                if let Some(path) = job["dataset"]["download_url"]
-                    .as_str()
-                    .and_then(|u| u.strip_prefix("/v1/trainer-jobs/"))
-                {
-                    job["dataset"]["download_url"] =
-                        json!(format!("/v1/workers/trainer-jobs/{path}"));
-                }
             }
             break;
         }

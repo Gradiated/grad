@@ -1439,20 +1439,12 @@ class WorkerProtocolTests(unittest.TestCase):
         self.assertEqual(steady.run_once()["status"], "completed")
         self.assertEqual(exits, [70])
 
-    def test_registered_protocol_changes_only_job_paths(self) -> None:
-        base = "https://example.test/grad"
-        env = {"GRAD_SERVER_URL": base, "GRAD_WORKER_TOKEN": "gradwr_fixture"}
-        legacy = worker_from_env(env).client
-        dedicated = worker_from_env({**env, "GRAD_REGISTERED_JOB_API": "1"}).client
-        managed = worker_from_env({**env, "GRAD_REGISTERED_JOB_API": "1", "GRAD_WORKER_TOKEN": "platform"}).client
-        for suffix in ("claim", "run_1/dataset?attempt=2", "run_1/complete"):
-            path = "/v1/trainer-jobs/" + suffix
-            self.assertEqual(legacy.resolve(path), base + path)
-            self.assertEqual(managed.resolve(path), base + path)
-            self.assertEqual(dedicated.resolve(path), base + "/v1/workers/trainer-jobs/" + suffix)
-        self.assertEqual(dedicated.resolve("/uploads/ticket"), base + "/uploads/ticket")
-        signed = "https://storage.test/v1/trainer-jobs/file?signature=example"
-        self.assertEqual(dedicated.resolve(signed), signed)
+    def test_worker_job_path_follows_the_credential(self) -> None:
+        env = {"GRAD_SERVER_URL": "https://example.test/grad"}
+        registered = worker_from_env({**env, "GRAD_WORKER_TOKEN": "gradwr_fixture"})
+        platform = worker_from_env({**env, "GRAD_WORKER_TOKEN": "platform"})
+        self.assertEqual(registered.jobs_path, "/v1/workers/trainer-jobs")
+        self.assertEqual(platform.jobs_path, "/v1/trainer-jobs")
 
     def test_kinds_from_the_environment(self) -> None:
         srv = self.server()

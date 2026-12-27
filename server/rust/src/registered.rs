@@ -40,20 +40,17 @@ pub(super) async fn register(
             "Choose a private worker name and provide its token digest.",
         ));
     }
-    let mut worker = state
-        .store
-        .register_worker(
-            ws,
-            &user.execution_identity(),
-            &input.name,
-            &input.token_sha256,
-        )
-        .await?;
-    // Route support on the server alone says nothing about the gateway.
-    if state.advertise_registered_job_api {
-        worker["dedicated_job_api"] = json!(true);
-    }
-    Ok(Json(worker))
+    Ok(Json(
+        state
+            .store
+            .register_worker(
+                ws,
+                &user.execution_identity(),
+                &input.name,
+                &input.token_sha256,
+            )
+            .await?,
+    ))
 }
 
 pub(super) async fn list(

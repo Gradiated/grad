@@ -235,9 +235,6 @@ async fn start(
             cmd.env(k, v);
         }
     }
-    if w.dedicated_job_api == Some(true) {
-        cmd.env("GRAD_REGISTERED_JOB_API", "1");
-    }
     cmd.envs(settings)
         .env("GRAD_COMPUTE_LOCK", crate::native::reservation_path()?)
         .env("GRAD_DRAIN_PATH", dir.join("drain"))

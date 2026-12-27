@@ -240,7 +240,6 @@ class ProtocolClient:
         base_url: str,
         api_key: str | TokenSource | None,
         *,
-        registered_job_api: bool = False,
         timeout_s: float = 60.0,
         retry_base_s: float = 0.5,
         retry_cap_s: float = 30.0,
@@ -252,7 +251,6 @@ class ProtocolClient:
                 f"Invalid grad-server URL {base_url!r}; expected http(s)://host[:port]."
             )
         self.base_url = base_url.rstrip("/")
-        self._registered_job_api = registered_job_api
         self._origin = (parsed.scheme, parsed.netloc.lower())
         self._token: TokenSource = api_key if callable(api_key) else (lambda: api_key)
         self._rotating = callable(api_key)
@@ -268,8 +266,6 @@ class ProtocolClient:
         """Absolute URLs pass through; server paths are joined to the base URL."""
         if urllib.parse.urlparse(url).scheme:
             return url
-        if self._registered_job_api and url.startswith("/v1/trainer-jobs/"):
-            url = "/v1/workers/" + url.removeprefix("/v1/")
         return f"{self.base_url}/{url.lstrip('/')}"
 
     def _same_origin(self, url: str) -> bool:
@@ -525,7 +521,7 @@ class _Heartbeat(threading.Thread):
             wait = min(self.interval_s, random.uniform(1.0, 5.0))
             try:
                 resp = self.worker.client.post_json(
-                    f"/v1/trainer-jobs/{self.state.job_id}/heartbeat",
+                    f"{self.worker.jobs_path}/{self.state.job_id}/heartbeat",
                     {
                         "worker_id": self.worker.worker_id,
                         "attempt": self.state.attempt,
@@ -640,6 +636,10 @@ class TrainerWorker:
         wanted = {*kinds, *(["dataset"] if "import" in kinds else [])}
         self.kinds = [k for k in JOB_KINDS if k in wanted]
         self.client = client or ProtocolClient(server_url, api_key)
+        self.jobs_path = (
+            "/v1/workers/trainer-jobs" if isinstance(api_key, str) and api_key.startswith("gradwr_")
+            else "/v1/trainer-jobs"
+        )
         # The lease belongs to this process, not to the configured name: a
         # restarted container keeps its GRAD_WORKER_ID (a pod name), and must
         # take a new, billed attempt instead of re-entering its own (r8 B6/B7).
@@ -1068,7 +1068,7 @@ class TrainerWorker:
         payload["device"] = "gpu" if gpu else "cpu"
         if gpu:
             payload["gpu"] = gpu
-        resp = self.client.post_json("/v1/trainer-jobs/claim", payload, attempts=5)
+        resp = self.client.post_json(f"{self.jobs_path}/claim", payload, attempts=5)
         protocol = resp.get("protocol")
         if protocol not in (None, PROTOCOL_VERSION):
             raise RuntimeError(
@@ -1231,7 +1231,7 @@ class TrainerWorker:
                     # Authenticate even when inference owns the device. An
                     # empty poll cannot lease work or advertise capacity.
                     self.client.post_json(
-                        "/v1/trainer-jobs/claim", {"worker_id": self.worker_id, "kinds": []}, attempts=1
+                        f"{self.jobs_path}/claim", {"worker_id": self.worker_id, "kinds": []}, attempts=1
                     )
                     Path(drain).with_name("ready").write_text(generation)
                     generation = None
@@ -1335,7 +1335,7 @@ class TrainerWorker:
             raise LeaseLost()
         try:
             return self.client.post_json(
-                f"/v1/trainer-jobs/{state.job_id}/{suffix}",
+                f"{self.jobs_path}/{state.job_id}/{suffix}",
                 {**self._ref(state), **payload},
                 attempts=attempts,
                 **({"timeout_s": timeout_s} if timeout_s is not None else {}),
@@ -1861,7 +1861,7 @@ class TrainerWorker:
         try:
             extra: dict[str, Any] = {}
             if op == "fold":
-                plan = f"/v1/trainer-jobs/{urllib.parse.quote(state.job_id)}/dataset?attempt={state.attempt}"
+                plan = f"{self.jobs_path}/{urllib.parse.quote(state.job_id)}/dataset?attempt={state.attempt}"
                 extra["resign"] = lambda: self.client.get_json(plan)
                 extra["progress"] = _fold_progress(spec)
             result = run(spec, job_dir / op, download=self.client.download_planned, upload=upload, should_stop=state.stop.is_set, **extra)
@@ -2142,11 +2142,7 @@ def worker_from_env(env: Mapping[str, str]) -> TrainerWorker:
         telemetry.serve(int(port), env.get("GRAD_WORKER_METRICS_HOST", "0.0.0.0"))
     return TrainerWorker(
         server_url=server_url,
-        client=ProtocolClient(
-            server_url, api_key,
-            registered_job_api=env.get("GRAD_REGISTERED_JOB_API") == "1"
-            and isinstance(api_key, str) and api_key.startswith("gradwr_"),
-        ),
+        api_key=api_key,
         worker_id=env.get("GRAD_WORKER_ID") or None,
         lease_seconds=int(env.get("GRAD_LEASE_SECONDS", "180")),
         poll_interval_s=float(env.get("GRAD_POLL_INTERVAL_S", "1.0")),
@@ -2277,7 +2273,7 @@ def main() -> None:
                 # servers reject it and expire the last sighting normally.
                 worker.client.timeout_s = 2
                 worker.client.post_json(
-                    "/v1/trainer-jobs/claim", {"worker_id": worker.worker_id, "kinds": []}, attempts=1
+                    f"{worker.jobs_path}/claim", {"worker_id": worker.worker_id, "kinds": []}, attempts=1
                 )
             except Exception:
                 _log("Could not withdraw worker availability; waiting for presence expiry", "warn")

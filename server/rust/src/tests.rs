@@ -598,7 +598,6 @@ async fn exercise_registration(url: String, _schema: String) {
     );
     assert!(!worker.to_string().contains(&token_sha256));
     let id = worker["id"].as_str().unwrap();
-    assert!(worker.get("dedicated_job_api").is_none());
     let claim = |path: &str, token: &str, host: &str, kind: &str| {
         Request::post(path)
             .header(header::AUTHORIZATION, format!("Bearer {token}"))
@@ -609,24 +608,29 @@ async fn exercise_registration(url: String, _schema: String) {
             .unwrap()
     };
     let public = "/v1/workers/trainer-jobs/claim";
-    for path in [public, "/v1/trainer-jobs/claim"] {
+    assert_eq!(
+        fixture
+            .send(claim(public, credential, id, "train"))
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    for (host, kind) in [(id, "import"), (id, "trainer"), ("other", "train")] {
         assert_eq!(
             fixture
-                .send(claim(path, credential, id, "train"))
+                .send(claim(public, credential, host, kind))
                 .await
                 .status(),
-            StatusCode::OK
+            StatusCode::FORBIDDEN
         );
-        for (host, kind) in [(id, "import"), (id, "trainer"), ("other", "train")] {
-            assert_eq!(
-                fixture
-                    .send(claim(path, credential, host, kind))
-                    .await
-                    .status(),
-                StatusCode::FORBIDDEN
-            );
-        }
     }
+    assert_eq!(
+        fixture
+            .send(claim("/v1/trainer-jobs/claim", credential, id, "train"))
+            .await
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
     assert_eq!(
         fixture
             .send(claim(
@@ -676,13 +680,11 @@ async fn exercise_registration(url: String, _schema: String) {
         .body(Body::empty())
         .unwrap();
     assert_eq!(fixture.send(req).await.status(), StatusCode::NO_CONTENT);
-    for path in [public, "/v1/trainer-jobs/claim"] {
-        assert_eq!(
-            fixture
-                .send(claim(path, credential, id, "train"))
-                .await
-                .status(),
-            StatusCode::UNAUTHORIZED
-        );
-    }
+    assert_eq!(
+        fixture
+            .send(claim(public, credential, id, "train"))
+            .await
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
 }

@@ -23,7 +23,8 @@ SELECT jsonb_build_object(
           CASE WHEN r.resolved_config->>'label_eval_id' IS NULL THEN coalesce(v.record_count,0)
           ELSE (SELECT count(*) FROM grad_eval_outputs o
                 WHERE o.eval_id=r.resolved_config->>'label_eval_id' AND o.output IS NOT NULL) END,
-          'download_url','/v1/trainer-jobs/'||j.id||'/dataset?attempt='||j.attempt),
+          'download_url',CASE WHEN j.payload->>'executor'='registered' THEN '/v1/workers/trainer-jobs/'
+                              ELSE '/v1/trainer-jobs/' END||j.id||'/dataset?attempt='||j.attempt),
     'resume',(SELECT jsonb_build_object('step',step,'checkpoint_id',id,'storage_key',storage_key) FROM grad_artifacts
         WHERE run_id=r.id AND kind='checkpoint' AND expired_at IS NULL AND (expires_at IS NULL OR expires_at>now())
         ORDER BY step DESC,attempt DESC LIMIT 1),

@@ -244,7 +244,7 @@ fn decode_hash(value: &str) -> Option<[u8; 32]> {
 
 pub(crate) async fn registered_worker(
     State(state): State<AppState>,
-    mut req: Request,
+    req: Request,
     next: Next,
 ) -> Result<Response> {
     let token = crate::internal::token(req.headers())?;
@@ -252,7 +252,6 @@ pub(crate) async fn registered_worker(
         return Err(unauthorized());
     }
     let worker = crate::registered::authenticate(&state, token).await?;
-    req.extensions_mut().insert(crate::queue::DedicatedApi);
     dispatch_worker(req, next, worker).await
 }
 
@@ -261,18 +260,10 @@ pub(crate) async fn worker(
     req: Request,
     next: Next,
 ) -> Result<Response> {
-    let token = crate::internal::token(req.headers())?;
-    let worker = if token.starts_with("gradwr_") {
-        if !req.uri().path().starts_with("/trainer-jobs/") {
-            return Err(unauthorized());
-        }
-        crate::registered::authenticate(&state, token).await?
-    } else {
-        state
-            .worker_auth
-            .authenticate(&state, req.headers())
-            .await?
-    };
+    let worker = state
+        .worker_auth
+        .authenticate(&state, req.headers())
+        .await?;
     dispatch_worker(req, next, worker).await
 }
 

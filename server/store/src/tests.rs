@@ -4878,11 +4878,13 @@ async fn registered_worker_assignments_are_fenced() {
         .is_none());
     let request = poll(id);
     let registered = s.worker_claim(&request).unwrap();
-    assert_eq!(
-        s.claim_training(&registered).await.unwrap().unwrap()["id"],
-        run["id"]
-    );
+    let job = s.claim_training(&registered).await.unwrap().unwrap();
     let run_id = run["id"].as_str().unwrap();
+    assert_eq!(job["id"], run_id);
+    assert_eq!(
+        job["dataset"]["download_url"],
+        format!("/v1/workers/trainer-jobs/{run_id}/dataset?attempt=1")
+    );
     let mut progress = request.clone();
     progress["attempt"] = json!(1);
     let lease = s.training_lease(run_id, &progress).await.unwrap();

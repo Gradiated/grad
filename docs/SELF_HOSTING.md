@@ -229,7 +229,7 @@ the compatibility, template and drain checks on rollback.
 
 For machines registered with `grad worker start`, route `/v1/workers` and its subpaths to the workspace API over HTTPS. Keep the platform's `/v1/trainer-jobs/` endpoints on the private network.
 
-Upgrade all API replicas and worker CLIs, then verify the gateway routes `/v1/workers/trainer-jobs/` to the API. Set `GRAD_ADVERTISE_REGISTERED_JOB_API=true` on all API replicas and restart the registered workers. This advertises the dedicated path on registration. It accepts only registered worker credentials and runs assigned to that registration. By default, registration keeps the original private path so existing self-hosted gateways can upgrade independently.
+Registered workers use `/v1/workers/trainer-jobs/` for training assigned to their registration. Upgrade the server and worker CLI together and restart registered workers. The 0.11.0 worker uses the old private path and cannot claim jobs from the updated server.
 
 For laptop reports, recovery and remote file submissions, also allow `/v1/device-runs`, `/v1/device-checkpoints` and `/v1/training-inputs` and their subpaths alongside the existing workspace routes. The worker needs outbound access to signed storage URLs. For local blob storage, also route the ticket endpoints `/uploads/`, `/objects/` and `/downloads/` under the configured public URL.
 
