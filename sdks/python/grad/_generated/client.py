@@ -445,6 +445,7 @@ CreateTrainerRequest = TypedDict(
 CreateUploadRequest = TypedDict(
     "CreateUploadRequest",
     {
+        "execution_identity": "NotRequired[str]",
         "purpose": "Literal['dataset_import', 'artifact_import', 'environment_bundle']",
         "filename": "str",
         "size_bytes": "int",
@@ -719,6 +720,15 @@ DeviceMetric = TypedDict(
         "lr": "NotRequired[float]",
         "eval_loss": "NotRequired[float]",
         "tokens_per_sec": "NotRequired[float]",
+    },
+)
+
+DeviceModelRequest = TypedDict(
+    "DeviceModelRequest",
+    {
+        "execution_identity": "str",
+        "run_id": "str",
+        "upload_id": "str",
     },
 )
 
@@ -3210,6 +3220,7 @@ WarningEvent = TypedDict(
 WhoamiResponse = TypedDict(
     "WhoamiResponse",
     {
+        "device_model_upload": "NotRequired[bool]",
         "execution_identity": "NotRequired[str]",
         "workspace_id": "str",
         "workspace_name": "str | None",
@@ -3419,7 +3430,7 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "CreateSourceRequest": frozenset({"max_records_per_day", "max_records_per_sync", "provider", "sample_rate", "schedule", "version_interval"}),
     "CreateTrainerEndpointTokenRequest": frozenset({"preserve_thinking", "reasoning_effort", "snapshot_seq", "thinking", "ttl_s"}),
     "CreateTrainerRequest": frozenset({"adapter", "autosave_every", "checkpoint_ttl_s", "from_artifact", "from_checkpoint", "idle_timeout_s", "max_cost_usd", "max_snapshots", "mode", "model", "name", "project", "snapshot_ttl_s", "task", "total_steps"}),
-    "CreateUploadRequest": frozenset({"filename", "purpose", "sha256", "size_bytes"}),
+    "CreateUploadRequest": frozenset({"execution_identity", "filename", "purpose", "sha256", "size_bytes"}),
     "CreatedApiKey": frozenset({"key", "secret"}),
     "CrossEntropyLoss": frozenset({"scale", "type"}),
     "Dataset": frozenset({"console_url", "created_at", "id", "metadata", "name", "ready_version", "record_count", "updated_at", "version", "workspace_id"}),
@@ -3441,6 +3452,7 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "DeploymentIdentity": frozenset({"organization_id", "organization_name", "organization_slug", "role", "user_id", "workspace_id", "workspace_name"}),
     "DeploymentPlaygroundCredential": frozenset({"expires_at", "secret"}),
     "DeviceMetric": frozenset({"eval_loss", "loss", "lr", "step", "tokens", "tokens_per_sec"}),
+    "DeviceModelRequest": frozenset({"execution_identity", "run_id", "upload_id"}),
     "DeviceRunAck": frozenset({"cancel_requested", "offset", "project_id"}),
     "DeviceRunReport": frozenset({"config", "dataset_sha256", "execution_identity", "metrics", "offset", "project", "run_id", "status", "total_steps"}),
     "DroLoss": frozenset({"beta", "scale", "type"}),
@@ -3628,7 +3640,7 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "UsageSummary": frozenset({"by_kind", "cost_usd", "from", "group_by", "groups", "records", "sampled_tokens", "to", "tokens", "top_evals", "top_runs"}),
     "WaitTrainerOpsRequest": frozenset({"ids", "wait_s"}),
     "WarningEvent": frozenset({"attempt", "message", "run_id", "seq", "step", "timestamp", "type"}),
-    "WhoamiResponse": frozenset({"auth_kind", "console_url", "deployment_mode", "execution_identity", "workspace_id", "workspace_name"}),
+    "WhoamiResponse": frozenset({"auth_kind", "console_url", "deployment_mode", "device_model_upload", "execution_identity", "workspace_id", "workspace_name"}),
 }
 """Property names of every object schema (for client-side typo checks)."""
 
@@ -3762,6 +3774,7 @@ OPERATIONS: dict[str, tuple[str, str]] = {
     "resume_run": ("POST", "/v1/runs/{id}/resume"),
     "revoke_api_key": ("DELETE", "/v1/keys/{id}"),
     "sample_trainer_snapshot": ("POST", "/v1/trainers/{id}/snapshots/{seq}/sample"),
+    "save_device_model": ("POST", "/v1/device-runs/model"),
     "score_dataset": ("POST", "/v1/datasets/{name}/score"),
     "stream_trainer_op": ("GET", "/v1/trainers/{id}/ops/{op_id}/stream"),
     "sync_source": ("POST", "/v1/sources/{id}/sync"),
@@ -4183,6 +4196,10 @@ class GeneratedApiClient:
     def sample_trainer_snapshot(self, id: str, seq: str, body: SnapshotSampleRequest | Mapping[str, Any], *, idempotency_key: str | None = None, timeout: float | None = None) -> TrainerOp:
         """Sample from a snapshot on the sample lane (no seq; runs between train ops)."""
         return cast("TrainerOp", self._t.request("POST", f"/v1/trainers/{quote_path_param(id, 'id')}/snapshots/{quote_path_param(seq, 'seq')}/sample", json_body=body, headers={"Idempotency-Key": idempotency_key or new_idempotency_key()}, timeout=timeout))
+
+    def save_device_model(self, body: DeviceModelRequest | Mapping[str, Any], *, timeout: float | None = None) -> ArtifactImport:
+        """Validate and save the completed local LoRA through the workspace artifact importer. Requires runs:write and artifacts:write.."""
+        return cast("ArtifactImport", self._t.request("POST", "/v1/device-runs/model", json_body=body, timeout=timeout))
 
     def score_dataset(self, name: str, body: ScoreDatasetRequest | Mapping[str, Any], *, idempotency_key: str | None = None, timeout: float | None = None) -> EvalRun:
         """Score a dataset's records with a rubric (async; the scores become the next version)."""

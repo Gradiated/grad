@@ -23,6 +23,7 @@ export const RUST_MODELS = [
   "DatasetRecordsPage",
   "DatasetVersionSummary",
   "DeleteEnvironmentResponse",
+  "DeviceModelRequest",
   "DeviceRunAck",
   "DeviceRunReport",
   "Environment",

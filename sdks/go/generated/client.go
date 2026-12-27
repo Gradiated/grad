@@ -1904,6 +1904,21 @@ func (c *Client) SampleTrainerSnapshot(ctx context.Context, id string, seq int, 
 	return &out, nil
 }
 
+// SaveDeviceModel calls POST /v1/device-runs/model.
+//
+// Validate and save the completed local LoRA through the workspace artifact importer. Requires runs:write and artifacts:write.
+func (c *Client) SaveDeviceModel(ctx context.Context, body *DeviceModelRequest, opts ...RequestOption) (*ArtifactImport, error) {
+	if body == nil {
+		return nil, &GradError{Code: "invalid_request", Message: "SaveDeviceModel: body is required"}
+	}
+	spec := RequestSpec{Method: "POST", Path: "/v1/device-runs/model", Body: body}
+	var out ArtifactImport
+	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
 // ScoreDataset calls POST /v1/datasets/{name}/score.
 //
 // Score a dataset's records with a rubric (async; the scores become the next version).

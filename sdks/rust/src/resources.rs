@@ -1298,6 +1298,15 @@ impl Client {
 
     /// [`Client::upload_file`] for a `purpose` (`dataset_import`, `artifact_import`, or `environment_bundle`).
     async fn upload_file_for(&self, path: &Path, purpose: &str) -> Result<UploadTicket> {
+        self.stage_file(path, purpose, None).await
+    }
+
+    async fn stage_file(
+        &self,
+        path: &Path,
+        purpose: &str,
+        owner: Option<&str>,
+    ) -> Result<UploadTicket> {
         let meta = std::fs::metadata(path).map_err(|e| Error::io(path, e))?;
         if !meta.is_file() {
             return Err(Error::InvalidInput(format!(
@@ -1316,15 +1325,20 @@ impl Client {
             .file_name()
             .map(|f| f.to_string_lossy().into_owned())
             .unwrap_or_else(|| "upload".into());
+        let mut request =
+            json!({"purpose":purpose,"filename":filename,"size_bytes":meta.len(),"sha256":sha});
+        if let Some(identity) = owner {
+            request["execution_identity"] = json!(identity);
+        }
         let ticket: UploadTicket = self
             .t()
-            .json(Req::post("/v1/uploads").json(json!({
-                "purpose": purpose,
-                "filename": filename,
-                "size_bytes": meta.len(),
-                "sha256": sha,
-            })))
+            .json(Req::post("/v1/uploads").json(request))
             .await?;
+        if ticket.upload_id != sha && owner.is_some() {
+            return Err(Error::InvalidInput(
+                "Unexpected device upload digest".into(),
+            ));
+        }
         let absolute = ticket.url.starts_with("http://") || ticket.url.starts_with("https://");
         let mut req = Req::new(Method::PUT, ticket.url.clone());
         req.absolute = absolute;
@@ -1614,6 +1628,25 @@ fn finish_run(run: Run) -> Result<Run> {
 }
 
 impl Runs<'_> {
+    /// Stage a completed adapter for validation in its original workspace.
+    pub async fn save_device_model(
+        &self,
+        id: &str,
+        identity: &str,
+        path: &Path,
+    ) -> Result<ArtifactImport> {
+        let ticket = self
+            .c
+            .stage_file(path, "artifact_import", Some(identity))
+            .await?;
+        let req = DeviceModelRequest {
+            run_id: id.to_owned(),
+            execution_identity: identity.to_owned(),
+            upload_id: ticket.upload_id,
+        };
+        get(self.c, Req::post("/v1/device-runs/model").json(body(&req)?)).await
+    }
+
     /// Append local progress. Replaying a batch returns the durable cursor.
     pub async fn report_device(&self, report: &DeviceRunReport) -> Result<DeviceRunAck> {
         get(self.c, Req::post("/v1/device-runs").json(json!(report))).await

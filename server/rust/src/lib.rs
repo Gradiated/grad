@@ -240,6 +240,7 @@ fn router(
             "/device-runs",
             post(device::report).layer(DefaultBodyLimit::max(128 * 1024)),
         )
+        .route("/device-runs/model", post(device::save_model))
         .route("/runs", get(runs::list).post(runs::create))
         .merge(projects::routes(state.store.clone()))
         .route("/runs/counts", get(runs::counts))
@@ -324,10 +325,9 @@ async fn whoami(
 ) -> Json<Value> {
     let console = console::base().map(|base| format!("{base}/runs"));
     let session = state.cloud.is_some() && cloud::is_session(&headers);
-    Json(
-        json!({"execution_identity":user.execution_identity(),"workspace_id":user.workspace, "workspace_name":user.workspace_name, "auth_kind":if state.local_unauthed{"dev"}else if session{"session"}else{"api_key"},
-        "deployment_mode":if state.cloud.is_some(){"cloud"}else{"self-hosted"}, "console_url":console}),
-    )
+    Json(json!({"execution_identity":user.execution_identity(),
+        "device_model_upload":user.require("runs:write").is_ok() && user.require("artifacts:write").is_ok(),"workspace_id":user.workspace, "workspace_name":user.workspace_name, "auth_kind":if state.local_unauthed{"dev"}else if session{"session"}else{"api_key"},
+        "deployment_mode":if state.cloud.is_some(){"cloud"}else{"self-hosted"}, "console_url":console}))
 }
 
 async fn base_models(State(state): State<AppState>) -> error::Result<Json<Value>> {

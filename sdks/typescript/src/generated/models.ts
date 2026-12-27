@@ -417,6 +417,8 @@ export interface CreateTrainerRequest {
 }
 
 export interface CreateUploadRequest {
+  /** Reject a device upload before issuing a ticket if the active account or workspace changed. */
+  executionIdentity?: string | undefined;
   /** dataset_import (needs datasets:write), artifact_import (artifacts:write), or environment_bundle (runs:write). */
   purpose: "dataset_import" | "artifact_import" | "environment_bundle";
   filename: string;
@@ -746,6 +748,12 @@ export interface DeviceMetric {
   lr?: number | undefined;
   evalLoss?: number | undefined;
   tokensPerSec?: number | undefined;
+}
+
+export interface DeviceModelRequest {
+  executionIdentity: string;
+  runId: string;
+  uploadId: string;
 }
 
 export interface DeviceRunAck {
@@ -3171,6 +3179,8 @@ export interface WarningEvent {
 }
 
 export interface WhoamiResponse {
+  /** This identity can save trained LoRA bundles through the device run API. */
+  deviceModelUpload?: boolean | undefined;
   /** Opaque binding of the authenticated principal and workspace for reporting device runs. Never a credential. */
   executionIdentity?: string | undefined;
   /** Authenticated workspace id. */

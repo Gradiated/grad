@@ -689,6 +689,8 @@ type CreateTrainerRequest struct {
 
 // CreateUploadRequest is generated from the OpenAPI schema.
 type CreateUploadRequest struct {
+	// ExecutionIdentity Reject a device upload before issuing a ticket if the active account or workspace changed.
+	ExecutionIdentity *string `json:"execution_identity,omitempty"`
 	// Purpose dataset_import (needs datasets:write), artifact_import (artifacts:write), or environment_bundle (runs:write).
 	Purpose   CreateUploadRequestPurpose `json:"purpose"`
 	Filename  string                     `json:"filename"`
@@ -1567,6 +1569,13 @@ type DeviceMetric struct {
 	LR           *float64 `json:"lr,omitempty"`
 	EvalLoss     *float64 `json:"eval_loss,omitempty"`
 	TokensPerSec *float64 `json:"tokens_per_sec,omitempty"`
+}
+
+// DeviceModelRequest is generated from the OpenAPI schema.
+type DeviceModelRequest struct {
+	ExecutionIdentity string `json:"execution_identity"`
+	RunID             string `json:"run_id"`
+	UploadID          string `json:"upload_id"`
 }
 
 // DeviceRunAck is generated from the OpenAPI schema.
@@ -6390,6 +6399,8 @@ const (
 
 // WhoamiResponse is generated from the OpenAPI schema.
 type WhoamiResponse struct {
+	// DeviceModelUpload This identity can save trained LoRA bundles through the device run API.
+	DeviceModelUpload *bool `json:"device_model_upload,omitempty"`
 	// ExecutionIdentity Opaque binding of the authenticated principal and workspace for reporting device runs. Never a credential.
 	ExecutionIdentity *string `json:"execution_identity,omitempty"`
 	// WorkspaceID Authenticated workspace id.

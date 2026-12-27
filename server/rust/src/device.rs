@@ -151,3 +151,44 @@ fn valid_config(c: &Value) -> bool {
             .iter()
             .all(|k| c["optimizer"][k].is_number())
 }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Model {
+    execution_identity: String,
+    run_id: String,
+    upload_id: String,
+}
+
+/// Device bundles use the same untrusted-input validation as manual uploads.
+/// The client cannot choose a different workspace, name, or base model.
+pub(super) async fn save_model(
+    State(state): State<AppState>,
+    Extension(user): Extension<Principal>,
+    Json(input): Json<Model>,
+) -> Result<(axum::http::StatusCode, Json<Value>)> {
+    let ws = user.require("artifacts:write")?;
+    user.require("runs:write")?;
+    if user.execution_identity() != input.execution_identity
+        || !input
+            .run_id
+            .strip_prefix("run_")
+            .is_some_and(|s| hex(s, 24))
+    {
+        return Err(Problem::invalid("The model belongs to another execution."));
+    }
+    let key = crate::uploads::staging(ws, &input.upload_id)?;
+    let bytes = state.store.objects()?.head(&key).await?;
+    let result = state
+        .store
+        .save_device_model(
+            ws,
+            &input.execution_identity,
+            &input.run_id,
+            &input.upload_id,
+            &key,
+            bytes,
+        )
+        .await?;
+    Ok((axum::http::StatusCode::ACCEPTED, Json(result)))
+}

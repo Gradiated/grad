@@ -19,6 +19,8 @@ struct Owner {
     server: String,
     workspace: String,
     identity: String,
+    #[serde(default)]
+    models: bool,
 }
 
 pub(crate) fn bind_login(ctx: &Ctx, profile: &mut Profile, who: Option<WhoamiResponse>) {
@@ -42,8 +44,13 @@ pub(crate) fn bind_login(ctx: &Ctx, profile: &mut Profile, who: Option<WhoamiRes
         server,
         workspace: who.workspace_id,
         identity,
+        models: who.device_model_upload == Some(true),
     };
     ctx.out.note(format!("New local text SFT runs share settings, input fingerprints and metrics with workspace {}. Training examples stay on this device.",owner.workspace));
+    if owner.models {
+        ctx.out
+            .note("Completed LoRA models are uploaded for workspace members automatically.");
+    }
     profile.extra.insert(OWNER.into(), json!(owner));
 }
 
@@ -70,6 +77,10 @@ struct Delivery {
     directory: PathBuf,
     report: DeviceRunReport,
     position: u64,
+    #[serde(default)]
+    bundle_sha: Option<String>,
+    #[serde(default)]
+    validation: Option<String>,
 }
 
 fn outbox() -> CliResult<PathBuf> {
@@ -181,6 +192,19 @@ impl Delivery {
             }
             if count < 128 && delta == count as i64 {
                 if self.report.status != Status::Running {
+                    if let Some(expected) = &self.bundle_sha {
+                        let path = self.directory.join("artifact.grad.tar.gz");
+                        let snapshot = model_snapshot(path, expected.clone()).await?;
+                        let import = client
+                            .runs()
+                            .save_device_model(
+                                &self.report.run_id,
+                                &self.owner.identity,
+                                &snapshot.path().join("adapter.tar.gz"),
+                            )
+                            .await?;
+                        self.validation = Some(import.id);
+                    }
                     fs::remove_file(dir.join("state.json"))?;
                     let _ = fs::remove_dir(dir);
                 }
@@ -214,7 +238,12 @@ pub(super) async fn execute(
         "Training locally · $0 compute · sharing progress with {} · examples stay here",
         owner.workspace
     ));
-    let sharing = json!({"workspace_id":owner.workspace,"metrics":true,"dataset":false});
+    let save_model = owner.models && config["adapter"]["merge_on_export"] != true;
+    if save_model {
+        ctx.out
+            .note("Saving the trained LoRA in this workspace for all members.");
+    }
+    let sharing = json!({"workspace_id":owner.workspace,"metrics":true,"dataset":false,"model":save_model,"estimated_model_bytes":null});
     if args["plan"] == true {
         let mut output = invoke(ctx, args, mode).await?;
         if let Some(data) = output.as_mut() {
@@ -246,6 +275,8 @@ pub(super) async fn execute(
         directory: std::env::current_dir()?.join(".grad/runs").join(&run_id),
         report,
         position: 0,
+        bundle_sha: None,
+        validation: None,
     };
     job.save(&dir)?;
     args["run_id"] = json!(run_id);
@@ -272,6 +303,19 @@ pub(super) async fn execute(
         Err(e) if cancelled || matches!(e.exit, 130 | 143) => Status::Cancelled,
         _ => Status::Failed,
     };
+    if let Ok(Some(data)) = &result {
+        if save_model && data["format"] == "peft_lora" {
+            job.bundle_sha = data["sha256"].as_str().map(str::to_owned);
+            ctx.out.note(format!(
+                "Saving model · {} bytes",
+                job.directory
+                    .join("artifact.grad.tar.gz")
+                    .metadata()
+                    .map(|m| m.len())
+                    .unwrap_or_default()
+            ));
+        }
+    }
     let delivered = if !job.directory.join("records.sha256").is_file() {
         let _ = fs::remove_file(dir.join("state.json"));
         let _ = fs::remove_dir(&dir);
@@ -279,21 +323,48 @@ pub(super) async fn execute(
     } else {
         job.save(&dir).is_ok()
             && matches!(
-                tokio::time::timeout(Duration::from_secs(6), job.flush(&client, &dir)).await,
+                tokio::time::timeout(Duration::from_secs(90), job.flush(&client, &dir)).await,
                 Ok(Ok(_))
             )
     };
     if !delivered && dir.exists() {
         ctx.out.warn(format!(
-            "Progress for {run_id} is pending. Run grad runs list when connected to retry."
+            "Workspace delivery for {run_id} is pending. Run grad runs list when connected to retry."
         ));
     }
     if let Ok(Some(data)) = &mut result {
         data["run_id"] = json!(run_id);
         data["sharing"] = sharing;
         data["sharing"]["delivered"] = json!(delivered);
+        if let Some(id) = &job.validation {
+            data["sharing"]["model_import_id"] = json!(id);
+            ctx.out.note(format!(
+                "Workspace validation {id} · check grad runs get {run_id} for the saved version."
+            ));
+        }
     }
     result
+}
+
+// Take an immutable private copy before requesting any transfer. The
+// working directory can be changed or restored between attempts.
+async fn model_snapshot(path: PathBuf, digest: String) -> CliResult<tempfile::TempDir> {
+    tokio::task::spawn_blocking(move || {
+        let dir = tempfile::tempdir()?;
+        let copy = dir.path().join("adapter.tar.gz");
+        if !path.symlink_metadata()?.is_file() {
+            return Err(CliError::usage("Missing trained model."));
+        }
+        fs::copy(path, &copy)?;
+        if grad_sdk::sha256_file(&copy)? != digest {
+            return Err(CliError::usage(
+                "The run bundle changed. Restore the original to retry backup.",
+            ));
+        }
+        Ok(dir)
+    })
+    .await
+    .map_err(io::Error::other)?
 }
 
 pub(crate) async fn retry(ctx: &Ctx, client: &Client) {

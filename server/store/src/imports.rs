@@ -453,6 +453,22 @@ impl Store {
                     bytes,
                 )
                 .await?;
+                // This field is set only by the authenticated device result
+                // handler. Never take lineage from uploaded manifest contents.
+                if let Some(run) = payload["device_run"].as_str() {
+                    if tx
+                        .execute(
+                            "UPDATE grad_runs r SET artifact_id=$1 FROM grad_jobs j WHERE r.id=$2
+                        AND j.id=r.id AND j.workspace_id=$3 AND j.payload->>'executor'='device'
+                        AND j.status='completed' AND r.artifact_id IS NULL",
+                            &[&release, &run, &ws],
+                        )
+                        .await?
+                        != 1
+                    {
+                        return Err(StoreError::Conflict);
+                    }
+                }
                 payload["artifact"]["artifact_id"] = json!(release);
             }
             "completed" => 'dataset: {

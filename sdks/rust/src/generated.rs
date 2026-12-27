@@ -1031,6 +1031,15 @@ pub struct DeviceMetric {
     pub tokens_per_sec: Option<f64>,
 }
 
+/// Generated from the OpenAPI schema `DeviceModelRequest`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DeviceModelRequest {
+    pub execution_identity: String,
+    pub run_id: String,
+    pub upload_id: String,
+}
+
 /// Generated from the OpenAPI schema `DeviceRunAck`.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -4385,6 +4394,9 @@ pub struct UsageSummary {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WhoamiResponse {
+    /// This identity can save trained LoRA bundles through the device run API.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_model_upload: Option<bool>,
     /// Opaque binding of the authenticated principal and workspace for reporting device runs. Never a credential.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub execution_identity: Option<String>,

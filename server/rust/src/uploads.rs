@@ -183,6 +183,7 @@ fn decode(mut bytes: Vec<u8>, format: &str) -> Result<Vec<Value>> {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Upload {
+    execution_identity: Option<String>,
     purpose: String,
     filename: String,
     size_bytes: u64,
@@ -194,6 +195,14 @@ pub(super) async fn ticket(
     Extension(user): Extension<Principal>,
     Json(body): Json<Upload>,
 ) -> Result<(StatusCode, Json<Value>)> {
+    if body
+        .execution_identity
+        .is_some_and(|id| id != user.execution_identity())
+    {
+        return Err(Problem::invalid(
+            "The workspace or account changed before upload.",
+        ));
+    }
     let ws = user.require(match body.purpose.as_str() {
         "dataset_import" => "datasets:write",
         "artifact_import" => "artifacts:write",

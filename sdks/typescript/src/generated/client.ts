@@ -42,6 +42,7 @@ import type {
   DeployedModelVersion,
   DeploymentIdentity,
   DeploymentPlaygroundCredential,
+  DeviceModelRequest,
   DeviceRunAck,
   DeviceRunReport,
   Environment,
@@ -133,7 +134,7 @@ export const CODEC: CodecTable = {
   "CreateSourceRequest": { o: [["sampleRate", "sample_rate", 0], ["maxRecordsPerSync", "max_records_per_sync", 0], ["maxRecordsPerDay", "max_records_per_day", 0], ["versionInterval", "version_interval", 0]] },
   "CreateTrainerEndpointTokenRequest": { o: [["snapshotSeq", "snapshot_seq", 0], ["ttlS", "ttl_s", 0], ["preserveThinking", "preserve_thinking", 0], ["reasoningEffort", "reasoning_effort", 0]] },
   "CreateTrainerRequest": { o: [["fromArtifact", "from_artifact", 0], ["fromCheckpoint", "from_checkpoint", 0], ["adapter", "adapter", "TrainerAdapter"], ["maxCostUsd", "max_cost_usd", 0], ["idleTimeoutS", "idle_timeout_s", 0], ["autosaveEvery", "autosave_every", 0], ["maxSnapshots", "max_snapshots", 0], ["snapshotTtlS", "snapshot_ttl_s", 0], ["checkpointTtlS", "checkpoint_ttl_s", 0], ["totalSteps", "total_steps", 0]] },
-  "CreateUploadRequest": { o: [["sizeBytes", "size_bytes", 0]] },
+  "CreateUploadRequest": { o: [["executionIdentity", "execution_identity", 0], ["sizeBytes", "size_bytes", 0]] },
   "CreatedApiKey": { o: [["key", "key", "ApiKey"]] },
   "Dataset": { o: [["workspaceId", "workspace_id", 0], ["readyVersion", "ready_version", 0], ["recordCount", "record_count", 0], ["createdAt", "created_at", 0], ["updatedAt", "updated_at", 0], ["consoleUrl", "console_url", 0]] },
   "DatasetExport": { o: [["includeRaw", "include_raw", 0], ["createdAt", "created_at", 0], ["finishedAt", "finished_at", 0]] },
@@ -150,6 +151,7 @@ export const CODEC: CodecTable = {
   "DeploymentIdentity": { o: [["userId", "user_id", 0], ["workspaceId", "workspace_id", 0], ["workspaceName", "workspace_name", 0], ["organizationId", "organization_id", 0], ["organizationName", "organization_name", 0], ["organizationSlug", "organization_slug", 0]] },
   "DeploymentPlaygroundCredential": { o: [["expiresAt", "expires_at", 0]] },
   "DeviceMetric": { o: [["evalLoss", "eval_loss", 0], ["tokensPerSec", "tokens_per_sec", 0]] },
+  "DeviceModelRequest": { o: [["executionIdentity", "execution_identity", 0], ["runId", "run_id", 0], ["uploadId", "upload_id", 0]] },
   "DeviceRunAck": { o: [["cancelRequested", "cancel_requested", 0], ["projectId", "project_id", 0]] },
   "DeviceRunReport": { o: [["runId", "run_id", 0], ["executionIdentity", "execution_identity", 0], ["datasetSha256", "dataset_sha256", 0], ["config", "config", "ResolvedRunConfig"], ["totalSteps", "total_steps", 0], ["metrics", "metrics", { a: "DeviceMetric" }]] },
   "EmbeddingExample": { o: [["baselinePositive", "baseline_positive", 0], ["baselineRank", "baseline_rank", 0], ["baselineResults", "baseline_results", 0]] },
@@ -273,7 +275,7 @@ export const CODEC: CodecTable = {
   "UsageSummary": { o: [["costUsd", "cost_usd", 0], ["sampledTokens", "sampled_tokens", 0], ["byKind", "by_kind", { a: "UsageKindTotal" }], ["topRuns", "top_runs", { a: "UsageRefTotal" }], ["topEvals", "top_evals", { a: "UsageRefTotal" }], ["groupBy", "group_by", 0], ["groups", "groups", { a: "UsageGroup" }]] },
   "WaitTrainerOpsRequest": { o: [["waitS", "wait_s", 0]] },
   "WarningEvent": { o: [["runId", "run_id", 0]] },
-  "WhoamiResponse": { o: [["executionIdentity", "execution_identity", 0], ["workspaceId", "workspace_id", 0], ["workspaceName", "workspace_name", 0], ["authKind", "auth_kind", 0], ["deploymentMode", "deployment_mode", 0], ["consoleUrl", "console_url", 0]] },
+  "WhoamiResponse": { o: [["deviceModelUpload", "device_model_upload", 0], ["executionIdentity", "execution_identity", 0], ["workspaceId", "workspace_id", 0], ["workspaceName", "workspace_name", 0], ["authKind", "auth_kind", 0], ["deploymentMode", "deployment_mode", 0], ["consoleUrl", "console_url", 0]] },
 };
 
 export interface ClearTrainerSessionsParams {
@@ -1602,6 +1604,16 @@ export class ApiClient {
   async sampleTrainerSnapshot(id: string, seq: number | string, body: SnapshotSampleRequest, options?: RequestOptions): Promise<TrainerOp> {
     const data = await this.transport.json({ method: "POST", path: `/v1/trainers/${encodePathParam(id, "id")}/snapshots/${encodePathParam(seq, "seq")}/sample`, json: convertKeys(CODEC, "SnapshotSampleRequest", body, "encode"), idempotent: true }, options);
     return convertKeys(CODEC, "TrainerOp", data, "decode") as TrainerOp;
+  }
+
+  /**
+   * Validate and save the completed local LoRA through the workspace artifact importer. Requires runs:write and artifacts:write.
+   *
+   * `POST /v1/device-runs/model`
+   */
+  async saveDeviceModel(body: DeviceModelRequest, options?: RequestOptions): Promise<ArtifactImport> {
+    const data = await this.transport.json({ method: "POST", path: `/v1/device-runs/model`, json: convertKeys(CODEC, "DeviceModelRequest", body, "encode") }, options);
+    return convertKeys(CODEC, "ArtifactImport", data, "decode") as ArtifactImport;
   }
 
   /**

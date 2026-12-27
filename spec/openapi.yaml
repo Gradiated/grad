@@ -225,6 +225,9 @@ components:
     WhoamiResponse:
       type: object
       properties:
+        device_model_upload:
+          type: boolean
+          description: This identity can save trained LoRA bundles through the device run API.
         execution_identity:
           type: string
           description: Opaque binding of the authenticated principal and workspace for reporting device runs. Never a credential.
@@ -1626,6 +1629,9 @@ components:
     CreateUploadRequest:
       type: object
       properties:
+        execution_identity:
+          type: string
+          description: Reject a device upload before issuing a ticket if the active account or workspace changed.
         purpose:
           type: string
           enum:
@@ -3512,6 +3518,19 @@ components:
           type: integer
           default: 42
       additionalProperties: false
+    DeviceModelRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        execution_identity:
+          type: string
+        run_id:
+          type: string
+          pattern: ^run_[0-9a-f]{24}$
+        upload_id:
+          type: string
+          pattern: ^[0-9a-f]{64}$
+      required: [execution_identity, run_id, upload_id]
     DeviceMetric:
       type: object
       additionalProperties: false
@@ -14962,6 +14981,72 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/DeviceRunAck"
+        "400":
+          description: Malformed request.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "401":
+          description: Authentication required.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "403":
+          description: Insufficient scope.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "404":
+          description: Resource not found.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "409":
+          description: Conflict.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          description: Validation failed.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "500":
+          description: Internal error.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "503":
+          description: Dependency unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+  /v1/device-runs/model:
+    post:
+      operationId: saveDeviceModel
+      summary: Validate and save the completed local LoRA through the workspace artifact importer. Requires runs:write and artifacts:write.
+      tags: *a3
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DeviceModelRequest"
+      responses:
+        "202":
+          description: Existing or new validation job for this run.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ArtifactImport"
         "400":
           description: Malformed request.
           content:

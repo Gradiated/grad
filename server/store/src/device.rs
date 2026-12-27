@@ -137,3 +137,27 @@ impl Store {
         Ok(changed == 1)
     }
 }
+
+impl Store {
+    pub async fn save_device_model(
+        &self,
+        ws: &str,
+        identity: &str,
+        id: &str,
+        upload: &str,
+        key: &str,
+        bytes: u64,
+    ) -> Result<Value, StoreError> {
+        let row=self.db().await?.query_opt("SELECT r.name,r.resolved_config->>'model' FROM grad_runs r JOIN grad_jobs j USING(id)
+            WHERE j.id=$1 AND j.workspace_id=$2 AND j.payload->>'owner'=$3 AND j.payload->>'executor'='device'
+            AND j.status='completed' AND r.recipe_kind='sft' AND r.resolved_config #>> '{adapter,kind}'='lora'",
+            &[&id,&ws,&identity]).await?.ok_or(StoreError::NotFound)?;
+        let name: &str = row.try_get(0)?;
+        let model: &str = row.try_get(1)?;
+        let payload = json!({"upload_key":key,"device_run":id,"artifact":{"name":name,"format":"peft_lora","base_model":model,
+            "source":{"kind":"upload","upload_id":upload,"size_bytes":bytes},"artifact_id":null,"error_code":null,
+            "provenance":{"source":"run","run_id":id}}});
+        self.queue_import(ws, &payload, Some(&format!("device-result-{id}")))
+            .await
+    }
+}
