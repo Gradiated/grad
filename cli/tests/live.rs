@@ -1645,6 +1645,11 @@ print('{}')
     fs::create_dir_all(&journal).unwrap();
     fs::set_permissions(&journal, fs::Permissions::from_mode(0o700)).unwrap();
     fs::File::create(journal.join("delivery.lock")).unwrap();
+    fs::write(&state, b"{").unwrap();
+    let corrupt = grad(&home, &["--json", "runs", "sync"], &[]);
+    assert_ne!(corrupt.code, 0);
+    assert!(corrupt.stderr.contains("invalid_delivery"));
+    assert_eq!(fs::read(&state).unwrap(), b"{");
     fs::write(&state, pending).unwrap();
     let rejected = grad(&home, &wrong, &[]);
     assert_eq!(rejected.code, 5, "{}", rejected.stderr);

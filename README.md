@@ -325,7 +325,7 @@ A fresh install runs locally. The first local call downloads a pinned llama.cpp 
 
 `cached_locally` indicates that the pinned files are present at the expected sizes. Pull and inference verify changed files before use. Concurrent pulls and inference for the same model wait for the active operation. Set `GRAD_MODEL_LOCK_TIMEOUT_SECONDS` to bound the wait, or use `0` to fail immediately if busy.
 
-`grad target` shows where inference runs. Signing in with `grad login` selects Cloud only when the login grants inference access and no target is saved. Training-only logins leave the target unchanged. A saved local target survives login and logout. A Cloud API key also selects Cloud when no target is saved. Cloud requests send the prompt to Gradiated and can incur charges. Use `grad target local` or `grad target cloud` to switch persistently, or pass `--local` or `--cloud` to override once. These settings apply to inference. Unflagged `grad models list` and `grad models get` query the training server. Use `--local` or `--cloud` for the inference catalog, or `grad capabilities` for the active inference target.
+`grad target` shows where inference runs. With no saved preference, Grad uses Cloud when your login grants inference access. Signing in does not save a target. Training-only logins leave the target unchanged. A saved local target survives login and logout. A Cloud API key also selects Cloud when no target is saved. Cloud requests send the prompt to Gradiated and can incur charges. Use `grad target local` or `grad target cloud` to switch persistently, or pass `--local` or `--cloud` to override once. These settings apply to inference. Unflagged `grad models list` and `grad models get` query the training server. Use `--local` or `--cloud` for the inference catalog, or `grad capabilities` for the active inference target.
 
 ### Train on a private machine
 
@@ -343,6 +343,8 @@ grad compute list
 grad train --compute lab-gpu --name support --recipe sft --model qwen/qwen3.5-0.8b --dataset ./support.jsonl --wait
 grad worker list
 ```
+
+While a worker is training, `grad compute list` and `grad worker list` show its active run and the command to watch it. Otherwise they show the last poll.
 
 Choosing a registered machine authorizes saving the input file to the workspace. Check the destination and file size with `--plan`. A worker needs outbound HTTPS access to the API, signed storage URLs, and the sources of any uncached dependencies and base weights. No inbound port or connection between the two machines is required. Loopback HTTP is supported for development. The worker polls with a separate revocable training credential. Run it under a dedicated OS account on a machine you trust with the training data.
 
@@ -364,7 +366,7 @@ To add a completed standalone text SFT adapter to a workspace, run `grad runs im
 
 After signing in, `grad models list` includes saved workspace versions alongside the base catalog. A cached version is available on this machine. Use `grad models get NAME@VERSION` to inspect it or `grad models list --local` for this machine's library.
 
-Use `grad runs watch RUN_ID` on a second machine signed into the same workspace. The owner can request cancellation with `grad runs cancel RUN_ID`. If disconnected, training continues locally and cancellation stays pending. Grad retries progress on reconnect during training or when you run `grad runs list` on the training machine. Run `grad runs sync` on the training machine to wait for pending transfers. Keep the original `.grad/runs` folder until delivery completes. The workspace validates the uploaded model before assigning its version. Check `grad runs get RUN_ID` for the resulting `artifact_id`. Signing into a different workspace never redirects a pending report.
+Use `grad runs watch RUN_ID` on a second machine signed into the same workspace. The owner can request cancellation with `grad runs cancel RUN_ID`. If disconnected, training continues locally and cancellation stays pending. Grad retries progress on reconnect during training or when you run `grad runs list` on the training machine. Run `grad runs sync` on the training machine to wait for pending transfers. Keep the original `.grad/runs` folder until delivery completes. If the drive disconnects, reconnect it at the same path and run `grad runs sync` again. The workspace validates the uploaded model before assigning its version. Check `grad runs get RUN_ID` for the resulting `artifact_id`. Signing into a different workspace never redirects a pending report.
 
 Cloud training requires a positive `--max-cost-usd` or `max_cost_usd` in the run file. Update unattended scripts before upgrading. Preview a run with `--plan`. For a text SFT file the preview validates the rows on device and shows transfer bytes, a fingerprint and a catalog estimate. The server enforces the spending limit. An explicit `--compute cloud` authorizes saving the input as a workspace dataset. An implicit remote file submission asks first. To keep the examples here, use `--compute local`.
 

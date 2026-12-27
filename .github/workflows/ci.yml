@@ -455,6 +455,15 @@ jobs:
       - name: Exercise native startup, restart and shutdown
         run: GRAD_BIN="$PWD/target/debug/grad" tests/native/smoke.sh
 
+      - name: Train, reconnect, resume and dispatch to a private worker
+        timeout-minutes: 10
+        run: |
+          for scenario in drop registered historical; do
+            psql "$GRAD_TEST_DATABASE_URL" -v ON_ERROR_STOP=1 -c "CREATE DATABASE device_$scenario"
+            GRAD_TEST_DATABASE_URL="${GRAD_TEST_DATABASE_URL%/*}/device_$scenario?sslmode=disable" \
+              python3 tests/native/device_runs.py --tiny "--$scenario"
+          done
+
       - name: Install the reference worker dependencies
         run: scripts/install-jsonschema.sh
 

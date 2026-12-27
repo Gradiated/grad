@@ -2721,6 +2721,9 @@ pub struct RegisteredWorker {
     pub created_at: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_seen_at: Option<String>,
+    /// The training run with an unexpired lease on this registration, when listed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_run_id: Option<String>,
 }
 
 /// Generated from the OpenAPI schema `RenderDatasetRequest`.

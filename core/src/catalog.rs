@@ -86,6 +86,10 @@ impl Catalog {
         Ok(Self(entries))
     }
 
+    pub fn contains(&self, id: &str) -> bool {
+        self.0.iter().any(|model| model["id"] == id)
+    }
+
     pub fn public(&self) -> Vec<Value> {
         self.0
             .iter()

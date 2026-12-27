@@ -2,6 +2,7 @@
 //! The trainer never handles workspace credentials or waits on HTTP.
 mod checkpoints;
 mod import;
+mod recovery;
 use super::{invoke, json, CliError, CliResult, Ctx, Runtime, Value};
 use grad_sdk::{
     config::{self, ConfigFile, Profile, Source},
@@ -160,6 +161,32 @@ impl Delivery {
         Ok(())
     }
 
+    fn unavailable(&self) -> CliError {
+        CliError::general(
+            "run_unavailable",
+            format!(
+                "Cannot verify {} at {}",
+                self.report.run_id,
+                self.directory.display()
+            ),
+        )
+        .hint("Restore the original run directory and retry grad runs sync.")
+    }
+
+    fn verify_snapshot(&mut self) -> CliResult {
+        let hash = fs::read_to_string(self.directory.join("records.sha256"))
+            .map_err(|_| self.unavailable())?;
+        let expected = &self.report.dataset_sha256;
+        if hash.len() != 64
+            || !hash.bytes().all(|b| b.is_ascii_hexdigit())
+            || (!expected.is_empty() && &hash != expected)
+        {
+            return Err(self.unavailable());
+        }
+        self.report.dataset_sha256 = hash;
+        Ok(())
+    }
+
     async fn flush(&mut self, client: &Client, dir: &Path, transfers: bool) -> CliResult<bool> {
         if !owner(client).is_some_and(|o| self.owner.matches(&o)) {
             return Err(CliError::usage(
@@ -167,12 +194,10 @@ impl Delivery {
             ));
         }
         if self.report.dataset_sha256.is_empty() {
-            let hash = fs::read_to_string(self.directory.join("records.sha256"))?;
-            if hash.len() != 64 {
-                return Err(CliError::usage("Waiting for the local snapshot."));
-            }
-            self.report.dataset_sha256 = hash;
+            self.verify_snapshot()?;
             self.save(dir)?;
+        } else if self.report.status != Status::Running {
+            self.verify_snapshot()?;
         }
         loop {
             let (metrics, position) =
@@ -402,7 +427,13 @@ pub(super) async fn execute(
             ));
         }
     }
-    let delivered = if !job.directory.join("records.sha256").is_file() {
+    // Only discard a launch that never produced a run. A completed run
+    // or a known snapshot must survive a temporarily disconnected volume.
+    let delivered = if result.is_err()
+        && job.report.dataset_sha256.is_empty()
+        && matches!(job.directory.try_exists(), Ok(false))
+        && checkpoints::remaining(&dir) == Some(0)
+    {
         let _ = fs::remove_file(dir.join("state.json"));
         let _ = fs::remove_file(dir.join("delivery.lock"));
         let _ = fs::remove_dir(&dir);
@@ -440,8 +471,10 @@ pub(super) async fn execute(
                     if artifact.run_id.as_deref() == Some(&run_id)
                         && artifact.workspace_id == job.owner.workspace =>
                 {
-                    ctx.out
-                        .note(format!("Workspace model ready · grad chat {}", artifact.id));
+                    ctx.out.note(format!(
+                        "Model saved to workspace · grad chat {}",
+                        artifact.id
+                    ));
                     data["sharing"]["model_status"] = json!("ready");
                     data["sharing"]["model_version"] = json!(artifact.id);
                     data["sharing"]["model_sha256"] = json!(artifact.sha256);
@@ -502,66 +535,23 @@ pub(crate) async fn sync(ctx: &Ctx, client: &Client, transfers: bool) -> CliResu
     if !root.try_exists()? {
         return Ok(Vec::new());
     }
-    let entries = fs::read_dir(root)?;
     let mut delivered = Vec::new();
     let mut first_error = None;
-    for entry in entries.flatten() {
-        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
             continue;
         }
         let dir = entry.path();
-        let Ok(lock) = File::options().write(true).open(dir.join("delivery.lock")) else {
-            continue;
-        };
-        if lock.try_lock().is_err() {
-            continue;
-        }
-        let Ok(state) = fs::read(dir.join("state.json")) else {
-            continue;
-        };
-        let Ok(mut job) = serde_json::from_slice::<Delivery>(&state) else {
-            continue;
-        };
-        if !job.owner.matches(&account) || (!transfers && dir.join("rejected").exists()) {
-            continue;
-        }
-        if job.report.status == Status::Running {
-            // A killed CLI leaves its journal behind. The trainer may
-            // still be unwinding. Wait for its own lock before recovery.
-            if let Ok(f) = File::open(job.directory.join(".run.lock")) {
-                if f.try_lock_shared().is_err() {
-                    continue;
-                }
-            }
-            if job.report.dataset_sha256.is_empty()
-                && !job.directory.join("records.sha256").try_exists()?
-            {
-                // Preserve the receipt in case the run directory is temporarily unmounted.
-                fs::rename(dir.join("state.json"), dir.join("unstarted.json"))?;
-                continue;
-            }
-            job.report.status = if job.directory.join("artifact.grad.tar.gz").is_file() {
-                if job.owner.models && dir.join("bundle.sha256").try_exists()? {
-                    job.bundle_sha = Some(fs::read_to_string(dir.join("bundle.sha256"))?);
-                }
-                Status::Completed
-            } else {
-                Status::Failed
-            };
-            if job.save(&dir).is_err() {
-                continue;
-            }
-        }
-        let result = job.flush(client, &dir, transfers).await;
-        checkpoints::warn_expired(ctx, &dir);
-        match result {
-            Ok(_) => {
-                delivered.push(json!({"run_id":job.report.run_id,"model_import_id":job.validation}))
-            }
+        match recovery::resume(client, &account, &dir, transfers).await {
+            Ok(Some(run)) => delivered.push(run),
+            Ok(None) => {}
             Err(err) => {
+                // A broken or unavailable run must not block other deliveries.
                 first_error.get_or_insert(err);
             }
         }
+        checkpoints::warn_expired(ctx, &dir);
     }
     first_error.map_or(Ok(delivered), Err)
 }

@@ -1810,6 +1810,7 @@ RegisteredWorker = TypedDict(
         "workspace_id": "str",
         "created_at": "str",
         "last_seen_at": "NotRequired[str]",
+        "active_run_id": "NotRequired[str]",
     },
 )
 
@@ -3582,7 +3583,7 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "RegisterImportPartRequest": frozenset({"attempt", "count", "detected_scores", "max_ts", "min_ts", "records", "resets", "score_updates", "seq", "sha256", "upload_id", "worker_id"}),
     "RegisterImportPartResponse": frozenset({"staged"}),
     "RegisterTrainerCheckpointRequest": frozenset({"attempt", "eval_score", "format", "metadata", "step", "upload_id", "worker_id"}),
-    "RegisteredWorker": frozenset({"created_at", "id", "last_seen_at", "name", "workspace_id"}),
+    "RegisteredWorker": frozenset({"active_run_id", "created_at", "id", "last_seen_at", "name", "workspace_id"}),
     "RenderDatasetRequest": frozenset({"limit", "model", "preserve_thinking", "reasoning_effort", "thinking", "train_on"}),
     "RenderDatasetResponse": frozenset({"dataset", "examples", "model", "template_revision", "token_counts"}),
     "RenderResult": frozenset({"data", "type"}),

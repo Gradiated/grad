@@ -31,6 +31,16 @@ pub(super) async fn lookup(c: &Client, name: &str) -> CliResult<RegisteredWorker
         .ok_or_else(||CliError::usage("Unknown training machine. Check grad worker list or run grad worker start --name NAME on that machine."))
 }
 
+fn activity(worker: &RegisteredWorker) -> String {
+    if let Some(run) = &worker.active_run_id {
+        return format!("training · grad runs watch {run}");
+    }
+    match &worker.last_seen_at {
+        Some(time) => format!("last poll {time}"),
+        None => "waiting for first poll".into(),
+    }
+}
+
 pub async fn compute(ctx: &Ctx) -> CliResult {
     let mut resources = vec![json!({"name":"local","kind":"local"})];
     ctx.out.line("local   this machine");
@@ -41,14 +51,12 @@ pub async fn compute(ctx: &Ctx) -> CliResult {
             ctx.out.line("cloud   managed training");
         }
         for w in c.workers().await?.data {
-            ctx.out.line(format!(
-                "{}   private · last poll {}",
-                w.name,
-                w.last_seen_at.as_deref().unwrap_or("never")
-            ));
-            resources.push(
-                json!({"name":w.name,"kind":"registered","id":w.id,"last_seen_at":w.last_seen_at}),
-            );
+            ctx.out
+                .line(format!("{}   private · {}", w.name, activity(&w)));
+            resources.push(json!({
+                "name":w.name, "kind":"registered", "id":w.id,
+                "last_seen_at":w.last_seen_at, "active_run_id":w.active_run_id
+            }));
         }
     }
     ctx.out.done(&resources)
@@ -99,11 +107,7 @@ pub async fn run(ctx: &Ctx, action: WorkerCmd) -> CliResult {
         WorkerCmd::List => {
             let list = c.workers().await?;
             for w in &list.data {
-                ctx.out.line(format!(
-                    "{}   last poll {}",
-                    w.name,
-                    w.last_seen_at.as_deref().unwrap_or("never")
-                ));
+                ctx.out.line(format!("{}   {}", w.name, activity(w)));
             }
             if list.data.is_empty() {
                 ctx.out.line(

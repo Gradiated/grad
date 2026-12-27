@@ -3619,6 +3619,10 @@ components:
         last_seen_at:
           type: string
           nullable: true
+        active_run_id:
+          type: string
+          nullable: true
+          description: The training run with an unexpired lease on this registration, when listed.
     WorkerList:
       type: object
       required: [data]

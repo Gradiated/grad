@@ -78,7 +78,10 @@ pub(super) async fn report(
         return Err(Problem::invalid("Invalid SFT settings."));
     }
     check_slug(config["name"].as_str().unwrap_or_default())?;
-    if grad_core::model_size(config["model"].as_str().unwrap_or_default()).is_none() {
+    if !state
+        .catalog
+        .contains(config["model"].as_str().unwrap_or_default())
+    {
         return Err(Problem::invalid("Expected a catalog model."));
     }
     Ok(Json(

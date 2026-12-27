@@ -230,23 +230,13 @@ async fn login_api_key(
                 format!("could not acquire OAuth config lock: {}", e),
             )
         })??;
-    let mut file = ConfigFile::load(&path)?;
+    let file = ConfigFile::load(&path)?;
     let mut profile = file.profiles.get(&name).cloned().unwrap_or(existing);
     profile.base_url = Some(base_url.clone());
     profile.clear_oauth();
     profile.api_key = Some(key.clone());
     crate::direct::tracking::bind_login(ctx, &mut profile, owner);
-    file.profiles.insert(name.clone(), profile);
-    if name == DEFAULT_PROFILE {
-        file.default_profile = None;
-    }
-    let selected_cloud = super::inference::target::login(&mut file, &name, &base_url);
-    file.save(&path)?;
-    if selected_cloud {
-        ctx.out
-            .line("Inference target: cloud (use grad target local to switch back)");
-    }
-    tighten_config_dir(&path);
+    save_login(ctx, &path, file, &name, profile)?;
     let out = &ctx.out;
     out.line(format!(
         "✓ Logged in to {} as profile '{}' (key {}{})",
@@ -361,7 +351,7 @@ async fn login_oauth(
                 format!("could not acquire OAuth config lock: {}", e),
             )
         })??;
-    let mut file = ConfigFile::load(&path)?;
+    let file = ConfigFile::load(&path)?;
     let mut profile = file.profiles.get(&name).cloned().unwrap_or(existing);
     profile.base_url = Some(base_url.clone());
     profile.api_key = None;
@@ -394,17 +384,7 @@ async fn login_oauth(
         );
     }
     crate::direct::tracking::bind_login(ctx, &mut profile, owner);
-    file.profiles.insert(name.clone(), profile);
-    if name == DEFAULT_PROFILE {
-        file.default_profile = None;
-    }
-    let selected_cloud = super::inference::target::login(&mut file, &name, &base_url);
-    file.save(&path)?;
-    if selected_cloud {
-        ctx.out
-            .line("Inference target: cloud (use grad target local to switch back)");
-    }
-    tighten_config_dir(&path);
+    save_login(ctx, &path, file, &name, profile)?;
 
     let out = &ctx.out;
     out.line(format!(
@@ -439,6 +419,26 @@ async fn login_oauth(
         "has_refresh_token": has_refresh,
         "scope": saved_scope,
     }))
+}
+
+fn save_login(
+    ctx: &Ctx,
+    path: &Path,
+    mut file: ConfigFile,
+    name: &str,
+    profile: Profile,
+) -> CliResult {
+    file.profiles.insert(name.to_owned(), profile);
+    if name == DEFAULT_PROFILE {
+        file.default_profile = None;
+    }
+    file.save(path)?;
+    tighten_config_dir(path);
+    if super::inference::target::defaults_to_cloud(&file, name) {
+        ctx.out
+            .line("Inference defaults to cloud. Use --local to run on this machine.");
+    }
+    Ok(())
 }
 
 pub async fn logout(ctx: &Ctx) -> CliResult {

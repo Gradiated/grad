@@ -1,6 +1,6 @@
 """Real CPU SFT -> workspace -> second CLI. Use a disposable empty Postgres database.
 
-Set GRAD_TEST_DATABASE_URL, GRAD_MODEL_PATHS and build grad-cli + grad-server.
+Set GRAD_TEST_DATABASE_URL and build grad-cli + grad-server. Use --tiny for local test weights.
 Run python3 tests/native/device_runs.py [--drop | --cancel | --registered | --historical] [--cache target/inference-assets].
 """
 
@@ -30,10 +30,10 @@ def exercise(home, args):
     server = args.bin / "grad-server"
     env = dict(base, DATABASE_URL=os.environ["GRAD_TEST_DATABASE_URL"], HOST="127.0.0.1", PORT=str(port),
                GRAD_STORAGE_DIR=str(home / "storage"), ADMIN_API_KEY_HASH=hashlib.sha256(key.encode()).hexdigest(),
-               GRAD_PUBLIC_URL=url, GRAD_LOCAL_WORKER="1", SHUTDOWN_DRAIN_SECONDS="0")
+               GRAD_PUBLIC_URL=url, GRAD_DEV_MODELS="1" if args.tiny else "0", GRAD_LOCAL_WORKER="1", SHUTDOWN_DRAIN_SECONDS="0")
     subprocess.run([server, "migrate"], env=env, check=True)
 
-    def cli(*command, user="laptop", background=False):
+    def cli(*command, user="laptop", background=False, expect_error=None):
         directory = home / user
         directory.mkdir(exist_ok=True)
         settings = dict(base, XDG_CONFIG_HOME=str(directory / "config"), XDG_DATA_HOME=str(directory / "data"))
@@ -43,6 +43,9 @@ def exercise(home, args):
         login = command[0] == "login"
         result = subprocess.run(cmd, cwd=directory, env=settings, input=key+"\n" if login else "",
                                 capture_output=True, text=True, timeout=300)
+        if expect_error:
+            assert result.returncode and expect_error in result.stderr, result.stderr[-500:]
+            return
         if result.returncode:
             if login:
                 raise RuntimeError("Login failed")
@@ -82,7 +85,7 @@ def exercise(home, args):
                     {"role": "assistant", "content": "Rose rose rose"},
                 ]}), file=out)
         train = ("train", "--compute", "local", "--name", "flowers", "--recipe", "sft",
-                 "--batch-size", "4", "--epochs", "1", "--model", MODEL, "--dataset", "flowers.jsonl")
+                 "--batch-size", "4", "--epochs", "1", "--model", "test/tiny-qwen3" if args.tiny else MODEL, "--dataset", "flowers.jsonl")
         if args.historical:
             cli(*train)
             original, = (device / ".grad/runs").glob("run_*")
@@ -158,16 +161,17 @@ def exercise(home, args):
                 assert submitted["id"] == again["id"]
                 drained = False
                 for _ in range(150):
-                    state = cli("runs", "get", submitted["id"])
-                    if state["status"] == "running" and not drained:
+                    if not drained and cli("compute", "list")[1].get("active_run_id") == submitted["id"]:
                         cli("worker", "drain", name, user="observer")
                         drained = True
+                    state = cli("runs", "get", submitted["id"])
                     if state["status"] not in ("running", "queued", "completed") or state.get("artifact_id"):
                         break
                     time.sleep(1)
                 assert state["compute"] == name and state["cost_usd"] == 0
                 assert state["status"] == "completed" and state["artifact_id"], state["status"]
                 assert drained
+                assert not cli("worker", "list")["data"][0].get("active_run_id")
                 for _ in range(100):
                     if "Drained private machine." in Path(started["log"]).read_text():
                         break
@@ -216,8 +220,19 @@ def exercise(home, args):
             saved = json.loads(journal.read_text())
             assert saved["owner"].pop("checkpoints") and saved["owner"]["models"]
             assert list(journal.parent.glob("*.recovery"))
+            # Simulate the CLI disappearing before it saves the terminal
+            # result, then a temporarily disconnected training volume.
+            saved["report"]["status"] = "running"
+            saved["bundle_sha"] = None
             journal.write_text(json.dumps(saved))
             process = start()
+            original = device / ".grad/runs" / run_id
+            moved = original.rename(home / "unmounted")
+            cli("runs", "sync", expect_error="run_unavailable")
+            assert json.loads(journal.read_text()) == saved
+            moved.rename(original)
+            # An older CLI parked missing snapshots under this name.
+            journal.rename(journal.with_name("unstarted.json"))
             assert cli("runs", "sync")["delivered"] == 1
             assert cli("runs", "sync")["delivered"] == 0
         assert training.returncode == (130 if args.cancel else 0)
@@ -261,6 +276,9 @@ def exercise(home, args):
         assert version and version.startswith("flowers@"), "Workspace model failed validation"
         artifact = cli("artifacts", "get", version, user="observer")
         assert artifact["run_id"] == run_id and artifact["format"] == "peft_lora"
+        if args.tiny:
+            print("Verified workspace adapter", version, artifact["size_bytes"], "bytes")
+            return
         seed(home / "observer", args.cache)
         models = cli("models", "list", user="observer")
         saved = next(m for m in models if m["id"] == version)
@@ -286,6 +304,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin", type=Path, default=ROOT / "target/debug")
     parser.add_argument("--cache", type=Path, default=ROOT / "target/inference-assets")
+    parser.add_argument("--tiny", action="store_true", help="Train the CPU test model and skip GGUF inference")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--drop", action="store_true")
     mode.add_argument("--cancel", action="store_true")
