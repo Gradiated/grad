@@ -9,7 +9,7 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ### Fixed
 
-- CUDA and ROCm training reuse Python 3.12 when its development headers are installed. Otherwise Grad downloads a managed Python. For offline setup, install Python 3.12 with headers or run `uv python install 3.12` and cache the training dependencies before disconnecting.
+- CUDA and ROCm training reuse Python 3.12 when its development headers are installed. Otherwise online training downloads a managed Python. Offline training and calibration keep using the installed interpreter. For offline setup, install Python 3.12 with headers or run `uv python install 3.12` and cache the training dependencies before disconnecting.
 - Private workers report duplicate starts and warn before queuing on a machine that has never polled.
 - Failed runs now suggest recovery commands for the machine that ran them.
 

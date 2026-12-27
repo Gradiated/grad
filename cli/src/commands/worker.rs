@@ -176,7 +176,6 @@ async fn start(
 ) -> CliResult {
     validate_name(&name)?;
     let url = endpoint(c.base_url())?;
-    let home = crate::local::data_dir()?;
     let dir = worker_dir(c, &name).await?;
     crate::local::private_dir(&dir)?;
     let setup = fs::File::create(dir.join("register.lock"))?;
@@ -197,11 +196,9 @@ async fn start(
     }
     let existing = c.workers().await?.data.into_iter().find(|w| w.name == name);
     let key = dir.join("credential");
-    let mut cmd = grad_runtime::command(
-        &home.join("runtime"),
-        device.as_deref(),
-        grad_runtime::Runtime::Training,
-    )?;
+    let mut cmd =
+        crate::direct::trainer_command(device.as_deref(), grad_runtime::Runtime::Training, false)
+            .await?;
     let token = if existing.is_some() {
         fs::read_to_string(&key).map_err(|_|CliError::usage("This name is registered on another machine. Choose a different name or revoke the old registration."))?
     } else {
@@ -244,6 +241,8 @@ async fn start(
         "https_proxy",
         "no_proxy",
         "UV_CACHE_DIR",
+        "UV_OFFLINE",
+        "UV_PYTHON_INSTALL_DIR",
         "GRAD_MODEL_PATHS",
         "OMP_NUM_THREADS",
     ] {

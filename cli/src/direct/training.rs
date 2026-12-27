@@ -23,9 +23,13 @@ async fn prepare(ctx: &Ctx, args: &mut Value, dir: &Path) -> CliResult<Runtime> 
             ctx,
             &json!({
                 "action": "fetch", "dataset": dataset, "path": path,
-                "device": args["device"], "qlora": args["qlora"],
+                "device": args["device"], "qlora": args["qlora"], "offline": args["offline"],
             }),
-            Runtime::Standard,
+            if args["plan"] == true {
+                Runtime::Standard
+            } else {
+                Runtime::Training
+            },
         )
         .await?;
         path

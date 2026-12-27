@@ -26,30 +26,40 @@ pub(crate) async fn export_for_inference(
     Ok(())
 }
 
+// Runtime installation and GPU interpreter discovery can block on disk or a subprocess.
+pub(crate) async fn trainer_command(
+    device: Option<&str>,
+    mode: Runtime,
+    offline: bool,
+) -> CliResult<std::process::Command> {
+    let cache = crate::local::data_dir()?.join("runtime");
+    let device = device.map(str::to_owned);
+    tokio::task::spawn_blocking(move || {
+        grad_runtime::command_with_offline(&cache, device.as_deref(), mode, offline)
+    })
+    .await
+    .map_err(std::io::Error::other)?
+    .map_err(|error| match error.kind() {
+        std::io::ErrorKind::InvalidInput | std::io::ErrorKind::Unsupported => {
+            CliError::usage(error.to_string())
+        }
+        _ => error.into(),
+    })
+}
+
 pub(crate) async fn invoke_runtime(
     ctx: &Ctx,
     request: &Value,
     mode: Runtime,
     progress: Option<crate::download::Mode>,
 ) -> CliResult<Option<Value>> {
-    let cache = crate::local::data_dir()?.join("runtime");
     let mode = if request["qlora"] == true {
         Runtime::Nf4
     } else {
         mode
     };
-    let mut cmd = grad_runtime::command_with_offline(
-        &cache,
-        request["device"].as_str(),
-        mode,
-        request["offline"] == true,
-    )
-    .map_err(|error| match error.kind() {
-        std::io::ErrorKind::InvalidInput | std::io::ErrorKind::Unsupported => {
-            CliError::usage(error.to_string())
-        }
-        _ => error.into(),
-    })?;
+    let mut cmd =
+        trainer_command(request["device"].as_str(), mode, request["offline"] == true).await?;
     cmd.env_remove("GRAD_API_KEY")
         .env_remove("GRADIATED_API_KEY");
     cmd.env(

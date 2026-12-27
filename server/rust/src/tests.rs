@@ -501,6 +501,13 @@ async fn exercise_device_run(url: String, _schema: String) {
     let id = "run_012345678901234567890123";
     let mut body = json!({"execution_identity":account["execution_identity"],"run_id":id,"dataset_sha256":"a".repeat(64),"config":plan["resolved_config"],"offset":0,"total_steps":3,"metrics":[{"step":1,"loss":0.4,"tokens":24}],"status":"running"});
     let report = "/v1/device-runs";
+    // The local catalog includes tiny models omitted from hosted training.
+    let mut local = body.clone();
+    local["run_id"] = json!("run_111111111111111111111111");
+    local["config"]["model"] = json!("test/unknown-model");
+    assert_eq!(fixture.api(report, local.clone()).await.status(), 422);
+    local["config"]["model"] = json!("test/tiny-qwen3");
+    assert!(fixture.api(report, local).await.status().is_success());
     for key in ["execution_identity", "total_steps", "metrics"] {
         let mut bad = body.clone();
         bad[key] = match key {

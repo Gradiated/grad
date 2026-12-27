@@ -50,7 +50,10 @@ def exercise(home, args):
             if login:
                 raise RuntimeError("Login failed")
             raise RuntimeError(result.stderr[-500:])
-        return json.loads(result.stdout)["data"]
+        reply = json.loads(result.stdout)
+        if command == ("runs", "list"):
+            assert not any("Workspace delivery pending" in w for w in reply.get("warnings", []))
+        return reply["data"]
 
     def start():
         process = subprocess.Popen([server], env=env, cwd=home)
@@ -256,6 +259,11 @@ def exercise(home, args):
             cli("runs", "list")
             cli("runs", "sync", expect_error="delivery_lock")
             (stalled / "delivery.lock").rmdir()
+            (stalled / "state.json").write_text("{")
+            cli("runs", "list")
+            cli("runs", "sync", expect_error="invalid_delivery")
+            assert (stalled / "state.json").read_text() == "{"
+            (stalled / "state.json").write_text(json.dumps(stale))
             (home / "pending").rename(journal)
             # An older CLI parked missing snapshots under this name.
             saved["report"]["dataset_sha256"] = ""
