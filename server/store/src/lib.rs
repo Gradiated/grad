@@ -80,6 +80,8 @@ pub enum StoreError {
     NotFound,
     #[error("a recovery checkpoint already exists for this step")]
     CheckpointExists,
+    #[error("the recovery checkpoint for this step has expired")]
+    CheckpointExpired,
     #[error("workspace queue limit reached ({limit})")]
     QueueLimit { limit: i32 },
     #[error("the dataset changed while the provider sync ran")]

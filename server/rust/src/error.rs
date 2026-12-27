@@ -186,6 +186,12 @@ impl From<StoreError> for Problem {
                 "Dataset is being published",
                 "A dataset version is being published. Retry this write after publication.",
             ).retry_after(Some(5)),
+            StoreError::CheckpointExpired => Self::new(
+                StatusCode::GONE,
+                "checkpoint_expired",
+                "Checkpoint expired",
+                "The recovery checkpoint for this step expired and cannot be reactivated.",
+            ),
             StoreError::CheckpointExists => Self::new(
                 StatusCode::CONFLICT,
                 "checkpoint_exists",

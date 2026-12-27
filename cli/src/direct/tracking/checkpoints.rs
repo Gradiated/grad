@@ -48,6 +48,28 @@ fn pending(dir: &Path) -> CliResult<Vec<Pending>> {
     Ok(files)
 }
 
+// Retention is final on the server. Keep local recovery bytes outside
+// the upload queue without counting this step as a successful backup.
+fn retain_expired(file: &Pending) -> CliResult {
+    let dir = file.path.with_file_name("expired");
+    crate::local::private_dir(&dir)?;
+    let target = dir.join(format!("{}-{}.recovery", file.step, file.sha));
+    match fs::rename(&file.path, target) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound && !file.path.try_exists()? => Ok(()),
+        result => Ok(result?),
+    }
+}
+
+pub(super) fn warn_expired(ctx: &Ctx, dir: &Path) {
+    let path = dir.join("expired");
+    if path.is_dir() {
+        ctx.out.warn(format!(
+            "Workspace checkpoints expired. Local recovery files remain in {}",
+            path.display()
+        ));
+    }
+}
+
 pub(super) fn remaining(dir: &Path) -> Option<u64> {
     if !dir.exists() {
         return Some(0);
@@ -88,6 +110,10 @@ pub(super) async fn upload(
             // A periodic and final save can represent the same optimizer
             // step with different archive digests. The first commit wins.
             Err(e) if e.status() == 409 && e.code() == "checkpoint_exists" => {}
+            Err(e) if e.status() == 410 && e.code() == "checkpoint_expired" => {
+                retain_expired(&file)?;
+                continue;
+            }
             Err(_) if !file.path.try_exists()? => continue,
             Err(e) if matches!(e.status(), 400 | 404 | 409 | 413 | 422) => {
                 failure.get_or_insert(e);
@@ -103,4 +129,19 @@ pub(super) async fn upload(
         }
     }
     failure.map_or(Ok(()), |e| Err(e.into()))
+}
+
+#[test]
+fn expired_checkpoint_leaves_the_queue_without_losing_recovery_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let name = format!("1-{}.recovery", "a".repeat(64));
+    let bytes = b"optimizer state";
+    fs::write(dir.path().join(&name), bytes).unwrap();
+    let files = pending(dir.path()).unwrap();
+    retain_expired(&files[0]).unwrap();
+    assert_eq!(remaining(dir.path()), Some(0));
+    assert_eq!(
+        fs::read(dir.path().join("expired").join(name)).unwrap(),
+        bytes
+    );
 }

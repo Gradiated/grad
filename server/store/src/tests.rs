@@ -4736,7 +4736,11 @@ async fn device_reports_are_isolated_monotone_and_never_runnable() {
         )
         .await
         .unwrap();
-    assert!(matches!(replay().await, Err(StoreError::Conflict)));
+    assert!(matches!(replay().await, Err(StoreError::CheckpointExpired)));
+    assert!(matches!(
+        backup("owner").await,
+        Err(StoreError::CheckpointExpired)
+    ));
     assert!(!s.request_device_cancel("a", id, "intruder").await.unwrap());
     assert!(s.claim_run("worker").await.unwrap().is_none());
     assert!(s.request_device_cancel("a", id, "owner").await.unwrap());

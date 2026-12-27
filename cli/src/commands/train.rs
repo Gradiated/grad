@@ -2174,7 +2174,7 @@ pub async fn runs(ctx: &Ctx, action: RunsCmd) -> CliResult {
             yes,
         } => crate::direct::tracking::historical(ctx, &c, &directory, project, yes).await,
         RunsCmd::Sync => {
-            let results = crate::direct::tracking::sync(&c, true).await?;
+            let results = crate::direct::tracking::sync(ctx, &c, true).await?;
             let count = results.len();
             for run in &results {
                 if let Some(id) = run["model_import_id"].as_str() {

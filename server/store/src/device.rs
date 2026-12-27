@@ -223,7 +223,7 @@ impl Store {
         // Only a live checkpoint can acknowledge a duplicate step. An
         // expired row must never tell the CLI to discard recovery bytes.
         if row.try_get::<_, bool>(2)? {
-            return Err(StoreError::Conflict);
+            return Err(StoreError::CheckpointExpired);
         }
         if row.try_get::<_, &str>(1)? != sha {
             return Err(StoreError::CheckpointExists);
@@ -236,7 +236,13 @@ impl Store {
         }
         tx.commit().await?;
         drop(client);
-        self.checkpoint(ws, id, None).await
+        // Retention may have expired this step during the commit.
+        self.checkpoint(ws, id, None)
+            .await
+            .map_err(|error| match error {
+                StoreError::Conflict => StoreError::CheckpointExpired,
+                other => other,
+            })
     }
 
     pub async fn device_checkpoint(

@@ -418,6 +418,7 @@ pub(super) async fn execute(
                 Ok(Ok(_))
             )
     };
+    checkpoints::warn_expired(ctx, &dir);
     if !delivered && dir.exists() {
         ctx.out.warn(format!(
             "Workspace delivery for {run_id} is pending. Run grad runs sync when connected to retry."
@@ -485,7 +486,7 @@ async fn model_snapshot(path: PathBuf, digest: String) -> CliResult<tempfile::Te
 pub(crate) async fn retry(ctx: &Ctx, client: &Client) {
     if owner(client).is_some()
         && !matches!(
-            tokio::time::timeout(Duration::from_secs(4), sync(client, false)).await,
+            tokio::time::timeout(Duration::from_secs(4), sync(ctx, client, false)).await,
             Ok(Ok(_))
         )
     {
@@ -494,7 +495,7 @@ pub(crate) async fn retry(ctx: &Ctx, client: &Client) {
     }
 }
 
-pub(crate) async fn sync(client: &Client, transfers: bool) -> CliResult<Vec<Value>> {
+pub(crate) async fn sync(ctx: &Ctx, client: &Client, transfers: bool) -> CliResult<Vec<Value>> {
     let account = owner(client)
         .ok_or_else(|| CliError::usage("Sign in with grad login to sync local runs."))?;
     let root = outbox()?;
@@ -551,7 +552,9 @@ pub(crate) async fn sync(client: &Client, transfers: bool) -> CliResult<Vec<Valu
                 continue;
             }
         }
-        match job.flush(client, &dir, transfers).await {
+        let result = job.flush(client, &dir, transfers).await;
+        checkpoints::warn_expired(ctx, &dir);
+        match result {
             Ok(_) => {
                 delivered.push(json!({"run_id":job.report.run_id,"model_import_id":job.validation}))
             }

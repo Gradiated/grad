@@ -15475,6 +15475,12 @@ paths:
             application/problem+json:
               schema:
                 $ref: "#/components/schemas/Problem"
+        "410":
+          description: The checkpoint for this step expired. Keep the local copy and stop retrying this step.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
         "422":
           description: Validation failed.
           content:
