@@ -814,7 +814,7 @@ pub async fn train(ctx: &Ctx, a: TrainArgs) -> CliResult {
             let machine = super::worker::lookup(&c, &name).await?;
             if machine.last_seen_at.is_none() {
                 ctx.out.warn(format!(
-                    "{name} has never connected. The run will queue until it starts. Check `grad worker list` and the startup log on {name}."
+                    "{name} has not polled for work yet. The run will queue until the worker is ready. Check `grad worker list` for updates."
                 ));
             }
             Some(machine)
@@ -2557,7 +2557,9 @@ pub async fn runs(ctx: &Ctx, action: RunsCmd) -> CliResult {
         } => {
             let cap = positive(max_cost_usd, "--max-cost-usd")?;
             let r = resolve_run_to_change(&c, &run, latest, "resume", |r| {
-                r.status.is_terminal() && r.status != RunStatus::Completed
+                r.status.is_terminal()
+                    && r.status != RunStatus::Completed
+                    && resume_guidance(r).is_none()
             })
             .await?;
             if let Some(hint) = resume_guidance(&r) {

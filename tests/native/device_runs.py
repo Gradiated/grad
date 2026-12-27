@@ -245,11 +245,18 @@ def exercise(home, args):
             # A killed launch without a snapshot must not poison future syncs.
             stalled = journal.parent.parent / "unstarted"
             stalled.mkdir()
-            (stalled / "delivery.lock").touch()
+            (stalled / "delivery.lock").mkdir()
             stale = json.loads(journal.read_text())
             stale["directory"] = str(home / "not-started")
             stale["report"]["dataset_sha256"] = ""
             (stalled / "state.json").write_text(json.dumps(stale))
+            # A broken lock is actionable on explicit sync only. Avoid
+            # flushing the healthy journal until its legacy replay below.
+            journal.rename(home / "pending")
+            cli("runs", "list")
+            cli("runs", "sync", expect_error="delivery_lock")
+            (stalled / "delivery.lock").rmdir()
+            (home / "pending").rename(journal)
             # An older CLI parked missing snapshots under this name.
             saved["report"]["dataset_sha256"] = ""
             journal.write_text(json.dumps(saved))
@@ -267,7 +274,7 @@ def exercise(home, args):
                 snapshots = interrupted / "records.sha256"
                 queue = parked.parent.parent / failed_id
                 queue.mkdir()
-                (queue / "delivery.lock").touch()
+                # Also recover when a cleanup tool removed the lock file.
                 archive = next(parked.parent.glob("*.recovery"))
                 (queue / archive.name).hardlink_to(archive)
                 partial = json.loads(parked.read_text())
@@ -275,6 +282,7 @@ def exercise(home, args):
                 partial["report"]["run_id"] = failed_id
                 (queue / "unstarted.json").write_text(json.dumps(partial))
                 assert cli("runs", "sync")["delivered"] == 0
+                assert (queue / "delivery.lock").is_file()
                 snapshots.write_text("0" * 64)
                 cli("runs", "sync", expect_error="run_unavailable")
                 snapshots.write_text((original / "records.sha256").read_text())

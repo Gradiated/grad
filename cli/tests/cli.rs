@@ -2054,6 +2054,7 @@ fn cancel_and_resume_by_name_never_pick_one_of_several_runs() {
                 run_obj("run_old", "dup", "running"),
                 run_obj("run_done", "dup", "completed"),
                 run_obj("run_solo", "solo", "running"),
+                {"id":"run_private","name":"stopped","status":"failed","compute":"lab"},
                 run_obj("run_s1", "stopped", "stopped_budget"),
                 run_obj("run_s2", "stopped", "cancelled"),
             ], "next_cursor": null}),
@@ -2103,6 +2104,12 @@ fn cancel_and_resume_by_name_never_pick_one_of_several_runs() {
         "{}",
         r.stderr
     );
+    expect(
+        &run(sb.grad(u), &["runs", "resume", "stopped", "--latest"]),
+        0,
+    );
+    assert!(srv.last("POST", "/v1/runs/run_s1/resume").is_some());
+    assert!(srv.last("POST", "/v1/runs/run_private/resume").is_none());
     let r = run(sb.grad(u), &["runs", "resume", "run_s2"]);
     expect(&r, 0);
     assert!(r.stdout.contains("next attempt"), "{}", r.stdout);

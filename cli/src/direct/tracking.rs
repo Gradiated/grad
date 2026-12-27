@@ -550,13 +550,16 @@ pub(crate) async fn sync(ctx: &Ctx, client: &Client, transfers: bool) -> CliResu
                 continue;
             }
         };
-        match recovery::resume(client, &account, &dir, transfers).await {
-            Ok(Some(run)) => {
-                checkpoints::warn_expired(ctx, &dir);
-                delivered.push(run);
-            }
+        match recovery::resume(ctx, client, &account, &dir, transfers).await {
+            Ok(Some(run)) => delivered.push(run),
             Ok(None) => {}
-            Err(err) => {
+            Err(mut err) => {
+                if err.code == "run_unavailable" {
+                    err.hint = Some(format!(
+                        "Restore the original run directory and retry grad runs sync. If the run is permanently gone, move {} to a private backup outside device-reports to stop retries.",
+                        dir.display()
+                    ));
+                }
                 // A broken or unavailable run must not block other deliveries.
                 first_error.get_or_insert(err);
             }

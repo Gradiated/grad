@@ -1,7 +1,18 @@
 //! Replay an interrupted delivery only after its trainer has stopped.
 use super::*;
 
+fn delivery_lock(dir: &Path) -> io::Result<Option<File>> {
+    // Restore a missing lock file, but never proceed without the lock.
+    let file = File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join("delivery.lock"))?;
+    Ok(available(file.try_lock())?.then_some(file))
+}
+
 pub(super) async fn resume(
+    ctx: &Ctx,
     client: &Client,
     account: &Owner,
     dir: &Path,
@@ -10,14 +21,23 @@ pub(super) async fn resume(
     let path = dir.join("state.json");
     // Older CLIs parked receipts here when the training volume was missing.
     let old = dir.join("unstarted.json");
-    let lock = match File::options().write(true).open(dir.join("delivery.lock")) {
-        Ok(lock) => lock,
-        Err(_) if !path.try_exists()? && !old.try_exists()? => return Ok(None),
-        Err(e) => return Err(e.into()),
-    };
-    if !available(lock.try_lock())? || (!transfers && dir.join("rejected").exists()) {
+    if (!transfers && dir.join("rejected").exists())
+        || (!path.try_exists()? && !old.try_exists()?)
+    {
         return Ok(None);
     }
+    let _lock = match delivery_lock(dir) {
+        Ok(Some(file)) => file,
+        Ok(None) => return Ok(None),
+        Err(e) if !transfers || e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(CliError::general(
+                "delivery_lock",
+                format!("Cannot lock pending delivery at {}. {e}", dir.display()),
+            )
+            .hint("Check write access and filesystem lock support, then retry grad runs sync."))
+        }
+    };
     let source = if path.try_exists()? { &path } else { &old };
     let bytes = match fs::read(source) {
         Ok(bytes) => bytes,
@@ -53,13 +73,20 @@ pub(super) async fn resume(
                 return Err(job.unavailable());
             }
         } else {
-            if bundle.try_exists()? || job.report.status != Status::Running {
+            let snapshot = if !bundle.try_exists()? && job.report.status == Status::Running {
+                checkpoints::snapshot(dir)?
+            } else {
+                None
+            };
+            if let Some(digest) = snapshot {
+                job.report.dataset_sha256 = digest;
+            } else {
+                ctx.out.warn(format!(
+                    "Skipped {}. No saved model digest or checkpoint can verify this run. Its pending files remain in {}.",
+                    job.report.run_id, dir.display()
+                ));
                 return Ok(None);
             }
-            let Some(digest) = checkpoints::snapshot(dir)? else {
-                return Ok(None);
-            };
-            job.report.dataset_sha256 = digest;
         }
     }
     let interrupted = job.report.status == Status::Running;
@@ -74,7 +101,9 @@ pub(super) async fn resume(
     if old.try_exists()? {
         fs::remove_file(old)?;
     }
-    job.flush(client, dir, transfers).await?;
+    let result = job.flush(client, dir, transfers).await;
+    checkpoints::warn_expired(ctx, dir);
+    result?;
     Ok(Some(
         json!({"run_id":job.report.run_id,"model_import_id":job.validation}),
     ))

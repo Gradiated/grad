@@ -167,14 +167,26 @@ impl Backend {
 
 // Triton compiles extensions on the first training step. A distro Python
 // can import torch and pass device discovery yet ship without Python.h.
-fn python_args(lock: &str, runtime: Runtime) -> &'static [&'static str] {
-    match lock {
-        "gpu" | "rocm" if matches!(runtime, Runtime::Training | Runtime::Nf4) => {
-            &["--managed-python", "--python", "3.12"]
-        }
-        "gpu" | "rocm" => &["--python", "3.12"],
-        _ => &["--python", "3.13"],
+fn python_args(lock: &str, runtime: Runtime, uv: &std::ffi::OsStr) -> &'static [&'static str] {
+    if !matches!(lock, "gpu" | "rocm") {
+        return &["--python", "3.13"];
     }
+    if matches!(runtime, Runtime::Training | Runtime::Nf4) {
+        // Probe the same interpreter uv would select, without installing
+        // anything. Keep working offline environments on their existing Python.
+        let ready = isolate(&mut Command::new(uv))
+            .args([
+                "run", "--offline", "--no-project", "--no-config", "--python", "3.12",
+                "python", "-I", "-S", "-c",
+                "import sysconfig, pathlib; raise SystemExit(not (pathlib.Path(sysconfig.get_path('include')) / 'Python.h').is_file())",
+            ])
+            .output()
+            .is_ok_and(|result| result.status.success());
+        if !ready {
+            return &["--managed-python", "--python", "3.12"];
+        }
+    }
+    &["--python", "3.12"]
 }
 
 fn device_selector<'a>(requested: Option<&'a str>, inherited: Option<&'a str>) -> &'a str {
@@ -235,7 +247,7 @@ pub fn command_with_offline(
         }
         let mut uv = Command::new(uv::resolve(cache, offline)?);
         uv.args(["run", "--no-project", "--no-config"]);
-        uv.args(python_args(lock, runtime));
+        uv.args(python_args(lock, runtime, uv.get_program()));
         // Preview can ask Metal directly. A worker probe still needs to
         // exercise PyTorch and its optimizer before advertising GPU support.
         metal_preview = runtime == Runtime::Preview && lock == "mps";
@@ -311,17 +323,24 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn triton_requires_an_interpreter_with_headers() {
+        let missing = std::ffi::OsStr::new("false");
+        let installed = std::ffi::OsStr::new("true");
         for lock in ["gpu", "rocm"] {
             for runtime in [Runtime::Training, Runtime::Nf4] {
-                assert!(python_args(lock, runtime).contains(&"--managed-python"));
+                assert!(python_args(lock, runtime, missing).contains(&"--managed-python"));
+                assert_eq!(python_args(lock, runtime, installed), ["--python", "3.12"]);
             }
             // Existing offline conversion environments can use system Python.
-            assert_eq!(python_args(lock, Runtime::Standard), ["--python", "3.12"]);
+            assert_eq!(
+                python_args(lock, Runtime::Standard, missing),
+                ["--python", "3.12"]
+            );
         }
         for lock in ["cpu", "mps"] {
-            assert!(!python_args(lock, Runtime::Training).contains(&"--managed-python"));
+            assert!(!python_args(lock, Runtime::Training, missing).contains(&"--managed-python"));
         }
     }
 

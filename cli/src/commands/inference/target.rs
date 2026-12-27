@@ -155,7 +155,8 @@ fn login_target(file: &ConfigFile, name: &str) -> Option<Target> {
 }
 
 pub(crate) fn defaults_to_cloud(file: &ConfigFile, name: &str) -> bool {
-    name == DEFAULT_PROFILE
+    name != "local"
+        && name == file.default_profile.as_deref().unwrap_or(DEFAULT_PROFILE)
         && !file.extra.contains_key(SETTING)
         && login_target(file, name) == Some(Target::Cloud)
 }
@@ -192,4 +193,21 @@ pub fn command(ctx: &Ctx, selected: Option<Compute>) -> CliResult {
         selection.source
     ));
     ctx.out.done(&serde_json::json!({"target":selection.target,"source":selection.source,"saved":file.extra.get(SETTING)}))
+}
+
+#[test]
+fn cloud_login_notice_follows_the_selected_default_profile() {
+    let mut file = ConfigFile::default();
+    for name in ["work", "local", DEFAULT_PROFILE] {
+        file.profiles.entry(name.into()).or_default().api_key = Some("test".into());
+    }
+    assert!(defaults_to_cloud(&file, DEFAULT_PROFILE));
+    file.default_profile = Some("work".into());
+    assert!(defaults_to_cloud(&file, "work"));
+    assert!(!defaults_to_cloud(&file, DEFAULT_PROFILE));
+    file.default_profile = Some("local".into());
+    assert!(!defaults_to_cloud(&file, "local"));
+    file.default_profile = Some("work".into());
+    save(&mut file, Target::Local);
+    assert!(!defaults_to_cloud(&file, "work"));
 }
