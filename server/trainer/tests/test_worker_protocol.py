@@ -1444,9 +1444,11 @@ class WorkerProtocolTests(unittest.TestCase):
         env = {"GRAD_SERVER_URL": base, "GRAD_WORKER_TOKEN": "gradwr_fixture"}
         legacy = worker_from_env(env).client
         dedicated = worker_from_env({**env, "GRAD_REGISTERED_JOB_API": "1"}).client
+        managed = worker_from_env({**env, "GRAD_REGISTERED_JOB_API": "1", "GRAD_WORKER_TOKEN": "platform"}).client
         for suffix in ("claim", "run_1/dataset?attempt=2", "run_1/complete"):
             path = "/v1/trainer-jobs/" + suffix
             self.assertEqual(legacy.resolve(path), base + path)
+            self.assertEqual(managed.resolve(path), base + path)
             self.assertEqual(dedicated.resolve(path), base + "/v1/workers/trainer-jobs/" + suffix)
         self.assertEqual(dedicated.resolve("/uploads/ticket"), base + "/uploads/ticket")
         signed = "https://storage.test/v1/trainer-jobs/file?signature=example"

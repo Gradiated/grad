@@ -2142,7 +2142,11 @@ def worker_from_env(env: Mapping[str, str]) -> TrainerWorker:
         telemetry.serve(int(port), env.get("GRAD_WORKER_METRICS_HOST", "0.0.0.0"))
     return TrainerWorker(
         server_url=server_url,
-        client=ProtocolClient(server_url, api_key, registered_job_api=env.get("GRAD_REGISTERED_JOB_API") == "1"),
+        client=ProtocolClient(
+            server_url, api_key,
+            registered_job_api=env.get("GRAD_REGISTERED_JOB_API") == "1"
+            and isinstance(api_key, str) and api_key.startswith("gradwr_"),
+        ),
         worker_id=env.get("GRAD_WORKER_ID") or None,
         lease_seconds=int(env.get("GRAD_LEASE_SECONDS", "180")),
         poll_interval_s=float(env.get("GRAD_POLL_INTERVAL_S", "1.0")),

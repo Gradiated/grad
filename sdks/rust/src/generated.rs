@@ -2721,7 +2721,7 @@ pub struct RegisteredWorker {
     pub created_at: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_seen_at: Option<String>,
-    /// Returned on registration. When true, use the training operations of the worker protocol at /v1/workers/trainer-jobs/ with the registered worker credential. Older self-hosted servers omit this field and use /v1/trainer-jobs/.
+    /// Returned on registration. When true, use the training operations of the worker protocol at /v1/workers/trainer-jobs/ with the registered worker credential. When absent or false, use /v1/trainer-jobs/ over a trusted network.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dedicated_job_api: Option<bool>,
 }

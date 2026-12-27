@@ -1940,7 +1940,7 @@ export interface RegisteredWorker {
   workspaceId: string;
   createdAt: string;
   lastSeenAt?: string | null | undefined;
-  /** Returned on registration. When true, use the training operations of the worker protocol at /v1/workers/trainer-jobs/ with the registered worker credential. Older self-hosted servers omit this field and use /v1/trainer-jobs/. */
+  /** Returned on registration. When true, use the training operations of the worker protocol at /v1/workers/trainer-jobs/ with the registered worker credential. When absent or false, use /v1/trainer-jobs/ over a trusted network. */
   dedicatedJobApi?: boolean | undefined;
 }
 

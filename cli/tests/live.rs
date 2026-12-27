@@ -1497,7 +1497,7 @@ import hashlib, io, json, os, pathlib, sys, tarfile
 request = json.load(sys.stdin)
 if request['action'] == 'local_worker':
     assert request['key'].startswith('gradwr_')
-    assert os.environ['GRAD_REGISTERED_JOB_API'] == '1'
+    assert 'GRAD_REGISTERED_JOB_API' not in os.environ
     assert os.environ['GRAD_WORKER_KINDS'] == 'train'
     assert 'PERSONAL_TOKEN' not in os.environ
     sys.exit(0)

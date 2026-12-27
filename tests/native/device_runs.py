@@ -30,7 +30,8 @@ def exercise(home, args):
     server = args.bin / "grad-server"
     env = dict(base, DATABASE_URL=os.environ["GRAD_TEST_DATABASE_URL"], HOST="127.0.0.1", PORT=str(port),
                GRAD_STORAGE_DIR=str(home / "storage"), ADMIN_API_KEY_HASH=hashlib.sha256(key.encode()).hexdigest(),
-               GRAD_PUBLIC_URL=url, GRAD_LOCAL_WORKER="1", SHUTDOWN_DRAIN_SECONDS="0")
+               GRAD_PUBLIC_URL=url, GRAD_LOCAL_WORKER="1", SHUTDOWN_DRAIN_SECONDS="0",
+               GRAD_ADVERTISE_REGISTERED_JOB_API="1")
     subprocess.run([server, "migrate"], env=env, check=True)
 
     def cli(*command, user="laptop", background=False):
@@ -150,6 +151,7 @@ def exercise(home, args):
                     fcntl.flock(held, fcntl.LOCK_SH)
                     started = cli(*start_args, user="observer")
                     assert not cli("worker", "list")["data"][0].get("last_seen_at")
+                assert started["worker"]["dedicated_job_api"]
                 assert cli("worker", "list")["data"][0]["id"] == started["worker"]["id"]
                 assert [v["name"] for v in cli("compute", "list")] == ["local", name]
                 key = secrets.token_hex(16)

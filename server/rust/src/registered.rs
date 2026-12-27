@@ -49,7 +49,10 @@ pub(super) async fn register(
             &input.token_sha256,
         )
         .await?;
-    worker["dedicated_job_api"] = json!(true);
+    // Route support on the server alone says nothing about the gateway.
+    if state.advertise_registered_job_api {
+        worker["dedicated_job_api"] = json!(true);
+    }
     Ok(Json(worker))
 }
 

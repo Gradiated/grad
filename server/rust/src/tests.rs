@@ -598,7 +598,7 @@ async fn exercise_registration(url: String, _schema: String) {
     );
     assert!(!worker.to_string().contains(&token_sha256));
     let id = worker["id"].as_str().unwrap();
-    assert_eq!(worker["dedicated_job_api"], true);
+    assert!(worker.get("dedicated_job_api").is_none());
     let claim = |path: &str, token: &str, host: &str, kind: &str| {
         Request::post(path)
             .header(header::AUTHORIZATION, format!("Bearer {token}"))
@@ -649,15 +649,21 @@ async fn exercise_registration(url: String, _schema: String) {
         );
     }
     // Managed-only RPCs have no registered-worker counterpart.
-    let response = fixture
-        .send(claim(
-            "/v1/workers/trainer-jobs/trn_1/ready",
-            credential,
-            id,
-            "train",
-        ))
-        .await;
-    assert!(!response.status().is_success());
+    for suffix in ["trn_1/ready", "imp_1/parts", "dsj_1/source-page"] {
+        let path = format!("/v1/workers/trainer-jobs/{suffix}");
+        // A missing /v1 route uses the authenticated workspace fallback.
+        assert_eq!(
+            fixture.api(&path, json!({})).await.status(),
+            StatusCode::NOT_IMPLEMENTED
+        );
+        assert_eq!(
+            fixture
+                .send(claim(&path, credential, id, "train"))
+                .await
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+    }
     for path in ["/v1/workers", "/v1/runs", "/v1/datasets"] {
         let req = Request::get(path)
             .header(header::AUTHORIZATION, format!("Bearer {credential}"))
@@ -670,11 +676,13 @@ async fn exercise_registration(url: String, _schema: String) {
         .body(Body::empty())
         .unwrap();
     assert_eq!(fixture.send(req).await.status(), StatusCode::NO_CONTENT);
-    assert_eq!(
-        fixture
-            .send(claim(public, credential, id, "train"))
-            .await
-            .status(),
-        StatusCode::UNAUTHORIZED
-    );
+    for path in [public, "/v1/trainer-jobs/claim"] {
+        assert_eq!(
+            fixture
+                .send(claim(path, credential, id, "train"))
+                .await
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+    }
 }
