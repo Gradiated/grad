@@ -757,6 +757,43 @@ class ConnectorEdgeCaseTests(unittest.TestCase):
             attrs = {"llm.output_messages": [{"message": choice} for choice in choices]}
             self.assertEqual(normalize_traces([{"attributes": attrs}])[0]["messages"], [{"role": "assistant", "content": "Hello world"}])
 
+    def test_openllmetry_split_tool_completion(self) -> None:
+        reply = {"role": "assistant", "finish_reason": "tool_use"}
+        attrs = {"gen_ai.completion": [
+            {**reply, "content": "Let me check"},
+            {**reply, "tool_calls": [{"name": "lookup"}]},
+        ]}
+        messages = normalize_traces([{"attributes": attrs}])[0]["messages"]
+        self.assertEqual(len(messages), 1)
+        self.assertEqual(messages[0]["content"], "Let me check")
+        self.assertEqual(messages[0]["tool_calls"][0]["function"]["name"], "lookup")
+
+    def test_otel_parallel_calls_and_truncated_copies(self) -> None:
+        blocks = [{"type": "tool_use", "name": "lookup", "id": cid, "input": {}} for cid in ("a", "b")]
+        for copies in ([{"name": "lookup"}, {"name": "lookup"}], [{"arguments": '{"x":'}]):
+            with self.subTest(copies=copies):
+                attrs = {"gen_ai.completion": [{"content": json.dumps(blocks), "tool_calls": copies}]}
+                calls = normalize_traces([{"attributes": attrs}])[0]["messages"][0]["tool_calls"]
+                self.assertEqual([c["id"] for c in calls], ["a", "b"])
+
+    def test_otel_fallback_between_exporters(self) -> None:
+        attrs = {"gen_ai.prompt.0.content": "q", "gen_ai.input.messages": [{"parts": [{"type": "server_tool_call"}]}]}
+        self.assertEqual(normalize_traces([{"attributes": attrs}])[0]["messages"], [{"role": "user", "content": "q"}])
+        attrs["gen_ai.completion.0.tool_calls.0.arguments"] = "{"
+        self.assertEqual(normalize_traces_with_stats([{"attributes": attrs}]), ([], {"otel:incomplete": 1}))
+        attrs.update({"llm.input_messages.0.message.content": "question", "llm.output_messages.0.message.content": "answer"})
+        self.assertEqual([m["content"] for m in normalize_traces([{"attributes": attrs}])[0]["messages"]], ["question", "answer"])
+
+    def test_otel_structured_results_and_spaced_blocks(self) -> None:
+        files = [{"type": "file", "name": "a.py"}, {"type": "directory", "name": "src"}, {"type": "document", "title": "doc"}]
+        prompt = {"role": "tool", "parts": [{"type": "tool_call_response", "id": "t", "response": files}]}
+        result = normalize_traces([{"attributes": {"gen_ai.input.messages": [prompt]}}])[0]["messages"][0]
+        self.assertEqual(json.loads(result["content"]), files)
+        blocks = [{"message_content": {"type": "text", "text": t}} for t in ("Hello", "world")]
+        msg = {"content": "Hello world", "contents": blocks}
+        attrs = {"llm.output_messages": [{"message": msg}]}
+        self.assertEqual(normalize_traces([{"attributes": attrs}])[0]["messages"][0]["content"], "Hello world")
+
     def test_otel_missing_or_ambiguous_call_arguments(self) -> None:
         call = {"type": "tool_use", "id": "t", "name": "lookup"}
         attrs = {

@@ -296,7 +296,12 @@ def _merge_call(parts: list[dict[str, Any]], copies: list[dict[str, Any]], call:
         if not matches:
             matches = [p for p in candidates if args is None or _json_object(p.get("arguments")) is None]
     if len(matches) > 1:
-        raise IncompleteSpan("ambiguous copies of a tool call")
+        # Parallel, identical calls are interchangeable when the indexed copy has no ID.
+        args = _json_object(matches[0].get("arguments"))
+        if call.get("id") or not all(_usable_call(p) and _json_object(p.get("arguments")) == args for p in matches):
+            raise IncompleteSpan("ambiguous copies of a tool call")
+    if not call.get("name") and not call.get("id") and any(_usable_call(p) for p in copies):
+        return  # the indexed copy was cut off before it identified the call
     if not matches:
         parts.append({**call, "type": "tool_call"})
         return
@@ -417,25 +422,23 @@ def _message_parts(parts: list[dict[str, Any]], calls: list[dict[str, Any]], blo
             contents.append({"type": kind, "content": block.get("message_content.text")})
     shown = [_part_text(p) for p in contents if p["type"] == "text"]
     own = "\n".join(_part_text(p) for p in parts if p["type"] == "text")
-    duplicate = own in ("".join(shown), "\n".join(shown))
-    if contents and duplicate and all(p["type"] == "text" for p in parts):
-        # Prefer the blocks for media ordering, keeping the exporter's text separators.
-        parts = contents
-        if own != "\n".join(shown):
-            parts = []
-            fragments = []
-            for part in contents:
-                if part["type"] == "text":
-                    fragments.append(_part_text(part))
-                    continue
-                if fragments:
-                    parts.append({"type": "text", "content": "".join(fragments)})
-                    fragments.clear()
-                parts.append(part)
+    # When both representations agree, retain the original separators between text blocks.
+    separator = next((sep for sep in ("\n", "", " ") if own == sep.join(shown)), None)
+    if contents and separator is not None and all(p["type"] == "text" for p in parts):
+        parts = []
+        fragments = []
+        for part in contents:
+            if part["type"] == "text":
+                fragments.append(_part_text(part))
+                continue
             if fragments:
-                parts.append({"type": "text", "content": "".join(fragments)})
+                parts.append({"type": "text", "content": separator.join(fragments)})
+                fragments.clear()
+            parts.append(part)
+        if fragments:
+            parts.append({"type": "text", "content": separator.join(fragments)})
     else:
-        parts = parts + [p for p in contents if p["type"] != "text" or not duplicate]
+        parts = parts + [p for p in contents if p["type"] != "text" or (separator is None and _part_text(p) not in own)]
     in_blocks = [p for p in parts if p["type"] == "tool_call"]
     for call in calls:
         _merge_call(parts, in_blocks, call)
@@ -449,8 +452,13 @@ def _indexed_messages(attrs: dict[str, Any], prefix: str, default_role: str) -> 
     items = [{key.removeprefix("message."): val for key, val in item.items()} for item in _indexed(attrs, prefix)]
     # Filter metadata-only choices before selecting the first captured reply.
     items = [m for m in items if "role" in m or "content" in m or any(k.startswith(("tool_calls.", "contents.")) for k in m)]
-    if default_role == "assistant":
+    # OpenLLMetry can index the blocks of ONE Anthropic tool-use reply separately.
+    split_reply = prefix == "gen_ai.completion" and len(items) > 1 and all(
+        m.get("role", "assistant") == "assistant" and m.get("finish_reason") == "tool_use" for m in items
+    )
+    if default_role == "assistant" and not split_reply:
         items = _first_choice(items)
+    reply_parts = []
     for msg in items:
         calls = [
             {key.removeprefix("tool_call.").removeprefix("function."): val for key, val in call.items()}
@@ -461,7 +469,13 @@ def _indexed_messages(attrs: dict[str, Any], prefix: str, default_role: str) -> 
         if prefix.startswith("gen_ai."):  # OpenLLMetry writes content blocks as a JSON string
             decoded = maybe_json(content)
             content = decoded if _is_blocks(decoded) else content
-        messages.extend(_parts_messages({**msg, "parts": _message_parts(_content_parts(content), calls, blocks)}, default_role, separator="\n"))
+        parts = _message_parts(_content_parts(content), calls, blocks)
+        if split_reply:
+            reply_parts.extend(parts)
+        else:
+            messages.extend(_parts_messages({**msg, "parts": parts}, default_role, separator="\n"))
+    if split_reply:
+        return _parts_messages({**items[0], "parts": reply_parts}, default_role, separator="\n")
     return messages
 
 
@@ -585,31 +599,43 @@ def _first_choice(messages: Any) -> Any:
 
 def _span_history(attrs: dict[str, Any]) -> list[dict[str, Any]]:
     """Prefer a complete exchange to fragments from another exporter on the same span."""
-    sources = (("gen_ai.prompt", "gen_ai.completion"), ("llm.input_messages", "llm.output_messages"))
-    for prompt, completion in sources:
-        if _indexed(attrs, prompt) and _indexed(attrs, completion):
-            inputs = _indexed_messages(attrs, prompt, "user")
-            outputs = _indexed_messages(attrs, completion, "assistant")
-            if inputs and outputs:
-                return inputs + outputs
-
-    semantic = []
-    if "gen_ai.input.messages" in attrs:
-        inputs = _json_messages(attrs["gen_ai.input.messages"], "user")
-        outputs = _json_messages(_first_choice(attrs.get("gen_ai.output.messages")), "assistant")
+    partial = []
+    incomplete = False
+    for prompt, completion in (
+        ("gen_ai.prompt", "gen_ai.completion"),
+        ("llm.input_messages", "llm.output_messages"),
+        ("gen_ai.input.messages", "gen_ai.output.messages"),
+    ):
+        try:
+            if prompt == "gen_ai.input.messages":
+                if prompt not in attrs:
+                    continue
+                inputs = _json_messages(attrs[prompt], "user")
+                outputs = _json_messages(_first_choice(attrs.get(completion)), "assistant")
+            else:
+                inputs = _indexed_messages(attrs, prompt, "user")
+                outputs = _indexed_messages(attrs, completion, "assistant")
+            messages = inputs + outputs
+            _check_media(messages)
+        except IncompleteSpan:
+            incomplete = True
+            continue
         if inputs and outputs:
-            return inputs + outputs
-        semantic = inputs + outputs
-    for prompt, completion in sources:
-        messages = _indexed_messages(attrs, prompt, "user") + _indexed_messages(attrs, completion, "assistant")
-        if messages:
             return messages
-    return semantic
+        if messages:
+            partial.append(messages)
+    if incomplete:
+        # A prompt can stand alone. Do not promote an earlier assistant turn to
+        # a training target when the full exchange failed validation.
+        for messages in partial:
+            if all(m["role"] in ("system", "user") for m in messages):
+                return messages
+        raise IncompleteSpan("no usable history in any exporter")
+    return partial[0] if partial else []
 
 
 def otel_messages(attrs: dict[str, Any]) -> list[dict[str, Any]]:
     messages = _span_history(attrs)
-    _check_media(messages)
     # A reply with no text or calls wasn't captured, or is only reasoning: never train on it as an empty one.
     # After an earlier answer it stays, masked, or training on the last reply would pick that answer instead.
     while messages and _is_empty_reply(messages[-1]) and not any(m["role"] == "assistant" and not _is_empty_reply(m) for m in messages):
