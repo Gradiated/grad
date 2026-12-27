@@ -6,9 +6,10 @@ mod connection;
 mod local;
 mod sessions;
 pub(crate) mod target;
+mod workspace;
 
 use super::{auth, data, Ctx};
-use crate::cli::{DownloadArgs, InferArgs, ModelsCmd, TargetArgs};
+use crate::cli::{ComputeArgs, DownloadArgs, InferArgs, ModelsCmd};
 use crate::native::{ModelRef, Usage};
 use crate::output::{CliError, CliResult};
 use catalog::canonical;
@@ -36,7 +37,7 @@ struct Answer {
     usage: serde_json::Value,
 }
 
-pub async fn capabilities(ctx: &Ctx, args: &TargetArgs, model: Option<String>) -> CliResult {
+pub async fn capabilities(ctx: &Ctx, args: &ComputeArgs, model: Option<String>) -> CliResult {
     let target = target::current(ctx, args)?.generation()?;
     catalog::inspect(ctx, target, model, None, None).await
 }
@@ -48,14 +49,14 @@ pub async fn models(ctx: &Ctx, action: ModelsCmd) -> CliResult {
             return crate::direct::register(ctx, &name, &bundle).await
         }
         ModelsCmd::List { target, recipe } => {
-            if !target.local && !target.cloud {
+            if target.selected().is_none() {
                 return data::list_models(ctx, recipe).await;
             }
             let resolved = target::current(ctx, &target)?;
             return catalog::inspect(ctx, resolved, None, None, recipe).await;
         }
         ModelsCmd::Get { target, model } => {
-            if !target.local && !target.cloud {
+            if target.selected().is_none() {
                 return data::get_model(ctx, model.trim().to_owned()).await;
             }
             let resolved = target::current(ctx, &target)?;
@@ -66,7 +67,12 @@ pub async fn models(ctx: &Ctx, action: ModelsCmd) -> CliResult {
             return catalog::inspect(ctx, resolved, None, Some(query), None).await;
         }
         ModelsCmd::Pull { model, download } => {
-            local::pull(ctx, model_ref(&model)?, download).await?
+            local::pull(
+                ctx,
+                workspace::pull(ctx, &model, &download).await?,
+                download,
+            )
+            .await?
         }
         ModelsCmd::Recommend {} => local::recommend(ctx).await?,
         ModelsCmd::Remove { model, yes } if !model.contains('/') => {
@@ -122,21 +128,31 @@ pub async fn optimize(
 }
 
 pub async fn infer(ctx: &Ctx, args: InferArgs) -> CliResult {
-    let model = model_ref(&args.model)?;
     if !(0.0..=2.0).contains(&args.temperature) {
         return Err(CliError::usage("Temperature must be between 0 and 2"));
     }
     let target = target::current(ctx, &args.target)?.generation()?;
-    let route = Route::resolve(target, &model, &args.download)?;
-    let prompt = read_prompt(args.prompt).await?;
-    let answer = if target == Target::Local
-        && matches!(model, ModelRef::Catalog(_))
-        && local::legacy(model.id(), &args.download)?
+    // Validate the target first. A local workspace lookup may download
+    // gigabytes, so it must wait for a valid prompt.
+    let mut prompt = args.prompt;
+    let input = if target == Target::Local {
+        Some(read_prompt(prompt.take()).await?)
+    } else {
+        None
+    };
+    let route = Route::resolve(ctx, target, &args.model, &args.download, false).await?;
+    let id = route.id().to_owned();
+    let prompt = match input {
+        Some(s) => s,
+        None => read_prompt(prompt).await?,
+    };
+    let answer = if matches!(&route, Route::Local(ModelRef::Catalog(_), _))
+        && local::legacy(&id, &args.download)?
     {
         local::legacy_generate(
             ctx,
             Generation {
-                model: model.id().to_owned(),
+                model: id,
                 prompt,
                 temperature: args.temperature,
                 max_tokens: args.max_tokens,
@@ -152,7 +168,7 @@ pub async fn infer(ctx: &Ctx, args: InferArgs) -> CliResult {
         });
         route
             .run(ctx, Usage::Text, async |connection| {
-                connection.complete(model.id(), body).await
+                connection.complete(&id, body).await
             })
             .await?
     };

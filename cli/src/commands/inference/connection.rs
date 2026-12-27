@@ -11,39 +11,82 @@ use serde_json::Value;
 #[derive(Clone)]
 pub(super) enum Connection {
     Local(reqwest::Client, String),
-    Cloud(reqwest::Client, crate::oauth::InferenceAuth),
+    Cloud(reqwest::Client, crate::oauth::InferenceAuth, String),
 }
 
 /// Validate the destination before reading stdin. A Cloud route can never
 /// carry a local file or a local runtime option.
 pub(super) enum Route<'a> {
-    Local(&'a ModelRef, &'a DownloadArgs),
-    Cloud,
+    Local(ModelRef, &'a DownloadArgs),
+    Cloud(
+        String,
+        crate::oauth::InferenceAuth,
+        Option<Box<workspace::PrivateModel>>,
+    ),
 }
 impl<'a> Route<'a> {
-    pub fn resolve(target: Target, model: &'a ModelRef, opts: &'a DownloadArgs) -> CliResult<Self> {
-        match target {
-            Target::Local => Ok(Self::Local(model, opts)),
-            Target::Cloud
-                if matches!(model, ModelRef::Catalog(_))
-                    && opts.engine.is_none()
-                    && opts.device.is_none()
-                    && !opts.offline
-                    && opts.context.is_none()
-                    && opts.quantization.is_none()
-                    && opts.max_download_gb.is_none() =>
-            {
-                Ok(Self::Cloud)
-            }
-            Target::Cloud => Err(CliError::usage(
-                "Local files, trained models and runtime options require --local",
-            )),
-            Target::Server => Err(CliError::usage(
-                "Server profiles require --local or --cloud",
-            )),
+    pub async fn resolve(
+        ctx: &Ctx,
+        target: Target,
+        raw: &str,
+        opts: &'a DownloadArgs,
+        resume: bool,
+    ) -> CliResult<Self> {
+        if target == Target::Local {
+            return Ok(Self::Local(
+                if resume {
+                    model_ref(raw)?
+                } else {
+                    workspace::local_model(ctx, raw, opts).await?
+                },
+                opts,
+            ));
+        }
+        target.generation()?;
+        if ModelRef::file(raw)?.is_some()
+            || opts.engine.is_some()
+            || opts.device.is_some()
+            || opts.offline
+            || opts.context.is_some()
+            || opts.quantization.is_some()
+            || opts.max_download_gb.is_some()
+        {
+            return Err(CliError::usage(
+                "Local files and runtime options require --local",
+            ));
+        }
+        let base = raw.contains('/').then(|| canonical(raw)).transpose()?;
+        let (auth, client) =
+            cloud::access(ctx, &grad_sdk::ConfigFile::load(&auth::config_path()?)?)?;
+        if let Some(id) = base {
+            return Ok(Self::Cloud(id, auth, None));
+        }
+        let login = matches!(auth, crate::oauth::InferenceAuth::Login(_));
+        let model = workspace::PrivateModel::resolve(client, login, raw).await?;
+        Ok(Self::Cloud(
+            model.artifact.id.clone(),
+            auth,
+            Some(Box::new(model)),
+        ))
+    }
+    pub fn id(&self) -> &str {
+        match self {
+            Self::Local(m, _) => m.id(),
+            Self::Cloud(id, ..) => id,
         }
     }
-
+    pub fn pinned(&self) -> &str {
+        match self {
+            Self::Local(m, _) => m.pinned(),
+            Self::Cloud(id, ..) => id,
+        }
+    }
+    pub fn binding(&self) -> Option<String> {
+        match self {
+            Self::Cloud(_, _, Some(model)) => Some(model.binding()),
+            _ => None,
+        }
+    }
     pub async fn run<T>(
         self,
         ctx: &Ctx,
@@ -51,13 +94,19 @@ impl<'a> Route<'a> {
         operation: impl AsyncFnOnce(Connection) -> CliResult<T>,
     ) -> CliResult<T> {
         match self {
-            Self::Cloud => {
-                let auth =
-                    cloud::credentials(ctx, &grad_sdk::ConfigFile::load(&auth::config_path()?)?)?;
-                operation(Connection::Cloud(cloud::client()?, auth)).await
+            Self::Cloud(id, auth, model) => {
+                let address = match model {
+                    Some(model) => {
+                        ctx.out
+                            .note(format!("Cloud · {id} · standard inference pricing"));
+                        model.address().await?
+                    }
+                    None => id,
+                };
+                operation(Connection::Cloud(cloud::client()?, auth, address)).await
             }
             Self::Local(model, opts) => {
-                let spec = native::prepare(ctx, model, opts, usage).await?;
+                let spec = native::prepare(ctx, &model, opts, usage).await?;
                 let access = native::Access::Session {
                     owner: std::process::id(),
                 };
@@ -77,16 +126,15 @@ impl<'a> Route<'a> {
 }
 
 impl Connection {
-    pub fn address(&self, requested: &str) -> Value {
+    pub fn address(&self) -> Value {
         match self {
-            Self::Local(_, key) => json!(key),
-            Self::Cloud(..) => json!(requested),
+            Self::Local(_, key) | Self::Cloud(_, _, key) => json!(key),
         }
     }
 
     pub fn client(&self) -> &reqwest::Client {
         match self {
-            Self::Local(http, _) | Self::Cloud(http, _) => http,
+            Self::Local(http, _) | Self::Cloud(http, ..) => http,
         }
     }
     pub fn base(&self) -> &'static str {
@@ -98,11 +146,11 @@ impl Connection {
     pub async fn token(&self) -> CliResult<Option<String>> {
         Ok(match self {
             Self::Local(..) => None,
-            Self::Cloud(_, auth) => Some(auth.token().await?),
+            Self::Cloud(_, auth, _) => Some(auth.token().await?),
         })
     }
     pub async fn complete(&self, model: &str, mut body: Value) -> CliResult<Answer> {
-        body["model"] = self.address(model);
+        body["model"] = self.address();
         body["stream"] = json!(false);
         let (target, result) = if let Some(token) = self.token().await? {
             (
@@ -142,7 +190,7 @@ impl Connection {
         let endpoint = format!("{}/v1/chat/completions", self.base());
         let (http, surface, call_as) = match self {
             Self::Local(http, key) => (http, playground::Surface::Local, key),
-            Self::Cloud(http, auth) => (http, playground::Surface::Cloud(auth), id.into()),
+            Self::Cloud(http, auth, key) => (http, playground::Surface::Cloud(auth), key),
         };
         let cfg = playground::PlaygroundConfig {
             served: id.into(),

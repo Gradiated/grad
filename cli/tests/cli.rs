@@ -8924,3 +8924,41 @@ fn workspace_project_discovery() {
         "override"
     );
 }
+
+#[test]
+fn trained_model_download_is_bound_to_the_resolved_metadata() {
+    let sb = Sandbox::new("workspace-download");
+    let srv = MockServer::start(move |r| match r.path() {
+        "/v1/artifacts/support%40v1" => Reply::json(
+            200,
+            json!({"id":"support@v1","workspace_id":"alpha","name":"support","version":"v1","sha256":"b".repeat(64),"format":"peft_lora","size_bytes":7}),
+        ),
+        "/v1/artifacts/support%40v1/download" => Reply::bytes(
+            200,
+            vec![("x-artifact-sha256", mock::sha256_hex(b"changed"))],
+            b"changed".to_vec(),
+        ),
+        _ => handler(r),
+    });
+    let args = ["models", "pull", "support@v1"];
+    let result = run(
+        sb.grad(Some(&srv.url)),
+        &["models", "pull", "support@v1", "--offline"],
+    );
+    assert_ne!(result.code, 0);
+    assert!(srv.requests().is_empty());
+    let result = run(sb.grad(Some(&srv.url)), &args);
+    assert_ne!(result.code, 0);
+    assert!(
+        result.stderr.contains("differs from the selected"),
+        "{}",
+        result.stderr
+    );
+    assert_eq!(srv.requests().len(), 2);
+    assert!(!sb
+        .path(&format!(
+            "data/gradiated/local/inference-v2/downloads/{}.grad.tar.gz",
+            "b".repeat(64)
+        ))
+        .exists());
+}

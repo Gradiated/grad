@@ -221,7 +221,7 @@ fn dataset_file(
     ctx: &Ctx,
     request: &PlanRunRequest,
     run_file: Option<&std::path::Path>,
-    may_prompt: bool,
+    inspect_only: bool,
 ) -> CliResult<Option<DatasetFile>> {
     // A snapshot always names server data, even if a local file has the same name.
     if request.dataset_snapshot.is_some() {
@@ -245,12 +245,11 @@ fn dataset_file(
         )));
     }
     let name = dataset_name_for(&path);
-    let interactive = may_prompt
-        && !ctx.global.is_non_interactive()
+    let interactive = !ctx.global.is_non_interactive()
         && std::io::stdin().is_terminal()
         && std::io::stderr().is_terminal();
     match name {
-        Some(name) if interactive => Ok(Some(DatasetFile { path, name })),
+        Some(name) if interactive || inspect_only => Ok(Some(DatasetFile { path, name })),
         name => Err(CliError::usage(push_first_hint(
             &ctx.global,
             &path,
@@ -309,7 +308,7 @@ async fn push_dataset_file(
     c: &Client,
     file: DatasetFile,
     run_file: Option<&std::path::Path>,
-) -> CliResult<String> {
+) -> CliResult<grad_sdk::Dataset> {
     let DatasetFile { path, name } = file;
     let target = match c.datasets().get(&name).await {
         Ok(_) => "adds a version to the existing dataset",
@@ -355,7 +354,7 @@ async fn push_dataset_file(
         ),
         None => format!("Next time, pass `--dataset {name}` to skip the push."),
     });
-    Ok(name)
+    Ok(d)
 }
 
 /// The file's stem as a dataset name: lowercase letters, digits, dots,
@@ -629,15 +628,50 @@ fn format_recipe_params(params: &std::collections::BTreeMap<String, Value>) -> S
         .join(", ")
 }
 
-async fn plan(ctx: &Ctx, spec: RunSpecArgs, from_flag: bool) -> CliResult {
-    let mut req = build_request(&spec)?;
+// A file has no server snapshot yet. Even asking the server to resolve it
+// by stem could estimate a different dataset with the same name.
+fn plan_file(ctx: &Ctx, req: &PlanRunRequest, file: DatasetFile) -> CliResult {
+    let count = super::data::rows(&file.path)?.try_fold(0_u64, |n, row| row.map(|_| n + 1))?;
+    if count == 0 {
+        return Err(CliError::usage("The file contains no records"));
+    }
+    let size = file.path.metadata()?.len();
+    let local = ctx.workspace && crate::local::selected(&ctx.global)?;
+    let (compute, destination) = if local {
+        ("local", "local workspace".to_owned())
+    } else {
+        let c = ctx.client_sync()?;
+        let url = c.base_url().trim_end_matches('/');
+        let compute = if super::cloud_endpoint(url) {
+            "cloud"
+        } else {
+            "server"
+        };
+        (compute, url.to_owned())
+    };
+    ctx.out.line(format!(
+        "{} records · {} · destination {}",
+        count,
+        bytes(size as i64),
+        sanitize_inline_text(&destination)
+    ));
+    ctx.out.line(
+        "File validated locally. Push the dataset first for a full estimate. Nothing uploaded.",
+    );
+    ctx.out.done(&json!({
+        "compute": compute, "name":req.name, "records":count,
+        "input":{"bytes":size, "destination":destination, "uploaded":false},
+        "estimated_cost_usd":null, "max_cost_usd":req.max_cost_usd, "requires_snapshot":true
+    }))
+}
+
+async fn plan(ctx: &Ctx, spec: RunSpecArgs, mut req: PlanRunRequest, from_flag: bool) -> CliResult {
     let run_file = spec.file.as_deref().filter(|_| spec.dataset.is_none());
-    let file = dataset_file(ctx, &req, run_file, true)?;
+    if let Some(file) = dataset_file(ctx, &req, run_file, true)? {
+        return plan_file(ctx, &req, file);
+    }
     let c = ctx.client().await?;
     req.project = super::projects::submission(ctx, &c, spec.project, spec.file.as_deref()).await?;
-    if let Some(file) = file {
-        req.dataset = push_dataset_file(ctx, &c, file, run_file).await?;
-    }
     let out = &ctx.out;
     let spinner = Spinner::start(
         out,
@@ -651,20 +685,36 @@ async fn plan(ctx: &Ctx, spec: RunSpecArgs, from_flag: bool) -> CliResult {
 }
 
 pub async fn train(ctx: &Ctx, a: TrainArgs) -> CliResult {
-    if a.cloud
-        && ctx.client_sync()?.base_url().trim_end_matches('/') != grad_sdk::config::DEFAULT_BASE_URL
+    if a.compute() == Some(crate::cli::Compute::Cloud)
+        && !super::cloud_endpoint(ctx.client_sync()?.base_url())
     {
         return Err(CliError::usage(
             "The selected endpoint is not Grad Cloud. Select a Cloud profile with --profile.",
         ));
     }
-    if a.direct {
+    let mut req = build_request(&a.spec)?;
+    // A standalone file can run directly. Named datasets and pinned snapshots
+    // stay on the queue, as do explicitly selected workspace profiles.
+    let direct = match a.compute() {
+        Some(crate::cli::Compute::Local) => true,
+        Some(crate::cli::Compute::Cloud) => false,
+        None => {
+            ctx.global.profile.is_none()
+                && a.validate_mode(true).is_ok()
+                && req.max_cost_usd.is_none()
+                && req.dataset_snapshot.is_none()
+                && (looks_like_file(&req.dataset) || req.dataset.starts_with("hf://"))
+                && crate::local::selected(&ctx.global)?
+        }
+    };
+    a.validate_mode(direct)?;
+    if direct {
         if a.engine.is_some() && !matches!(a.device.as_deref(), None | Some("auto" | "mps")) {
             return Err(CliError::usage(
                 "Use --device mps or auto for MLX training.",
             ));
         }
-        let request = build_request(&a.spec)?;
+        let request = req;
         if request.dataset_snapshot.is_some() {
             return Err(CliError::usage("Use a workspace for the pinned dataset or override it with --dataset FILE for direct training."));
         }
@@ -688,17 +738,44 @@ pub async fn train(ctx: &Ctx, a: TrainArgs) -> CliResult {
         ).await;
     }
     if a.plan {
-        return plan(ctx, a.spec, true).await;
+        return plan(ctx, a.spec, req, true).await;
     }
-    let mut req = build_request(&a.spec)?;
     let run_file = a.spec.file.as_deref().filter(|_| a.spec.dataset.is_none());
-    let file = dataset_file(ctx, &req, run_file, !a.progress_jsonl)?;
+    let file = dataset_file(ctx, &req, run_file, false)?;
+    if a.progress_jsonl {
+        if let Some(input) = &file {
+            return Err(CliError::usage(push_first_hint(
+                &ctx.global,
+                &input.path,
+                Some(&input.name),
+                run_file,
+            )));
+        }
+    }
     let c = ctx.client().await?;
+    let cloud = super::cloud_endpoint(c.base_url());
+    if !cloud && a.compute() == Some(crate::cli::Compute::Cloud) {
+        return Err(CliError::usage(
+            "The selected endpoint changed. Retry with --profile.",
+        ));
+    }
+    if cloud
+        && !req
+            .max_cost_usd
+            .is_some_and(|cap| cap.is_finite() && cap > 0.0)
+    {
+        return Err(CliError::usage("Set --max-cost-usd to a positive spending limit before starting Cloud training. Use --plan to preview the run."));
+    }
     req.project =
         super::projects::submission(ctx, &c, a.spec.project, a.spec.file.as_deref()).await?;
     let pushed = file.is_some();
     if let Some(file) = file {
-        req.dataset = push_dataset_file(ctx, &c, file, run_file).await?;
+        let d = push_dataset_file(ctx, &c, file, run_file).await?;
+        req.dataset = d.name;
+        req.dataset_snapshot = Some(grad_sdk::DatasetSnapshot {
+            id: d.id,
+            version: d.version,
+        });
     }
     let out = &ctx.out;
     let will_use_tui =
@@ -760,7 +837,7 @@ pub async fn train(ctx: &Ctx, a: TrainArgs) -> CliResult {
         ctx,
         &c,
         &run,
-        Duration::from_secs(a.timeout),
+        Duration::from_secs(a.timeout.unwrap_or(86_400)),
         a.progress_jsonl,
     )
     .await
@@ -1980,7 +2057,10 @@ const METRIC_HEADERS: [&str; 7] = [
 
 pub async fn runs(ctx: &Ctx, action: RunsCmd) -> CliResult {
     match action {
-        RunsCmd::Plan(spec) => return plan(ctx, *spec, false).await,
+        RunsCmd::Plan(spec) => {
+            let req = build_request(&spec)?;
+            return plan(ctx, *spec, req, false).await;
+        }
         RunsCmd::Create(args) => return train(ctx, *args).await,
         _ => {}
     }

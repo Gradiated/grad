@@ -1431,7 +1431,7 @@ func (m *DeployedModel) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// DeployedModelVersion A version of a served model (the Cloud API's version record: status, adapter, qualification, contract).
+// DeployedModelVersion A version of a served model. For artifact-backed LoRA publication, adapter.source.artifact_id is the immutable NAME@VERSION and adapter.source.sha256 is the lowercase hexadecimal SHA-256 of that Grad bundle. Clients must verify both before sending inference input. Older servers without these fields cannot be used for automatic chat.
 type DeployedModelVersion struct {
 	ID   string `json:"id"`
 	Name string `json:"name"`

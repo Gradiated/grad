@@ -71,11 +71,19 @@ async fn dispatch(cli: Cli, ctx: &Ctx) -> CliResult {
         Command::Stop { model, all } => native::status(ctx, model, all).await,
         Command::Logs { model } => native::logs(ctx, model),
         Command::Serve {
+            target,
             bundle,
             port,
             detach,
             download,
-        } => inference::serve(ctx, bundle, port, detach, download).await,
+        } => {
+            if target.selected() == Some(cli::Compute::Cloud) {
+                return Err(CliError::usage(
+                    "grad serve runs locally. Use grad deploy for managed hosting.",
+                ));
+            }
+            inference::serve(ctx, bundle, port, detach, download).await
+        }
         Command::Train(a) => train::train(ctx, *a).await,
         Command::Runs { action } => train::runs(ctx, action).await,
         Command::Eval(a) => eval::eval(ctx, *a).await,
@@ -261,7 +269,7 @@ async fn main_cli(argv: Vec<String>) -> ExitCode {
     if cli
         .command
         .training_submission()
-        .is_some_and(|args| args.cloud)
+        .is_some_and(|args| args.compute() == Some(cli::Compute::Cloud))
         && global.profile.is_none()
     {
         // Preserve environment-only authentication on machines without a saved login.

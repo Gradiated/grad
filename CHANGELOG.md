@@ -7,6 +7,10 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
+- Cloud training now requires a positive `--max-cost-usd` or `max_cost_usd` in the run file, including for scripts.
+- Choose local or Cloud compute per command and use workspace model versions for chat, inference and local serving.
+- Preview a local dataset file without uploading it.
+
 - Python and GRPO `json` scores now reject non-finite numbers, unpaired surrogates, non-JSON whitespace and nesting beyond 127 levels. GRPO ignores leading `<think>` blocks. Use `json_fenced` for Markdown blocks and put the closing fence on its own line.
 
 ## [0.10.1] - 2026-12-25

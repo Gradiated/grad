@@ -22,6 +22,11 @@ pub struct Artifact {
 
 fn index() -> CliResult<Connection> {
     let c = Connection::open(root()?.join("library.sqlite3")).map_err(err)?;
+    init(&c)?;
+    Ok(c)
+}
+
+fn init(c: &Connection) -> CliResult {
     c.busy_timeout(Duration::from_secs(3)).map_err(err)?;
     c.execute_batch(
         "CREATE TABLE IF NOT EXISTS bundles(
@@ -30,14 +35,22 @@ fn index() -> CliResult<Connection> {
         CREATE TABLE IF NOT EXISTS pins(name TEXT PRIMARY KEY, id TEXT NOT NULL);",
     )
     .map_err(err)?;
-    Ok(c)
+    Ok(())
 }
 
 pub fn name(raw: &str) -> CliResult<String> {
+    let s = workspace_name(raw)?;
+    if s.ends_with(".gguf") || s.ends_with(".tar.gz") {
+        return Err(CliError::usage(
+            "The suffixes .gguf and .tar.gz are reserved for files.",
+        ));
+    }
+    Ok(s)
+}
+
+pub fn workspace_name(raw: &str) -> CliResult<String> {
     let s = raw.trim().to_ascii_lowercase();
     if !s.starts_with(|c: char| c.is_ascii_alphanumeric())
-        || s.ends_with(".gguf")
-        || s.ends_with(".tar.gz")
         || !s
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
@@ -48,7 +61,22 @@ pub fn name(raw: &str) -> CliResult<String> {
 }
 
 pub fn register(raw: &str, base: &str, data: &Value) -> CliResult<String> {
-    let name = name(raw)?;
+    insert(&index()?, name(raw)?, base, data, false)
+}
+
+// A downloaded copy is available by digest. It must not change the default
+// or @latest for a locally trained model, even when fetched years later.
+pub(super) fn cache(raw: &str, base: &str, data: &Value) -> CliResult<String> {
+    insert(&index()?, workspace_name(raw)?, base, data, true)
+}
+
+fn insert(
+    db: &Connection,
+    name: String,
+    base: &str,
+    data: &Value,
+    cached: bool,
+) -> CliResult<String> {
     let digest = data["sha256"]
         .as_str()
         .ok_or_else(|| err("Missing bundle checksum"))?;
@@ -70,12 +98,14 @@ pub fn register(raw: &str, base: &str, data: &Value) -> CliResult<String> {
     let path = path
         .to_str()
         .ok_or_else(|| err("Bundle path must be UTF-8"))?;
-    index()?
-        .execute(
+    db.execute(
             "INSERT INTO bundles(id,name,base,format,digest,run,path,created)
-         VALUES(?1,?2,?3,?4,?5,?6,?7,CAST(unixepoch('subsec')*1000 AS INTEGER))
-         ON CONFLICT(id) DO UPDATE SET path=excluded.path, run=excluded.run",
-            params![id, name, base, data["format"].as_str(), digest, run, path],
+         VALUES(?1,?2,?3,?4,?5,?6,?7,CASE WHEN ?8 THEN 0 ELSE CAST(unixepoch('subsec')*1000 AS INTEGER) END)
+         ON CONFLICT(id) DO UPDATE SET path=excluded.path,
+           rowid=CASE WHEN bundles.created=0 THEN (SELECT max(rowid)+1 FROM bundles) ELSE bundles.rowid END,
+           run=CASE WHEN ?8 AND bundles.created<>0 THEN bundles.run ELSE excluded.run END,
+           created=CASE WHEN bundles.created=0 THEN excluded.created ELSE bundles.created END",
+            params![id, name, base, data["format"].as_str(), digest, run, path, cached],
         )
         .map_err(err)?;
     Ok(id)
@@ -124,7 +154,9 @@ fn queued(dir: &Path, rows: &mut Vec<Artifact>) -> CliResult {
 pub fn list() -> CliResult<Vec<Artifact>> {
     let db = index()?;
     let mut q = db
-        .prepare("SELECT id,name,base,format,digest,run,path,created FROM bundles")
+        .prepare(
+            "SELECT id,name,base,format,digest,run,path,created FROM bundles ORDER BY rowid DESC",
+        )
         .map_err(err)?;
     let mut rows = q
         .query_map([], |r| {
@@ -157,7 +189,9 @@ pub fn list() -> CliResult<Vec<Artifact>> {
 }
 
 fn select(rows: &mut [Artifact], pins: &mut BTreeMap<String, String>) {
-    rows.sort_by(|a, b| b.created.cmp(&a.created).then_with(|| b.id.cmp(&a.id)));
+    // Stable sort preserves most recently downloaded order within the cache
+    // (created = 0), behind all locally produced versions.
+    rows.sort_by_key(|row| std::cmp::Reverse(row.created));
     for row in rows {
         row.size_bytes = row
             .path
@@ -269,6 +303,14 @@ fn selection_is_per_name_and_never_redirects_a_missing_pin() {
             .collect::<Vec<_>>(),
         ["blue@3", "red@2"]
     );
+    let mut copies = [artifact("red", 0), artifact("red", 1)];
+    let mut downloads = [artifact("blue", 0), artifact("blue", 0)];
+    downloads[0].id = "blue@a".to_owned();
+    downloads[1].id = "blue@z".to_owned();
+    select(&mut downloads, &mut BTreeMap::new());
+    assert_eq!(downloads.iter().find(|r| r.selected).unwrap().id, "blue@a");
+    select(&mut copies, &mut BTreeMap::new());
+    assert_eq!(copies.iter().find(|r| r.selected).unwrap().id, "red@1");
     entries[1].path = PathBuf::new();
     select(&mut entries, &mut BTreeMap::new());
     assert_eq!(
@@ -312,4 +354,39 @@ fn model_names_cannot_shadow_files_or_catalog_ids() {
         assert!(name(raw).is_err());
     }
     assert_eq!(name("My-Tune").unwrap(), "my-tune");
+}
+
+#[test]
+fn explicit_pull_reorders_cached_digests_without_changing_training_provenance() {
+    let c = Connection::open_in_memory().unwrap();
+    init(&c).unwrap();
+    let put = |digest: &str, cached: bool| {
+        let data = json!({"sha256":digest,"artifact":std::env::current_exe().unwrap(),"format":"peft_lora","run_id":if cached{"workspace"}else{"mine"}});
+        insert(&c, "support".into(), "tiny", &data, cached).unwrap()
+    };
+    let newest = || {
+        c.query_row(
+            "SELECT digest FROM bundles ORDER BY rowid DESC LIMIT 1",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .unwrap()
+    };
+    put("a", true);
+    put("b", true);
+    assert_eq!(newest(), "b");
+    put("a", true);
+    assert_eq!(newest(), "a");
+    put("a", false);
+    put("b", true);
+    put("a", true);
+    assert_eq!(newest(), "b");
+    assert_eq!(
+        c.query_row("SELECT run FROM bundles WHERE digest='a'", [], |row| row
+            .get::<_, String>(
+            0
+        ))
+        .unwrap(),
+        "mine"
+    );
 }

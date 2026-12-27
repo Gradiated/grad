@@ -50,6 +50,18 @@ pub(super) async fn inspect(
             return ctx.out.done(&a);
         }
     }
+    if target == Target::Cloud {
+        if let Some(raw) = id.as_deref().filter(|s| !s.contains('/')) {
+            let config = grad_sdk::ConfigFile::load(&super::auth::config_path()?)?;
+            let (_, client) = super::cloud::access(ctx, &config)?;
+            let artifact = super::workspace::lookup(&client, raw).await?;
+            ctx.out.line(format!(
+                "{}  {}  {}  {} bytes",
+                artifact.id, artifact.format, artifact.base_model, artifact.size_bytes
+            ));
+            return ctx.out.done(&artifact);
+        }
+    }
     let id = id.as_deref().map(canonical).transpose()?;
     let recipe = recipe
         .map(|r| {

@@ -110,7 +110,7 @@ impl Deployments {
             }
             let entry = json!({"id":Uuid::new_v4().to_string(), "name":body["name"].as_str().unwrap_or(version),
                 "task":name, "artifact":artifact, "status":"available", "is_production":false,
-                "adapter":{"format":"lora","source":{"artifact_id":artifact}}, "qualification":{"outcome":"passed"}});
+                "adapter":{"format":"lora","source":{"artifact_id":artifact,"sha256":"f".repeat(64)}}, "qualification":{"outcome":"passed"}});
             task.versions.push(entry.clone());
             return reply(201, entry);
         }
