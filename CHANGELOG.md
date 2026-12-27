@@ -7,6 +7,8 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
+- Registered training machines now use `/v1/workers/trainer-jobs/`. Upgrade the server and worker CLI together, then restart registered workers. Keep `/v1/trainer-jobs/` private for platform workers.
+
 ## [0.11.0] - 2026-12-27
 
 ### Upgrading

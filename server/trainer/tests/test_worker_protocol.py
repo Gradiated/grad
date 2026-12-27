@@ -1753,6 +1753,24 @@ class WorkerTokenTests(unittest.TestCase):
         self.assertEqual(worker_token_from_env({"GRADIATED_API_KEY": "g"}), "g")
         self.assertIsNone(worker_token_from_env({}))
 
+    def test_job_route_follows_the_token_on_each_request(self) -> None:
+        base = "https://example.test/grad"
+        path = "/v1/trainer-jobs/claim"
+        registered = base + "/v1/workers/trainer-jobs/claim"
+        client = ProtocolClient(base, FileToken(self.path))
+        for token, expected in (("platform", base + path), ("gradwr_fixture", registered), ("platform", base + path)):
+            self.path.write_text(token)
+            with mock.patch.object(client._opener, "open", return_value=io.BytesIO(b"{}")) as send:
+                client.post_json(path, {})
+                request = send.call_args.args[0]
+                self.assertEqual(request.full_url, expected)
+                self.assertEqual(request.get_header("Authorization"), f"Bearer {token}")
+
+        worker = worker_from_env({"GRAD_SERVER_URL": base, "GRAD_WORKER_TOKEN": "gradwr_fixture"})
+        with mock.patch.object(worker.client._opener, "open", return_value=io.BytesIO(b'{"job":null}')) as send:
+            self.assertIsNone(worker.claim())
+            self.assertEqual(send.call_args.args[0].full_url, registered)
+
     def test_token_file_is_reread_on_every_request(self) -> None:
         self.path.write_text("tok-1")
         srv = self.server("tok-1")

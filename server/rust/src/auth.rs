@@ -242,23 +242,32 @@ fn decode_hash(value: &str) -> Option<[u8; 32]> {
     Some(hash)
 }
 
-pub(crate) async fn worker(
+pub(crate) async fn registered_worker(
     State(state): State<AppState>,
-    mut req: Request,
+    req: Request,
     next: Next,
 ) -> Result<Response> {
     let token = crate::internal::token(req.headers())?;
-    let worker = if token.starts_with("gradwr_") {
-        if !req.uri().path().starts_with("/trainer-jobs/") {
-            return Err(unauthorized());
-        }
-        crate::registered::authenticate(&state, token).await?
-    } else {
-        state
-            .worker_auth
-            .authenticate(&state, req.headers())
-            .await?
-    };
+    if !token.starts_with("gradwr_") {
+        return Err(unauthorized());
+    }
+    let worker = crate::registered::authenticate(&state, token).await?;
+    dispatch_worker(req, next, worker).await
+}
+
+pub(crate) async fn worker(
+    State(state): State<AppState>,
+    req: Request,
+    next: Next,
+) -> Result<Response> {
+    let worker = state
+        .worker_auth
+        .authenticate(&state, req.headers())
+        .await?;
+    dispatch_worker(req, next, worker).await
+}
+
+async fn dispatch_worker(mut req: Request, next: Next, worker: Worker) -> Result<Response> {
     if let Some(id) = req
         .uri()
         .path()

@@ -288,8 +288,6 @@ class ProtocolClient:
     ) -> Any:
         full = self.resolve(url)
         same_origin = self._same_origin(full)
-        # Never quote a storage response body either.
-        shown = self.shown(full)
         token = self._token() if same_origin else None
         for retry_401 in (True, False):
             hdrs = dict(headers or {})
@@ -298,7 +296,12 @@ class ProtocolClient:
                     hdrs["Authorization"] = f"Bearer {token}"
                 if self.traceparent:
                     hdrs["traceparent"] = self.traceparent
+            # Route only relative job requests, using the same token as the
+            # Authorization header even when a file rotates on a 401 retry.
             destination = full
+            if token and token.startswith("gradwr_") and url.startswith("/v1/trainer-jobs/"):
+                destination = self.resolve("/v1/workers" + url.removeprefix("/v1"))
+            shown = self.shown(destination)
             port = os.environ.get("GRAD_LOCAL_STORAGE_PORT")
             if port and not same_origin and full.startswith("http://seaweedfs:8333/"):
                 # The signed Host must survive the native worker's loopback connection.

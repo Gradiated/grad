@@ -273,7 +273,18 @@ fn router(
         .merge(evals::internal())
         .layer(middleware::from_fn_with_state(state.clone(), auth::worker))
         .layer(DefaultBodyLimit::max(32 * 1024 * 1024));
-    let api = api.merge(worker_api).merge(trainers::endpoints());
+    // Only the shared training operations belong on public ingress. Keep
+    // managed credentials and the rest of the internal protocol private.
+    let registered_api = queue::routes()
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            auth::registered_worker,
+        ))
+        .layer(DefaultBodyLimit::max(32 * 1024 * 1024));
+    let api = api
+        .nest("/workers", registered_api)
+        .merge(worker_api)
+        .merge(trainers::endpoints());
     let api = Router::new()
         .route("/uploads/{ticket}", put(uploads::receive))
         .nest("/v1", api);
