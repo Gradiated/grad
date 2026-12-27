@@ -7,25 +7,25 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
-- Preview and import earlier standalone text SFT runs with `grad runs import`. Find saved workspace versions with `grad models list`.
-- Back up signed-in local SFT checkpoints and restore them on another machine with `grad checkpoints restore`.
-- Register a private training machine with `grad worker start --name lab` and select it with `grad train --compute lab`. Private jobs use outbound connections and never fall back to managed hardware.
+## [0.11.0] - 2026-12-27
 
-- Follow and cancel signed-in local text SFT runs from another machine. Training examples stay on the original device.
+### Upgrading
 
-- Cloud training now requires a positive `--max-cost-usd` or `max_cost_usd` in the run file, including for scripts.
-- Choose local or Cloud compute per command and use workspace model versions for chat, inference and local serving.
-- Preview a local dataset file without uploading it.
+- Before submitting managed Cloud training, set a positive `--max-cost-usd` or `max_cost_usd` in the run file, including in scripts. Preview costs with `--plan`. ([#318](https://github.com/Gradiated/grad/pull/318))
+- Run `grad login` again to enable workspace reporting for new local text SFT runs. Grad shares progress and settings, saves LoRA models for the workspace and backs up recovery checkpoints for your account when permitted. Training examples stay on the device. ([#319](https://github.com/Gradiated/grad/pull/319))
 
-- Python and GRPO `json` scores now reject non-finite numbers, unpaired surrogates, non-JSON whitespace and nesting beyond 127 levels. GRPO ignores leading `<think>` blocks. Use `json_fenced` for Markdown blocks and put the closing fence on its own line.
+### Local and private compute
 
-## [0.10.1] - 2026-12-25
+- Choose `--compute local` or `--compute cloud` per command. Use saved model versions with `grad chat`, `grad infer` or local `grad serve`.
+- Register a training machine with `grad worker start --name lab --detach` and submit with `grad train --compute lab`. Grad stages the input in the workspace. The machine connects outbound and jobs wait for it without falling back to paid compute. ([#320](https://github.com/Gradiated/grad/pull/320))
+- Follow or cancel local runs from another machine. Use `grad runs sync` after working offline and `grad checkpoints restore` to resume with the original input.
+- Preview a local file without uploading it, import earlier standalone runs with `grad runs import`, and find workspace versions with `grad models list`.
+- Preview memory use, calibrate local PyTorch training, stream large datasets, and train experimental MLX adapters on a 4-bit or 8-bit frozen base. These changes were prepared for 0.10.1 and first ship here. ([#314](https://github.com/Gradiated/grad/pull/314))
 
-- Train, calibrate and run versioned local models from the CLI ([#314](https://github.com/Gradiated/grad/pull/314))
+### SDK and validation
 
-- Chat with, serve and pin locally trained models by name.
-- Preview SFT memory, stream large datasets and calibrate local PyTorch training.
-- Train experimental MLX adapters with a 4-bit or 8-bit frozen base.
+- Python now raises `EvalFailedError` when a cancelled evaluation is awaited. ([#317](https://github.com/Gradiated/grad/pull/317))
+- Python and GRPO `json` scores reject non-finite numbers, unpaired surrogates, non-JSON whitespace and nesting beyond 127 levels. GRPO ignores leading `<think>` blocks. Use `json_fenced` for Markdown blocks and put the closing fence on its own line. ([#282](https://github.com/Gradiated/grad/pull/282))
 
 ## [0.10.0] - 2026-12-24
 
