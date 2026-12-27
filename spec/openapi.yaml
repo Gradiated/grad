@@ -225,6 +225,12 @@ components:
     WhoamiResponse:
       type: object
       properties:
+        device_model_upload:
+          type: boolean
+          description: This identity can save trained LoRA bundles through the device run API.
+        execution_identity:
+          type: string
+          description: Opaque binding of the authenticated principal and workspace for reporting device runs. Never a credential.
         workspace_id:
           type: string
           minLength: 1
@@ -1623,6 +1629,9 @@ components:
     CreateUploadRequest:
       type: object
       properties:
+        execution_identity:
+          type: string
+          description: Reject a device upload before issuing a ticket if the active account or workspace changed.
         purpose:
           type: string
           enum:
@@ -3509,9 +3518,113 @@ components:
           type: integer
           default: 42
       additionalProperties: false
+    DeviceModelRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        execution_identity:
+          type: string
+        run_id:
+          type: string
+          pattern: ^run_[0-9a-f]{24}$
+        upload_id:
+          type: string
+          pattern: ^[0-9a-f]{64}$
+      required: [execution_identity, run_id, upload_id]
+    DeviceMetric:
+      type: object
+      additionalProperties: false
+      properties:
+        step:
+          type: integer
+          minimum: 0
+        tokens:
+          type: integer
+          minimum: 0
+        loss:
+          type: number
+        lr:
+          type: number
+        eval_loss:
+          type: number
+        tokens_per_sec:
+          type: number
+      required: [step, tokens, loss]
+    TrainingInputRequest:
+      type: object
+      additionalProperties: false
+      required: [sha256, commit]
+      properties:
+        sha256:
+          type: string
+          pattern: ^[0-9a-f]{64}$
+          description: Digest of the validated UTF-8 JSONL snapshot.
+        commit:
+          type: boolean
+          description: If absent in this workspace, consume the existing staged upload with this digest.
+    TrainingInputResult:
+      type: object
+      required: [upload_required]
+      properties:
+        upload_required:
+          type: boolean
+        dataset:
+          $ref: "#/components/schemas/Dataset"
+    DeviceRunReport:
+      type: object
+      additionalProperties: false
+      properties:
+        run_id:
+          type: string
+          pattern: ^run_[0-9a-f]{24}$
+        execution_identity:
+          type: string
+        project:
+          type: string
+        dataset_sha256:
+          type: string
+          pattern: ^[0-9a-f]{64}$
+        config:
+          $ref: "#/components/schemas/ResolvedRunConfig"
+        total_steps:
+          type: integer
+          minimum: 1
+        status:
+          type: string
+          enum: [running, completed, failed, cancelled]
+        offset:
+          type: integer
+          minimum: 0
+          description: Number of metrics already acknowledged for this execution.
+        metrics:
+          type: array
+          maxItems: 128
+          items:
+            $ref: "#/components/schemas/DeviceMetric"
+      required: [run_id, execution_identity, dataset_sha256, config, total_steps, status, offset, metrics]
+    DeviceRunAck:
+      type: object
+      properties:
+        offset:
+          type: integer
+          minimum: 0
+        cancel_requested:
+          type: boolean
+        project_id:
+          type: string
+      required: [offset, cancel_requested, project_id]
     Run:
       type: object
       properties:
+        compute:
+          type: string
+          description: Execution origin. Local for a device reporting progress.
+        cancel_requested:
+          type: boolean
+          description: The device has been asked to cancel and has not confirmed yet.
+        dataset_sha256:
+          type: string
+          description: Digest of the local input snapshot, when reported.
         project_id:
           type: string
           minLength: 1
@@ -14822,6 +14935,204 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/RunProject"
+        "400":
+          description: Malformed request.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "401":
+          description: Authentication required.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "403":
+          description: Insufficient scope.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "404":
+          description: Resource not found.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "409":
+          description: Conflict.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          description: Validation failed.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "500":
+          description: Internal error.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "503":
+          description: Dependency unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+  /v1/training-inputs:
+    post:
+      operationId: stageTrainingInput
+      summary: Resolve a file-backed training input in the active workspace. Always train on version 1. Requires datasets:write.
+      tags: *a3
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TrainingInputRequest"
+      responses:
+        "200":
+          description: Existing or newly created dataset, or an instruction to stage the JSONL file.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TrainingInputResult"
+        "400":
+          description: Malformed request.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "401":
+          description: Authentication required.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "403":
+          description: Insufficient scope.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "404":
+          description: Resource not found.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "409":
+          description: Conflict.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          description: Validation failed.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "500":
+          description: Internal error.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "503":
+          description: Dependency unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+  /v1/device-runs:
+    post:
+      operationId: reportDeviceRun
+      summary: Report a local SFT execution. Never enqueues or bills training. Requires runs:write.
+      tags: *a3
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DeviceRunReport"
+      responses:
+        "200":
+          description: Durable acknowledgement and desired cancellation state for this attempt.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeviceRunAck"
+        "400":
+          description: Malformed request.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "401":
+          description: Authentication required.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "403":
+          description: Insufficient scope.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "404":
+          description: Resource not found.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "409":
+          description: Conflict.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          description: Validation failed.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "500":
+          description: Internal error.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "503":
+          description: Dependency unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+  /v1/device-runs/model:
+    post:
+      operationId: saveDeviceModel
+      summary: Validate and save the completed local LoRA through the workspace artifact importer. Requires runs:write and artifacts:write.
+      tags: *a3
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DeviceModelRequest"
+      responses:
+        "202":
+          description: Existing or new validation job for this run.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ArtifactImport"
         "400":
           description: Malformed request.
           content:

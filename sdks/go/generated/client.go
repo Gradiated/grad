@@ -1834,6 +1834,21 @@ func (c *Client) RenderDataset(ctx context.Context, name string, body *RenderDat
 	return &out, nil
 }
 
+// ReportDeviceRun calls POST /v1/device-runs.
+//
+// Report a local SFT execution. Never enqueues or bills training. Requires runs:write.
+func (c *Client) ReportDeviceRun(ctx context.Context, body *DeviceRunReport, opts ...RequestOption) (*DeviceRunAck, error) {
+	if body == nil {
+		return nil, &GradError{Code: "invalid_request", Message: "ReportDeviceRun: body is required"}
+	}
+	spec := RequestSpec{Method: "POST", Path: "/v1/device-runs", Body: body}
+	var out DeviceRunAck
+	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
 // ResumeRun calls POST /v1/runs/{id}/resume.
 //
 // Resume a stopped, failed or cancelled run from its latest checkpoint.
@@ -1889,6 +1904,21 @@ func (c *Client) SampleTrainerSnapshot(ctx context.Context, id string, seq int, 
 	return &out, nil
 }
 
+// SaveDeviceModel calls POST /v1/device-runs/model.
+//
+// Validate and save the completed local LoRA through the workspace artifact importer. Requires runs:write and artifacts:write.
+func (c *Client) SaveDeviceModel(ctx context.Context, body *DeviceModelRequest, opts ...RequestOption) (*ArtifactImport, error) {
+	if body == nil {
+		return nil, &GradError{Code: "invalid_request", Message: "SaveDeviceModel: body is required"}
+	}
+	spec := RequestSpec{Method: "POST", Path: "/v1/device-runs/model", Body: body}
+	var out ArtifactImport
+	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
 // ScoreDataset calls POST /v1/datasets/{name}/score.
 //
 // Score a dataset's records with a rubric (async; the scores become the next version).
@@ -1902,6 +1932,21 @@ func (c *Client) ScoreDataset(ctx context.Context, name string, body *ScoreDatas
 	}
 	spec := RequestSpec{Method: "POST", Path: "/v1/datasets/" + p0 + "/score", Body: body, Idempotent: true}
 	var out EvalRun
+	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// StageTrainingInput calls POST /v1/training-inputs.
+//
+// Resolve a file-backed training input in the active workspace. Always train on version 1. Requires datasets:write.
+func (c *Client) StageTrainingInput(ctx context.Context, body *TrainingInputRequest, opts ...RequestOption) (*TrainingInputResult, error) {
+	if body == nil {
+		return nil, &GradError{Code: "invalid_request", Message: "StageTrainingInput: body is required"}
+	}
+	spec := RequestSpec{Method: "POST", Path: "/v1/training-inputs", Body: body}
+	var out TrainingInputResult
 	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
 		return nil, err
 	}

@@ -1,0 +1,158 @@
+"""Real CPU SFT -> workspace -> second CLI. Use a disposable empty Postgres database.
+
+Set GRAD_TEST_DATABASE_URL, GRAD_MODEL_PATHS and build grad-cli + grad-server.
+Run python3 tests/native/device_runs.py [--drop | --cancel] [--cache target/inference-assets].
+"""
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import secrets
+import socket
+import subprocess
+import tempfile
+import time
+import urllib.request
+
+from inference import MODEL, ROOT, seed
+
+
+def exercise(home, args):
+    key = secrets.token_hex(32)
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    url = f"http://127.0.0.1:{port}"
+    base = {k: os.environ[k] for k in ("PATH", "HOME", "GRAD_MODEL_PATHS", "UV_CACHE_DIR") if k in os.environ}
+    base.update(GRAD_TRAINER_DEVICE="cpu", OMP_NUM_THREADS="5", DO_NOT_TRACK="1")
+    server = args.bin / "grad-server"
+    env = dict(base, DATABASE_URL=os.environ["GRAD_TEST_DATABASE_URL"], HOST="127.0.0.1", PORT=str(port),
+               GRAD_STORAGE_DIR=str(home / "storage"), ADMIN_API_KEY_HASH=hashlib.sha256(key.encode()).hexdigest(),
+               GRAD_PUBLIC_URL=url, GRAD_LOCAL_WORKER="1", SHUTDOWN_DRAIN_SECONDS="0")
+    subprocess.run([server, "migrate"], env=env, check=True)
+
+    def cli(*command, user="laptop", background=False):
+        directory = home / user
+        directory.mkdir(exist_ok=True)
+        settings = dict(base, XDG_CONFIG_HOME=str(directory / "config"), XDG_DATA_HOME=str(directory / "data"))
+        cmd = [args.bin / "grad", "--json", *command]
+        if background:
+            return subprocess.Popen(cmd, cwd=directory, env=settings, stdout=subprocess.PIPE, text=True)
+        login = command[0] == "login"
+        result = subprocess.run(cmd, cwd=directory, env=settings, input=key+"\n" if login else "",
+                                capture_output=True, text=True, timeout=300)
+        if result.returncode:
+            if login:
+                raise RuntimeError("Login failed")
+            raise RuntimeError(result.stderr[-500:])
+        return json.loads(result.stdout)["data"]
+
+    def start():
+        process = subprocess.Popen([server], env=env, cwd=home)
+        for _ in range(100):
+            if process.poll() is not None:
+                raise RuntimeError("Server exited")
+            try:
+                with urllib.request.urlopen(url + "/health/live", timeout=1):
+                    return process
+            except OSError:
+                time.sleep(.1)
+        process.terminate()
+        process.wait(timeout=45)
+        raise TimeoutError("Server startup")
+
+    def stop():
+        if process.poll() is None:
+            process.terminate()
+            process.wait(timeout=45)
+
+    process = start()
+    training = None
+    try:
+        for user in ("laptop", "observer"):
+            cli("login", "--base-url", url, "--api-key-stdin", user=user)
+        device = home / "laptop"
+        with (device / "flowers.jsonl").open("w") as out:
+            for i in range(14):
+                print(json.dumps({"messages": [
+                    {"role": "user", "content": f"Private flower {i}"},
+                    {"role": "assistant", "content": "Rose rose rose"},
+                ]}), file=out)
+        train = ("train", "--compute", "local", "--name", "flowers", "--recipe", "sft",
+                 "--batch-size", "4", "--epochs", "1", "--model", MODEL, "--dataset", "flowers.jsonl")
+        plan = cli(*train, "--plan")
+        assert plan["sharing"]["dataset"] is False and plan["sharing"]["model"] is True
+        assert not (device / ".grad/runs").exists()
+        training = cli(*train, background=True)
+        deadline = time.monotonic() + 180
+        while training.poll() is None and time.monotonic() < deadline:
+            runs = list((device / ".grad/runs").glob("run_*"))
+            if runs:
+                run_id = runs[0].name
+                try:
+                    state = cli("runs", "get", run_id, user="observer")
+                except RuntimeError as err:
+                    if "not_found" not in str(err):
+                        raise
+                else:
+                    assert state["compute"] == "local" and state["status"] == "running"
+                    break
+            time.sleep(.3)
+        else:
+            raise AssertionError("No progress visible during training")
+        if args.drop:
+            stop()
+        if args.cancel:
+            assert cli("runs", "cancel", run_id, user="observer")["cancel_requested"]
+        stdout, _ = training.communicate(timeout=300)
+        if args.drop:
+            assert not json.loads(stdout)["data"]["sharing"]["delivered"]
+            process = start()
+            assert cli("runs", "sync")["delivered"] == 1
+            assert cli("runs", "sync")["delivered"] == 0
+        assert training.returncode == (130 if args.cancel else 0)
+        state = cli("runs", "get", run_id, user="observer")
+        assert "Private flower" not in json.dumps(state)
+        assert state["cost_usd"] == 0
+        if args.cancel:
+            assert state["status"] == "cancelled"
+            return
+        assert state["status"] == "completed" and state["current_step"] == plan["estimated_steps"]
+        for _ in range(90):
+            if state.get("artifact_id"):
+                break
+            time.sleep(1)
+            state = cli("runs", "get", run_id, user="observer")
+        version = state["artifact_id"]
+        assert version and version.startswith("flowers@"), "Workspace model failed validation"
+        artifact = cli("artifacts", "get", version, user="observer")
+        assert artifact["run_id"] == run_id and artifact["format"] == "peft_lora"
+        seed(home / "observer", args.cache)
+        response = cli("infer", version, "Private flower 6", "--local", "--temperature", "0",
+                       "--quantization", "q4", "--max-tokens", "16", user="observer")
+        assert response["text"].strip()
+        assert cli("ps", user="observer")[0]["version"] == "flowers@" + artifact["sha256"]
+        print("Verified", run_id, version, artifact["size_bytes"], "bytes")
+    finally:
+        if training and training.poll() is None:
+            training.terminate()
+            training.wait(timeout=60)
+        try:
+            cli("stop", "--all", user="observer")
+        finally:
+            stop()
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--bin", type=Path, default=ROOT / "target/debug")
+    parser.add_argument("--cache", type=Path, default=ROOT / "target/inference-assets")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--drop", action="store_true")
+    mode.add_argument("--cancel", action="store_true")
+    options = parser.parse_args()
+    options.bin = options.bin.resolve()
+    with tempfile.TemporaryDirectory() as work:
+        exercise(Path(work), options)

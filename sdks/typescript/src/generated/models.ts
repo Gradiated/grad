@@ -417,6 +417,8 @@ export interface CreateTrainerRequest {
 }
 
 export interface CreateUploadRequest {
+  /** Reject a device upload before issuing a ticket if the active account or workspace changed. */
+  executionIdentity?: string | undefined;
   /** dataset_import (needs datasets:write), artifact_import (artifacts:write), or environment_bundle (runs:write). */
   purpose: "dataset_import" | "artifact_import" | "environment_bundle";
   filename: string;
@@ -737,6 +739,40 @@ export interface DeploymentPlaygroundCredential {
   /** ISO-8601 expiry timestamp of the key. */
   expiresAt: string;
   [key: string]: unknown;
+}
+
+export interface DeviceMetric {
+  step: number;
+  tokens: number;
+  loss: number;
+  lr?: number | undefined;
+  evalLoss?: number | undefined;
+  tokensPerSec?: number | undefined;
+}
+
+export interface DeviceModelRequest {
+  executionIdentity: string;
+  runId: string;
+  uploadId: string;
+}
+
+export interface DeviceRunAck {
+  offset: number;
+  cancelRequested: boolean;
+  projectId: string;
+}
+
+export interface DeviceRunReport {
+  runId: string;
+  executionIdentity: string;
+  project?: string | undefined;
+  datasetSha256: string;
+  config: ResolvedRunConfig;
+  totalSteps: number;
+  status: "running" | "completed" | "failed" | "cancelled";
+  /** Number of metrics already acknowledged for this execution. */
+  offset: number;
+  metrics: Array<DeviceMetric>;
 }
 
 /** `scale * sum(w * (-r * A + 0.5 * beta * (logprob - sampling_logprob)^2))` with `r = exp(logprob - sampling_logprob)`: direct reward optimization with quadratic log-prob regularization strictly masked by `w`. Reads `weights`, `sampling_logprobs` and `advantages`. */
@@ -2206,6 +2242,12 @@ export interface RouterSplitCounts {
 }
 
 export interface Run {
+  /** Execution origin. Local for a device reporting progress. */
+  compute?: string | undefined;
+  /** The device has been asked to cancel and has not confirmed yet. */
+  cancelRequested?: boolean | undefined;
+  /** Digest of the local input snapshot, when reported. */
+  datasetSha256?: string | undefined;
   /** Project containing this run in its workspace. */
   projectId?: string | undefined;
   /** Run id (`run_` and 24 hex characters). */
@@ -2970,6 +3012,18 @@ export interface TrainerUsage {
   sampledTokens?: number | undefined;
 }
 
+export interface TrainingInputRequest {
+  /** Digest of the validated UTF-8 JSONL snapshot. */
+  sha256: string;
+  /** If absent in this workspace, consume the existing staged upload with this digest. */
+  commit: boolean;
+}
+
+export interface TrainingInputResult {
+  uploadRequired: boolean;
+  dataset?: Dataset | undefined;
+}
+
 export interface TrajectoryInput {
   messages?: Array<ChatMessage> | undefined;
   tools?: Array<Record<string, unknown>> | undefined;
@@ -3137,6 +3191,10 @@ export interface WarningEvent {
 }
 
 export interface WhoamiResponse {
+  /** This identity can save trained LoRA bundles through the device run API. */
+  deviceModelUpload?: boolean | undefined;
+  /** Opaque binding of the authenticated principal and workspace for reporting device runs. Never a credential. */
+  executionIdentity?: string | undefined;
   /** Authenticated workspace id. */
   workspaceId: string;
   /** Workspace display name when available, else null. */

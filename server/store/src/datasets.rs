@@ -853,6 +853,58 @@ impl Store {
         Ok(Some(row.try_get(1)?))
     }
 
+    /// Input snapshots are created as a single first version. Never append
+    /// into a colliding name, even if an ordinary push raced this request.
+    pub async fn training_input(
+        &self,
+        ws: &str,
+        digest: &str,
+        records: Option<&[Value]>,
+    ) -> Result<Option<Value>, StoreError> {
+        if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(StoreError::InvalidRecord);
+        }
+        let name = format!("input-{}", &digest[..48]);
+        let key = format!("input-{digest}");
+        let mut client = self.db().await?;
+        let tx = client.transaction().await?;
+        if let Some(records) = records {
+            let id = new_id("ds");
+            let inserted = tx
+                .execute(
+                    "INSERT INTO grad_datasets(id,workspace_id,name,metadata,created_at,updated_at)
+                VALUES($1,$2,$3,$4,now(),now()) ON CONFLICT(workspace_id,name) DO NOTHING",
+                    &[&id, &ws, &name, &json!({"input_sha256":digest})],
+                )
+                .await?;
+            if inserted == 1 {
+                let (dataset, _) = self
+                    .append_batch(&tx, ws, &id, records, (Some(&key), Some(digest)), true)
+                    .await?;
+                tx.commit().await?;
+                return Ok(Some(dataset));
+            }
+        }
+        // Verify the original committed part. A user-editable dataset name
+        // or metadata field alone is never evidence of identical contents.
+        let row = tx
+            .query_opt(
+                &format!(
+                    "SELECT ({DATASET} AND j.id=d.id), EXISTS(
+            SELECT 1 FROM grad_dataset_parts p WHERE p.dataset_id=d.id AND p.version=1
+            AND p.idempotency_key=$3 AND p.request_hash=$4)
+            FROM grad_datasets d WHERE d.workspace_id=$1 AND d.name=$2"
+                ),
+                &[&ws, &name, &key, &digest],
+            )
+            .await?;
+        match row {
+            Some(row) if row.try_get::<_, bool>(1)? => Ok(Some(row.try_get(0)?)),
+            Some(_) => Err(StoreError::Conflict),
+            None => Ok(None),
+        }
+    }
+
     pub async fn push_batch(
         &self,
         ws: &str,

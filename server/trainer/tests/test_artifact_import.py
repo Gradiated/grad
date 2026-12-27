@@ -99,6 +99,37 @@ class ArtifactImportTests(TorchCase):
         (cls.lora / "adapter_config.json").write_text(json.dumps(config))
         (cls.lora / "README.md").write_text("trained elsewhere")
 
+    def test_qwen35_nested_gated_attention(self):
+        import torch
+        from safetensors.torch import save_file
+        from grad_trainer.models import ResolvedModel
+
+        root = self.tmpdir()
+        repo = "Qwen/Qwen3.5-0.8B"
+        base = ResolvedModel(repo.lower(), root, repo, COMMIT, "causal_lm", "qwen3.5@1", "path")
+        text = dict(hidden_size=16, num_hidden_layers=2, num_attention_heads=2, num_key_value_heads=1,
+                    head_dim=8, intermediate_size=24, layer_types=["linear_attention", "full_attention"])
+        config = dict(model_type="qwen3_5", text_config=text)
+        cfg = dict(peft_type="LORA", task_type="CAUSAL_LM", r=1, lora_alpha=1,
+                   base_model_name_or_path=repo, target_modules=["q_proj"])
+        (root / "adapter_config.json").write_text(json.dumps(cfg))
+
+        def write(layer, width):
+            weights = {
+                f"base_model.model.model.language_model.layers.{layer}.self_attn.q_proj.lora_{side}.weight":
+                torch.zeros(shape) for side, shape in (("A", (1, 16)), ("B", (width, 1)))
+            }
+            save_file(weights, root / "adapter_model.safetensors")
+
+        write(1, 32)
+        self.assertEqual(artifact_import.check_lora(root, base, config)["rank"], 1)
+        write(1, 16)
+        with self.assertRaisesRegex(InvalidArtifact, "shape"):
+            artifact_import.check_lora(root, base, config)
+        write(0, 32)
+        with self.assertRaisesRegex(InvalidArtifact, "full attention"):
+            artifact_import.check_lora(root, base, config)
+
     def test_inkling_nested_attention_import(self):
         import torch
         from safetensors.torch import save_file

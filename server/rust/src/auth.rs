@@ -22,6 +22,11 @@ pub(crate) struct Principal {
 }
 
 impl Principal {
+    pub fn execution_identity(&self) -> String {
+        hex::encode(Sha256::digest(
+            format!("grad-device-v1\0{}\0{}", self.workspace, self.actor).as_bytes(),
+        ))
+    }
     pub fn require(&self, scope: &'static str) -> Result<&str> {
         let resource = scope.strip_suffix(":read");
         if self.scopes.iter().any(|grant| {
@@ -102,7 +107,7 @@ pub(crate) async fn principal(state: &AppState, headers: &HeaderMap) -> Result<P
             .await?
             .ok_or_else(unauthorized)?;
         Principal {
-            actor: format!("key:{}", key.name),
+            actor: format!("key:{}", key.id),
             workspace_name: None,
             workspace: key.workspace_id,
             scopes: key.scopes,

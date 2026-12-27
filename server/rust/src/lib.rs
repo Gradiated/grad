@@ -12,6 +12,7 @@ mod continuation;
 mod control;
 mod cors;
 mod datasets;
+mod device;
 mod environments;
 mod error;
 pub mod evals;
@@ -235,6 +236,12 @@ fn router(
         .merge(checkpoints::routes())
         .merge(sources::routes())
         .route("/trainers", get(runs::trainers))
+        .route(
+            "/device-runs",
+            post(device::report).layer(DefaultBodyLimit::max(128 * 1024)),
+        )
+        .route("/training-inputs", post(datasets::training_input))
+        .route("/device-runs/model", post(device::save_model))
         .route("/runs", get(runs::list).post(runs::create))
         .merge(projects::routes(state.store.clone()))
         .route("/runs/counts", get(runs::counts))
@@ -319,10 +326,13 @@ async fn whoami(
 ) -> Json<Value> {
     let console = console::base().map(|base| format!("{base}/runs"));
     let session = state.cloud.is_some() && cloud::is_session(&headers);
-    Json(
-        json!({"workspace_id":user.workspace, "workspace_name":user.workspace_name, "auth_kind":if state.local_unauthed{"dev"}else if session{"session"}else{"api_key"},
-        "deployment_mode":if state.cloud.is_some(){"cloud"}else{"self-hosted"}, "console_url":console}),
-    )
+    let mut result = json!({
+        "device_model_upload":user.require("runs:write").is_ok() && user.require("artifacts:write").is_ok(),"workspace_id":user.workspace, "workspace_name":user.workspace_name, "auth_kind":if state.local_unauthed{"dev"}else if session{"session"}else{"api_key"},
+        "deployment_mode":if state.cloud.is_some(){"cloud"}else{"self-hosted"}, "console_url":console});
+    if user.require("runs:write").is_ok() {
+        result["execution_identity"] = json!(user.execution_identity());
+    }
+    Json(result)
 }
 
 async fn base_models(State(state): State<AppState>) -> error::Result<Json<Value>> {

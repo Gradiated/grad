@@ -228,6 +228,12 @@ async fn browser_fallback_preserves_asset_headers_and_never_masks_api_errors() {
 
 #[tokio::test]
 async fn upload_ticket_is_bound_to_the_authenticated_workspace_size_and_digest() {
+    isolated_database(exercise_upload).await;
+}
+
+async fn isolated_database<F: std::future::Future<Output = ()> + Send + 'static>(
+    exercise: fn(String, String) -> F,
+) {
     let Ok(url) = std::env::var("GRAD_TEST_DATABASE_URL") else {
         return;
     };
@@ -240,7 +246,7 @@ async fn upload_ticket_is_bound_to_the_authenticated_workspace_size_and_digest()
         .unwrap();
     let sep = if url.contains('?') { '&' } else { '?' };
     let url = format!("{url}{sep}options=-csearch_path%3D{schema}");
-    let outcome = tokio::spawn(exercise_upload(url, schema.clone())).await;
+    let outcome = tokio::spawn(exercise(url, schema.clone())).await;
     client
         .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
         .await
@@ -475,5 +481,97 @@ async fn published_contract_matches_the_native_routes() {
                 res.status()
             );
         }
+    }
+}
+
+#[tokio::test]
+async fn device_reports_use_the_normal_run_api_without_a_dataset_upload() {
+    isolated_database(exercise_device_run).await;
+}
+
+async fn exercise_device_run(url: String, _schema: String) {
+    Store::connect(&url).await.unwrap().migrate().await.unwrap();
+    let fixture = Fixture::with_origins("", &url);
+    let account = data(fixture.api("/v1/whoami", Value::Null).await).await;
+    let records:Vec<_>=(0..12).map(|i|json!({"id":i.to_string(),"messages":[{"role":"user","content":"private example"},{"role":"assistant","content":"ok"}]})).collect();
+    let plan=grad_core::plan(&json!({"name":"flowers","dataset":"local","recipe":{"kind":"sft","model":"qwen/qwen3.5-0.8b"}}),&records,1).unwrap();
+    let id = "run_012345678901234567890123";
+    let mut body = json!({"execution_identity":account["execution_identity"],"run_id":id,"dataset_sha256":"a".repeat(64),"config":plan["resolved_config"],"offset":0,"total_steps":3,"metrics":[{"step":1,"loss":0.4,"tokens":24}],"status":"running"});
+    let report = "/v1/device-runs";
+    for key in ["execution_identity", "total_steps", "metrics"] {
+        let mut bad = body.clone();
+        bad[key] = match key {
+            "total_steps" => json!(0),
+            "metrics" => json!([{"step":1,"tokens":0,"loss":0.3,"prompt":"private example"}]),
+            _ => json!("different"),
+        };
+        assert!(fixture.api(report, bad).await.status().is_client_error());
+    }
+    let mut bad = body.clone();
+    bad["config"]["lr"] = json!("invalid");
+    assert!(fixture.api(report, bad).await.status().is_client_error());
+    for (field, invalid) in [("batch_size", json!(0)), ("schedule", json!("other"))] {
+        let mut bad = body.clone();
+        bad["config"][field] = invalid;
+        assert!(fixture.api(report, bad).await.status().is_client_error());
+    }
+    body["config"]["untrusted"] = json!("private example");
+    for _ in 0..2 {
+        let reply = data(fixture.api(report, body.clone()).await).await;
+        assert_eq!(reply["offset"], 1, "{reply}");
+    }
+    let path = format!("/v1/runs/{id}");
+    let run = data(fixture.api(&path, Value::Null).await).await;
+    assert!(!run.to_string().contains("private example"));
+    let run: grad::Run = serde_json::from_value(run).unwrap();
+    assert_eq!(run.compute.as_deref(), Some("local"));
+    assert_eq!(run.current_step, 1);
+    let cancel = data(fixture.api(&format!("{path}/cancel"), json!({})).await).await;
+    assert_eq!(cancel["cancel_requested"], true, "{cancel}");
+    body["offset"] = json!(1);
+    body["metrics"] = json!([{"step":4,"loss":0.2,"tokens":80}]);
+    body["status"] = json!("cancelled");
+    assert!(fixture.api(report, body).await.status().is_success());
+    let summary = data(fixture.api(&path, Value::Null).await).await;
+    assert_eq!(summary["status"], "cancelled");
+    assert_eq!(summary["cost_usd"], 0.0);
+    assert_eq!(summary["total_steps"], 4);
+}
+
+#[tokio::test]
+async fn training_input_resolves_only_after_verified_upload() {
+    isolated_database(exercise_training_input).await;
+}
+
+async fn exercise_training_input(url: String, _schema: String) {
+    Store::connect(&url).await.unwrap().migrate().await.unwrap();
+    let fixture = Fixture::with_origins("", &url);
+    let path = "/v1/training-inputs";
+    let row =
+        json!({"messages":[{"role":"user","content":"Hello"},{"role":"assistant","content":"Hi"}]});
+    let contents = format!("{row}\n").repeat(12);
+    let sha = hex::encode(Sha256::digest(&contents));
+    let input = |commit: bool| json!({"sha256":sha,"commit":commit});
+    assert_eq!(
+        data(fixture.api(path, input(false)).await).await,
+        json!({"upload_required":true})
+    );
+    let ticket=data(fixture.api("/v1/uploads",json!({"purpose":"dataset_import","filename":"input.jsonl","size_bytes":contents.len(),"sha256":sha})).await).await;
+    assert!(fixture
+        .send(
+            Request::put(ticket["url"].as_str().unwrap())
+                .body(Body::from(contents))
+                .unwrap()
+        )
+        .await
+        .status()
+        .is_success());
+    let saved = data(fixture.api(path, input(true)).await).await;
+    assert_eq!(saved["dataset"]["version"], 1, "{saved}");
+    for commit in [false, true] {
+        let replay = data(fixture.api(path, input(commit)).await).await;
+        assert_eq!(replay["upload_required"], false);
+        assert_eq!(replay["dataset"]["id"], saved["dataset"]["id"]);
+        assert_eq!(replay["dataset"]["version"], 1);
     }
 }

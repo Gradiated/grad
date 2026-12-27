@@ -1,6 +1,7 @@
 //! `grad train` and `grad runs`.
 
 mod examples;
+mod input;
 mod inspection;
 
 use grad_sdk::{
@@ -302,6 +303,18 @@ fn run_file_dataset(run_file: &std::path::Path, dataset: &str) -> String {
     dataset.to_owned()
 }
 
+async fn confirmed() -> CliResult<bool> {
+    // A detached thread keeps Ctrl-C working: the signal handler can end the
+    // command, and exiting the process does not wait for this read.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let mut answer = String::new();
+        let _ = tx.send(std::io::stdin().read_line(&mut answer).map(|_| answer));
+    });
+    let answer = rx.await.map_err(std::io::Error::other)??;
+    Ok(matches!(answer.trim(), "y" | "Y" | "yes"))
+}
+
 /// Ask, push, wait until the new version is ready, and return its name.
 async fn push_dataset_file(
     ctx: &Ctx,
@@ -323,15 +336,7 @@ async fn push_dataset_file(
         name,
         target
     )?;
-    // A detached thread keeps Ctrl-C working: the signal handler can end the
-    // command, and exiting the process does not wait for this read.
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    std::thread::spawn(move || {
-        let mut answer = String::new();
-        let _ = tx.send(std::io::stdin().read_line(&mut answer).map(|_| answer));
-    });
-    let answer = rx.await.map_err(std::io::Error::other)??;
-    if !matches!(answer.trim(), "y" | "Y" | "yes") {
+    if !confirmed().await? {
         return Err(CliError::usage(push_first_hint(
             &ctx.global,
             &path,
@@ -631,10 +636,6 @@ fn format_recipe_params(params: &std::collections::BTreeMap<String, Value>) -> S
 // A file has no server snapshot yet. Even asking the server to resolve it
 // by stem could estimate a different dataset with the same name.
 fn plan_file(ctx: &Ctx, req: &PlanRunRequest, file: DatasetFile) -> CliResult {
-    let count = super::data::rows(&file.path)?.try_fold(0_u64, |n, row| row.map(|_| n + 1))?;
-    if count == 0 {
-        return Err(CliError::usage("The file contains no records"));
-    }
     let size = file.path.metadata()?.len();
     let local = ctx.workspace && crate::local::selected(&ctx.global)?;
     let (compute, destination) = if local {
@@ -649,6 +650,22 @@ fn plan_file(ctx: &Ctx, req: &PlanRunRequest, file: DatasetFile) -> CliResult {
         };
         (compute, url.to_owned())
     };
+    if !local
+        && req.recipe.kind == RecipeKind::Sft
+        && !req.recipe.model.as_deref().is_some_and(|s| s.contains('@'))
+    {
+        return input::Snapshot::prepare(req, &file.path)?.preview(
+            ctx,
+            req,
+            &destination,
+            compute,
+            size,
+        );
+    }
+    let count = super::data::rows(&file.path)?.try_fold(0_u64, |n, row| row.map(|_| n + 1))?;
+    if count == 0 {
+        return Err(CliError::usage("The file contains no records"));
+    }
     ctx.out.line(format!(
         "{} records · {} · destination {}",
         count,
@@ -741,8 +758,11 @@ pub async fn train(ctx: &Ctx, a: TrainArgs) -> CliResult {
         return plan(ctx, a.spec, req, true).await;
     }
     let run_file = a.spec.file.as_deref().filter(|_| a.spec.dataset.is_none());
-    let file = dataset_file(ctx, &req, run_file, false)?;
-    if a.progress_jsonl {
+    let explicit_cloud = a.compute() == Some(crate::cli::Compute::Cloud);
+    let stage = req.recipe.kind == RecipeKind::Sft
+        && (explicit_cloud || !crate::local::selected(&ctx.global)?);
+    let file = dataset_file(ctx, &req, run_file, stage && explicit_cloud)?;
+    if a.progress_jsonl && !stage {
         if let Some(input) = &file {
             return Err(CliError::usage(push_first_hint(
                 &ctx.global,
@@ -770,12 +790,23 @@ pub async fn train(ctx: &Ctx, a: TrainArgs) -> CliResult {
         super::projects::submission(ctx, &c, a.spec.project, a.spec.file.as_deref()).await?;
     let pushed = file.is_some();
     if let Some(file) = file {
-        let d = push_dataset_file(ctx, &c, file, run_file).await?;
-        req.dataset = d.name;
-        req.dataset_snapshot = Some(grad_sdk::DatasetSnapshot {
-            id: d.id,
-            version: d.version,
-        });
+        let (name, snapshot) = if stage {
+            let estimate = input::estimate_request(&c, &req).await?;
+            input::Snapshot::prepare(&estimate, &file.path)?
+                .stage(ctx, &c, explicit_cloud, req.max_cost_usd)
+                .await?
+        } else {
+            let d = push_dataset_file(ctx, &c, file, run_file).await?;
+            (
+                d.name,
+                grad_sdk::DatasetSnapshot {
+                    id: d.id,
+                    version: d.version,
+                },
+            )
+        };
+        req.dataset = name;
+        req.dataset_snapshot = Some(snapshot);
     }
     let out = &ctx.out;
     let will_use_tui =
@@ -1971,8 +2002,15 @@ fn unified_rows(items: &[UnifiedListItem]) -> Vec<Vec<String>> {
             UnifiedListItem::Managed(r) => vec![
                 r.id.clone(),
                 r.name.clone(),
-                r.recipe_kind.to_string(),
-                r.status.to_string(),
+                r.compute.as_ref().map_or_else(
+                    || r.recipe_kind.to_string(),
+                    |name| format!("{} · {name}", r.recipe_kind),
+                ),
+                if r.cancel_requested == Some(true) {
+                    "cancelling".into()
+                } else {
+                    r.status.to_string()
+                },
                 format!("{}/{}", r.current_step, r.total_steps),
                 usd(r.cost_usd),
                 when(&r.created_at),
@@ -2068,6 +2106,19 @@ pub async fn runs(ctx: &Ctx, action: RunsCmd) -> CliResult {
     let out = &ctx.out;
     match action {
         RunsCmd::Plan(_) | RunsCmd::Create(_) => unreachable!(),
+        RunsCmd::Sync => {
+            let results = crate::direct::tracking::sync(&c, true).await?;
+            let count = results.len();
+            for run in &results {
+                if let Some(id) = run["model_import_id"].as_str() {
+                    out.line(format!(
+                        "Check model validation with grad artifacts get-import {id}"
+                    ));
+                }
+            }
+            out.line(format!("Delivered {count} pending local run(s)."));
+            out.done(&serde_json::json!({"delivered":count,"runs":results}))
+        }
         RunsCmd::List {
             project,
             all_projects,
@@ -2077,6 +2128,7 @@ pub async fn runs(ctx: &Ctx, action: RunsCmd) -> CliResult {
             search,
             page: p,
         } => {
+            crate::direct::tracking::retry(ctx, &c).await;
             let explicit = project.is_some();
             let selected = if all_projects {
                 None
@@ -2394,7 +2446,14 @@ pub async fn runs(ctx: &Ctx, action: RunsCmd) -> CliResult {
                         ));
                     }
                     let r = c.runs().cancel(&r.id).await?;
-                    out.line(format!("✓ Run {} is {}", r.id, r.status));
+                    if r.cancel_requested == Some(true) && r.status.as_str() == "running" {
+                        out.line(format!(
+                            "Cancellation requested for {}. Waiting for the device.",
+                            r.id
+                        ));
+                    } else {
+                        out.line(format!("✓ Run {} is {}", r.id, r.status));
+                    }
                     out.done(&r)
                 }
                 ResolvedTarget::Trainer(t) => {

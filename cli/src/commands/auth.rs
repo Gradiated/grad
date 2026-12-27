@@ -151,7 +151,11 @@ pub async fn login(ctx: &Ctx, args: LoginArgs) -> CliResult {
     }
 }
 
-async fn verify_bearer(base_url: &str, token: &str, label: &str) -> CliResult<()> {
+async fn verify_bearer(
+    base_url: &str,
+    token: &str,
+    label: &str,
+) -> CliResult<Option<grad_sdk::WhoamiResponse>> {
     let builder = Client::builder()
         .ignore_env(true)
         .ignore_config_file(true)
@@ -165,7 +169,12 @@ async fn verify_bearer(base_url: &str, token: &str, label: &str) -> CliResult<()
     };
     let client = builder.build()?;
     match client.models().list().await {
-        Ok(_) => Ok(()),
+        Ok(_) => Ok(
+            tokio::time::timeout(std::time::Duration::from_secs(3), client.whoami())
+                .await
+                .ok()
+                .and_then(Result::ok),
+        ),
         Err(e @ (SdkError::Authentication(_) | SdkError::PermissionDenied(_))) => {
             let mut err = CliError::from(e);
             err.exit = EXIT_AUTH;
@@ -206,11 +215,12 @@ async fn login_api_key(
             "the API key contains spaces or control characters",
         ));
     }
-    let mut verified = false;
-    if !args.no_verify {
-        verify_bearer(&base_url, &key, "API key").await?;
-        verified = true;
-    }
+    let verified = !args.no_verify;
+    let owner = if verified {
+        verify_bearer(&base_url, &key, "API key").await?
+    } else {
+        None
+    };
     let lock_target = path.clone();
     let _lock = tokio::task::spawn_blocking(move || ConfigFile::lock(&lock_target))
         .await
@@ -225,6 +235,7 @@ async fn login_api_key(
     profile.base_url = Some(base_url.clone());
     profile.clear_oauth();
     profile.api_key = Some(key.clone());
+    crate::direct::tracking::bind_login(ctx, &mut profile, owner);
     file.profiles.insert(name.clone(), profile);
     if name == DEFAULT_PROFILE {
         file.default_profile = None;
@@ -326,11 +337,12 @@ async fn login_oauth(
         }
     };
 
-    let mut verified = false;
-    if !args.no_verify {
-        verify_bearer(&base_url, &outcome.tokens.access_token, "OAuth token").await?;
-        verified = true;
-    }
+    let verified = !args.no_verify;
+    let owner = if verified {
+        verify_bearer(&base_url, &outcome.tokens.access_token, "OAuth token").await?
+    } else {
+        None
+    };
 
     let saved_scope = granted_scope(&outcome.scope, outcome.tokens.scope.as_deref()).to_owned();
     let masked_token = mask(&outcome.tokens.access_token);
@@ -381,6 +393,7 @@ async fn login_oauth(
             profile.extra[crate::oauth::OAUTH_SESSION_ID_KEY].clone(),
         );
     }
+    crate::direct::tracking::bind_login(ctx, &mut profile, owner);
     file.profiles.insert(name.clone(), profile);
     if name == DEFAULT_PROFILE {
         file.default_profile = None;

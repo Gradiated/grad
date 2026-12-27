@@ -34,6 +34,7 @@ mod blobs;
 mod connection;
 mod datasets;
 pub mod db;
+pub mod device;
 mod events;
 mod jobs;
 mod migrations;
@@ -130,6 +131,7 @@ pub struct Store {
 }
 
 pub struct WorkspaceKey {
+    pub id: String,
     pub name: String,
     pub workspace_id: String,
     pub scopes: Vec<String>,
@@ -281,11 +283,12 @@ impl Store {
 
     pub async fn key_by_hash(&self, hex_sha256: &str) -> Result<Option<WorkspaceKey>, StoreError> {
         let row = self.db().await?.query_opt(
-            "SELECT name, workspace_id, scopes FROM grad_api_keys WHERE key_hash = $1 AND revoked_at IS NULL",
+            "SELECT id, name, workspace_id, scopes FROM grad_api_keys WHERE key_hash = $1 AND revoked_at IS NULL",
             &[&hex_sha256],
         ).await?;
         row.map(|row| {
             Ok(WorkspaceKey {
+                id: row.try_get("id")?,
                 name: row.try_get("name")?,
                 workspace_id: row.try_get("workspace_id")?,
                 scopes: serde_json::from_value(row.try_get("scopes")?)

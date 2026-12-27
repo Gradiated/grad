@@ -445,6 +445,7 @@ CreateTrainerRequest = TypedDict(
 CreateUploadRequest = TypedDict(
     "CreateUploadRequest",
     {
+        "execution_identity": "NotRequired[str]",
         "purpose": "Literal['dataset_import', 'artifact_import', 'environment_bundle']",
         "filename": "str",
         "size_bytes": "int",
@@ -707,6 +708,51 @@ DeploymentPlaygroundCredential = TypedDict(
     {
         "secret": "str",
         "expires_at": "str",
+    },
+)
+
+DeviceMetric = TypedDict(
+    "DeviceMetric",
+    {
+        "step": "int",
+        "tokens": "int",
+        "loss": "float",
+        "lr": "NotRequired[float]",
+        "eval_loss": "NotRequired[float]",
+        "tokens_per_sec": "NotRequired[float]",
+    },
+)
+
+DeviceModelRequest = TypedDict(
+    "DeviceModelRequest",
+    {
+        "execution_identity": "str",
+        "run_id": "str",
+        "upload_id": "str",
+    },
+)
+
+DeviceRunAck = TypedDict(
+    "DeviceRunAck",
+    {
+        "offset": "int",
+        "cancel_requested": "bool",
+        "project_id": "str",
+    },
+)
+
+DeviceRunReport = TypedDict(
+    "DeviceRunReport",
+    {
+        "run_id": "str",
+        "execution_identity": "str",
+        "project": "NotRequired[str]",
+        "dataset_sha256": "str",
+        "config": "ResolvedRunConfig",
+        "total_steps": "int",
+        "status": "Literal['running', 'completed', 'failed', 'cancelled']",
+        "offset": "int",
+        "metrics": "list[DeviceMetric]",
     },
 )
 
@@ -1994,6 +2040,9 @@ RouterSplitCounts = TypedDict(
 Run = TypedDict(
     "Run",
     {
+        "compute": "NotRequired[str]",
+        "cancel_requested": "NotRequired[bool]",
+        "dataset_sha256": "NotRequired[str]",
         "project_id": "NotRequired[str]",
         "id": "str",
         "workspace_id": "str",
@@ -3006,6 +3055,22 @@ TrainerWorkerStats = TypedDict(
     },
 )
 
+TrainingInputRequest = TypedDict(
+    "TrainingInputRequest",
+    {
+        "sha256": "str",
+        "commit": "bool",
+    },
+)
+
+TrainingInputResult = TypedDict(
+    "TrainingInputResult",
+    {
+        "upload_required": "bool",
+        "dataset": "NotRequired[Dataset]",
+    },
+)
+
 TrajectoryInput = TypedDict(
     "TrajectoryInput",
     {
@@ -3171,6 +3236,8 @@ WarningEvent = TypedDict(
 WhoamiResponse = TypedDict(
     "WhoamiResponse",
     {
+        "device_model_upload": "NotRequired[bool]",
+        "execution_identity": "NotRequired[str]",
         "workspace_id": "str",
         "workspace_name": "str | None",
         "auth_kind": "str",
@@ -3379,7 +3446,7 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "CreateSourceRequest": frozenset({"max_records_per_day", "max_records_per_sync", "provider", "sample_rate", "schedule", "version_interval"}),
     "CreateTrainerEndpointTokenRequest": frozenset({"preserve_thinking", "reasoning_effort", "snapshot_seq", "thinking", "ttl_s"}),
     "CreateTrainerRequest": frozenset({"adapter", "autosave_every", "checkpoint_ttl_s", "from_artifact", "from_checkpoint", "idle_timeout_s", "max_cost_usd", "max_snapshots", "mode", "model", "name", "project", "snapshot_ttl_s", "task", "total_steps"}),
-    "CreateUploadRequest": frozenset({"filename", "purpose", "sha256", "size_bytes"}),
+    "CreateUploadRequest": frozenset({"execution_identity", "filename", "purpose", "sha256", "size_bytes"}),
     "CreatedApiKey": frozenset({"key", "secret"}),
     "CrossEntropyLoss": frozenset({"scale", "type"}),
     "Dataset": frozenset({"console_url", "created_at", "id", "metadata", "name", "ready_version", "record_count", "updated_at", "version", "workspace_id"}),
@@ -3400,6 +3467,10 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "DeployedModelVersion": frozenset({"id", "name"}),
     "DeploymentIdentity": frozenset({"organization_id", "organization_name", "organization_slug", "role", "user_id", "workspace_id", "workspace_name"}),
     "DeploymentPlaygroundCredential": frozenset({"expires_at", "secret"}),
+    "DeviceMetric": frozenset({"eval_loss", "loss", "lr", "step", "tokens", "tokens_per_sec"}),
+    "DeviceModelRequest": frozenset({"execution_identity", "run_id", "upload_id"}),
+    "DeviceRunAck": frozenset({"cancel_requested", "offset", "project_id"}),
+    "DeviceRunReport": frozenset({"config", "dataset_sha256", "execution_identity", "metrics", "offset", "project", "run_id", "status", "total_steps"}),
     "DroLoss": frozenset({"beta", "scale", "type"}),
     "EmbeddingExample": frozenset({"baseline_positive", "baseline_rank", "baseline_results", "positive", "rank", "results"}),
     "Environment": frozenset({"bundle_bytes", "bundle_sha256", "bundle_url", "created_at", "default_spec", "format", "id", "name", "requires_compose", "task_count", "tasks_meta", "version", "workspace_id"}),
@@ -3492,7 +3563,7 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "RouterReport": frozenset({"backbone", "calibration", "data", "head", "training", "version"}),
     "RouterSessionSkew": frozenset({"max_session_records", "top_session_share", "unique_sessions"}),
     "RouterSplitCounts": frozenset({"heldout_groups", "selection_groups", "train_groups"}),
-    "Run": frozenset({"artifact_id", "attempt", "autoscaling", "checkpoint_evals", "console_url", "cost_usd", "created_at", "current_step", "dataset_id", "dataset_name", "dataset_version", "error", "eval_report", "finished_at", "id", "last_interruption", "latest_metric", "max_attempts", "max_cost_usd", "min_gpu_memory_gb", "name", "phase", "phase_since", "price_per_million_tokens", "project_id", "queue_message", "queue_position", "recipe_kind", "resolved_config", "status", "tokens_processed", "total_steps", "updated_at", "warnings", "workers_online", "workspace_id"}),
+    "Run": frozenset({"artifact_id", "attempt", "autoscaling", "cancel_requested", "checkpoint_evals", "compute", "console_url", "cost_usd", "created_at", "current_step", "dataset_id", "dataset_name", "dataset_sha256", "dataset_version", "error", "eval_report", "finished_at", "id", "last_interruption", "latest_metric", "max_attempts", "max_cost_usd", "min_gpu_memory_gb", "name", "phase", "phase_since", "price_per_million_tokens", "project_id", "queue_message", "queue_position", "recipe_kind", "resolved_config", "status", "tokens_processed", "total_steps", "updated_at", "warnings", "workers_online", "workspace_id"}),
     "RunCounts": frozenset({"by_status", "total"}),
     "RunEventsPage": frozenset({"data", "next_cursor", "run_id", "status", "tail_cursor"}),
     "RunExample": frozenset({"decision", "embedding", "fold", "id", "messages", "record_id", "router", "session_id", "truncated"}),
@@ -3571,6 +3642,8 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "TrainerWorkerOp": frozenset({"adapter_format", "adapter_key", "adapter_url", "id", "media_urls", "request", "request_url", "seq", "type"}),
     "TrainerWorkerSampleOp": frozenset({"id", "media_urls", "request", "request_url", "snapshot_seq"}),
     "TrainerWorkerStats": frozenset({"gpu_memory_used_bytes", "gpu_utilization", "phase", "tokens_per_second"}),
+    "TrainingInputRequest": frozenset({"commit", "sha256"}),
+    "TrainingInputResult": frozenset({"dataset", "upload_required"}),
     "TrajectoryInput": frozenset({"features", "media", "messages", "payload", "tools"}),
     "TrajectoryOutput": frozenset({"payload", "turns"}),
     "UpdateCheckpointRequest": frozenset({"metadata", "ttl_s"}),
@@ -3585,7 +3658,7 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "UsageSummary": frozenset({"by_kind", "cost_usd", "from", "group_by", "groups", "records", "sampled_tokens", "to", "tokens", "top_evals", "top_runs"}),
     "WaitTrainerOpsRequest": frozenset({"ids", "wait_s"}),
     "WarningEvent": frozenset({"attempt", "message", "run_id", "seq", "step", "timestamp", "type"}),
-    "WhoamiResponse": frozenset({"auth_kind", "console_url", "deployment_mode", "workspace_id", "workspace_name"}),
+    "WhoamiResponse": frozenset({"auth_kind", "console_url", "deployment_mode", "device_model_upload", "execution_identity", "workspace_id", "workspace_name"}),
 }
 """Property names of every object schema (for client-side typo checks)."""
 
@@ -3715,10 +3788,13 @@ OPERATIONS: dict[str, tuple[str, str]] = {
     "push_dataset_records": ("POST", "/v1/datasets/{name}/records"),
     "release_trainer_snapshot": ("DELETE", "/v1/trainers/{id}/snapshots/{seq}"),
     "render_dataset": ("POST", "/v1/datasets/{name}/render"),
+    "report_device_run": ("POST", "/v1/device-runs"),
     "resume_run": ("POST", "/v1/runs/{id}/resume"),
     "revoke_api_key": ("DELETE", "/v1/keys/{id}"),
     "sample_trainer_snapshot": ("POST", "/v1/trainers/{id}/snapshots/{seq}/sample"),
+    "save_device_model": ("POST", "/v1/device-runs/model"),
     "score_dataset": ("POST", "/v1/datasets/{name}/score"),
+    "stage_training_input": ("POST", "/v1/training-inputs"),
     "stream_trainer_op": ("GET", "/v1/trainers/{id}/ops/{op_id}/stream"),
     "sync_source": ("POST", "/v1/sources/{id}/sync"),
     "test_integration": ("POST", "/v1/integrations/{name}/test"),
@@ -4124,6 +4200,10 @@ class GeneratedApiClient:
         """Preview chat-template rendering and loss masks (estimated token counts)."""
         return cast("RenderDatasetResponse", self._t.request("POST", f"/v1/datasets/{quote_path_param(name, 'name')}/render", json_body=body, headers={"Idempotency-Key": idempotency_key or new_idempotency_key()}, timeout=timeout))
 
+    def report_device_run(self, body: DeviceRunReport | Mapping[str, Any], *, timeout: float | None = None) -> DeviceRunAck:
+        """Report a local SFT execution. Never enqueues or bills training. Requires runs:write.."""
+        return cast("DeviceRunAck", self._t.request("POST", "/v1/device-runs", json_body=body, timeout=timeout))
+
     def resume_run(self, id: str, body: ResumeRunRequest | Mapping[str, Any] | None = None, *, idempotency_key: str | None = None, timeout: float | None = None) -> Run:
         """Resume a stopped, failed or cancelled run from its latest checkpoint."""
         return cast("Run", self._t.request("POST", f"/v1/runs/{quote_path_param(id, 'id')}/resume", json_body=body, headers={"Idempotency-Key": idempotency_key or new_idempotency_key()}, timeout=timeout))
@@ -4136,9 +4216,17 @@ class GeneratedApiClient:
         """Sample from a snapshot on the sample lane (no seq; runs between train ops)."""
         return cast("TrainerOp", self._t.request("POST", f"/v1/trainers/{quote_path_param(id, 'id')}/snapshots/{quote_path_param(seq, 'seq')}/sample", json_body=body, headers={"Idempotency-Key": idempotency_key or new_idempotency_key()}, timeout=timeout))
 
+    def save_device_model(self, body: DeviceModelRequest | Mapping[str, Any], *, timeout: float | None = None) -> ArtifactImport:
+        """Validate and save the completed local LoRA through the workspace artifact importer. Requires runs:write and artifacts:write.."""
+        return cast("ArtifactImport", self._t.request("POST", "/v1/device-runs/model", json_body=body, timeout=timeout))
+
     def score_dataset(self, name: str, body: ScoreDatasetRequest | Mapping[str, Any], *, idempotency_key: str | None = None, timeout: float | None = None) -> EvalRun:
         """Score a dataset's records with a rubric (async; the scores become the next version)."""
         return cast("EvalRun", self._t.request("POST", f"/v1/datasets/{quote_path_param(name, 'name')}/score", json_body=body, headers={"Idempotency-Key": idempotency_key or new_idempotency_key()}, timeout=timeout))
+
+    def stage_training_input(self, body: TrainingInputRequest | Mapping[str, Any], *, timeout: float | None = None) -> TrainingInputResult:
+        """Resolve a file-backed training input in the active workspace. Always train on version 1. Requires datasets:write.."""
+        return cast("TrainingInputResult", self._t.request("POST", "/v1/training-inputs", json_body=body, timeout=timeout))
 
     def stream_trainer_op(self, id: str, op_id: str, *, timeout: float | None = None) -> Any:
         """Stream incremental token deltas of a sample op as Server-Sent Events."""

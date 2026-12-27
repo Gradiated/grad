@@ -117,6 +117,33 @@ pub(super) async fn cancel(
     Extension(user): Extension<Principal>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>> {
+    let ws = user.require("runs:write")?;
+    if state
+        .store
+        .request_device_cancel(ws, &id, &user.execution_identity())
+        .await?
+    {
+        return Ok(Resource::Run.json(
+            state
+                .store
+                .run(ws, &id)
+                .await?
+                .ok_or_else(|| missing(&id))?,
+        ));
+    }
+    if state
+        .store
+        .run(ws, &id)
+        .await?
+        .is_some_and(|r| r["compute"] == "local" && r["status"] == "running")
+    {
+        return Err(Problem::new(
+            StatusCode::FORBIDDEN,
+            "execution_owner_required",
+            "Forbidden",
+            "Sign in as the account or API key that started this local run to cancel it.",
+        ));
+    }
     Ok(Resource::Run.json(
         state
             .store

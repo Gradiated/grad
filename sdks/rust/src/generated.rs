@@ -1016,6 +1016,66 @@ string_enum! {
     }
 }
 
+/// Generated from the OpenAPI schema `DeviceMetric`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DeviceMetric {
+    pub step: i64,
+    pub tokens: i64,
+    pub loss: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lr: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub eval_loss: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tokens_per_sec: Option<f64>,
+}
+
+/// Generated from the OpenAPI schema `DeviceModelRequest`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DeviceModelRequest {
+    pub execution_identity: String,
+    pub run_id: String,
+    pub upload_id: String,
+}
+
+/// Generated from the OpenAPI schema `DeviceRunAck`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DeviceRunAck {
+    pub offset: i64,
+    pub cancel_requested: bool,
+    pub project_id: String,
+}
+
+/// Generated from the OpenAPI schema `DeviceRunReport`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DeviceRunReport {
+    pub run_id: String,
+    pub execution_identity: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    pub dataset_sha256: String,
+    pub config: ResolvedRunConfig,
+    pub total_steps: i64,
+    pub status: DeviceRunReportStatus,
+    /// Number of metrics already acknowledged for this execution.
+    pub offset: i64,
+    pub metrics: Vec<DeviceMetric>,
+}
+
+string_enum! {
+    /// Allowed values of `DeviceRunReportStatus`.
+    DeviceRunReportStatus {
+        Running => "running",
+        Completed => "completed",
+        Failed => "failed",
+        Cancelled => "cancelled",
+    }
+}
+
 /// Generated from the OpenAPI schema `EmbeddingExample`.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -3234,6 +3294,15 @@ pub struct RouterSplitCounts {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Run {
+    /// Execution origin. Local for a device reporting progress.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compute: Option<String>,
+    /// The device has been asked to cancel and has not confirmed yet.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cancel_requested: Option<bool>,
+    /// Digest of the local input snapshot, when reported.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dataset_sha256: Option<String>,
     /// Project containing this run in its workspace.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub project_id: Option<String>,
@@ -4142,6 +4211,25 @@ pub struct TrainerUtilization {
     pub ready_s: f64,
 }
 
+/// Generated from the OpenAPI schema `TrainingInputRequest`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TrainingInputRequest {
+    /// Digest of the validated UTF-8 JSONL snapshot.
+    pub sha256: String,
+    /// If absent in this workspace, consume the existing staged upload with this digest.
+    pub commit: bool,
+}
+
+/// Generated from the OpenAPI schema `TrainingInputResult`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TrainingInputResult {
+    pub upload_required: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dataset: Option<Dataset>,
+}
+
 /// Generated from the OpenAPI schema `TrajectoryInput`.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -4325,6 +4413,12 @@ pub struct UsageSummary {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WhoamiResponse {
+    /// This identity can save trained LoRA bundles through the device run API.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_model_upload: Option<bool>,
+    /// Opaque binding of the authenticated principal and workspace for reporting device runs. Never a credential.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub execution_identity: Option<String>,
     /// Authenticated workspace id.
     pub workspace_id: String,
     /// Workspace display name when available, else null.

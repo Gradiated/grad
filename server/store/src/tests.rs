@@ -602,6 +602,11 @@ async fn keys_respect_revocation() {
     client.execute("INSERT INTO grad_api_keys(id, workspace_id, name, prefix, key_hash, scopes, created_at)
         VALUES ('key','a','display','grad','digest','[\"runs:read\"]',now())", &[]).await.unwrap();
     let key = s.key_by_hash("digest").await.unwrap().unwrap();
+    client.execute("INSERT INTO grad_api_keys(id,workspace_id,name,prefix,key_hash,scopes,created_at)
+        SELECT 'other',workspace_id,name,prefix,'other-digest',scopes,now() FROM grad_api_keys WHERE id='key'", &[]).await.unwrap();
+    let other = s.key_by_hash("other-digest").await.unwrap().unwrap();
+    assert_eq!(key.name, other.name);
+    assert_ne!(key.id, other.id);
     assert_eq!(key.workspace_id, "a");
     assert_eq!(key.scopes, vec!["runs:read"]);
     client
@@ -4648,5 +4653,130 @@ async fn projects_backfill_both_run_kinds_and_preserve_model_origins() {
     let (a, b) = tokio::join!(insert("first"), insert("second"));
     assert_eq!(a, b);
     drop(c);
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn device_reports_are_isolated_monotone_and_never_runnable() {
+    use crate::device::DeviceReport;
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    let id = "run_012345678901234567890123";
+    let config = json!({"name":"flowers","recipe_kind":"sft","model":"tiny"});
+    let metrics = [json!({"step":1,"loss":1.1,"tokens":100})];
+    let report = || DeviceReport {
+        id,
+        identity: "owner",
+        config: &config,
+        digest: "abc",
+        project: None,
+        steps: 2,
+        offset: 0,
+        metrics: &metrics,
+        status: "running",
+    };
+    let first = s.report_device("a", report()).await.unwrap();
+    assert_eq!(first["offset"], 1);
+    assert_eq!(s.report_device("a", report()).await.unwrap(), first);
+    assert!(s.report_device("b", report()).await.is_err());
+    assert!(s
+        .report_device(
+            "a",
+            DeviceReport {
+                identity: "intruder",
+                ..report()
+            }
+        )
+        .await
+        .is_err());
+    assert!(s
+        .report_device(
+            "a",
+            DeviceReport {
+                offset: 2,
+                ..report()
+            }
+        )
+        .await
+        .is_err());
+    assert!(!s.request_device_cancel("a", id, "intruder").await.unwrap());
+    assert!(s.claim_run("worker").await.unwrap().is_none());
+    assert!(s.request_device_cancel("a", id, "owner").await.unwrap());
+    assert_eq!(
+        s.report_device("a", report()).await.unwrap()["cancel_requested"],
+        true
+    );
+    let finish = || DeviceReport {
+        offset: 1,
+        status: "cancelled",
+        metrics: &[],
+        ..report()
+    };
+    // Lose the first ACK, then deliver cancellation with the original batch.
+    s.report_device(
+        "a",
+        DeviceReport {
+            status: "cancelled",
+            ..report()
+        },
+    )
+    .await
+    .unwrap();
+    s.report_device("a", finish()).await.unwrap();
+    assert!(s.report_device("a", report()).await.is_err());
+    assert!(s.resume_training("a", id, None).await.is_err());
+    let run = s.run("a", id).await.unwrap().unwrap();
+    assert_eq!(run["compute"], "local");
+    assert_eq!(run["status"], "cancelled");
+    assert_eq!(run["cost_usd"].as_f64(), Some(0.0));
+    assert_eq!(run["current_step"], 1);
+    assert_eq!(run["cancel_requested"], false);
+    assert!(s.run("b", id).await.unwrap().is_none());
+    let curve = s
+        .metric_curve("a", id, None, 100, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(curve["data"].as_array().unwrap().len(), 1);
+    let c = s.client().await.unwrap();
+    assert!(c
+        .execute("UPDATE grad_jobs SET status='queued' WHERE id=$1", &[&id])
+        .await
+        .is_err());
+    drop(c);
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn training_input_is_workspace_scoped_and_never_appends() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    let sha = "a".repeat(64);
+    let records = [
+        json!({"id":"row:0","messages":[{"role":"user","content":"Hi"},{"role":"assistant","content":"Hello"}]}),
+    ];
+    assert!(s.training_input("a", &sha, None).await.unwrap().is_none());
+    let insert = || s.training_input("a", &sha, Some(&records));
+    let (a, b) = tokio::join!(insert(), insert());
+    let a = a.unwrap().unwrap();
+    let b = b.unwrap().unwrap();
+    assert_eq!(a["version"], 1);
+    assert_eq!(a["id"], b["id"]);
+    assert_eq!(
+        s.training_input("a", &sha, None).await.unwrap().unwrap()["id"],
+        a["id"]
+    );
+    assert!(s.training_input("b", &sha, None).await.unwrap().is_none());
+    let other = format!("{}bbbbbbbbbbbbbbbb", &sha[..48]);
+    assert!(matches!(
+        s.training_input("a", &other, Some(&records)).await,
+        Err(StoreError::Conflict)
+    ));
     db.cleanup().await;
 }
