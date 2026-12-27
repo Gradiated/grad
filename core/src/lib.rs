@@ -434,19 +434,9 @@ pub fn plan_sft_snapshot(
         }))
     };
     let mut heads = Vec::new();
-    let mut ids = std::collections::HashSet::new();
     let mut media = false;
     for row in rows()? {
         let mut row = row?;
-        let key = row["id"]
-            .as_str()
-            .map(str::to_owned)
-            .unwrap_or_else(|| format!("row:{}", heads.len()));
-        if !ids.insert(key) {
-            return Err(invalid(
-                "Duplicate record ID. Give each training row a unique ID.",
-            ));
-        }
         media |= media::validate(&row, &req.recipe, model)?;
         let object = row
             .as_object_mut()

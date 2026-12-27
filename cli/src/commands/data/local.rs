@@ -215,9 +215,36 @@ fn excerpt(text: &str) -> String {
 
 /// Both direct and remote SFT train from the exact records that passed validation.
 pub(crate) fn snapshot(path: &Path, output: &mut impl std::io::Write) -> CliResult<u64> {
+    write_snapshot(path, output, |_, _| Ok(()))
+}
+
+// Dataset storage merges rows on ID. Direct training has always accepted
+// repeated IDs and must retain identical input bytes when resuming.
+pub(crate) fn workspace_snapshot(path: &Path, output: &mut impl std::io::Write) -> CliResult<u64> {
+    let mut ids = std::collections::HashSet::new();
+    write_snapshot(path, output, |index, record| {
+        let key = record["id"]
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("row:{index}"));
+        if !ids.insert(key) {
+            return Err(CliError::usage(
+                "Duplicate record ID. Give each training row a unique ID.",
+            ));
+        }
+        Ok(())
+    })
+}
+
+fn write_snapshot(
+    path: &Path,
+    output: &mut impl std::io::Write,
+    mut check: impl FnMut(u64, &Value) -> CliResult,
+) -> CliResult<u64> {
     let mut count = 0;
     for row in rows(path)? {
         let (_, record) = row?;
+        check(count, &record)?;
         serde_json::to_writer(&mut *output, &record).map_err(std::io::Error::other)?;
         output.write_all(b"\n")?;
         count += 1;
@@ -227,4 +254,14 @@ pub(crate) fn snapshot(path: &Path, output: &mut impl std::io::Write) -> CliResu
         return Err(CliError::usage("The file contains no records"));
     }
     Ok(count)
+}
+
+#[test]
+fn repeated_ids_are_only_rejected_for_workspace_staging() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("input.jsonl");
+    let row = serde_json::json!({"id":"same","messages":[{"role":"user","content":"Hi"},{"role":"assistant","content":"Hello"}]});
+    std::fs::write(&path, format!("{row}\n{row}\n")).unwrap();
+    assert_eq!(snapshot(&path, &mut Vec::new()).unwrap(), 2);
+    assert!(workspace_snapshot(&path, &mut Vec::new()).is_err());
 }

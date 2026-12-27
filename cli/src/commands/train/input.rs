@@ -28,8 +28,10 @@ pub(super) async fn estimate_request(
 impl Snapshot {
     pub fn prepare(req: &PlanRunRequest, path: &Path) -> CliResult<Self> {
         let file = tempfile::Builder::new().suffix(".jsonl").tempfile()?;
-        let count =
-            super::super::data::snapshot(path, &mut std::io::BufWriter::new(file.as_file()))?;
+        let count = super::super::data::workspace_snapshot(
+            path,
+            &mut std::io::BufWriter::new(file.as_file()),
+        )?;
         let size = file.as_file().metadata()?.len();
         let digest = grad_sdk::sha256_file(file.path())?;
         let mut request = json!(req);
