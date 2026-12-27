@@ -93,6 +93,44 @@ class ValidatorTests(unittest.TestCase):
         self.assertEqual(is_json(' {"a": 1} ', None), 1.0)
         self.assertEqual(is_json("{bad", None), 0.0)
 
+        _, is_fenced = build_validator("json_fenced")
+        self.assertEqual(is_fenced('{"a": 1}', None), 1.0)
+        self.assertEqual(is_fenced('  [1, 2, 3]  ', None), 1.0)
+        self.assertEqual(is_fenced('```json\n{"a": 1}\n```', None), 1.0)
+        self.assertEqual(is_fenced('```JSON\n{"a": 1}\n```', None), 1.0)
+        self.assertEqual(is_fenced('```\n{"a": 1}\n```', None), 1.0)
+        self.assertEqual(is_fenced('```  json  \r\n{"a": 1}\r\n```', None), 1.0)
+        # Reject surrounding prose, multiple fences, unclosed fences, other tags, invalid JSON
+        self.assertEqual(is_fenced('Here is JSON:\n```json\n{"a": 1}\n```', None), 0.0)
+        self.assertEqual(is_fenced('```json\n{"a": 1}\n```\nDone.', None), 0.0)
+        self.assertEqual(is_fenced('```json\n{"a": 1}\n```\n```json\n{"b": 2}\n```', None), 0.0)
+        self.assertEqual(is_fenced('```json\n{"a": 1}', None), 0.0)
+        self.assertEqual(is_fenced('```python\n{"a": 1}\n```', None), 0.0)
+        self.assertEqual(is_fenced('```json\n{bad}\n```', None), 0.0)
+        self.assertEqual(is_fenced('   ', None), 0.0)
+        # Matches the eval scorer: think blocks stripped, backticks in strings allowed, strict JSON
+        self.assertEqual(is_fenced('<think>plan</think>\n```json\n{"a": 1}\n```', None), 1.0)
+        self.assertEqual(is_fenced('```json\n{"snippet": "```py\\nprint(1)\\n```"}\n```', None), 1.0)
+        self.assertEqual(is_fenced('{"score": NaN}', None), 0.0)
+        self.assertEqual(is_fenced('```j\u017fon\n{"a": 1}\n```', None), 0.0)
+        self.assertEqual(is_fenced('<think>unclosed\n```json\n{"a": 1}\n```', None), 0.0)
+        self.assertEqual(is_fenced("[" * 100_000, None), 0.0)
+        duplicate = '{"x":' + "[" * 127 + "0" + "]" * 127 + ',"x":0}'
+        for bad in ("```json\n{} ```", '{"amount":1e309}', "9" * 400, duplicate, "\x1c{}", "<think>x</think>\x1c{}", r'"\ud800"', r'{"\ud800":0}', "NaN"):
+            with self.subTest(bad=bad):
+                self.assertEqual(is_fenced(bad, None), 0.0)
+                self.assertEqual(is_json(bad, None), 0.0)
+        self.assertEqual(is_json("[" * 100_000, None), 0.0)
+        self.assertEqual(is_json("{}\u00a0", None), 0.0)
+        self.assertEqual(is_json("<think>x</think>\u00a0{}", None), 1.0)
+        self.assertEqual(is_json(r'"\ud83d\ude00"', None), 1.0)
+        self.assertEqual(is_fenced("\u00a0<think>x</think>\n```json\n1e308\n  ```", None), 1.0)
+        # Nesting boundary matches serde_json's default 128 remaining_depth limit (127 ok, 128 rejected)
+        self.assertEqual(is_fenced("```json\n" + "[" * 127 + "0" + "]" * 127 + "\n```", None), 1.0)
+        self.assertEqual(is_fenced("```json\n" + "[" * 128 + "0" + "]" * 128 + "\n```", None), 0.0)
+        self.assertEqual(is_fenced("```json\n" + '{"a":' * 127 + "0" + "}" * 127 + "\n```", None), 1.0)
+        self.assertEqual(is_fenced("```json\n" + '{"a":' * 128 + "0" + "}" * 128 + "\n```", None), 0.0)
+
         _, non_empty = build_validator("non_empty")
         self.assertEqual(non_empty("hi", None), 1.0)
         self.assertEqual(non_empty("   ", None), 0.0)
@@ -266,7 +304,7 @@ class GRPOUnitTests(unittest.TestCase):
 
     def test_special_reasoning_tokens_and_explicit_references(self) -> None:
         class Tokenizer:
-            vocab = ["<think>", "</think>", "x", "4", "<eos>", "Label .", "Use </think> to close.", " x", " 4", "<think>x</think>", "Answer: C"]
+            vocab = ["<think>", "</think>", "x", "4", "<eos>", "Label .", "Use </think> to close.", " x", " 4", "<think>x</think>", "Answer: C", "\x1c4"]
 
             def encode(self, text, **kwargs):
                 return [self.vocab.index(text)]
@@ -325,6 +363,15 @@ class GRPOUnitTests(unittest.TestCase):
                 for value in (expected, wrong):
                     rollout = {"tokens": [], "text": "Answer: B</think>" + value}
                     self.assertEqual(task._reward(trace, rollout), float(value == expected))
+        # Tokenized and literal reasoning boundaries must use the same whitespace policy.
+        self.assertEqual(answer_reference("<think>x</think>\x1c4"), "4")
+        for validator in ("json", "json_fenced", "regex"):
+            params = {"validator": validator}
+            if validator == "regex":
+                params["validator_pattern"] = "^4$"
+            task.settings, task.score_fn = resolve_grpo_settings(params)
+            for rollout in ({"tokens": [0, 2, 1, 11], "text": "x\x1c4"}, {"tokens": [], "text": "<think>x</think>\x1c4"}):
+                self.assertEqual(task._reward({"reference": None, "in_reasoning": False}, rollout), float(validator == "regex"))
         for validator in ("json", "regex", "non_empty"):
             params = {"validator": validator}
             if validator == "regex":

@@ -7,6 +7,8 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
+- Python and GRPO `json` scores now reject non-finite numbers, unpaired surrogates, non-JSON whitespace and nesting beyond 127 levels. GRPO ignores leading `<think>` blocks. Use `json_fenced` for Markdown blocks and put the closing fence on its own line.
+
 ## [0.10.1] - 2026-12-25
 
 - Train, calibrate and run versioned local models from the CLI ([#314](https://github.com/Gradiated/grad/pull/314))

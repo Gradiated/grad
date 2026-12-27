@@ -21,6 +21,7 @@ GRPO_VALIDATORS: tuple[str, ...] = (
     "final_number",
     "choice",
     "json",
+    "json_fenced",
     "non_empty",
     "regex",
 )
@@ -29,7 +30,7 @@ VALIDATOR_ALIASES: dict[str, str] = {
     "json_valid": "json",
 }
 ANSWER_VALIDATORS = frozenset({"choice", "math_equivalence", "final_number"})
-PROMPT_ONLY_VALIDATORS: frozenset[str] = frozenset({"json", "non_empty", "regex"})
+PROMPT_ONLY_VALIDATORS: frozenset[str] = frozenset({"json", "json_fenced", "non_empty", "regex"})
 MAX_REGEX_PATTERN_LENGTH = 256
 _MAX_SCORED_CHARS = 16_384
 _ABS_TOL = 1e-9
@@ -63,7 +64,11 @@ _LATEX_IDENT_RE = re.compile(r"\\([A-Za-z]+)")
 _ALPHA_RUN_RE = re.compile(r"[A-Za-z]+")
 
 
-def answer_text(reply: str, *, in_reasoning: bool = False) -> str | None:
+# Unicode White_Space, as used by Rust str::trim (Python also strips U+001C–U+001F).
+JSON_WHITESPACE = " \t\n\r\v\f\x85\xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000"
+
+
+def answer_text(reply: str, *, in_reasoning: bool = False, whitespace: str | None = None) -> str | None:
     """Skip leading reasoning blocks, returning None if generation stopped inside one.
 
     Qwen3.5+ can open the first block in the prompt. Scan by offset to avoid
@@ -72,7 +77,7 @@ def answer_text(reply: str, *, in_reasoning: bool = False) -> str | None:
     start = 0
     while True:
         after_block = start > 0
-        while start < len(reply) and reply[start].isspace():
+        while start < len(reply) and (reply[start].isspace() if whitespace is None else reply[start] in whitespace):
             start += 1
         if not in_reasoning and not reply.startswith("<think>", start):
             return reply[start:] if after_block else reply
@@ -94,6 +99,69 @@ def answer_reference(ref: str) -> str | None:
     standalone = not prefix.rpartition("\n")[2].strip()
     partial = bool(delimiter and (standalone or suffix.strip())) and not ref.lstrip().startswith("<think>")
     return answer_text(ref, in_reasoning=partial)
+
+
+_JSON_FENCE_OPEN_RE = re.compile(r"^```(?:[ \t]*json)?[ \t]*\r?\n", re.IGNORECASE | re.ASCII)
+_MAX_JSON_DEPTH = 127
+
+
+def _json_members(pairs: list[tuple[str, Any]]) -> list[Any]:
+    # Keep every key and value, including overwritten members, at one container level.
+    return [item for pair in pairs for item in pair]
+
+
+def _check_json_number(token: str) -> None:
+    # Validate the range without retaining a float per element of a large numeric array.
+    if not math.isfinite(float(token)):
+        raise ValueError("JSON number out of range")
+
+
+def _parses_as_json(text: str) -> bool:
+    """Check serde_json's depth, finite number and Unicode constraints."""
+    try:
+        parsed = json.loads(
+            text, object_pairs_hook=_json_members, parse_int=_check_json_number,
+            parse_float=_check_json_number, parse_constant=_check_json_number,
+        )
+    except (ValueError, RecursionError):
+        return False
+
+    # One iterator per container, including a synthetic root for scalar inputs.
+    stack = [iter((parsed,))]
+    while stack:
+        for node in stack[-1]:
+            if isinstance(node, list):
+                if len(stack) > _MAX_JSON_DEPTH:
+                    return False
+                stack.append(iter(node))
+                break
+            if isinstance(node, str) and re.search(r"[\ud800-\udfff]", node):
+                return False
+        else:
+            stack.pop()
+    return True
+
+
+def json_fenced_valid(output: str) -> bool:
+    """Return True if output is valid JSON or a single ```/```json fenced block of valid JSON.
+
+    Leading ``<think>...</think>`` blocks are ignored. The closing fence must be on its own line.
+    """
+    unwrapped = answer_text(output, whitespace=JSON_WHITESPACE)
+    if unwrapped is None:
+        return False
+    text = unwrapped.strip(JSON_WHITESPACE)
+    if not text:
+        return False
+    if text.startswith("```"):
+        match = _JSON_FENCE_OPEN_RE.match(text)
+        if match is None or not text.endswith("```"):
+            return False
+        body = text[match.end() : -3].rstrip(" \t")
+        if not body.endswith("\n"):
+            return False
+        text = body.strip(JSON_WHITESPACE)
+    return _parses_as_json(text)
 
 
 def normalize_validator(name: str | None) -> str:
@@ -514,14 +582,9 @@ def build_validator(name: str | None, pattern: str | None = None) -> tuple[str, 
     if canonical == "contains":
         return canonical, lambda output, ref: 1.0 if ref is not None and ref.strip() and ref.strip() in output else 0.0
     if canonical == "json":
-        def _json_valid(output: str, _ref: str | None) -> float:
-            try:
-                json.loads(output.strip())
-            except ValueError:
-                return 0.0
-            return 1.0
-
-        return canonical, _json_valid
+        return canonical, lambda output, _ref: 1.0 if _parses_as_json(answer_text(output, whitespace=JSON_WHITESPACE) or "") else 0.0
+    if canonical == "json_fenced":
+        return canonical, lambda output, _ref: 1.0 if json_fenced_valid(output) else 0.0
     if canonical == "non_empty":
         return canonical, lambda output, _ref: 1.0 if output.strip() else 0.0
     if canonical == "final_number":

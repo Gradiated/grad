@@ -25,19 +25,21 @@ from typing import Any
 from ._errors import NotAvailableInV0Error
 
 __all__ = [
+    "JSON",
+    "SQL",
     "ExactMatch",
     "IFEval",
-    "JSON",
+    "JSONFenced",
     "JSONSchema",
     "MathEquivalence",
     "NonEmpty",
     "NumericMatch",
     "Regex",
-    "SQL",
     "TypeScriptAST",
     "Validator",
     "exact_match",
     "ifeval",
+    "json_fenced",
     "json_valid",
     "math_equivalence",
     "non_empty",
@@ -47,6 +49,7 @@ __all__ = [
 _PY_ONLY_REGEX = re.compile(r"\(\?P[<=>]|\(\?#|\\[AZz]|\(\?[aLx]")
 _FOUR_PLACES = decimal.Decimal("0.0001")
 _LEADING_THINK_RE = re.compile(r"^(?:\s*<think>[\s\S]*?</think>\s*)+")
+_JSON_FENCE_OPEN_RE = re.compile(r"^```(?:[ \t]*json)?[ \t]*\r?\n", re.IGNORECASE | re.ASCII)
 
 
 def _strip_leading_think(text: str) -> str:
@@ -1594,7 +1597,7 @@ class Validator:
 
 
 class JSON(Validator):
-    """1.0 when the trimmed output parses as JSON."""
+    """1.0 when the output after any leading reasoning parses as JSON."""
 
     validator = "json"
     default_name = "valid_json"
@@ -1602,11 +1605,93 @@ class JSON(Validator):
     def __call__(self, output: Any, expected: Any = None) -> float:
         """Score ``output`` locally."""
         text, _ = _text_and_expected(output, expected)
-        try:
-            json.loads(_strip_leading_think(text).strip())
-        except ValueError:
-            return 0.0
-        return 1.0
+        return 1.0 if _parses_as_json(_json_answer(text)) else 0.0
+
+
+_MAX_JSON_DEPTH = 127
+
+
+# Unicode White_Space, as used by Rust str::trim (Python also strips U+001C–U+001F).
+_UNICODE_WHITESPACE = " \t\n\r\v\f\x85\xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000"
+
+
+def _json_members(pairs: list[tuple[str, Any]]) -> list[Any]:
+    # Keep every key and value, including overwritten members, at one container level.
+    return [item for pair in pairs for item in pair]
+
+
+def _check_json_number(token: str) -> None:
+    # Validate the range without retaining a float per element of a large numeric array.
+    if not math.isfinite(float(token)):
+        raise ValueError("JSON number out of range")
+
+
+def _parses_as_json(text: str) -> bool:
+    """Check serde_json's depth, finite number and Unicode constraints."""
+    try:
+        parsed = json.loads(
+            text, object_pairs_hook=_json_members, parse_int=_check_json_number,
+            parse_float=_check_json_number, parse_constant=_check_json_number,
+        )
+    except (ValueError, RecursionError):
+        return False
+
+    # One iterator per container, including a synthetic root for scalar inputs.
+    stack = [iter((parsed,))]
+    while stack:
+        for node in stack[-1]:
+            if isinstance(node, list):
+                if len(stack) > _MAX_JSON_DEPTH:
+                    return False
+                stack.append(iter(node))
+                break
+            if isinstance(node, str) and re.search(r"[\ud800-\udfff]", node):
+                return False
+        else:
+            stack.pop()
+    return True
+
+
+def _json_answer(text: str) -> str:
+    """Like the Rust scorer, skip whitespace only when removing leading think blocks."""
+    start = 0
+    while True:
+        after_block = start > 0
+        while start < len(text) and text[start] in _UNICODE_WHITESPACE:
+            start += 1
+        if not text.startswith("<think>", start):
+            return text[start:] if after_block else text
+        end = text.find("</think>", start)
+        if end == -1:
+            return ""
+        start = end + len("</think>")
+
+
+def _json_fenced_valid(text: str) -> bool:
+    text = _json_answer(text).strip(_UNICODE_WHITESPACE)
+    if not text:
+        return False
+    if text.startswith("```"):
+        match = _JSON_FENCE_OPEN_RE.match(text)
+        if match is None or not text.endswith("```"):
+            return False
+        body = text[match.end() : -3].rstrip(" \t")
+        if not body.endswith("\n"):
+            return False
+        text = body.strip(_UNICODE_WHITESPACE)
+    return _parses_as_json(text)
+
+
+class JSONFenced(Validator):
+    """1.0 for bare JSON or a single JSON block with a closing fence on its own line."""
+
+    validator = "json_fenced"
+    default_name = "valid_json_fenced"
+
+    def __call__(self, output: Any, expected: Any = None) -> float:
+        """Score ``output`` locally."""
+        text, _ = _text_and_expected(output, expected)
+        return 1.0 if _json_fenced_valid(text) else 0.0
 
 
 class NonEmpty(Validator):
@@ -1740,7 +1825,7 @@ class Regex(Validator):
 def _unavailable(name: str) -> NotAvailableInV0Error:
     return NotAvailableInV0Error(
         f"validators.{name}",
-        "the v0 server has no such validator (built-ins: JSON, NonEmpty, ExactMatch, Regex, MathEquivalence, IFEval).",
+        "the v0 server has no such validator (built-ins: JSON, JSONFenced, NonEmpty, ExactMatch, Regex, MathEquivalence, IFEval).",
         alternative=f"Write the check as a Python function and use Scorer('{name.lower()}', fn=your_check); "
         "it runs in your process during evals.",
     )
@@ -1770,6 +1855,11 @@ def JSONSchema(*args: Any, **kwargs: Any) -> Validator:
 def json_valid() -> Validator:
     """Alias of :class:`JSON`."""
     return JSON()
+
+
+def json_fenced() -> Validator:
+    """Alias of :class:`JSONFenced`."""
+    return JSONFenced()
 
 
 def non_empty() -> Validator:
