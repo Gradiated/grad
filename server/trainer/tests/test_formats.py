@@ -1063,6 +1063,31 @@ class ConnectorEdgeCaseTests(unittest.TestCase):
         attrs = {"gen_ai.prompt.0.content": '[{"type":"input_text","text":"hi"}]', "gen_ai.completion.0.content": '[{"type":"output_text","text":"bye"}]'}
         self.assertEqual([m["content"] for m in normalize_traces([{"attributes": attrs}])[0]["messages"]], ["hi", "bye"])
 
+    def test_otel_recover_only_missing_tool_schemas(self) -> None:
+        lookup = {"name": "lookup", "parameters": {"type": "object"}}
+        attrs = {
+            "gen_ai.input.messages": "q",
+            "gen_ai.tool.definitions": [lookup, {"name": "other", "parameters": '{"type":'}],
+            "llm.tools.0.tool.json_schema": json.dumps({"name": "other", "parameters": {"type": "object"}}),
+        }
+        record = normalize_traces([{"attributes": attrs}])[0]
+        self.assertEqual([tool["function"]["name"] for tool in record["tools"]], ["lookup", "other"])
+        attrs["llm.tools.0.tool.json_schema"] = json.dumps(lookup)
+        self.assertEqual(normalize_traces_with_stats([{"attributes": attrs}]), ([], {"otel:incomplete": 1}))
+
+    def test_otel_conflicting_truncated_arguments(self) -> None:
+        full = {"name": "city", "id": "c", "arguments": '{"city":"Berlin"}'}
+        cut = {**full, "arguments": '{"city":"Pari'}
+        for copies in ([full, cut], [cut, full]):
+            attrs = {"gen_ai.completion": [{"tool_calls": copies}]}
+            self.assertEqual(normalize_traces_with_stats([{"attributes": attrs}]), ([], {"otel:incomplete": 1}))
+
+    def test_openinference_multiline_duplicate(self) -> None:
+        blocks = [{"message_content": {"type": "text", "text": t}} for t in ("Title\nAnswer", "More")]
+        msg = {"content": "Title\nAnswer", "contents": blocks}
+        attrs = {"llm.output_messages": [{"message": msg}]}
+        self.assertEqual(normalize_traces([{"attributes": attrs}])[0]["messages"][0]["content"], "Title\nAnswer\nMore")
+
     def test_otel_system_instruction_shapes(self) -> None:
         part = {"type": "text", "content": "Be brief."}
         anthropic = json.dumps([{"type": "text", "text": "Be brief.", "cache_control": {"type": "ephemeral"}}])

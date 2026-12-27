@@ -303,6 +303,20 @@ def _call_id(call: dict[str, Any]) -> str | None:
     return str(raw)
 
 
+def _check_argument_prefix(fragment: Any, complete: Any) -> None:
+    if _blank_arguments(fragment):
+        return
+    if isinstance(fragment, str):
+        if isinstance(complete, str) and complete.strip().startswith(fragment.strip()):
+            return
+        obj = _json_object(complete)
+        if obj is not None:
+            for separators in (None, (",", ":")):
+                if json.dumps(obj, ensure_ascii=False, separators=separators).startswith(fragment.strip()):
+                    return
+    raise IncompleteSpan("conflicting truncated tool arguments")
+
+
 def _merge_call(
     parts: list[dict[str, Any]], copies: list[dict[str, Any]], by_id: dict[str, dict[str, Any]], call: dict[str, Any]
 ) -> None:
@@ -346,6 +360,10 @@ def _merge_call(
     original, other = _json_object(copy.get("arguments")), _json_object(call.get("arguments"))
     if original is not None and other is not None and original != other:
         raise IncompleteSpan("conflicting tool call arguments")
+    if original is None and other is not None:
+        _check_argument_prefix(copy.get("arguments"), call["arguments"])
+    if original is not None and other is None:
+        _check_argument_prefix(call.get("arguments"), copy["arguments"])
     if original is None and (other is not None or _blank_arguments(copy.get("arguments"))):
         copy["arguments"] = call.get("arguments")
 
@@ -479,19 +497,16 @@ def _message_parts(parts: list[dict[str, Any]], calls: list[dict[str, Any]], blo
             parts.append({"type": "text", "content": separator.join(fragments)})
     elif contents:
         # Only whole fragments can be duplicates. Each occurrence accounts for one block.
-        positions: dict[str, list[int]] = {}
-        for index, line in reversed(list(enumerate(own.split("\n")))):
-            positions.setdefault(line, []).append(index)
+        bounded = "\n" + own + "\n"
         offset = 0
         for part in contents:
             if part["type"] == "text":
                 if same_text:
                     continue
-                matches = positions.get(_part_text(part), [])
-                while matches and matches[-1] < offset:
-                    matches.pop()
-                if matches:
-                    offset = matches.pop() + 1
+                text = _part_text(part)
+                pos = bounded.find("\n" + text + "\n", offset)
+                if pos >= 0:
+                    offset = pos + len(text) + 1
                     continue
             parts.append(part)
     in_blocks = [p for p in parts if p["type"] == "tool_call"]
@@ -858,43 +873,50 @@ def otel_tools(attrs: dict[str, Any]) -> list[dict[str, Any]]:
         [t["tool.json_schema"] for t in _indexed(attrs, "llm.tools") if "tool.json_schema" in t],  # OpenInference
         _indexed(attrs, "llm.request.functions"),  # OpenLLMetry
     )
+    # Keep valid tools from the preferred exporter. Repair a damaged schema
+    # only with a definition of that same function from another exporter.
+    tools: dict[str, dict[str, Any]] = {}
+    missing: dict[str, set[str]] = {}
     for source in sources:
-        try:
-            tools = _function_tools(source)
-        except IncompleteSpan:
-            incomplete = True
-            continue
-        if tools:
-            return tools
-    if incomplete:
+        malformed = False
+        recovered = False
+        for definition in source:
+            tool = _json_object(definition)
+            if tool is None:
+                malformed = True
+                continue
+            nested = isinstance(tool.get("function"), dict)
+            fn = tool["function"] if nested else tool
+            if not (nested or tool.get("type", "function") == "function" or tool.get("input_schema") is not None):
+                continue  # hosted or free-form tool
+            name = fn.get("name")
+            if not isinstance(name, str) or not name:
+                malformed = True
+                continue
+            if name in tools and name not in missing:
+                continue
+            schema = fn.get("parameters") if fn.get("parameters") is not None else fn.get("input_schema")
+            fields = tools.setdefault(name, {"type": "function", "function": {"name": name}})["function"]
+            for field in ("description", "strict"):
+                if fn.get(field) is not None:
+                    fields.setdefault(field, fn[field])
+            for key, raw_schema in (("parameters", schema), ("response", fn.get("response"))):
+                if raw_schema is not None and key not in fields:
+                    parsed = _json_object(raw_schema)
+                    if parsed is None:
+                        missing.setdefault(name, set()).add(key)
+                    else:
+                        fields[key] = parsed
+            if name in missing and not missing[name].issubset(fields):
+                continue
+            missing.pop(name, None)
+            recovered = True
+        if recovered and not missing and not malformed:
+            return list(tools.values())
+        incomplete |= malformed
+    if incomplete or missing:
         raise IncompleteSpan("no complete tool definitions")
-    return []
-
-
-def _function_tools(definitions: list[Any]) -> list[dict[str, Any]]:
-    """Exporters write each tool as its provider does: OpenAI's nested or flat form, or Anthropic's
-    ``input_schema``. Hosted tools and OpenAI's free-form custom tools take no JSON arguments."""
-    tools = []
-    for definition in definitions:
-        tool = _json_object(definition)
-        if tool is None:
-            raise IncompleteSpan("invalid tool definition")
-        nested = isinstance(tool.get("function"), dict)
-        fn = tool["function"] if nested else tool
-        schema = fn.get("input_schema") if fn.get("parameters") is None else fn["parameters"]
-        if not isinstance(fn.get("name"), str) or not fn["name"] or not (nested or tool.get("type", "function") == "function" or tool.get("input_schema") is not None):
-            continue
-        parameters = _json_object(schema)
-        if schema is not None and parameters is None:
-            raise IncompleteSpan("invalid tool parameter schema")
-        response = _json_object(fn.get("response"))
-        if fn.get("response") is not None and response is None:
-            raise IncompleteSpan("invalid tool response schema")
-        fields = drop_none(description=fn.get("description"), strict=fn.get("strict"), response=response)
-        if parameters is not None:
-            fields["parameters"] = parameters
-        tools.append({"type": "function", "function": {"name": fn["name"], **fields}})
-    return tools
+    return list(tools.values())
 
 
 def parse_otel(row: dict[str, Any]) -> dict[str, Any]:
