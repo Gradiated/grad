@@ -216,6 +216,7 @@ pub async fn fetch(
     client: &grad_sdk::Client,
     artifact: &grad_sdk::Artifact,
     capped: bool,
+    pull: bool,
 ) -> CliResult<library::Artifact> {
     let digest = &artifact.sha256;
     if digest.len() != 64
@@ -237,6 +238,10 @@ pub async fn fetch(
             && row.size_bytes == size
             && identity(&row.path, Some(digest), &dir).await.is_ok()
         {
+            // Inspecting a cached historical version must not reorder the library.
+            if !pull && row.id == format!("{}@{digest}", artifact.name) {
+                return Ok(row);
+            }
             path = row.path;
             break;
         }

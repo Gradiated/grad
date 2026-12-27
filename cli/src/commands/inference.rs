@@ -69,7 +69,7 @@ pub async fn models(ctx: &Ctx, action: ModelsCmd) -> CliResult {
         ModelsCmd::Pull { model, download } => {
             local::pull(
                 ctx,
-                workspace::local_model(ctx, &model, &download).await?,
+                workspace::pull(ctx, &model, &download).await?,
                 download,
             )
             .await?

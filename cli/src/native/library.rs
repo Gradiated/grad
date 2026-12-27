@@ -22,6 +22,11 @@ pub struct Artifact {
 
 fn index() -> CliResult<Connection> {
     let c = Connection::open(root()?.join("library.sqlite3")).map_err(err)?;
+    init(&c)?;
+    Ok(c)
+}
+
+fn init(c: &Connection) -> CliResult {
     c.busy_timeout(Duration::from_secs(3)).map_err(err)?;
     c.execute_batch(
         "CREATE TABLE IF NOT EXISTS bundles(
@@ -30,7 +35,7 @@ fn index() -> CliResult<Connection> {
         CREATE TABLE IF NOT EXISTS pins(name TEXT PRIMARY KEY, id TEXT NOT NULL);",
     )
     .map_err(err)?;
-    Ok(c)
+    Ok(())
 }
 
 pub fn name(raw: &str) -> CliResult<String> {
@@ -56,16 +61,22 @@ pub fn workspace_name(raw: &str) -> CliResult<String> {
 }
 
 pub fn register(raw: &str, base: &str, data: &Value) -> CliResult<String> {
-    insert(name(raw)?, base, data, false)
+    insert(&index()?, name(raw)?, base, data, false)
 }
 
 // A downloaded copy is available by digest. It must not change the default
 // or @latest for a locally trained model, even when fetched years later.
 pub(super) fn cache(raw: &str, base: &str, data: &Value) -> CliResult<String> {
-    insert(workspace_name(raw)?, base, data, true)
+    insert(&index()?, workspace_name(raw)?, base, data, true)
 }
 
-fn insert(name: String, base: &str, data: &Value, cached: bool) -> CliResult<String> {
+fn insert(
+    db: &Connection,
+    name: String,
+    base: &str,
+    data: &Value,
+    cached: bool,
+) -> CliResult<String> {
     let digest = data["sha256"]
         .as_str()
         .ok_or_else(|| err("Missing bundle checksum"))?;
@@ -87,12 +98,11 @@ fn insert(name: String, base: &str, data: &Value, cached: bool) -> CliResult<Str
     let path = path
         .to_str()
         .ok_or_else(|| err("Bundle path must be UTF-8"))?;
-    index()?
-        .execute(
+    db.execute(
             "INSERT INTO bundles(id,name,base,format,digest,run,path,created)
          VALUES(?1,?2,?3,?4,?5,?6,?7,CASE WHEN ?8 THEN 0 ELSE CAST(unixepoch('subsec')*1000 AS INTEGER) END)
          ON CONFLICT(id) DO UPDATE SET path=excluded.path,
-           rowid=CASE WHEN bundles.created=0 THEN excluded.rowid ELSE bundles.rowid END,
+           rowid=CASE WHEN bundles.created=0 THEN (SELECT max(rowid)+1 FROM bundles) ELSE bundles.rowid END,
            run=CASE WHEN ?8 AND bundles.created<>0 THEN bundles.run ELSE excluded.run END,
            created=CASE WHEN bundles.created=0 THEN excluded.created ELSE bundles.created END",
             params![id, name, base, data["format"].as_str(), digest, run, path, cached],
@@ -344,4 +354,39 @@ fn model_names_cannot_shadow_files_or_catalog_ids() {
         assert!(name(raw).is_err());
     }
     assert_eq!(name("My-Tune").unwrap(), "my-tune");
+}
+
+#[test]
+fn explicit_pull_reorders_cached_digests_without_changing_training_provenance() {
+    let c = Connection::open_in_memory().unwrap();
+    init(&c).unwrap();
+    let put = |digest: &str, cached: bool| {
+        let data = json!({"sha256":digest,"artifact":std::env::current_exe().unwrap(),"format":"peft_lora","run_id":if cached{"workspace"}else{"mine"}});
+        insert(&c, "support".into(), "tiny", &data, cached).unwrap()
+    };
+    let newest = || {
+        c.query_row(
+            "SELECT digest FROM bundles ORDER BY rowid DESC LIMIT 1",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .unwrap()
+    };
+    put("a", true);
+    put("b", true);
+    assert_eq!(newest(), "b");
+    put("a", true);
+    assert_eq!(newest(), "a");
+    put("a", false);
+    put("b", true);
+    put("a", true);
+    assert_eq!(newest(), "b");
+    assert_eq!(
+        c.query_row("SELECT run FROM bundles WHERE digest='a'", [], |row| row
+            .get::<_, String>(
+            0
+        ))
+        .unwrap(),
+        "mine"
+    );
 }

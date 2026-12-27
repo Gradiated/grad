@@ -45,6 +45,19 @@ pub(super) async fn lookup(client: &Client, raw: &str) -> CliResult<Artifact> {
 }
 
 pub(super) async fn local_model(ctx: &Ctx, raw: &str, opts: &DownloadArgs) -> CliResult<ModelRef> {
+    resolve_local(ctx, raw, opts, false).await
+}
+
+pub(super) async fn pull(ctx: &Ctx, raw: &str, opts: &DownloadArgs) -> CliResult<ModelRef> {
+    resolve_local(ctx, raw, opts, true).await
+}
+
+async fn resolve_local(
+    ctx: &Ctx,
+    raw: &str,
+    opts: &DownloadArgs,
+    pull: bool,
+) -> CliResult<ModelRef> {
     if raw.contains('/') || raw.ends_with(".gguf") || raw.ends_with(".grad.tar.gz") || opts.offline
     {
         return model_ref(raw);
@@ -84,7 +97,8 @@ pub(super) async fn local_model(ctx: &Ctx, raw: &str, opts: &DownloadArgs) -> Cl
         }
         Err(e) => return Err(e),
     };
-    let artifact = bundle::fetch(ctx, &client, &remote, opts.max_download_gb.is_some()).await?;
+    let artifact =
+        bundle::fetch(ctx, &client, &remote, opts.max_download_gb.is_some(), pull).await?;
     Ok(ModelRef::Trained {
         id: if raw.contains('@') {
             artifact.id.clone()
