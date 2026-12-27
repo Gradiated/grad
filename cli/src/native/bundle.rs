@@ -228,25 +228,27 @@ pub async fn fetch(
     let size = artifact.size_bytes as u64;
     let dir = root()?.join("downloads");
     fs::create_dir_all(&dir)?;
-    let mut path = dir.join(format!("{digest}.grad.tar.gz"));
+    let path = dir.join(format!("{digest}.grad.tar.gz"));
     let mode = download::mode(ctx);
     let _guard = assets::acquire(&path, mode, &artifact.id).await?;
-    // Reuse verified bytes, never a queue's mutable date-based reference.
-    for row in library::list()? {
-        if row.name == artifact.name
-            && row.sha256 == *digest
-            && row.size_bytes == size
-            && identity(&row.path, Some(digest), &dir).await.is_ok()
-        {
-            // Inspecting a cached historical version must not reorder the library.
-            if !pull && row.id == format!("{}@{digest}", artifact.name) {
+    // Only the digest-indexed library owns reusable copies. Queued
+    // workspace files belong to the run and may be removed independently.
+    let id = format!("{}@{digest}", artifact.name);
+    let cached = library::list()?
+        .into_iter()
+        .find(|row| row.id == id && row.size_bytes == size);
+    let mut verified = None;
+    if let Some(row) = cached {
+        if identity(&row.path, Some(digest), &dir).await.is_ok() {
+            if !pull {
                 return Ok(row);
             }
-            path = row.path;
-            break;
+            verified = Some(row.path);
         }
     }
-    if !path.is_file() || identity(&path, Some(digest), &dir).await.is_err() {
+    let need_download = verified.is_none()
+        && (!path.is_file() || identity(&path, Some(digest), &dir).await.is_err());
+    if need_download {
         if capped {
             return Err(CliError::usage(
                 "Pull this workspace bundle without a download cap first.",
@@ -267,6 +269,7 @@ pub async fn fetch(
         fs::rename(tmp, &path)?;
         assets::event(mode, "completed", &artifact.id, "artifact", size, size);
     }
+    let path = verified.unwrap_or(path);
     let id = library::cache(
         &artifact.name,
         &artifact.base_model,
