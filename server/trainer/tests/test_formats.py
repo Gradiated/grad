@@ -1038,8 +1038,13 @@ class ConnectorEdgeCaseTests(unittest.TestCase):
             {"gen_ai.tool.definitions": [{"name": "f", "parameters": '{"type": "obj'}]},
             {"gen_ai.tool.definitions": '[{"name":"f","parameters":'},
         ):
-            attrs = {"gen_ai.prompt.0.content": "q", **fragment}
+            attrs = {"gen_ai.prompt.0.content": "q", "gen_ai.completion.0.content": "hello", **fragment}
             with self.subTest(fragment=fragment):
+                record = normalize_traces([{"attributes": attrs}])[0]
+                self.assertEqual(record["messages"][-1]["content"], "hello")
+                self.assertNotIn("tools", record)
+            with self.subTest(fragment=fragment, used=True):
+                attrs.update({"gen_ai.completion.0.tool_calls.0.name": "f", "gen_ai.completion.0.tool_calls.0.arguments": "{}"})
                 self.assertEqual(normalize_traces_with_stats([{"attributes": attrs}]), ([], {"otel:incomplete": 1}))
 
     def test_otel_anonymous_call_needs_matching_arguments(self) -> None:
@@ -1067,6 +1072,7 @@ class ConnectorEdgeCaseTests(unittest.TestCase):
         lookup = {"name": "lookup", "parameters": {"type": "object"}}
         attrs = {
             "gen_ai.input.messages": "q",
+            "gen_ai.output.messages": [{"role": "assistant", "parts": [{"type": "tool_call", "name": "other", "arguments": {}}]}],
             "gen_ai.tool.definitions": [lookup, {"name": "other", "parameters": '{"type":'}],
             "llm.tools.0.tool.json_schema": json.dumps({"name": "other", "parameters": {"type": "object"}}),
         }
@@ -1087,6 +1093,15 @@ class ConnectorEdgeCaseTests(unittest.TestCase):
         msg = {"content": "Title\nAnswer", "contents": blocks}
         attrs = {"llm.output_messages": [{"message": msg}]}
         self.assertEqual(normalize_traces([{"attributes": attrs}])[0]["messages"][0]["content"], "Title\nAnswer\nMore")
+
+    def test_otel_truncated_block_json_is_not_training_text(self) -> None:
+        for field in ("gen_ai.system_instructions", "gen_ai.prompt.0.content", "gen_ai.completion.0.content"):
+            with self.subTest(field=field):
+                attrs = {"gen_ai.prompt.0.content": "q", "gen_ai.completion.0.content": "a", field: '  [{"type":"text","text":"cut'}
+                self.assertEqual(normalize_traces_with_stats([{"attributes": attrs}]), ([], {"otel:incomplete": 1}))
+        for text in ("[draft] notes", "{placeholder}", '{"key": "literal"}'):
+            attrs = {"gen_ai.prompt.0.content": text, "gen_ai.completion.0.content": "a"}
+            self.assertEqual(normalize_traces([{"attributes": attrs}])[0]["messages"][0]["content"], text)
 
     def test_otel_system_instruction_shapes(self) -> None:
         part = {"type": "text", "content": "Be brief."}

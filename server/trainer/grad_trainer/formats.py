@@ -530,6 +530,19 @@ def _message_parts(parts: list[dict[str, Any]], calls: list[dict[str, Any]], blo
     return parts
 
 
+def _decode_blocks(value: Any) -> Any:
+    """Decode serialized blocks without treating plain text like '[draft]' as JSON."""
+    if not isinstance(value, str):
+        return value
+    text = value.lstrip()
+    decoded = maybe_json(text)
+    if isinstance(decoded, str):
+        if re.match(r'^\[\s*\{\s*"|^\{\s*"(?:type|content|text)"\s*:', text):
+            raise IncompleteSpan("truncated content blocks")
+        return value
+    return decoded
+
+
 def _indexed_messages(attrs: dict[str, Any], prefix: str, default_role: str) -> list[dict[str, Any]]:
     """Messages with one attribute per field: OpenLLMetry (``0.content``, ``0.tool_calls.0.name``)
     and OpenInference (``0.message.content``, ``0.message.tool_calls.0.tool_call.function.name``)."""
@@ -579,7 +592,7 @@ def _indexed_messages(attrs: dict[str, Any], prefix: str, default_role: str) -> 
         blocks = _indexed(msg, "contents")
         content = msg.get("content")
         if prefix.startswith("gen_ai."):  # OpenLLMetry writes content blocks as a JSON string
-            decoded = maybe_json(content)
+            decoded = _decode_blocks(content)
             content = decoded if _is_blocks(decoded) else content
         parts = _message_parts(_content_parts(content), calls, blocks)
         if split_reply and msg.get("role") == "thinking":
@@ -848,7 +861,7 @@ def _is_empty_reply(msg: dict[str, Any]) -> bool:
 
 def _system_instructions(value: Any) -> str:
     """The instructions' text: a string, a part or a list of either, possibly as JSON."""
-    decoded = maybe_json(value)
+    decoded = _decode_blocks(value)
     parts = [p for p in (decoded if isinstance(decoded, list) else [decoded]) if p is not None]
     if any(isinstance(p, dict) and p.get("type") in (*_UNSUPPORTED_MEDIA, "image_url", "input_audio") for p in parts):
         raise IncompleteSpan("the system instructions have media")
@@ -922,7 +935,14 @@ def otel_tools(attrs: dict[str, Any]) -> list[dict[str, Any]]:
 def parse_otel(row: dict[str, Any]) -> dict[str, Any]:
     attrs = otel_attributes(row)
     record: dict[str, Any] = {"messages": otel_messages(attrs)}  # raises IncompleteSpan to skip the span
-    tools = otel_tools(attrs)
+    try:
+        tools = otel_tools(attrs)
+    except IncompleteSpan:
+        # A damaged definition cannot describe a captured call. Plain exchanges
+        # can still be imported without attaching the broken tool set.
+        if any(m.get("tool_calls") or m["role"] == "tool" for m in record["messages"]):
+            raise
+        tools = []
     if tools:
         record["tools"] = tools
     session = attrs.get("session.id") or attrs.get("gen_ai.conversation.id") or row.get("trace_id") or row.get("traceId")
