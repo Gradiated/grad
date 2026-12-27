@@ -65,7 +65,18 @@ pub(crate) fn check_database() -> CliResult {
         db.busy_timeout(std::time::Duration::from_millis(250))?;
         db.query_row("SELECT count(*) FROM sqlite_schema", [], |_| Ok(()))
     };
-    check().map_err(|e| CliError::usage(format!("Cannot read {} ({e}).", path.display())))
+    check().map_err(|e| match e.sqlite_error_code() {
+        Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked) => {
+            CliError::general(
+                "workspace_busy",
+                format!(
+                    "The local database at {} is busy. Retry shortly.",
+                    path.display()
+                ),
+            )
+        }
+        _ => CliError::usage(format!("Cannot read {} ({e}).", path.display())),
+    })
 }
 
 fn available_port(previous: Option<&Profile>) -> CliResult<u16> {

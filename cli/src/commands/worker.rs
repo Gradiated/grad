@@ -212,6 +212,7 @@ async fn start(
         device.as_deref(),
         grad_runtime::Runtime::Worker,
         false,
+        !detach,
     )
     .await?;
     let token = if let Some(token) = existing {

@@ -1027,9 +1027,13 @@ class TrainerWorker:
         pending = state.pending_metrics
         deadline = time.monotonic() + 10 if finishing else None
         for _ in range(len(pending) if finishing else min(2, len(pending))):
-            timeout = 5.0 if deadline is None else min(5.0, deadline - time.monotonic())
-            if timeout <= 0 or (finishing and self._shutdown.is_set()):
-                break
+            # Live replies carry cancellation. Only best-effort final replay
+            # should use a shorter timeout than the configured client.
+            timeout = None
+            if deadline is not None:
+                timeout = min(5.0, deadline - time.monotonic())
+                if timeout <= 0 or self._shutdown.is_set():
+                    break
             try:
                 reply = self._post(
                     state, "progress", {"metric": pending[0]},

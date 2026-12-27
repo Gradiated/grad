@@ -320,10 +320,16 @@ def _run(stdout):
                     root = Path(os.environ["GRAD_WORKDIR"])
                     root.mkdir(parents=True, exist_ok=True)
                     with (root / "worker.lock").open("ab") as lock:
-                        try:
-                            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                        except BlockingIOError:
-                            raise ValueError("This worker is already running.") from None
+                        # Another CLI may briefly hold this lock while checking
+                        # for an existing worker. Retry once after its probe.
+                        for attempt in range(2):
+                            try:
+                                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                                break
+                            except BlockingIOError:
+                                if attempt:
+                                    raise ValueError("This worker is already running.") from None
+                                time.sleep(0.05)
                         Path(os.environ["GRAD_DRAIN_PATH"]).unlink(missing_ok=True)
                         return worker.main()
                 if embedded:

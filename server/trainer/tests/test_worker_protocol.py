@@ -451,6 +451,23 @@ class WorkerProtocolTests(unittest.TestCase):
                 self.assertEqual(len(srv.bodies("progress")), steps)  # every report is in before /complete
                 self.assertEqual(srv.bodies("uploads"), [])
 
+    def test_slow_progress_can_still_cancel_training(self) -> None:
+        srv = self.server(jobs=[train_job()], progress_reply=lambda _: {"should_stop": True})
+        worker = self.worker(srv, StubRunner(checkpoint_at=None))
+        worker.background_report_max_step_s = 0
+        post = worker.client.post_json
+
+        def slow(path, payload, **kwargs):
+            if path.endswith("/progress") and (kwargs.get("timeout_s") or worker.client.timeout_s) < 6:
+                raise worker_module.ServerUnreachable("response timed out")
+            return post(path, payload, **kwargs)
+
+        with mock.patch.object(worker.client, "post_json", side_effect=slow):
+            worker.run_once()
+        complete, = srv.bodies("complete")
+        self.assertEqual((complete["status"], complete["tokens_processed"]), ("cancelled", 100))
+        self.assertFalse(srv.bodies("uploads"))
+
     def test_background_step_reports_do_not_hold_up_training(self) -> None:
         srv = self.server(jobs=[train_job()], progress_delay_s=0.3)
         runner = StubRunner(checkpoint_at=None, steps=6, step_sleep=0.3)

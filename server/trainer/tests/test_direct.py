@@ -283,6 +283,19 @@ direct.main()
         self.assertEqual(json.loads(result.stdout)["name"], "test")
         self.assertIn("native diagnostic", result.stderr)
 
+    def test_registered_worker_retries_a_brief_lock_probe(self):
+        root = self.tmpdir()
+        request = {"action": "local_worker", "registered": True, "url": "http://localhost", "key": "fixture"}
+        with (
+            patch.dict(os.environ, GRAD_TRAINER_DEVICE="cpu", GRAD_WORKDIR=str(root), GRAD_DRAIN_PATH=str(root / "drain")),
+            patch("grad_trainer.worker.main") as worker,
+            patch("sys.stdin", io.StringIO(json.dumps(request))),
+            patch("fcntl.flock", side_effect=[BlockingIOError(), None]) as lock,
+        ):
+            direct._run(io.StringIO())
+        self.assertEqual(lock.call_count, 2)
+        worker.assert_called_once()
+
     def test_native_worker_registers_for_local_drain(self):
         request = {
             "action": "worker", "url": "http://localhost", "key": "fixture",

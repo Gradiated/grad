@@ -300,6 +300,9 @@ fn check_local() -> Check {
         ),
         Ok(None) => match crate::local::check_database() {
             Ok(()) => Check::pass("local", "SQLite workspace starts on demand"),
+            Err(e) if e.code == "workspace_busy" => Check::warn(
+                "local", e.message, "Wait for the other workspace operation to finish.",
+            ),
             Err(e) => Check::fail(
                 "local",
                 e.message,

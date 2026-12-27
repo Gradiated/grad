@@ -382,7 +382,14 @@ fn worker_python(
     let env = root.join("venv");
     let bin = env.join("bin");
     let exe = bin.join("python");
-    if !exe.is_file() {
+    if !exe.is_file() || !env.join("pyvenv.cfg").is_file() {
+        // An interrupted uv venv can leave a nonempty directory, even a
+        // Python symlink without its config. Retire only this managed venv
+        // under the install lock. Never install into the base interpreter.
+        if env.try_exists()? {
+            let partial = tempfile::tempdir_in(&root)?;
+            std::fs::rename(&env, partial.path().join("venv"))?;
+        }
         installer(
             uv_launcher(&program, Runtime::Worker)
                 .args(["venv", "--no-config", "--python"])

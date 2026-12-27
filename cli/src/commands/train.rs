@@ -1144,6 +1144,32 @@ fn resume_guidance(run: &Run) -> Option<String> {
     }
 }
 
+fn failure_hint(run: &Run) -> String {
+    let id = &run.id;
+    let (detail, action) = match run.status {
+        RunStatus::StoppedBudget => (
+            format!("The run hit its cost cap ({} spent).", usd(run.cost_usd)),
+            format!("Raise it and continue: grad runs resume {id} --max-cost-usd <USD>"),
+        ),
+        RunStatus::StoppedBalance => (
+            format!(
+                "The workspace ran out of balance ({} spent).",
+                usd(run.cost_usd)
+            ),
+            format!("Top up, then continue: grad runs resume {id}"),
+        ),
+        RunStatus::Cancelled => {
+            return resume_guidance(run)
+                .unwrap_or_else(|| format!("Resume it with: grad runs resume {id}"))
+        }
+        _ => (
+            format!("Inspect it with `grad runs get {id}`."),
+            format!("Resume from the last checkpoint with `grad runs resume {id}`."),
+        ),
+    };
+    format!("{detail} {}", resume_guidance(run).unwrap_or(action))
+}
+
 /// Follow a run until it finishes: the full-screen view on a terminal, metric
 /// lines otherwise. Returns the terminal run and earliest observed held-out eval loss.
 async fn follow_run(
@@ -1189,23 +1215,7 @@ async fn follow_run(
         Ok(r) => Ok(r),
         Err(SdkError::RunFailed(r)) => {
             let mut err = CliError::from(SdkError::RunFailed(r.clone()));
-            err.hint = Some(resume_guidance(&r).unwrap_or_else(|| match r.status {
-                RunStatus::StoppedBudget => format!(
-                    "The run hit its cost cap ({} spent). Raise it and continue: grad runs resume {} --max-cost-usd <USD>",
-                    usd(r.cost_usd),
-                    r.id
-                ),
-                RunStatus::StoppedBalance => format!(
-                    "The workspace ran out of balance ({} spent). Top up, then continue: grad runs resume {}",
-                    usd(r.cost_usd),
-                    r.id
-                ),
-                RunStatus::Cancelled => format!("Resume it with: grad runs resume {}", r.id),
-                _ => format!(
-                    "Inspect it with `grad runs get {}`; resume from the last checkpoint with `grad runs resume {}`",
-                    r.id, r.id
-                ),
-            }));
+            err.hint = Some(failure_hint(&r));
             Err(err)
         }
         Err(e) => Err(e.into()),
@@ -2557,13 +2567,17 @@ pub async fn runs(ctx: &Ctx, action: RunsCmd) -> CliResult {
         } => {
             let cap = positive(max_cost_usd, "--max-cost-usd")?;
             let r = resolve_run_to_change(&c, &run, latest, "resume", |r| {
-                r.status.is_terminal()
-                    && r.status != RunStatus::Completed
-                    && resume_guidance(r).is_none()
+                // Resolve by status before checking the executor. Skipping a
+                // local or private match could resume an older paid run.
+                r.status.is_terminal() && r.status != RunStatus::Completed
             })
             .await?;
             if let Some(hint) = resume_guidance(&r) {
-                return Err(CliError::usage("This run cannot use grad runs resume.").hint(hint));
+                return Err(CliError::usage(format!(
+                    "Run {} cannot be resumed with `grad runs resume`.",
+                    r.id
+                ))
+                .hint(hint));
             }
             let r = c.runs().resume(&r.id, cap).await?;
             // The next claim starts a new attempt; `attempt` is still the last one.
@@ -2871,6 +2885,12 @@ mod tests {
         assert!(hint.contains("Keep --compute local or --local"));
         run.compute = Some("lab".into());
         assert!(resume_guidance(&run).unwrap().contains("--compute lab"));
+        run.status = RunStatus::StoppedBudget;
+        let hint = failure_hint(&run);
+        assert!(hint.contains("cost cap") && hint.contains("--compute lab"));
+        assert!(!hint.contains("grad runs resume"));
+        run.status = RunStatus::Failed;
+        assert!(failure_hint(&run).contains("grad runs get"));
     }
 
     #[test]

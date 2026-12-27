@@ -1720,6 +1720,9 @@ elif sys.argv[1] == "venv":
     assert bin_dir.is_relative_to(pathlib.Path("worker-envs").absolute())
     assert not bin_dir.is_relative_to(pathlib.Path(os.environ["UV_CACHE_DIR"]).absolute())
     bin_dir.mkdir(parents=True)
+    if pathlib.Path("partial").exists():
+        sys.exit("interrupted before creating Python")
+    (bin_dir.parent / "pyvenv.cfg").touch()
     (bin_dir / "python").symlink_to(pathlib.Path(__file__).with_name("runtime"))
 else:
     assert sys.argv[1:3] == ["pip", "install"] and sys.argv[-2] == "-r"
@@ -1761,6 +1764,13 @@ else:
             .env("UV_INDEX_LAB_GPU_PASSWORD", "fixture")
             .env("UV_INDEX_OTHER_PASSWORD", "unrelated")
             .env("UV_DEFAULT_INDEX", "https://mirror.invalid/simple");
+        // An interrupted venv creation leaves a nonempty directory that uv
+        // refuses to overwrite. The next attempt must reach package install.
+        fs::write(other.dir.join("partial"), "").unwrap();
+        let partial = managed.output().unwrap();
+        fs::remove_file(other.dir.join("partial")).unwrap();
+        assert!(!partial.status.success());
+        assert!(String::from_utf8_lossy(&partial.stderr).contains("create the Python environment"));
         let failed = managed.env("UV_NO_INDEX", "1").output().unwrap();
         assert!(!failed.status.success());
         let error = String::from_utf8_lossy(&failed.stderr);

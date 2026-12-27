@@ -2093,9 +2093,9 @@ interactive trainers emit updated snapshots. The watch ends with a result or err
     #[command(after_help = "Example (a run that stopped at its cap):
   grad runs resume support-sft --max-cost-usd 40 --wait")]
     Resume {
-        /// Run id or run name (a name must match one resumable run)
+        /// Run id or name of a stopped, failed or cancelled run
         run: String,
-        /// When several resumable runs share the name, resume the newest
+        /// Select the newest stopped, failed or cancelled run, including local and private runs
         #[arg(long)]
         latest: bool,
         /// New cost cap (needed to resume a stopped_budget run)

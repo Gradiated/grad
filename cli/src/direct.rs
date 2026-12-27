@@ -45,6 +45,7 @@ pub(crate) async fn trainer_command(
     device: Option<&str>,
     mode: Runtime,
     offline: bool,
+    foreground: bool,
 ) -> CliResult<std::process::Command> {
     let cache = crate::local::data_dir()?.join("runtime");
     let device = device.map(str::to_owned);
@@ -62,7 +63,7 @@ pub(crate) async fn trainer_command(
             Ok(signal) = shutdown.recv() => {
                 setup.cancel();
                 let _ = prepare.await;
-                return Err(signal_error(signal, !ctx.out.json));
+                return Err(signal_error(signal, foreground && !ctx.out.json));
             }
             result = &mut prepare => result,
         }
@@ -90,11 +91,13 @@ pub(crate) async fn invoke_runtime(
     } else {
         mode
     };
+    let foreground = request["action"] == "serve";
     let mut cmd = trainer_command(
         ctx,
         request["device"].as_str(),
         mode,
         request["offline"] == true,
+        foreground,
     )
     .await?;
     cmd.env_remove("GRAD_API_KEY")
@@ -122,7 +125,6 @@ pub(crate) async fn invoke_runtime(
         cmd.stderr(Stdio::piped())
             .env("HF_HUB_DISABLE_TELEMETRY", "1");
     }
-    let foreground = request["action"] == "serve";
     if !foreground {
         cmd.stdout(Stdio::piped());
     }
