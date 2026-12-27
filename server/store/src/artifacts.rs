@@ -28,7 +28,7 @@ pub(crate) fn serving_copy_key(
 }
 
 impl crate::Objects {
-    async fn verify_release(
+    pub(crate) async fn verify_release(
         &self,
         key: &str,
         sha: &[u8; 32],

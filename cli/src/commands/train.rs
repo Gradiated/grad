@@ -658,6 +658,7 @@ fn plan_file(
     if !local
         && req.recipe.kind == RecipeKind::Sft
         && !req.recipe.model.as_deref().is_some_and(|s| s.contains('@'))
+    {
         let mut snapshot = input::Snapshot::prepare(req, &file.path)?;
         if worker.is_some() {
             snapshot.plan["estimated_cost_usd"] = json!(0.0);
@@ -2590,6 +2591,16 @@ pub async fn checkpoints(ctx: &Ctx, action: CheckpointsCmd) -> CliResult {
     let c = ctx.client().await?;
     let out = &ctx.out;
     match action {
+        CheckpointsCmd::Restore { checkpoint, output } => {
+            if output.try_exists()? {
+                return Err(CliError::usage(
+                    "Choose a new directory for the checkpoint.",
+                ));
+            }
+            let saved = c.checkpoints().restore(&checkpoint, &output).await?;
+            out.line(format!("Restored {checkpoint}. Repeat the original local training command with --resume {} and the same dataset.", output.display()));
+            out.done(&json!({"checkpoint":checkpoint,"directory":output,"sha256":saved.sha256,"requires_dataset":true}))
+        }
         CheckpointsCmd::View { checkpoint, open } => {
             crate::commands::ui::view_checkpoint(ctx, &c, &checkpoint, &open).await
         }

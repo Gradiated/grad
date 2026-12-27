@@ -4702,6 +4702,22 @@ async fn device_reports_are_isolated_monotone_and_never_runnable() {
         )
         .await
         .is_err());
+    let bytes = b"private recovery data".to_vec();
+    let sha = blobs::hash(&bytes);
+    let key = "staging/recovery";
+    s.objects().unwrap().put(key, bytes).await.unwrap();
+    let backup = |owner| s.save_device_checkpoint("a", owner, id, 1, &sha, key);
+    assert!(backup("intruder").await.is_err());
+    let saved = backup("owner").await.unwrap();
+    assert_eq!(backup("owner").await.unwrap()["id"], saved["id"]);
+    let ckpt = saved["id"].as_str().unwrap();
+    assert!(s.device_checkpoint("a", "intruder", ckpt).await.is_err());
+    assert!(s.device_checkpoint("b", "owner", ckpt).await.is_err());
+    assert_eq!(
+        s.device_checkpoint("a", "owner", ckpt).await.unwrap().0["sha256"],
+        sha
+    );
+    assert!(s.promote_checkpoint("a", ckpt, None).await.is_err());
     assert!(!s.request_device_cancel("a", id, "intruder").await.unwrap());
     assert!(s.claim_run("worker").await.unwrap().is_none());
     assert!(s.request_device_cancel("a", id, "owner").await.unwrap());

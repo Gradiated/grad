@@ -161,6 +161,16 @@ def exercise(home, args):
             assert state["status"] == "cancelled"
             return
         assert state["status"] == "completed" and state["current_step"] == plan["estimated_steps"]
+        recovery = cli("runs", "checkpoints", run_id, user="observer")["data"]
+        assert recovery and max(row["step"] for row in recovery) == state["current_step"], recovery
+        chosen = min(recovery, key=lambda row: row["step"])
+        restored = cli("checkpoints", "restore", chosen["id"], "--output", "resume", user="observer")
+        assert restored["sha256"] == chosen["sha256"]
+        prior = home / "observer/resume"
+        assert (prior / "latest").read_text() == str(chosen["step"])
+        assert b"Private flower" not in (prior / "plan.json").read_bytes()
+        assert not list(prior.rglob("*.jsonl"))
+        print("Verified", len(recovery), "checkpoints and second-machine recovery", flush=True)
         for _ in range(90):
             if state.get("artifact_id"):
                 break

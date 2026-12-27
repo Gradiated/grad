@@ -533,6 +533,18 @@ func (c *Client) DownloadArtifact(ctx context.Context, id string, opts ...Reques
 	return c.T.DoStream(ctx, spec, opts...)
 }
 
+// DownloadDeviceCheckpoint calls GET /v1/device-checkpoints/{id}/download.
+//
+// Download your own local recovery state. Verify X-Artifact-Sha256.
+func (c *Client) DownloadDeviceCheckpoint(ctx context.Context, id string, opts ...RequestOption) (*StreamResponse, error) {
+	p0, err := EscapePathParam("id", id)
+	if err != nil {
+		return nil, err
+	}
+	spec := RequestSpec{Method: "GET", Path: "/v1/device-checkpoints/" + p0 + "/download", Accept: "application/octet-stream"}
+	return c.T.DoStream(ctx, spec, opts...)
+}
+
 // FilterDataset calls POST /v1/datasets/{name}/filter.
 //
 // Save a filtered view of a dataset version.
@@ -1956,6 +1968,21 @@ func (c *Client) SampleTrainerSnapshot(ctx context.Context, id string, seq int, 
 	}
 	spec := RequestSpec{Method: "POST", Path: "/v1/trainers/" + p0 + "/snapshots/" + p1 + "/sample", Body: body, Idempotent: true}
 	var out TrainerOp
+	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// SaveDeviceCheckpoint calls POST /v1/device-runs/checkpoint.
+//
+// Back up a complete recovery snapshot from a local run. Requires runs:write and artifacts:write.
+func (c *Client) SaveDeviceCheckpoint(ctx context.Context, body *DeviceCheckpointRequest, opts ...RequestOption) (*Checkpoint, error) {
+	if body == nil {
+		return nil, &GradError{Code: "invalid_request", Message: "SaveDeviceCheckpoint: body is required"}
+	}
+	spec := RequestSpec{Method: "POST", Path: "/v1/device-runs/checkpoint", Body: body}
+	var out Checkpoint
 	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
 		return nil, err
 	}

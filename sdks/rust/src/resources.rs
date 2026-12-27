@@ -1332,7 +1332,7 @@ impl Client {
 
     /// [`Client::upload_file`] for a `purpose` (`dataset_import`, `artifact_import`, or `environment_bundle`).
     async fn upload_file_for(&self, path: &Path, purpose: &str) -> Result<UploadTicket> {
-        self.stage_file(path, purpose, None).await
+        self.stage_file(path, purpose, None, None).await
     }
 
     async fn stage_file(
@@ -1340,6 +1340,7 @@ impl Client {
         path: &Path,
         purpose: &str,
         owner: Option<&str>,
+        expected: Option<&str>,
     ) -> Result<UploadTicket> {
         let meta = std::fs::metadata(path).map_err(|e| Error::io(path, e))?;
         if !meta.is_file() {
@@ -1355,6 +1356,11 @@ impl Client {
         let sha = tokio::task::spawn_blocking(move || sha256_file(&p))
             .await
             .map_err(|e| Error::InvalidInput(format!("hashing failed: {}", e)))??;
+        if expected.is_some_and(|digest| digest != sha) {
+            return Err(Error::InvalidInput(
+                "Checkpoint changed before backup".into(),
+            ));
+        }
         let filename = path
             .file_name()
             .map(|f| f.to_string_lossy().into_owned())
@@ -1662,7 +1668,37 @@ fn finish_run(run: Run) -> Result<Run> {
 }
 
 impl Runs<'_> {
-    /// Stage a completed adapter for validation in its original workspace.
+    /// Save a hashed recovery archive in the run owner’s workspace.
+    pub async fn save_device_checkpoint(
+        &self,
+        id: &str,
+        identity: &str,
+        step: i64,
+        path: &Path,
+        expected: &str,
+    ) -> Result<Checkpoint> {
+        let ticket = self
+            .c
+            .stage_file(path, "artifact_import", Some(identity), Some(expected))
+            .await?;
+        if ticket.upload_id != expected {
+            return Err(Error::InvalidInput(
+                "Checkpoint changed during backup".into(),
+            ));
+        }
+        let input = DeviceCheckpointRequest {
+            run_id: id.to_owned(),
+            execution_identity: identity.to_owned(),
+            upload_id: ticket.upload_id,
+            step,
+        };
+        get(
+            self.c,
+            Req::post("/v1/device-runs/checkpoint").json(body(&input)?),
+        )
+        .await
+    }
+
     pub async fn save_device_model(
         &self,
         id: &str,
@@ -1671,7 +1707,7 @@ impl Runs<'_> {
     ) -> Result<ArtifactImport> {
         let ticket = self
             .c
-            .stage_file(path, "artifact_import", Some(identity))
+            .stage_file(path, "artifact_import", Some(identity), None)
             .await?;
         let req = DeviceModelRequest {
             run_id: id.to_owned(),
@@ -1977,6 +2013,14 @@ pub struct CheckpointUpdate {
 }
 
 impl Checkpoints<'_> {
+    /// Recover a local run into a new directory, verifying the archive before installation.
+    pub async fn restore(&self, id: &str, dest: &Path) -> Result<DownloadedArtifact> {
+        self.c
+            .artifacts()
+            .download_from("device-checkpoints", id, &DownloadOptions::extract(dest))
+            .await
+    }
+
     /// Get an active checkpoint by id.
     pub async fn get(&self, id: &str) -> Result<Checkpoint> {
         check_path_param("checkpoint id", id)?;
@@ -2207,6 +2251,15 @@ impl Artifacts<'_> {
         reference: &str,
         opts: &DownloadOptions,
     ) -> Result<DownloadedArtifact> {
+        self.download_from("artifacts", reference, opts).await
+    }
+
+    async fn download_from(
+        &self,
+        resource: &str,
+        reference: &str,
+        opts: &DownloadOptions,
+    ) -> Result<DownloadedArtifact> {
         check_path_param("artifact reference", reference)?;
         if opts.extract_to.is_none() && opts.archive_to.is_none() {
             return Err(Error::InvalidInput(
@@ -2247,7 +2300,7 @@ impl Artifacts<'_> {
             .unwrap_or_else(|| PathBuf::from("."));
         let mut attempt = 0;
         let (tmp, sha, size) = loop {
-            match self.fetch_bundle(reference, &tmp_parent).await {
+            match self.fetch_bundle(resource, reference, &tmp_parent).await {
                 Ok(x) => break x,
                 Err(e) if e.is_transient() && attempt < self.c.t().max_retries => {
                     tokio::time::sleep(util::backoff(
@@ -2295,10 +2348,15 @@ impl Artifacts<'_> {
         Ok(out)
     }
 
-    async fn fetch_bundle(&self, reference: &str, dir: &Path) -> Result<(TempFile, String, u64)> {
+    async fn fetch_bundle(
+        &self,
+        resource: &str,
+        reference: &str,
+        dir: &Path,
+    ) -> Result<(TempFile, String, u64)> {
         use sha2::{Digest, Sha256};
         use std::io::Write;
-        let mut req = Req::get(format!("/v1/artifacts/{}/download", seg(reference)));
+        let mut req = Req::get(format!("/v1/{resource}/{}/download", seg(reference)));
         req.accept = Some("application/octet-stream");
         req.deadline = Deadline::Streaming;
         let mut resp = self.c.t().send(&req).await?;

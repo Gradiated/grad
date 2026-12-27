@@ -711,6 +711,16 @@ DeploymentPlaygroundCredential = TypedDict(
     },
 )
 
+DeviceCheckpointRequest = TypedDict(
+    "DeviceCheckpointRequest",
+    {
+        "execution_identity": "str",
+        "step": "int",
+        "run_id": "str",
+        "upload_id": "str",
+    },
+)
+
 DeviceMetric = TypedDict(
     "DeviceMetric",
     {
@@ -3493,6 +3503,7 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "DeployedModelVersion": frozenset({"id", "name"}),
     "DeploymentIdentity": frozenset({"organization_id", "organization_name", "organization_slug", "role", "user_id", "workspace_id", "workspace_name"}),
     "DeploymentPlaygroundCredential": frozenset({"expires_at", "secret"}),
+    "DeviceCheckpointRequest": frozenset({"execution_identity", "run_id", "step", "upload_id"}),
     "DeviceMetric": frozenset({"eval_loss", "loss", "lr", "step", "tokens", "tokens_per_sec"}),
     "DeviceModelRequest": frozenset({"execution_identity", "run_id", "upload_id"}),
     "DeviceRunAck": frozenset({"cancel_requested", "offset", "project_id"}),
@@ -3758,6 +3769,7 @@ OPERATIONS: dict[str, tuple[str, str]] = {
     "delete_source": ("DELETE", "/v1/sources/{id}"),
     "delete_trainer_session": ("DELETE", "/v1/trainers/{id}/sessions/{session_id}"),
     "download_artifact": ("GET", "/v1/artifacts/{id}/download"),
+    "download_device_checkpoint": ("GET", "/v1/device-checkpoints/{id}/download"),
     "filter_dataset": ("POST", "/v1/datasets/{name}/filter"),
     "get_api_key": ("GET", "/v1/keys/{id}"),
     "get_artifact": ("GET", "/v1/artifacts/{id}"),
@@ -3825,6 +3837,7 @@ OPERATIONS: dict[str, tuple[str, str]] = {
     "revoke_api_key": ("DELETE", "/v1/keys/{id}"),
     "revoke_worker": ("DELETE", "/v1/workers/{id}"),
     "sample_trainer_snapshot": ("POST", "/v1/trainers/{id}/snapshots/{seq}/sample"),
+    "save_device_checkpoint": ("POST", "/v1/device-runs/checkpoint"),
     "save_device_model": ("POST", "/v1/device-runs/model"),
     "score_dataset": ("POST", "/v1/datasets/{name}/score"),
     "stage_training_input": ("POST", "/v1/training-inputs"),
@@ -3991,6 +4004,10 @@ class GeneratedApiClient:
     def download_artifact(self, id: str, *, timeout: float | None = None) -> Response:
         """Download an artifact bundle (.grad.tar.gz); verify X-Artifact-Sha256 (streams `application/octet-stream`; read or close the response)."""
         return self._t.stream("GET", f"/v1/artifacts/{quote_path_param(id, 'id')}/download", accept="application/octet-stream", timeout=timeout)
+
+    def download_device_checkpoint(self, id: str, *, timeout: float | None = None) -> Response:
+        """Download your own local recovery state. Verify X-Artifact-Sha256. (streams `application/octet-stream`; read or close the response)."""
+        return self._t.stream("GET", f"/v1/device-checkpoints/{quote_path_param(id, 'id')}/download", accept="application/octet-stream", timeout=timeout)
 
     def filter_dataset(self, name: str, body: FilterDatasetRequest | Mapping[str, Any], *, idempotency_key: str | None = None, timeout: float | None = None) -> Dataset:
         """Save a filtered view of a dataset version."""
@@ -4264,6 +4281,10 @@ class GeneratedApiClient:
     def sample_trainer_snapshot(self, id: str, seq: str, body: SnapshotSampleRequest | Mapping[str, Any], *, idempotency_key: str | None = None, timeout: float | None = None) -> TrainerOp:
         """Sample from a snapshot on the sample lane (no seq; runs between train ops)."""
         return cast("TrainerOp", self._t.request("POST", f"/v1/trainers/{quote_path_param(id, 'id')}/snapshots/{quote_path_param(seq, 'seq')}/sample", json_body=body, headers={"Idempotency-Key": idempotency_key or new_idempotency_key()}, timeout=timeout))
+
+    def save_device_checkpoint(self, body: DeviceCheckpointRequest | Mapping[str, Any], *, timeout: float | None = None) -> Checkpoint:
+        """Back up a complete recovery snapshot from a local run. Requires runs:write and artifacts:write.."""
+        return cast("Checkpoint", self._t.request("POST", "/v1/device-runs/checkpoint", json_body=body, timeout=timeout))
 
     def save_device_model(self, body: DeviceModelRequest | Mapping[str, Any], *, timeout: float | None = None) -> ArtifactImport:
         """Validate and save the completed local LoRA through the workspace artifact importer. Requires runs:write and artifacts:write.."""

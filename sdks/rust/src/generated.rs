@@ -1016,6 +1016,16 @@ string_enum! {
     }
 }
 
+/// Generated from the OpenAPI schema `DeviceCheckpointRequest`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DeviceCheckpointRequest {
+    pub execution_identity: String,
+    pub step: i64,
+    pub run_id: String,
+    pub upload_id: String,
+}
+
 /// Generated from the OpenAPI schema `DeviceMetric`.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]

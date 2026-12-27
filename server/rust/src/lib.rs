@@ -246,6 +246,8 @@ fn router(
         .route("/workers/{id}/runs", post(registered::submit))
         .route("/training-inputs", post(datasets::training_input))
         .route("/device-runs/model", post(device::save_model))
+        .route("/device-runs/checkpoint", post(device::backup))
+        .route("/device-checkpoints/{id}/download", get(device::restore))
         .route("/runs", get(runs::list).post(runs::create))
         .merge(projects::routes(state.store.clone()))
         .route("/runs/counts", get(runs::counts))

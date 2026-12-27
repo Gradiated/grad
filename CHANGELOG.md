@@ -7,6 +7,7 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
+- Back up signed-in local SFT checkpoints and restore them on another machine with `grad checkpoints restore`.
 - Register a private training machine with `grad worker start --name lab` and select it with `grad train --compute lab`. Private jobs use outbound connections and never fall back to managed hardware.
 
 - Follow and cancel signed-in local text SFT runs from another machine. Training examples stay on the original device.

@@ -42,6 +42,7 @@ import type {
   DeployedModelVersion,
   DeploymentIdentity,
   DeploymentPlaygroundCredential,
+  DeviceCheckpointRequest,
   DeviceModelRequest,
   DeviceRunAck,
   DeviceRunReport,
@@ -155,6 +156,7 @@ export const CODEC: CodecTable = {
   "DeployedModel": { o: [["productionVersionId", "production_version_id", 0]] },
   "DeploymentIdentity": { o: [["userId", "user_id", 0], ["workspaceId", "workspace_id", 0], ["workspaceName", "workspace_name", 0], ["organizationId", "organization_id", 0], ["organizationName", "organization_name", 0], ["organizationSlug", "organization_slug", 0]] },
   "DeploymentPlaygroundCredential": { o: [["expiresAt", "expires_at", 0]] },
+  "DeviceCheckpointRequest": { o: [["executionIdentity", "execution_identity", 0], ["runId", "run_id", 0], ["uploadId", "upload_id", 0]] },
   "DeviceMetric": { o: [["evalLoss", "eval_loss", 0], ["tokensPerSec", "tokens_per_sec", 0]] },
   "DeviceModelRequest": { o: [["executionIdentity", "execution_identity", 0], ["runId", "run_id", 0], ["uploadId", "upload_id", 0]] },
   "DeviceRunAck": { o: [["cancelRequested", "cancel_requested", 0], ["projectId", "project_id", 0]] },
@@ -979,6 +981,15 @@ export class ApiClient {
   }
 
   /**
+   * Download your own local recovery state. Verify X-Artifact-Sha256.
+   *
+   * `GET /v1/device-checkpoints/{id}/download`
+   */
+  downloadDeviceCheckpoint(id: string, options?: StreamOptions): Promise<RawResponse> {
+    return this.transport.raw({ method: "GET", path: `/v1/device-checkpoints/${encodePathParam(id, "id")}/download`, accept: "application/octet-stream" }, options);
+  }
+
+  /**
    * Save a filtered view of a dataset version
    *
    * `POST /v1/datasets/{name}/filter`
@@ -1652,6 +1663,16 @@ export class ApiClient {
   async sampleTrainerSnapshot(id: string, seq: number | string, body: SnapshotSampleRequest, options?: RequestOptions): Promise<TrainerOp> {
     const data = await this.transport.json({ method: "POST", path: `/v1/trainers/${encodePathParam(id, "id")}/snapshots/${encodePathParam(seq, "seq")}/sample`, json: convertKeys(CODEC, "SnapshotSampleRequest", body, "encode"), idempotent: true }, options);
     return convertKeys(CODEC, "TrainerOp", data, "decode") as TrainerOp;
+  }
+
+  /**
+   * Back up a complete recovery snapshot from a local run. Requires runs:write and artifacts:write.
+   *
+   * `POST /v1/device-runs/checkpoint`
+   */
+  async saveDeviceCheckpoint(body: DeviceCheckpointRequest, options?: RequestOptions): Promise<Checkpoint> {
+    const data = await this.transport.json({ method: "POST", path: `/v1/device-runs/checkpoint`, json: convertKeys(CODEC, "DeviceCheckpointRequest", body, "encode") }, options);
+    return convertKeys(CODEC, "Checkpoint", data, "decode") as Checkpoint;
   }
 
   /**

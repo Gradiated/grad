@@ -1614,6 +1614,7 @@ pub fn extract_command_meta(cmd: &Command, global: &Global) -> CommandMeta {
         },
         Command::Checkpoints { action } => CommandMeta {
             command: match action {
+                CheckpointsCmd::Restore { .. } => "checkpoints restore",
                 CheckpointsCmd::Get { .. } => "checkpoints get",
                 CheckpointsCmd::View { .. } => "checkpoints view",
                 CheckpointsCmd::Update { .. } => "checkpoints update",

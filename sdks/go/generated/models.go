@@ -1561,6 +1561,14 @@ func (m *DeploymentPlaygroundCredential) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+// DeviceCheckpointRequest is generated from the OpenAPI schema.
+type DeviceCheckpointRequest struct {
+	ExecutionIdentity string `json:"execution_identity"`
+	Step              int    `json:"step"`
+	RunID             string `json:"run_id"`
+	UploadID          string `json:"upload_id"`
+}
+
 // DeviceMetric is generated from the OpenAPI schema.
 type DeviceMetric struct {
 	Step         int      `json:"step"`

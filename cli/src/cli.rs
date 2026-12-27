@@ -2145,6 +2145,14 @@ pub struct RunExamplesArgs {
 
 #[derive(Subcommand, Debug)]
 pub enum CheckpointsCmd {
+    /// Restore your local training state for use with grad train --local --resume
+    Restore {
+        /// Checkpoint id from grad runs checkpoints RUN
+        checkpoint: String,
+        /// New directory for resume state (the original input file is required separately)
+        #[arg(long)]
+        output: std::path::PathBuf,
+    },
     /// Get an active checkpoint by id
     #[command(aliases = ["show", "inspect"])]
     Get {

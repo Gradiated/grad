@@ -144,7 +144,7 @@ test("Idempotency-Key is transport policy and page-size maxima become constants"
   assert.ok(real.ir.operations.filter((o) => o.idempotent).every((o) => o.method === "POST" && !o.internal));
   const unkeyed = real.ir.operations.filter((o) => o.method === "POST" && !o.internal && !o.idempotent);
   // Device reports key retries by execution and cursor. Only one result can be saved per execution.
-  assert.deepEqual(unkeyed.map((o) => o.id), ["createProject", "registerWorker", "reportDeviceRun", "saveDeviceModel", "stageTrainingInput"]);
+  assert.deepEqual(unkeyed.map((o) => o.id), ["createProject", "registerWorker", "reportDeviceRun", "saveDeviceCheckpoint", "saveDeviceModel", "stageTrainingInput"]);
 });
 
 test("naming helpers sanitize any parameter name", () => {

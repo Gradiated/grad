@@ -741,6 +741,13 @@ export interface DeploymentPlaygroundCredential {
   [key: string]: unknown;
 }
 
+export interface DeviceCheckpointRequest {
+  executionIdentity: string;
+  step: number;
+  runId: string;
+  uploadId: string;
+}
+
 export interface DeviceMetric {
   step: number;
   tokens: number;

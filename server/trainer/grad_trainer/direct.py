@@ -120,6 +120,8 @@ def _train(args: dict, device: Device, stdout, locks: contextlib.ExitStack) -> d
             raise ValueError("Invalid local execution ID")
         directory = Path(".grad/runs") / run_id
         local = LocalRun.create(directory, resolved, Path(args["records_path"]), args.get("resume"))
+        if args.get("checkpoint_outbox"):
+            local.backup = Path(args["checkpoint_outbox"])
         locks.enter_context(run_lock(directory))
         if budget := resolved.get("local_plan", {}).get("micro_batch_tokens"):
             config = {**config, "micro_batch_tokens": budget}
