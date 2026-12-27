@@ -194,6 +194,20 @@ def exercise(home, args):
         assert b"Private flower" not in (prior / "plan.json").read_bytes()
         assert not list(prior.rglob("*.jsonl"))
         print("Verified", len(recovery), "checkpoints and second-machine recovery", flush=True)
+        if args.drop:
+            # A fresh signed-out profile must be able to continue using
+            # only the restored state and the original local input.
+            import shutil
+            resume_home = home / "recovery"
+            resume_home.mkdir()
+            shutil.copyfile(device / "flowers.jsonl", resume_home / "flowers.jsonl")
+            resumed = cli(*train, "--resume", str(prior), user="recovery")
+            assert resumed["sha256"] and not resumed.get("sharing")
+            runs = list((resume_home / ".grad/runs").glob("run_*"))
+            assert len(runs) == 1
+            first = (runs[0] / "metrics.jsonl").read_text().splitlines()[0]
+            assert json.loads(first)["step"] == chosen["step"] + 1
+            print("Verified resumed optimizer step", json.loads(first)["step"], flush=True)
         for _ in range(90):
             if state.get("artifact_id"):
                 break

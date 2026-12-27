@@ -1898,8 +1898,8 @@ pub enum RunsCmd {
     /// Preview a completed standalone text SFT run or import it into the signed-in workspace
     Import {
         /// Original .grad/runs/run_… directory
-        /// Workspace project to receive the imported run
         directory: std::path::PathBuf,
+        /// Workspace project to receive the imported run
         #[arg(long)]
         project: Option<String>,
         /// Submit settings, numeric metrics, input fingerprint and model after preview
