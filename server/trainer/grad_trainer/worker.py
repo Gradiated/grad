@@ -1198,6 +1198,19 @@ class TrainerWorker:
         finally:
             self._stop_prewarm()
 
+    def _poll(self) -> dict[str, Any] | None:
+        # A registered worker shares the local runtime's admission lock.
+        # Reserve before claiming so a busy device leaves the job queued.
+        reservation = os.environ.get("GRAD_COMPUTE_LOCK")
+        if not reservation:
+            return self.run_once()
+        with open(reservation, "ab") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return None
+            return self.run_once()
+
     def _serve(self) -> int:
         if self.termination_notice == "aws":
             threading.Thread(target=self._watch_aws_notice, name="termination-notice", daemon=True).start()
@@ -1209,7 +1222,7 @@ class TrainerWorker:
                 _log("Drained private machine.")
                 return 0
             try:
-                result = self.run_once()
+                result = self._poll()
             except WorkerAuthError as exc:
                 _log(
                     f"the server rejected the worker token (HTTP {exc.status}: {exc.detail}). "

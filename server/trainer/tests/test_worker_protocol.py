@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import fcntl
 from datetime import timedelta
 import io
 import json
@@ -192,6 +193,17 @@ class WorkerProtocolTests(unittest.TestCase):
             client=client,
             **kwargs,
         )
+
+    def test_busy_machine_leaves_assignment_unclaimed(self) -> None:
+        srv = self.server(jobs=[train_job()])
+        worker = self.worker(srv, StubRunner())
+        path = str(Path(self.tmp.name) / "performance.lock")
+        with mock.patch.dict(os.environ, GRAD_COMPUTE_LOCK=path):
+            with open(path, "ab") as held:
+                fcntl.flock(held, fcntl.LOCK_SH)
+                with mock.patch.object(worker, "claim", side_effect=AssertionError):
+                    self.assertIsNone(worker._poll())
+            self.assertEqual(worker._poll()["status"], "completed")
 
     def test_happy_path_train(self) -> None:
         srv = self.server(jobs=[train_job()])

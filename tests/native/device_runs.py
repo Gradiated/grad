@@ -181,9 +181,14 @@ def exercise(home, args):
         artifact = cli("artifacts", "get", version, user="observer")
         assert artifact["run_id"] == run_id and artifact["format"] == "peft_lora"
         seed(home / "observer", args.cache)
+        models = cli("models", "list", user="observer")
+        saved = next(m for m in models if m["id"] == version)
+        assert saved["sha256"] == artifact["sha256"] and not saved["cached_locally"]
+        assert cli("models", "get", version, user="observer")["run_id"] == run_id
         response = cli("infer", version, "Private flower 6", "--local", "--temperature", "0",
                        "--quantization", "q4", "--max-tokens", "16", user="observer")
         assert response["text"].strip()
+        assert next(m for m in cli("models", "list", user="observer") if m["id"] == version)["cached_locally"]
         assert cli("ps", user="observer")[0]["version"] == "flowers@" + artifact["sha256"]
         print("Verified", run_id, version, artifact["size_bytes"], "bytes")
     finally:

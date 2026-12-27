@@ -234,6 +234,7 @@ async fn start(
         }
     }
     cmd.envs(settings)
+        .env("GRAD_COMPUTE_LOCK", crate::native::reservation_path()?)
         .env("GRAD_DRAIN_PATH", dir.join("drain"))
         .env("GRAD_WORKER_ID", &w.id)
         .env("GRAD_WORKER_KINDS", "train")

@@ -156,8 +156,8 @@ fn format_calibrated_lrs(lrs: &BTreeMap<String, f64>) -> String {
 pub async fn list_models(ctx: &Ctx, recipe: Option<String>) -> CliResult {
     let c = ctx.client().await?;
     let mut models = c.models().list().await?;
-    if let Some(r) = recipe {
-        let kind = recipes::parse_kind(&r).ok_or_else(|| {
+    if let Some(r) = recipe.as_deref() {
+        let kind = recipes::parse_kind(r).ok_or_else(|| {
             CliError::usage(format!(
                 "unknown recipe '{}'; expected one of {}",
                 r,
@@ -196,6 +196,11 @@ pub async fn list_models(ctx: &Ctx, recipe: Option<String>) -> CliResult {
             })
             .collect(),
     );
+    if recipe.is_none() {
+        let mut rows = models.iter().map(|m| serde_json::json!(m)).collect();
+        super::inference::catalog::saved(ctx, &c, &mut rows).await?;
+        return ctx.out.done(&rows);
+    }
     ctx.out.done(&models)
 }
 

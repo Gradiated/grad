@@ -17,6 +17,15 @@ fn reference(raw: &str) -> CliResult<String> {
     Ok(format!("{name}@{version}"))
 }
 
+pub(super) async fn show(ctx: &Ctx, client: &Client, raw: &str) -> CliResult<Artifact> {
+    let artifact = lookup(client, raw).await?;
+    ctx.out.line(format!(
+        "{}  {}  {}  {} bytes",
+        artifact.id, artifact.format, artifact.base_model, artifact.size_bytes
+    ));
+    Ok(artifact)
+}
+
 pub(super) async fn lookup(client: &Client, raw: &str) -> CliResult<Artifact> {
     let requested = reference(raw)?;
     let artifact = client.artifacts().get(&requested).await?;

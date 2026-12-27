@@ -2,6 +2,7 @@
 pub mod assets;
 pub mod bundle;
 mod calibration;
+pub use calibration::reservation_path;
 #[cfg(unix)]
 pub use calibration::{exclusive as calibration_lease, optimize, reserve_worker as training_lease};
 mod engine;

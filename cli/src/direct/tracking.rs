@@ -66,6 +66,10 @@ pub(crate) fn bind_login(ctx: &Ctx, profile: &mut Profile, who: Option<WhoamiRes
     profile.extra.insert(OWNER.into(), json!(owner));
 }
 
+pub(crate) fn workspace(client: &Client) -> Option<String> {
+    owner(client).map(|o| o.workspace)
+}
+
 fn owner(client: &Client) -> Option<Owner> {
     let r = client.resolved_config();
     if matches!(r.api_key_source, Source::Environment) {
