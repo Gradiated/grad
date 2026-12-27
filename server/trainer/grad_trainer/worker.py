@@ -35,8 +35,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections import deque
-from concurrent.futures import Future, ThreadPoolExecutor
-from concurrent.futures import TimeoutError as FutureTimeout
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -775,7 +774,10 @@ class TrainerWorker:
             payload["error"] = logs.redact_secrets(error)[:4000]
         self.telemetry.set_phase("completing")
         try:
-            self._settle_progress(state, quiet=True, timeout=_HAND_BACK_SETTLE_S)
+            # A reclaim already cut the wait short to save the checkpoint.
+            # Do not spend the remaining grace waiting on that same POST.
+            if not self._shutdown.is_set():
+                self._settle_progress(state, quiet=True, timeout=_HAND_BACK_SETTLE_S)
             return self._post(state, "complete", payload, attempts=self.complete_attempts, force=True)
         except LeaseLost:
             return {"job_id": state.job_id, "status": "lease_lost"}
@@ -1001,6 +1003,10 @@ class TrainerWorker:
             state.max_tokens = max(state.max_tokens, int(tokens))
         self.telemetry.observe_step(tokens if isinstance(tokens, (int, float)) else None)
         self._settle_progress(state)
+        if state.progress is not None:
+            # Reclaim interrupted the previous step's report. Do not queue more
+            # work behind it. The hand-back carries this step's token count.
+            return True
 
         def send() -> dict[str, Any]:
             trackers.log(point)
@@ -1059,14 +1065,21 @@ class TrainerWorker:
     def _settle_progress(self, state: _JobState, *, quiet: bool = False, timeout: float | None = None) -> None:
         """Waits for the step report in flight (at most ``timeout`` seconds) and applies its
         answer. ``quiet``: only wait (the job is ending; its /complete gets the final word)."""
-        pending, state.progress = state.progress, None
+        pending = state.progress
         if pending is None:
             return
-        try:
-            resp = pending.result(timeout=timeout)
-        except FutureTimeout:
+        # A live POST can outlast the entire checkpoint grace period. Keep
+        # its normal network timeout, but let reclaim interrupt the wait.
+        if timeout is None:
+            while not pending.done() and not wait([pending], timeout=0.1).done:
+                if state.reclaim_deadline is not None or state.handed_back:
+                    return
+        elif not wait([pending], timeout=timeout).done:
             _log(f"progress report still in flight after {timeout:.0f}s; not waiting for it", "warn")
             return
+        state.progress = None
+        try:
+            resp = pending.result()
         except (LeaseLost, WorkerAuthError):
             if quiet:
                 return
@@ -1457,7 +1470,7 @@ class TrainerWorker:
         if setup_progress is not None:
             setup_progress.stop()
         self.telemetry.set_phase("completing")
-        if state.pending_metrics and not state.stop.is_set():
+        if state.progress is None and state.pending_metrics and not state.stop.is_set():
             self._flush_progress(state, finishing=True)
             if state.pending_metrics:
                 _log(f"finishing without {len(state.pending_metrics)} undelivered progress reports", "warn")
@@ -1532,8 +1545,13 @@ class TrainerWorker:
         try:
             return self._train(job, run, state, job_dir, records, resume, base, runner, trackers)
         finally:
-            self._settle_progress(state, quiet=True)  # its trackers.log goes before finish
-            trackers.finish(state.final_status)
+            self._settle_progress(state, quiet=True)
+            # Even on reclaim, never finish a tracker concurrently with log().
+            pending = state.progress
+            if pending is None:
+                trackers.finish(state.final_status)
+            else:
+                pending.add_done_callback(lambda _: trackers.finish(state.final_status))
 
     def _train(
         self,

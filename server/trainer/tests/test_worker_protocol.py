@@ -582,6 +582,35 @@ class WorkerProtocolTests(unittest.TestCase):
         self.assertNotIn("spot", json.dumps(events).lower())
         self.assertNotIn("preempt", json.dumps(events).lower())
 
+    def test_reclaim_saves_and_hands_back_before_a_stalled_progress_reply(self) -> None:
+        # Step one waits inline. Step two reports while step three trains.
+        for blocked, saved in ((1, 1), (2, 3)):
+            with self.subTest(blocked=blocked):
+                release = threading.Event()
+
+                def progress(n):
+                    if n == blocked:
+                        release.wait(10)
+                    return {}
+
+                srv = self.server(jobs=[train_job()], progress_reply=progress)
+                worker = self.worker(srv, StubRunner(steps=20, checkpoint_at=None, step_sleep=0.01))
+                thread, out = self._run_until_progress(worker, srv, blocked)
+                try:
+                    worker.request_shutdown(grace_s=2)
+                    thread.join(3)
+                    self.assertFalse(thread.is_alive())
+                    self.assertEqual(out["result"]["status"], "abandoned")
+                    checkpoint, = srv.bodies("checkpoints")
+                    self.assertEqual(checkpoint["step"], saved)
+                    self.assertEqual(checkpoint_reason(checkpoint["metadata"]), "emergency")
+                    complete, = srv.bodies("complete")
+                    self.assertEqual(complete["tokens_processed"], 100 * saved)
+                    self.assertEqual(complete["reason"], "compute_reclaimed")
+                finally:
+                    release.set()
+                    thread.join(5)
+
     def test_a_periodic_checkpoint_handed_over_after_a_reclaim_stays_periodic(self) -> None:
         # With and without the runner saying which save is which.
         for send_reason in (True, False):
