@@ -1,7 +1,7 @@
 """Real CPU SFT -> workspace -> second CLI. Use a disposable empty Postgres database.
 
 Set GRAD_TEST_DATABASE_URL, GRAD_MODEL_PATHS and build grad-cli + grad-server.
-Run python3 tests/native/device_runs.py [--drop | --cancel | --registered] [--cache target/inference-assets].
+Run python3 tests/native/device_runs.py [--drop | --cancel | --registered | --historical] [--cache target/inference-assets].
 """
 
 import argparse
@@ -71,7 +71,8 @@ def exercise(home, args):
     process = start()
     training = None
     try:
-        for user in ("laptop", "observer"):
+        (home / "laptop").mkdir()
+        for user in (("observer",) if args.historical else ("laptop", "observer")):
             cli("login", "--base-url", url, "--api-key-stdin", user=user)
         device = home / "laptop"
         with (device / "flowers.jsonl").open("w") as out:
@@ -82,6 +83,28 @@ def exercise(home, args):
                 ]}), file=out)
         train = ("train", "--compute", "local", "--name", "flowers", "--recipe", "sft",
                  "--batch-size", "4", "--epochs", "1", "--model", MODEL, "--dataset", "flowers.jsonl")
+        if args.historical:
+            cli(*train)
+            original, = (device / ".grad/runs").glob("run_*")
+            cli("login", "--base-url", url, "--api-key-stdin")
+            assert not cli("runs", "list", user="observer")["data"]
+            command = ("runs", "import", str(original))
+            preview = cli(*command)
+            assert not preview["submitted"] and not preview["dataset"]
+            assert "Private flower" not in json.dumps(preview)
+            assert not cli("runs", "list", user="observer")["data"]
+            sent = cli(*command, "--yes")
+            assert sent["run_id"] == preview["run_id"] and sent["model_import_id"]
+            assert cli(*command, "--yes")["run_id"] == sent["run_id"]
+            for _ in range(90):
+                run = cli("runs", "get", sent["run_id"], user="observer")
+                if run.get("artifact_id"):
+                    break
+                time.sleep(1)
+            assert run["artifact_id"] and run["status"] == "completed"
+            assert len(cli("runs", "list", user="observer")["data"]) == 1
+            print("Verified explicit import, preview and replay", run["artifact_id"])
+            return
         if args.registered:
             name = "lab-gpu"
             train = (*train[:2], name, *train[3:])
@@ -208,6 +231,7 @@ if __name__ == "__main__":
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--drop", action="store_true")
     mode.add_argument("--cancel", action="store_true")
+    mode.add_argument("--historical", action="store_true")
     mode.add_argument("--registered", action="store_true")
     options = parser.parse_args()
     options.bin = options.bin.resolve()

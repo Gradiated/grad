@@ -346,6 +346,8 @@ grad worker list
 
 Choosing a registered machine authorizes saving the input file to the workspace. Check the destination and file size with `--plan`. A worker needs outbound HTTPS access to the API, signed storage URLs, and the sources of any uncached dependencies and base weights. No inbound port or connection between the two machines is required. Loopback HTTP is supported for development. The worker polls with a separate revocable training credential. Run it under a dedicated OS account on a machine you trust with the training data.
 
+A private worker reserves this user's local runtime before claiming work. A conflicting Grad training, calibration or inference session keeps the assignment queued. Other users, containers and applications can still use the same GPU. Dedicate the GPU to your worker where possible.
+
 Run `grad worker drain lab-gpu` on the worker machine to stop after the current job. Restart with the original start command. Run `grad worker revoke lab-gpu` from either machine to invalidate its credential and cancel unfinished jobs. Revocation cannot erase downloaded data on that machine. Signing out of the submitting CLI leaves the worker registered.
 
 The worker accepts catalog SFT without external integrations or a managed spending cap. The workspace validates the uploaded adapter before attaching its version to the run. Use the resulting version with `grad chat` or `grad serve`. Serving always runs on the machine invoking it.
@@ -355,6 +357,10 @@ The worker accepts catalog SFT without external integrations or a managed spendi
 Use `--compute local` or `--compute cloud` with `grad train`, `grad runs create`, `grad chat`, `grad infer` or `grad launch`. The shorter `--local` and `--cloud` flags still work. Choose one selector. `--device` chooses hardware on this machine. A standalone installation can train directly from a file. Named datasets use the workspace queue.
 
 After a verified `grad login` to a server supporting device reports, new local text SFT runs share settings, an input fingerprint, status and numeric metrics with that workspace. With artifact write access, Grad also saves the completed LoRA for workspace members. The training file stays here. Check `grad train --compute local --plan --json` for the destination in `data.sharing`. Existing profiles need a fresh login to activate sharing. Old runs stay on disk.
+
+To add a completed standalone text SFT adapter to a workspace, run `grad runs import .grad/runs/RUN_ID` in the training directory. This previews the workspace, settings and model size. Repeat with `--yes` to send the model, settings, input fingerprint and numeric metrics. Training examples and old optimizer checkpoints stay on this machine. A retry uses the same workspace run ID. Use `grad runs sync` for interrupted uploads from signed-in training.
+
+After signing in, `grad models list` includes saved workspace versions alongside the base catalog. A cached version is available on this machine. Use `grad models get NAME@VERSION` to inspect it or `grad models list --local` for this machine's library.
 
 Use `grad runs watch RUN_ID` on a second machine signed into the same workspace. The owner can request cancellation with `grad runs cancel RUN_ID`. If disconnected, training continues locally and cancellation stays pending. Grad retries progress on reconnect during training or when you run `grad runs list` on the training machine. Run `grad runs sync` on the training machine to wait for pending transfers. Keep the original `.grad/runs` folder until delivery completes. The workspace validates the uploaded model before assigning its version. Check `grad runs get RUN_ID` for the resulting `artifact_id`. Signing into a different workspace never redirects a pending report.
 

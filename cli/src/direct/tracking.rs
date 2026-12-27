@@ -1,11 +1,13 @@
 //! A delivery cursor over the direct trainer's existing append-only journal.
 //! The trainer never handles workspace credentials or waits on HTTP.
 mod checkpoints;
+mod import;
 use super::{invoke, json, CliError, CliResult, Ctx, Runtime, Value};
 use grad_sdk::{
     config::{self, ConfigFile, Profile, Source},
     Client, DeviceMetric, DeviceRunReport, DeviceRunReportStatus as Status, WhoamiResponse,
 };
+pub(crate) use import::historical;
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File},

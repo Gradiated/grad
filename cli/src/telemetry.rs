@@ -1359,6 +1359,11 @@ pub fn extract_command_meta(cmd: &Command, global: &Global) -> CommandMeta {
                 has_trainfile: Some(a.spec.file.is_some()),
                 ..Default::default()
             },
+            RunsCmd::Import { .. } => CommandMeta {
+                command: "runs import",
+                command_group: "train",
+                ..Default::default()
+            },
             RunsCmd::Sync => CommandMeta {
                 command: "runs sync",
                 command_group: "train",

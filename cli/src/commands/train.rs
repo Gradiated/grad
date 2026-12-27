@@ -2167,6 +2167,11 @@ pub async fn runs(ctx: &Ctx, action: RunsCmd) -> CliResult {
     let out = &ctx.out;
     match action {
         RunsCmd::Plan(_) | RunsCmd::Create(_) => unreachable!(),
+        RunsCmd::Import {
+            directory,
+            project,
+            yes,
+        } => crate::direct::tracking::historical(ctx, &c, &directory, project, yes).await,
         RunsCmd::Sync => {
             let results = crate::direct::tracking::sync(&c, true).await?;
             let count = results.len();
