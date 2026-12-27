@@ -74,7 +74,8 @@ pub(crate) async fn historical(
         .open(dir.join("delivery.lock"))?;
     lock.try_lock()
         .map_err(|_| CliError::usage("This run is already syncing."))?;
-    let mut job = if dir.join("state.json").try_exists()? {
+    let pending = dir.join("state.json").try_exists()?;
+    let mut job = if pending {
         let mut saved: Delivery =
             serde_json::from_slice(&fs::read(dir.join("state.json"))?).map_err(io::Error::other)?;
         // A fresh device may have guessed the wrong project for a
@@ -151,7 +152,11 @@ pub(crate) async fn historical(
             backed_up_step: None,
         }
     };
-    job.save(&dir)?;
+    // A lost ACK can leave a committed project at offset zero. Keep the
+    // last journal intact until flush gets an ACK for the new selection.
+    if !pending {
+        job.save(&dir)?;
+    }
     job.flush(client, &dir, true).await?;
     result["submitted"] = json!(true);
     result["model_import_id"] = json!(job.validation);

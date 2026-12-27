@@ -122,6 +122,7 @@ fn grad(home: &Home, args: &[&str], extra_env: &[(&str, &str)]) -> Out {
         .current_dir(&home.dir)
         .env("HOME", &home.dir)
         .env("XDG_CONFIG_HOME", home.dir.join("xdg"))
+        .env_remove("XDG_DATA_HOME")
         .env("GRAD_TELEMETRY_DISABLED", "1")
         .env_remove("GRADIATED_API_KEY")
         .env_remove("GRADIATED_BASE_URL")
@@ -653,6 +654,7 @@ fn grad_pty(
         .current_dir(&home.dir)
         .env("HOME", &home.dir)
         .env("XDG_CONFIG_HOME", home.dir.join("xdg"))
+        .env_remove("XDG_DATA_HOME")
         .env("GRAD_TELEMETRY_DISABLED", "1")
         .env("TERM", "xterm-256color")
         .env_remove("GRADIATED_API_KEY")
@@ -1614,23 +1616,33 @@ print('{}')
         1
     );
     let import = ["runs", "import", &prior, "--yes"];
-    assert_ne!(
-        grad(
-            &home,
-            &[
-                "runs",
-                "import",
-                &prior,
-                "--yes",
-                "--project",
-                "nonexistent"
-            ],
-            &[]
-        )
-        .code,
-        0
-    );
+    let wrong = [
+        "runs",
+        "import",
+        &prior,
+        "--yes",
+        "--project",
+        "nonexistent",
+    ];
+    assert_ne!(grad(&home, &wrong, &[]).code, 0);
+    let journal = home
+        .dir
+        .join(".local/share/gradiated/local/device-reports")
+        .join(preview["run_id"].as_str().unwrap());
+    let state = journal.join("state.json");
+    let mut pending: Value = serde_json::from_slice(&fs::read(&state).unwrap()).unwrap();
     let sent = run(&home, &import);
+
+    // Recreate a lost first ACK. A conflicting retry must leave the
+    // original delivery intact for a subsequent project-free sync.
+    pending["report"]["project"] = Value::Null;
+    fs::create_dir_all(&journal).unwrap();
+    fs::set_permissions(&journal, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::File::create(journal.join("delivery.lock")).unwrap();
+    fs::write(&state, pending.to_string()).unwrap();
+    let rejected = grad(&home, &wrong, &[]);
+    assert_eq!(rejected.code, 5, "{}", rejected.stderr);
+    assert_eq!(run(&home, &["runs", "sync"])["delivered"], 1);
     assert_eq!(sent["run_id"], preview["run_id"]);
     assert!(sent["model_import_id"].is_string());
     assert_eq!(

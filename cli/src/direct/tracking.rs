@@ -204,7 +204,10 @@ impl Delivery {
             if delta < count as i64 || (count < 128 && delta != count as i64) {
                 return Err(CliError::usage("Unexpected workspace metric cursor."));
             }
-            if self.position != position {
+            // The first ACK also commits the project of a historical
+            // import, even when it has no metrics to advance the cursor.
+            if self.position != position || (batch.offset == 0 && batch.status == Status::Completed)
+            {
                 self.position = position;
                 self.report.offset += count as i64;
                 self.save(dir)?;
