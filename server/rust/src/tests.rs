@@ -531,3 +531,41 @@ async fn exercise_device_run(url: String, _schema: String) {
     assert_eq!(summary["status"], "cancelled");
     assert_eq!(summary["cost_usd"], 0.0);
 }
+
+#[tokio::test]
+async fn training_input_resolves_only_after_verified_upload() {
+    isolated_database(exercise_training_input).await;
+}
+
+async fn exercise_training_input(url: String, _schema: String) {
+    Store::connect(&url).await.unwrap().migrate().await.unwrap();
+    let fixture = Fixture::with_origins("", &url);
+    let path = "/v1/training-inputs";
+    let row =
+        json!({"messages":[{"role":"user","content":"Hello"},{"role":"assistant","content":"Hi"}]});
+    let contents = format!("{row}\n").repeat(12);
+    let sha = hex::encode(Sha256::digest(&contents));
+    let input = |commit: bool| json!({"sha256":sha,"commit":commit});
+    assert_eq!(
+        data(fixture.api(path, input(false)).await).await,
+        json!({"upload_required":true})
+    );
+    let ticket=data(fixture.api("/v1/uploads",json!({"purpose":"dataset_import","filename":"input.jsonl","size_bytes":contents.len(),"sha256":sha})).await).await;
+    assert!(fixture
+        .send(
+            Request::put(ticket["url"].as_str().unwrap())
+                .body(Body::from(contents))
+                .unwrap()
+        )
+        .await
+        .status()
+        .is_success());
+    let saved = data(fixture.api(path, input(true)).await).await;
+    assert_eq!(saved["dataset"]["version"], 1, "{saved}");
+    for commit in [false, true] {
+        let replay = data(fixture.api(path, input(commit)).await).await;
+        assert_eq!(replay["upload_required"], false);
+        assert_eq!(replay["dataset"]["id"], saved["dataset"]["id"]);
+        assert_eq!(replay["dataset"]["version"], 1);
+    }
+}

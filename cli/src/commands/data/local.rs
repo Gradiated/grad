@@ -212,3 +212,19 @@ fn excerpt(text: &str) -> String {
     }
     clipped
 }
+
+/// Both direct and remote SFT train from the exact records that passed validation.
+pub(crate) fn snapshot(path: &Path, output: &mut impl std::io::Write) -> CliResult<u64> {
+    let mut count = 0;
+    for row in rows(path)? {
+        let (_, record) = row?;
+        serde_json::to_writer(&mut *output, &record).map_err(std::io::Error::other)?;
+        output.write_all(b"\n")?;
+        count += 1;
+    }
+    output.flush()?;
+    if count == 0 {
+        return Err(CliError::usage("The file contains no records"));
+    }
+    Ok(count)
+}

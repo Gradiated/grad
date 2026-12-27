@@ -1,6 +1,7 @@
 //! `grad train` and `grad runs`.
 
 mod examples;
+mod input;
 mod inspection;
 
 use grad_sdk::{
@@ -302,6 +303,18 @@ fn run_file_dataset(run_file: &std::path::Path, dataset: &str) -> String {
     dataset.to_owned()
 }
 
+async fn confirmed() -> CliResult<bool> {
+    // A detached thread keeps Ctrl-C working: the signal handler can end the
+    // command, and exiting the process does not wait for this read.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let mut answer = String::new();
+        let _ = tx.send(std::io::stdin().read_line(&mut answer).map(|_| answer));
+    });
+    let answer = rx.await.map_err(std::io::Error::other)??;
+    Ok(matches!(answer.trim(), "y" | "Y" | "yes"))
+}
+
 /// Ask, push, wait until the new version is ready, and return its name.
 async fn push_dataset_file(
     ctx: &Ctx,
@@ -323,15 +336,7 @@ async fn push_dataset_file(
         name,
         target
     )?;
-    // A detached thread keeps Ctrl-C working: the signal handler can end the
-    // command, and exiting the process does not wait for this read.
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    std::thread::spawn(move || {
-        let mut answer = String::new();
-        let _ = tx.send(std::io::stdin().read_line(&mut answer).map(|_| answer));
-    });
-    let answer = rx.await.map_err(std::io::Error::other)??;
-    if !matches!(answer.trim(), "y" | "Y" | "yes") {
+    if !confirmed().await? {
         return Err(CliError::usage(push_first_hint(
             &ctx.global,
             &path,
@@ -631,10 +636,6 @@ fn format_recipe_params(params: &std::collections::BTreeMap<String, Value>) -> S
 // A file has no server snapshot yet. Even asking the server to resolve it
 // by stem could estimate a different dataset with the same name.
 fn plan_file(ctx: &Ctx, req: &PlanRunRequest, file: DatasetFile) -> CliResult {
-    let count = super::data::rows(&file.path)?.try_fold(0_u64, |n, row| row.map(|_| n + 1))?;
-    if count == 0 {
-        return Err(CliError::usage("The file contains no records"));
-    }
     let size = file.path.metadata()?.len();
     let local = ctx.workspace && crate::local::selected(&ctx.global)?;
     let (compute, destination) = if local {
@@ -649,6 +650,19 @@ fn plan_file(ctx: &Ctx, req: &PlanRunRequest, file: DatasetFile) -> CliResult {
         };
         (compute, url.to_owned())
     };
+    if !local && req.recipe.kind == RecipeKind::Sft {
+        return input::Snapshot::prepare(req, &file.path)?.preview(
+            ctx,
+            req,
+            &destination,
+            compute,
+            size,
+        );
+    }
+    let count = super::data::rows(&file.path)?.try_fold(0_u64, |n, row| row.map(|_| n + 1))?;
+    if count == 0 {
+        return Err(CliError::usage("The file contains no records"));
+    }
     ctx.out.line(format!(
         "{} records · {} · destination {}",
         count,
@@ -741,8 +755,11 @@ pub async fn train(ctx: &Ctx, a: TrainArgs) -> CliResult {
         return plan(ctx, a.spec, req, true).await;
     }
     let run_file = a.spec.file.as_deref().filter(|_| a.spec.dataset.is_none());
-    let file = dataset_file(ctx, &req, run_file, false)?;
-    if a.progress_jsonl {
+    let explicit_cloud = a.compute() == Some(crate::cli::Compute::Cloud);
+    let stage = req.recipe.kind == RecipeKind::Sft
+        && (explicit_cloud || !crate::local::selected(&ctx.global)?);
+    let file = dataset_file(ctx, &req, run_file, stage && explicit_cloud)?;
+    if a.progress_jsonl && !stage {
         if let Some(input) = &file {
             return Err(CliError::usage(push_first_hint(
                 &ctx.global,
@@ -770,12 +787,22 @@ pub async fn train(ctx: &Ctx, a: TrainArgs) -> CliResult {
         super::projects::submission(ctx, &c, a.spec.project, a.spec.file.as_deref()).await?;
     let pushed = file.is_some();
     if let Some(file) = file {
-        let d = push_dataset_file(ctx, &c, file, run_file).await?;
-        req.dataset = d.name;
-        req.dataset_snapshot = Some(grad_sdk::DatasetSnapshot {
-            id: d.id,
-            version: d.version,
-        });
+        let (name, snapshot) = if stage {
+            input::Snapshot::prepare(&req, &file.path)?
+                .stage(ctx, &c, explicit_cloud, req.max_cost_usd)
+                .await?
+        } else {
+            let d = push_dataset_file(ctx, &c, file, run_file).await?;
+            (
+                d.name,
+                grad_sdk::DatasetSnapshot {
+                    id: d.id,
+                    version: d.version,
+                },
+            )
+        };
+        req.dataset = name;
+        req.dataset_snapshot = Some(snapshot);
     }
     let out = &ctx.out;
     let will_use_tui =

@@ -1693,6 +1693,9 @@ fn cloud_training_requires_budget_and_plans_files_offline() {
         let v = run(path.to_str().unwrap(), &["--plan"]);
         assert_eq!(v["data"]["input"]["uploaded"], false, "{v}");
         assert_eq!(v["data"]["input"]["bytes"], row.len());
+        assert_eq!(v["data"]["input"]["transfer_bytes"], row.len() + 1);
+        assert!(v["data"]["estimated_cost_usd"].is_number());
+        assert_eq!(v["data"]["input"]["sha256"].as_str().unwrap().len(), 64);
         assert_eq!(v["data"]["compute"], "cloud");
     }
 }

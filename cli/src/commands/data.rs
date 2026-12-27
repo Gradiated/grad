@@ -3,7 +3,7 @@
 mod csv;
 mod local;
 
-pub(crate) use local::{read_records, rows};
+pub(crate) use local::{read_records, rows, snapshot};
 
 use grad_sdk::{
     recipes, Client, CreateOptions, DatasetDownloadOptions, DatasetExportFormat,

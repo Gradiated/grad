@@ -60,12 +60,7 @@ async fn prepare(ctx: &Ctx, args: &mut Value, dir: &Path) -> CliResult<Runtime> 
     let snapshot = dir.join(if sft { "records.jsonl" } else { "records.json" });
     let mut writer = BufWriter::new(File::create_new(&snapshot)?);
     let plan = if sft {
-        for row in crate::commands::data::rows(&path)? {
-            let (_, row) = row?;
-            serde_json::to_writer(&mut writer, &row).map_err(std::io::Error::other)?;
-            writer.write_all(b"\n")?;
-        }
-        writer.flush()?;
+        crate::commands::data::snapshot(&path, &mut writer)?;
         grad_core::plan_sft_snapshot(&request, &snapshot, saved_rule.as_deref())
     } else {
         let records = crate::commands::data::read_records(&path)?;

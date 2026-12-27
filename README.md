@@ -335,7 +335,14 @@ After a verified `grad login` to a server supporting device reports, new local t
 
 Use `grad runs watch RUN_ID` on a second machine signed into the same workspace. The owner can request cancellation with `grad runs cancel RUN_ID`. If disconnected, training continues locally and cancellation stays pending. Grad retries progress on reconnect during training or when you run `grad runs list` on the training machine. Run `grad runs sync` on the training machine to wait for pending transfers. Keep the original `.grad/runs` folder until delivery completes. The workspace validates the uploaded model before assigning its version. Check `grad runs get RUN_ID` for the resulting `artifact_id`. Signing into a different workspace never redirects a pending report.
 
-Cloud training requires a positive `--max-cost-usd` or `max_cost_usd` in the run file. Update unattended scripts before upgrading. Preview a run with `--plan`. For a local file the workspace preview validates the rows on device and shows the transfer size. Use a pushed dataset for a server estimate.
+Cloud training requires a positive `--max-cost-usd` or `max_cost_usd` in the run file. Update unattended scripts before upgrading. Preview a run with `--plan`. For a text SFT file the preview validates the rows on device and shows transfer bytes, a fingerprint and a catalog estimate. The server enforces the spending limit. An explicit `--compute cloud` authorizes saving the input as a workspace dataset. An implicit remote file submission asks first. To keep the examples here, use `--compute local`.
+
+```sh
+grad train --compute cloud --dataset ./support.jsonl --name support --recipe sft --model qwen/qwen3.5-0.8b --plan
+grad train --compute cloud --dataset ./support.jsonl --name support --recipe sft --model qwen/qwen3.5-0.8b --max-cost-usd 2
+```
+
+Grad reuses the first verified version of the same input in that workspace. Changing the records produces a new snapshot. Named datasets keep their usual versioning. Use the same `--idempotency-key` to retry a submission without starting another run.
 
 Use the version returned by the workspace when you need the exact result. For example, replace the example ID with one from `grad artifacts list`.
 
