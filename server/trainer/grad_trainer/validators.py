@@ -21,6 +21,7 @@ GRPO_VALIDATORS: tuple[str, ...] = (
     "final_number",
     "choice",
     "json",
+    "json_fenced",
     "non_empty",
     "regex",
 )
@@ -29,7 +30,7 @@ VALIDATOR_ALIASES: dict[str, str] = {
     "json_valid": "json",
 }
 ANSWER_VALIDATORS = frozenset({"choice", "math_equivalence", "final_number"})
-PROMPT_ONLY_VALIDATORS: frozenset[str] = frozenset({"json", "non_empty", "regex"})
+PROMPT_ONLY_VALIDATORS: frozenset[str] = frozenset({"json", "json_fenced", "non_empty", "regex"})
 MAX_REGEX_PATTERN_LENGTH = 256
 _MAX_SCORED_CHARS = 16_384
 _ABS_TOL = 1e-9
@@ -94,6 +95,61 @@ def answer_reference(ref: str) -> str | None:
     standalone = not prefix.rpartition("\n")[2].strip()
     partial = bool(delimiter and (standalone or suffix.strip())) and not ref.lstrip().startswith("<think>")
     return answer_text(ref, in_reasoning=partial)
+
+
+_JSON_FENCE_OPEN_RE = re.compile(r"^```(?:[ \t]*json)?[ \t]*\r?\n", re.IGNORECASE | re.ASCII)
+_MAX_JSON_DEPTH = 127
+
+
+def _reject_constant(name: str) -> None:
+    raise ValueError(f"non-standard JSON constant {name}")
+
+
+def _within_json_depth(value: object, max_depth: int = _MAX_JSON_DEPTH) -> bool:
+    """Iterative container-depth check matching serde_json's default 128 remaining_depth limit."""
+    if not isinstance(value, (dict, list)):
+        return True
+    stack: list[tuple[object, int]] = [(value, 1)]
+    while stack:
+        node, depth = stack.pop()
+        if depth > max_depth:
+            return False
+        children = node.values() if isinstance(node, dict) else node
+        for child in children:
+            if isinstance(child, (dict, list)):
+                stack.append((child, depth + 1))
+    return True
+
+
+def _parses_as_json(text: str) -> bool:
+    """Strict JSON check matching the eval scorer: no NaN/Infinity and same nesting limit."""
+    try:
+        parsed = json.loads(text, parse_constant=_reject_constant)
+    except (ValueError, RecursionError):
+        return False
+    return _within_json_depth(parsed)
+
+
+def json_fenced_valid(output: str) -> bool:
+    """Return True if output is valid JSON or a single ```/```json fenced block of valid JSON.
+
+    Leading ``<think>...</think>`` blocks are ignored, like the eval scorer does.
+    """
+    unwrapped = answer_text(output)
+    if unwrapped is None:
+        return False
+    text = unwrapped.strip()
+    if not text:
+        return False
+    if text.startswith("```"):
+        match = _JSON_FENCE_OPEN_RE.match(text)
+        if match is None or not text.endswith("```"):
+            return False
+        # A second fence or trailing prose makes the body invalid JSON; backticks inside strings are fine.
+        candidate = text[match.end() : -3].strip()
+    else:
+        candidate = text
+    return _parses_as_json(candidate)
 
 
 def normalize_validator(name: str | None) -> str:
@@ -514,14 +570,9 @@ def build_validator(name: str | None, pattern: str | None = None) -> tuple[str, 
     if canonical == "contains":
         return canonical, lambda output, ref: 1.0 if ref is not None and ref.strip() and ref.strip() in output else 0.0
     if canonical == "json":
-        def _json_valid(output: str, _ref: str | None) -> float:
-            try:
-                json.loads(output.strip())
-            except ValueError:
-                return 0.0
-            return 1.0
-
-        return canonical, _json_valid
+        return canonical, lambda output, _ref: 1.0 if _parses_as_json(output.strip()) else 0.0
+    if canonical == "json_fenced":
+        return canonical, lambda output, _ref: 1.0 if json_fenced_valid(output) else 0.0
     if canonical == "non_empty":
         return canonical, lambda output, _ref: 1.0 if output.strip() else 0.0
     if canonical == "final_number":

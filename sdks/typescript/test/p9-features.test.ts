@@ -20,6 +20,11 @@ describe("Phase 9 Wave 1B TypeScript SDK features", () => {
       validator: "math_equivalence",
       weight: 2,
     });
+    expect(new Scorer("fenced", { fn: validators.jsonFenced() }).toWire()).toEqual({
+      name: "fenced",
+      kind: "validator",
+      validator: "json_fenced",
+    });
     const ifItem = new Scorer("follow", { fn: validators.ifeval() }).toWire();
     expect(ifItem).toEqual({
       name: "follow",

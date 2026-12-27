@@ -7,6 +7,8 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
+- Add `json_fenced` validator across eval rubrics, GRPO trainer, CLI, OpenAPI, UI, and SDKs (accepts plain JSON or a single ` ``` ` / ` ```json ` fenced block, with shared 127-level nesting parity).
+
 ## [0.10.1] - 2026-12-25
 
 - Train, calibrate and run versioned local models from the CLI ([#314](https://github.com/Gradiated/grad/pull/314))

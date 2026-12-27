@@ -111,6 +111,7 @@ fn rubric(items: &mut [Value]) -> Result<()> {
                 if matches!(
                     text(item, "validator"),
                     "json"
+                        | "json_fenced"
                         | "non_empty"
                         | "exact_match"
                         | "final_number"
