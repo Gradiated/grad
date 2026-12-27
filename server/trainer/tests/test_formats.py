@@ -697,6 +697,7 @@ class ConnectorEdgeCaseTests(unittest.TestCase):
             ([text, image], [{"type": "text", "text": "Sunny"}, image]),
             ({"temp": 21}, '{"temp": 21}'),
             ([1, 2], "[1, 2]"),
+            ([{"type": "file", "path": "README.md"}], '[{"type": "file", "path": "README.md"}]'),
         ):
             for msg in (
                 {"role": "tool", "parts": [{"type": "tool_call_response", "id": "t", "response": result}]},
@@ -737,6 +738,24 @@ class ConnectorEdgeCaseTests(unittest.TestCase):
             self.assertEqual(normalize_traces([{"attributes": attrs}])[0]["messages"], [{"role": "assistant", "content": "a"}])
         attrs = {"gen_ai.input.messages": "q", "gen_ai.output.messages": "a", "gen_ai.completion.0.tool_calls.0.name": "f"}
         self.assertEqual([m["content"] for m in normalize_traces([{"attributes": attrs}])[0]["messages"]], ["q", "a"])
+
+    def test_otel_repeated_indexed_call_id(self) -> None:
+        reply = {
+            "content": json.dumps([{"type": "tool_use", "id": "t", "name": "", "input": {"x": 1}}]),
+            "tool_calls": [{"id": "t"}, {"id": "t", "name": "lookup", "arguments": {"x": 1}}],
+        }
+        row = {"attributes": {"gen_ai.completion": [reply]}}
+        calls = normalize_traces([row])[0]["messages"][0]["tool_calls"]
+        self.assertEqual([c["function"] for c in calls], [{"name": "lookup", "arguments": {"x": 1}}])
+        reply["tool_calls"].append({"id": "t", "name": "different"})
+        self.assertEqual(normalize_traces_with_stats([row]), ([], {"otel:incomplete": 1}))
+
+    def test_openinference_first_captured_choice_and_split_text(self) -> None:
+        blocks = [{"message_content": {"type": "text", "text": t}} for t in ("Hello ", "world")]
+        msg = {"content": "Hello world", "contents": blocks, "finish_reason": "stop"}
+        for choices in ([msg], [{"finish_reason": "stop"}, msg]):
+            attrs = {"llm.output_messages": [{"message": choice} for choice in choices]}
+            self.assertEqual(normalize_traces([{"attributes": attrs}])[0]["messages"], [{"role": "assistant", "content": "Hello world"}])
 
     def test_otel_missing_or_ambiguous_call_arguments(self) -> None:
         call = {"type": "tool_use", "id": "t", "name": "lookup"}

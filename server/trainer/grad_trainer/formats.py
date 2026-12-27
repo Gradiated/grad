@@ -286,9 +286,10 @@ def _tool_call(call: dict[str, Any]) -> dict[str, Any]:
 
 def _merge_call(parts: list[dict[str, Any]], copies: list[dict[str, Any]], call: dict[str, Any]) -> None:
     """Merge a second encoding of a call only when the correspondence is unambiguous."""
-    matches = [p for p in copies if call.get("id") is not None and p.get("id") == call["id"]]
+    # Exact IDs remain matchable after a partial copy consumes a heuristic match.
+    matches = [p for p in parts if p["type"] == "tool_call" and call.get("id") not in (None, "") and p.get("id") == call["id"]]
     if not matches and call.get("name"):
-        candidates = [p for p in copies if p.get("name") == call["name"] and None in (p.get("id"), call.get("id"))]
+        candidates = [p for p in copies if p.get("name") == call["name"] and (p.get("id") in (None, "") or call.get("id") in (None, ""))]
         args = _json_object(call.get("arguments"))
         if args is not None:
             matches = [p for p in candidates if _json_object(p.get("arguments")) == args]
@@ -300,11 +301,14 @@ def _merge_call(parts: list[dict[str, Any]], copies: list[dict[str, Any]], call:
         parts.append({**call, "type": "tool_call"})
         return
     copy = matches[0]
-    copies.remove(copy)
+    if copy in copies:
+        copies.remove(copy)
     for field in ("name", "id"):
-        if copy.get(field) is None:
-            copy[field] = call.get(field)
-        elif call.get(field) is not None and copy[field] != call[field]:
+        if call.get(field) in (None, ""):
+            continue
+        if copy.get(field) in (None, ""):
+            copy[field] = call[field]
+        elif copy[field] != call[field]:
             raise IncompleteSpan("conflicting tool calls")
     original, other = _json_object(copy.get("arguments")), _json_object(call.get("arguments"))
     if original is not None and other is not None and original != other:
@@ -344,13 +348,22 @@ def _is_blocks(content: Any) -> bool:
     )
 
 
+def _is_result_block(block: Any) -> bool:
+    """A type label alone is common in structured tool data such as file listings."""
+    if not isinstance(block, dict) or not isinstance(kind := block.get("type"), str):
+        return False
+    if kind == "text":
+        return "text" in block or "content" in block
+    if kind in _UNSUPPORTED_MEDIA:
+        return any(key in block for key in ("source", "data", "url", "uri", "content", "file_id", "image_url", kind))
+    return kind in _BLOCK_FIELDS and _BLOCK_FIELDS[kind] in block
+
+
 def _result_content(result: Any) -> Any:
     """Normalize provider and semantic-convention results before records.message flattens text."""
     if result is None or isinstance(result, str):
         return result
-    if not isinstance(result, list) or not any(
-        isinstance(b, dict) and b.get("type") in (*_BLOCK_FIELDS, *_UNSUPPORTED_MEDIA) for b in result
-    ):
+    if not isinstance(result, list) or not any(_is_result_block(b) for b in result):
         return json.dumps(result, ensure_ascii=False)  # arbitrary structured tool data
     blocks = []
     for block in result:
@@ -402,12 +415,27 @@ def _message_parts(parts: list[dict[str, Any]], calls: list[dict[str, Any]], blo
             contents.append({"type": "image_url", "image_url": {"url": url}})
         else:
             contents.append({"type": kind, "content": block.get("message_content.text")})
-    shown = "\n".join(_part_text(p) for p in contents if p["type"] == "text")
+    shown = [_part_text(p) for p in contents if p["type"] == "text"]
     own = "\n".join(_part_text(p) for p in parts if p["type"] == "text")
-    if contents and all(p["type"] == "text" for p in parts) and own == shown:
-        parts = contents  # keep media in its original position
+    duplicate = own in ("".join(shown), "\n".join(shown))
+    if contents and duplicate and all(p["type"] == "text" for p in parts):
+        # Prefer the blocks for media ordering, keeping the exporter's text separators.
+        parts = contents
+        if own != "\n".join(shown):
+            parts = []
+            fragments = []
+            for part in contents:
+                if part["type"] == "text":
+                    fragments.append(_part_text(part))
+                    continue
+                if fragments:
+                    parts.append({"type": "text", "content": "".join(fragments)})
+                    fragments.clear()
+                parts.append(part)
+            if fragments:
+                parts.append({"type": "text", "content": "".join(fragments)})
     else:
-        parts = parts + [p for p in contents if p["type"] != "text" or own != shown]
+        parts = parts + [p for p in contents if p["type"] != "text" or not duplicate]
     in_blocks = [p for p in parts if p["type"] == "tool_call"]
     for call in calls:
         _merge_call(parts, in_blocks, call)
@@ -419,6 +447,8 @@ def _indexed_messages(attrs: dict[str, Any], prefix: str, default_role: str) -> 
     and OpenInference (``0.message.content``, ``0.message.tool_calls.0.tool_call.function.name``)."""
     messages = []
     items = [{key.removeprefix("message."): val for key, val in item.items()} for item in _indexed(attrs, prefix)]
+    # Filter metadata-only choices before selecting the first captured reply.
+    items = [m for m in items if "role" in m or "content" in m or any(k.startswith(("tool_calls.", "contents.")) for k in m)]
     if default_role == "assistant":
         items = _first_choice(items)
     for msg in items:
@@ -427,8 +457,6 @@ def _indexed_messages(attrs: dict[str, Any], prefix: str, default_role: str) -> 
             for call in _indexed(msg, "tool_calls")
         ]
         blocks = _indexed(msg, "contents")
-        if not (calls or blocks or "role" in msg or "content" in msg):
-            continue  # only a finish reason: the exporter didn't capture content
         content = msg.get("content")
         if prefix.startswith("gen_ai."):  # OpenLLMetry writes content blocks as a JSON string
             decoded = maybe_json(content)
