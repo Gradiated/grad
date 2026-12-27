@@ -197,7 +197,7 @@ async fn start(
     let existing = c.workers().await?.data.into_iter().find(|w| w.name == name);
     let key = dir.join("credential");
     let mut cmd =
-        crate::direct::trainer_command(device.as_deref(), grad_runtime::Runtime::Training, false)
+        crate::direct::trainer_command(device.as_deref(), grad_runtime::Runtime::Worker, false)
             .await?;
     let token = if existing.is_some() {
         fs::read_to_string(&key).map_err(|_|CliError::usage("This name is registered on another machine. Choose a different name or revoke the old registration."))?
@@ -217,43 +217,7 @@ async fn start(
             CliError::usage("Worker name already registered. Choose a different name or revoke the old registration with grad worker revoke NAME.")
         } else {e.into()})?;
     drop(setup);
-    // Inherit only the runtime's explicit settings and host essentials.
-    let settings: Vec<_> = cmd
-        .get_envs()
-        .filter_map(|(k, v)| v.map(|v| (k.to_owned(), v.to_owned())))
-        .collect();
-    cmd.env_clear();
-    for k in [
-        "PATH",
-        "HOME",
-        "TMPDIR",
-        "LANG",
-        "LC_ALL",
-        "XDG_CACHE_HOME",
-        "XDG_DATA_HOME",
-        "CUDA_VISIBLE_DEVICES",
-        "HIP_VISIBLE_DEVICES",
-        "ROCR_VISIBLE_DEVICES",
-        "LD_LIBRARY_PATH",
-        "DYLD_LIBRARY_PATH",
-        "SSL_CERT_FILE",
-        "REQUESTS_CA_BUNDLE",
-        "HTTPS_PROXY",
-        "NO_PROXY",
-        "https_proxy",
-        "no_proxy",
-        "UV_CACHE_DIR",
-        "UV_OFFLINE",
-        "UV_PYTHON_INSTALL_DIR",
-        "GRAD_MODEL_PATHS",
-        "OMP_NUM_THREADS",
-    ] {
-        if let Some(v) = std::env::var_os(k) {
-            cmd.env(k, v);
-        }
-    }
-    cmd.envs(settings)
-        .env("GRAD_COMPUTE_LOCK", crate::native::reservation_path()?)
+    cmd.env("GRAD_COMPUTE_LOCK", crate::native::reservation_path()?)
         .env("GRAD_DRAIN_PATH", dir.join("drain"))
         .env("GRAD_WORKER_ID", &w.id)
         .env("GRAD_WORKER_KINDS", "train")

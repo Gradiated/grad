@@ -283,6 +283,24 @@ direct.main()
         self.assertEqual(json.loads(result.stdout)["name"], "test")
         self.assertIn("native diagnostic", result.stderr)
 
+    def test_registered_training_drops_installer_settings(self):
+        root = self.tmpdir()
+        request = {"action": "local_worker", "registered": True, "url": "http://localhost", "key": "fixture"}
+        env = {
+            "GRAD_TRAINER_DEVICE": "cpu", "GRAD_WORKDIR": str(root), "GRAD_DRAIN_PATH": str(root / "drain"),
+            "UV_INDEX_URL": "https://mirror.invalid/simple", "UV_PYTHON_INSTALL_MIRROR": "https://mirror.invalid",
+        }
+        with (
+            patch.dict(os.environ, env),
+            patch("grad_trainer.worker.main") as main,
+            patch("sys.stdin", io.StringIO(json.dumps(request))),
+        ):
+            direct._run(io.StringIO())
+            main.assert_called_once()
+            self.assertNotIn("UV_INDEX_URL", os.environ)
+            self.assertNotIn("UV_PYTHON_INSTALL_MIRROR", os.environ)
+            self.assertEqual(os.environ["GRAD_WORKDIR"], str(root))
+
     def test_native_worker_registers_for_local_drain(self):
         request = {
             "action": "worker", "url": "http://localhost", "key": "fixture",

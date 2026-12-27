@@ -116,7 +116,7 @@ impl Out {
     }
 }
 
-fn grad(home: &Home, args: &[&str], extra_env: &[(&str, &str)]) -> Out {
+fn grad_command(home: &Home, args: &[&str]) -> Command {
     let mut c = Command::new(assert_cmd::cargo::cargo_bin("grad"));
     c.args(args)
         .current_dir(&home.dir)
@@ -128,6 +128,11 @@ fn grad(home: &Home, args: &[&str], extra_env: &[(&str, &str)]) -> Out {
         .env_remove("GRADIATED_BASE_URL")
         .env_remove("GRADIATED_PROFILE")
         .stdin(Stdio::null());
+    c
+}
+
+fn grad(home: &Home, args: &[&str], extra_env: &[(&str, &str)]) -> Out {
+    let mut c = grad_command(home, args);
     for (k, v) in extra_env {
         c.env(k, v);
     }
@@ -1509,6 +1514,13 @@ if request['action'] == 'local_worker':
     assert os.environ['GRAD_WORKER_KINDS'] == 'train'
     assert pathlib.Path(os.environ['XDG_DATA_HOME']) == pathlib.Path.home() / 'custom-data'
     assert 'PERSONAL_TOKEN' not in os.environ
+    if pathlib.Path(sys.argv[0]).name == 'uv':
+        assert os.environ["UV_PYTHON_INSTALL_MIRROR"] == "https://mirror.invalid/python"
+        assert os.environ["UV_PYTHON_DOWNLOADS"] == "never"
+        assert os.environ["UV_PYTHON_PREFERENCE"] == "only-system"
+        assert os.environ["UV_DEFAULT_INDEX"] == "https://mirror.invalid/simple"
+    else:
+        assert 'UV_DEFAULT_INDEX' not in os.environ
     sys.exit(0)
 out = pathlib.Path('.grad/runs') / request['run_id']
 out.mkdir(parents=True)
@@ -1550,6 +1562,7 @@ print('{}')
                 ("GRAD_TRAINER_PYTHON", runtime.to_str().unwrap()),
                 ("XDG_DATA_HOME", data.to_str().unwrap()),
                 ("PERSONAL_TOKEN", "must-stay-with-cli"),
+                ("UV_DEFAULT_INDEX", "https://mirror.invalid/simple"),
             ],
         );
         ok(&o);
@@ -1691,6 +1704,29 @@ print('{}')
     let worker = run(&other, &start);
     assert_eq!(worker["name"], "lab");
     assert_eq!(run(&other, &start)["id"], worker["id"]);
+    // Reuse the registration through a stand-in for managed uv.
+    fs::copy(&runtime, other.dir.join("uv")).unwrap();
+    let path = std::env::join_paths(
+        std::iter::once(other.dir.clone())
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let managed = grad_command(&other, &start)
+        .env_remove("GRAD_TRAINER_PYTHON")
+        .env("XDG_DATA_HOME", other.dir.join("custom-data"))
+        .env("PATH", path)
+        .env("PERSONAL_TOKEN", "must-stay-with-cli")
+        .env("UV_PYTHON_INSTALL_MIRROR", "https://mirror.invalid/python")
+        .env("UV_PYTHON_DOWNLOADS", "never")
+        .env("UV_PYTHON_PREFERENCE", "only-system")
+        .env("UV_DEFAULT_INDEX", "https://mirror.invalid/simple")
+        .output()
+        .unwrap();
+    assert!(
+        managed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&managed.stderr)
+    );
     assert_eq!(
         run(&home, &["worker", "list"])["data"][0]["id"],
         worker["id"]

@@ -35,6 +35,8 @@ pub enum Runtime {
     Probe,
     Standard,
     Training,
+    /// A registered machine runs with an allowlisted environment.
+    Worker,
     Nf4,
     Mlx,
 }
@@ -56,6 +58,75 @@ fn isolate(cmd: &mut Command) -> &mut Command {
         cmd.env_remove(name);
     }
     cmd.env("PYTHONDONTWRITEBYTECODE", "1")
+}
+
+// The interpreter check and the eventual worker must see the same paths,
+// visibility masks and uv configuration. Keep unrelated CLI secrets out.
+fn launcher(program: impl AsRef<std::ffi::OsStr>, runtime: Runtime) -> Command {
+    let mut cmd = Command::new(program);
+    if runtime != Runtime::Worker {
+        return cmd;
+    }
+    cmd.env_clear();
+    for k in [
+        "PATH",
+        "HOME",
+        "TMPDIR",
+        "LANG",
+        "LC_ALL",
+        "XDG_CACHE_HOME",
+        "XDG_DATA_HOME",
+        "CUDA_VISIBLE_DEVICES",
+        "HIP_VISIBLE_DEVICES",
+        "ROCR_VISIBLE_DEVICES",
+        "LD_LIBRARY_PATH",
+        "DYLD_LIBRARY_PATH",
+        "SSL_CERT_FILE",
+        "REQUESTS_CA_BUNDLE",
+        "HTTPS_PROXY",
+        "NO_PROXY",
+        "https_proxy",
+        "no_proxy",
+        "UV_CACHE_DIR",
+        "UV_OFFLINE",
+        "UV_PYTHON_INSTALL_DIR",
+        "GRAD_OFFLINE",
+        "HF_HUB_OFFLINE",
+        "TRANSFORMERS_OFFLINE",
+        "GRAD_MODEL_PATHS",
+        "OMP_NUM_THREADS",
+    ] {
+        if let Some(v) = std::env::var_os(k) {
+            cmd.env(k, v);
+        }
+    }
+    cmd
+}
+
+fn uv_launcher(program: impl AsRef<std::ffi::OsStr>, runtime: Runtime) -> Command {
+    let mut cmd = launcher(program, runtime);
+    // Private package indexes are for uv, never a custom Python executable.
+    if runtime == Runtime::Worker {
+        for key in [
+            "UV_PYTHON",
+            "UV_PYTHON_PREFERENCE",
+            "UV_PYTHON_INSTALL_MIRROR",
+            "UV_PYTHON_DOWNLOADS",
+            "UV_INDEX",
+            "UV_DEFAULT_INDEX",
+            "UV_INDEX_URL",
+            "UV_EXTRA_INDEX_URL",
+            "UV_NO_INDEX",
+            "UV_FIND_LINKS",
+            "UV_SYSTEM_CERTS",
+            "UV_NATIVE_TLS",
+        ] {
+            if let Some(value) = std::env::var_os(key) {
+                cmd.env(key, value);
+            }
+        }
+    }
+    cmd
 }
 
 /// Resolve just the standard library for lightweight evaluation helpers.
@@ -180,16 +251,39 @@ impl Backend {
     }
 }
 
+fn keep_installed_python() -> bool {
+    // Don't override the operator's interpreter policy or require a new
+    // interpreter when the environment was provisioned for offline use.
+    std::env::var_os("UV_PYTHON_PREFERENCE").is_some()
+        || std::env::var("UV_PYTHON_DOWNLOADS")
+            .is_ok_and(|v| matches!(v.as_str(), "never" | "manual"))
+        || [
+            "UV_OFFLINE",
+            "GRAD_OFFLINE",
+            "HF_HUB_OFFLINE",
+            "TRANSFORMERS_OFFLINE",
+        ]
+        .iter()
+        .any(|key| {
+            std::env::var(key).is_ok_and(|value| {
+                matches!(
+                    value.trim().to_ascii_lowercase().as_str(),
+                    "true" | "1" | "yes" | "on"
+                )
+            })
+        })
+}
+
 // Triton compiles extensions on the first training step. A distro Python
 // can import torch and pass device discovery yet ship without Python.h.
 fn configure_python(uv: &mut Command, lock: &str, runtime: Runtime, offline: bool) {
     let gpu = matches!(lock, "gpu" | "rocm");
     uv.args(["--python", if gpu { "3.12" } else { "3.13" }]);
     // Offline training and calibration must use what's already installed.
-    if !gpu || offline || !matches!(runtime, Runtime::Training | Runtime::Nf4) {
+    if !gpu || offline || !matches!(runtime, Runtime::Training | Runtime::Worker | Runtime::Nf4) {
         return;
     }
-    let ready = isolate(&mut Command::new(uv.get_program()))
+    let ready = isolate(&mut uv_launcher(uv.get_program(), runtime))
         .args([
             "run", "--offline", "--no-project", "--no-config", "--python", "3.12",
             "python", "-I", "-S", "-c",
@@ -233,7 +327,7 @@ pub fn command_with_offline(
     // environments need a dependency lock for this host.
     let mut metal_preview = false;
     let (mut cmd, trainer) = if let Some(python) = std::env::var_os("GRAD_TRAINER_PYTHON") {
-        (Command::new(python), install(cache)?)
+        (launcher(python, runtime), install(cache)?)
     } else if runtime == Runtime::Cache {
         // Cache operations need no torch, device discovery or platform-specific lock.
         let mut uv = Command::new(uv::resolve(cache, offline)?);
@@ -259,15 +353,9 @@ pub fn command_with_offline(
         if backend == Backend::Auto && lock == "cpu" {
             device = "cpu";
         }
-        let mut uv = Command::new(uv::resolve(cache, offline)?);
+        let mut uv = uv_launcher(uv::resolve(cache, offline)?, runtime);
         uv.args(["run", "--no-project", "--no-config"]);
-        let uv_offline = std::env::var("UV_OFFLINE").is_ok_and(|value| {
-            matches!(
-                value.to_ascii_lowercase().as_str(),
-                "true" | "1" | "yes" | "on"
-            )
-        });
-        configure_python(&mut uv, lock, runtime, offline || uv_offline);
+        configure_python(&mut uv, lock, runtime, offline || keep_installed_python());
         // Preview can ask Metal directly. A worker probe still needs to
         // exercise PyTorch and its optimizer before advertising GPU support.
         metal_preview = runtime == Runtime::Preview && lock == "mps";
@@ -356,7 +444,7 @@ mod tests {
             forced
         };
         for lock in ["gpu", "rocm"] {
-            for runtime in [Runtime::Training, Runtime::Nf4] {
+            for runtime in [Runtime::Training, Runtime::Worker, Runtime::Nf4] {
                 assert!(managed(lock, runtime, false, "false"));
                 assert!(!managed(lock, runtime, false, "true"));
                 assert!(!managed(lock, runtime, true, "false"));
