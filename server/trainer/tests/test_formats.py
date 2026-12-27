@@ -941,6 +941,42 @@ class ConnectorEdgeCaseTests(unittest.TestCase):
         split = {"gen_ai.completion.1.content": "fragment", "gen_ai.completion.1.finish_reason": "tool_use"}
         self.assertEqual(normalize_traces_with_stats([{"attributes": split}]), ([], {"otel:incomplete": 1}))
 
+    def test_otel_input_only_history_has_no_default_target(self) -> None:
+        from grad_trainer.templates import render_chat
+
+        history = [{"role": "user", "content": "q"}, {"role": "assistant", "content": "earlier"}, {"role": "user", "content": "again"}]
+        for key in ("gen_ai.prompt", "llm.input_messages", "gen_ai.input.messages"):
+            with self.subTest(key=key):
+                messages = normalize_traces([{"attributes": {key: history}}])[0]["messages"]
+                self.assertEqual(render_chat(messages).trained_text, "")
+                self.assertEqual(messages[:-1], history)
+
+    def test_otel_combine_complementary_exporters(self) -> None:
+        for attrs in (
+            {"gen_ai.completion.0.content": "a", "gen_ai.input.messages": "q"},
+            {"gen_ai.prompt.0.content": "q", "gen_ai.output.messages": "a"},
+            {"llm.input_messages.0.message.content": "q", "gen_ai.completion.0.content": "a"},
+        ):
+            with self.subTest(attrs=attrs):
+                self.assertEqual(normalize_traces([{"attributes": attrs}])[0]["messages"], [{"role": "user", "content": "q"}, {"role": "assistant", "content": "a"}])
+
+    def test_otel_streamed_text_blocks(self) -> None:
+        for reason in ("end_turn", "max_tokens", "stop_sequence", "pause_turn"):
+            attrs = {"gen_ai.completion": [{"role": "assistant", "content": t, "finish_reason": reason} for t in ("Here is", " the answer [1]")]}
+            with self.subTest(reason=reason):
+                self.assertEqual(normalize_traces([{"attributes": attrs}])[0]["messages"], [{"role": "assistant", "content": "Here is the answer [1]"}])
+
+    def test_otel_structured_tool_message_and_cut_off_envelopes(self) -> None:
+        files = [{"type": "file", "name": "a.py"}, {"type": "directory", "name": "src"}]
+        attrs = {"gen_ai.input.messages": [{"role": "tool", "content": files, "tool_call_id": "t"}], "gen_ai.output.messages": "ok"}
+        messages = normalize_traces([{"attributes": attrs}])[0]["messages"]
+        self.assertEqual(json.loads(messages[0]["content"]), files)
+        self.assertEqual(messages[0]["tool_call_id"], "t")
+        for key in ("content", "type", "tool_calls", "id", "name", "other"):
+            with self.subTest(key=key):
+                attrs["gen_ai.output.messages"] = '[{"' + key + '":"cut off'
+                self.assertEqual(normalize_traces_with_stats([{"attributes": attrs}]), ([], {"otel:incomplete": 1}))
+
     def test_otel_zero_id_and_split_conflict(self) -> None:
         attrs = {
             "gen_ai.completion.0.content": json.dumps([{"type": "tool_use", "name": "lookup", "id": 0, "input": None}]),

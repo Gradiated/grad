@@ -525,7 +525,7 @@ def _indexed_messages(attrs: dict[str, Any], prefix: str, default_role: str) -> 
     # a missing fragment of a single tool-use reply is not recoverable.
     alternatives = default_role == "assistant" and all(
         item.get("message.role", item.get("role", "assistant")) == "assistant"
-        and item.get("message.finish_reason", item.get("finish_reason")) in ("stop", "length", "end_turn", "max_tokens", "tool_calls")
+        and item.get("message.finish_reason", item.get("finish_reason")) in ("stop", "length", "tool_calls")
         for item in indexed.values()
     )
     if not alternatives and indexed and max(indexed) != len(indexed) - 1:
@@ -539,13 +539,15 @@ def _indexed_messages(attrs: dict[str, Any], prefix: str, default_role: str) -> 
             raise IncompleteSpan("missing indexed message content")
         elif default_role == "user":
             items.append(msg)  # keep uncaptured assistant turns in the input history
-    if indexed and not items:
-        # No choice was captured. A masked placeholder prevents last-turn SFT
-        # from selecting an earlier answer if no other exporter has the reply.
-        return [{"role": "assistant", "content": "", "train": False}]
-    # OpenLLMetry can index the blocks of one Anthropic tool-use reply separately.
-    split_reply = prefix == "gen_ai.completion" and len(items) > 1 and all(
-        m.get("role", "assistant") == "assistant" and m.get("finish_reason") == "tool_use" for m in items
+    # OpenLLMetry indexes Anthropic streaming blocks separately, with one
+    # shared stop reason. These are fragments of a single response.
+    if not items:
+        return []
+    reason = items[0].get("finish_reason")
+    split_reply = (
+        prefix == "gen_ai.completion" and len(items) > 1
+        and reason in ("tool_use", "end_turn", "max_tokens", "stop_sequence", "pause_turn")
+        and all(m.get("role", "assistant") == "assistant" and m.get("finish_reason") == reason for m in items)
     )
     if prefix == "gen_ai.completion" and any(m.get("role") == "thinking" for m in items):
         split_reply = True
@@ -574,7 +576,7 @@ def _indexed_messages(attrs: dict[str, Any], prefix: str, default_role: str) -> 
         else:
             messages.extend(_parts_messages({**msg, "parts": parts}, default_role, separator="\n"))
     if split_reply:
-        return _parts_messages({**items[0], "role": "assistant", "parts": reply_parts}, default_role, separator="\n")
+        return _parts_messages({**items[0], "role": "assistant", "parts": reply_parts}, default_role)
     return messages
 
 
@@ -643,7 +645,7 @@ def _json_messages(value: Any, default_role: str) -> list[dict[str, Any]]:
         try:
             value = json.loads(value)
         except ValueError:
-            if re.match(r'^\s*(?:\[\s*)?\{\s*"(?:role|parts|messages|message)"\s*:', value):
+            if re.match(r"^\s*(?:\[\s*)?\{", value):
                 raise IncompleteSpan("truncated message envelope") from None
             return [{"role": default_role, "content": value}]
     if isinstance(value, dict) and "role" not in value:
@@ -676,6 +678,10 @@ def _json_message(msg: dict[str, Any], default_role: str) -> list[dict[str, Any]
         raise IncompleteSpan("unsupported provider item")
     if isinstance(msg.get("parts"), list):
         return _parts_messages(msg, default_role)
+    if msg.get("role") == "tool" and isinstance(msg.get("content"), (list, dict)):
+        if msg.get("tool_calls"):
+            raise IncompleteSpan("tool result contains additional calls")
+        return [message({**msg, "content": _result_content(msg["content"])}, "tool")]
     calls = msg.get("tool_calls")
     calls = [c for c in calls if isinstance(c, dict)] if isinstance(calls, list) else []
     calls = [{**c, **c["function"]} if isinstance(c.get("function"), dict) else c for c in calls]
@@ -726,8 +732,8 @@ def _check_calls(messages: list[dict[str, Any]], attrs: dict[str, Any]) -> None:
 
 def _span_history(attrs: dict[str, Any]) -> list[dict[str, Any]]:
     """Prefer a complete exchange to fragments from another exporter on the same span."""
-    partial = []
-    missing_reply = "gen_ai.output.messages" in attrs
+    history = []
+    reply = []
     incomplete = False
     for prompt, completion in (
         ("gen_ai.prompt", "gen_ai.completion"),
@@ -736,9 +742,7 @@ def _span_history(attrs: dict[str, Any]) -> list[dict[str, Any]]:
     ):
         try:
             if prompt == "gen_ai.input.messages":
-                if prompt not in attrs:
-                    continue
-                inputs = _json_messages(attrs[prompt], "user")
+                inputs = _json_messages(attrs.get(prompt), "user")
                 outputs = _json_messages(_first_choice(attrs.get(completion)), "assistant")
             else:
                 inputs = _indexed_messages(attrs, prompt, "user")
@@ -752,25 +756,28 @@ def _span_history(attrs: dict[str, Any]) -> list[dict[str, Any]]:
         captured = any(m["role"] == "assistant" and not _is_empty_reply(m) for m in outputs)
         if inputs and captured:
             return messages
-        if outputs and not captured:
-            missing_reply = True
-        if inputs or captured:
-            partial.append((messages, captured))
+        if inputs and not history:
+            history = inputs
+        if captured and not reply:
+            reply = outputs
+
+    # A complete source always wins. Otherwise combine complementary halves
+    # from this span, checking the media budget for the assembled history.
+    if history and reply:
+        messages = history + reply
+        _check_media(messages)
+        return messages
     if incomplete:
-        # A prompt can stand alone. Do not promote an earlier assistant turn to
-        # a training target when the full exchange failed validation.
-        for messages, _ in partial:
-            if all(m["role"] in ("system", "user") for m in messages):
-                return messages
+        if history and all(m["role"] in ("system", "user") for m in history):
+            return history
         raise IncompleteSpan("no usable history in any exporter")
-    if not partial:
-        return []
-    messages, captured = partial[0]
-    # Completion metadata and the input transcript may be exported separately.
-    # Preserve the last-turn mask even when the chosen history lacks an output.
-    if missing_reply and not captured and not _is_empty_reply(messages[-1]) and any(m["role"] == "assistant" for m in messages):
-        messages.append({"role": "assistant", "content": "", "train": False})
-    return messages
+    if reply:
+        return reply
+    # Even absent completion attributes must not promote a history turn to
+    # the last assistant training target.
+    if any(m["role"] == "assistant" for m in history) and not _is_empty_reply(history[-1]):
+        history.append({"role": "assistant", "content": "", "train": False})
+    return history
 
 
 def otel_messages(attrs: dict[str, Any]) -> list[dict[str, Any]]:
