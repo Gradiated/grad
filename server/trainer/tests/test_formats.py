@@ -912,6 +912,35 @@ class ConnectorEdgeCaseTests(unittest.TestCase):
         attrs = {"gen_ai.completion.0.tool_calls.count": 0, "llm.input_messages.0.message.content": "prompt"}
         self.assertEqual(normalize_traces([{"attributes": attrs}])[0]["messages"], [{"role": "user", "content": "prompt"}])
 
+        # The final reply marker and the history may come from different exporters.
+        for prompt, marker in (
+            ("llm.input_messages", "gen_ai.completion.0.tool_calls.count"),
+            ("gen_ai.prompt", "llm.output_messages.0.message.finish_reason"),
+            ("gen_ai.input.messages", "gen_ai.completion.0.contents.count"),
+        ):
+            with self.subTest(prompt=prompt):
+                attrs = {prompt: history, marker: 0}
+                messages = normalize_traces([{"attributes": attrs}])[0]["messages"]
+                self.assertEqual(messages[:-1], history)
+                self.assertEqual(render_chat(messages).trained_text, "")
+                self.assertFalse(messages[-1]["train"])
+
+    def test_otel_recover_truncated_call_and_sparse_choices(self) -> None:
+        call = {"id": "t", "name": "lookup", "arguments": '{"a":1}'}
+        cut = {**call, "arguments": '{"a":'}
+        for copies in ([cut, call], [call, cut]):
+            with self.subTest(copies=copies):
+                attrs = {"gen_ai.completion": [{"tool_calls": copies}]}
+                calls = normalize_traces([{"attributes": attrs}])[0]["messages"][0]["tool_calls"]
+                self.assertEqual([c["function"]["arguments"] for c in calls], ['{"a":1}'])
+        for prefix in ("gen_ai.completion", "llm.output_messages"):
+            with self.subTest(prefix=prefix):
+                prompt = "gen_ai.prompt" if prefix == "gen_ai.completion" else "llm.input_messages"
+                attrs = {f"{prompt}.0.content": "q", f"{prefix}.1.content": "answer", f"{prefix}.1.finish_reason": "stop"}
+                self.assertEqual(normalize_traces([{"attributes": attrs}])[0]["messages"][-1]["content"], "answer")
+        split = {"gen_ai.completion.1.content": "fragment", "gen_ai.completion.1.finish_reason": "tool_use"}
+        self.assertEqual(normalize_traces_with_stats([{"attributes": split}]), ([], {"otel:incomplete": 1}))
+
     def test_otel_zero_id_and_split_conflict(self) -> None:
         attrs = {
             "gen_ai.completion.0.content": json.dumps([{"type": "tool_use", "name": "lookup", "id": 0, "input": None}]),

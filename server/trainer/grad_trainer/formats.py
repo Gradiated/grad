@@ -244,8 +244,8 @@ def otel_attributes(row: dict[str, Any]) -> dict[str, Any]:
     return {}
 
 
-def _indexed(attrs: dict[str, Any], prefix: str, *, contiguous: bool = False) -> list[dict[str, Any]]:
-    """The objects of a flattened list, in index order (``prefix.0.field``, ``prefix.1.field``, ...)."""
+def _indexed_fields(attrs: dict[str, Any], prefix: str) -> dict[int, dict[str, Any]]:
+    """The objects of a flattened list, keyed by index (``prefix.0.field``, ``prefix.1.field``, ...)."""
     items: dict[int, dict[str, Any]] = {}
     for key, val in attrs.items():
         if key.startswith(f"{prefix}."):
@@ -256,8 +256,11 @@ def _indexed(attrs: dict[str, Any], prefix: str, *, contiguous: bool = False) ->
                 except ValueError as exc:
                     raise IncompleteSpan("invalid span index") from exc
                 items.setdefault(position, {})[field] = val
-    if contiguous and items and max(items) != len(items) - 1:
-        raise IncompleteSpan("missing entry in indexed history")
+    return items
+
+
+def _indexed(attrs: dict[str, Any], prefix: str) -> list[dict[str, Any]]:
+    items = _indexed_fields(attrs, prefix)
     return [items[i] for i in sorted(items)]
 
 
@@ -504,7 +507,7 @@ def _message_parts(parts: list[dict[str, Any]], calls: list[dict[str, Any]], blo
     complete_ids = set()
     for call in calls:
         cid = _call_id(call)
-        if cid is not None and call.get("name") and not _blank_arguments(call.get("arguments")):
+        if cid is not None and call.get("name") and _json_object(call.get("arguments")) is not None:
             if cid in complete_ids:
                 raise IncompleteSpan("repeated tool call ID")
             complete_ids.add(cid)
@@ -517,8 +520,18 @@ def _indexed_messages(attrs: dict[str, Any], prefix: str, default_role: str) -> 
     and OpenInference (``0.message.content``, ``0.message.tool_calls.0.tool_call.function.name``)."""
     messages = []
     items = []
-    indexed = _indexed(attrs, prefix, contiguous=True)
-    for item in indexed:
+    indexed = _indexed_fields(attrs, prefix)
+    # Independent choices can be sampled sparsely. A missing history turn or
+    # a missing fragment of a single tool-use reply is not recoverable.
+    alternatives = default_role == "assistant" and all(
+        item.get("message.role", item.get("role", "assistant")) == "assistant"
+        and item.get("message.finish_reason", item.get("finish_reason")) in ("stop", "length", "end_turn", "max_tokens", "tool_calls")
+        for item in indexed.values()
+    )
+    if not alternatives and indexed and max(indexed) != len(indexed) - 1:
+        raise IncompleteSpan("missing entry in indexed history")
+    for index in sorted(indexed):
+        item = indexed[index]
         msg = {key.removeprefix("message."): val for key, val in item.items()}
         if "content" in msg or _indexed(msg, "tool_calls") or _indexed(msg, "contents"):
             items.append(msg)
@@ -714,6 +727,7 @@ def _check_calls(messages: list[dict[str, Any]], attrs: dict[str, Any]) -> None:
 def _span_history(attrs: dict[str, Any]) -> list[dict[str, Any]]:
     """Prefer a complete exchange to fragments from another exporter on the same span."""
     partial = []
+    missing_reply = "gen_ai.output.messages" in attrs
     incomplete = False
     for prompt, completion in (
         ("gen_ai.prompt", "gen_ai.completion"),
@@ -738,16 +752,25 @@ def _span_history(attrs: dict[str, Any]) -> list[dict[str, Any]]:
         captured = any(m["role"] == "assistant" and not _is_empty_reply(m) for m in outputs)
         if inputs and captured:
             return messages
+        if outputs and not captured:
+            missing_reply = True
         if inputs or captured:
-            partial.append(messages)
+            partial.append((messages, captured))
     if incomplete:
         # A prompt can stand alone. Do not promote an earlier assistant turn to
         # a training target when the full exchange failed validation.
-        for messages in partial:
+        for messages, _ in partial:
             if all(m["role"] in ("system", "user") for m in messages):
                 return messages
         raise IncompleteSpan("no usable history in any exporter")
-    return partial[0] if partial else []
+    if not partial:
+        return []
+    messages, captured = partial[0]
+    # Completion metadata and the input transcript may be exported separately.
+    # Preserve the last-turn mask even when the chosen history lacks an output.
+    if missing_reply and not captured and not _is_empty_reply(messages[-1]) and any(m["role"] == "assistant" for m in messages):
+        messages.append({"role": "assistant", "content": "", "train": False})
+    return messages
 
 
 def otel_messages(attrs: dict[str, Any]) -> list[dict[str, Any]]:
