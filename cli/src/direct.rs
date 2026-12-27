@@ -7,6 +7,7 @@ use std::path::Path;
 use std::process::Stdio;
 use tokio::io::AsyncWriteExt;
 
+pub(crate) mod tracking;
 mod training;
 #[cfg(unix)]
 pub use training::calibrate;
@@ -49,6 +50,8 @@ pub(crate) async fn invoke_runtime(
         }
         _ => error.into(),
     })?;
+    cmd.env_remove("GRAD_API_KEY")
+        .env_remove("GRADIATED_API_KEY");
     cmd.env(
         "GRAD_DEV_MODELS",
         std::env::var("GRAD_DEV_MODELS").unwrap_or_else(|_| "1".into()),

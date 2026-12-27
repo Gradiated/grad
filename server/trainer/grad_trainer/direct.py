@@ -113,7 +113,11 @@ def _train(args: dict, device: Device, stdout, locks: contextlib.ExitStack) -> d
         if args["plan"]:
             return resolved
         config = resolved["resolved_config"]
-        run_id = "run_" + uuid4().hex
+        run_id = args.get("run_id")
+        if run_id is None:
+            run_id = "run_" + uuid4().hex
+        elif len(run_id) != 28 or not run_id.startswith("run_") or any(c not in "0123456789abcdef" for c in run_id[4:]):
+            raise ValueError("Invalid local execution ID")
         directory = Path(".grad/runs") / run_id
         local = LocalRun.create(directory, resolved, Path(args["records_path"]), args.get("resume"))
         locks.enter_context(run_lock(directory))

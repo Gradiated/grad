@@ -1,0 +1,375 @@
+//! A delivery cursor over the direct trainer's existing append-only journal.
+//! The trainer never handles workspace credentials or waits on HTTP.
+use super::{invoke, json, CliError, CliResult, Ctx, Runtime, Value};
+use grad_sdk::{
+    config::{self, ConfigFile, Profile, Source},
+    Client, DeviceMetric, DeviceRunReport, DeviceRunReportStatus as Status, WhoamiResponse,
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs::{self, File},
+    io::{self, BufRead, BufReader, Seek, Write},
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+const OWNER: &str = "device_reporting";
+#[derive(Serialize, Deserialize, PartialEq)]
+struct Owner {
+    server: String,
+    workspace: String,
+    identity: String,
+}
+
+pub(crate) fn bind_login(ctx: &Ctx, profile: &mut Profile, who: Option<WhoamiResponse>) {
+    // Migration requires a verified, explicit login. A token refresh or a
+    // profile copied from an older CLI must never start exporting history.
+    profile.extra.remove(OWNER);
+    let Some(who) = who else { return };
+    let Some(identity) = who.execution_identity.filter(|s| !s.is_empty()) else {
+        return;
+    };
+    if who.workspace_id.is_empty() {
+        return;
+    }
+    let server = config::normalize_base_url(
+        profile
+            .base_url
+            .as_deref()
+            .unwrap_or(config::DEFAULT_BASE_URL),
+    );
+    let owner = Owner {
+        server,
+        workspace: who.workspace_id,
+        identity,
+    };
+    ctx.out.note(format!("New local text SFT runs share settings, input fingerprints and metrics with workspace {}. Training examples stay on this device.",owner.workspace));
+    profile.extra.insert(OWNER.into(), json!(owner));
+}
+
+fn owner(client: &Client) -> Option<Owner> {
+    let r = client.resolved_config();
+    if matches!(r.api_key_source, Source::Environment) {
+        return None;
+    }
+    let file = ConfigFile::load(r.config_path.as_deref()?).ok()?;
+    let profile = file.profiles.get(&r.profile)?;
+    let saved = profile.api_key.as_ref().or(profile.access_token.as_ref())?;
+    if r.api_key.as_ref() != Some(saved)
+        || (profile.api_key.is_some() && !matches!(r.api_key_source, Source::Profile(_)))
+    {
+        return None;
+    }
+    let owner: Owner = serde_json::from_value(profile.extra.get(OWNER)?.clone()).ok()?;
+    (owner.server == r.base_url).then_some(owner)
+}
+
+#[derive(Serialize, Deserialize)]
+struct Delivery {
+    owner: Owner,
+    directory: PathBuf,
+    report: DeviceRunReport,
+    position: u64,
+}
+
+fn outbox() -> CliResult<PathBuf> {
+    Ok(crate::local::data_dir()?.join("device-reports"))
+}
+fn private_dir(dir: &Path) -> CliResult {
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.recursive(true).create(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = dir.symlink_metadata()?;
+        if !meta.is_dir() || meta.permissions().mode() & 0o077 != 0 {
+            return Err(CliError::usage(
+                "Device reports require a private directory (0700)",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn read_metrics(path: &Path, start: u64) -> io::Result<(Vec<DeviceMetric>, u64)> {
+    let file = match File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound && start == 0 => return Ok((vec![], 0)),
+        Err(e) => return Err(e),
+    };
+    let mut reader = BufReader::new(file);
+    reader.seek(io::SeekFrom::Start(start))?;
+    let mut position = start;
+    let mut batch = vec![];
+    while batch.len() < 128 {
+        let mut line = String::new();
+        let size = reader.read_line(&mut line)?;
+        if !line.ends_with('\n') {
+            break;
+        }
+        // Project into the contract. No text, loggers, or arbitrary evaluation
+        // fields from a future trainer may enter the outbound request.
+        let row: Value = serde_json::from_str(&line)?;
+        let mut point: DeviceMetric = serde_json::from_value(row.clone())?;
+        point.eval_loss = point
+            .eval_loss
+            .or_else(|| row["eval_metrics"]["eval_loss"].as_f64());
+        batch.push(point);
+        position += size as u64;
+    }
+    Ok((batch, position))
+}
+
+impl Delivery {
+    fn save(&self, dir: &Path) -> CliResult {
+        let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+        temp.write_all(&serde_json::to_vec(self).map_err(io::Error::other)?)?;
+        temp.as_file().sync_all()?;
+        temp.persist(dir.join("state.json")).map_err(|e| e.error)?;
+        Ok(())
+    }
+
+    async fn flush(&mut self, client: &Client, dir: &Path) -> CliResult<bool> {
+        if owner(client).as_ref() != Some(&self.owner) {
+            return Err(CliError::usage(
+                "Sign back into the original workspace to deliver local results.",
+            ));
+        }
+        if self.report.dataset_sha256.is_empty() {
+            let hash = fs::read_to_string(self.directory.join("records.sha256"))?;
+            if hash.len() != 64 {
+                return Err(CliError::usage("Waiting for the local snapshot."));
+            }
+            self.report.dataset_sha256 = hash;
+            self.save(dir)?;
+        }
+        loop {
+            let (metrics, position) =
+                read_metrics(&self.directory.join("metrics.jsonl"), self.position)?;
+            let count = metrics.len();
+            let mut batch = self.report.clone();
+            batch.metrics = metrics;
+            if count == 128 {
+                batch.status = Status::Running
+            }
+            let ack = client.runs().report_device(&batch).await?;
+            // If a reply was lost, the next batch can overlap the committed
+            // prefix. Advance only to the server's acknowledged boundary.
+            let delta = ack.offset - self.report.offset;
+            if delta < 0 || delta > count as i64 || (count != 0 && delta == 0) {
+                return Err(CliError::usage("Unexpected workspace metric cursor."));
+            }
+            if delta > 0 {
+                self.position = if delta == count as i64 {
+                    position
+                } else {
+                    let mut reader =
+                        BufReader::new(File::open(self.directory.join("metrics.jsonl"))?);
+                    reader.seek(io::SeekFrom::Start(self.position))?;
+                    for _ in 0..delta {
+                        reader.skip_until(b'\n')?;
+                    }
+                    reader.stream_position()?
+                };
+                self.report.offset = ack.offset;
+                self.save(dir)?;
+            }
+            if count < 128 && delta == count as i64 {
+                if self.report.status != Status::Running {
+                    fs::remove_file(dir.join("state.json"))?;
+                    let _ = fs::remove_dir(dir);
+                }
+                return Ok(ack.cancel_requested);
+            }
+        }
+    }
+}
+
+pub(super) async fn execute(
+    ctx: &Ctx,
+    args: &mut Value,
+    mode: Runtime,
+) -> CliResult<Option<Value>> {
+    let Some((client, owner)) = ctx
+        .client_sync()
+        .ok()
+        .and_then(|c| owner(&c).map(|o| (c, o)))
+    else {
+        return invoke(ctx, args, mode).await;
+    };
+    let plan = &args["resolved"];
+    let Some(config) = grad_core::device_config(&plan["resolved_config"])
+        .filter(|_| plan["local_data"]["has_images"] != true)
+    else {
+        ctx.out
+            .warn("This recipe stays on device. Workspace progress currently supports text SFT.");
+        return invoke(ctx, args, mode).await;
+    };
+    ctx.out.note(format!(
+        "Training locally · $0 compute · sharing progress with {} · examples stay here",
+        owner.workspace
+    ));
+    let sharing = json!({"workspace_id":owner.workspace,"metrics":true,"dataset":false});
+    if args["plan"] == true {
+        let mut output = invoke(ctx, args, mode).await?;
+        if let Some(data) = output.as_mut() {
+            data["sharing"] = sharing;
+        }
+        return Ok(output);
+    }
+    let mut bytes = [0u8; 12];
+    getrandom::getrandom(&mut bytes)
+        .map_err(|e| CliError::general("execution_id", e.to_string()))?;
+    let run_id = format!("run_{}", hex::encode(bytes));
+    let root = outbox()?;
+    private_dir(&root)?;
+    let dir = root.join(&run_id);
+    private_dir(&dir)?;
+    let guard = File::open(&dir)?;
+    guard.try_lock().map_err(io::Error::other)?;
+    let report = DeviceRunReport {
+        run_id: run_id.clone(),
+        execution_identity: owner.identity.clone(),
+        project: args["project"].as_str().map(str::to_owned),
+        total_steps: plan["estimated_steps"].as_i64().unwrap_or_default(),
+        config: serde_json::from_value(config).map_err(io::Error::other)?,
+        status: Status::Running,
+        ..Default::default()
+    };
+    let mut job = Delivery {
+        owner,
+        directory: std::env::current_dir()?.join(".grad/runs").join(&run_id),
+        report,
+        position: 0,
+    };
+    job.save(&dir)?;
+    args["run_id"] = json!(run_id);
+    ctx.out.note(format!(
+        "Follow from another machine with grad runs watch {run_id}"
+    ));
+    let mut cancelled = false;
+    let mut training = Box::pin(invoke(ctx, args, mode));
+    let mut result = loop {
+        tokio::select! {
+            result=&mut training=>break result,
+            cancel=async{
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                job.flush(&client,&dir).await.unwrap_or(false)
+            }=>if cancel && !cancelled {
+                cancelled=true;
+                #[cfg(unix)]
+                let _=ctx.shutdown.send(rustix::process::Signal::INT);
+            }
+        }
+    };
+    job.report.status = match &result {
+        Ok(Some(_)) => Status::Completed,
+        Err(e) if cancelled || matches!(e.exit, 130 | 143) => Status::Cancelled,
+        _ => Status::Failed,
+    };
+    let delivered = if !job.directory.join("records.sha256").is_file() {
+        let _ = fs::remove_file(dir.join("state.json"));
+        let _ = fs::remove_dir(&dir);
+        false
+    } else {
+        job.save(&dir).is_ok()
+            && matches!(
+                tokio::time::timeout(Duration::from_secs(6), job.flush(&client, &dir)).await,
+                Ok(Ok(_))
+            )
+    };
+    if !delivered && dir.exists() {
+        ctx.out.warn(format!(
+            "Progress for {run_id} is pending. Run grad runs list when connected to retry."
+        ));
+    }
+    if let Ok(Some(data)) = &mut result {
+        data["run_id"] = json!(run_id);
+        data["sharing"] = sharing;
+        data["sharing"]["delivered"] = json!(delivered);
+    }
+    result
+}
+
+pub(crate) async fn retry(ctx: &Ctx, client: &Client) {
+    let Some(account) = owner(client) else { return };
+    let Ok(root) = outbox() else { return };
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    let retry = async {
+        for entry in entries.flatten() {
+            if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            let dir = entry.path();
+            let Ok(lock) = File::open(&dir) else { continue };
+            if lock.try_lock().is_err() {
+                continue;
+            }
+            let Ok(state) = fs::read(dir.join("state.json")) else {
+                continue;
+            };
+            let Ok(mut job) = serde_json::from_slice::<Delivery>(&state) else {
+                continue;
+            };
+            if job.owner != account {
+                continue;
+            }
+            if job.report.status == Status::Running {
+                // A killed CLI leaves its journal behind. The trainer may
+                // still be unwinding. Wait for its own lock before recovery.
+                if let Ok(f) = File::open(job.directory.join(".run.lock")) {
+                    if f.try_lock_shared().is_err() {
+                        continue;
+                    }
+                }
+                job.report.status = if job.directory.join("artifact.grad.tar.gz").is_file() {
+                    Status::Completed
+                } else {
+                    Status::Failed
+                };
+                if job.save(&dir).is_err() {
+                    continue;
+                }
+            }
+            if job.flush(client, &dir).await.is_err() {
+                ctx.out
+                    .warn(format!("Pending device report for {}.", job.report.run_id));
+            }
+        }
+    };
+    if tokio::time::timeout(Duration::from_secs(4), retry)
+        .await
+        .is_err()
+    {
+        ctx.out
+            .warn("Some device reports are pending. The workspace view may be incomplete.");
+    }
+}
+
+#[test]
+fn batches_resume_on_complete_lines_and_drop_unrelated_fields() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("metrics.jsonl");
+    let mut f = File::create(&path).unwrap();
+    for step in 1..=129 {
+        writeln!(f,"{}",json!({"step":step,"loss":0.2,"tokens":90,"eval_metrics":{"eval_loss":0.1,"example":"private"},"prompt":"private"})).unwrap();
+    }
+    write!(f, "{{\"step\":130").unwrap();
+    let (a, next) = read_metrics(&path, 0).unwrap();
+    assert_eq!(a.len(), 128);
+    assert_eq!(a[0].eval_loss, Some(0.1));
+    assert!(!json!(a).to_string().contains("private"));
+    let (b, end) = read_metrics(&path, next).unwrap();
+    assert_eq!(b.len(), 1);
+    assert_eq!(b[0].step, 129);
+    writeln!(f, ",\"tokens\":100,\"loss\":0.1}}").unwrap();
+    let (last, _) = read_metrics(&path, end).unwrap();
+    assert_eq!(last[0].step, 130);
+}

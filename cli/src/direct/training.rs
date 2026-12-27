@@ -160,7 +160,7 @@ pub(super) async fn run(ctx: &Ctx, mut request: Value) -> CliResult {
     } else {
         None
     };
-    let Some(mut data) = invoke(ctx, &request, mode).await? else {
+    let Some(mut data) = super::tracking::execute(ctx, &mut request, mode).await? else {
         return Ok(());
     };
     if let Some(config) = data.get("resolved_config") {

@@ -2077,6 +2077,7 @@ pub async fn runs(ctx: &Ctx, action: RunsCmd) -> CliResult {
             search,
             page: p,
         } => {
+            crate::direct::tracking::retry(ctx, &c).await;
             let explicit = project.is_some();
             let selected = if all_projects {
                 None
@@ -2394,7 +2395,14 @@ pub async fn runs(ctx: &Ctx, action: RunsCmd) -> CliResult {
                         ));
                     }
                     let r = c.runs().cancel(&r.id).await?;
-                    out.line(format!("✓ Run {} is {}", r.id, r.status));
+                    if r.cancel_requested == Some(true) && r.status.as_str() == "running" {
+                        out.line(format!(
+                            "Cancellation requested for {}. Waiting for the device.",
+                            r.id
+                        ));
+                    } else {
+                        out.line(format!("✓ Run {} is {}", r.id, r.status));
+                    }
                     out.done(&r)
                 }
                 ResolvedTarget::Trainer(t) => {

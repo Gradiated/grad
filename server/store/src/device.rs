@@ -99,14 +99,16 @@ impl Store {
                     .as_i64()
                     .and_then(|i| i32::try_from(i).ok())
                     .ok_or(StoreError::InvalidRecord)?;
-                if next < step || next > steps {
+                if next < 0 || next > steps {
                     return Err(StoreError::InvalidRecord);
                 }
-                step = next;
+                // An OOM retry may resume from an earlier checkpoint. The
+                // journal cursor, not the optimizer step, orders deliveries.
+                step = step.max(next);
                 point["timestamp"] = timestamp.clone();
                 point["cost_usd"] = json!(0.0);
                 cursor += 1;
-                let seq = event(&tx, id, 1, "metric", &cursor.to_string(), step, &point)
+                let seq = event(&tx, id, 1, "metric", &cursor.to_string(), next, &point)
                     .await?
                     .ok_or(StoreError::Conflict)?;
                 if cursor == offset + metrics.len() as i64 {

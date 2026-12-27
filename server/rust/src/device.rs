@@ -77,6 +77,9 @@ pub(super) async fn report(
     }
     let config = grad_core::device_config(&body.config)
         .ok_or_else(|| Problem::invalid("Expected a text SFT plan."))?;
+    if !valid_config(&config) {
+        return Err(Problem::invalid("Invalid SFT settings."));
+    }
     check_slug(config["name"].as_str().unwrap_or_default())?;
     if grad_core::model_size(config["model"].as_str().unwrap_or_default()).is_none() {
         return Err(Problem::invalid("Expected a catalog model."));
@@ -100,4 +103,51 @@ pub(super) async fn report(
             )
             .await?,
     ))
+}
+
+// A report is an observation, so we never ask the scheduler to plan it.
+// Reject incompatible field types before a single report can break decoding
+// of an entire page of runs.
+fn valid_config(c: &Value) -> bool {
+    [
+        "rule_version",
+        "template_revision",
+        "lr_source",
+        "schedule",
+        "train_on",
+        "thinking",
+        "reduction",
+        "select",
+    ]
+    .iter()
+    .all(|k| c[k].is_string())
+        && [
+            "epochs",
+            "batch_size",
+            "eval_every_steps",
+            "checkpoint_every_steps",
+            "checkpoint_ttl_days",
+        ]
+        .iter()
+        .all(|k| c[k].as_i64().is_some())
+        && c["lr"].is_number()
+        && c["warmup"].is_number()
+        && c["preserve_thinking"].is_boolean()
+        && (c["reasoning_effort"].is_null() || c["reasoning_effort"].is_string())
+        && c["adapter"]["kind"] == "lora"
+        && ["rank", "alpha"]
+            .iter()
+            .all(|k| c["adapter"][k].as_i64().is_some())
+        && ["merge_on_export", "train_multimodal_projector"]
+            .iter()
+            .all(|k| c["adapter"][k].is_boolean())
+        && c["split"]["strategy"].is_string()
+        && c["split"]["eval_fraction"].is_number()
+        && ["seed", "train_records", "eval_records"]
+            .iter()
+            .all(|k| c["split"][k].as_i64().is_some())
+        && c["optimizer"]["kind"] == "adamw"
+        && ["weight_decay", "grad_clip"]
+            .iter()
+            .all(|k| c["optimizer"][k].is_number())
 }

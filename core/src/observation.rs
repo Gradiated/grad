@@ -46,13 +46,9 @@ pub fn device_config(config: &Value) -> Option<Value> {
                 "alpha",
                 "merge_on_export",
                 "train_multimodal_projector",
-                "quantization",
             ][..],
         ),
-        (
-            "optimizer",
-            &["kind", "weight_decay", "grad_clip", "eps"][..],
-        ),
+        ("optimizer", &["kind", "weight_decay", "grad_clip"][..]),
         (
             "split",
             &[
