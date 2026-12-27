@@ -28,23 +28,42 @@ pub(crate) async fn export_for_inference(
 
 // Runtime installation and GPU interpreter discovery can block on disk or a subprocess.
 pub(crate) async fn trainer_command(
+    ctx: &Ctx,
     device: Option<&str>,
     mode: Runtime,
     offline: bool,
 ) -> CliResult<std::process::Command> {
     let cache = crate::local::data_dir()?.join("runtime");
     let device = device.map(str::to_owned);
-    tokio::task::spawn_blocking(move || {
-        grad_runtime::command_with_offline(&cache, device.as_deref(), mode, offline)
-    })
-    .await
-    .map_err(std::io::Error::other)?
-    .map_err(|error| match error.kind() {
-        std::io::ErrorKind::InvalidInput | std::io::ErrorKind::Unsupported => {
-            CliError::usage(error.to_string())
+    let setup = std::sync::Arc::new(grad_runtime::Setup::default());
+    let task = setup.clone();
+    #[cfg(unix)]
+    let mut shutdown = ctx.shutdown.subscribe();
+    let prepare =
+        tokio::task::spawn_blocking(move || task.command(&cache, device.as_deref(), mode, offline));
+    #[cfg(unix)]
+    let result = {
+        tokio::pin!(prepare);
+        tokio::select! {
+            biased;
+            Ok(signal) = shutdown.recv() => {
+                setup.cancel();
+                let _ = prepare.await;
+                return Err(CliError::silent_exit(if signal == rustix::process::Signal::INT {130} else {143}));
+            }
+            result = &mut prepare => result,
         }
-        _ => error.into(),
-    })
+    };
+    #[cfg(not(unix))]
+    let result = prepare.await;
+    result
+        .map_err(std::io::Error::other)?
+        .map_err(|error| match error.kind() {
+            std::io::ErrorKind::InvalidInput | std::io::ErrorKind::Unsupported => {
+                CliError::usage(error.to_string())
+            }
+            _ => error.into(),
+        })
 }
 
 pub(crate) async fn invoke_runtime(
@@ -58,8 +77,13 @@ pub(crate) async fn invoke_runtime(
     } else {
         mode
     };
-    let mut cmd =
-        trainer_command(request["device"].as_str(), mode, request["offline"] == true).await?;
+    let mut cmd = trainer_command(
+        ctx,
+        request["device"].as_str(),
+        mode,
+        request["offline"] == true,
+    )
+    .await?;
     cmd.env_remove("GRAD_API_KEY")
         .env_remove("GRADIATED_API_KEY");
     cmd.env(

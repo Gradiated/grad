@@ -1,7 +1,9 @@
 //! Version-matched Python runtime shared by the CLI and the local job executor.
 //! A system Python override is optional. uv installs only the selected backend's lock.
+mod setup;
 mod uv;
 use flate2::read::GzDecoder;
+pub use setup::Setup;
 use sha2::{Digest, Sha256};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -154,7 +156,7 @@ pub fn python(cache: &Path) -> io::Result<Command> {
     let mut cmd = if let Some(python) = std::env::var_os("GRAD_TRAINER_PYTHON") {
         Command::new(python)
     } else {
-        let mut uv = Command::new(uv::resolve(cache, false)?);
+        let mut uv = Command::new(uv::resolve(cache, false, &Setup::default())?);
         uv.args([
             "run",
             "--no-project",
@@ -290,21 +292,20 @@ fn keep_installed_python(get: impl Fn(&str) -> Option<String>) -> bool {
 
 // Triton compiles extensions on the first training step. A distro Python
 // can import torch and pass device discovery yet ship without Python.h.
-fn configure_python(uv: &mut Command, lock: &str, runtime: Runtime, offline: bool) {
+fn configure_python(setup: &Setup, uv: &mut Command, lock: &str, runtime: Runtime, offline: bool) {
     let gpu = matches!(lock, "gpu" | "rocm");
     uv.args(["--python", if gpu { "3.12" } else { "3.13" }]);
     // Offline training and calibration must use what's already installed.
     if !gpu || offline || !matches!(runtime, Runtime::Training | Runtime::Worker | Runtime::Nf4) {
         return;
     }
-    let ready = isolate(&mut uv_launcher(uv.get_program(), runtime))
+    let ready = setup.output(isolate(&mut uv_launcher(uv.get_program(), runtime))
         .args([
             "run", "--offline", "--no-project", "--no-config", "--python", "3.12",
             "python", "-I", "-S", "-c",
             "import sysconfig, pathlib; raise SystemExit(not (pathlib.Path(sysconfig.get_path('include')) / 'Python.h').is_file())",
-        ])
-        .output()
-        .is_ok_and(|result| result.status.success());
+        ]))
+        .is_ok_and(|result| result.0.success());
     if !ready {
         // Older uv releases don't recognize the --managed-python flag.
         uv.env("UV_PYTHON_PREFERENCE", "only-managed");
@@ -314,6 +315,7 @@ fn configure_python(uv: &mut Command, lock: &str, runtime: Runtime, offline: boo
 // A long-lived uv run supervisor would retain installer credentials in
 // its initial environment. Finish setup before starting the private worker.
 fn worker_python(
+    setup: &Setup,
     mut uv: Command,
     cache: &Path,
     requirements: &Path,
@@ -323,14 +325,14 @@ fn worker_python(
         if offline {
             cmd.env("UV_OFFLINE", "1");
         }
-        let output = cmd.output()?;
-        if !output.status.success() {
+        let (status, stdout) = setup.output(cmd)?;
+        if !status.success() {
             // Installer diagnostics can contain authenticated URLs.
             return Err(io::Error::other(format!(
                 "Could not {step} for the training worker. Check uv's Python and package index settings, offline cache and disk space, or set GRAD_TRAINER_PYTHON."
             )));
         }
-        Ok(output.stdout)
+        Ok(stdout)
     };
     let program = uv.get_program().to_owned();
     let resolved = installer(
@@ -357,12 +359,24 @@ fn worker_python(
     let mut hash = Sha256::new();
     hash.update(python.canonicalize()?.as_os_str().as_encoded_bytes());
     hash.update(std::fs::read(requirements)?);
-    let root = cache.join("workers").join(hex::encode(hash.finalize()));
+    // Keep wheels and the worker environment on the same filesystem so
+    // uv can link the large CUDA packages instead of copying them.
+    let environments = match std::env::var_os("UV_CACHE_DIR").filter(|dir| !dir.is_empty()) {
+        Some(dir) => std::path::absolute(dir)?.join("grad-workers"),
+        None => cache.join("workers"),
+    };
+    let root = environments.join(hex::encode(hash.finalize()));
     std::fs::create_dir_all(&root)?;
     #[cfg(unix)]
     let _guard = {
         let file = std::fs::File::create(root.join("install.lock"))?;
-        rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive)?;
+        loop {
+            match rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
+                Ok(()) => break,
+                Err(rustix::io::Errno::WOULDBLOCK) => setup.pause()?,
+                Err(error) => return Err(error.into()),
+            }
+        }
         file
     };
     let env = root.join("venv");
@@ -413,90 +427,103 @@ pub fn command_with_offline(
     runtime: Runtime,
     offline: bool,
 ) -> io::Result<Command> {
-    let inherited = std::env::var("GRAD_TRAINER_DEVICE").ok();
-    let mut device = if runtime == Runtime::Cache {
-        "cpu"
-    } else {
-        device_selector(device, inherited.as_deref())
-    };
-    let backend = Backend::parse(device)?;
-    // A caller-supplied PyTorch build owns accelerator discovery. Only managed
-    // environments need a dependency lock for this host.
-    let mut metal_preview = false;
-    let (mut cmd, trainer) = if let Some(python) = std::env::var_os("GRAD_TRAINER_PYTHON") {
-        (launcher(python, runtime), install(cache)?)
-    } else if runtime == Runtime::Cache {
-        // Cache operations need no torch, device discovery or platform-specific lock.
-        let mut uv = Command::new(uv::resolve(cache, offline)?);
-        uv.args([
-            "run",
-            "--no-project",
-            "--no-config",
-            "--python",
-            ">=3.12,<3.14",
-            "python",
-        ]);
-        (uv, install(cache)?)
-    } else {
-        let lock = backend
-            .managed_lock(std::env::consts::OS, std::env::consts::ARCH, runtime)
-            .map_err(|why| {
-                io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    format!("Cannot use training device '{device}'. {why}"),
-                )
-            })?;
-        let trainer = install(cache)?;
-        if backend == Backend::Auto && lock == "cpu" {
-            device = "cpu";
-        }
-        let mut uv = uv_launcher(uv::resolve(cache, offline)?, runtime);
-        uv.args(["run", "--no-project", "--no-config"]);
-        configure_python(
-            &mut uv,
-            lock,
-            runtime,
-            offline || keep_installed_python(|k| std::env::var(k).ok()),
-        );
-        // Preview can ask Metal directly. A worker probe still needs to
-        // exercise PyTorch and its optimizer before advertising GPU support.
-        metal_preview = runtime == Runtime::Preview && lock == "mps";
-        let cpu_probe = matches!(runtime, Runtime::Preview | Runtime::Probe) && device == "cpu";
-        let requirements = trainer.join(format!("requirements-{lock}.lock"));
-        let cmd = if runtime == Runtime::Worker {
-            worker_python(uv, cache, &requirements, offline)?
+    Setup::default().command(cache, device, runtime, offline)
+}
+
+impl Setup {
+    pub fn command(
+        &self,
+        cache: &Path,
+        device: Option<&str>,
+        runtime: Runtime,
+        offline: bool,
+    ) -> io::Result<Command> {
+        let inherited = std::env::var("GRAD_TRAINER_DEVICE").ok();
+        let mut device = if runtime == Runtime::Cache {
+            "cpu"
         } else {
-            if !metal_preview && !cpu_probe {
-                uv.arg("--with-requirements").arg(requirements);
-            }
-            if runtime == Runtime::Mlx {
-                uv.arg("--with-requirements")
-                    .arg(trainer.join("requirements-mlx.lock"));
-            }
-            if runtime == Runtime::Nf4 {
-                uv.arg("--with-requirements")
-                    .arg(trainer.join("requirements-nf4.lock"));
-            }
-            uv.arg("python");
-            uv
+            device_selector(device, inherited.as_deref())
         };
-        (cmd, trainer)
-    };
-    const ENTRY_POINT: &str =
+        let backend = Backend::parse(device)?;
+        // A caller-supplied PyTorch build owns accelerator discovery. Only managed
+        // environments need a dependency lock for this host.
+        let mut metal_preview = false;
+        let (mut cmd, trainer) = if let Some(python) = std::env::var_os("GRAD_TRAINER_PYTHON") {
+            (launcher(python, runtime), install(cache)?)
+        } else if runtime == Runtime::Cache {
+            // Cache operations need no torch, device discovery or platform-specific lock.
+            let mut uv = Command::new(uv::resolve(cache, offline, self)?);
+            uv.args([
+                "run",
+                "--no-project",
+                "--no-config",
+                "--python",
+                ">=3.12,<3.14",
+                "python",
+            ]);
+            (uv, install(cache)?)
+        } else {
+            let lock = backend
+                .managed_lock(std::env::consts::OS, std::env::consts::ARCH, runtime)
+                .map_err(|why| {
+                    io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        format!("Cannot use training device '{device}'. {why}"),
+                    )
+                })?;
+            let trainer = install(cache)?;
+            if backend == Backend::Auto && lock == "cpu" {
+                device = "cpu";
+            }
+            let mut uv = uv_launcher(uv::resolve(cache, offline, self)?, runtime);
+            uv.args(["run", "--no-project", "--no-config"]);
+            configure_python(
+                self,
+                &mut uv,
+                lock,
+                runtime,
+                offline || keep_installed_python(|k| std::env::var(k).ok()),
+            );
+            // Preview can ask Metal directly. A worker probe still needs to
+            // exercise PyTorch and its optimizer before advertising GPU support.
+            metal_preview = runtime == Runtime::Preview && lock == "mps";
+            let cpu_probe = matches!(runtime, Runtime::Preview | Runtime::Probe) && device == "cpu";
+            let requirements = trainer.join(format!("requirements-{lock}.lock"));
+            let cmd = if runtime == Runtime::Worker {
+                worker_python(self, uv, cache, &requirements, offline)?
+            } else {
+                if !metal_preview && !cpu_probe {
+                    uv.arg("--with-requirements").arg(requirements);
+                }
+                if runtime == Runtime::Mlx {
+                    uv.arg("--with-requirements")
+                        .arg(trainer.join("requirements-mlx.lock"));
+                }
+                if runtime == Runtime::Nf4 {
+                    uv.arg("--with-requirements")
+                        .arg(trainer.join("requirements-nf4.lock"));
+                }
+                uv.arg("python");
+                uv
+            };
+            (cmd, trainer)
+        };
+        const ENTRY_POINT: &str =
         "import sys; sys.path.insert(0, sys.argv[1]); from grad_trainer.direct import main; main()";
-    isolate(&mut cmd)
-        .env("GRAD_TRAINER_DEVICE", device)
-        .args(["-I", "-B", "-c", ENTRY_POINT])
-        .arg(trainer);
-    if offline {
-        cmd.env("UV_OFFLINE", "1")
-            .env("HF_HUB_OFFLINE", "1")
-            .env("GRAD_OFFLINE", "1");
+        isolate(&mut cmd)
+            .env("GRAD_TRAINER_DEVICE", device)
+            .args(["-I", "-B", "-c", ENTRY_POINT])
+            .arg(trainer);
+        if offline {
+            cmd.env("UV_OFFLINE", "1")
+                .env("HF_HUB_OFFLINE", "1")
+                .env("GRAD_OFFLINE", "1");
+        }
+        if metal_preview {
+            cmd.arg("--metal-preview");
+        }
+        Ok(cmd)
     }
-    if metal_preview {
-        cmd.arg("--metal-preview");
-    }
-    Ok(cmd)
 }
 
 #[cfg(test)]
@@ -559,7 +586,7 @@ mod tests {
     fn triton_requires_an_interpreter_with_headers() {
         let managed = |lock, runtime, offline, probe: &str| {
             let mut uv = Command::new(probe);
-            configure_python(&mut uv, lock, runtime, offline);
+            configure_python(&Setup::default(), &mut uv, lock, runtime, offline);
             assert!(!uv.get_args().any(|arg| arg == "--managed-python"));
             let forced = uv.get_envs().any(|(key, value)| {
                 key == "UV_PYTHON_PREFERENCE" && value == Some("only-managed".as_ref())

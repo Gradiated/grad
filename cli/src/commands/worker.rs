@@ -194,18 +194,28 @@ async fn start(
             )));
         }
     }
-    let existing = c.workers().await?.data.into_iter().find(|w| w.name == name);
     let key = dir.join("credential");
+    let existing = if c.workers().await?.data.iter().any(|w| w.name == name) {
+        Some(fs::read_to_string(&key).map_err(|_| {
+            CliError::usage("This name is registered on another machine. Choose a different name or revoke the old registration.")
+        })?)
+    } else {
+        None
+    };
     if std::env::var_os("GRAD_TRAINER_PYTHON").is_none() {
         ctx.out.note(
             "Preparing the training environment. The first run may download Python and PyTorch.",
         );
     }
-    let mut cmd =
-        crate::direct::trainer_command(device.as_deref(), grad_runtime::Runtime::Worker, false)
-            .await?;
-    let token = if existing.is_some() {
-        fs::read_to_string(&key).map_err(|_|CliError::usage("This name is registered on another machine. Choose a different name or revoke the old registration."))?
+    let mut cmd = crate::direct::trainer_command(
+        ctx,
+        device.as_deref(),
+        grad_runtime::Runtime::Worker,
+        false,
+    )
+    .await?;
+    let token = if let Some(token) = existing {
+        token
     } else {
         let token = format!("gradwr_{}", crate::oauth::random_base64url(32));
         let mut file = tempfile::NamedTempFile::new_in(&dir)?;

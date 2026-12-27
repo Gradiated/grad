@@ -34,7 +34,7 @@ fn release(os: &str, arch: &str) -> io::Result<(&'static str, &'static str)> {
     }
 }
 
-pub(super) fn resolve(cache: &Path, offline: bool) -> io::Result<PathBuf> {
+pub(super) fn resolve(cache: &Path, offline: bool, setup: &super::Setup) -> io::Result<PathBuf> {
     let exe = format!("uv{}", std::env::consts::EXE_SUFFIX);
     if let Some(path) = std::env::var_os("PATH").and_then(|path| {
         std::env::split_paths(&path)
@@ -54,7 +54,11 @@ pub(super) fn resolve(cache: &Path, offline: bool) -> io::Result<PathBuf> {
         }
         eprintln!("Downloading uv {VERSION} to manage the Python training environment");
         // Blocking reqwest clients own a runtime and must be created outside Tokio.
-        let archive = std::thread::spawn(move || download(platform))
+        let download = std::thread::spawn(move || download(platform));
+        while !download.is_finished() {
+            setup.pause()?;
+        }
+        let archive = download
             .join()
             .map_err(|_| io::Error::other("uv download interrupted"))??;
         extract(&archive, digest, platform, &dest)?;

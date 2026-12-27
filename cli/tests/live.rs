@@ -1717,6 +1717,7 @@ if sys.argv[1] == "run":
     print(sys.executable)
 elif sys.argv[1] == "venv":
     bin_dir = pathlib.Path(sys.argv[-1]) / "bin"
+    assert bin_dir.is_relative_to(pathlib.Path(os.environ["UV_CACHE_DIR"]).absolute())
     bin_dir.mkdir(parents=True)
     (bin_dir / "python").symlink_to(pathlib.Path(__file__).with_name("runtime"))
 else:
@@ -1724,6 +1725,12 @@ else:
     assert "--require-hashes" in sys.argv
     if os.environ.get("UV_NO_INDEX") == "1":
         sys.exit("installer-private-diagnostic")
+    if os.environ.get("UV_OFFLINE") == "1":
+        import signal, time
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        pathlib.Path("installing").write_text(str(os.getpid()))
+        time.sleep(15)
+        sys.exit("installer outlived cancellation")
 "#,
         )
         .unwrap();
@@ -1742,6 +1749,7 @@ else:
             .env("UV_PYTHON_INSTALL_MIRROR", "https://mirror.invalid/python")
             .env("UV_PYTHON_DOWNLOADS", "never")
             .env("UV_PYTHON_PREFERENCE", "only-system")
+            .env("UV_CACHE_DIR", "wheel-cache")
             .env("UV_INDEX", "lab-gpu=https://lab.invalid/simple")
             .env("UV_INDEX_LAB_GPU_USERNAME", "fixture")
             .env("UV_INDEX_LAB_GPU_PASSWORD", "fixture")
@@ -1753,7 +1761,35 @@ else:
         assert!(error.contains("install training packages"), "{error}");
         assert!(!error.contains("installer-private-diagnostic"));
         assert_eq!(run(&home, &["worker", "list"])["data"], json!([]));
-        let retry = managed.env_remove("UV_NO_INDEX").output().unwrap();
+        use rustix::process::{kill_process, test_kill_process, Pid, Signal};
+        let marker = other.dir.join("installing");
+        let mut installing = managed
+            .env_remove("UV_NO_INDEX")
+            .env("UV_OFFLINE", "1")
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(8);
+        let installer = loop {
+            if let Some(pid) = fs::read_to_string(&marker)
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .and_then(Pid::from_raw)
+            {
+                break pid;
+            }
+            assert!(
+                installing.try_wait().unwrap().is_none() && std::time::Instant::now() < deadline
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let sent = std::time::Instant::now();
+        kill_process(Pid::from_child(&installing), Signal::TERM).unwrap();
+        assert_eq!(installing.wait().unwrap().code(), Some(143));
+        assert!(sent.elapsed() < Duration::from_secs(5));
+        assert_eq!(test_kill_process(installer), Err(rustix::io::Errno::SRCH));
+        assert_eq!(run(&home, &["worker", "list"])["data"], json!([]));
+        let retry = managed.env_remove("UV_OFFLINE").output().unwrap();
         assert!(
             retry.status.success(),
             "{}",
@@ -1762,6 +1798,16 @@ else:
     }
     let worker = run(&other, &start);
     assert_eq!(worker["name"], "lab");
+    // A name owned by a different machine fails before even resolving uv.
+    let conflict = grad_command(&home, &start)
+        .env_remove("GRAD_TRAINER_PYTHON")
+        .env("PATH", &other.dir)
+        .output()
+        .unwrap();
+    assert!(!conflict.status.success());
+    let reason = String::from_utf8_lossy(&conflict.stderr);
+    assert!(reason.contains("registered on another machine"), "{reason}");
+    assert!(!reason.contains("Preparing the training environment"));
     assert_eq!(run(&other, &start)["id"], worker["id"]);
     assert_eq!(
         run(&home, &["worker", "list"])["data"][0]["id"],
