@@ -893,6 +893,46 @@ class ConnectorEdgeCaseTests(unittest.TestCase):
         self.assertEqual(messages[1], {"role": "assistant", "content": "earlier"})
         self.assertEqual(messages[-1], {"role": "assistant", "content": "", "train": False})
 
+    def test_otel_metadata_only_final_reply_masks_prior_targets(self) -> None:
+        from grad_trainer.templates import render_chat
+
+        history = [{"role": "user", "content": "q"}, {"role": "assistant", "content": "earlier"}, {"role": "user", "content": "again"}]
+        for field in ("tool_calls.count", "contents.count", "finish_reason", "role"):
+            attrs = {"gen_ai.prompt": history, f"gen_ai.completion.0.{field}": "assistant" if field == "role" else "0"}
+            with self.subTest(field=field):
+                messages = normalize_traces([{"attributes": attrs}])[0]["messages"]
+                self.assertEqual(render_chat(messages).trained_text, "")
+                self.assertEqual(messages[-1], {"role": "assistant", "content": "", "train": False})
+                attrs.update({"gen_ai.input.messages": history, "gen_ai.output.messages": "captured"})
+                messages = normalize_traces([{"attributes": attrs}])[0]["messages"]
+                self.assertIn("captured", render_chat(messages).trained_text)
+                self.assertNotIn("earlier", render_chat(messages).trained_text)
+
+        # A placeholder with no input history cannot supersede a usable prompt either.
+        attrs = {"gen_ai.completion.0.tool_calls.count": 0, "llm.input_messages.0.message.content": "prompt"}
+        self.assertEqual(normalize_traces([{"attributes": attrs}])[0]["messages"], [{"role": "user", "content": "prompt"}])
+
+    def test_otel_zero_id_and_split_conflict(self) -> None:
+        attrs = {
+            "gen_ai.completion.0.content": json.dumps([{"type": "tool_use", "name": "lookup", "id": 0, "input": None}]),
+            "gen_ai.completion.0.tool_calls.0.id": 0,
+            "gen_ai.completion.0.tool_calls.0.arguments": {"q": "abc"},
+        }
+        calls = normalize_traces([{"attributes": attrs}])[0]["messages"][0]["tool_calls"]
+        self.assertEqual(calls, [{"type": "function", "id": "0", "function": {"name": "lookup", "arguments": {"q": "abc"}}}])
+        attrs["gen_ai.completion.0.finish_reason"] = "tool_use"
+        attrs["gen_ai.completion.1.finish_reason"] = "tool_use"
+        attrs["gen_ai.completion.1.tool_calls.0.id"] = 0
+        attrs["gen_ai.completion.1.tool_calls.0.name"] = "other"
+        attrs["gen_ai.completion.1.tool_calls.0.arguments"] = {}
+        self.assertEqual(normalize_traces_with_stats([{"attributes": attrs}]), ([], {"otel:incomplete": 1}))
+
+    def test_openinference_repeated_text(self) -> None:
+        blocks = [{"message_content": {"type": "text", "text": t}} for t in ("OK", "OK", "Continue.")]
+        msg = {"content": "OK\nContinue.", "contents": blocks}
+        attrs = {"llm.output_messages": [{"message": msg}]}
+        self.assertEqual(normalize_traces([{"attributes": attrs}])[0]["messages"][0]["content"], "OK\nOK\nContinue.")
+
     def test_otlp_single_message_object(self) -> None:
         turns = {"gen_ai.input.messages": {"role": "user", "content": "q"}, "gen_ai.output.messages": {"role": "assistant", "content": "a"}}
         attrs = [{"key": k, "value": _otlp(v)} for k, v in turns.items()]

@@ -316,9 +316,9 @@ def _merge_call(
     if len(matches) > 1:
         # Parallel, identical calls are interchangeable when the indexed copy has no ID.
         args = _json_object(matches[0].get("arguments"))
-        if call.get("id") or not all(_usable_call(p) and _json_object(p.get("arguments")) == args for p in matches):
+        if cid is not None or not all(_usable_call(p) and _json_object(p.get("arguments")) == args for p in matches):
             raise IncompleteSpan("ambiguous copies of a tool call")
-    if not call.get("name") and not call.get("id") and any(_usable_call(p) for p in copies):
+    if not matches and not call.get("name") and cid is None and any(_usable_call(p) for p in copies):
         return  # the indexed copy was cut off before it identified the call
     if not matches:
         part = {**call, "type": "tool_call"}
@@ -447,6 +447,11 @@ def _message_parts(parts: list[dict[str, Any]], calls: list[dict[str, Any]], blo
     own = "\n".join(_part_text(p) for p in parts if p["type"] == "text")
     # When both representations agree, retain the original separators between text blocks.
     separator = next((sep for sep in ("\n", "", " ") if own == sep.join(shown)), None)
+    if separator is None and own and shown:
+        # A summary can omit repeated blocks. Match whole lines in order, once each.
+        remaining = iter(shown)
+        if all(line in remaining for line in own.split("\n")):
+            separator = "\n"
     if contents and separator is not None and all(p["type"] == "text" for p in parts):
         parts = []
         fragments = []
@@ -461,7 +466,15 @@ def _message_parts(parts: list[dict[str, Any]], calls: list[dict[str, Any]], blo
         if fragments:
             parts.append({"type": "text", "content": separator.join(fragments)})
     else:
-        parts = parts + [p for p in contents if p["type"] != "text" or (separator is None and _part_text(p) not in own)]
+        offset = 0
+        for part in contents:
+            if part["type"] == "text":
+                text = _part_text(part)
+                pos = own.find(text, offset)
+                if pos >= 0:
+                    offset = pos + len(text)
+                    continue
+            parts.append(part)
     in_blocks = [p for p in parts if p["type"] == "tool_call"]
     by_id = {}
     for part in in_blocks:
@@ -488,14 +501,19 @@ def _indexed_messages(attrs: dict[str, Any], prefix: str, default_role: str) -> 
     and OpenInference (``0.message.content``, ``0.message.tool_calls.0.tool_call.function.name``)."""
     messages = []
     items = []
-    for item in _indexed(attrs, prefix, contiguous=True):
+    indexed = _indexed(attrs, prefix, contiguous=True)
+    for item in indexed:
         msg = {key.removeprefix("message."): val for key, val in item.items()}
         if "content" in msg or _indexed(msg, "tool_calls") or _indexed(msg, "contents"):
             items.append(msg)
         elif "tool_call_id" in msg or (default_role == "user" and msg.get("role") != "assistant"):
             raise IncompleteSpan("missing indexed message content")
-        elif "role" in msg:
-            items.append(msg)  # preserve uncaptured assistant turns for masking
+        elif default_role == "user":
+            items.append(msg)  # keep uncaptured assistant turns in the input history
+    if indexed and not items:
+        # No choice was captured. A masked placeholder prevents last-turn SFT
+        # from selecting an earlier answer if no other exporter has the reply.
+        return [{"role": "assistant", "content": "", "train": False}]
     # OpenLLMetry can index the blocks of one Anthropic tool-use reply separately.
     split_reply = prefix == "gen_ai.completion" and len(items) > 1 and all(
         m.get("role", "assistant") == "assistant" and m.get("finish_reason") == "tool_use" for m in items
@@ -701,9 +719,10 @@ def _span_history(attrs: dict[str, Any]) -> list[dict[str, Any]]:
         except IncompleteSpan:
             incomplete = True
             continue
-        if inputs and outputs:
+        captured = any(m["role"] == "assistant" and not _is_empty_reply(m) for m in outputs)
+        if inputs and captured:
             return messages
-        if messages:
+        if inputs or captured:
             partial.append(messages)
     if incomplete:
         # A prompt can stand alone. Do not promote an earlier assistant turn to
