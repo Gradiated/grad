@@ -6,6 +6,7 @@ import base64
 import json
 import struct
 import unittest
+from unittest import mock
 
 from grad_trainer.import_runner import detect_source, normalize_traces, normalize_traces_with_stats, parse_row
 
@@ -555,7 +556,7 @@ class ConnectorEdgeCaseTests(unittest.TestCase):
 
     def test_otel_only_the_first_of_several_choices_is_kept(self) -> None:
         choices = [{"role": "assistant", "parts": [{"type": "text", "content": t}], "finish_reason": "stop"} for t in ("one", "two")]
-        for value in (choices, json.dumps(choices)):
+        for value in (choices, json.dumps(choices), "\n " + json.dumps(choices)):
             attrs = {"gen_ai.input.messages": "q", "gen_ai.output.messages": value}
             messages = normalize_traces([{"attributes": attrs}])[0]["messages"]
             self.assertEqual([m["content"] for m in messages], ["q", "one"])
@@ -589,6 +590,19 @@ class ConnectorEdgeCaseTests(unittest.TestCase):
         ):
             with self.subTest(row=row):
                 self.assertEqual(normalize_traces_with_stats([{"attributes": row}]), ([], {"otel:incomplete": 1}))
+
+    def test_otel_decoder_errors_skip_only_the_affected_span(self) -> None:
+        good = {"attributes": {"gen_ai.input.messages": "ok"}}
+        image = {"type": "image_url", "image_url": {"url": PNG}}
+        audio = {"type": "input_audio", "input_audio": {"format": "wav", "data": WAV}}
+        for part, decoder, error in (
+            (image, "decode_image", SyntaxError("broken PNG")),
+            (image, "decode_image", EOFError("short image")),
+            (audio, "decode_wav_bytes", struct.error("short header")),
+        ):
+            bad = {"attributes": {"gen_ai.input.messages": [{"role": "user", "parts": [part]}]}}
+            with self.subTest(error=error), mock.patch(f"grad_trainer.multimodal.{decoder}", side_effect=error):
+                self.assertEqual(normalize_traces_with_stats([bad, good]), (normalize_traces([good]), {"otel:incomplete": 1}))
 
     def test_otel_message_text_and_media(self) -> None:
         # Semantic conventions parts are joined as they are.
@@ -1215,7 +1229,7 @@ class ConnectorEdgeCaseTests(unittest.TestCase):
 
     def test_otel_json_example_followed_by_prose(self) -> None:
         for field in ("gen_ai.completion.0.content", "gen_ai.output.messages"):
-            for text in ('[{"id": 1}] is an array.', '  {"type":"example"} followed by prose'):
+            for text in ('[{"id": 1}] is an array.', '  {"type":"example"} followed by prose', '{"type":"file","name":"a"}\n{"type":"file","name":"b"}'):
                 with self.subTest(field=field, text=text):
                     attrs = {"gen_ai.prompt.0.content": "q", field: text}
                     self.assertEqual(normalize_traces([{"attributes": attrs}])[0]["messages"][-1]["content"], text)

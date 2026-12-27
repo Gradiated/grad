@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import re
+import struct
 from typing import Any, Callable
 
 from .errors import RecipeDataError
@@ -755,7 +756,7 @@ def _json_message(msg: dict[str, Any], default_role: str) -> list[dict[str, Any]
 def _first_choice(messages: Any) -> Any:
     """The first of several alternative replies (``n`` > 1): in a row they would be one long conversation.
     The semantic conventions give each choice a message of its own, with its finish reason."""
-    decoded = maybe_json(messages)
+    decoded = maybe_json(messages.lstrip()) if isinstance(messages, str) else messages
     if isinstance(decoded, list) and all(isinstance(m, dict) and m.get("role", "assistant") == "assistant" and m.get("finish_reason") for m in decoded):
         return decoded[:1]
     return messages
@@ -914,13 +915,19 @@ def _check_media(messages: list[dict[str, Any]]) -> None:
             else:
                 items.append(MediaItem.from_audio_part(part.get("input_audio")))
         check_media_counts(items)
-        for item in items:
+    except RecipeDataError as exc:
+        raise IncompleteSpan(str(exc)) from exc
+
+    for item in items:
+        try:
             if item.kind == "image":
                 decode_image(item)
             else:
                 decode_wav_bytes(item.raw_bytes, target_sr=None)
-    except RecipeDataError as exc:
-        raise IncompleteSpan(str(exc)) from exc
+        except (ValueError, SyntaxError, EOFError, OSError, struct.error, ArithmeticError, LookupError, TypeError) as exc:
+            # RecipeDataError is a ValueError. Image plugins and binary
+            # parsers can also report malformed payloads directly.
+            raise IncompleteSpan(f"invalid {item.kind} payload") from exc
 
 
 def _is_empty_reply(msg: dict[str, Any]) -> bool:
