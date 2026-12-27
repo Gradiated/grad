@@ -166,6 +166,10 @@ pub(crate) struct Worker {
 }
 
 impl Worker {
+    pub fn registered(&self) -> bool {
+        self.key.starts_with("registered:")
+    }
+
     /// Dataset jobs (folds) read and write datasets only: the workers that run
     /// imports run them, as in v0.4.2.
     pub fn allows(&self, kind: &str) -> bool {

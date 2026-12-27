@@ -114,7 +114,7 @@ async fn claim(
     if !claim.capabilities.interactive {
         allowed.retain(|kind| kind != "trainer");
     }
-    if !claim.key.starts_with("registered:") {
+    if !w.registered() {
         s.store.observe_worker(&claim, &allowed).await;
     }
     // A retry must recover its held lease even if an earlier kind now has work.
@@ -173,7 +173,7 @@ async fn claim(
 }
 
 async fn prepare_job(s: &AppState, job: &mut Value, kind: &str, worker: &Worker) -> Result<()> {
-    if kind == "train" && !worker.key.starts_with("registered:") {
+    if kind == "train" && !worker.registered() {
         let ws = job["run"]["workspace_id"]
             .as_str()
             .ok_or_else(Problem::internal)?;
@@ -214,7 +214,7 @@ async fn heartbeat(
         _ => s.store.training_heartbeat(&id, &req).await?,
     };
     s.store.record_heartbeat(&id, &req).await;
-    if !w.key.starts_with("registered:")
+    if !w.registered()
         && s.billing.enabled()
         && matches!(kind, "trainer" | "train")
         && result["should_stop"] != true
@@ -289,9 +289,7 @@ async fn progress(
         .is_some_and(|(budget, cost)| cost >= budget);
     let reason = if stop {
         Some("budget")
-    } else if !w.key.starts_with("registered:")
-        && !s.billing.can_continue(&lease.workspace_id).await
-    {
+    } else if !w.registered() && !s.billing.can_continue(&lease.workspace_id).await {
         Some("insufficient_balance")
     } else {
         None
@@ -380,8 +378,16 @@ async fn checkpoint(
     validate(&w, &mut req, Some(&id))?;
     let lease = s.store.training_lease(&id, &req).await?;
     let (key, bytes) = verified(&s, &lease, &req, None).await?;
+    // A private checkpoint can resume only on its assigned machine. It
+    // cannot bypass validation by being promoted into a serving release.
+    if w.registered() {
+        req["format"] = Value::Null;
+        req["metadata"] = json!({});
+    }
     let checkpoint = s.store.record_checkpoint(&lease, &req, &key, bytes).await?;
-    crate::checkpoints::dispatch(&s, &lease, &checkpoint).await?;
+    if !w.registered() {
+        crate::checkpoints::dispatch(&s, &lease, &checkpoint).await?;
+    }
     Ok(Json(checkpoint))
 }
 
@@ -436,7 +442,7 @@ async fn complete(
     ) {
         return Err(Problem::invalid("Invalid training completion status."));
     }
-    let private = w.key.starts_with("registered:");
+    let private = w.registered();
     if private && status == "stopped_budget" {
         return Err(Problem::invalid("Private training has no managed budget."));
     }

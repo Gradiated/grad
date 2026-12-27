@@ -152,6 +152,9 @@ pub(super) async fn submit(
     let config = &plan["resolved_config"];
     if labels.is_some()
         || !config["base_artifact"].is_null()
+        || ["loggers", "checkpoint_evals"]
+            .iter()
+            .any(|k| config[*k].as_array().is_some_and(|items| !items.is_empty()))
         || config["recipe_kind"] != "sft"
         || config["adapter"]["kind"] != "lora"
         || config["adapter"]["merge_on_export"] == true
