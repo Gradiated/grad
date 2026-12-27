@@ -960,6 +960,53 @@ class ConnectorEdgeCaseTests(unittest.TestCase):
             with self.subTest(attrs=attrs):
                 self.assertEqual(normalize_traces([{"attributes": attrs}])[0]["messages"], [{"role": "user", "content": "q"}, {"role": "assistant", "content": "a"}])
 
+    def test_otel_join_keeps_tool_results_before_the_answer(self) -> None:
+        from grad_trainer.templates import render_chat
+
+        call = {"id": "t", "name": "lookup", "arguments": {}}
+        result = {"role": "tool", "tool_call_id": "t", "content": "rain"}
+        attrs = {
+            "gen_ai.prompt": [{"role": "user", "content": "weather?"}, {"role": "assistant", "tool_calls": [call]}],
+            "gen_ai.completion": [result],
+            "gen_ai.output.messages": "Take an umbrella.",
+        }
+        messages = normalize_traces([{"attributes": attrs}])[0]["messages"]
+        self.assertEqual([m["role"] for m in messages], ["user", "assistant", "tool", "assistant"])
+        self.assertEqual(messages[2], result)
+        self.assertIn("Take an umbrella.", render_chat(messages).trained_text)
+        answer = {"role": "assistant", "content": "Take an umbrella."}
+        attrs["gen_ai.output.messages"] = [result, answer]
+        self.assertEqual(normalize_traces([{"attributes": attrs}])[0]["messages"], messages)
+        attrs["gen_ai.output.messages"] = [{**result, "content": "sunny"}, answer]
+        self.assertEqual(normalize_traces_with_stats([{"attributes": attrs}]), ([], {"otel:incomplete": 1}))
+        del attrs["gen_ai.output.messages"]
+        messages = normalize_traces([{"attributes": attrs}])[0]["messages"]
+        self.assertEqual(messages[2], result)
+        self.assertEqual(render_chat(messages).trained_text, "")
+
+    def test_otel_output_only_with_bad_duplicate(self) -> None:
+        attrs = {"llm.output_messages.0.message.content": "ok", "gen_ai.output.messages": '[{"role":'}
+        self.assertEqual(normalize_traces([{"attributes": attrs}])[0]["messages"], [{"role": "assistant", "content": "ok"}])
+        attrs["gen_ai.input.messages"] = '[{"role":'
+        self.assertEqual(normalize_traces_with_stats([{"attributes": attrs}]), ([], {"otel:incomplete": 1}))
+
+    def test_otel_literal_braces_and_mixed_tool_text(self) -> None:
+        tool = {"role": "tool", "content": ["header", {"type": "text", "text": "body"}]}
+        for answer in ("{{ user.name }}", "{example}"):
+            with self.subTest(answer=answer):
+                attrs = {"gen_ai.input.messages": [tool], "gen_ai.output.messages": answer}
+                self.assertEqual([m["content"] for m in normalize_traces([{"attributes": attrs}])[0]["messages"]], ["header\nbody", answer])
+
+    def test_otel_escaped_call_prefix_and_duplicate_tool_source(self) -> None:
+        call = {"id": "t", "name": "lookup", "arguments": {"city": "São Paulo"}}
+        cut = {**call, "arguments": r'{"city": "S\u00'}
+        definition = {"name": "lookup", "parameters": {"type": "object"}}
+        attrs = {"gen_ai.completion": [{"tool_calls": [call, cut]}]}
+        messages = normalize_traces([{"attributes": attrs}])[0]["messages"]
+        self.assertEqual(messages[0]["tool_calls"][0]["function"]["arguments"], call["arguments"])
+        attrs.update({"gen_ai.tool.definitions": [definition, "{"], "llm.tools.0.tool.json_schema": json.dumps(definition)})
+        self.assertEqual(normalize_traces([{"attributes": attrs}])[0]["tools"][0]["function"], definition)
+
     def test_otel_streamed_text_blocks(self) -> None:
         for reason in ("end_turn", "max_tokens", "stop_sequence", "pause_turn"):
             attrs = {"gen_ai.completion": [{"role": "assistant", "content": t, "finish_reason": reason} for t in ("Here is", " the answer [1]")]}

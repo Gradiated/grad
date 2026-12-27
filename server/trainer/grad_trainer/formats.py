@@ -312,8 +312,9 @@ def _check_argument_prefix(fragment: Any, complete: Any) -> None:
         obj = _json_object(complete)
         if obj is not None:
             for separators in (None, (",", ":")):
-                if json.dumps(obj, ensure_ascii=False, separators=separators).startswith(fragment.strip()):
-                    return
+                for ascii_only in (False, True):
+                    if json.dumps(obj, ensure_ascii=ascii_only, separators=separators).startswith(fragment.strip()):
+                        return
     raise IncompleteSpan("conflicting truncated tool arguments")
 
 
@@ -422,6 +423,9 @@ def _result_content(result: Any) -> Any:
         return json.dumps(result, ensure_ascii=False)  # arbitrary structured tool data
     blocks = []
     for block in result:
+        if isinstance(block, str):
+            blocks.append({"type": "text", "text": block})
+            continue
         if not isinstance(block, dict):
             raise IncompleteSpan("invalid tool result block")
         kind = block.get("type")
@@ -673,7 +677,7 @@ def _json_messages(value: Any, default_role: str) -> list[dict[str, Any]]:
         try:
             value = json.loads(value)
         except ValueError:
-            if re.match(r"^\s*(?:\[\s*)?\{", value):
+            if re.match(r'^\s*(?:\[\s*)?\{\s*(?:"|$)', value):
                 raise IncompleteSpan("truncated message envelope") from None
             return [{"role": default_role, "content": value}]
     if isinstance(value, dict) and "role" not in value:
@@ -785,17 +789,29 @@ def _span_history(attrs: dict[str, Any]) -> list[dict[str, Any]]:
         if inputs and captured:
             return messages
         if inputs and not history:
-            history = inputs
+            # Results can be recorded on the completion side of the exporter
+            # that captured the call. Keep them ahead of a separately captured answer.
+            history = inputs + [m for m in outputs if not _is_empty_reply(m)]
         if captured and not reply:
             reply = outputs
 
     # A complete source always wins. Otherwise combine complementary halves
     # from this span, checking the media budget for the assembled history.
     if history and reply:
+        # The second source may repeat the tool results before its answer.
+        if history[-1]["role"] == reply[0]["role"] == "tool":
+            end = next(i for i, m in enumerate(reply) if m["role"] != "tool")
+            if history[-end:] != reply[:end]:
+                raise IncompleteSpan("ambiguous overlapping tool results")
+            reply = reply[end:]
         messages = history + reply
         _check_media(messages)
         return messages
     if incomplete:
+        # A broken duplicate reply cannot invalidate an output-only span,
+        # but never train on a standalone reply if a recorded prompt failed.
+        if reply and not any(k.startswith(("gen_ai.prompt.", "llm.input_messages.", "gen_ai.input.messages")) for k in attrs):
+            return reply
         if history and all(m["role"] in ("system", "user") for m in history):
             return history
         raise IncompleteSpan("no usable history in any exporter")
@@ -906,9 +922,14 @@ def otel_tools(attrs: dict[str, Any]) -> list[dict[str, Any]]:
             if not isinstance(name, str) or not name:
                 malformed = True
                 continue
-            if name in tools and name not in missing:
-                continue
             schema = fn.get("parameters") if fn.get("parameters") is not None else fn.get("input_schema")
+            if name in tools and name not in missing:
+                # A complete fallback list need not introduce a new tool.
+                if all(value is None or _json_object(value) is not None for value in (schema, fn.get("response"))):
+                    recovered = True
+                else:
+                    malformed = True
+                continue
             fields = tools.setdefault(name, {"type": "function", "function": {"name": name}})["function"]
             for field in ("description", "strict"):
                 if fn.get(field) is not None:
