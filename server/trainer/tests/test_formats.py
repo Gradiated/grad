@@ -950,7 +950,6 @@ class ConnectorEdgeCaseTests(unittest.TestCase):
 
         cases = (
             ({"name": "f", "parameters": f"\n {json.dumps(schema)}"}, function(parameters=schema)),
-            ({"name": "f", "parameters": '{"type": "obj'}, function()),  # cut off by the exporter
             ({"type": "function", "function": {"name": "f", "parameters": json.dumps(schema), "strict": True}}, function(parameters=schema, strict=True)),
             ({"type": "function", "function": {"name": "f", "response": {"type": "string"}}}, function(response={"type": "string"})),
             ({"type": "function", "function": {"name": "f", "response": '{"type": "string"}'}}, function(response={"type": "string"})),
@@ -966,6 +965,38 @@ class ConnectorEdgeCaseTests(unittest.TestCase):
         openllmetry = {"llm.request.functions.0.name": "f", "llm.request.functions.0.input_schema": json.dumps(schema)}
         for tool in ({"llm.tools.0.tool.name": "f"}, {"llm.tools.0.tool.json_schema": '{"type": "function", "fu'}):
             self.assertEqual(tools({**tool, **openllmetry}), function(parameters=schema))
+
+    def test_otel_truncated_tool_definitions(self) -> None:
+        for fragment in (
+            {"llm.request.functions.0.name": "f", "llm.request.functions.0.parameters": '{"type":"object","prop'},
+            {"llm.tools.0.tool.json_schema": '{"type":"function","fu'},
+            {"gen_ai.tool.definitions": [{"name": "f", "parameters": '{"type": "obj'}]},
+            {"gen_ai.tool.definitions": '[{"name":"f","parameters":'},
+        ):
+            attrs = {"gen_ai.prompt.0.content": "q", **fragment}
+            with self.subTest(fragment=fragment):
+                self.assertEqual(normalize_traces_with_stats([{"attributes": attrs}]), ([], {"otel:incomplete": 1}))
+
+    def test_otel_anonymous_call_needs_matching_arguments(self) -> None:
+        attrs = {
+            "gen_ai.completion.0.content": json.dumps([{"type": "tool_use", "name": "f", "id": "t", "input": {"a": 1}}]),
+            "gen_ai.completion.0.tool_calls.0.arguments": '{"z":9}',
+        }
+        self.assertEqual(normalize_traces_with_stats([{"attributes": attrs}]), ([], {"otel:incomplete": 1}))
+        attrs["gen_ai.completion.0.tool_calls.0.arguments"] = '{"a":1}'
+        calls = normalize_traces([{"attributes": attrs}])[0]["messages"][0]["tool_calls"]
+        self.assertEqual([c["id"] for c in calls], ["t"])
+
+    def test_otel_distinct_text_fragments(self) -> None:
+        for texts in (["The result is 42.", "42"], ["42"]):
+            blocks = [{"message_content": {"type": "text", "text": t}} for t in texts]
+            msg = {"content": "The result is 42.", "contents": blocks}
+            attrs = {"llm.output_messages": [{"message": msg}]}
+            self.assertEqual(normalize_traces([{"attributes": attrs}])[0]["messages"][0]["content"], "The result is 42.\n42")
+
+    def test_openllmetry_responses_text(self) -> None:
+        attrs = {"gen_ai.prompt.0.content": '[{"type":"input_text","text":"hi"}]', "gen_ai.completion.0.content": '[{"type":"output_text","text":"bye"}]'}
+        self.assertEqual([m["content"] for m in normalize_traces([{"attributes": attrs}])[0]["messages"]], ["hi", "bye"])
 
     def test_otel_system_instruction_shapes(self) -> None:
         part = {"type": "text", "content": "Be brief."}

@@ -211,7 +211,7 @@ def _otlp_value(value: Any) -> Any:
         if kind == "arrayValue":
             return [_otlp_value(v) for v in entries]
         return {str(kv["key"]): _otlp_value(kv.get("value")) for kv in entries if isinstance(kv, dict) and "key" in kv}
-    return value or None  # an empty AnyValue is OTLP's null
+    return None  # empty or unsupported OTLP AnyValue
 
 
 # Lists of objects that flatten to ``name.0.field`` keys, and objects that stay whole.
@@ -287,7 +287,8 @@ def _tool_call(call: dict[str, Any]) -> dict[str, Any]:
     arguments = call.get("arguments")
     arguments = arguments.strip() if isinstance(arguments, str) else arguments
     out = {"type": "function", "function": {"name": str(call["name"]), "arguments": arguments}}
-    return out if call.get("id") is None else {"id": str(call["id"]), **out}
+    cid = _call_id(call)
+    return out if cid is None else {"id": cid, **out}
 
 
 def _call_id(call: dict[str, Any]) -> str | None:
@@ -319,7 +320,10 @@ def _merge_call(
         if cid is not None or not all(_usable_call(p) and _json_object(p.get("arguments")) == args for p in matches):
             raise IncompleteSpan("ambiguous copies of a tool call")
     if not matches and not call.get("name") and cid is None and any(_usable_call(p) for p in copies):
-        return  # the indexed copy was cut off before it identified the call
+        args = _json_object(call.get("arguments"))
+        if args is not None and not any(_json_object(p.get("arguments")) == args for p in copies if _usable_call(p)):
+            raise IncompleteSpan("unidentified tool call with distinct arguments")
+        return  # no distinct payload beyond the usable block calls
     if not matches:
         part = {**call, "type": "tool_call"}
         parts.append(part)
@@ -346,6 +350,8 @@ def _merge_call(
 # Content blocks of the OpenAI and Anthropic APIs, by the field that holds each one's payload.
 _BLOCK_FIELDS = {
     "text": "text",
+    "input_text": "text",
+    "output_text": "text",
     "tool_use": "input",
     "tool_result": "tool_use_id",
     "thinking": "thinking",
@@ -398,7 +404,7 @@ def _result_content(result: Any) -> Any:
         if not isinstance(block, dict):
             raise IncompleteSpan("invalid tool result block")
         kind = block.get("type")
-        if kind == "text" and isinstance(block.get("content", block.get("text")), str):
+        if kind in ("text", "input_text", "output_text") and isinstance(block.get("content", block.get("text")), str):
             blocks.append({"type": "text", "text": _part_text(block)})
         elif kind in ("image_url", "input_audio"):
             blocks.append(block)
@@ -421,7 +427,9 @@ def _content_parts(content: Any) -> list[dict[str, Any]]:
 def _block_parts(blocks: list[dict[str, Any]]) -> list[dict[str, Any]]:
     parts = []
     for block in blocks:
-        if block["type"] == "thinking":
+        if block["type"] in ("input_text", "output_text"):
+            parts.append({"type": "text", "text": block.get("text")})
+        elif block["type"] == "thinking":
             parts.append({"type": "reasoning", "content": block.get("thinking")})
         elif block["type"] == "tool_use":
             parts.append({"type": "tool_call", "id": block.get("id"), "name": block.get("name"), "arguments": block.get("input")})
@@ -447,6 +455,7 @@ def _message_parts(parts: list[dict[str, Any]], calls: list[dict[str, Any]], blo
     own = "\n".join(_part_text(p) for p in parts if p["type"] == "text")
     # When both representations agree, retain the original separators between text blocks.
     separator = next((sep for sep in ("\n", "", " ") if own == sep.join(shown)), None)
+    same_text = separator is not None
     if separator is None and own and shown:
         # A summary can omit repeated blocks. Match whole lines in order, once each.
         remaining = iter(shown)
@@ -465,14 +474,21 @@ def _message_parts(parts: list[dict[str, Any]], calls: list[dict[str, Any]], blo
             parts.append(part)
         if fragments:
             parts.append({"type": "text", "content": separator.join(fragments)})
-    else:
+    elif contents:
+        # Only whole fragments can be duplicates. Each occurrence accounts for one block.
+        positions: dict[str, list[int]] = {}
+        for index, line in reversed(list(enumerate(own.split("\n")))):
+            positions.setdefault(line, []).append(index)
         offset = 0
         for part in contents:
             if part["type"] == "text":
-                text = _part_text(part)
-                pos = own.find(text, offset)
-                if pos >= 0:
-                    offset = pos + len(text)
+                if same_text:
+                    continue
+                matches = positions.get(_part_text(part), [])
+                while matches and matches[-1] < offset:
+                    matches.pop()
+                if matches:
+                    offset = matches.pop() + 1
                     continue
             parts.append(part)
     in_blocks = [p for p in parts if p["type"] == "tool_call"]
@@ -804,26 +820,49 @@ def _is_text_part(part: dict[str, Any]) -> bool:
 
 def otel_tools(attrs: dict[str, Any]) -> list[dict[str, Any]]:
     """The span's function tools in OpenAI format, from the first exporter's keys that have any."""
-    definitions = maybe_json(attrs.get("gen_ai.tool.definitions"))
+    raw = attrs.get("gen_ai.tool.definitions")
+    definitions = maybe_json(raw.strip()) if isinstance(raw, str) else raw
+    incomplete = definitions is not None and not isinstance(definitions, list)
     sources = (
         definitions if isinstance(definitions, list) else [],
-        [t.get("tool.json_schema") for t in _indexed(attrs, "llm.tools")],  # OpenInference
+        [t["tool.json_schema"] for t in _indexed(attrs, "llm.tools") if "tool.json_schema" in t],  # OpenInference
         _indexed(attrs, "llm.request.functions"),  # OpenLLMetry
     )
-    return next((tools for source in sources if (tools := _function_tools(source))), [])
+    for source in sources:
+        try:
+            tools = _function_tools(source)
+        except IncompleteSpan:
+            incomplete = True
+            continue
+        if tools:
+            return tools
+    if incomplete:
+        raise IncompleteSpan("no complete tool definitions")
+    return []
 
 
 def _function_tools(definitions: list[Any]) -> list[dict[str, Any]]:
     """Exporters write each tool as its provider does: OpenAI's nested or flat form, or Anthropic's
     ``input_schema``. Hosted tools and OpenAI's free-form custom tools take no JSON arguments."""
     tools = []
-    for tool in filter(None, map(_json_object, definitions)):
+    for definition in definitions:
+        tool = _json_object(definition)
+        if tool is None:
+            raise IncompleteSpan("invalid tool definition")
         nested = isinstance(tool.get("function"), dict)
         fn = tool["function"] if nested else tool
         schema = fn.get("input_schema") if fn.get("parameters") is None else fn["parameters"]
         if not isinstance(fn.get("name"), str) or not fn["name"] or not (nested or tool.get("type", "function") == "function" or tool.get("input_schema") is not None):
             continue
-        fields = drop_none(description=fn.get("description"), parameters=_json_object(schema), strict=fn.get("strict"), response=_json_object(fn.get("response")))
+        parameters = _json_object(schema)
+        if schema is not None and parameters is None:
+            raise IncompleteSpan("invalid tool parameter schema")
+        response = _json_object(fn.get("response"))
+        if fn.get("response") is not None and response is None:
+            raise IncompleteSpan("invalid tool response schema")
+        fields = drop_none(description=fn.get("description"), strict=fn.get("strict"), response=response)
+        if parameters is not None:
+            fields["parameters"] = parameters
         tools.append({"type": "function", "function": {"name": fn["name"], **fields}})
     return tools
 
