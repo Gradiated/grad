@@ -1006,7 +1006,12 @@ class TrainerWorker:
             trackers.log(point)
             pending = state.pending_metrics
             if len(pending) == pending.maxlen:
-                _log(f"progress buffer full; dropping step {pending[0].get('step')}", "warn")
+                # The connection may have recovered just as the buffer filled.
+                reply = self._flush_progress(state)
+                if len(pending) == pending.maxlen:
+                    _log(f"progress buffer full; dropping step {pending[0].get('step')}", "warn")
+                pending.append(point)
+                return reply
             pending.append(point)
             return self._flush_progress(state)
 
@@ -1033,6 +1038,8 @@ class TrainerWorker:
             except (WorkerAuthError, LeaseLost):
                 raise
             except Exception as exc:
+                if finishing and isinstance(exc, ServerError) and exc.status == 409:
+                    break  # /complete will settle the cancellation or reject a stale attempt
                 if _transient(exc):
                     _log(f"progress delayed; {len(pending)} steps buffered: {exc}", "warn")
                     break
@@ -1385,6 +1392,10 @@ class TrainerWorker:
                 # A missing pinned version (404 dataset_version_not_found) is the sync's error.
                 or (suffix == "source-records" and exc.code in ("lease_lost", "trainer_job_not_found"))
             ):
+                # Cancellation also returns 409 on progress. Only /complete can
+                # distinguish it from a stale attempt and record final usage.
+                if suffix == "progress" and state.completing and exc.status == 409:
+                    raise
                 state.lease_lost = True
                 state.request_stop("lease_lost")
                 raise LeaseLost() from exc
@@ -1712,7 +1723,10 @@ class TrainerWorker:
                 _log_traceback(f"job {state.job_id} ran out of GPU memory")
                 if state.lease_lost or state.handed_back:
                     raise LeaseLost() from exc
+                self._settle_progress(state)
                 if not retried and exc.micro_batch_tokens and exc.micro_batch_tokens >= 2048 and not state.stop.is_set():
+                    # The retry repeats step numbers under the same lease.
+                    state.pending_metrics.clear()
                     retry_tokens = exc.micro_batch_tokens // 2
                 else:
                     failure = str(exc) + (" (already retried with micro_batch_tokens halved)" if retried else "")

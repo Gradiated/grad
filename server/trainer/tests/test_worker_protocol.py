@@ -382,6 +382,45 @@ class WorkerProtocolTests(unittest.TestCase):
         self.assertIn("64 undelivered progress reports", log.getvalue())
         self.assertEqual(reported, list(range(1, 71)))
 
+    def test_progress_recovers_at_exact_buffer_capacity(self) -> None:
+        srv = self.server(jobs=[train_job()])
+        worker = self.worker(srv, StubRunner(steps=65, checkpoint_at=None))
+        post = worker._post
+        accepted = []
+
+        def outage(state, action, payload, **kwargs):
+            if action != "progress":
+                return post(state, action, payload, **kwargs)
+            if state.step <= 64:
+                raise worker_module.ServerUnreachable("offline")
+            accepted.append(payload["metric"]["step"])
+            return {}
+
+        worker.background_report_max_step_s = 0
+        with mock.patch.object(worker, "_post", side_effect=outage):
+            self.assertEqual(worker.run_once()["status"], "completed")
+        self.assertEqual(accepted, list(range(1, 66)))
+
+    def test_progress_before_oom_is_not_replayed_over_replacement_steps(self) -> None:
+        srv = self.server(jobs=[train_job()], fail_next={"progress": [503, 503]})
+        runner = StubRunner(oom_runs=1, steps=2, checkpoint_at=None)
+        run = runner.run
+
+        def late_oom(*args, **kwargs):
+            if not runner.calls:
+                kwargs["callbacks"].on_step({"step": 1, "tokens": 100, "loss": 99.0})
+            return run(*args, **kwargs)
+
+        with mock.patch.object(runner, "run", side_effect=late_oom):
+            self.assertEqual(self.worker(srv, runner).run_once()["status"], "completed")
+        self.assertEqual([p["metric"]["loss"] for p in srv.bodies("progress")], [99.0, 99.0, 1.0, 0.5])
+
+    def test_final_progress_conflict_still_fences_a_stale_completion(self) -> None:
+        srv = self.server(jobs=[train_job()], fail_next={"progress": [503, 503, 409], "complete": [409]})
+        worker = self.worker(srv, StubRunner(steps=1, checkpoint_at=None))
+        self.assertEqual(worker.run_once()["status"], "lease_lost")
+        self.assertEqual([p["tokens_processed"] for p in srv.bodies("complete")], [100])
+
     def test_lost_lease_during_replay_stops_the_attempt(self) -> None:
         srv = self.server(jobs=[train_job()], fail_next={"progress": [503, 503, 409]})
         worker = self.worker(srv, StubRunner(steps=10, checkpoint_at=None))
