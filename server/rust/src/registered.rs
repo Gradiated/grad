@@ -40,17 +40,17 @@ pub(super) async fn register(
             "Choose a private worker name and provide its token digest.",
         ));
     }
-    Ok(Json(
-        state
-            .store
-            .register_worker(
-                ws,
-                &user.execution_identity(),
-                &input.name,
-                &input.token_sha256,
-            )
-            .await?,
-    ))
+    let mut worker = state
+        .store
+        .register_worker(
+            ws,
+            &user.execution_identity(),
+            &input.name,
+            &input.token_sha256,
+        )
+        .await?;
+    worker["dedicated_job_api"] = json!(true);
+    Ok(Json(worker))
 }
 
 pub(super) async fn list(

@@ -3614,6 +3614,12 @@ components:
         last_seen_at:
           type: string
           nullable: true
+        dedicated_job_api:
+          type: boolean
+          description: >-
+            Returned on registration. When true, use the training operations of the
+            worker protocol at /v1/workers/trainer-jobs/ with the registered worker
+            credential. Older self-hosted servers omit this field and use /v1/trainer-jobs/.
     WorkerList:
       type: object
       required: [data]

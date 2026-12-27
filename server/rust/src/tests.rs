@@ -37,6 +37,9 @@ impl Fixture {
         let store = Store::connect_lazy(&config.database_url)
             .unwrap()
             .with_blob_dir(tmp.path());
+        config.workers =
+            auth::worker_keys(&|k| (k == "TRAINER_API_KEY").then(|| "managed-fixture".into()))
+                .unwrap();
         config.ui_dir = Some(ui);
         let draining = config.draining.clone();
         let (app, _) = router(store, config, origins, Default::default()).unwrap();
@@ -595,25 +598,66 @@ async fn exercise_registration(url: String, _schema: String) {
     );
     assert!(!worker.to_string().contains(&token_sha256));
     let id = worker["id"].as_str().unwrap();
-    let claim = |host: &str, kind: &str| {
-        Request::post("/v1/trainer-jobs/claim")
-            .header(header::AUTHORIZATION, format!("Bearer {credential}"))
+    assert_eq!(worker["dedicated_job_api"], true);
+    let claim = |path: &str, token: &str, host: &str, kind: &str| {
+        Request::post(path)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(
                 json!({"worker_id":host,"kinds":[kind]}).to_string(),
             ))
             .unwrap()
     };
+    let public = "/v1/workers/trainer-jobs/claim";
+    for path in [public, "/v1/trainer-jobs/claim"] {
+        assert_eq!(
+            fixture
+                .send(claim(path, credential, id, "train"))
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        for (host, kind) in [(id, "import"), (id, "trainer"), ("other", "train")] {
+            assert_eq!(
+                fixture
+                    .send(claim(path, credential, host, kind))
+                    .await
+                    .status(),
+                StatusCode::FORBIDDEN
+            );
+        }
+    }
     assert_eq!(
-        fixture.send(claim(id, "train")).await.status(),
+        fixture
+            .send(claim(
+                "/v1/trainer-jobs/claim",
+                "managed-fixture",
+                "platform",
+                "train"
+            ))
+            .await
+            .status(),
         StatusCode::OK
     );
-    for (host, kind) in [(id, "import"), (id, "trainer"), ("other", "train")] {
+    for token in ["fixture-key", "managed-fixture", "unknown"] {
         assert_eq!(
-            fixture.send(claim(host, kind)).await.status(),
-            StatusCode::FORBIDDEN
+            fixture
+                .send(claim(public, token, id, "train"))
+                .await
+                .status(),
+            StatusCode::UNAUTHORIZED
         );
     }
+    // Managed-only RPCs have no registered-worker counterpart.
+    let response = fixture
+        .send(claim(
+            "/v1/workers/trainer-jobs/trn_1/ready",
+            credential,
+            id,
+            "train",
+        ))
+        .await;
+    assert!(!response.status().is_success());
     for path in ["/v1/workers", "/v1/runs", "/v1/datasets"] {
         let req = Request::get(path)
             .header(header::AUTHORIZATION, format!("Bearer {credential}"))
@@ -627,7 +671,10 @@ async fn exercise_registration(url: String, _schema: String) {
         .unwrap();
     assert_eq!(fixture.send(req).await.status(), StatusCode::NO_CONTENT);
     assert_eq!(
-        fixture.send(claim(id, "train")).await.status(),
+        fixture
+            .send(claim(public, credential, id, "train"))
+            .await
+            .status(),
         StatusCode::UNAUTHORIZED
     );
 }

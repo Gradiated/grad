@@ -3989,6 +3989,8 @@ type RegisteredWorker struct {
 	WorkspaceID string  `json:"workspace_id"`
 	CreatedAt   string  `json:"created_at"`
 	LastSeenAt  *string `json:"last_seen_at,omitempty"`
+	// DedicatedJobAPI Returned on registration. When true, use the training operations of the worker protocol at /v1/workers/trainer-jobs/ with the registered worker credential. Older self-hosted servers omit this field and use /v1/trainer-jobs/.
+	DedicatedJobAPI *bool `json:"dedicated_job_api,omitempty"`
 }
 
 // RenderDatasetRequest is generated from the OpenAPI schema.

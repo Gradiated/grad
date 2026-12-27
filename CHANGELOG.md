@@ -7,6 +7,8 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
+- Registered training machines now use a dedicated API when available. Upgrade the worker CLI and server before routing registered training through a public gateway. Keep the platform worker API private.
+
 ## [0.11.0] - 2026-12-27
 
 ### Upgrading

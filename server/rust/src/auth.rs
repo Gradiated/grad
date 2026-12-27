@@ -242,6 +242,20 @@ fn decode_hash(value: &str) -> Option<[u8; 32]> {
     Some(hash)
 }
 
+pub(crate) async fn registered_worker(
+    State(state): State<AppState>,
+    mut req: Request,
+    next: Next,
+) -> Result<Response> {
+    let token = crate::internal::token(req.headers())?;
+    if !token.starts_with("gradwr_") {
+        return Err(unauthorized());
+    }
+    let worker = crate::registered::authenticate(&state, token).await?;
+    req.extensions_mut().insert(worker);
+    Ok(next.run(req).await)
+}
+
 pub(crate) async fn worker(
     State(state): State<AppState>,
     mut req: Request,

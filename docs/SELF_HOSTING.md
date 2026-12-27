@@ -227,7 +227,11 @@ the compatibility, template and drain checks on rollback.
 
 ### Worker authentication
 
-Workers authenticate `/v1/trainer-jobs/*` requests using `GRAD_WORKER_TOKEN`, `GRAD_WORKER_TOKEN_FILE` (re-read automatically on rotation), or `TRAINER_API_KEY`. Configure `GRAD_WORKER_AUTH` as a comma-separated list of modes tried in order:
+For machines registered with `grad worker start`, route `/v1/workers` and its subpaths to the workspace API over HTTPS. The server advertises the dedicated `/v1/workers/trainer-jobs/` path on registration. It accepts only registered worker credentials and runs assigned to that registration. Keep the platform's `/v1/trainer-jobs/` endpoints on the private network. Upgrade the server and worker CLI together before using a public ingress.
+
+For laptop reports, recovery and remote file submissions, also allow `/v1/device-runs`, `/v1/device-checkpoints` and `/v1/training-inputs` and their subpaths alongside the existing workspace routes. The worker needs outbound access to signed storage URLs.
+
+Platform workers authenticate `/v1/trainer-jobs/*` requests using `GRAD_WORKER_TOKEN`, `GRAD_WORKER_TOKEN_FILE` (re-read automatically on rotation), or `TRAINER_API_KEY`. Configure `GRAD_WORKER_AUTH` as a comma-separated list of modes tried in order:
 
 | Mode | How it works | Recommended for |
 | --- | --- | --- |

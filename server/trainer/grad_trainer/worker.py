@@ -240,6 +240,7 @@ class ProtocolClient:
         base_url: str,
         api_key: str | TokenSource | None,
         *,
+        registered_job_api: bool = False,
         timeout_s: float = 60.0,
         retry_base_s: float = 0.5,
         retry_cap_s: float = 30.0,
@@ -251,6 +252,7 @@ class ProtocolClient:
                 f"Invalid grad-server URL {base_url!r}; expected http(s)://host[:port]."
             )
         self.base_url = base_url.rstrip("/")
+        self._registered_job_api = registered_job_api
         self._origin = (parsed.scheme, parsed.netloc.lower())
         self._token: TokenSource = api_key if callable(api_key) else (lambda: api_key)
         self._rotating = callable(api_key)
@@ -266,6 +268,8 @@ class ProtocolClient:
         """Absolute URLs pass through; server paths are joined to the base URL."""
         if urllib.parse.urlparse(url).scheme:
             return url
+        if self._registered_job_api and url.startswith("/v1/trainer-jobs/"):
+            url = "/v1/workers/" + url.removeprefix("/v1/")
         return f"{self.base_url}/{url.lstrip('/')}"
 
     def _same_origin(self, url: str) -> bool:
@@ -2138,7 +2142,7 @@ def worker_from_env(env: Mapping[str, str]) -> TrainerWorker:
         telemetry.serve(int(port), env.get("GRAD_WORKER_METRICS_HOST", "0.0.0.0"))
     return TrainerWorker(
         server_url=server_url,
-        api_key=api_key,
+        client=ProtocolClient(server_url, api_key, registered_job_api=env.get("GRAD_REGISTERED_JOB_API") == "1"),
         worker_id=env.get("GRAD_WORKER_ID") or None,
         lease_seconds=int(env.get("GRAD_LEASE_SECONDS", "180")),
         poll_interval_s=float(env.get("GRAD_POLL_INTERVAL_S", "1.0")),
