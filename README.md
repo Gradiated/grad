@@ -336,6 +336,8 @@ grad login --device
 grad worker start --name lab-gpu --detach
 ```
 
+Grad keeps the worker’s Python environment in its data directory. To use a larger disk, set `UV_CACHE_DIR=/mnt/fast/uv` and `GRAD_WORKER_ENV_DIR=/mnt/fast/grad-workers` before starting the worker. Separate directories on the same filesystem let uv link packages while keeping the worker usable after `uv cache clean`.
+
 From another machine signed into the same account and workspace, submit text LoRA training. The name binds to a specific registration. If the machine goes offline the run waits for it. Grad never moves it to paid compute. Your hosting provider may charge for the machine.
 
 ```sh

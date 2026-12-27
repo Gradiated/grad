@@ -25,7 +25,7 @@ def exercise(home, args):
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
     url = f"http://127.0.0.1:{port}"
-    base = {k: os.environ[k] for k in ("PATH", "HOME", "GRAD_MODEL_PATHS", "UV_CACHE_DIR") if k in os.environ}
+    base = {k: os.environ[k] for k in ("PATH", "HOME", "GRAD_MODEL_PATHS", "UV_CACHE_DIR", "GRAD_WORKER_ENV_DIR") if k in os.environ}
     base.update(GRAD_TRAINER_DEVICE="cpu", OMP_NUM_THREADS="5", DO_NOT_TRACK="1")
     server = args.bin / "grad-server"
     env = dict(base, DATABASE_URL=os.environ["GRAD_TEST_DATABASE_URL"], HOST="127.0.0.1", PORT=str(port),
@@ -194,6 +194,8 @@ def exercise(home, args):
                     time.sleep(.1)
                 else:
                     raise RuntimeError("The worker did not drain")
+                # Simulate a cleared package cache without touching the user's cache.
+                base.update(UV_CACHE_DIR=str(home / "empty-cache"), UV_OFFLINE="1")
                 restarted = cli(*start_args, user="observer")
                 assert restarted["worker"]["id"] == started["worker"]["id"]
                 artifact = cli("artifacts", "get", state["artifact_id"])

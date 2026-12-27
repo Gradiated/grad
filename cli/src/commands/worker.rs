@@ -316,7 +316,11 @@ async fn start(
             result = child.wait() => break result?,
             Ok(signal) = shutdown.recv() => {
                 if let Some(pid) = child.id().and_then(|id| rustix::process::Pid::from_raw(id as i32)) {
-                    let _ = rustix::process::kill_process(pid, signal);
+                    // Once training, a lost terminal should trigger the same
+                    // checkpoint and hand-back as a supervisor shutdown.
+                    use rustix::process::Signal;
+                    let forwarded = if signal == Signal::HUP { Signal::TERM } else { signal };
+                    let _ = rustix::process::kill_process(pid, forwarded);
                 }
             }
         }

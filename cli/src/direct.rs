@@ -26,6 +26,19 @@ pub(crate) async fn export_for_inference(
     Ok(())
 }
 
+#[cfg(unix)]
+fn signal_error(signal: rustix::process::Signal, silent: bool) -> CliError {
+    use rustix::process::Signal;
+    let exit = 128 + signal.as_raw();
+    if silent {
+        CliError::silent_exit(exit)
+    } else if signal == Signal::INT {
+        CliError::interrupted("interrupted")
+    } else {
+        CliError::new(exit, "terminated", "terminated")
+    }
+}
+
 // Runtime installation and GPU interpreter discovery can block on disk or a subprocess.
 pub(crate) async fn trainer_command(
     ctx: &Ctx,
@@ -49,7 +62,7 @@ pub(crate) async fn trainer_command(
             Ok(signal) = shutdown.recv() => {
                 setup.cancel();
                 let _ = prepare.await;
-                return Err(CliError::silent_exit(if signal == rustix::process::Signal::INT {130} else {143}));
+                return Err(signal_error(signal, !ctx.out.json));
             }
             result = &mut prepare => result,
         }
@@ -145,7 +158,7 @@ pub(crate) async fn invoke_runtime(
     let (sent, result) = runtime.await?;
     #[cfg(unix)]
     let (sent, result) = {
-        use rustix::process::{kill_process, kill_process_group, Signal};
+        use rustix::process::{kill_process, kill_process_group};
         tokio::pin!(runtime);
         let mut interrupted = None;
         let result = loop {
@@ -167,13 +180,7 @@ pub(crate) async fn invoke_runtime(
             if let Some(task) = events {
                 let _ = task.await;
             }
-            return Err(if foreground && !ctx.out.json {
-                CliError::silent_exit(if signal == Signal::INT { 130 } else { 143 })
-            } else if signal == Signal::INT {
-                CliError::interrupted("interrupted")
-            } else {
-                CliError::new(143, "terminated", "terminated")
-            });
+            return Err(signal_error(signal, foreground && !ctx.out.json));
         }
         result
     };

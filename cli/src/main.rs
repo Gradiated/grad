@@ -360,6 +360,14 @@ async fn run_command(cli: Cli, ctx: &Ctx) -> CliResult {
 
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut terminate = signal(SignalKind::terminate())?;
+    // Worker installers run in their own process group and cannot see
+    // the terminal's hangup. Leave other commands' SIGHUP policy alone.
+    let mut hangup = match &cli.command {
+        Command::Worker {
+            action: cli::WorkerCmd::Start { .. },
+        } => Some(signal(SignalKind::hangup())?),
+        _ => None,
+    };
     let command = dispatch(cli, ctx);
     tokio::pin!(command);
     loop {
@@ -367,13 +375,20 @@ async fn run_command(cli: Cli, ctx: &Ctx) -> CliResult {
             result = &mut command => return result,
             _ = interrupt.recv() => Signal::INT,
             _ = terminate.recv() => Signal::TERM,
+            _ = async {
+                if let Some(hangup) = &mut hangup {
+                    hangup.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => Signal::HUP,
         };
         if signal == Signal::INT && ctx.child_handles_interrupt() {
             continue;
         }
         if ctx.shutdown.send(signal).is_err() {
-            if signal == Signal::TERM {
-                return Err(CliError::silent_exit(143));
+            if signal != Signal::INT {
+                return Err(CliError::silent_exit(128 + signal.as_raw()));
             }
             let msg = commands::interrupt_message().unwrap_or_else(|| "interrupted".into());
             return Err(CliError::interrupted(msg));

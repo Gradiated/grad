@@ -359,10 +359,10 @@ fn worker_python(
     let mut hash = Sha256::new();
     hash.update(python.canonicalize()?.as_os_str().as_encoded_bytes());
     hash.update(std::fs::read(requirements)?);
-    // Keep wheels and the worker environment on the same filesystem so
-    // uv can link the large CUDA packages instead of copying them.
-    let environments = match std::env::var_os("UV_CACHE_DIR").filter(|dir| !dir.is_empty()) {
-        Some(dir) => std::path::absolute(dir)?.join("grad-workers"),
+    // uv owns its cache and can remove it while the worker is running.
+    // Allow a separate directory on the same volume for hard-linked wheels.
+    let environments = match std::env::var_os("GRAD_WORKER_ENV_DIR").filter(|dir| !dir.is_empty()) {
+        Some(dir) => std::path::absolute(dir)?,
         None => cache.join("workers"),
     };
     let root = environments.join(hex::encode(hash.finalize()));
@@ -391,10 +391,19 @@ fn worker_python(
             "create the Python environment",
         )?;
     }
+    // The lock already identifies a dedicated venv. Unlike sync, install
+    // can verify a satisfied environment offline after uv cache clean.
     installer(
         uv_launcher(&program, Runtime::Worker)
-            .args(["pip", "sync", "--no-config", "--require-hashes", "--python"])
+            .args([
+                "pip",
+                "install",
+                "--no-config",
+                "--require-hashes",
+                "--python",
+            ])
             .arg(&exe)
+            .arg("-r")
             .arg(requirements),
         "install training packages",
     )?;
