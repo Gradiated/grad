@@ -537,9 +537,9 @@ class ConnectorEdgeCaseTests(unittest.TestCase):
             with self.subTest(content=content):
                 attrs = {"gen_ai.input.messages": [{"role": "user", "content": content}], "gen_ai.output.messages": "a"}
                 self.assertEqual(normalize_traces([{"attributes": attrs}])[0]["messages"][0]["content"], expected)
-        # A refusal block has no text to train on, and an image isn't dropped from its question.
+        # A refusal is a reply, and an image must not disappear from its question.
         attrs = {"gen_ai.input.messages": "q", "gen_ai.output.messages": [{"role": "assistant", "content": [{"type": "refusal", "refusal": "no"}]}]}
-        self.assertEqual(normalize_traces([{"attributes": attrs}])[0]["messages"], [{"role": "user", "content": "q"}])
+        self.assertEqual(normalize_traces([{"attributes": attrs}])[0]["messages"][-1], {"role": "assistant", "content": "no"})
         attrs = {"gen_ai.input.messages": [{"role": "user", "content": [{"type": "input_image", "image_url": PNG}]}], "gen_ai.output.messages": "a"}
         self.assertEqual(normalize_traces_with_stats([{"attributes": attrs}]), ([], {"otel:incomplete": 1}))
 
@@ -687,6 +687,79 @@ class ConnectorEdgeCaseTests(unittest.TestCase):
                 self.assertEqual(normalize_traces([{"attributes": row(image, semconv)}])[0]["messages"][0]["content"], image)
                 unsupported = row([{"type": "image", "source": {"type": "base64", "data": "aGk="}}], semconv)
                 self.assertEqual(normalize_traces_with_stats([{"attributes": unsupported}]), ([], {"otel:incomplete": 1}))
+
+    def test_otel_tool_result_shapes(self) -> None:
+        image = {"type": "image_url", "image_url": {"url": PNG}}
+        text = {"type": "text", "content": "Sunny"}
+        for result, expected in (
+            ([{"type": "text", "text": "Sunny"}], "Sunny"),
+            ([text], "Sunny"),
+            ([text, image], [{"type": "text", "text": "Sunny"}, image]),
+            ({"temp": 21}, '{"temp": 21}'),
+            ([1, 2], "[1, 2]"),
+        ):
+            for msg in (
+                {"role": "tool", "parts": [{"type": "tool_call_response", "id": "t", "response": result}]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t", "content": result}]},
+            ):
+                with self.subTest(msg=msg):
+                    row = {"attributes": {"gen_ai.input.messages": [msg]}}
+                    self.assertEqual(normalize_traces([row])[0]["messages"], [{"role": "tool", "tool_call_id": "t", "content": expected}])
+
+    def test_otel_unsupported_or_malformed_parts_skip_only_their_span(self) -> None:
+        good = {"attributes": {"gen_ai.input.messages": "ok"}}
+        for kind in (["text"], {}, "server_tool_use", "web_search_tool_result", "mcp_tool_use", "unknown"):
+            with self.subTest(kind=kind):
+                parts = [{"type": kind, "name": "lookup"}, {"type": "text", "text": "Answer"}]
+                for field in ("parts", "content"):
+                    row = {"attributes": {"gen_ai.input.messages": "q", "gen_ai.output.messages": [{"role": "assistant", field: parts}]}}
+                    self.assertEqual(normalize_traces_with_stats([row, good]), (normalize_traces([good]), {"otel:incomplete": 1}))
+
+    def test_openinference_image_and_reasoning(self) -> None:
+        block = "llm.input_messages.0.message.contents.0.message_content"
+        reply = "llm.output_messages.0.message"
+        attrs = {
+            f"{block}.type": "image",
+            f"{block}.image.image.url": PNG,
+            f"{reply}.content": "4",
+            f"{reply}.contents.0.message_content.type": "reasoning",
+            f"{reply}.contents.0.message_content.text": "2+2 is 4.",
+        }
+        messages = normalize_traces([{"attributes": attrs}])[0]["messages"]
+        self.assertEqual(messages[0]["content"], [{"type": "image_url", "image_url": {"url": PNG}}])
+        self.assertEqual(messages[1], {"role": "assistant", "content": "4", "reasoning_content": "2+2 is 4."})
+        attrs[f"{block}.image.image.url"] = "https://example.com/image.png"
+        self.assertEqual(normalize_traces_with_stats([{"attributes": attrs}]), ([], {"otel:incomplete": 1}))
+
+    def test_otel_indexed_and_semantic_choices(self) -> None:
+        for prefix in ("gen_ai.completion", "llm.output_messages"):
+            attrs = {prefix: [{"content": x, "finish_reason": "stop"} for x in ("a", "b")]}
+            self.assertEqual(normalize_traces([{"attributes": attrs}])[0]["messages"], [{"role": "assistant", "content": "a"}])
+        attrs = {"gen_ai.input.messages": "q", "gen_ai.output.messages": "a", "gen_ai.completion.0.tool_calls.0.name": "f"}
+        self.assertEqual([m["content"] for m in normalize_traces([{"attributes": attrs}])[0]["messages"]], ["q", "a"])
+
+    def test_otel_missing_or_ambiguous_call_arguments(self) -> None:
+        call = {"type": "tool_use", "id": "t", "name": "lookup"}
+        attrs = {
+            "gen_ai.completion.0.content": json.dumps([call]),
+            "gen_ai.completion.0.tool_calls.0.name": "lookup",
+            "gen_ai.completion.0.tool_calls.0.id": "t",
+            "gen_ai.completion.0.tool_calls.0.arguments": '{"city":"Paris"}',
+        }
+        calls = normalize_traces([{"attributes": attrs}])[0]["messages"][0]["tool_calls"]
+        self.assertEqual([c["function"]["arguments"] for c in calls], ['{"city":"Paris"}'])
+        del call["id"]
+        attrs["gen_ai.completion.0.content"] = json.dumps([{**call, "input": {"city": city}} for city in ("Rome", "Paris")])
+        attrs["gen_ai.completion.0.tool_calls.0.arguments"] = '{"city":'
+        self.assertEqual(normalize_traces_with_stats([{"attributes": attrs}]), ([], {"otel:incomplete": 1}))
+
+    def test_otlp_null_role_and_container(self) -> None:
+        attrs = [
+            {"key": "gen_ai.prompt.0.role", "value": {}},
+            {"key": "gen_ai.prompt.0.content", "value": {"stringValue": "hi"}},
+            {"key": "other", "value": {"kvlistValue": None}},
+        ]
+        self.assertEqual(normalize_traces([{"attributes": attrs}])[0]["messages"], [{"role": "user", "content": "hi"}])
 
     def test_otel_undecoded_content_lists(self) -> None:
         prompt = [{"role": "user", "content": [{"type": "text", "content": "hello"}]}]
