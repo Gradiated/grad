@@ -327,6 +327,22 @@ A fresh install runs locally. The first local call downloads a pinned llama.cpp 
 
 `grad target` shows where inference runs. Signing in with `grad login` selects Cloud only when the login grants inference access and no target is saved. Training-only logins leave the target unchanged. A saved local target survives login and logout. A Cloud API key also selects Cloud when no target is saved. Cloud requests send the prompt to Gradiated and can incur charges. Use `grad target local` or `grad target cloud` to switch persistently, or pass `--local` or `--cloud` to override once. These settings apply to inference. Unflagged `grad models list` and `grad models get` query the training server. Use `--local` or `--cloud` for the inference catalog, or `grad capabilities` for the active inference target.
 
+### Choose compute for one command
+
+Use `--compute local` or `--compute cloud` with `grad train`, `grad runs create`, `grad chat`, `grad infer` or `grad launch`. The shorter `--local` and `--cloud` flags still work. Choose one selector. `--device` chooses hardware on this machine. A standalone installation can train directly from a file. Named datasets use the workspace queue.
+
+Cloud training requires a positive `--max-cost-usd` or `max_cost_usd` in the run file. Update unattended scripts before upgrading. Preview a run with `--plan`. For a local file the workspace preview validates the rows on device and shows the transfer size. Use a pushed dataset for a server estimate.
+
+Use the version returned by the workspace when you need the exact result. For example, replace the example ID with one from `grad artifacts list`.
+
+```sh
+grad models get support@2026-12-01-1 --cloud
+grad chat support@2026-12-01-1 --cloud
+grad serve support@2026-12-01-1 --detach
+```
+
+Cloud chat and inference qualify a supported LoRA as a workspace serving version. This requires publication and inference permissions and uses standard inference pricing. Production traffic stays on the existing version. Use `grad deploy` to change it. Local serving downloads and verifies the bundle before preparing it. Use the resulting local digest version for offline work. Local files always require local compute.
+
 ### Tune local inference
 
 `grad models recommend --json` shows the detected hardware and each model's estimated memory at the selected context and quantization. `grad ps --json` shows the running engine and profile. Use `--device cpu` to force managed CPU inference or `--device auto` to leave placement to llama.cpp. An explicit `GRAD_LLAMA_SERVER` keeps its own launch settings.

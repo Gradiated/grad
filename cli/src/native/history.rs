@@ -7,6 +7,7 @@ pub struct Session {
     revision: Cell<i64>,
     pub id: String,
     pub model: String,
+    pub binding: Option<String>,
     pub target: String,
     pub messages: Vec<Value>,
 }
@@ -19,6 +20,13 @@ fn initialize(c: &Connection) -> CliResult {
     c.busy_timeout(Duration::from_secs(3)).map_err(err)?;
     c.execute_batch("PRAGMA journal_mode=WAL;
       CREATE TABLE IF NOT EXISTS chats(id TEXT PRIMARY KEY, model TEXT NOT NULL, target TEXT NOT NULL, messages TEXT NOT NULL, updated INTEGER NOT NULL);").map_err(err)?;
+    let tx = rusqlite::Transaction::new_unchecked(c, rusqlite::TransactionBehavior::Immediate)
+        .map_err(err)?;
+    if !tx.column_exists(None, "chats", "binding").map_err(err)? {
+        tx.execute("ALTER TABLE chats ADD COLUMN binding TEXT", [])
+            .map_err(err)?;
+    }
+    tx.commit().map_err(err)?;
     Ok(())
 }
 impl Session {
@@ -29,6 +37,7 @@ impl Session {
             revision: Cell::new(0),
             id: hex::encode(bytes),
             model,
+            binding: None,
             target: target.into(),
             messages: vec![],
         })
@@ -37,12 +46,28 @@ impl Session {
         Self::read(&db()?, id, target)
     }
     fn read(conn: &Connection, id: &str, target: &str) -> CliResult<Self> {
-        let (revision, id, model, target, raw): (i64, String, String, String, String) = conn
+        let (revision, id, model, target, raw, binding): (
+            i64,
+            String,
+            String,
+            String,
+            String,
+            Option<String>,
+        ) = conn
             .query_row(
-                "SELECT rowid,id,model,target,messages FROM chats
+                "SELECT rowid,id,model,target,messages,binding FROM chats
              WHERE (?1='latest' AND target=?2) OR id=?1 ORDER BY rowid DESC LIMIT 1",
                 [id, target],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
             )
             .optional()
             .map_err(err)?
@@ -52,6 +77,7 @@ impl Session {
             id,
             model,
             target,
+            binding,
             messages: serde_json::from_str(&raw).map_err(err)?,
         })
     }
@@ -62,11 +88,11 @@ impl Session {
         // SQLite assigns a fresh rowid to each attempted insert. Move the
         // previous row to that position only if the reader is still current.
         let next=conn.query_row(
-            "INSERT INTO chats(id,model,target,messages,updated) VALUES(?1,?2,?3,?4,unixepoch())
+            "INSERT INTO chats(id,model,target,messages,updated,binding) VALUES(?1,?2,?3,?4,unixepoch(),?6)
              ON CONFLICT(id) DO UPDATE SET messages=excluded.messages,
                  updated=excluded.updated,rowid=excluded.rowid
              WHERE chats.rowid=?5 RETURNING rowid",
-            params![self.id,self.model,self.target,serde_json::to_string(messages).map_err(err)?,self.revision.get()],
+            params![self.id,self.model,self.target,serde_json::to_string(messages).map_err(err)?,self.revision.get(),self.binding],
             |row| row.get::<_,i64>(0)
         ).optional().map_err(err)?.ok_or_else(||CliError::general("chat_conflict","Another session updated this chat. Resume it again to see the latest messages."))?;
         self.revision.set(next);

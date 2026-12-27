@@ -207,3 +207,57 @@ async fn bundle_verification_rejects_replaced_weights() {
     fs::rename(next, &bundle).unwrap();
     assert!(identity(&bundle, Some(&id), cache.path()).await.is_err());
 }
+
+/// Stage a workspace artifact separately from user-owned training output.
+/// Downloads are content addressed. A clock-based workspace version alone is
+/// ambiguous across servers, so local sessions pin the verified digest.
+pub async fn fetch(
+    ctx: &Ctx,
+    client: &grad_sdk::Client,
+    artifact: &grad_sdk::Artifact,
+) -> CliResult<library::Artifact> {
+    let digest = &artifact.sha256;
+    if digest.len() != 64
+        || !digest.bytes().all(|b| b.is_ascii_hexdigit())
+        || artifact.size_bytes <= 0
+    {
+        return Err(err("Invalid workspace model metadata"));
+    }
+    let id = format!("{}@{digest}", library::name(&artifact.name)?);
+    if let Some(local) = library::list()?
+        .into_iter()
+        .find(|row| row.id == id && row.size_bytes > 0)
+    {
+        return Ok(local);
+    }
+    let size = artifact.size_bytes as u64;
+    let dir = root()?.join("downloads");
+    fs::create_dir_all(&dir)?;
+    let path = dir.join(format!("{digest}.grad.tar.gz"));
+    let mode = download::mode(ctx);
+    let _guard = assets::acquire(&path, mode, &artifact.id).await?;
+    if !path.is_file() || identity(&path, Some(digest), &dir).await.is_err() {
+        let pending = tempfile::tempdir_in(&dir)?;
+        let tmp = pending.path().join("model.grad.tar.gz");
+        assets::event(mode, "started", &artifact.id, "artifact", 0, size);
+        let got = client
+            .artifacts()
+            .download(&artifact.id, &grad_sdk::DownloadOptions::archive(&tmp))
+            .await?;
+        if got.sha256 != *digest || got.size_bytes != size {
+            return Err(err(
+                "Downloaded bundle differs from the selected workspace version",
+            ));
+        }
+        fs::rename(tmp, &path)?;
+        assets::event(mode, "completed", &artifact.id, "artifact", size, size);
+    }
+    let id = library::register(
+        &artifact.name,
+        &artifact.base_model,
+        &json!({
+            "artifact":path,"format":artifact.format,"run_id":artifact.run_id,"sha256":digest
+        }),
+    )?;
+    library::resolve(&id)
+}

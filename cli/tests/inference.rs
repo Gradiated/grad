@@ -1637,3 +1637,62 @@ fn queued_versions_share_the_local_resolver_and_protect_active_weights() {
     );
     assert!(!workspace.join("server.json").exists());
 }
+
+#[test]
+fn compute_selector_is_explicit_scoped_and_exclusive() {
+    let h = TempDir::new().unwrap();
+    for compute in ["local", "cloud"] {
+        let v = result(&mut grad(&h), &["models", "list", "--compute", compute]);
+        assert_eq!(v["data"][0]["target"], compute, "{v}");
+    }
+    for args in [
+        &["train", "--compute", "local", "--cloud"][..],
+        &["runs", "create", "--compute", "cloud", "--device", "cpu"],
+        &["infer", "support", "hello", "--compute", "workstation"],
+        &["chat", "support", "--compute", "cloud", "--local"],
+        &["serve", "support", "--compute", "cloud"],
+    ] {
+        let v = result(&mut grad(&h), args);
+        assert_eq!(v["ok"], false, "{v}");
+    }
+}
+
+#[test]
+fn cloud_training_requires_budget_and_plans_files_offline() {
+    let h = TempDir::new().unwrap();
+    let path = h.path().join("support.jsonl");
+    let row =
+        r#"{"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"hello"}]}"#;
+    std::fs::write(&path, row).unwrap();
+    for prefix in [&["train"][..], &["runs", "create"]] {
+        let run = |dataset: &str, flags: &[&str]| {
+            result(
+                grad(&h).args(prefix).args([
+                    "--compute",
+                    "cloud",
+                    "--recipe",
+                    "sft",
+                    "--model",
+                    "qwen/qwen3.5-0.8b",
+                    "--name",
+                    "support",
+                    "--dataset",
+                    dataset,
+                ]),
+                flags,
+            )
+        };
+        let v = run("support", &[]);
+        assert!(
+            v["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("--max-cost-usd"),
+            "{v}"
+        );
+        let v = run(path.to_str().unwrap(), &["--plan"]);
+        assert_eq!(v["data"]["input"]["uploaded"], false, "{v}");
+        assert_eq!(v["data"]["input"]["bytes"], row.len());
+        assert_eq!(v["data"]["compute"], "cloud");
+    }
+}

@@ -101,7 +101,7 @@ fn server_binary() -> CliResult<PathBuf> {
 /// Actual startup is lazy, when the command asks for an SDK client.
 pub(crate) fn uses_workspace(cmd: &Command) -> bool {
     if let Some(args) = cmd.training_submission() {
-        return !args.cloud && !args.direct;
+        return args.compute().is_none();
     }
     matches!(
         cmd,
@@ -330,7 +330,10 @@ mod tests {
             let implicit = Cli::try_parse_from(args).unwrap();
             assert!(uses_workspace(&implicit.command));
             let cloud = Cli::try_parse_from(args.iter().copied().chain(["--cloud"])).unwrap();
-            assert!(cloud.command.training_submission().unwrap().cloud);
+            assert_eq!(
+                cloud.command.training_submission().unwrap().compute(),
+                Some(crate::cli::Compute::Cloud)
+            );
             assert!(!uses_workspace(&cloud.command));
         }
     }

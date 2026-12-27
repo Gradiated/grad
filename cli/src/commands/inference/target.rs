@@ -1,6 +1,6 @@
 //! Resolve inference independently of the workspace API and training queue.
-use super::{auth, CliError, CliResult, Ctx, TargetArgs};
-use crate::cli::InferenceTarget;
+use super::{auth, CliError, CliResult, ComputeArgs, Ctx};
+use crate::cli::Compute;
 use grad_sdk::{
     config::{self, DEFAULT_BASE_URL, DEFAULT_PROFILE},
     ConfigFile,
@@ -81,13 +81,12 @@ fn endpoint(url: &str) -> Target {
     }
 }
 
-fn resolve(ctx: &Ctx, args: &TargetArgs, file: &ConfigFile) -> CliResult<Selection> {
+fn resolve(ctx: &Ctx, args: &ComputeArgs, file: &ConfigFile) -> CliResult<Selection> {
     let selected = |target, source| Ok(Selection { target, source });
-    if args.local {
-        return selected(Target::Local, "flag");
-    }
-    if args.cloud {
-        return selected(Target::Cloud, "flag");
+    match args.selected() {
+        Some(Compute::Local) => return selected(Target::Local, "flag"),
+        Some(Compute::Cloud) => return selected(Target::Cloud, "flag"),
+        None => (),
     }
     if ctx.global.profile.as_deref() == Some("local")
         && !explicit_endpoint(ctx)
@@ -136,7 +135,7 @@ fn resolve(ctx: &Ctx, args: &TargetArgs, file: &ConfigFile) -> CliResult<Selecti
     selected(Target::Local, "default")
 }
 
-pub(super) fn current(ctx: &Ctx, args: &TargetArgs) -> CliResult<Target> {
+pub(super) fn current(ctx: &Ctx, args: &ComputeArgs) -> CliResult<Target> {
     Ok(resolve(ctx, args, &ConfigFile::load(&auth::config_path()?)?)?.target)
 }
 
@@ -172,21 +171,21 @@ pub(crate) fn logout(file: &mut ConfigFile, name: &str) {
     }
 }
 
-pub fn command(ctx: &Ctx, selected: Option<InferenceTarget>) -> CliResult {
+pub fn command(ctx: &Ctx, selected: Option<Compute>) -> CliResult {
     let path = auth::config_path()?;
     let _lock = selected.map(|_| ConfigFile::lock(&path)).transpose()?;
     let mut file = ConfigFile::load(&path)?;
     if let Some(t) = selected {
         let target = match t {
-            InferenceTarget::Local => Target::Local,
-            InferenceTarget::Cloud => {
+            Compute::Local => Target::Local,
+            Compute::Cloud => {
                 super::cloud::check_login(ctx, &file)?;
                 Target::Cloud
             }
         };
         save(&mut file, target);
     }
-    let selection = resolve(ctx, &TargetArgs::default(), &file)?;
+    let selection = resolve(ctx, &ComputeArgs::default(), &file)?;
     if selected.is_some() {
         file.save(&path)?
     }

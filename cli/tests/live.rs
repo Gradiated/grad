@@ -1185,7 +1185,17 @@ fn local_cpu_plan_uses_the_host_without_a_server_or_torch() {
         "--device",
         "cpu",
     ];
-    let remote = grad(&home, &args, &env);
+    let automatic = grad(&home, &args, &env);
+    ok(&automatic);
+    assert!(automatic.stdout.contains("cpu · "));
+    let mut explicit = args.to_vec();
+    explicit.extend(["--compute", "local"]);
+    ok(&grad(&home, &explicit, &env));
+    let remote = grad(
+        &home,
+        &args,
+        &[("GRADIATED_BASE_URL", "http://127.0.0.1:1")],
+    );
     assert_ne!(remote.code, 0);
     assert!(remote.stderr.contains("--direct"));
     let mut local = args.to_vec();

@@ -49,9 +49,7 @@ pub(super) async fn bridge(connection: Connection, id: &str) -> CliResult<Bridge
             if !allowed || !matches {
                 return protocol_error(path, 403, "Invalid session or model");
             }
-            if !cloud {
-                body["model"] = connection.address(&model);
-            }
+            body["model"] = connection.address();
             let mut req = connection
                 .client()
                 .post(format!("{}{path}", connection.base()))
