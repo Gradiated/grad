@@ -827,6 +827,44 @@ class ConnectorEdgeCaseTests(unittest.TestCase):
         self.assertEqual(messages[0]["content"], "Let me check")
         self.assertEqual(messages[0]["tool_calls"][0]["function"]["name"], "lookup")
 
+    def test_otel_incomplete_streamed_reply_is_not_a_training_target(self) -> None:
+        for reason in ("tool_use", "end_turn", "max_tokens", "stop_sequence", "pause_turn"):
+            text = {"role": "assistant", "content": "Let me check", "finish_reason": reason}
+            missing = {"role": "assistant", "finish_reason": reason}
+            for fragments in ([text, missing], [missing, text], [text, {**missing, "content": None}]):
+                with self.subTest(fragments=fragments):
+                    attrs = {"gen_ai.prompt.0.content": "q", "gen_ai.completion": fragments}
+                    self.assertEqual(normalize_traces_with_stats([{"attributes": attrs}]), ([], {"otel:incomplete": 1}))
+        for reason in ("tool_use", "tool_calls"):
+            attrs = {"gen_ai.completion.0.content": "Let me check", "gen_ai.completion.0.finish_reason": reason}
+            self.assertEqual(normalize_traces_with_stats([{"attributes": attrs}]), ([], {"otel:incomplete": 1}))
+
+    def test_otel_missing_tool_response_is_not_an_empty_result(self) -> None:
+        call = {"type": "tool_call", "name": "lookup", "arguments": {}, "id": "c1"}
+        response = {"type": "tool_call_response", "id": "c1"}
+        prompt = [{"role": "user", "content": "q"}, {"role": "assistant", "parts": [call]}, {"role": "tool", "parts": [response]}]
+        attrs = {"gen_ai.input.messages": prompt, "gen_ai.output.messages": "It is sunny"}
+        self.assertEqual(normalize_traces_with_stats([{"attributes": attrs}]), ([], {"otel:incomplete": 1}))
+        for key in ("response", "result"):
+            prompt[-1] = {"role": "tool", "parts": [{**response, key: ""}]}
+            self.assertEqual(normalize_traces([{"attributes": attrs}])[0]["messages"][2]["content"], "")
+        for msg in ({"role": "tool", "content": []}, {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "c1", "content": []}]}):
+            prompt[-1] = msg
+            self.assertEqual(normalize_traces([{"attributes": attrs}])[0]["messages"][2]["content"], "")
+
+    def test_otel_named_calls_with_blank_arguments_and_reused_ids(self) -> None:
+        full = {"id": "c1", "name": "get_time", "arguments": {"tz": "UTC"}}
+        for blank in ("", None, "  "):
+            partial = {**full, "arguments": blank}
+            for calls in ([partial, full], [full, partial]):
+                with self.subTest(calls=calls):
+                    attrs = {"gen_ai.completion": [{"tool_calls": calls}]}
+                    self.assertEqual(normalize_traces_with_stats([{"attributes": attrs}]), ([], {"otel:incomplete": 1}))
+            block = {"type": "tool_use", "id": "c1", "name": "get_time", "input": full["arguments"]}
+            attrs = {"gen_ai.completion": [{"content": json.dumps([block]), "tool_calls": [partial]}]}
+            calls = normalize_traces([{"attributes": attrs}])[0]["messages"][0]["tool_calls"]
+            self.assertEqual([c["function"]["arguments"] for c in calls], [full["arguments"]])
+
     def test_otel_parallel_calls_and_truncated_copies(self) -> None:
         blocks = [{"type": "tool_use", "name": "lookup", "id": cid, "input": {}} for cid in ("a", "b")]
         for copies in ([{"name": "lookup"}, {"name": "lookup"}], [{"arguments": '{"x":'}]):
@@ -992,7 +1030,7 @@ class ConnectorEdgeCaseTests(unittest.TestCase):
 
     def test_otel_literal_braces_and_mixed_tool_text(self) -> None:
         tool = {"role": "tool", "content": ["header", {"type": "text", "text": "body"}]}
-        for answer in ("{{ user.name }}", "{example}"):
+        for answer in ("{{ user.name }}", "{example}", "{'name': 'x', 'n': 1}", "[{foo: 1}]"):
             with self.subTest(answer=answer):
                 attrs = {"gen_ai.input.messages": [tool], "gen_ai.output.messages": answer}
                 self.assertEqual([m["content"] for m in normalize_traces([{"attributes": attrs}])[0]["messages"]], ["header\nbody", answer])

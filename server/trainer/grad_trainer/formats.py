@@ -18,7 +18,7 @@ import re
 from typing import Any, Callable
 
 from .errors import RecipeDataError
-from .records import NATIVE_FIELDS, coerce_messages, coerce_scores, drop_none, maybe_json, message, record_metadata
+from .records import NATIVE_FIELDS, coerce_messages, coerce_scores, maybe_json, message, record_metadata
 
 _SHAREGPT_ROLES: dict[str, str] = {
     "human": "user",
@@ -459,7 +459,8 @@ def _block_parts(blocks: list[dict[str, Any]]) -> list[dict[str, Any]]:
         elif block["type"] == "tool_use":
             parts.append({"type": "tool_call", "id": block.get("id"), "name": block.get("name"), "arguments": block.get("input")})
         elif block["type"] == "tool_result":
-            parts.append({"type": "tool_call_response", "id": block.get("tool_use_id"), "response": block.get("content")})
+            result = block.get("content")
+            parts.append({"type": "tool_call_response", "id": block.get("tool_use_id"), "response": "" if result == [] else result})
         else:
             parts.append(block)
     return parts
@@ -521,15 +522,15 @@ def _message_parts(parts: list[dict[str, Any]], calls: list[dict[str, Any]], blo
             if cid in by_id:
                 raise IncompleteSpan("duplicate tool call ID in content")
             by_id[cid] = part
-    # An ID may link complementary fragments across encodings, but cannot
-    # identify two complete calls in one list: tool results would be ambiguous.
-    complete_ids = set()
+    # Blank arguments can describe a no-argument call. Only merge named
+    # duplicates within one list when a truncated JSON prefix links them.
+    named_ids = set()
     for call in calls:
         cid = _call_id(call)
-        if cid is not None and call.get("name") and _json_object(call.get("arguments")) is not None:
-            if cid in complete_ids:
+        if cid is not None and _usable_call(call):
+            if cid in named_ids:
                 raise IncompleteSpan("repeated tool call ID")
-            complete_ids.add(cid)
+            named_ids.add(cid)
         _merge_call(parts, in_blocks, by_id, call)
     return parts
 
@@ -576,9 +577,12 @@ def _indexed_messages(attrs: dict[str, Any], prefix: str, default_role: str) -> 
     if not items:
         return []
     reason = items[0].get("finish_reason")
+    stream_reasons = ("tool_use", "end_turn", "max_tokens", "stop_sequence", "pause_turn")
+    if prefix == "gen_ai.completion" and len(items) < len(indexed) and any(m.get("finish_reason") in stream_reasons for m in items):
+        raise IncompleteSpan("missing streamed completion fragment")
     split_reply = (
         prefix == "gen_ai.completion" and len(items) > 1
-        and reason in ("tool_use", "end_turn", "max_tokens", "stop_sequence", "pause_turn")
+        and reason in stream_reasons
         and all(m.get("role", "assistant") == "assistant" and m.get("finish_reason") == reason for m in items)
     )
     if prefix == "gen_ai.completion" and any(m.get("role") == "thinking" for m in items):
@@ -599,6 +603,8 @@ def _indexed_messages(attrs: dict[str, Any], prefix: str, default_role: str) -> 
             decoded = _decode_blocks(content)
             content = decoded if _is_blocks(decoded) else content
         parts = _message_parts(_content_parts(content), calls, blocks)
+        if split_reply and not parts:
+            raise IncompleteSpan("empty streamed completion fragment")
         if split_reply and msg.get("role") == "thinking":
             if any(p.get("type") not in ("text", "reasoning", "thinking") for p in parts):
                 raise IncompleteSpan("unexpected thinking content")
@@ -608,7 +614,9 @@ def _indexed_messages(attrs: dict[str, Any], prefix: str, default_role: str) -> 
         else:
             messages.extend(_parts_messages({**msg, "parts": parts}, default_role, separator="\n"))
     if split_reply:
-        return _parts_messages({**items[0], "role": "assistant", "parts": reply_parts}, default_role)
+        messages = _parts_messages({**items[0], "role": "assistant", "parts": reply_parts}, default_role)
+    if default_role == "assistant" and reason in ("tool_use", "tool_calls") and not any(m.get("tool_calls") for m in messages):
+        raise IncompleteSpan("tool completion has no captured call")
     return messages
 
 
@@ -663,6 +671,8 @@ def _parts_messages(msg: dict[str, Any], default_role: str, separator: str = "")
             continue
         if turns[-1]:
             flush(turns[-1])
+        if "response" not in part and "result" not in part:
+            raise IncompleteSpan("missing tool response")
         result = part.get("response", part.get("result"))  # Pydantic AI writes ``result``
         content = _result_content(result)
         out.append(message({"content": content, "tool_call_id": part.get("id"), "name": part.get("name")}, "tool"))
@@ -713,7 +723,8 @@ def _json_message(msg: dict[str, Any], default_role: str) -> list[dict[str, Any]
     if msg.get("role") == "tool" and isinstance(msg.get("content"), (list, dict)):
         if msg.get("tool_calls"):
             raise IncompleteSpan("tool result contains additional calls")
-        return [message({**msg, "content": _result_content(msg["content"])}, "tool")]
+        content = msg["content"]
+        return [message({**msg, "content": "" if content == [] else _result_content(content)}, "tool")]
     calls = msg.get("tool_calls")
     calls = [c for c in calls if isinstance(c, dict)] if isinstance(calls, list) else []
     calls = [{**c, **c["function"]} if isinstance(c.get("function"), dict) else c for c in calls]
