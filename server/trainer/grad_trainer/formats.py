@@ -284,10 +284,22 @@ def _tool_call(call: dict[str, Any]) -> dict[str, Any]:
     return out if call.get("id") is None else {"id": str(call["id"]), **out}
 
 
-def _merge_call(parts: list[dict[str, Any]], copies: list[dict[str, Any]], call: dict[str, Any]) -> None:
+def _call_id(call: dict[str, Any]) -> str | None:
+    raw = call.get("id")
+    if raw in (None, ""):
+        return None
+    if not isinstance(raw, (str, int)):
+        raise IncompleteSpan("invalid tool call ID")
+    return str(raw)
+
+
+def _merge_call(
+    parts: list[dict[str, Any]], copies: list[dict[str, Any]], by_id: dict[str, dict[str, Any]], call: dict[str, Any]
+) -> None:
     """Merge a second encoding of a call only when the correspondence is unambiguous."""
     # Exact IDs remain matchable after a partial copy consumes a heuristic match.
-    matches = [p for p in parts if p["type"] == "tool_call" and call.get("id") not in (None, "") and p.get("id") == call["id"]]
+    cid = _call_id(call)
+    matches = [by_id[cid]] if cid is not None and cid in by_id else []
     if not matches and call.get("name"):
         candidates = [p for p in copies if p.get("name") == call["name"] and (p.get("id") in (None, "") or call.get("id") in (None, ""))]
         args = _json_object(call.get("arguments"))
@@ -303,18 +315,21 @@ def _merge_call(parts: list[dict[str, Any]], copies: list[dict[str, Any]], call:
     if not call.get("name") and not call.get("id") and any(_usable_call(p) for p in copies):
         return  # the indexed copy was cut off before it identified the call
     if not matches:
-        parts.append({**call, "type": "tool_call"})
+        part = {**call, "type": "tool_call"}
+        parts.append(part)
+        if cid is not None:
+            by_id[cid] = part
         return
     copy = matches[0]
     if copy in copies:
         copies.remove(copy)
-    for field in ("name", "id"):
-        if call.get(field) in (None, ""):
-            continue
-        if copy.get(field) in (None, ""):
-            copy[field] = call[field]
-        elif copy[field] != call[field]:
+    if cid is not None:
+        copy["id"] = cid
+        by_id[cid] = copy
+    if call.get("name"):
+        if copy.get("name") and copy["name"] != call["name"]:
             raise IncompleteSpan("conflicting tool calls")
+        copy["name"] = call["name"]
     original, other = _json_object(copy.get("arguments")), _json_object(call.get("arguments"))
     if original is not None and other is not None and original != other:
         raise IncompleteSpan("conflicting tool call arguments")
@@ -359,6 +374,8 @@ def _is_result_block(block: Any) -> bool:
         return False
     if kind == "text":
         return "text" in block or "content" in block
+    if kind == "input_file" and ("file_data" in block or "file_url" in block):
+        return True
     if kind in _UNSUPPORTED_MEDIA:
         return any(key in block for key in ("source", "data", "url", "uri", "content", "file_id", "image_url", kind))
     return kind in _BLOCK_FIELDS and _BLOCK_FIELDS[kind] in block
@@ -440,8 +457,15 @@ def _message_parts(parts: list[dict[str, Any]], calls: list[dict[str, Any]], blo
     else:
         parts = parts + [p for p in contents if p["type"] != "text" or (separator is None and _part_text(p) not in own)]
     in_blocks = [p for p in parts if p["type"] == "tool_call"]
+    by_id = {}
+    for part in in_blocks:
+        cid = _call_id(part)
+        if cid is not None:
+            if cid in by_id:
+                raise IncompleteSpan("duplicate tool call ID in content")
+            by_id[cid] = part
     for call in calls:
-        _merge_call(parts, in_blocks, call)
+        _merge_call(parts, in_blocks, by_id, call)
     return parts
 
 
@@ -451,7 +475,7 @@ def _indexed_messages(attrs: dict[str, Any], prefix: str, default_role: str) -> 
     messages = []
     items = [{key.removeprefix("message."): val for key, val in item.items()} for item in _indexed(attrs, prefix)]
     # Filter metadata-only choices before selecting the first captured reply.
-    items = [m for m in items if "role" in m or "content" in m or any(k.startswith(("tool_calls.", "contents.")) for k in m)]
+    items = [m for m in items if "role" in m or "content" in m or _indexed(m, "tool_calls") or _indexed(m, "contents")]
     # OpenLLMetry can index the blocks of ONE Anthropic tool-use reply separately.
     split_reply = prefix == "gen_ai.completion" and len(items) > 1 and all(
         m.get("role", "assistant") == "assistant" and m.get("finish_reason") == "tool_use" for m in items

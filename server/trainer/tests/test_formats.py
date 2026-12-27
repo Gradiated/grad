@@ -687,6 +687,9 @@ class ConnectorEdgeCaseTests(unittest.TestCase):
                 self.assertEqual(normalize_traces([{"attributes": row(image, semconv)}])[0]["messages"][0]["content"], image)
                 unsupported = row([{"type": "image", "source": {"type": "base64", "data": "aGk="}}], semconv)
                 self.assertEqual(normalize_traces_with_stats([{"attributes": unsupported}]), ([], {"otel:incomplete": 1}))
+                for field in ("file_data", "file_url"):
+                    result = row([{"type": "input_file", field: "document"}], semconv)
+                    self.assertEqual(normalize_traces_with_stats([{"attributes": result}]), ([], {"otel:incomplete": 1}))
 
     def test_otel_tool_result_shapes(self) -> None:
         image = {"type": "image_url", "image_url": {"url": PNG}}
@@ -739,6 +742,15 @@ class ConnectorEdgeCaseTests(unittest.TestCase):
         attrs = {"gen_ai.input.messages": "q", "gen_ai.output.messages": "a", "gen_ai.completion.0.tool_calls.0.name": "f"}
         self.assertEqual([m["content"] for m in normalize_traces([{"attributes": attrs}])[0]["messages"]], ["q", "a"])
 
+    def test_otel_metadata_does_not_hide_a_captured_reply(self) -> None:
+        for key in ("tool_calls.count", "tool_calls.0", "contents.count", "contents.0"):
+            attrs = {
+                "gen_ai.input.messages": "q", "gen_ai.output.messages": "a",
+                "gen_ai.prompt.0.content": "prompt", f"gen_ai.completion.0.{key}": None,
+            }
+            with self.subTest(key=key):
+                self.assertEqual([m["content"] for m in normalize_traces([{"attributes": attrs}])[0]["messages"]], ["q", "a"])
+
     def test_otel_repeated_indexed_call_id(self) -> None:
         reply = {
             "content": json.dumps([{"type": "tool_use", "id": "t", "name": "", "input": {"x": 1}}]),
@@ -748,6 +760,16 @@ class ConnectorEdgeCaseTests(unittest.TestCase):
         calls = normalize_traces([row])[0]["messages"][0]["tool_calls"]
         self.assertEqual([c["function"] for c in calls], [{"name": "lookup", "arguments": {"x": 1}}])
         reply["tool_calls"].append({"id": "t", "name": "different"})
+        self.assertEqual(normalize_traces_with_stats([row]), ([], {"otel:incomplete": 1}))
+
+    def test_otel_indexed_call_ids(self) -> None:
+        calls = [{"id": str(i), "name": "lookup"} for i in range(50)]
+        reply = {"tool_calls": calls + [{"id": "0", "arguments": {"x": 1}}]}
+        row = {"attributes": {"gen_ai.completion": [reply]}}
+        parsed = normalize_traces([row])[0]["messages"][0]["tool_calls"]
+        self.assertEqual([c["id"] for c in parsed], [c["id"] for c in calls])
+        self.assertEqual(parsed[0]["function"]["arguments"], {"x": 1})
+        reply["tool_calls"].append({"id": [], "name": "lookup"})
         self.assertEqual(normalize_traces_with_stats([row]), ([], {"otel:incomplete": 1}))
 
     def test_openinference_first_captured_choice_and_split_text(self) -> None:
