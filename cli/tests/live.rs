@@ -1513,7 +1513,12 @@ with tarfile.open(fileobj=archive, mode='w:gz') as tar:
         tar.addfile(entry, io.BytesIO(data))
 payload = archive.getvalue()
 sha = hashlib.sha256(payload).hexdigest()
-(pathlib.Path(request['checkpoint_outbox']) / f'1-{sha}.recovery').write_bytes(payload)
+for step in (1, 2):
+    (pathlib.Path(request['checkpoint_outbox']) / f'{step}-{sha}.recovery').write_bytes(payload)
+# Another writer generation for step 2 has different gzip bytes.
+second = payload + bytes(8)
+digest = hashlib.sha256(second).hexdigest()
+(pathlib.Path(request['checkpoint_outbox']) / f'2-{digest}.recovery').write_bytes(second)
 (out / 'artifact.grad.tar.gz').write_bytes(payload)
 print('{}')
 "#,
@@ -1574,12 +1579,17 @@ print('{}')
     };
     let local = train("local", &[]);
     assert_eq!(local["sharing"]["delivered"], true, "{local}");
-    assert_eq!(local["sharing"]["checkpoint_step"], 1);
+    assert_eq!(local["sharing"]["checkpoint_step"], 2);
     let id = local["run_id"].as_str().unwrap();
     let state = run(&other, &["runs", "get", id]);
     assert_eq!(state["status"], "completed");
     assert_eq!(state["compute"], "local");
     let checkpoints = run(&other, &["runs", "checkpoints", id]);
+    let entries = checkpoints["data"].as_array().unwrap();
+    assert_eq!(entries.len(), 2);
+    for entry in entries {
+        assert_eq!(entry["expires_at"].is_null(), entry["step"] == 2, "{entry}");
+    }
     let checkpoint = checkpoints["data"][0]["id"].as_str().unwrap();
     let restore = ["checkpoints", "restore", checkpoint, "--output", "resume"];
     assert_eq!(run(&other, &restore)["requires_dataset"], true);
@@ -1604,9 +1614,37 @@ print('{}')
         1
     );
     let import = ["runs", "import", &prior, "--yes"];
+    assert_ne!(
+        grad(
+            &home,
+            &[
+                "runs",
+                "import",
+                &prior,
+                "--yes",
+                "--project",
+                "nonexistent"
+            ],
+            &[]
+        )
+        .code,
+        0
+    );
     let sent = run(&home, &import);
     assert_eq!(sent["run_id"], preview["run_id"]);
     assert!(sent["model_import_id"].is_string());
+    assert_eq!(
+        run(
+            &other,
+            &[
+                "runs",
+                "import",
+                home.dir.join(&prior).to_str().unwrap(),
+                "--yes"
+            ]
+        )["model_import_id"],
+        sent["model_import_id"]
+    );
     assert_eq!(run(&home, &import)["run_id"], sent["run_id"]);
     assert_eq!(run(&home, &["runs", "sync"])["delivered"], 0);
 

@@ -3257,6 +3257,7 @@ WarningEvent = TypedDict(
 WhoamiResponse = TypedDict(
     "WhoamiResponse",
     {
+        "device_checkpoint_upload": "NotRequired[bool]",
         "device_model_upload": "NotRequired[bool]",
         "execution_identity": "NotRequired[str]",
         "workspace_id": "str",
@@ -3696,7 +3697,7 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "UsageSummary": frozenset({"by_kind", "cost_usd", "from", "group_by", "groups", "records", "sampled_tokens", "to", "tokens", "top_evals", "top_runs"}),
     "WaitTrainerOpsRequest": frozenset({"ids", "wait_s"}),
     "WarningEvent": frozenset({"attempt", "message", "run_id", "seq", "step", "timestamp", "type"}),
-    "WhoamiResponse": frozenset({"auth_kind", "console_url", "deployment_mode", "device_model_upload", "execution_identity", "workspace_id", "workspace_name"}),
+    "WhoamiResponse": frozenset({"auth_kind", "console_url", "deployment_mode", "device_checkpoint_upload", "device_model_upload", "execution_identity", "workspace_id", "workspace_name"}),
     "WorkerList": frozenset({"data"}),
     "WorkerRegistration": frozenset({"name", "token_sha256"}),
 }

@@ -24,6 +24,8 @@ struct Owner {
     identity: String,
     #[serde(default)]
     models: bool,
+    #[serde(default)]
+    checkpoints: bool,
 }
 
 impl Owner {
@@ -59,11 +61,16 @@ pub(crate) fn bind_login(ctx: &Ctx, profile: &mut Profile, who: Option<WhoamiRes
         workspace: who.workspace_id,
         identity,
         models: who.device_model_upload == Some(true),
+        checkpoints: who.device_checkpoint_upload == Some(true),
     };
     ctx.out.note(format!("New local text SFT runs share settings, input fingerprints and metrics with workspace {}. Training examples stay on this device.",owner.workspace));
     if owner.models {
         ctx.out
-            .note("Recovery checkpoints are backed up for this account. Completed LoRA models are uploaded for workspace members automatically.");
+            .note("Completed LoRA models are uploaded for workspace members automatically.");
+    }
+    if owner.checkpoints {
+        ctx.out
+            .note("Recovery checkpoints are backed up for this account.");
     }
     profile.extra.insert(OWNER.into(), json!(owner));
 }
@@ -192,12 +199,14 @@ impl Delivery {
             // If a reply was lost, the next batch can overlap the committed
             // prefix. Advance only to the server's acknowledged boundary.
             let delta = ack.offset - self.report.offset;
-            if delta != count as i64 {
+            // A fresh historical import can start behind an already
+            // committed full batch. Verify the exact cursor at EOF.
+            if delta < count as i64 || (count < 128 && delta != count as i64) {
                 return Err(CliError::usage("Unexpected workspace metric cursor."));
             }
             if self.position != position {
                 self.position = position;
-                self.report.offset = ack.offset;
+                self.report.offset += count as i64;
                 self.save(dir)?;
             }
             if count < 128 {
@@ -210,20 +219,15 @@ impl Delivery {
                         ));
                     }
                     if let (Some(expected), None) = (&self.bundle_sha, &self.validation) {
-                        let path = self.directory.join("artifact.grad.tar.gz");
-                        let snapshot = model_snapshot(path, expected.clone()).await?;
-                        if !self.owner.can_upload(client) {
-                            return Err(CliError::usage("Login changed during model backup."));
-                        }
-                        let import = client
-                            .runs()
-                            .save_device_model(
-                                &self.report.run_id,
-                                &self.owner.identity,
-                                &snapshot.path().join("adapter.tar.gz"),
-                            )
-                            .await?;
-                        self.validation = Some(import.id);
+                        let import = upload_model(
+                            client,
+                            &self.owner,
+                            &self.report.run_id,
+                            &self.directory,
+                            expected,
+                        )
+                        .await?;
+                        self.validation = Some(import);
                         self.save(dir)?;
                     }
                     checkpoints::upload(
@@ -311,7 +315,7 @@ pub(super) async fn execute(
         ctx.out
             .note("Saving the trained LoRA in this workspace for all members.");
     }
-    let sharing = json!({"workspace_id":owner.workspace,"metrics":true,"dataset":false,"model":save_model,"checkpoints":owner.models,"estimated_model_bytes":null});
+    let sharing = json!({"workspace_id":owner.workspace,"metrics":true,"dataset":false,"model":save_model,"checkpoints":owner.checkpoints,"estimated_model_bytes":null});
     if args["plan"] == true {
         let mut output = invoke(ctx, args, mode).await?;
         if let Some(data) = output.as_mut() {
@@ -333,7 +337,7 @@ pub(super) async fn execute(
     if save_model {
         args["device_receipt"] = json!(dir.join("bundle.sha256"));
     }
-    if job.owner.models {
+    if job.owner.checkpoints {
         args["checkpoint_outbox"] = json!(dir);
     }
     args["run_id"] = json!(run_id);
@@ -576,4 +580,27 @@ fn batches_resume_on_complete_lines_and_drop_unrelated_fields() {
     writeln!(f, ",\"tokens\":100,\"loss\":0.1}}").unwrap();
     let (last, _) = read_metrics(&path, end).unwrap();
     assert_eq!(last[0].step, 130);
+}
+
+async fn upload_model(
+    client: &Client,
+    account: &Owner,
+    id: &str,
+    directory: &Path,
+    expected: &str,
+) -> CliResult<String> {
+    let path = directory.join("artifact.grad.tar.gz");
+    let snapshot = model_snapshot(path, expected.to_owned()).await?;
+    if !account.can_upload(client) {
+        return Err(CliError::usage("Login changed during model backup."));
+    }
+    Ok(client
+        .runs()
+        .save_device_model(
+            id,
+            &account.identity,
+            &snapshot.path().join("adapter.tar.gz"),
+        )
+        .await?
+        .id)
 }

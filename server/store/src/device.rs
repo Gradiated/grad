@@ -219,7 +219,7 @@ impl Store {
             VALUES($1,$2,'checkpoint',$3,1,$4,$5,'sft',$6,$7,$8,'{}',now(),now()+make_interval(days=>$9))
             ON CONFLICT(run_id,attempt,step) WHERE kind='checkpoint' DO UPDATE SET step=excluded.step
               WHERE grad_artifacts.sha256=excluded.sha256 RETURNING id",
-            &[&ws,&crate::new_id("ckpt"),&run,&step,&model,&key,&sha,&(size as i64),&ttl.clamp(1,365)]).await?.ok_or(StoreError::Conflict)?;
+            &[&ws,&crate::new_id("ckpt"),&run,&step,&model,&key,&sha,&(size as i64),&ttl.clamp(1,365)]).await?.ok_or(StoreError::CheckpointExists)?;
         let id: &str = row.try_get(0)?;
         if state.try_get::<_, &str>(0)? == "running" {
             crate::checkpoints::trim(&tx, run).await?;

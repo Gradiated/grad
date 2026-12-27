@@ -186,6 +186,12 @@ impl From<StoreError> for Problem {
                 "Dataset is being published",
                 "A dataset version is being published. Retry this write after publication.",
             ).retry_after(Some(5)),
+            StoreError::CheckpointExists => Self::new(
+                StatusCode::CONFLICT,
+                "checkpoint_exists",
+                "Checkpoint already saved",
+                "This optimizer step already has a recovery checkpoint.",
+            ),
             StoreError::Conflict => Self::new(
                 StatusCode::CONFLICT,
                 "conflict",

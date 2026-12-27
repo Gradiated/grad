@@ -148,7 +148,8 @@ pub(super) async fn submit(
     {
         return Err(Problem::invalid("Private machines accept catalog SFT without integrations, evaluations or a managed spending limit."));
     }
-    let (dataset, mut plan, labels) = crate::runs::resolve(&state, ws, request, None).await?;
+    let (dataset, mut plan, labels) =
+        crate::runs::resolve(&state, ws, request, crate::runs::Execution::Private).await?;
     let config = &plan["resolved_config"];
     if labels.is_some()
         || !config["base_artifact"].is_null()
@@ -161,7 +162,6 @@ pub(super) async fn submit(
     {
         return Err(Problem::invalid("Expected catalog LoRA SFT."));
     }
-    plan["price_per_million_tokens"] = json!(0.0);
     plan["assignment"] = json!(id);
     plan["owner"] = json!(owner);
     let (run, replayed) = state

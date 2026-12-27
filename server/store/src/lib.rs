@@ -78,6 +78,8 @@ pub enum StoreError {
     InvalidFilter,
     #[error("the requested resource does not exist")]
     NotFound,
+    #[error("a recovery checkpoint already exists for this step")]
+    CheckpointExists,
     #[error("workspace queue limit reached ({limit})")]
     QueueLimit { limit: i32 },
     #[error("the dataset changed while the provider sync ran")]

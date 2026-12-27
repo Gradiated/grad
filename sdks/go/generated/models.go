@@ -6430,6 +6430,8 @@ const (
 
 // WhoamiResponse is generated from the OpenAPI schema.
 type WhoamiResponse struct {
+	// DeviceCheckpointUpload This identity can save recovery checkpoints through the device run API.
+	DeviceCheckpointUpload *bool `json:"device_checkpoint_upload,omitempty"`
 	// DeviceModelUpload This identity can save trained LoRA bundles through the device run API.
 	DeviceModelUpload *bool `json:"device_model_upload,omitempty"`
 	// ExecutionIdentity Opaque binding of the authenticated principal and workspace for reporting device runs. Never a credential.

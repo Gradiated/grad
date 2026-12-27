@@ -244,12 +244,16 @@ async fn start(
         .stdin(Stdio::piped())
         .stdout(Stdio::null());
     let log = dir.join("worker.log");
+    // The CLI forwards foreground signals once, including a supervisor's
+    // PID-only SIGTERM. Detached workers have an independent lifetime.
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    #[cfg(unix)]
+    let mut shutdown = ctx.shutdown.subscribe();
     if detach {
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            cmd.process_group(0);
-        }
         cmd.stderr(
             fs::OpenOptions::new()
                 .create(true)
@@ -293,7 +297,20 @@ async fn start(
             log.display()
         )));
     }
-    if !child.wait().await?.success() {
+    #[cfg(unix)]
+    let status = loop {
+        tokio::select! {
+            result = child.wait() => break result?,
+            Ok(signal) = shutdown.recv() => {
+                if let Some(pid) = child.id().and_then(|id| rustix::process::Pid::from_raw(id as i32)) {
+                    let _ = rustix::process::kill_process(pid, signal);
+                }
+            }
+        }
+    };
+    #[cfg(not(unix))]
+    let status = child.wait().await?;
+    if !status.success() {
         return Err(CliError::usage(
             "Training worker stopped. Check the diagnostics above.",
         ));

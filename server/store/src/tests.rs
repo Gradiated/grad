@@ -4888,6 +4888,81 @@ async fn registered_worker_assignments_are_fenced() {
         .await
         .unwrap();
     assert_ne!(new["id"], id);
+    // A queued successor fills the only submission slot. Validation belongs
+    // to the current assignment and cannot wait for the successor to run.
+    let limited = s.clone().with_queue_limits(QueueLimits {
+        queued: 1,
+        ..Default::default()
+    });
+    cfg["assignment"] = new["id"].clone();
+    let first = limited
+        .create_run("a", &ds, &cfg, None, None)
+        .await
+        .unwrap();
+    let mut request = poll(new["id"].as_str().unwrap());
+    limited
+        .claim_training(&limited.worker_claim(&request).unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    request["attempt"] = json!(1);
+    let first_id = first["id"].as_str().unwrap();
+    let lease = limited.training_lease(first_id, &request).await.unwrap();
+    let next = limited
+        .create_run("a", &ds, &cfg, None, None)
+        .await
+        .unwrap();
+    assert!(matches!(
+        limited.create_run("a", &ds, &cfg, None, None).await,
+        Err(StoreError::QueueLimit { .. })
+    ));
+    // Managed work has its own queue even when this owner's GPU is offline.
+    limited
+        .create_run("a", &ds, &plan("managed"), None, None)
+        .await
+        .unwrap();
+    assert!(matches!(
+        limited
+            .create_run("a", &ds, &plan("overflow"), None, None)
+            .await,
+        Err(StoreError::QueueLimit { .. })
+    ));
+    let key = "uploads/workspace/pending-adapter";
+    limited
+        .complete_private(&lease, "pending-adapter", key, 1024)
+        .await
+        .unwrap();
+    assert_eq!(
+        s.run("a", first_id).await.unwrap().unwrap()["status"],
+        "completed"
+    );
+    assert!(s
+        .db()
+        .await
+        .unwrap()
+        .query_one(include_str!("referenced.sql"), &[&key])
+        .await
+        .unwrap()
+        .get::<_, bool>(0));
+    assert_eq!(
+        limited
+            .claim_training(
+                &limited
+                    .worker_claim(&poll(new["id"].as_str().unwrap()))
+                    .unwrap()
+            )
+            .await
+            .unwrap()
+            .unwrap()["id"],
+        next["id"]
+    );
+    s.revoke_worker("a", "owner", new["id"].as_str().unwrap())
+        .await
+        .unwrap();
+    let new = s
+        .register_worker("a", "owner", "lab", "hash-next")
+        .await
+        .unwrap();
     s.create_run("a", &ds, &plan("managed"), None, None)
         .await
         .unwrap();

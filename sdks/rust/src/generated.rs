@@ -4435,6 +4435,9 @@ pub struct UsageSummary {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WhoamiResponse {
+    /// This identity can save recovery checkpoints through the device run API.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_checkpoint_upload: Option<bool>,
     /// This identity can save trained LoRA bundles through the device run API.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub device_model_upload: Option<bool>,

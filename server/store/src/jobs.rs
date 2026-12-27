@@ -258,7 +258,8 @@ impl Store {
                 .await?;
                 config["label_eval_id"] = json!(label_id);
             }
-            self.check_admission(&tx, workspace, "train").await?;
+            self.check_queue(&tx, workspace, "train", payload["owner"].as_str())
+                .await?;
             let created = tx.execute(
                 "INSERT INTO grad_runs (id,name,dataset_id,dataset_name,dataset_version,recipe_kind,resolved_config,max_cost_usd,price_per_million_tokens,total_steps,price_version)
                  SELECT $1,$2,id,name,$4,$5,$6,$7,$8,$9,$11 FROM grad_datasets WHERE id=$3 AND workspace_id=$10 AND ready_version >= $4",
@@ -607,6 +608,8 @@ impl Store {
         let mut client = self.db().await?;
         let tx = client.transaction().await?;
         claim.lock(&tx).await?;
+        // This is the validation phase of an already admitted job. A
+        // queued successor must never block completion of its predecessor.
         self.insert_import(&tx, &claim.workspace_id, &payload, None)
             .await?;
         let done = finish_attempt(&tx, claim, "completed", None).await?;

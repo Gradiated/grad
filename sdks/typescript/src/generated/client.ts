@@ -284,7 +284,7 @@ export const CODEC: CodecTable = {
   "UsageSummary": { o: [["costUsd", "cost_usd", 0], ["sampledTokens", "sampled_tokens", 0], ["byKind", "by_kind", { a: "UsageKindTotal" }], ["topRuns", "top_runs", { a: "UsageRefTotal" }], ["topEvals", "top_evals", { a: "UsageRefTotal" }], ["groupBy", "group_by", 0], ["groups", "groups", { a: "UsageGroup" }]] },
   "WaitTrainerOpsRequest": { o: [["waitS", "wait_s", 0]] },
   "WarningEvent": { o: [["runId", "run_id", 0]] },
-  "WhoamiResponse": { o: [["deviceModelUpload", "device_model_upload", 0], ["executionIdentity", "execution_identity", 0], ["workspaceId", "workspace_id", 0], ["workspaceName", "workspace_name", 0], ["authKind", "auth_kind", 0], ["deploymentMode", "deployment_mode", 0], ["consoleUrl", "console_url", 0]] },
+  "WhoamiResponse": { o: [["deviceCheckpointUpload", "device_checkpoint_upload", 0], ["deviceModelUpload", "device_model_upload", 0], ["executionIdentity", "execution_identity", 0], ["workspaceId", "workspace_id", 0], ["workspaceName", "workspace_name", 0], ["authKind", "auth_kind", 0], ["deploymentMode", "deployment_mode", 0], ["consoleUrl", "console_url", 0]] },
   "WorkerList": { o: [["data", "data", { a: "RegisteredWorker" }]] },
   "WorkerRegistration": { o: [["tokenSha256", "token_sha256", 0]] },
 };

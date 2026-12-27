@@ -75,8 +75,18 @@ pub(crate) async fn historical(
     lock.try_lock()
         .map_err(|_| CliError::usage("This run is already syncing."))?;
     let mut job = if dir.join("state.json").try_exists()? {
-        let saved: Delivery =
+        let mut saved: Delivery =
             serde_json::from_slice(&fs::read(dir.join("state.json"))?).map_err(io::Error::other)?;
+        if saved.report.project != project
+            && saved.report.offset == 0
+            && dir.join("rejected").is_file()
+        {
+            match client.runs().get(&run_id).await {
+                Err(e) if e.status() == 404 => saved.report.project = project.clone(),
+                Err(e) => return Err(e.into()),
+                Ok(_) => {}
+            }
+        }
         if !saved.owner.matches(&account)
             || saved.bundle_sha.as_ref() != Some(&sha)
             || saved.report.project != project
@@ -99,13 +109,25 @@ pub(crate) async fn historical(
                         "This source already belongs to a different run.",
                     ));
                 }
-                result["submitted"] = json!(true);
-                result["artifact_id"] = json!(run.artifact_id);
-                ctx.out
-                    .line(format!("Already submitted · grad runs get {run_id}"));
-                let _ = fs::remove_file(dir.join("delivery.lock"));
-                let _ = fs::remove_dir(&dir);
-                return ctx.out.done(&result);
+                match run.status {
+                    grad_sdk::RunStatus::Running => {} // replay the journal from the start
+                    grad_sdk::RunStatus::Completed => {
+                        if run.artifact_id.is_none() {
+                            // A terminal report and acceptance by the importer
+                            // are separate commits. Retrying the latter is idempotent.
+                            result["model_import_id"] = json!(
+                                upload_model(client, &account, &run_id, &directory, &sha).await?
+                            );
+                        }
+                        result["submitted"] = json!(true);
+                        result["artifact_id"] = json!(run.artifact_id);
+                        ctx.out.line(format!("Submitted · grad runs get {run_id}"));
+                        let _ = fs::remove_file(dir.join("delivery.lock"));
+                        let _ = fs::remove_dir(&dir);
+                        return ctx.out.done(&result);
+                    }
+                    _ => return Err(CliError::usage("The previous import did not complete.")),
+                }
             }
             Err(e) if e.status() == 404 => {}
             Err(e) => return Err(e.into()),

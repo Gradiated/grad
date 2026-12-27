@@ -96,7 +96,10 @@ impl Store {
         let artifact = payload.get("artifact").is_some();
         let mut client = self.db().await?;
         let tx = client.transaction().await?;
-        let id = self.insert_import(&tx, ws, payload, key).await?;
+        let (id, inserted) = self.insert_import(&tx, ws, payload, key).await?;
+        if inserted {
+            self.check_admission(&tx, ws, "import").await?;
+        }
         tx.commit().await?;
         drop(client);
         self.import_record(ws, &id, artifact)
@@ -109,22 +112,20 @@ impl Store {
         ws: &str,
         payload: &Value,
         key: Option<&str>,
-    ) -> Result<String> {
+    ) -> Result<(String, bool)> {
         let fingerprint = hash(payload.to_string());
         let row=tx.query_opt(
             "INSERT INTO grad_jobs(id,workspace_id,kind,status,max_attempts,payload,idempotency_key,request_hash,created_at,updated_at)
              VALUES($1,$2,'import','queued',$6,$3,$4,$5,now(),now()) ON CONFLICT DO NOTHING RETURNING id",
             &[&new_id("imp"),&ws,&payload,&key,&fingerprint,&self.policy.max_attempts]).await?;
+        let inserted = row.is_some();
         let id:String=match row{
-            Some(row)=>{
-                self.check_admission(tx, ws, "import").await?;
-                row.try_get(0)?
-            },
+            Some(row)=>row.try_get(0)?,
             None=>tx.query_opt("SELECT id FROM grad_jobs WHERE workspace_id=$1 AND kind='import'
              AND ((idempotency_key=$2 AND request_hash=$3) OR (payload->>'dataset_id'=$4 AND payload->'source'->>'sha256'=$5 AND status<>'failed'))",
                 &[&ws,&key,&fingerprint,&payload["dataset_id"].as_str(),&payload["source"]["sha256"].as_str()]).await?.ok_or(StoreError::Conflict)?.try_get(0)?,
         };
-        Ok(id)
+        Ok((id, inserted))
     }
     pub async fn import_record(&self, ws: &str, id: &str, artifact: bool) -> Result<Option<Value>> {
         let public = if artifact { ARTIFACT_IMPORT } else { IMPORT };

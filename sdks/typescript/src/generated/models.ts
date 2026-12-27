@@ -3206,6 +3206,8 @@ export interface WarningEvent {
 }
 
 export interface WhoamiResponse {
+  /** This identity can save recovery checkpoints through the device run API. */
+  deviceCheckpointUpload?: boolean | undefined;
   /** This identity can save trained LoRA bundles through the device run API. */
   deviceModelUpload?: boolean | undefined;
   /** Opaque binding of the authenticated principal and workspace for reporting device runs. Never a credential. */

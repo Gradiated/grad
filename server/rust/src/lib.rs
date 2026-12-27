@@ -332,8 +332,9 @@ async fn whoami(
 ) -> Json<Value> {
     let console = console::base().map(|base| format!("{base}/runs"));
     let session = state.cloud.is_some() && cloud::is_session(&headers);
+    let uploads = user.require("runs:write").is_ok() && user.require("artifacts:write").is_ok();
     let mut result = json!({
-        "device_model_upload":user.require("runs:write").is_ok() && user.require("artifacts:write").is_ok(),"workspace_id":user.workspace, "workspace_name":user.workspace_name, "auth_kind":if state.local_unauthed{"dev"}else if session{"session"}else{"api_key"},
+        "device_checkpoint_upload":uploads, "device_model_upload":uploads,"workspace_id":user.workspace, "workspace_name":user.workspace_name, "auth_kind":if state.local_unauthed{"dev"}else if session{"session"}else{"api_key"},
         "deployment_mode":if state.cloud.is_some(){"cloud"}else{"self-hosted"}, "console_url":console});
     if user.require("runs:write").is_ok() {
         result["execution_identity"] = json!(user.execution_identity());

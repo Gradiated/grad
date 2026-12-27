@@ -225,6 +225,9 @@ components:
     WhoamiResponse:
       type: object
       properties:
+        device_checkpoint_upload:
+          type: boolean
+          description: This identity can save recovery checkpoints through the device run API.
         device_model_upload:
           type: boolean
           description: This identity can save trained LoRA bundles through the device run API.

@@ -37,7 +37,9 @@ fn pending(dir: &Path) -> CliResult<Vec<Pending>> {
             });
         }
     }
-    files.sort_by_key(|file| file.step);
+    // A terminal report pins the latest available checkpoint. Send the
+    // newest first so replays never pin intermediate steps permanently.
+    files.sort_by_key(|file| std::cmp::Reverse(file.step));
     Ok(files)
 }
 
@@ -55,26 +57,38 @@ pub(super) async fn upload(
     account: &Owner,
     last: &mut Option<i64>,
 ) -> CliResult {
+    let mut failure = None;
     for file in pending(dir)? {
-        if !account.can_upload(client) {
+        if !account.checkpoints
+            || !owner(client).is_some_and(|o| account.matches(&o) && o.checkpoints)
+        {
             return Err(CliError::usage(
                 "Sign back into the original workspace for checkpoint backup.",
             ));
         }
-        let ck = client
+        let result = client
             .runs()
             .save_device_checkpoint(id, &account.identity, file.step, &file.path, &file.sha)
-            .await?;
-        if ck.sha256 != file.sha
-            || ck.step != file.step
-            || ck.run_id.as_deref() != Some(id)
-            || ck.workspace_id != account.workspace
-            || ck.size_bytes != file.bytes as i64
-        {
-            return Err(CliError::usage("Unexpected checkpoint acknowledgement."));
+            .await;
+        match result {
+            Ok(ck)
+                if ck.sha256 == file.sha
+                    && ck.step == file.step
+                    && ck.run_id.as_deref() == Some(id)
+                    && ck.workspace_id == account.workspace
+                    && ck.size_bytes == file.bytes as i64 => {}
+            Ok(_) => return Err(CliError::usage("Unexpected checkpoint acknowledgement.")),
+            // A periodic and final save can represent the same optimizer
+            // step with different archive digests. The first commit wins.
+            Err(e) if e.status() == 409 && e.code() == "checkpoint_exists" => {}
+            Err(e) if matches!(e.status(), 400 | 404 | 409 | 413 | 422) => {
+                failure.get_or_insert(e);
+                continue;
+            }
+            Err(e) => return Err(e.into()),
         }
-        *last = Some(file.step);
+        *last = Some(last.unwrap_or_default().max(file.step));
         fs::remove_file(file.path)?;
     }
-    Ok(())
+    failure.map_or(Ok(()), |e| Err(e.into()))
 }
