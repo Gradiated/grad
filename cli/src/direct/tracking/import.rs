@@ -78,20 +78,25 @@ pub(crate) async fn historical(
     let mut job = if pending {
         let mut saved: Delivery =
             serde_json::from_slice(&fs::read(dir.join("state.json"))?).map_err(io::Error::other)?;
-        // A fresh device may have guessed the wrong project for a
-        // partial import. Until the first ACK, let the server validate
-        // a corrected choice against the immutable run identity.
-        if saved.report.offset == 0 {
-            saved.report.project = project.clone();
-        }
         if !saved.owner.matches(&account)
             || saved.bundle_sha.as_ref() != Some(&sha)
-            || saved.report.project != project
+            || (saved.report.offset != 0 && saved.report.project != project)
             || saved.report.dataset_sha256 != digest
         {
             return Err(CliError::usage(
                 "An import is already pending. Restore the original and use grad runs sync.",
             ));
+        }
+        if saved.report.project != project {
+            // Offset zero can mean either a rejected project or a lost
+            // reply. Journal the correction before sending only if the
+            // server has no run yet. Otherwise flush must confirm it.
+            saved.report.project = project;
+            match client.runs().get(&run_id).await {
+                Err(e) if e.status() == 404 => saved.save(&dir)?,
+                Err(e) => return Err(e.into()),
+                Ok(_) => {}
+            }
         }
         saved
     } else {
@@ -152,8 +157,6 @@ pub(crate) async fn historical(
             backed_up_step: None,
         }
     };
-    // A lost ACK can leave a committed project at offset zero. Keep the
-    // last journal intact until flush gets an ACK for the new selection.
     if !pending {
         job.save(&dir)?;
     }

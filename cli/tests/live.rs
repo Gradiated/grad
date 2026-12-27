@@ -1630,16 +1630,22 @@ print('{}')
         .join(".local/share/gradiated/local/device-reports")
         .join(preview["run_id"].as_str().unwrap());
     let state = journal.join("state.json");
-    let mut pending: Value = serde_json::from_slice(&fs::read(&state).unwrap()).unwrap();
+    // Fail while reading the first batch to capture the real pre-ACK
+    // journal after correcting a project rejected by the server.
+    let metrics = home.dir.join(&prior).join("metrics.jsonl");
+    let original = fs::read(&metrics).unwrap();
+    fs::write(&metrics, [0xff, b'\n']).unwrap();
+    assert_ne!(grad(&home, &import, &[]).code, 0);
+    fs::write(&metrics, original).unwrap();
+    let pending = fs::read(&state).unwrap();
     let sent = run(&home, &import);
 
-    // Recreate a lost first ACK. A conflicting retry must leave the
-    // original delivery intact for a subsequent project-free sync.
-    pending["report"]["project"] = Value::Null;
+    // Restore that exact journal as though the server's reply was lost.
+    // Even a conflicting retry must still leave sync able to recover.
     fs::create_dir_all(&journal).unwrap();
     fs::set_permissions(&journal, fs::Permissions::from_mode(0o700)).unwrap();
     fs::File::create(journal.join("delivery.lock")).unwrap();
-    fs::write(&state, pending.to_string()).unwrap();
+    fs::write(&state, pending).unwrap();
     let rejected = grad(&home, &wrong, &[]);
     assert_eq!(rejected.code, 5, "{}", rejected.stderr);
     assert_eq!(run(&home, &["runs", "sync"])["delivered"], 1);
