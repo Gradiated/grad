@@ -602,6 +602,11 @@ async fn keys_respect_revocation() {
     client.execute("INSERT INTO grad_api_keys(id, workspace_id, name, prefix, key_hash, scopes, created_at)
         VALUES ('key','a','display','grad','digest','[\"runs:read\"]',now())", &[]).await.unwrap();
     let key = s.key_by_hash("digest").await.unwrap().unwrap();
+    client.execute("INSERT INTO grad_api_keys(id,workspace_id,name,prefix,key_hash,scopes,created_at)
+        SELECT 'other',workspace_id,name,prefix,'other-digest',scopes,now() FROM grad_api_keys WHERE id='key'", &[]).await.unwrap();
+    let other = s.key_by_hash("other-digest").await.unwrap().unwrap();
+    assert_eq!(key.name, other.name);
+    assert_ne!(key.id, other.id);
     assert_eq!(key.workspace_id, "a");
     assert_eq!(key.scopes, vec!["runs:read"]);
     client

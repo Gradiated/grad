@@ -12,6 +12,19 @@ pub(super) struct Snapshot {
     pub plan: Value,
 }
 
+// Do not change the submitted recipe. The server pins the original reference
+// and enforces the budget against the exact adapter before scheduling.
+pub(super) async fn estimate_request(
+    c: &Client,
+    req: &PlanRunRequest,
+) -> CliResult<PlanRunRequest> {
+    let mut estimate = req.clone();
+    if let Some(reference) = req.recipe.model.as_deref().filter(|m| m.contains('@')) {
+        estimate.recipe.model = Some(c.artifacts().get(reference).await?.base_model);
+    }
+    Ok(estimate)
+}
+
 impl Snapshot {
     pub fn prepare(req: &PlanRunRequest, path: &Path) -> CliResult<Self> {
         let file = tempfile::Builder::new().suffix(".jsonl").tempfile()?;
@@ -20,6 +33,15 @@ impl Snapshot {
         let size = file.as_file().metadata()?.len();
         let digest = grad_sdk::sha256_file(file.path())?;
         let mut request = json!(req);
+        if let Some(fields) = request.as_object_mut() {
+            fields.remove("project");
+            fields.remove("dataset_snapshot");
+        }
+        // Only the server can bind integrations, evaluations or a versioned adapter.
+        if let Some(fields) = request["recipe"].as_object_mut() {
+            fields.remove("evals");
+            fields.remove("loggers");
+        }
         // Keep private paths out of the config and match direct planning.
         request["dataset"] = json!("local");
         let plan = grad_core::plan_sft_snapshot(&request, file.path(), None)

@@ -107,7 +107,7 @@ pub(crate) async fn principal(state: &AppState, headers: &HeaderMap) -> Result<P
             .await?
             .ok_or_else(unauthorized)?;
         Principal {
-            actor: format!("key:{}", key.name),
+            actor: format!("key:{}", key.id),
             workspace_name: None,
             workspace: key.workspace_id,
             scopes: key.scopes,

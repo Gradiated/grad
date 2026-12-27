@@ -76,7 +76,7 @@ impl Store {
         let row=tx.query_opt("SELECT j.payload,j.status,j.project_id,to_jsonb(now()),r.current_step
                FROM grad_jobs j JOIN grad_runs r USING(id)
                WHERE j.id=$1 AND j.workspace_id=$2 AND j.payload->>'executor'='device'
-                 AND j.payload->>'owner'=$3 AND r.resolved_config=$4 AND r.total_steps=$5 FOR UPDATE",
+                 AND j.payload->>'owner'=$3 AND r.resolved_config=$4 AND r.total_steps>=$5 FOR UPDATE",
                &[&id,&ws,&identity,&config,&steps]).await?.ok_or(StoreError::Conflict)?;
         let payload: Value = row.get(0);
         let current: &str = row.get(1);
@@ -101,7 +101,7 @@ impl Store {
                     .as_i64()
                     .and_then(|i| i32::try_from(i).ok())
                     .ok_or(StoreError::InvalidRecord)?;
-                if next < 0 || next > steps {
+                if next < 0 {
                     return Err(StoreError::InvalidRecord);
                 }
                 // An OOM retry may resume from an earlier checkpoint. The
@@ -117,7 +117,7 @@ impl Store {
                     point["seq"] = seq.into();
                     point["attempt"] = 1.into();
                     let tokens = point["tokens"].as_i64().ok_or(StoreError::InvalidRecord)?;
-                    tx.execute("UPDATE grad_runs SET current_step=$2,attempt_tokens=greatest(attempt_tokens,$3),latest_metric=$4 WHERE id=$1",&[&id,&step,&tokens,&point]).await?;
+                    tx.execute("UPDATE grad_runs SET current_step=$2,total_steps=greatest(total_steps,$2),attempt_tokens=greatest(attempt_tokens,$3),latest_metric=$4 WHERE id=$1",&[&id,&step,&tokens,&point]).await?;
                 }
             }
             tx.execute("UPDATE grad_jobs SET status=$2,payload=jsonb_set(payload,'{offset}',to_jsonb($3::bigint)),

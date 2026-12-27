@@ -29,7 +29,7 @@ fn hex(value: &str, size: usize) -> bool {
             .bytes()
             .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
 }
-fn valid_point(point: &Value, steps: i32) -> bool {
+fn valid_point(point: &Value) -> bool {
     point.as_object().is_some_and(|o| {
         o.iter().all(|(k, v)| {
             matches!(
@@ -39,7 +39,7 @@ fn valid_point(point: &Value, steps: i32) -> bool {
         })
     }) && point["step"]
         .as_i64()
-        .is_some_and(|s| (0..=i64::from(steps)).contains(&s))
+        .is_some_and(|s| (0..=i64::from(i32::MAX)).contains(&s))
         && point["tokens"].as_i64().is_some_and(|t| t >= 0)
         && point["loss"].is_number()
 }
@@ -68,10 +68,7 @@ pub(super) async fn report(
             "running" | "completed" | "failed" | "cancelled"
         )
         || body.metrics.len() > 128
-        || !body
-            .metrics
-            .iter()
-            .all(|m| valid_point(m, body.total_steps))
+        || !body.metrics.iter().all(valid_point)
     {
         return Err(Problem::invalid("Invalid device run or metrics."));
     }
@@ -130,7 +127,14 @@ fn valid_config(c: &Value) -> bool {
         ]
         .iter()
         .all(|k| c[k].as_i64().is_some())
-        && c["lr"].is_number()
+        && matches!(
+            c["schedule"].as_str(),
+            Some("linear" | "cosine" | "constant")
+        )
+        && ["epochs", "batch_size"]
+            .iter()
+            .all(|k| c[k].as_u64().is_some_and(|v| v > 0))
+        && c["lr"].as_f64().is_some_and(|v| v > 0.0)
         && c["warmup"].is_number()
         && c["preserve_thinking"].is_boolean()
         && (c["reasoning_effort"].is_null() || c["reasoning_effort"].is_string())

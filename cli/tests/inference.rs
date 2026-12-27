@@ -1690,12 +1690,24 @@ fn cloud_training_requires_budget_and_plans_files_offline() {
                 .contains("--max-cost-usd"),
             "{v}"
         );
-        let v = run(path.to_str().unwrap(), &["--plan"]);
+        let v = run(path.to_str().unwrap(), &["--plan", "--project", "flowers"]);
         assert_eq!(v["data"]["input"]["uploaded"], false, "{v}");
         assert_eq!(v["data"]["input"]["bytes"], row.len());
         assert_eq!(v["data"]["input"]["transfer_bytes"], row.len() + 1);
         assert!(v["data"]["estimated_cost_usd"].is_number());
         assert_eq!(v["data"]["input"]["sha256"].as_str().unwrap().len(), 64);
         assert_eq!(v["data"]["compute"], "cloud");
+        let duplicate = h.path().join("collision.jsonl");
+        let mut second: serde_json::Value = serde_json::from_str(row).unwrap();
+        second["id"] = "row:0".into();
+        std::fs::write(&duplicate, format!("{row}\n{second}\n")).unwrap();
+        let err = run(duplicate.to_str().unwrap(), &["--plan"]);
+        assert!(
+            err["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("Duplicate record ID"),
+            "{err}"
+        );
     }
 }

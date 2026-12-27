@@ -179,6 +179,13 @@ def _train(args: dict, device: Device, stdout, locks: contextlib.ExitStack) -> d
                 if output.status != "completed":
                     raise ValueError(f"Training ended with status {output.status}")
                 info = bundle_run(output, Path(work) / bundle.name, run_id)
+                # Publish the receipt before the atomic rename so a killed
+                # supervisor can authenticate a completed bundle on retry.
+                if args.get("device_receipt") and output.artifact_format == "peft_lora":
+                    try:
+                        Path(args["device_receipt"]).write_text(info.sha256)
+                    except OSError as exc:
+                        print(f"Could not journal model backup: {exc}", file=sys.stderr)
                 info.path.rename(bundle)
                 if not queued:
                     local.finish()

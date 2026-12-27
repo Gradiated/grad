@@ -23,6 +23,17 @@ struct Owner {
     models: bool,
 }
 
+impl Owner {
+    fn matches(&self, current: &Self) -> bool {
+        self.server == current.server
+            && self.workspace == current.workspace
+            && self.identity == current.identity
+    }
+    fn can_upload(&self, client: &Client) -> bool {
+        self.models && owner(client).is_some_and(|o| self.matches(&o) && o.models)
+    }
+}
+
 pub(crate) fn bind_login(ctx: &Ctx, profile: &mut Profile, who: Option<WhoamiResponse>) {
     // Migration requires a verified, explicit login. A token refresh or a
     // profile copied from an older CLI must never start exporting history.
@@ -125,13 +136,22 @@ fn read_metrics(path: &Path, start: u64) -> io::Result<(Vec<DeviceMetric>, u64)>
         }
         // Project into the contract. No text, loggers, or arbitrary evaluation
         // fields from a future trainer may enter the outbound request.
-        let row: Value = serde_json::from_str(&line)?;
-        let mut point: DeviceMetric = serde_json::from_value(row.clone())?;
+        position += size as u64;
+        // Python can serialize a divergent sample as NaN or Infinity. A
+        // complete but unreportable row cannot strand subsequent events.
+        let Ok(row) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        let Ok(mut point) = serde_json::from_value::<DeviceMetric>(row.clone()) else {
+            continue;
+        };
+        if point.tokens < 0 || !(0..=i64::from(i32::MAX)).contains(&point.step) {
+            continue;
+        }
         point.eval_loss = point
             .eval_loss
             .or_else(|| row["eval_metrics"]["eval_loss"].as_f64());
         batch.push(point);
-        position += size as u64;
     }
     Ok((batch, position))
 }
@@ -145,8 +165,8 @@ impl Delivery {
         Ok(())
     }
 
-    async fn flush(&mut self, client: &Client, dir: &Path) -> CliResult<bool> {
-        if owner(client).as_ref() != Some(&self.owner) {
+    async fn flush(&mut self, client: &Client, dir: &Path, transfers: bool) -> CliResult<bool> {
+        if !owner(client).is_some_and(|o| self.owner.matches(&o)) {
             return Err(CliError::usage(
                 "Sign back into the original workspace to deliver local results.",
             ));
@@ -168,34 +188,41 @@ impl Delivery {
             if count == 128 {
                 batch.status = Status::Running
             }
-            let ack = client.runs().report_device(&batch).await?;
+            let ack = match client.runs().report_device(&batch).await {
+                Err(e) if matches!(e.status(), 400 | 404 | 422) && batch.offset == 0 => {
+                    // A stale project or invalid settings should not repeatedly
+                    // interrupt unrelated commands. Explicit sync retries it.
+                    File::create(dir.join("rejected"))?;
+                    return Err(CliError::usage(format!(
+                        "Workspace rejected {}. Verify project {} and run grad runs sync. {e}",
+                        batch.run_id,
+                        batch.project.as_deref().unwrap_or("(default)")
+                    )));
+                }
+                result => result?,
+            };
             // If a reply was lost, the next batch can overlap the committed
             // prefix. Advance only to the server's acknowledged boundary.
             let delta = ack.offset - self.report.offset;
-            if delta < 0 || delta > count as i64 || (count != 0 && delta == 0) {
+            if delta != count as i64 {
                 return Err(CliError::usage("Unexpected workspace metric cursor."));
             }
-            if delta > 0 {
-                self.position = if delta == count as i64 {
-                    position
-                } else {
-                    let mut reader =
-                        BufReader::new(File::open(self.directory.join("metrics.jsonl"))?);
-                    reader.seek(io::SeekFrom::Start(self.position))?;
-                    for _ in 0..delta {
-                        reader.skip_until(b'\n')?;
-                    }
-                    reader.stream_position()?
-                };
+            if self.position != position {
+                self.position = position;
                 self.report.offset = ack.offset;
                 self.save(dir)?;
             }
-            if count < 128 && delta == count as i64 {
+            if count < 128 {
                 if self.report.status != Status::Running {
+                    if !transfers && self.bundle_sha.is_some() {
+                        return Err(CliError::usage(
+                            "Use grad runs sync to finish pending uploads.",
+                        ));
+                    }
                     if let Some(expected) = &self.bundle_sha {
                         let path = self.directory.join("artifact.grad.tar.gz");
                         let snapshot = model_snapshot(path, expected.clone()).await?;
-                        if owner(client).as_ref() != Some(&self.owner) {
+                        if !self.owner.can_upload(client) {
                             return Err(CliError::usage("Login changed during model backup."));
                         }
                         let import = client
@@ -209,6 +236,9 @@ impl Delivery {
                         self.validation = Some(import.id);
                     }
                     fs::remove_file(dir.join("state.json"))?;
+                    for marker in ["bundle.sha256", "rejected"] {
+                        let _ = fs::remove_file(dir.join(marker));
+                    }
                     let _ = fs::remove_file(dir.join("delivery.lock"));
                     let _ = fs::remove_dir(dir);
                 }
@@ -216,6 +246,40 @@ impl Delivery {
             }
         }
     }
+}
+
+fn prepare(args: &Value, owner: Owner, config: Value) -> CliResult<(Delivery, PathBuf, File)> {
+    let mut bytes = [0u8; 12];
+    getrandom::getrandom(&mut bytes)
+        .map_err(|e| CliError::general("execution_id", e.to_string()))?;
+    let run_id = format!("run_{}", hex::encode(bytes));
+    let root = outbox()?;
+    private_dir(&root)?;
+    let dir = root.join(&run_id);
+    private_dir(&dir)?;
+    let guard = File::create_new(dir.join("delivery.lock"))?;
+    guard.try_lock().map_err(io::Error::other)?;
+    let report = DeviceRunReport {
+        run_id: run_id.clone(),
+        execution_identity: owner.identity.clone(),
+        project: args["project"].as_str().map(str::to_owned),
+        total_steps: args["resolved"]["estimated_steps"]
+            .as_i64()
+            .unwrap_or_default(),
+        config: serde_json::from_value(config).map_err(io::Error::other)?,
+        status: Status::Running,
+        ..Default::default()
+    };
+    let job = Delivery {
+        owner,
+        directory: std::env::current_dir()?.join(".grad/runs").join(&run_id),
+        report,
+        position: 0,
+        bundle_sha: None,
+        validation: None,
+    };
+    job.save(&dir)?;
+    Ok((job, dir, guard))
 }
 
 pub(super) async fn execute(
@@ -255,34 +319,20 @@ pub(super) async fn execute(
         }
         return Ok(output);
     }
-    let mut bytes = [0u8; 12];
-    getrandom::getrandom(&mut bytes)
-        .map_err(|e| CliError::general("execution_id", e.to_string()))?;
-    let run_id = format!("run_{}", hex::encode(bytes));
-    let root = outbox()?;
-    private_dir(&root)?;
-    let dir = root.join(&run_id);
-    private_dir(&dir)?;
-    let guard = File::create_new(dir.join("delivery.lock"))?;
-    guard.try_lock().map_err(io::Error::other)?;
-    let report = DeviceRunReport {
-        run_id: run_id.clone(),
-        execution_identity: owner.identity.clone(),
-        project: args["project"].as_str().map(str::to_owned),
-        total_steps: plan["estimated_steps"].as_i64().unwrap_or_default(),
-        config: serde_json::from_value(config).map_err(io::Error::other)?,
-        status: Status::Running,
-        ..Default::default()
+    let (mut job, dir, _guard) = match prepare(args, owner, config) {
+        Ok(prepared) => prepared,
+        Err(e) => {
+            ctx.out.warn(format!(
+                "Could not prepare workspace reporting ({}). Continuing locally without uploads.",
+                e.message
+            ));
+            return invoke(ctx, args, mode).await;
+        }
     };
-    let mut job = Delivery {
-        owner,
-        directory: std::env::current_dir()?.join(".grad/runs").join(&run_id),
-        report,
-        position: 0,
-        bundle_sha: None,
-        validation: None,
-    };
-    job.save(&dir)?;
+    let run_id = job.report.run_id.clone();
+    if save_model {
+        args["device_receipt"] = json!(dir.join("bundle.sha256"));
+    }
     args["run_id"] = json!(run_id);
     ctx.out.note(format!(
         "Follow from another machine with grad runs watch {run_id}"
@@ -294,7 +344,7 @@ pub(super) async fn execute(
             result=&mut training=>break result,
             cancel=async{
                 tokio::time::sleep(Duration::from_secs(2)).await;
-                job.flush(&client,&dir).await.unwrap_or(false)
+                job.flush(&client,&dir,false).await.unwrap_or(false)
             }=>if cancel && !cancelled {
                 cancelled=true;
                 #[cfg(unix)]
@@ -328,7 +378,11 @@ pub(super) async fn execute(
     } else {
         job.save(&dir).is_ok()
             && matches!(
-                tokio::time::timeout(Duration::from_secs(90), job.flush(&client, &dir)).await,
+                tokio::time::timeout(
+                    Duration::from_secs(if cancelled || result.is_err() { 4 } else { 900 }),
+                    job.flush(&client, &dir, true)
+                )
+                .await,
                 Ok(Ok(_))
             )
     };
@@ -397,7 +451,7 @@ async fn model_snapshot(path: PathBuf, digest: String) -> CliResult<tempfile::Te
 pub(crate) async fn retry(ctx: &Ctx, client: &Client) {
     if owner(client).is_some()
         && !matches!(
-            tokio::time::timeout(Duration::from_secs(4), sync(client)).await,
+            tokio::time::timeout(Duration::from_secs(4), sync(client, false)).await,
             Ok(Ok(_))
         )
     {
@@ -406,15 +460,15 @@ pub(crate) async fn retry(ctx: &Ctx, client: &Client) {
     }
 }
 
-pub(crate) async fn sync(client: &Client) -> CliResult<usize> {
+pub(crate) async fn sync(client: &Client, transfers: bool) -> CliResult<Vec<Value>> {
     let account = owner(client)
         .ok_or_else(|| CliError::usage("Sign in with grad login to sync local runs."))?;
     let root = outbox()?;
     if !root.try_exists()? {
-        return Ok(0);
+        return Ok(Vec::new());
     }
     let entries = fs::read_dir(root)?;
-    let mut delivered = 0;
+    let mut delivered = Vec::new();
     let mut first_error = None;
     for entry in entries.flatten() {
         if !entry.file_type().is_ok_and(|t| t.is_dir()) {
@@ -433,7 +487,7 @@ pub(crate) async fn sync(client: &Client) -> CliResult<usize> {
         let Ok(mut job) = serde_json::from_slice::<Delivery>(&state) else {
             continue;
         };
-        if job.owner != account {
+        if !job.owner.matches(&account) || (!transfers && dir.join("rejected").exists()) {
             continue;
         }
         if job.report.status == Status::Running {
@@ -444,7 +498,17 @@ pub(crate) async fn sync(client: &Client) -> CliResult<usize> {
                     continue;
                 }
             }
+            if job.report.dataset_sha256.is_empty()
+                && !job.directory.join("records.sha256").try_exists()?
+            {
+                // Preserve the receipt in case the run directory is temporarily unmounted.
+                fs::rename(dir.join("state.json"), dir.join("unstarted.json"))?;
+                continue;
+            }
             job.report.status = if job.directory.join("artifact.grad.tar.gz").is_file() {
+                if job.owner.models && dir.join("bundle.sha256").try_exists()? {
+                    job.bundle_sha = Some(fs::read_to_string(dir.join("bundle.sha256"))?);
+                }
                 Status::Completed
             } else {
                 Status::Failed
@@ -453,8 +517,10 @@ pub(crate) async fn sync(client: &Client) -> CliResult<usize> {
                 continue;
             }
         }
-        match job.flush(client, &dir).await {
-            Ok(_) => delivered += 1,
+        match job.flush(client, &dir, transfers).await {
+            Ok(_) => {
+                delivered.push(json!({"run_id":job.report.run_id,"model_import_id":job.validation}))
+            }
             Err(err) => {
                 first_error.get_or_insert(err);
             }
@@ -468,6 +534,7 @@ fn batches_resume_on_complete_lines_and_drop_unrelated_fields() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("metrics.jsonl");
     let mut f = File::create(&path).unwrap();
+    writeln!(f, r#"{{"loss":NaN,"step":1,"tokens":90}}"#).unwrap();
     for step in 1..=129 {
         writeln!(f,"{}",json!({"step":step,"loss":0.2,"tokens":90,"eval_metrics":{"eval_loss":0.1,"example":"private"},"prompt":"private"})).unwrap();
     }

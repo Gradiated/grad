@@ -650,7 +650,10 @@ fn plan_file(ctx: &Ctx, req: &PlanRunRequest, file: DatasetFile) -> CliResult {
         };
         (compute, url.to_owned())
     };
-    if !local && req.recipe.kind == RecipeKind::Sft {
+    if !local
+        && req.recipe.kind == RecipeKind::Sft
+        && !req.recipe.model.as_deref().is_some_and(|s| s.contains('@'))
+    {
         return input::Snapshot::prepare(req, &file.path)?.preview(
             ctx,
             req,
@@ -788,7 +791,8 @@ pub async fn train(ctx: &Ctx, a: TrainArgs) -> CliResult {
     let pushed = file.is_some();
     if let Some(file) = file {
         let (name, snapshot) = if stage {
-            input::Snapshot::prepare(&req, &file.path)?
+            let estimate = input::estimate_request(&c, &req).await?;
+            input::Snapshot::prepare(&estimate, &file.path)?
                 .stage(ctx, &c, explicit_cloud, req.max_cost_usd)
                 .await?
         } else {
@@ -1998,8 +2002,15 @@ fn unified_rows(items: &[UnifiedListItem]) -> Vec<Vec<String>> {
             UnifiedListItem::Managed(r) => vec![
                 r.id.clone(),
                 r.name.clone(),
-                r.recipe_kind.to_string(),
-                r.status.to_string(),
+                r.compute.as_ref().map_or_else(
+                    || r.recipe_kind.to_string(),
+                    |name| format!("{} · {name}", r.recipe_kind),
+                ),
+                if r.cancel_requested == Some(true) {
+                    "cancelling".into()
+                } else {
+                    r.status.to_string()
+                },
                 format!("{}/{}", r.current_step, r.total_steps),
                 usd(r.cost_usd),
                 when(&r.created_at),
@@ -2096,9 +2107,17 @@ pub async fn runs(ctx: &Ctx, action: RunsCmd) -> CliResult {
     match action {
         RunsCmd::Plan(_) | RunsCmd::Create(_) => unreachable!(),
         RunsCmd::Sync => {
-            let count = crate::direct::tracking::sync(&c).await?;
+            let results = crate::direct::tracking::sync(&c, true).await?;
+            let count = results.len();
+            for run in &results {
+                if let Some(id) = run["model_import_id"].as_str() {
+                    out.line(format!(
+                        "Check model validation with grad artifacts get-import {id}"
+                    ));
+                }
+            }
             out.line(format!("Delivered {count} pending local run(s)."));
-            out.done(&serde_json::json!({"delivered":count}))
+            out.done(&serde_json::json!({"delivered":count,"runs":results}))
         }
         RunsCmd::List {
             project,

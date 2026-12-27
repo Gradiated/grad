@@ -131,6 +131,19 @@ pub(super) async fn cancel(
                 .ok_or_else(|| missing(&id))?,
         ));
     }
+    if state
+        .store
+        .run(ws, &id)
+        .await?
+        .is_some_and(|r| r["compute"] == "local" && r["status"] == "running")
+    {
+        return Err(Problem::new(
+            StatusCode::FORBIDDEN,
+            "execution_owner_required",
+            "Forbidden",
+            "Sign in as the account or API key that started this local run to cancel it.",
+        ));
+    }
     Ok(Resource::Run.json(
         state
             .store

@@ -281,9 +281,17 @@ pub(super) async fn training_input(
         let rows = crate::uploads::read_records(&state, ws, sha, Some("jsonl")).await?;
         let mut records = validate(rows).await?;
         // Match the planner's fallback split key when the file has no IDs.
+        let mut ids = std::collections::HashSet::with_capacity(records.len());
         for (i, row) in records.iter_mut().enumerate() {
             if row.get("id").is_none() {
                 row["id"] = json!(format!("row:{i}"));
+            }
+            if !ids.insert(
+                row["id"]
+                    .as_str()
+                    .ok_or_else(|| Problem::invalid("Expected a record ID."))?,
+            ) {
+                return Err(Problem::invalid("Duplicate record ID in training input."));
             }
         }
         existing = state.store.training_input(ws, sha, Some(&records)).await?;

@@ -240,6 +240,16 @@ describe("auth", () => {
 });
 
 describe("runs", () => {
+  it("shows a private input fingerprint and pending device cancellation", async () => {
+    const run = { ...QUEUED, status: "running", compute: "local", dataset_name: "local", dataset_version: 0, dataset_sha256: "abcd".repeat(16), cancel_requested: true };
+    const server = fakeServer(routes({ "GET /v1/runs/run_q1": run, "GET /v1/runs/run_q1/events": () => sse("") }));
+    const { container } = await boot(server, "/runs/run_q1");
+    await waitFor(() => expect(container.textContent).toContain("Cancellation requested"));
+    expect(container.textContent).toContain("abcdabcdabcd");
+    expect(container.querySelector('a[href="/datasets/local"]')).toBeNull();
+    expect(container.querySelector(".actions .danger")).toBeNull();
+  });
+
   it("lists runs with status, phase, recipe, model, dataset and cost; the server filters by status and text", async () => {
     const { container, server } = await boot();
     await waitFor(() => expect(container.querySelectorAll("tbody tr").length).toBe(3));

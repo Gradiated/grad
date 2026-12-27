@@ -94,12 +94,24 @@ export const RunDetailPage = ({ id }: { id: string }) => {
               <span className="mono">{runModelId(run)}</span>
             </span>
             <span className="sep" />
-            <span className="group">
-              <Link className="link" href={`/datasets/${encodeURIComponent(run.datasetName)}`}>
-                {run.datasetName}
-              </Link>
-              <span className="faint">v{run.datasetVersion}</span>
-            </span>
+            {run.compute && (
+              <>
+                <span className="group">Compute <span className="chip">{run.compute}</span></span>
+                <span className="sep" />
+              </>
+            )}
+            {run.datasetSha256 ? (
+              <span className="group" title={run.datasetSha256}>
+                Local input <span className="mono">{run.datasetSha256.slice(0, 12)}</span>
+              </span>
+            ) : (
+              <span className="group">
+                <Link className="link" href={`/datasets/${encodeURIComponent(run.datasetName)}`}>
+                  {run.datasetName}
+                </Link>
+                <span className="faint">v{run.datasetVersion}</span>
+              </span>
+            )}
             <span className="sep" />
             <span title={dateTime(run.createdAt)}>created {ago(run.createdAt, now)}</span>
             <span className="sep" />
@@ -122,12 +134,12 @@ export const RunDetailPage = ({ id }: { id: string }) => {
               </button>
             </>
           )}
-          {active && !stopping && (
+          {active && !stopping && !run.cancelRequested && (
             <button type="button" className="btn danger" onClick={() => setDialog("cancel")}>
               <IconStop /> Cancel
             </button>
           )}
-          {RESUMABLE.has(run.status) && (
+          {!run.compute && RESUMABLE.has(run.status) && (
             <button type="button" className="btn" disabled={stopping} onClick={() => setDialog("resume")}>
               <IconPlay /> {stopping ? "Waiting for worker…" : "Resume"}
             </button>
@@ -137,6 +149,7 @@ export const RunDetailPage = ({ id }: { id: string }) => {
 
       <ErrorBanner error={polled.error} onRetry={polled.reload} stale />
       {run.status === "failed" && run.error && <Banner>{run.error}</Banner>}
+      {active && run.cancelRequested && <Banner tone="warn">Cancellation requested. Waiting for the training machine to confirm.</Banner>}
       {stopping && <Banner tone="warn">The worker is stopping. Resume becomes available when it releases the run.</Banner>}
       {run.status === "stopped_balance" && <Banner tone="warn">{run.error ?? "Stopped: the workspace ran out of balance."} Resume it once the balance is topped up.</Banner>}
       {run.status === "stopped_budget" && (
@@ -334,7 +347,7 @@ const Lifecycle = ({ run, stream, now }: { run: Run; stream: RunStreamState; now
           </div>
         )}
         {active && (phase === "queued" || phase === "waiting_for_compute") && run.queueMessage && <Banner tone="info">{run.queueMessage}</Banner>}
-        {active && (phase === "queued" || phase === "waiting_for_compute") && (autoscaling || workersOnline !== null) && (
+        {active && !run.compute && (phase === "queued" || phase === "waiting_for_compute") && (autoscaling || workersOnline !== null) && (
           <Banner tone="info">
             {autoscaling
               ? "Starting a worker: the pool scales from zero, so the first claim can take a few minutes."
@@ -515,9 +528,9 @@ const Checkpoints = ({
                       <button type="button" className="btn sm" onClick={() => setEditing(c)}>
                         <IconEdit /> Edit TTL / Metadata
                       </button>
-                      <Link className="btn sm" href={`/playground?checkpoint=${encodeURIComponent(c.id)}`}>
+                      {exportable && <Link className="btn sm" href={`/playground?checkpoint=${encodeURIComponent(c.id)}`}>
                         <IconPlayground /> Chat in Playground
-                      </Link>
+                      </Link>}
                       <button
                         type="button"
                         className="btn sm"

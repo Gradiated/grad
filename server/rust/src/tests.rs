@@ -510,6 +510,11 @@ async fn exercise_device_run(url: String, _schema: String) {
     let mut bad = body.clone();
     bad["config"]["lr"] = json!("invalid");
     assert!(fixture.api(report, bad).await.status().is_client_error());
+    for (field, invalid) in [("batch_size", json!(0)), ("schedule", json!("other"))] {
+        let mut bad = body.clone();
+        bad["config"][field] = invalid;
+        assert!(fixture.api(report, bad).await.status().is_client_error());
+    }
     body["config"]["untrusted"] = json!("private example");
     for _ in 0..2 {
         let reply = data(fixture.api(report, body.clone()).await).await;
@@ -524,12 +529,13 @@ async fn exercise_device_run(url: String, _schema: String) {
     let cancel = data(fixture.api(&format!("{path}/cancel"), json!({})).await).await;
     assert_eq!(cancel["cancel_requested"], true, "{cancel}");
     body["offset"] = json!(1);
-    body["metrics"] = json!([]);
+    body["metrics"] = json!([{"step":4,"loss":0.2,"tokens":80}]);
     body["status"] = json!("cancelled");
     assert!(fixture.api(report, body).await.status().is_success());
     let summary = data(fixture.api(&path, Value::Null).await).await;
     assert_eq!(summary["status"], "cancelled");
     assert_eq!(summary["cost_usd"], 0.0);
+    assert_eq!(summary["total_steps"], 4);
 }
 
 #[tokio::test]
