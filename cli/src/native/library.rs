@@ -91,7 +91,9 @@ fn insert(name: String, base: &str, data: &Value, cached: bool) -> CliResult<Str
         .execute(
             "INSERT INTO bundles(id,name,base,format,digest,run,path,created)
          VALUES(?1,?2,?3,?4,?5,?6,?7,CASE WHEN ?8 THEN 0 ELSE CAST(unixepoch('subsec')*1000 AS INTEGER) END)
-         ON CONFLICT(id) DO UPDATE SET path=excluded.path, run=excluded.run,created=CASE WHEN bundles.created=0 THEN excluded.created ELSE bundles.created END",
+         ON CONFLICT(id) DO UPDATE SET path=excluded.path,
+           run=CASE WHEN ?8 AND bundles.created<>0 THEN bundles.run ELSE excluded.run END,
+           created=CASE WHEN bundles.created=0 THEN excluded.created ELSE bundles.created END",
             params![id, name, base, data["format"].as_str(), digest, run, path, cached],
         )
         .map_err(err)?;
@@ -141,7 +143,9 @@ fn queued(dir: &Path, rows: &mut Vec<Artifact>) -> CliResult {
 pub fn list() -> CliResult<Vec<Artifact>> {
     let db = index()?;
     let mut q = db
-        .prepare("SELECT id,name,base,format,digest,run,path,created FROM bundles")
+        .prepare(
+            "SELECT id,name,base,format,digest,run,path,created FROM bundles ORDER BY rowid DESC",
+        )
         .map_err(err)?;
     let mut rows = q
         .query_map([], |r| {
@@ -174,7 +178,9 @@ pub fn list() -> CliResult<Vec<Artifact>> {
 }
 
 fn select(rows: &mut [Artifact], pins: &mut BTreeMap<String, String>) {
-    rows.sort_by(|a, b| b.created.cmp(&a.created).then_with(|| b.id.cmp(&a.id)));
+    // Stable sort preserves reverse insertion order within the cache
+    // (created = 0), behind all locally produced versions.
+    rows.sort_by_key(|row| std::cmp::Reverse(row.created));
     for row in rows {
         row.size_bytes = row
             .path
@@ -287,6 +293,11 @@ fn selection_is_per_name_and_never_redirects_a_missing_pin() {
         ["blue@3", "red@2"]
     );
     let mut copies = [artifact("red", 0), artifact("red", 1)];
+    let mut downloads = [artifact("blue", 0), artifact("blue", 0)];
+    downloads[0].id = "blue@a".to_owned();
+    downloads[1].id = "blue@z".to_owned();
+    select(&mut downloads, &mut BTreeMap::new());
+    assert_eq!(downloads.iter().find(|r| r.selected).unwrap().id, "blue@a");
     select(&mut copies, &mut BTreeMap::new());
     assert_eq!(copies.iter().find(|r| r.selected).unwrap().id, "red@1");
     entries[1].path = PathBuf::new();

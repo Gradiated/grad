@@ -73,7 +73,8 @@ pub(super) async fn local_model(ctx: &Ctx, raw: &str, opts: &DownloadArgs) -> Cl
         Err(e)
             if local.is_ok()
                 && ctx.global.profile.is_none()
-                && ctx.global.base_url.is_none()
+                && !target::explicit_endpoint(ctx)
+                && !target::key_present(ctx)
                 && e.exit == crate::output::EXIT_NOT_FOUND =>
         {
             return local

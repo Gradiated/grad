@@ -39,14 +39,14 @@ pub(super) struct Selection {
     source: &'static str,
 }
 
-fn key_present(ctx: &Ctx) -> bool {
+pub(super) fn key_present(ctx: &Ctx) -> bool {
     ctx.global.api_key.is_some()
         || [config::ENV_API_KEY, config::ENV_API_KEY_ALT]
             .iter()
             .any(|k| std::env::var(k).is_ok_and(|v| !v.trim().is_empty()))
 }
 
-fn explicit_endpoint(ctx: &Ctx) -> bool {
+pub(super) fn explicit_endpoint(ctx: &Ctx) -> bool {
     ctx.global.base_url.is_some()
         || std::env::var(config::ENV_BASE_URL).is_ok_and(|u| !u.trim().is_empty())
 }
