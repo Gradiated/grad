@@ -445,6 +445,7 @@ class ConnectorEdgeCaseTests(unittest.TestCase):
             "gen_ai.completion.0.tool_calls.0.id": "t1",
             "gen_ai.completion.0.tool_calls.1.id": "t2",
             "gen_ai.completion.0.tool_calls.1.name": "g",
+            "gen_ai.completion.0.tool_calls.1.arguments": {},
         }
         calls = normalize_traces([{"attributes": partial}])[0]["messages"][0]["tool_calls"]
         self.assertEqual([(c["id"], c["function"]) for c in calls], [("t1", {"name": "f", "arguments": {"a": 1}}), ("t2", {"name": "g", "arguments": {}})])
@@ -454,6 +455,7 @@ class ConnectorEdgeCaseTests(unittest.TestCase):
             "gen_ai.completion.0.tool_calls.0.name": "f",
             "gen_ai.completion.0.tool_calls.0.arguments": '{"a": 1}',
             "gen_ai.completion.0.tool_calls.1.name": "g",
+            "gen_ai.completion.0.tool_calls.1.arguments": {},
         }
         calls = normalize_traces([{"attributes": partial}])[0]["messages"][0]["tool_calls"]
         self.assertEqual([c["function"]["name"] for c in calls], ["f", "g"])
@@ -751,6 +753,41 @@ class ConnectorEdgeCaseTests(unittest.TestCase):
             with self.subTest(key=key):
                 self.assertEqual([m["content"] for m in normalize_traces([{"attributes": attrs}])[0]["messages"]], ["q", "a"])
 
+    def test_otel_missing_arguments_need_a_schema_permitting_empty_input(self) -> None:
+        attrs = {"gen_ai.completion.0.tool_calls.0.name": "get_weather"}
+        row = {"attributes": attrs}
+        for schema in (None, {"type": "object", "required": ["city"]}, {"type": "object", "minProperties": 1}):
+            if schema:
+                attrs["gen_ai.tool.definitions"] = [{"name": "get_weather", "parameters": schema}]
+            with self.subTest(schema=schema):
+                self.assertEqual(normalize_traces_with_stats([row]), ([], {"otel:incomplete": 1}))
+        attrs["gen_ai.tool.definitions"] = [{"name": "get_weather", "parameters": {"type": "object", "properties": {}}}]
+        calls = normalize_traces([row])[0]["messages"][0]["tool_calls"]
+        self.assertEqual(calls[0]["function"]["arguments"], {})
+        del attrs["gen_ai.tool.definitions"]
+        attrs["gen_ai.completion.0.tool_calls.0.arguments"] = "{}"
+        self.assertTrue(normalize_traces([row]))
+
+    def test_otel_incomplete_message_envelopes(self) -> None:
+        for value in ('[{"role":"assistant","parts":[{"type":"text"', [{"type": "function_call", "name": "lookup"}], {"type": "function_call_output"}):
+            attrs = {"gen_ai.input.messages": "q", "gen_ai.output.messages": value}
+            self.assertEqual(normalize_traces_with_stats([{"attributes": attrs}]), ([], {"otel:incomplete": 1}))
+        attrs = {"gen_ai.completion": [{"role": "thinking", "content": "work"}, {"role": "assistant", "content": "answer"}]}
+        self.assertEqual(normalize_traces([{"attributes": attrs}])[0]["messages"], [{"role": "assistant", "content": "answer", "reasoning_content": "work"}])
+
+    def test_otel_gap_in_indexed_history(self) -> None:
+        attrs = {"gen_ai.prompt.0.content": "q", "gen_ai.prompt.2.role": "tool", "gen_ai.prompt.2.content": "rain", "gen_ai.completion.0.content": "a"}
+        for fragment in ({}, {"gen_ai.prompt.1.tool_call_id": "t"}):
+            with self.subTest(fragment=fragment):
+                self.assertEqual(normalize_traces_with_stats([{"attributes": {**attrs, **fragment}}]), ([], {"otel:incomplete": 1}))
+
+    def test_otel_ambiguous_same_source_ids(self) -> None:
+        call = {"id": "search", "name": "search", "arguments": {"q": "a"}}
+        for query in ("a", "b"):
+            calls = [call, {**call, "arguments": {"q": query}}]
+            row = {"attributes": {"gen_ai.completion": [{"tool_calls": calls}]}}
+            self.assertEqual(normalize_traces_with_stats([row]), ([], {"otel:incomplete": 1}))
+
     def test_otel_repeated_indexed_call_id(self) -> None:
         reply = {
             "content": json.dumps([{"type": "tool_use", "id": "t", "name": "", "input": {"x": 1}}]),
@@ -763,7 +800,7 @@ class ConnectorEdgeCaseTests(unittest.TestCase):
         self.assertEqual(normalize_traces_with_stats([row]), ([], {"otel:incomplete": 1}))
 
     def test_otel_indexed_call_ids(self) -> None:
-        calls = [{"id": str(i), "name": "lookup"} for i in range(50)]
+        calls = [{"id": str(i), "name": "lookup", "arguments": {} if i else None} for i in range(50)]
         reply = {"tool_calls": calls + [{"id": "0", "arguments": {"x": 1}}]}
         row = {"attributes": {"gen_ai.completion": [reply]}}
         parsed = normalize_traces([row])[0]["messages"][0]["tool_calls"]
@@ -783,7 +820,7 @@ class ConnectorEdgeCaseTests(unittest.TestCase):
         reply = {"role": "assistant", "finish_reason": "tool_use"}
         attrs = {"gen_ai.completion": [
             {**reply, "content": "Let me check"},
-            {**reply, "tool_calls": [{"name": "lookup"}]},
+            {**reply, "tool_calls": [{"name": "lookup", "arguments": {}}]},
         ]}
         messages = normalize_traces([{"attributes": attrs}])[0]["messages"]
         self.assertEqual(len(messages), 1)

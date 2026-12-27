@@ -244,14 +244,20 @@ def otel_attributes(row: dict[str, Any]) -> dict[str, Any]:
     return {}
 
 
-def _indexed(attrs: dict[str, Any], prefix: str) -> list[dict[str, Any]]:
+def _indexed(attrs: dict[str, Any], prefix: str, *, contiguous: bool = False) -> list[dict[str, Any]]:
     """The objects of a flattened list, in index order (``prefix.0.field``, ``prefix.1.field``, ...)."""
     items: dict[int, dict[str, Any]] = {}
     for key, val in attrs.items():
         if key.startswith(f"{prefix}."):
             index, _, field = key[len(prefix) + 1 :].partition(".")
             if index.isdecimal() and field:
-                items.setdefault(int(index), {})[field] = val
+                try:
+                    position = int(index)
+                except ValueError as exc:
+                    raise IncompleteSpan("invalid span index") from exc
+                items.setdefault(position, {})[field] = val
+    if contiguous and items and max(items) != len(items) - 1:
+        raise IncompleteSpan("missing entry in indexed history")
     return [items[i] for i in sorted(items)]
 
 
@@ -280,7 +286,7 @@ def _tool_call(call: dict[str, Any]) -> dict[str, Any]:
         raise IncompleteSpan("a tool call has no name or its arguments are cut off")
     arguments = call.get("arguments")
     arguments = arguments.strip() if isinstance(arguments, str) else arguments
-    out = {"type": "function", "function": {"name": str(call["name"]), "arguments": {} if _blank_arguments(arguments) else arguments}}
+    out = {"type": "function", "function": {"name": str(call["name"]), "arguments": arguments}}
     return out if call.get("id") is None else {"id": str(call["id"]), **out}
 
 
@@ -464,7 +470,15 @@ def _message_parts(parts: list[dict[str, Any]], calls: list[dict[str, Any]], blo
             if cid in by_id:
                 raise IncompleteSpan("duplicate tool call ID in content")
             by_id[cid] = part
+    # An ID may link complementary fragments across encodings, but cannot
+    # identify two complete calls in one list: tool results would be ambiguous.
+    complete_ids = set()
     for call in calls:
+        cid = _call_id(call)
+        if cid is not None and call.get("name") and not _blank_arguments(call.get("arguments")):
+            if cid in complete_ids:
+                raise IncompleteSpan("repeated tool call ID")
+            complete_ids.add(cid)
         _merge_call(parts, in_blocks, by_id, call)
     return parts
 
@@ -473,13 +487,23 @@ def _indexed_messages(attrs: dict[str, Any], prefix: str, default_role: str) -> 
     """Messages with one attribute per field: OpenLLMetry (``0.content``, ``0.tool_calls.0.name``)
     and OpenInference (``0.message.content``, ``0.message.tool_calls.0.tool_call.function.name``)."""
     messages = []
-    items = [{key.removeprefix("message."): val for key, val in item.items()} for item in _indexed(attrs, prefix)]
-    # Filter metadata-only choices before selecting the first captured reply.
-    items = [m for m in items if "role" in m or "content" in m or _indexed(m, "tool_calls") or _indexed(m, "contents")]
-    # OpenLLMetry can index the blocks of ONE Anthropic tool-use reply separately.
+    items = []
+    for item in _indexed(attrs, prefix, contiguous=True):
+        msg = {key.removeprefix("message."): val for key, val in item.items()}
+        if "content" in msg or _indexed(msg, "tool_calls") or _indexed(msg, "contents"):
+            items.append(msg)
+        elif "tool_call_id" in msg or (default_role == "user" and msg.get("role") != "assistant"):
+            raise IncompleteSpan("missing indexed message content")
+        elif "role" in msg:
+            items.append(msg)  # preserve uncaptured assistant turns for masking
+    # OpenLLMetry can index the blocks of one Anthropic tool-use reply separately.
     split_reply = prefix == "gen_ai.completion" and len(items) > 1 and all(
         m.get("role", "assistant") == "assistant" and m.get("finish_reason") == "tool_use" for m in items
     )
+    if prefix == "gen_ai.completion" and any(m.get("role") == "thinking" for m in items):
+        split_reply = True
+        if any(m.get("role", "assistant") not in ("assistant", "thinking") for m in items):
+            raise IncompleteSpan("unexpected role in split completion")
     if default_role == "assistant" and not split_reply:
         items = _first_choice(items)
     reply_parts = []
@@ -494,12 +518,16 @@ def _indexed_messages(attrs: dict[str, Any], prefix: str, default_role: str) -> 
             decoded = maybe_json(content)
             content = decoded if _is_blocks(decoded) else content
         parts = _message_parts(_content_parts(content), calls, blocks)
-        if split_reply:
+        if split_reply and msg.get("role") == "thinking":
+            if any(p.get("type") not in ("text", "reasoning", "thinking") for p in parts):
+                raise IncompleteSpan("unexpected thinking content")
+            reply_parts.extend({"type": "reasoning", "content": _part_text(p)} for p in parts)
+        elif split_reply:
             reply_parts.extend(parts)
         else:
             messages.extend(_parts_messages({**msg, "parts": parts}, default_role, separator="\n"))
     if split_reply:
-        return _parts_messages({**items[0], "parts": reply_parts}, default_role, separator="\n")
+        return _parts_messages({**items[0], "role": "assistant", "parts": reply_parts}, default_role, separator="\n")
     return messages
 
 
@@ -568,12 +596,14 @@ def _json_messages(value: Any, default_role: str) -> list[dict[str, Any]]:
         try:
             value = json.loads(value)
         except ValueError:
+            if re.match(r'^\s*(?:\[\s*)?\{\s*"(?:role|parts|messages|message)"\s*:', value):
+                raise IncompleteSpan("truncated message envelope") from None
             return [{"role": default_role, "content": value}]
     if isinstance(value, dict) and "role" not in value:
         nested = value.get("messages", value.get("message"))
         if isinstance(nested, (dict, list)):
             return _json_messages(nested, default_role)
-    if isinstance(value, dict) and ("role" in value or "content" in value or "parts" in value):
+    if isinstance(value, dict) and ("role" in value or "content" in value or "parts" in value or "type" in value):
         value = [value]
     if isinstance(value, list):
         return [out for msg in value if isinstance(msg, dict) for out in _json_message(msg, default_role)]
@@ -595,6 +625,8 @@ def _typed_block(block: Any) -> dict[str, Any]:
 
 def _json_message(msg: dict[str, Any], default_role: str) -> list[dict[str, Any]]:
     """One message with the semantic conventions' ``parts``, or as the provider's API has it."""
+    if "role" not in msg and msg.get("type") not in (None, "message"):
+        raise IncompleteSpan("unsupported provider item")
     if isinstance(msg.get("parts"), list):
         return _parts_messages(msg, default_role)
     calls = msg.get("tool_calls")
@@ -621,6 +653,30 @@ def _first_choice(messages: Any) -> Any:
     return messages
 
 
+def _check_calls(messages: list[dict[str, Any]], attrs: dict[str, Any]) -> None:
+    """Never infer an empty argument object from a truncated call without a supporting schema."""
+    schemas = None
+    for msg in messages:
+        seen = set()
+        for call in msg.get("tool_calls", []):
+            cid = _call_id(call)
+            if cid is not None:
+                if cid in seen:
+                    raise IncompleteSpan("ambiguous tool result ID")
+                seen.add(cid)
+            fn = call["function"]
+            if not _blank_arguments(fn.get("arguments")):
+                continue
+            if schemas is None:
+                schemas = {t["function"]["name"]: t["function"].get("parameters") for t in otel_tools(attrs)}
+            schema = schemas.get(fn["name"])
+            if not schema or schema.get("type") != "object" or schema.get("required") or schema.get("minProperties"):
+                raise IncompleteSpan("missing tool arguments")
+            if any(k in schema for k in ("$ref", "allOf", "anyOf", "oneOf", "not", "if", "const", "enum")):
+                raise IncompleteSpan("cannot infer arguments for a complex schema")
+            fn["arguments"] = {}
+
+
 def _span_history(attrs: dict[str, Any]) -> list[dict[str, Any]]:
     """Prefer a complete exchange to fragments from another exporter on the same span."""
     partial = []
@@ -640,6 +696,7 @@ def _span_history(attrs: dict[str, Any]) -> list[dict[str, Any]]:
                 inputs = _indexed_messages(attrs, prompt, "user")
                 outputs = _indexed_messages(attrs, completion, "assistant")
             messages = inputs + outputs
+            _check_calls(messages, attrs)
             _check_media(messages)
         except IncompleteSpan:
             incomplete = True
@@ -745,7 +802,7 @@ def _function_tools(definitions: list[Any]) -> list[dict[str, Any]]:
         nested = isinstance(tool.get("function"), dict)
         fn = tool["function"] if nested else tool
         schema = fn.get("input_schema") if fn.get("parameters") is None else fn["parameters"]
-        if not fn.get("name") or not (nested or tool.get("type", "function") == "function" or tool.get("input_schema") is not None):
+        if not isinstance(fn.get("name"), str) or not fn["name"] or not (nested or tool.get("type", "function") == "function" or tool.get("input_schema") is not None):
             continue
         fields = drop_none(description=fn.get("description"), parameters=_json_object(schema), strict=fn.get("strict"), response=_json_object(fn.get("response")))
         tools.append({"type": "function", "function": {"name": fn["name"], **fields}})
