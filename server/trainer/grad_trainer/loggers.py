@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import base64
 import json
+import threading
 import time
 import urllib.parse
 import uuid
@@ -189,19 +190,33 @@ class Loggers:
         values = _numeric(metric)
         if not isinstance(step, int) or not values:
             return
-        self._each("log", step, values)
+        self.active = [tracker for tracker in self.active if self._call(tracker, "log", step, values)]
 
-    def finish(self, status: str) -> None:
-        self._each("finish", status)
-        self.active = []
+    def finish(self, status: str, *, deadline: float | None = None) -> None:
+        trackers, self.active = self.active, []
+        if deadline is None:
+            for tracker in trackers:
+                self._call(tracker, "finish", status)
+            return
 
-    def _each(self, method: str, *args: Any) -> None:
-        for tracker in list(self.active):
-            try:
-                getattr(tracker, method)(*args)
-            except Exception as exc:  # noqa: BLE001
-                self.active.remove(tracker)
-                self.warn(f"logger '{tracker.name}' disabled: {method} failed ({_describe(exc)})")
+        # On reclaim, a slow endpoint must not consume another tracker's grace.
+        # Daemons let the worker exit even if an HTTP call outlives the deadline.
+        threads = [
+            threading.Thread(target=self._call, args=(tracker, "finish", status), daemon=True)
+            for tracker in trackers
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(max(0.0, deadline - time.monotonic()))
+
+    def _call(self, tracker: Any, method: str, *args: Any) -> bool:
+        try:
+            getattr(tracker, method)(*args)
+            return True
+        except Exception as exc:  # noqa: BLE001
+            self.warn(f"logger '{tracker.name}' disabled: {method} failed ({_describe(exc)})")
+            return False
 
 
 def _describe(exc: Exception) -> str:

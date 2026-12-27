@@ -482,12 +482,17 @@ class _JobState:
     reports: SimpleQueue[tuple[dict[str, Any], Future[dict[str, Any]]] | None] = field(default_factory=SimpleQueue)
     # Per attempt, owned by the single reporting thread until completion.
     pending_metrics: deque[dict[str, Any]] = field(default_factory=lambda: deque(maxlen=64))
-    # Compute reclaimed: save by this monotonic deadline, then hand the job back.
+    # Monotonic deadline shared by checkpointing and shutdown cleanup.
     reclaim_deadline: float | None = None
     emergency: bool = False
     handed_back: bool = False
     # A /complete is being sent: the reclaim deadline no longer hands it back.
     completing: bool = False
+
+    def mark_handed_back(self) -> None:
+        # The runner can unwind before the background /complete even starts.
+        self.final_status = "abandoned"
+        self.handed_back = True
 
     def request_stop(self, reason: str) -> None:
         if self.stop_reason is None:
@@ -709,17 +714,16 @@ class TrainerWorker:
                 return
             grace = self.reclaim_grace_s if grace_s is None else grace_s
             now = time.monotonic()
+            state.reclaim_deadline = now + grace
             if state.kind == "trainer":
                 # The session stops its op between micro-batches (it changes nothing and runs
                 # again later), saves the state and parks; past the grace, a hand-back.
                 _log(f"trainer {state.job_id}: compute reclaimed; parking (grace {grace:.0f}s)", "warn", grace_s=round(grace))
-                state.reclaim_deadline = now + grace
                 state.request_stop("reclaimed")
                 self._arm_deadline(state, grace)
                 return
             if state.phase in ("uploading", "completing"):
                 # The result is nearly in: let it finish.
-                state.reclaim_deadline = now + grace
                 return
             fits = state.phase in ("training", "evaluating", "checkpointing") and (
                 self._remaining_step(state, now) + (state.checkpoint_seconds or 0.0)
@@ -727,12 +731,11 @@ class TrainerWorker:
             )
             if fits:
                 _log(f"job {state.job_id}: compute reclaimed; checkpointing after the current step (grace {grace:.0f}s)", "warn", phase=state.phase, grace_s=round(grace))
-                state.reclaim_deadline = now + grace
                 state.request_stop("reclaimed")
                 self._arm_deadline(state, grace)
                 return
             _log(f"job {state.job_id}: compute reclaimed; no time to checkpoint in phase {state.phase}; handing it back now", "warn", phase=state.phase, grace_s=round(grace))
-            state.handed_back = True
+            state.mark_handed_back()
             state.request_stop("reclaimed")
         # Too little time to save: hand the attempt back now (off the signal handler).
         threading.Thread(target=self._hand_back, args=(state,), daemon=True).start()
@@ -748,7 +751,7 @@ class TrainerWorker:
                 if self._current is not state or state.handed_back or state.completing:
                     return
                 _log(f"job {state.job_id}: the {grace:.0f}s grace ran out mid-{state.phase}; handing it back")
-                state.handed_back = True
+                state.mark_handed_back()
                 state.request_stop("reclaimed")
             self._hand_back(state)
 
@@ -768,8 +771,7 @@ class TrainerWorker:
         """Ends the attempt as ``abandoned`` so the job requeues now: one round of retries
         (``complete_attempts``) and a bounded wait for the step report in flight, so it never
         holds up a worker whose compute is going away or that must exit."""
-        state.handed_back = True
-        state.final_status = "abandoned"
+        state.mark_handed_back()
         payload: dict[str, Any] = {"status": "abandoned", "reason": reason, "tokens_processed": state.max_tokens}
         if error:
             payload["error"] = logs.redact_secrets(error)[:4000]
@@ -1578,9 +1580,7 @@ class TrainerWorker:
         deadline = min(now + 2.0, state.reclaim_deadline or now)
         if state.progress is not None and not state.tracker_logged.wait(max(0.0, deadline - now)):
             return
-        finish = threading.Thread(target=trackers.finish, args=(state.final_status,), daemon=True)
-        finish.start()
-        finish.join(max(0.0, deadline - time.monotonic()))
+        trackers.finish(state.final_status, deadline=deadline)
 
     def _train(
         self,

@@ -589,21 +589,25 @@ class WorkerProtocolTests(unittest.TestCase):
         worker.request_shutdown()
         state = worker_module._JobState(job_id="run_1", attempt=1, final_status="abandoned")
         state.progress = Future()
-        trackers = mock.Mock()
+        slow, healthy = mock.Mock(), mock.Mock()
+        trackers = worker_module.Loggers([], {}, self.fail)
+        trackers.active = [slow, healthy]
         state.reclaim_deadline = time.monotonic()
         worker._finish_trackers(state, trackers)
-        trackers.finish.assert_not_called()  # log() is still running
+        slow.finish.assert_not_called()  # log() is still running
+        healthy.finish.assert_not_called()
 
         state.tracker_logged.set()
         release = threading.Event()
-        trackers.finish.side_effect = lambda _: release.wait(5)
+        slow.finish.side_effect = lambda _: release.wait(5)
         state.reclaim_deadline = time.monotonic() + 0.2
         try:
             thread = threading.Thread(target=worker._finish_trackers, args=(state, trackers), daemon=True)
             thread.start()
             thread.join(1)
             self.assertFalse(thread.is_alive())
-            trackers.finish.assert_called_once_with("abandoned")
+            slow.finish.assert_called_once_with("abandoned")
+            healthy.finish.assert_called_once_with("abandoned")
         finally:
             release.set()
 
@@ -886,7 +890,11 @@ sys.exit(worker.serve_forever())
         worker = self.worker(srv)
         worker._current = state = worker_module._JobState(job_id="run_1", attempt=1)
         state.phase = "loading_model"
-        worker.request_shutdown()
+        before = time.monotonic()
+        worker.request_shutdown(grace_s=5)
+        self.assertIsNotNone(state.reclaim_deadline)
+        self.assertGreaterEqual(state.reclaim_deadline, before + 5)
+        self.assertLessEqual(state.reclaim_deadline, time.monotonic() + 5)
         for _ in range(200):
             if srv.bodies("complete"):
                 break
