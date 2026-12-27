@@ -34,6 +34,7 @@ mod blobs;
 mod connection;
 mod datasets;
 pub mod db;
+pub mod device;
 mod events;
 mod jobs;
 mod migrations;

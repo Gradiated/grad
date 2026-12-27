@@ -42,6 +42,8 @@ import type {
   DeployedModelVersion,
   DeploymentIdentity,
   DeploymentPlaygroundCredential,
+  DeviceRunAck,
+  DeviceRunReport,
   Environment,
   EvalOutput,
   EvalRun,
@@ -147,6 +149,9 @@ export const CODEC: CodecTable = {
   "DeployedModel": { o: [["productionVersionId", "production_version_id", 0]] },
   "DeploymentIdentity": { o: [["userId", "user_id", 0], ["workspaceId", "workspace_id", 0], ["workspaceName", "workspace_name", 0], ["organizationId", "organization_id", 0], ["organizationName", "organization_name", 0], ["organizationSlug", "organization_slug", 0]] },
   "DeploymentPlaygroundCredential": { o: [["expiresAt", "expires_at", 0]] },
+  "DeviceMetric": { o: [["evalLoss", "eval_loss", 0], ["tokensPerSec", "tokens_per_sec", 0]] },
+  "DeviceRunAck": { o: [["cancelRequested", "cancel_requested", 0], ["projectId", "project_id", 0]] },
+  "DeviceRunReport": { o: [["runId", "run_id", 0], ["executionIdentity", "execution_identity", 0], ["datasetSha256", "dataset_sha256", 0], ["config", "config", "ResolvedRunConfig"], ["totalSteps", "total_steps", 0], ["metrics", "metrics", { a: "DeviceMetric" }]] },
   "EmbeddingExample": { o: [["baselinePositive", "baseline_positive", 0], ["baselineRank", "baseline_rank", 0], ["baselineResults", "baseline_results", 0]] },
   "Environment": { o: [["workspaceId", "workspace_id", 0], ["bundleSha256", "bundle_sha256", 0], ["bundleBytes", "bundle_bytes", 0], ["taskCount", "task_count", 0], ["tasksMeta", "tasks_meta", { a: "EnvironmentTaskMeta" }], ["defaultSpec", "default_spec", 0], ["requiresCompose", "requires_compose", 0], ["createdAt", "created_at", 0], ["bundleUrl", "bundle_url", 0]] },
   "EnvironmentTaskMeta": { o: [["instructionSummary", "instruction_summary", 0], ["timeoutS", "timeout_s", 0], ["memoryMb", "memory_mb", 0], ["requiresCompose", "requires_compose", 0]] },
@@ -215,7 +220,7 @@ export const CODEC: CodecTable = {
   "RouterReport": { o: [["backbone", "backbone", { o: [["servingRevision", "serving_revision", 0], ["maxSeqLen", "max_seq_len", 0]] }], ["data", "data", { o: [["maskedPairs", "masked_pairs", 0], ["completeReportPrompts", "complete_report_prompts", 0]] }], ["training", "training", { o: [["lrGrid", "lr_grid", 0], ["bestEpoch", "best_epoch", 0], ["epochsRun", "epochs_run", 0], ["maxEpochs", "max_epochs", 0], ["earlyStopped", "early_stopped", 0], ["curves", "curves", { a: { o: [["epochs", "epochs", { a: { o: [["trainLoss", "train_loss", 0], ["selectionLoss", "selection_loss", 0]] } }]] } }]] }], ["calibration", "calibration", { o: [["all", "all", { a: { o: [["meanPredicted", "mean_predicted", 0], ["meanObserved", "mean_observed", 0]] } }], ["candidates", "candidates", { m: { a: { o: [["meanPredicted", "mean_predicted", 0], ["meanObserved", "mean_observed", 0]] } } }]] }]] },
   "RouterSessionSkew": { o: [["uniqueSessions", "unique_sessions", 0], ["topSessionShare", "top_session_share", 0], ["maxSessionRecords", "max_session_records", 0]] },
   "RouterSplitCounts": { o: [["trainGroups", "train_groups", 0], ["selectionGroups", "selection_groups", 0], ["heldoutGroups", "heldout_groups", 0]] },
-  "Run": { o: [["projectId", "project_id", 0], ["workspaceId", "workspace_id", 0], ["datasetId", "dataset_id", 0], ["datasetName", "dataset_name", 0], ["datasetVersion", "dataset_version", 0], ["recipeKind", "recipe_kind", 0], ["resolvedConfig", "resolved_config", "ResolvedRunConfig"], ["maxCostUsd", "max_cost_usd", 0], ["pricePerMillionTokens", "price_per_million_tokens", 0], ["tokensProcessed", "tokens_processed", 0], ["costUsd", "cost_usd", 0], ["currentStep", "current_step", 0], ["totalSteps", "total_steps", 0], ["maxAttempts", "max_attempts", 0], ["phaseSince", "phase_since", 0], ["lastInterruption", "last_interruption", "RunInterruption"], ["workersOnline", "workers_online", 0], ["queuePosition", "queue_position", 0], ["queueMessage", "queue_message", 0], ["minGpuMemoryGb", "min_gpu_memory_gb", 0], ["latestMetric", "latest_metric", "MetricPoint"], ["evalReport", "eval_report", "EvalReport"], ["checkpointEvals", "checkpoint_evals", { a: "CheckpointEvalResult" }], ["artifactId", "artifact_id", 0], ["createdAt", "created_at", 0], ["updatedAt", "updated_at", 0], ["finishedAt", "finished_at", 0], ["consoleUrl", "console_url", 0]] },
+  "Run": { o: [["cancelRequested", "cancel_requested", 0], ["datasetSha256", "dataset_sha256", 0], ["projectId", "project_id", 0], ["workspaceId", "workspace_id", 0], ["datasetId", "dataset_id", 0], ["datasetName", "dataset_name", 0], ["datasetVersion", "dataset_version", 0], ["recipeKind", "recipe_kind", 0], ["resolvedConfig", "resolved_config", "ResolvedRunConfig"], ["maxCostUsd", "max_cost_usd", 0], ["pricePerMillionTokens", "price_per_million_tokens", 0], ["tokensProcessed", "tokens_processed", 0], ["costUsd", "cost_usd", 0], ["currentStep", "current_step", 0], ["totalSteps", "total_steps", 0], ["maxAttempts", "max_attempts", 0], ["phaseSince", "phase_since", 0], ["lastInterruption", "last_interruption", "RunInterruption"], ["workersOnline", "workers_online", 0], ["queuePosition", "queue_position", 0], ["queueMessage", "queue_message", 0], ["minGpuMemoryGb", "min_gpu_memory_gb", 0], ["latestMetric", "latest_metric", "MetricPoint"], ["evalReport", "eval_report", "EvalReport"], ["checkpointEvals", "checkpoint_evals", { a: "CheckpointEvalResult" }], ["artifactId", "artifact_id", 0], ["createdAt", "created_at", 0], ["updatedAt", "updated_at", 0], ["finishedAt", "finished_at", 0], ["consoleUrl", "console_url", 0]] },
   "RunCounts": { o: [["byStatus", "by_status", { o: [["stoppedBudget", "stopped_budget", 0], ["stoppedBalance", "stopped_balance", 0]] }]] },
   "RunEvent": { d: ["type", { "phase": "PhaseEvent", "metric": "MetricEvent", "checkpoint": "CheckpointEvent", "attempt": "AttemptEvent", "warning": "WarningEvent", "log": "LogEvent", "completed": "CompletedEvent" }] },
   "RunEventsPage": { o: [["runId", "run_id", 0], ["data", "data", { a: "RunEvent" }], ["nextCursor", "next_cursor", 0], ["tailCursor", "tail_cursor", 0]] },
@@ -268,7 +273,7 @@ export const CODEC: CodecTable = {
   "UsageSummary": { o: [["costUsd", "cost_usd", 0], ["sampledTokens", "sampled_tokens", 0], ["byKind", "by_kind", { a: "UsageKindTotal" }], ["topRuns", "top_runs", { a: "UsageRefTotal" }], ["topEvals", "top_evals", { a: "UsageRefTotal" }], ["groupBy", "group_by", 0], ["groups", "groups", { a: "UsageGroup" }]] },
   "WaitTrainerOpsRequest": { o: [["waitS", "wait_s", 0]] },
   "WarningEvent": { o: [["runId", "run_id", 0]] },
-  "WhoamiResponse": { o: [["workspaceId", "workspace_id", 0], ["workspaceName", "workspace_name", 0], ["authKind", "auth_kind", 0], ["deploymentMode", "deployment_mode", 0], ["consoleUrl", "console_url", 0]] },
+  "WhoamiResponse": { o: [["executionIdentity", "execution_identity", 0], ["workspaceId", "workspace_id", 0], ["workspaceName", "workspace_name", 0], ["authKind", "auth_kind", 0], ["deploymentMode", "deployment_mode", 0], ["consoleUrl", "console_url", 0]] },
 };
 
 export interface ClearTrainerSessionsParams {
@@ -1557,6 +1562,16 @@ export class ApiClient {
   async renderDataset(name: string, body: RenderDatasetRequest, options?: RequestOptions): Promise<RenderDatasetResponse> {
     const data = await this.transport.json({ method: "POST", path: `/v1/datasets/${encodePathParam(name, "name")}/render`, json: convertKeys(CODEC, "RenderDatasetRequest", body, "encode"), idempotent: true }, options);
     return convertKeys(CODEC, "RenderDatasetResponse", data, "decode") as RenderDatasetResponse;
+  }
+
+  /**
+   * Report a local SFT execution. Never enqueues or bills training. Requires runs:write.
+   *
+   * `POST /v1/device-runs`
+   */
+  async reportDeviceRun(body: DeviceRunReport, options?: RequestOptions): Promise<DeviceRunAck> {
+    const data = await this.transport.json({ method: "POST", path: `/v1/device-runs`, json: convertKeys(CODEC, "DeviceRunReport", body, "encode") }, options);
+    return convertKeys(CODEC, "DeviceRunAck", data, "decode") as DeviceRunAck;
   }
 
   /**

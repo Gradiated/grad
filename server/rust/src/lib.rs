@@ -12,6 +12,7 @@ mod continuation;
 mod control;
 mod cors;
 mod datasets;
+mod device;
 mod environments;
 mod error;
 pub mod evals;
@@ -235,6 +236,10 @@ fn router(
         .merge(checkpoints::routes())
         .merge(sources::routes())
         .route("/trainers", get(runs::trainers))
+        .route(
+            "/device-runs",
+            post(device::report).layer(DefaultBodyLimit::max(128 * 1024)),
+        )
         .route("/runs", get(runs::list).post(runs::create))
         .merge(projects::routes(state.store.clone()))
         .route("/runs/counts", get(runs::counts))
@@ -320,7 +325,7 @@ async fn whoami(
     let console = console::base().map(|base| format!("{base}/runs"));
     let session = state.cloud.is_some() && cloud::is_session(&headers);
     Json(
-        json!({"workspace_id":user.workspace, "workspace_name":user.workspace_name, "auth_kind":if state.local_unauthed{"dev"}else if session{"session"}else{"api_key"},
+        json!({"execution_identity":user.execution_identity(),"workspace_id":user.workspace, "workspace_name":user.workspace_name, "auth_kind":if state.local_unauthed{"dev"}else if session{"session"}else{"api_key"},
         "deployment_mode":if state.cloud.is_some(){"cloud"}else{"self-hosted"}, "console_url":console}),
     )
 }

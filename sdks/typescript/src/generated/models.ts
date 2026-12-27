@@ -739,6 +739,34 @@ export interface DeploymentPlaygroundCredential {
   [key: string]: unknown;
 }
 
+export interface DeviceMetric {
+  step: number;
+  tokens: number;
+  loss: number;
+  lr?: number | undefined;
+  evalLoss?: number | undefined;
+  tokensPerSec?: number | undefined;
+}
+
+export interface DeviceRunAck {
+  offset: number;
+  cancelRequested: boolean;
+  projectId: string;
+}
+
+export interface DeviceRunReport {
+  runId: string;
+  executionIdentity: string;
+  project?: string | undefined;
+  datasetSha256: string;
+  config: ResolvedRunConfig;
+  totalSteps: number;
+  status: "running" | "completed" | "failed" | "cancelled";
+  /** Number of metrics already acknowledged for this execution. */
+  offset: number;
+  metrics: Array<DeviceMetric>;
+}
+
 /** `scale * sum(w * (-r * A + 0.5 * beta * (logprob - sampling_logprob)^2))` with `r = exp(logprob - sampling_logprob)`: direct reward optimization with quadratic log-prob regularization strictly masked by `w`. Reads `weights`, `sampling_logprobs` and `advantages`. */
 export interface DroLoss {
   type: "dro";
@@ -2206,6 +2234,12 @@ export interface RouterSplitCounts {
 }
 
 export interface Run {
+  /** Execution origin. Local for a device reporting progress. */
+  compute?: string | undefined;
+  /** The device has been asked to cancel and has not confirmed yet. */
+  cancelRequested?: boolean | undefined;
+  /** Digest of the local input snapshot, when reported. */
+  datasetSha256?: string | undefined;
   /** Project containing this run in its workspace. */
   projectId?: string | undefined;
   /** Run id (`run_` and 24 hex characters). */
@@ -3137,6 +3171,8 @@ export interface WarningEvent {
 }
 
 export interface WhoamiResponse {
+  /** Opaque binding of the authenticated principal and workspace for reporting device runs. Never a credential. */
+  executionIdentity?: string | undefined;
   /** Authenticated workspace id. */
   workspaceId: string;
   /** Workspace display name when available, else null. */

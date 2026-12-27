@@ -1614,6 +1614,11 @@ fn finish_run(run: Run) -> Result<Run> {
 }
 
 impl Runs<'_> {
+    /// Append local progress. Replaying a batch returns the durable cursor.
+    pub async fn report_device(&self,report:&DeviceRunReport)->Result<DeviceRunAck>{
+        get(self.c,Req::post("/v1/device-runs").json(json!(report))).await
+    }
+
     /// Dry-run a recipe at zero cost.
     pub async fn plan(&self, req: &PlanRunRequest) -> Result<PlanRunResponse> {
         get(self.c, Req::post("/v1/runs/plan").json(body(req)?)).await

@@ -117,6 +117,20 @@ pub(super) async fn cancel(
     Extension(user): Extension<Principal>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>> {
+    let ws = user.require("runs:write")?;
+    if state
+        .store
+        .request_device_cancel(ws, &id, &user.execution_identity())
+        .await?
+    {
+        return Ok(Resource::Run.json(
+            state
+                .store
+                .run(ws, &id)
+                .await?
+                .ok_or_else(|| missing(&id))?,
+        ));
+    }
     Ok(Resource::Run.json(
         state
             .store

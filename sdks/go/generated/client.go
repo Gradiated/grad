@@ -1834,6 +1834,21 @@ func (c *Client) RenderDataset(ctx context.Context, name string, body *RenderDat
 	return &out, nil
 }
 
+// ReportDeviceRun calls POST /v1/device-runs.
+//
+// Report a local SFT execution. Never enqueues or bills training. Requires runs:write.
+func (c *Client) ReportDeviceRun(ctx context.Context, body *DeviceRunReport, opts ...RequestOption) (*DeviceRunAck, error) {
+	if body == nil {
+		return nil, &GradError{Code: "invalid_request", Message: "ReportDeviceRun: body is required"}
+	}
+	spec := RequestSpec{Method: "POST", Path: "/v1/device-runs", Body: body}
+	var out DeviceRunAck
+	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
 // ResumeRun calls POST /v1/runs/{id}/resume.
 //
 // Resume a stopped, failed or cancelled run from its latest checkpoint.

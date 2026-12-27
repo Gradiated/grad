@@ -1559,6 +1559,48 @@ func (m *DeploymentPlaygroundCredential) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+// DeviceMetric is generated from the OpenAPI schema.
+type DeviceMetric struct {
+	Step         int      `json:"step"`
+	Tokens       int      `json:"tokens"`
+	Loss         float64  `json:"loss"`
+	LR           *float64 `json:"lr,omitempty"`
+	EvalLoss     *float64 `json:"eval_loss,omitempty"`
+	TokensPerSec *float64 `json:"tokens_per_sec,omitempty"`
+}
+
+// DeviceRunAck is generated from the OpenAPI schema.
+type DeviceRunAck struct {
+	Offset          int    `json:"offset"`
+	CancelRequested bool   `json:"cancel_requested"`
+	ProjectID       string `json:"project_id"`
+}
+
+// DeviceRunReport is generated from the OpenAPI schema.
+type DeviceRunReport struct {
+	RunID             string                `json:"run_id"`
+	ExecutionIdentity string                `json:"execution_identity"`
+	Project           *string               `json:"project,omitempty"`
+	DatasetSHA256     string                `json:"dataset_sha256"`
+	Config            ResolvedRunConfig     `json:"config"`
+	TotalSteps        int                   `json:"total_steps"`
+	Status            DeviceRunReportStatus `json:"status"`
+	// Offset Number of metrics already acknowledged for this execution.
+	Offset  int            `json:"offset"`
+	Metrics []DeviceMetric `json:"metrics"`
+}
+
+// DeviceRunReportStatus is an enumeration of allowed values.
+type DeviceRunReportStatus string
+
+// Values of DeviceRunReportStatus.
+const (
+	DeviceRunReportStatusRunning   DeviceRunReportStatus = "running"
+	DeviceRunReportStatusCompleted DeviceRunReportStatus = "completed"
+	DeviceRunReportStatusFailed    DeviceRunReportStatus = "failed"
+	DeviceRunReportStatusCancelled DeviceRunReportStatus = "cancelled"
+)
+
 // DroLoss `scale * sum(w * (-r * A + 0.5 * beta * (logprob - sampling_logprob)^2))` with `r = exp(logprob - sampling_logprob)`: direct reward optimization with quadratic log-prob regularization strictly masked by `w`. Reads `weights`, `sampling_logprobs` and `advantages`.
 type DroLoss struct {
 	Type DroLossType `json:"type"`
@@ -4708,6 +4750,12 @@ type RouterSplitCounts struct {
 
 // Run is generated from the OpenAPI schema.
 type Run struct {
+	// Compute Execution origin. Local for a device reporting progress.
+	Compute *string `json:"compute,omitempty"`
+	// CancelRequested The device has been asked to cancel and has not confirmed yet.
+	CancelRequested *bool `json:"cancel_requested,omitempty"`
+	// DatasetSHA256 Digest of the local input snapshot, when reported.
+	DatasetSHA256 *string `json:"dataset_sha256,omitempty"`
 	// ProjectID Project containing this run in its workspace.
 	ProjectID *string `json:"project_id,omitempty"`
 	// ID Run id (`run_` and 24 hex characters).
@@ -6342,6 +6390,8 @@ const (
 
 // WhoamiResponse is generated from the OpenAPI schema.
 type WhoamiResponse struct {
+	// ExecutionIdentity Opaque binding of the authenticated principal and workspace for reporting device runs. Never a credential.
+	ExecutionIdentity *string `json:"execution_identity,omitempty"`
 	// WorkspaceID Authenticated workspace id.
 	WorkspaceID string `json:"workspace_id"`
 	// WorkspaceName Workspace display name when available, else null.

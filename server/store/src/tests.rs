@@ -4650,3 +4650,88 @@ async fn projects_backfill_both_run_kinds_and_preserve_model_origins() {
     drop(c);
     db.cleanup().await;
 }
+
+#[tokio::test]
+async fn device_reports_are_isolated_monotone_and_never_runnable() {
+    use crate::device::DeviceReport;
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    let id = "run_012345678901234567890123";
+    let config = json!({"name":"flowers","recipe_kind":"sft","model":"tiny"});
+    let metrics = [json!({"step":1,"loss":1.1,"tokens":100})];
+    let report = || DeviceReport {
+        id,
+        identity: "owner",
+        config: &config,
+        digest: "abc",
+        project: None,
+        steps: 2,
+        offset: 0,
+        metrics: &metrics,
+        status: "running",
+    };
+    let first = s.report_device("a", report()).await.unwrap();
+    assert_eq!(first["offset"], 1);
+    assert_eq!(s.report_device("a", report()).await.unwrap(), first);
+    assert!(s.report_device("b", report()).await.is_err());
+    assert!(s
+        .report_device(
+            "a",
+            DeviceReport {
+                identity: "intruder",
+                ..report()
+            }
+        )
+        .await
+        .is_err());
+    assert!(s
+        .report_device(
+            "a",
+            DeviceReport {
+                offset: 2,
+                ..report()
+            }
+        )
+        .await
+        .is_err());
+    assert!(!s.request_device_cancel("a", id, "intruder").await.unwrap());
+    assert!(s.claim_run("worker").await.unwrap().is_none());
+    assert!(s.request_device_cancel("a", id, "owner").await.unwrap());
+    assert_eq!(
+        s.report_device("a", report()).await.unwrap()["cancel_requested"],
+        true
+    );
+    let finish = || DeviceReport {
+        offset: 1,
+        status: "cancelled",
+        metrics: &[],
+        ..report()
+    };
+    s.report_device("a", finish()).await.unwrap();
+    s.report_device("a", finish()).await.unwrap();
+    assert!(s.report_device("a", report()).await.is_err());
+    assert!(s.resume_training("a", id, None).await.is_err());
+    let run = s.run("a", id).await.unwrap().unwrap();
+    assert_eq!(run["compute"], "local");
+    assert_eq!(run["status"], "cancelled");
+    assert_eq!(run["cost_usd"].as_f64(), Some(0.0));
+    assert_eq!(run["current_step"], 1);
+    assert_eq!(run["cancel_requested"], false);
+    assert!(s.run("b", id).await.unwrap().is_none());
+    let curve = s
+        .metric_curve("a", id, None, 100, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(curve["data"].as_array().unwrap().len(), 1);
+    let c = s.client().await.unwrap();
+    assert!(c
+        .execute("UPDATE grad_jobs SET status='queued' WHERE id=$1", &[&id])
+        .await
+        .is_err());
+    drop(c);
+    db.cleanup().await;
+}
