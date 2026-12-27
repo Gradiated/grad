@@ -147,7 +147,7 @@ pub(super) async fn cancel(
     Ok(Resource::Run.json(
         state
             .store
-            .cancel_run(user.require("runs:write")?, &id)
+            .cancel_owned_run(ws, &id, Some(&user.execution_identity()))
             .await?
             .ok_or_else(|| missing(&id))?,
     ))
@@ -200,7 +200,7 @@ impl DatasetSnapshot {
 
 // Plan outside the HTTP reactor. Creation must pin this exact dataset version,
 // even when another upload finishes while the CPU-bound planner is running.
-async fn resolve(
+pub(super) async fn resolve(
     state: &AppState,
     ws: &str,
     mut request: Value,

@@ -6,7 +6,8 @@ WITH delta AS (
            'train:' || (r.resolved_config->>'model') AS sku,
            round(r.price_per_million_tokens::numeric * 1000000000) AS nano_per_mtok
       FROM grad_jobs j JOIN grad_runs r USING(id)
-     WHERE j.id = $1 AND j.worker_key IS NOT NULL AND $2 > j.billed_through
+     WHERE j.id = $1 AND coalesce(j.payload->>'executor','local') NOT IN ('registered','device')
+       AND j.worker_key IS NOT NULL AND $2 > j.billed_through
 ), billed AS (
     UPDATE grad_jobs j SET billed_through = $2, billed_at = now(), billed_cost = j.billed_cost + d.cost
       FROM delta d WHERE j.id = d.id RETURNING d.*

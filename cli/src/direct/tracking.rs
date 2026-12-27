@@ -97,27 +97,6 @@ struct Delivery {
 fn outbox() -> CliResult<PathBuf> {
     Ok(crate::local::data_dir()?.join("device-reports"))
 }
-fn private_dir(dir: &Path) -> CliResult {
-    let mut builder = fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder.recursive(true).create(dir)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let meta = dir.symlink_metadata()?;
-        if !meta.is_dir() || meta.permissions().mode() & 0o077 != 0 {
-            return Err(CliError::usage(
-                "Device reports require a private directory (0700)",
-            ));
-        }
-    }
-    Ok(())
-}
-
 fn read_metrics(path: &Path, start: u64) -> io::Result<(Vec<DeviceMetric>, u64)> {
     let file = match File::open(path) {
         Ok(f) => f,
@@ -254,9 +233,9 @@ fn prepare(args: &Value, owner: Owner, config: Value) -> CliResult<(Delivery, Pa
         .map_err(|e| CliError::general("execution_id", e.to_string()))?;
     let run_id = format!("run_{}", hex::encode(bytes));
     let root = outbox()?;
-    private_dir(&root)?;
+    crate::local::private_dir(&root)?;
     let dir = root.join(&run_id);
-    private_dir(&dir)?;
+    crate::local::private_dir(&dir)?;
     let guard = File::create_new(dir.join("delivery.lock"))?;
     guard.try_lock().map_err(io::Error::other)?;
     let report = DeviceRunReport {

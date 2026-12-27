@@ -575,3 +575,59 @@ async fn exercise_training_input(url: String, _schema: String) {
         assert_eq!(replay["dataset"]["version"], 1);
     }
 }
+
+#[tokio::test]
+async fn registered_worker_token_cannot_access_user_or_managed_routes() {
+    isolated_database(exercise_registration).await;
+}
+
+async fn exercise_registration(url: String, _schema: String) {
+    Store::connect(&url).await.unwrap().migrate().await.unwrap();
+    let fixture = Fixture::with_origins("", &url);
+    let credential = "gradwr_fixture";
+    let token_sha256 = hex::encode(Sha256::digest(credential));
+    let registration = json!({"name":"lab","token_sha256":token_sha256});
+    let worker = data(fixture.api("/v1/workers", registration.clone()).await).await;
+    assert_eq!(worker["name"], "lab");
+    assert_eq!(
+        data(fixture.api("/v1/workers", registration).await).await["id"],
+        worker["id"]
+    );
+    assert!(!worker.to_string().contains(&token_sha256));
+    let id = worker["id"].as_str().unwrap();
+    let claim = |host: &str, kind: &str| {
+        Request::post("/v1/trainer-jobs/claim")
+            .header(header::AUTHORIZATION, format!("Bearer {credential}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({"worker_id":host,"kinds":[kind]}).to_string(),
+            ))
+            .unwrap()
+    };
+    assert_eq!(
+        fixture.send(claim(id, "train")).await.status(),
+        StatusCode::OK
+    );
+    for (host, kind) in [(id, "import"), (id, "trainer"), ("other", "train")] {
+        assert_eq!(
+            fixture.send(claim(host, kind)).await.status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+    for path in ["/v1/workers", "/v1/runs", "/v1/datasets"] {
+        let req = Request::get(path)
+            .header(header::AUTHORIZATION, format!("Bearer {credential}"))
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(fixture.send(req).await.status(), StatusCode::UNAUTHORIZED);
+    }
+    let req = Request::delete(format!("/v1/workers/{id}"))
+        .header(header::AUTHORIZATION, "Bearer fixture-key")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(fixture.send(req).await.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        fixture.send(claim(id, "train")).await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+}

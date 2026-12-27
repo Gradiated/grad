@@ -25,6 +25,7 @@ mod media;
 mod metrics;
 mod projects;
 mod queue;
+mod registered;
 mod runs;
 mod sources;
 mod tickets;
@@ -240,6 +241,9 @@ fn router(
             "/device-runs",
             post(device::report).layer(DefaultBodyLimit::max(128 * 1024)),
         )
+        .route("/workers", get(registered::list).post(registered::register))
+        .route("/workers/{id}", axum::routing::delete(registered::revoke))
+        .route("/workers/{id}/runs", post(registered::submit))
         .route("/training-inputs", post(datasets::training_input))
         .route("/device-runs/model", post(device::save_model))
         .route("/runs", get(runs::list).post(runs::create))

@@ -72,6 +72,7 @@ import type {
   PromoteModelVersion,
   PublishModelVersion,
   PushDatasetRequest,
+  RegisteredWorker,
   RenderDatasetRequest,
   RenderDatasetResponse,
   ResumeRunRequest,
@@ -107,6 +108,8 @@ import type {
   UsageSummary,
   WaitTrainerOpsRequest,
   WhoamiResponse,
+  WorkerList,
+  WorkerRegistration,
 } from "./models.js";
 
 /** Which wire keys are renamed to camelCase, per schema (user-keyed maps are left verbatim). */
@@ -206,6 +209,7 @@ export const CODEC: CodecTable = {
   "PromoteModelVersion": { o: [["versionId", "version_id", 0]] },
   "PushDatasetRequest": { o: [["records", "records", { a: "DatasetRecord" }], ["uploadId", "upload_id", 0]] },
   "RecipeSpec": { o: [["adapter", "adapter", "AdapterSpec"], ["lrScale", "lr_scale", 0], ["batchSize", "batch_size", 0], ["trainOn", "train_on", 0], ["preserveThinking", "preserve_thinking", 0], ["reasoningEffort", "reasoning_effort", 0], ["checkpointTtlDays", "checkpoint_ttl_days", 0], ["maxQualityDrop", "max_quality_drop", 0], ["scoreRange", "score_range", 0], ["contextText", "context_text", 0], ["numTokens", "num_tokens", 0], ["rollout", "rollout", "RolloutSpec"], ["optimizer", "optimizer", "OptimizerSpec"], ["evalEvery", "eval_every", 0], ["loss", "loss", "LossSpec"], ["matryoshkaDims", "matryoshka_dims", 0], ["queryPrefix", "query_prefix", 0], ["docPrefix", "doc_prefix", 0], ["maxSeqLen", "max_seq_len", 0], ["maxNewTokens", "max_new_tokens", 0], ["slotToken", "slot_token", 0], ["validatorPattern", "validator_pattern", 0], ["systemPrompt", "system_prompt", 0], ["groupSize", "group_size", 0], ["maxTokens", "max_tokens", 0], ["klCoef", "kl_coef", 0], ["clipLow", "clip_low", 0], ["clipHigh", "clip_high", 0], ["skipZeroVar", "skip_zero_var", 0], ["maxSteps", "max_steps", 0], ["loggers", "loggers", { a: "LoggerSpec" }]] },
+  "RegisteredWorker": { o: [["workspaceId", "workspace_id", 0], ["createdAt", "created_at", 0], ["lastSeenAt", "last_seen_at", 0]] },
   "RenderDatasetRequest": { o: [["trainOn", "train_on", 0], ["preserveThinking", "preserve_thinking", 0], ["reasoningEffort", "reasoning_effort", 0]] },
   "RenderDatasetResponse": { o: [["templateRevision", "template_revision", 0], ["tokenCounts", "token_counts", 0], ["examples", "examples", { a: { o: [["recordId", "record_id", 0], ["templateRevision", "template_revision", 0], ["totalTokens", "total_tokens", 0], ["trainedTokens", "trained_tokens", 0], ["trainedFraction", "trained_fraction", 0]] } }]] },
   "RenderResult": { o: [["data", "data", { a: "RenderedDatum" }]] },
@@ -279,6 +283,8 @@ export const CODEC: CodecTable = {
   "WaitTrainerOpsRequest": { o: [["waitS", "wait_s", 0]] },
   "WarningEvent": { o: [["runId", "run_id", 0]] },
   "WhoamiResponse": { o: [["deviceModelUpload", "device_model_upload", 0], ["executionIdentity", "execution_identity", 0], ["workspaceId", "workspace_id", 0], ["workspaceName", "workspace_name", 0], ["authKind", "auth_kind", 0], ["deploymentMode", "deployment_mode", 0], ["consoleUrl", "console_url", 0]] },
+  "WorkerList": { o: [["data", "data", { a: "RegisteredWorker" }]] },
+  "WorkerRegistration": { o: [["tokenSha256", "token_sha256", 0]] },
 };
 
 export interface ClearTrainerSessionsParams {
@@ -907,6 +913,16 @@ export class ApiClient {
   }
 
   /**
+   * Enqueue a catalog SFT run on your registered machine. No managed training charges or automatic fallback.
+   *
+   * `POST /v1/workers/{id}/runs`
+   */
+  async createWorkerRun(id: string, body: PlanRunRequest, options?: RequestOptions): Promise<Run> {
+    const data = await this.transport.json({ method: "POST", path: `/v1/workers/${encodePathParam(id, "id")}/runs`, json: convertKeys(CODEC, "PlanRunRequest", body, "encode"), idempotent: true }, options);
+    return convertKeys(CODEC, "Run", data, "decode") as Run;
+  }
+
+  /**
    * Delete a dataset and its versions (409 while referenced by runs, evals, sources, or active imports)
    *
    * `DELETE /v1/datasets/{name}`
@@ -1450,6 +1466,16 @@ export class ApiClient {
   }
 
   /**
+   * List your active registrations. Requires runs:read.
+   *
+   * `GET /v1/workers`
+   */
+  async listWorkers(options?: RequestOptions): Promise<WorkerList> {
+    const data = await this.transport.json({ method: "GET", path: `/v1/workers` }, options);
+    return convertKeys(CODEC, "WorkerList", data, "decode") as WorkerList;
+  }
+
+  /**
    * Log client-side scalar metrics (e.g. mean_reward, mean_turns) for a trainer step
    *
    * `POST /v1/trainers/{id}/metrics`
@@ -1550,6 +1576,16 @@ export class ApiClient {
   }
 
   /**
+   * Register a private training machine for this account and workspace. Requires runs:write.
+   *
+   * `POST /v1/workers`
+   */
+  async registerWorker(body: WorkerRegistration, options?: RequestOptions): Promise<RegisteredWorker> {
+    const data = await this.transport.json({ method: "POST", path: `/v1/workers`, json: convertKeys(CODEC, "WorkerRegistration", body, "encode") }, options);
+    return convertKeys(CODEC, "RegisteredWorker", data, "decode") as RegisteredWorker;
+  }
+
+  /**
    * Release a snapshot (idempotent): its queued samples fail snapshot_released
    *
    * `DELETE /v1/trainers/{id}/snapshots/{seq}`
@@ -1597,6 +1633,15 @@ export class ApiClient {
   async revokeApiKey(id: string, options?: RequestOptions): Promise<ApiKey> {
     const data = await this.transport.json({ method: "DELETE", path: `/v1/keys/${encodePathParam(id, "id")}` }, options);
     return convertKeys(CODEC, "ApiKey", data, "decode") as ApiKey;
+  }
+
+  /**
+   * Revoke a registration and cancel its unfinished runs. Requires runs:write.
+   *
+   * `DELETE /v1/workers/{id}`
+   */
+  async revokeWorker(id: string, options?: RequestOptions): Promise<void> {
+    await this.transport.json({ method: "DELETE", path: `/v1/workers/${encodePathParam(id, "id")}` }, options);
   }
 
   /**

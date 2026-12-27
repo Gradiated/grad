@@ -86,16 +86,26 @@ impl Snapshot {
         c: &Client,
         explicit: bool,
         cap: Option<f64>,
+        private: bool,
     ) -> CliResult<(String, grad_sdk::DatasetSnapshot)> {
         let destination = sanitize_inline_text(c.base_url());
-        let summary = format!(
-            "{} records · {} to {} · catalog estimate {} · limit {}",
-            self.count,
-            bytes(self.size as i64),
-            destination,
-            usd(self.plan["estimated_cost_usd"].as_f64().unwrap_or_default()),
-            cap.map(usd).unwrap_or_else(|| "none".into())
-        );
+        let summary = if private {
+            format!(
+                "{} records · {} to {} for private training",
+                self.count,
+                bytes(self.size as i64),
+                destination
+            )
+        } else {
+            format!(
+                "{} records · {} to {} · catalog estimate {} · limit {}",
+                self.count,
+                bytes(self.size as i64),
+                destination,
+                usd(self.plan["estimated_cost_usd"].as_f64().unwrap_or_default()),
+                cap.map(usd).unwrap_or_else(|| "none".into())
+            )
+        };
         if !explicit {
             if ctx.global.is_non_interactive()
                 || !std::io::stdin().is_terminal()

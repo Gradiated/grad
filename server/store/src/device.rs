@@ -156,10 +156,21 @@ impl Store {
             &[&id,&ws,&identity]).await?.ok_or(StoreError::NotFound)?;
         let name: &str = row.try_get(0)?;
         let model: &str = row.try_get(1)?;
-        let payload = json!({"upload_key":key,"device_run":id,"artifact":{"name":name,"format":"peft_lora","base_model":model,
-            "source":{"kind":"upload","upload_id":upload,"size_bytes":bytes},"artifact_id":null,"error_code":null,
-            "provenance":{"source":"run","run_id":id}}});
+        let payload = result_payload(id, name, model, upload, key, bytes);
         self.queue_import(ws, &payload, Some(&format!("device-result-{id}")))
             .await
     }
+}
+
+pub(crate) fn result_payload(
+    id: &str,
+    name: &str,
+    model: &str,
+    upload: &str,
+    key: &str,
+    bytes: u64,
+) -> Value {
+    json!({"upload_key":key,"device_run":id,"artifact":{"name":name,"format":"peft_lora","base_model":model,
+            "source":{"kind":"upload","upload_id":upload,"size_bytes":bytes},"artifact_id":null,"error_code":null,
+            "provenance":{"source":"run","run_id":id}}})
 }

@@ -1927,6 +1927,14 @@ export interface RecipeSpec {
   loggers?: Array<LoggerSpec> | undefined;
 }
 
+export interface RegisteredWorker {
+  id: string;
+  name: string;
+  workspaceId: string;
+  createdAt: string;
+  lastSeenAt?: string | null | undefined;
+}
+
 export interface RenderDatasetRequest {
   model?: string | undefined;
   trainOn?: "last" | "all_assistant" | undefined;
@@ -3204,4 +3212,13 @@ export interface WhoamiResponse {
   deploymentMode: DeploymentMode;
   /** The web console's runs page for this workspace when GRAD_CONSOLE_URL is configured; null otherwise. `grad ui` opens it on Gradiated Cloud. */
   consoleUrl?: string | null | undefined;
+}
+
+export interface WorkerList {
+  data: Array<RegisteredWorker>;
+}
+
+export interface WorkerRegistration {
+  name: string;
+  tokenSha256: string;
 }

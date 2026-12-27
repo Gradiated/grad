@@ -1322,6 +1322,16 @@ pub fn extract_command_meta(cmd: &Command, global: &Global) -> CommandMeta {
             command_group: "train",
             ..Default::default()
         },
+        Command::Compute { .. } => CommandMeta {
+            command: "compute list",
+            command_group: "train",
+            ..Default::default()
+        },
+        Command::Worker { .. } => CommandMeta {
+            command: "worker",
+            command_group: "train",
+            ..Default::default()
+        },
         Command::Train(a) => CommandMeta {
             command: if a.plan { "train plan" } else { "train" },
             command_group: "train",

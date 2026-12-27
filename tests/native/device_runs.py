@@ -1,7 +1,7 @@
 """Real CPU SFT -> workspace -> second CLI. Use a disposable empty Postgres database.
 
 Set GRAD_TEST_DATABASE_URL, GRAD_MODEL_PATHS and build grad-cli + grad-server.
-Run python3 tests/native/device_runs.py [--drop | --cancel] [--cache target/inference-assets].
+Run python3 tests/native/device_runs.py [--drop | --cancel | --registered] [--cache target/inference-assets].
 """
 
 import argparse
@@ -82,6 +82,47 @@ def exercise(home, args):
                 ]}), file=out)
         train = ("train", "--compute", "local", "--name", "flowers", "--recipe", "sft",
                  "--batch-size", "4", "--epochs", "1", "--model", MODEL, "--dataset", "flowers.jsonl")
+        if args.registered:
+            name = "lab-gpu"
+            train = (*train[:2], name, *train[3:])
+            plan = cli(*train, "--plan")
+            assert plan["estimated_cost_usd"] == 0 and not plan["input"]["uploaded"]
+            start_args = ("worker", "start", "--name", name, "--detach", "--device", "cpu")
+            started = cli(*start_args, user="observer")
+            try:
+                assert cli("worker", "list")["data"][0]["id"] == started["worker"]["id"]
+                assert [v["name"] for v in cli("compute", "list")] == ["local", name]
+                key = secrets.token_hex(16)
+                submitted = cli(*train, "--idempotency-key", key)
+                again = cli(*train, "--idempotency-key", key)
+                assert submitted["id"] == again["id"]
+                drained = False
+                for _ in range(150):
+                    state = cli("runs", "get", submitted["id"])
+                    if state["status"] == "running" and not drained:
+                        cli("worker", "drain", name, user="observer")
+                        drained = True
+                    if state["status"] not in ("running", "queued", "completed") or state.get("artifact_id"):
+                        break
+                    time.sleep(1)
+                assert state["compute"] == name and state["cost_usd"] == 0
+                assert state["status"] == "completed" and state["artifact_id"], state["status"]
+                assert drained
+                for _ in range(100):
+                    if "Drained private machine." in Path(started["log"]).read_text():
+                        break
+                    time.sleep(.1)
+                else:
+                    raise RuntimeError("The worker did not drain")
+                restarted = cli(*start_args, user="observer")
+                assert restarted["worker"]["id"] == started["worker"]["id"]
+                artifact = cli("artifacts", "get", state["artifact_id"])
+                assert artifact["run_id"] == submitted["id"]
+                print("Verified private training", submitted["id"], artifact["size_bytes"], "bytes")
+            finally:
+                cli("worker", "revoke", name)
+                assert not cli("worker", "list")["data"]
+            return
         plan = cli(*train, "--plan")
         assert plan["sharing"]["dataset"] is False and plan["sharing"]["model"] is True
         assert not (device / ".grad/runs").exists()
@@ -152,6 +193,7 @@ if __name__ == "__main__":
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--drop", action="store_true")
     mode.add_argument("--cancel", action="store_true")
+    mode.add_argument("--registered", action="store_true")
     options = parser.parse_args()
     options.bin = options.bin.resolve()
     with tempfile.TemporaryDirectory() as work:

@@ -4780,3 +4780,105 @@ async fn training_input_is_workspace_scoped_and_never_appends() {
     ));
     db.cleanup().await;
 }
+
+#[tokio::test]
+async fn registered_worker_assignments_are_fenced() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    let a = s
+        .register_worker("a", "owner", "lab", "hash-a")
+        .await
+        .unwrap();
+    let b = s
+        .register_worker("b", "owner", "lab", "hash-b")
+        .await
+        .unwrap();
+    assert!(s
+        .register_worker("a", "other", "lab", "hash-other")
+        .await
+        .is_err());
+    let id = a["id"].as_str().unwrap();
+    s.create_dataset("a", "examples", &json!({})).await.unwrap();
+    s.append_records("a", "examples", &[json!({"prompt":"one"})], None)
+        .await
+        .unwrap();
+    let ds = s
+        .dataset_records("a", "examples", None)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut cfg = plan("flowers");
+    cfg["assignment"] = json!(id);
+    cfg["price_per_million_tokens"] = json!(0.0);
+    cfg["owner"] = json!("other");
+    assert!(s.create_run("a", &ds, &cfg, None, None).await.is_err());
+    cfg["owner"] = json!("owner");
+    let run = s.create_run("a", &ds, &cfg, None, None).await.unwrap();
+    assert_eq!(run["compute"], "lab");
+    let demand = s.metrics_snapshot(true).await.unwrap();
+    assert!(demand
+        .kinds
+        .get("train")
+        .is_none_or(|v| v.open == 0 && v.queued_gpu_gb == 0.));
+    assert!(demand.workspaces.is_empty());
+    let poll = |who: &str| json!({"worker_id":who,"worker_key":format!("registered:{who}"),"lease_seconds":120});
+    let managed = json!({"worker_id":"m","worker_key":"managed","lease_seconds":120});
+    assert!(s.claim_run("local").await.unwrap().is_none());
+    assert!(s
+        .claim_training(&s.worker_claim(&managed).unwrap())
+        .await
+        .unwrap()
+        .is_none());
+    assert!(s
+        .claim_training(&s.worker_claim(&poll(b["id"].as_str().unwrap())).unwrap())
+        .await
+        .unwrap()
+        .is_none());
+    let request = poll(id);
+    let registered = s.worker_claim(&request).unwrap();
+    assert_eq!(
+        s.claim_training(&registered).await.unwrap().unwrap()["id"],
+        run["id"]
+    );
+    let run_id = run["id"].as_str().unwrap();
+    let mut progress = request.clone();
+    progress["attempt"] = json!(1);
+    let lease = s.training_lease(run_id, &progress).await.unwrap();
+    s.flush_training_usage(&lease, 1024).await.unwrap();
+    assert!(s
+        .db()
+        .await
+        .unwrap()
+        .query_opt("SELECT FROM grad_usage WHERE ref_id=$1", &[&run_id])
+        .await
+        .unwrap()
+        .is_none());
+    s.revoke_worker("a", "other", id).await.unwrap();
+    assert!(s.registered_key("hash-a").await.unwrap().is_some());
+    s.revoke_worker("a", "owner", id).await.unwrap();
+    assert!(s.registered_key("hash-a").await.unwrap().is_none());
+    assert_eq!(
+        s.run("a", run["id"].as_str().unwrap())
+            .await
+            .unwrap()
+            .unwrap()["status"],
+        "cancelled"
+    );
+    let new = s
+        .register_worker("a", "owner", "lab", "hash-new")
+        .await
+        .unwrap();
+    assert_ne!(new["id"], id);
+    s.create_run("a", &ds, &plan("managed"), None, None)
+        .await
+        .unwrap();
+    assert!(s
+        .claim_training(&s.worker_claim(&poll(new["id"].as_str().unwrap())).unwrap())
+        .await
+        .unwrap()
+        .is_none());
+    db.cleanup().await;
+}

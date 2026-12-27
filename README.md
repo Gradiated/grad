@@ -327,6 +327,29 @@ A fresh install runs locally. The first local call downloads a pinned llama.cpp 
 
 `grad target` shows where inference runs. Signing in with `grad login` selects Cloud only when the login grants inference access and no target is saved. Training-only logins leave the target unchanged. A saved local target survives login and logout. A Cloud API key also selects Cloud when no target is saved. Cloud requests send the prompt to Gradiated and can incur charges. Use `grad target local` or `grad target cloud` to switch persistently, or pass `--local` or `--cloud` to override once. These settings apply to inference. Unflagged `grad models list` and `grad models get` query the training server. Use `--local` or `--cloud` for the inference catalog, or `grad capabilities` for the active inference target.
 
+### Train on a private machine
+
+On a Linux or macOS training machine, sign in and start a worker.
+
+```sh
+grad login --device
+grad worker start --name lab-gpu --detach
+```
+
+From another machine signed into the same account and workspace, submit text LoRA training. The name binds to a specific registration. If the machine goes offline the run waits for it. Grad never moves it to paid compute. Your hosting provider may charge for the machine.
+
+```sh
+grad compute list
+grad train --compute lab-gpu --name support --recipe sft --model qwen/qwen3.5-0.8b --dataset ./support.jsonl --wait
+grad worker list
+```
+
+Choosing a registered machine authorizes saving the input file to the workspace. Check the destination and file size with `--plan`. A worker needs outbound HTTPS access to the API, signed storage URLs, and the sources of any uncached dependencies and base weights. No inbound port or connection between the two machines is required. Loopback HTTP is supported for development. The worker polls with a separate revocable training credential. Run it under a dedicated OS account on a machine you trust with the training data.
+
+Run `grad worker drain lab-gpu` on the worker machine to stop after the current job. Restart with the original start command. Run `grad worker revoke lab-gpu` from either machine to invalidate its credential and cancel unfinished jobs. Revocation cannot erase downloaded data on that machine. Signing out of the submitting CLI leaves the worker registered.
+
+The worker accepts catalog SFT without external integrations or a managed spending cap. The workspace validates the uploaded adapter before attaching its version to the run. Use the resulting version with `grad chat` or `grad serve`. Serving always runs on the machine invoking it.
+
 ### Choose compute for one command
 
 Use `--compute local` or `--compute cloud` with `grad train`, `grad runs create`, `grad chat`, `grad infer` or `grad launch`. The shorter `--local` and `--cloud` flags still work. Choose one selector. `--device` chooses hardware on this machine. A standalone installation can train directly from a file. Named datasets use the workspace queue.
@@ -450,7 +473,7 @@ For direct SFT, `--plan` also shows estimated memory, sequence length, truncatio
 
 Once the PyTorch runtime and original model weights are installed, run `grad optimize qwen/qwen3.5-0.8b --training` on an idle machine. It uses synthetic text, a zero learning rate and no network. The selected token budget applies to matching short local SFT workloads (batch up to four and estimated length up to 256). Explicit overrides take priority. Successful runs also inform duration estimates for similar batches and lengths. The local measurements database stores hashed settings and numbers only. Read `data.local_plan` and `data.local_data` with `--json`.
 
-For SFT on a supported CUDA GPU, add `--qlora` to train a LoRA adapter on a frozen 4-bit NF4 base. This requires the CUDA dependencies and a compatible model. For Cloud, use `grad train --cloud` with a registered dataset and a Cloud login. Cloud assigns hardware automatically and estimates duration and cost. Switching targets does not upload a local file. Import it explicitly into the destination workspace first.
+For SFT on a supported CUDA GPU, add `--qlora` to train a LoRA adapter on a frozen 4-bit NF4 base. This requires the CUDA dependencies and a compatible model. For Cloud, use `grad train --cloud` with a registered dataset and a Cloud login. Cloud assigns hardware automatically and estimates duration and cost. Explicit remote SFT submissions can stage a local file in the selected workspace. Use `--plan` to preview the transfer.
 
 Try a full training and export cycle with a tiny randomly initialized test model. Its outputs only check the pipeline.
 

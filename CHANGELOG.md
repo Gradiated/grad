@@ -7,6 +7,8 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
+- Register a private training machine with `grad worker start --name lab` and select it with `grad train --compute lab`. Private jobs use outbound connections and never fall back to managed hardware.
+
 - Follow and cancel signed-in local text SFT runs from another machine. Training examples stay on the original device.
 
 - Cloud training now requires a positive `--max-cost-usd` or `max_cost_usd` in the run file, including for scripts.

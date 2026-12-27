@@ -40,6 +40,7 @@ mod jobs;
 mod migrations;
 mod page;
 mod projects;
+mod registered;
 mod runs;
 
 pub use datasets::{encode_export, DatasetRecords};

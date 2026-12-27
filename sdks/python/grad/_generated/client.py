@@ -1792,6 +1792,17 @@ RegisterTrainerCheckpointRequest = TypedDict(
     },
 )
 
+RegisteredWorker = TypedDict(
+    "RegisteredWorker",
+    {
+        "id": "str",
+        "name": "str",
+        "workspace_id": "str",
+        "created_at": "str",
+        "last_seen_at": "NotRequired[str]",
+    },
+)
+
 RenderDatasetRequest = TypedDict(
     "RenderDatasetRequest",
     {
@@ -3246,6 +3257,21 @@ WhoamiResponse = TypedDict(
     },
 )
 
+WorkerList = TypedDict(
+    "WorkerList",
+    {
+        "data": "list[RegisteredWorker]",
+    },
+)
+
+WorkerRegistration = TypedDict(
+    "WorkerRegistration",
+    {
+        "name": "str",
+        "token_sha256": "str",
+    },
+)
+
 WorkerSourceSyncStats: TypeAlias = "SourceSyncStats"
 
 ListApiKeysResponse = TypedDict(
@@ -3544,6 +3570,7 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "RegisterImportPartRequest": frozenset({"attempt", "count", "detected_scores", "max_ts", "min_ts", "records", "resets", "score_updates", "seq", "sha256", "upload_id", "worker_id"}),
     "RegisterImportPartResponse": frozenset({"staged"}),
     "RegisterTrainerCheckpointRequest": frozenset({"attempt", "eval_score", "format", "metadata", "step", "upload_id", "worker_id"}),
+    "RegisteredWorker": frozenset({"created_at", "id", "last_seen_at", "name", "workspace_id"}),
     "RenderDatasetRequest": frozenset({"limit", "model", "preserve_thinking", "reasoning_effort", "thinking", "train_on"}),
     "RenderDatasetResponse": frozenset({"dataset", "examples", "model", "template_revision", "token_counts"}),
     "RenderResult": frozenset({"data", "type"}),
@@ -3659,6 +3686,8 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "WaitTrainerOpsRequest": frozenset({"ids", "wait_s"}),
     "WarningEvent": frozenset({"attempt", "message", "run_id", "seq", "step", "timestamp", "type"}),
     "WhoamiResponse": frozenset({"auth_kind", "console_url", "deployment_mode", "device_model_upload", "execution_identity", "workspace_id", "workspace_name"}),
+    "WorkerList": frozenset({"data"}),
+    "WorkerRegistration": frozenset({"name", "token_sha256"}),
 }
 """Property names of every object schema (for client-side typo checks)."""
 
@@ -3722,6 +3751,7 @@ OPERATIONS: dict[str, tuple[str, str]] = {
     "create_trainer": ("POST", "/v1/trainers"),
     "create_trainer_endpoint_token": ("POST", "/v1/trainers/{id}/endpoint-tokens"),
     "create_upload": ("POST", "/v1/uploads"),
+    "create_worker_run": ("POST", "/v1/workers/{id}/runs"),
     "delete_dataset": ("DELETE", "/v1/datasets/{name}"),
     "delete_environment": ("DELETE", "/v1/environments/{id}"),
     "delete_integration": ("DELETE", "/v1/integrations/{name}"),
@@ -3776,6 +3806,7 @@ OPERATIONS: dict[str, tuple[str, str]] = {
     "list_trainer_snapshots": ("GET", "/v1/trainers/{id}/snapshots"),
     "list_trainers": ("GET", "/v1/trainers"),
     "list_usage": ("GET", "/v1/usage"),
+    "list_workers": ("GET", "/v1/workers"),
     "log_trainer_metrics": ("POST", "/v1/trainers/{id}/metrics"),
     "move_run_to_project": ("PUT", "/v1/run-projects/{id}"),
     "plan_eval": ("POST", "/v1/evals/plan"),
@@ -3786,11 +3817,13 @@ OPERATIONS: dict[str, tuple[str, str]] = {
     "promote_deployed_model_version": ("PUT", "/v1/deployments/models/{model}/production"),
     "publish_deployed_model_version": ("POST", "/v1/deployments/models/{model}/versions"),
     "push_dataset_records": ("POST", "/v1/datasets/{name}/records"),
+    "register_worker": ("POST", "/v1/workers"),
     "release_trainer_snapshot": ("DELETE", "/v1/trainers/{id}/snapshots/{seq}"),
     "render_dataset": ("POST", "/v1/datasets/{name}/render"),
     "report_device_run": ("POST", "/v1/device-runs"),
     "resume_run": ("POST", "/v1/runs/{id}/resume"),
     "revoke_api_key": ("DELETE", "/v1/keys/{id}"),
+    "revoke_worker": ("DELETE", "/v1/workers/{id}"),
     "sample_trainer_snapshot": ("POST", "/v1/trainers/{id}/snapshots/{seq}/sample"),
     "save_device_model": ("POST", "/v1/device-runs/model"),
     "score_dataset": ("POST", "/v1/datasets/{name}/score"),
@@ -3930,6 +3963,10 @@ class GeneratedApiClient:
     def create_upload(self, body: CreateUploadRequest | Mapping[str, Any], *, idempotency_key: str | None = None, timeout: float | None = None) -> UploadTicket:
         """Get an upload URL for a file to import (PUT the bytes, then create a dataset import, artifact import, or environment)."""
         return cast("UploadTicket", self._t.request("POST", "/v1/uploads", json_body=body, headers={"Idempotency-Key": idempotency_key or new_idempotency_key()}, timeout=timeout))
+
+    def create_worker_run(self, id: str, body: PlanRunRequest | Mapping[str, Any], *, idempotency_key: str | None = None, timeout: float | None = None) -> Run:
+        """Enqueue a catalog SFT run on your registered machine. No managed training charges or automatic fallback.."""
+        return cast("Run", self._t.request("POST", f"/v1/workers/{quote_path_param(id, 'id')}/runs", json_body=body, headers={"Idempotency-Key": idempotency_key or new_idempotency_key()}, timeout=timeout))
 
     def delete_dataset(self, name: str, *, timeout: float | None = None) -> Any:
         """Delete a dataset and its versions (409 while referenced by runs, evals, sources, or active imports)."""
@@ -4152,6 +4189,10 @@ class GeneratedApiClient:
         """List billed usage, newest first (filter by period, run, eval or kind): one record per billed increment of a run or eval attempt."""
         return cast("ListUsageResponse", self._t.request("GET", "/v1/usage", query={"limit": limit, "cursor": cursor, "from": from_, "to": to, "run_id": run_id, "eval_id": eval_id, "kind": kind}, timeout=timeout))
 
+    def list_workers(self, *, timeout: float | None = None) -> WorkerList:
+        """List your active registrations. Requires runs:read.."""
+        return cast("WorkerList", self._t.request("GET", "/v1/workers", timeout=timeout))
+
     def log_trainer_metrics(self, id: str, body: LogTrainerMetricsRequest | Mapping[str, Any], *, idempotency_key: str | None = None, timeout: float | None = None) -> TrainerMetricPoint:
         """Log client-side scalar metrics (e.g. mean_reward, mean_turns) for a trainer step."""
         return cast("TrainerMetricPoint", self._t.request("POST", f"/v1/trainers/{quote_path_param(id, 'id')}/metrics", json_body=body, headers={"Idempotency-Key": idempotency_key or new_idempotency_key()}, timeout=timeout))
@@ -4192,6 +4233,10 @@ class GeneratedApiClient:
         """Append records as a new dataset version (creates the dataset if needed)."""
         return cast("Dataset", self._t.request("POST", f"/v1/datasets/{quote_path_param(name, 'name')}/records", json_body=body, headers={"Idempotency-Key": idempotency_key or new_idempotency_key()}, timeout=timeout))
 
+    def register_worker(self, body: WorkerRegistration | Mapping[str, Any], *, timeout: float | None = None) -> RegisteredWorker:
+        """Register a private training machine for this account and workspace. Requires runs:write.."""
+        return cast("RegisteredWorker", self._t.request("POST", "/v1/workers", json_body=body, timeout=timeout))
+
     def release_trainer_snapshot(self, id: str, seq: str, *, timeout: float | None = None) -> Snapshot:
         """Release a snapshot (idempotent): its queued samples fail snapshot_released."""
         return cast("Snapshot", self._t.request("DELETE", f"/v1/trainers/{quote_path_param(id, 'id')}/snapshots/{quote_path_param(seq, 'seq')}", timeout=timeout))
@@ -4211,6 +4256,10 @@ class GeneratedApiClient:
     def revoke_api_key(self, id: str, *, timeout: float | None = None) -> ApiKey:
         """Revoke a workspace API key."""
         return cast("ApiKey", self._t.request("DELETE", f"/v1/keys/{quote_path_param(id, 'id')}", timeout=timeout))
+
+    def revoke_worker(self, id: str, *, timeout: float | None = None) -> Any:
+        """Revoke a registration and cancel its unfinished runs. Requires runs:write.."""
+        return self._t.request("DELETE", f"/v1/workers/{quote_path_param(id, 'id')}", timeout=timeout)
 
     def sample_trainer_snapshot(self, id: str, seq: str, body: SnapshotSampleRequest | Mapping[str, Any], *, idempotency_key: str | None = None, timeout: float | None = None) -> TrainerOp:
         """Sample from a snapshot on the sample lane (no seq; runs between train ops)."""

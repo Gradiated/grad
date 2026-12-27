@@ -635,7 +635,12 @@ fn format_recipe_params(params: &std::collections::BTreeMap<String, Value>) -> S
 
 // A file has no server snapshot yet. Even asking the server to resolve it
 // by stem could estimate a different dataset with the same name.
-fn plan_file(ctx: &Ctx, req: &PlanRunRequest, file: DatasetFile) -> CliResult {
+fn plan_file(
+    ctx: &Ctx,
+    req: &PlanRunRequest,
+    file: DatasetFile,
+    worker: Option<&str>,
+) -> CliResult {
     let size = file.path.metadata()?.len();
     let local = ctx.workspace && crate::local::selected(&ctx.global)?;
     let (compute, destination) = if local {
@@ -653,14 +658,11 @@ fn plan_file(ctx: &Ctx, req: &PlanRunRequest, file: DatasetFile) -> CliResult {
     if !local
         && req.recipe.kind == RecipeKind::Sft
         && !req.recipe.model.as_deref().is_some_and(|s| s.contains('@'))
-    {
-        return input::Snapshot::prepare(req, &file.path)?.preview(
-            ctx,
-            req,
-            &destination,
-            compute,
-            size,
-        );
+        let mut snapshot = input::Snapshot::prepare(req, &file.path)?;
+        if worker.is_some() {
+            snapshot.plan["estimated_cost_usd"] = json!(0.0);
+        }
+        return snapshot.preview(ctx, req, &destination, worker.unwrap_or(compute), size);
     }
     let count = super::data::rows(&file.path)?.try_fold(0_u64, |n, row| row.map(|_| n + 1))?;
     if count == 0 {
@@ -682,10 +684,16 @@ fn plan_file(ctx: &Ctx, req: &PlanRunRequest, file: DatasetFile) -> CliResult {
     }))
 }
 
-async fn plan(ctx: &Ctx, spec: RunSpecArgs, mut req: PlanRunRequest, from_flag: bool) -> CliResult {
+async fn plan(
+    ctx: &Ctx,
+    spec: RunSpecArgs,
+    mut req: PlanRunRequest,
+    from_flag: bool,
+    worker: Option<&str>,
+) -> CliResult {
     let run_file = spec.file.as_deref().filter(|_| spec.dataset.is_none());
     if let Some(file) = dataset_file(ctx, &req, run_file, true)? {
-        return plan_file(ctx, &req, file);
+        return plan_file(ctx, &req, file, worker);
     }
     let c = ctx.client().await?;
     req.project = super::projects::submission(ctx, &c, spec.project, spec.file.as_deref()).await?;
@@ -695,14 +703,19 @@ async fn plan(ctx: &Ctx, spec: RunSpecArgs, mut req: PlanRunRequest, from_flag: 
         ctx.global.plain,
         format!("Planning {}", sanitize_inline_text(&req.name)),
     );
-    let plan = c.runs().plan(&req).await?;
+    let mut plan = c.runs().plan(&req).await?;
+    if worker.is_some() {
+        plan.estimated_cost_usd = 0.0;
+        plan.price_per_million_tokens = 0.0;
+    }
     spinner.finish();
     print_plan(out, ctx.global.plain, &req, &plan, from_flag);
     out.done(&plan)
 }
 
 pub async fn train(ctx: &Ctx, a: TrainArgs) -> CliResult {
-    if a.compute() == Some(crate::cli::Compute::Cloud)
+    use crate::cli::TrainingCompute;
+    if a.compute() == Some(TrainingCompute::Cloud)
         && !super::cloud_endpoint(ctx.client_sync()?.base_url())
     {
         return Err(CliError::usage(
@@ -710,11 +723,26 @@ pub async fn train(ctx: &Ctx, a: TrainArgs) -> CliResult {
         ));
     }
     let mut req = build_request(&a.spec)?;
+    let worker = match a.compute() {
+        Some(TrainingCompute::Worker(name)) => Some(name.to_owned()),
+        _ => None,
+    };
+    if let Some(name) = &worker {
+        super::worker::validate_name(name)?;
+        if req.recipe.kind != RecipeKind::Sft || req.max_cost_usd.is_some() {
+            return Err(CliError::usage(
+                "Private machines accept SFT without --max-cost-usd.",
+            ));
+        }
+        ctx.out.note(format!(
+            "Compute {name} · no managed training charge. Your provider may charge for hardware."
+        ));
+    }
     // A standalone file can run directly. Named datasets and pinned snapshots
     // stay on the queue, as do explicitly selected workspace profiles.
     let direct = match a.compute() {
-        Some(crate::cli::Compute::Local) => true,
-        Some(crate::cli::Compute::Cloud) => false,
+        Some(TrainingCompute::Local) => true,
+        Some(TrainingCompute::Cloud | TrainingCompute::Worker(_)) => false,
         None => {
             ctx.global.profile.is_none()
                 && a.validate_mode(true).is_ok()
@@ -755,13 +783,13 @@ pub async fn train(ctx: &Ctx, a: TrainArgs) -> CliResult {
         ).await;
     }
     if a.plan {
-        return plan(ctx, a.spec, req, true).await;
+        return plan(ctx, a.spec, req, true, worker.as_deref()).await;
     }
     let run_file = a.spec.file.as_deref().filter(|_| a.spec.dataset.is_none());
-    let explicit_cloud = a.compute() == Some(crate::cli::Compute::Cloud);
+    let explicit_remote = worker.is_some() || a.compute() == Some(TrainingCompute::Cloud);
     let stage = req.recipe.kind == RecipeKind::Sft
-        && (explicit_cloud || !crate::local::selected(&ctx.global)?);
-    let file = dataset_file(ctx, &req, run_file, stage && explicit_cloud)?;
+        && (explicit_remote || !crate::local::selected(&ctx.global)?);
+    let file = dataset_file(ctx, &req, run_file, stage && explicit_remote)?;
     if a.progress_jsonl && !stage {
         if let Some(input) = &file {
             return Err(CliError::usage(push_first_hint(
@@ -774,12 +802,17 @@ pub async fn train(ctx: &Ctx, a: TrainArgs) -> CliResult {
     }
     let c = ctx.client().await?;
     let cloud = super::cloud_endpoint(c.base_url());
-    if !cloud && a.compute() == Some(crate::cli::Compute::Cloud) {
+    if !cloud && a.compute() == Some(TrainingCompute::Cloud) {
         return Err(CliError::usage(
             "The selected endpoint changed. Retry with --profile.",
         ));
     }
+    let worker = match worker {
+        Some(name) => Some(super::worker::lookup(&c, &name).await?),
+        None => None,
+    };
     if cloud
+        && worker.is_none()
         && !req
             .max_cost_usd
             .is_some_and(|cap| cap.is_finite() && cap > 0.0)
@@ -793,7 +826,7 @@ pub async fn train(ctx: &Ctx, a: TrainArgs) -> CliResult {
         let (name, snapshot) = if stage {
             let estimate = input::estimate_request(&c, &req).await?;
             input::Snapshot::prepare(&estimate, &file.path)?
-                .stage(ctx, &c, explicit_cloud, req.max_cost_usd)
+                .stage(ctx, &c, explicit_remote, req.max_cost_usd, worker.is_some())
                 .await?
         } else {
             let d = push_dataset_file(ctx, &c, file, run_file).await?;
@@ -838,15 +871,13 @@ pub async fn train(ctx: &Ctx, a: TrainArgs) -> CliResult {
     } else {
         None
     };
-    let run = c
-        .runs()
-        .create(
-            &req,
-            &CreateOptions {
-                idempotency_key: a.idempotency_key.clone(),
-            },
-        )
-        .await?;
+    let opts = CreateOptions {
+        idempotency_key: a.idempotency_key.clone(),
+    };
+    let run = match worker {
+        Some(worker) => c.runs().create_on_worker(&worker.id, &req, &opts).await?,
+        None => c.runs().create(&req, &opts).await?,
+    };
     if let Some(s) = spinner {
         s.finish();
     }
@@ -1282,6 +1313,35 @@ async fn follow_and_report(
             return Err(err);
         }
     };
+    let mut finished = finished;
+    if finished
+        .compute
+        .as_deref()
+        .is_some_and(|v| !matches!(v, "local" | "cloud"))
+        && finished.artifact_id.is_none()
+    {
+        // Private adapters are validated by a trusted import worker after training.
+        ctx.out
+            .note("Training complete · waiting for workspace model validation");
+        let synced = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let fresh = c.runs().get(&finished.id).await.ok()?;
+                if fresh.artifact_id.is_some() {
+                    return Some(fresh);
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        })
+        .await;
+        if let Ok(Some(run)) = synced {
+            finished = run;
+        } else {
+            ctx.out.warn(format!(
+                "Model not yet available. Check grad runs get {} and grad artifacts list-imports.",
+                finished.id
+            ));
+        }
+    }
     let artifact = match &finished.artifact_id {
         Some(id) => c.artifacts().get(id).await.ok(),
         None => None,
@@ -2097,7 +2157,7 @@ pub async fn runs(ctx: &Ctx, action: RunsCmd) -> CliResult {
     match action {
         RunsCmd::Plan(spec) => {
             let req = build_request(&spec)?;
-            return plan(ctx, *spec, req, false).await;
+            return plan(ctx, *spec, req, false, None).await;
         }
         RunsCmd::Create(args) => return train(ctx, *args).await,
         _ => {}

@@ -1303,6 +1303,28 @@ pub fn for_each_jsonl(path: &Path, mut f: impl FnMut(usize, Value) -> Result<()>
 }
 
 impl Client {
+    pub async fn workers(&self) -> Result<WorkerList> {
+        get(self, Req::get("/v1/workers")).await
+    }
+
+    pub async fn register_worker(
+        &self,
+        registration: &WorkerRegistration,
+    ) -> Result<RegisteredWorker> {
+        get(self, Req::post("/v1/workers").json(body(registration)?)).await
+    }
+
+    pub async fn revoke_worker(&self, id: &str) -> Result<()> {
+        check_path_param("worker id", id)?;
+        self.t()
+            .send(&Req::new(
+                Method::DELETE,
+                format!("/v1/workers/{}", seg(id)),
+            ))
+            .await
+            .map(drop)
+    }
+
     /// Hash a file, create an upload ticket and stream the bytes to it.
     pub async fn upload_file(&self, path: &Path) -> Result<UploadTicket> {
         self.upload_file_for(path, "dataset_import").await
@@ -1677,6 +1699,22 @@ impl Runs<'_> {
         get(
             self.c,
             Req::post("/v1/runs")
+                .key(opts.idempotency_key.as_deref())
+                .json(body(req)?),
+        )
+        .await
+    }
+
+    pub async fn create_on_worker(
+        &self,
+        worker: &str,
+        req: &PlanRunRequest,
+        opts: &CreateOptions,
+    ) -> Result<Run> {
+        check_path_param("worker id", worker)?;
+        get(
+            self.c,
+            Req::post(format!("/v1/workers/{}/runs", seg(worker)))
                 .key(opts.idempotency_key.as_deref())
                 .json(body(req)?),
         )

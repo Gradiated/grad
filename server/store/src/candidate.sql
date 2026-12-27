@@ -1,13 +1,14 @@
 WITH active AS (
     SELECT workspace_id, count(*) AS n
     FROM grad_jobs
-    WHERE kind=$1 AND status='running' AND lease_expires_at>now()
+    WHERE kind=$1 AND payload->>'executor' IS DISTINCT FROM 'registered' AND status='running' AND lease_expires_at>now()
     GROUP BY workspace_id
 )
 SELECT j.id
 FROM grad_jobs j LEFT JOIN active a USING (workspace_id)
 LEFT JOIN grad_trainers t ON j.kind='trainer' AND t.id=j.id
 WHERE ($8::bool OR t.task IS DISTINCT FROM 'embedding')
+  AND j.payload->>'executor' IS DISTINCT FROM 'registered'
   AND j.kind=$1 AND j.waiting_on IS NULL AND coalesce(a.n,0)<$2::int
   AND (j.status='queued' OR (
       j.status='running' AND j.lease_expires_at<=now() AND j.kind<>'trainer'

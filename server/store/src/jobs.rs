@@ -218,6 +218,17 @@ impl Store {
         let project = plan["project_id"].as_str();
         let mut client = self.db().await?;
         let tx = client.transaction().await?;
+        if let Some(worker) = plan["assignment"].as_str() {
+            let owner = text(plan, "owner")?;
+            let row=tx.query_opt("SELECT name FROM grad_registered_workers WHERE id=$1 AND workspace_id=$2 AND owner=$3 AND revoked_at IS NULL FOR SHARE",&[&worker,&workspace,&owner]).await?.ok_or(StoreError::NotFound)?;
+            payload["executor"] = json!("registered");
+            payload["assignment"] = json!(worker);
+            payload["owner"] = json!(owner);
+            payload["compute"] = json!(row.try_get::<_, String>(0)?);
+            if kind != "sft" || price != 0.0 || labels.is_some() || max_cost_usd.is_some() {
+                return Err(StoreError::InvalidRecord);
+            }
+        }
         let id = new_id("run");
         let inserted = tx.execute(
             "INSERT INTO grad_jobs(id,workspace_id,kind,status,max_attempts,payload,idempotency_key,request_hash,created_at,updated_at,min_gpu_memory_gb,project_id)
@@ -293,13 +304,21 @@ impl Store {
     }
 
     pub async fn cancel_run(&self, workspace: &str, id: &str) -> Result<Option<Value>, StoreError> {
+        self.cancel_owned_run(workspace, id, None).await
+    }
+    pub async fn cancel_owned_run(
+        &self,
+        workspace: &str,
+        id: &str,
+        owner: Option<&str>,
+    ) -> Result<Option<Value>, StoreError> {
         let mut client = self.db().await?;
         let tx = client.transaction().await?;
         let changed = tx.query(
             &format!("UPDATE grad_jobs SET status='cancelled',waiting_on=NULL,finished_at=now(),updated_at=now()
              WHERE workspace_id=$1 AND id=$2 AND kind='train' AND status IN ('queued','running')
-             AND coalesce(payload->>'executor','local')='local'{}", outcomes::returning()),
-            &[&workspace,&id]).await?;
+             AND (coalesce(payload->>'executor','local')='local' OR (payload->>'executor'='registered' AND payload->>'owner'=$3)){}", outcomes::returning()),
+            &[&workspace,&id,&owner]).await?;
         if !changed.is_empty() {
             crate::checkpoints::pin(&tx, id).await?;
         }
@@ -568,6 +587,35 @@ impl Store {
         }
     }
 
+    /// Private workers supply untrusted bytes. Queue validation atomically
+    /// with the terminal transition, so a crash cannot lose the result.
+    pub async fn complete_private(
+        &self,
+        claim: &Claim,
+        upload: &str,
+        key: &str,
+        bytes: u64,
+    ) -> Result<(), StoreError> {
+        let payload = crate::device::result_payload(
+            &claim.id,
+            text(&claim.config, "name")?,
+            text(&claim.config, "model")?,
+            upload,
+            key,
+            bytes,
+        );
+        let mut client = self.db().await?;
+        let tx = client.transaction().await?;
+        claim.lock(&tx).await?;
+        self.insert_import(&tx, &claim.workspace_id, &payload, None)
+            .await?;
+        let done = finish_attempt(&tx, claim, "completed", None).await?;
+        outcomes::commit(tx, done).await?;
+        drop(client);
+        self.notify(&claim.id).await;
+        Ok(())
+    }
+
     async fn finish(
         &self,
         claim: &Claim,
@@ -620,11 +668,7 @@ impl Store {
             )
             .await?;
         }
-        tx.execute("UPDATE grad_runs SET billed_tokens=billed_tokens+attempt_tokens,attempt_tokens=0 WHERE id=$1",&[&claim.id]).await?;
-        let done = tx.query(&format!("UPDATE grad_jobs SET status=$2,finished_at=now(),updated_at=now(),worker_id=NULL,lease_expires_at=NULL,last_error=$3 WHERE id=$1{}",
-            outcomes::returning()), &[&claim.id,&status,&error]).await?;
-        let done = Finished::read(&done, Failure::JobError)?;
-        crate::checkpoints::pin(&tx, &claim.id).await?;
+        let done = finish_attempt(&tx, claim, status, error).await?;
         if let Some((staged, _, _)) =
             bundle.filter(|_| !matches!(self.objects(), Ok(crate::Objects::S3(_))))
         {
@@ -635,4 +679,18 @@ impl Store {
         self.notify(&claim.id).await;
         Ok(())
     }
+}
+
+async fn finish_attempt(
+    tx: &Transaction<'_>,
+    claim: &Claim,
+    status: &str,
+    error: Option<&str>,
+) -> Result<Finished, StoreError> {
+    tx.execute("UPDATE grad_runs SET billed_tokens=billed_tokens+attempt_tokens,attempt_tokens=0 WHERE id=$1",&[&claim.id]).await?;
+    let done = tx.query(&format!("UPDATE grad_jobs SET status=$2,finished_at=now(),updated_at=now(),worker_id=NULL,lease_expires_at=NULL,last_error=$3 WHERE id=$1{}",
+            outcomes::returning()), &[&claim.id,&status,&error]).await?;
+    let done = Finished::read(&done, Failure::JobError)?;
+    crate::checkpoints::pin(tx, &claim.id).await?;
+    Ok(done)
 }

@@ -1203,7 +1203,11 @@ class TrainerWorker:
             threading.Thread(target=self._watch_aws_notice, name="termination-notice", daemon=True).start()
         delays = backoff_delays(max(self.poll_interval_s, 0.5), 30.0)
         jobs_run = 0
+        drain = os.environ.get("GRAD_DRAIN_PATH")
         while not self._shutdown.is_set():
+            if drain and Path(drain).exists():
+                _log("Drained private machine.")
+                return 0
             try:
                 result = self.run_once()
             except WorkerAuthError as exc:
@@ -2193,6 +2197,8 @@ def main() -> None:
     logs.install()
     limits.raise_open_files()
     worker = worker_from_env(os.environ)
+    if os.environ.get("GRAD_WORKER_TOKEN", "").startswith("gradwr_"):
+        del os.environ["GRAD_WORKER_TOKEN"]
     configure_device(worker)
     marker = os.environ.get("GRAD_LOCAL_WORKER_MARKER")
     active = None

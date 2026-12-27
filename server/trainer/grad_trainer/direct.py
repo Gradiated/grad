@@ -308,6 +308,18 @@ def _run(stdout):
                     GRAD_WORKER_KINDS=os.environ.get("GRAD_WORKER_KINDS", "").strip() or default_kinds,
                     GRAD_KERNEL_PREWARM="0",  # local workers start for a job: no idle time to warm in
                 )
+                if args.get("registered"):
+                    import fcntl
+
+                    root = Path(os.environ["GRAD_WORKDIR"])
+                    root.mkdir(parents=True, exist_ok=True)
+                    with (root / "worker.lock").open("ab") as lock:
+                        try:
+                            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        except BlockingIOError:
+                            raise ValueError("This worker is already running.") from None
+                        Path(os.environ["GRAD_DRAIN_PATH"]).unlink(missing_ok=True)
+                        return worker.main()
                 if embedded:
                     return worker.main()
                 os.environ["GRAD_LOCAL_STORAGE_PORT"] = str(args["s3_port"])

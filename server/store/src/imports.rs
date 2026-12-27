@@ -94,27 +94,37 @@ impl Store {
         key: Option<&str>,
     ) -> Result<Value> {
         let artifact = payload.get("artifact").is_some();
-        let fingerprint = hash(payload.to_string());
         let mut client = self.db().await?;
         let tx = client.transaction().await?;
+        let id = self.insert_import(&tx, ws, payload, key).await?;
+        tx.commit().await?;
+        drop(client);
+        self.import_record(ws, &id, artifact)
+            .await?
+            .ok_or(StoreError::NotFound)
+    }
+    pub(crate) async fn insert_import(
+        &self,
+        tx: &crate::db::Transaction<'_>,
+        ws: &str,
+        payload: &Value,
+        key: Option<&str>,
+    ) -> Result<String> {
+        let fingerprint = hash(payload.to_string());
         let row=tx.query_opt(
             "INSERT INTO grad_jobs(id,workspace_id,kind,status,max_attempts,payload,idempotency_key,request_hash,created_at,updated_at)
              VALUES($1,$2,'import','queued',$6,$3,$4,$5,now(),now()) ON CONFLICT DO NOTHING RETURNING id",
             &[&new_id("imp"),&ws,&payload,&key,&fingerprint,&self.policy.max_attempts]).await?;
         let id:String=match row{
             Some(row)=>{
-                self.check_admission(&tx, ws, "import").await?;
+                self.check_admission(tx, ws, "import").await?;
                 row.try_get(0)?
             },
             None=>tx.query_opt("SELECT id FROM grad_jobs WHERE workspace_id=$1 AND kind='import'
              AND ((idempotency_key=$2 AND request_hash=$3) OR (payload->>'dataset_id'=$4 AND payload->'source'->>'sha256'=$5 AND status<>'failed'))",
                 &[&ws,&key,&fingerprint,&payload["dataset_id"].as_str(),&payload["source"]["sha256"].as_str()]).await?.ok_or(StoreError::Conflict)?.try_get(0)?,
         };
-        tx.commit().await?;
-        drop(client);
-        self.import_record(ws, &id, artifact)
-            .await?
-            .ok_or(StoreError::NotFound)
+        Ok(id)
     }
     pub async fn import_record(&self, ws: &str, id: &str, artifact: bool) -> Result<Option<Value>> {
         let public = if artifact { ARTIFACT_IMPORT } else { IMPORT };
@@ -454,12 +464,12 @@ impl Store {
                 )
                 .await?;
                 // This field is set only by the authenticated device result
-                // handler. Never take lineage from uploaded manifest contents.
+                // or private completion handler. Never take lineage from uploaded manifest contents.
                 if let Some(run) = payload["device_run"].as_str() {
                     if tx
                         .execute(
                             "UPDATE grad_runs r SET artifact_id=$1 FROM grad_jobs j WHERE r.id=$2
-                        AND j.id=r.id AND j.workspace_id=$3 AND j.payload->>'executor'='device'
+                        AND j.id=r.id AND j.workspace_id=$3 AND j.payload->>'executor' IN ('device','registered')
                         AND j.status='completed' AND r.artifact_id IS NULL",
                             &[&release, &run, &ws],
                         )
