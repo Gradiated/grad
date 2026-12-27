@@ -326,13 +326,19 @@ class ProtocolClient:
         raise AssertionError("unreachable")  # pragma: no cover
 
     def post_json(
-        self, path: str, payload: dict[str, Any], *, attempts: int = 1, timeout_s: float | None = None
+        self, path: str, payload: dict[str, Any], *, attempts: int = 1,
+        timeout_s: float | None = None, deadline: float | None = None,
     ) -> dict[str, Any]:
         """POST JSON; retries connection errors (also a response cut off after the
-        server committed), 429 and 5xx up to ``attempts`` times."""
+        server committed), 429 and 5xx. A monotonic deadline limits the socket
+        timeout on each attempt to the time left after earlier attempts and backoff."""
         body = json.dumps(payload).encode("utf-8")
         delays = backoff_delays(self.retry_base_s, self.retry_cap_s)
         for attempt in range(1, attempts + 1):
+            if deadline is not None:
+                timeout_s = min(timeout_s or self.timeout_s, deadline - time.monotonic())
+                if timeout_s <= 0:
+                    raise ServerUnreachable("POST deadline elapsed")
             try:
                 with self._open(
                     "POST",
@@ -350,7 +356,10 @@ class ProtocolClient:
                 retryable = isinstance(exc, ServerUnreachable) or exc.transient
                 if not retryable or attempt == attempts:
                     raise
-                self.sleep(next(delays))
+                delay = next(delays)
+                if deadline is not None and time.monotonic() + delay >= deadline:
+                    raise
+                self.sleep(delay)
         raise AssertionError("unreachable")  # pragma: no cover
 
     def get_json(self, path: str) -> dict[str, Any]:
@@ -1055,10 +1064,11 @@ class TrainerWorker:
                 break
             # A failed catch-up point stays first in line for the next step.
             attempts = 1 if finishing or index else 2
-            timeout = min(self.client.timeout_s, 5.0 if finishing else 10.0, remaining / attempts)
             try:
                 reply = self._post(
-                    state, "progress", {"metric": pending[0]}, attempts=attempts, timeout_s=timeout,
+                    state, "progress", {"metric": pending[0]}, attempts=attempts,
+                    timeout_s=min(self.client.timeout_s, 5.0) if finishing else None,
+                    deadline=deadline,
                 )
             except (WorkerAuthError, LeaseLost):
                 raise
@@ -1403,6 +1413,7 @@ class TrainerWorker:
         attempts: int = 3,
         force: bool = False,
         timeout_s: float | None = None,
+        deadline: float | None = None,
     ) -> dict[str, Any]:
         # Once a reclaimed attempt was handed back, only that hand-back may still post.
         if state.lease_lost or (state.handed_back and not force):
@@ -1413,6 +1424,7 @@ class TrainerWorker:
                 {**self._ref(state), **payload},
                 attempts=attempts,
                 **({"timeout_s": timeout_s} if timeout_s is not None else {}),
+                **({"deadline": deadline} if deadline is not None else {}),
             )
         except WorkerAuthError:
             raise
@@ -1576,7 +1588,11 @@ class TrainerWorker:
             limit = time.monotonic() + 2.0
             deadline = limit if deadline is None else min(limit, deadline)
         if state.progress is not None:
-            # Only reclaim or a lost attempt can interrupt the final settle.
+            # A revoked attempt cannot send another POST. If log() is still
+            # running, the reporter can finish its trackers as it unwinds.
+            if state.lease_lost and not self._shutdown.is_set() and not state.tracker_logged.is_set():
+                state.progress.add_done_callback(lambda _: trackers.finish(state.final_status))
+                return
             if deadline is None or not state.tracker_logged.wait(max(0.0, deadline - time.monotonic())):
                 return
         trackers.finish(state.final_status, deadline=deadline)

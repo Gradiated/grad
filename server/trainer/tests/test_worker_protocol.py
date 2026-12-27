@@ -457,35 +457,56 @@ class WorkerProtocolTests(unittest.TestCase):
         srv = self.server(jobs=[train_job()], progress_reply=lambda _: {"should_stop": True})
         worker = self.worker(srv, StubRunner(checkpoint_at=None))
         worker.background_report_max_step_s = 0
-        post = worker.client.post_json
+        open_request = worker.client._open
 
-        def slow(path, payload, **kwargs):
-            if path.endswith("/progress") and (kwargs.get("timeout_s") or worker.client.timeout_s) < 6:
+        def slow(method, path, **kwargs):
+            if path.endswith("/progress") and (kwargs.get("timeout_s") or worker.client.timeout_s) < 14:
                 raise worker_module.ServerUnreachable("response timed out")
-            return post(path, payload, **kwargs)
+            return open_request(method, path, **kwargs)
 
-        with mock.patch.object(worker.client, "post_json", side_effect=slow):
+        with mock.patch.object(worker.client, "_open", side_effect=slow):
             worker.run_once()
         complete, = srv.bodies("complete")
         self.assertEqual((complete["status"], complete["tokens_processed"]), ("cancelled", 100))
         self.assertFalse(srv.bodies("uploads"))
 
-    def test_live_progress_limits_slow_posts_and_respects_shorter_client_timeouts(self) -> None:
+    def test_live_progress_shares_time_across_attempts_and_catch_up(self) -> None:
         worker = self.worker(self.server())
-        for client_timeout in (60.0, 3.0):
+        for client_timeout, first_delay, lost_reply, expected in (
+            (60, 14, False, [20, 6]),  # a slow reply leaves time for catch-up
+            (60, 14, True, [20, 5, 5]),  # backoff takes a second from the retry
+            (60, 20, True, [20]),  # a stalled request spends the entire budget
+            (3, 3, True, [3, 3, 3]),  # a shorter client timeout still allows a retry
+        ):
             state = worker_module._JobState(job_id="run_1", attempt=1)
             state.pending_metrics.extend([{"step": 1}, {"step": 2}])
             worker.client.timeout_s = client_timeout
-            with mock.patch.object(worker.client, "post_json", return_value={}) as post, mock.patch.object(
-                worker_module, "time"
-            ) as clock:
-                clock.monotonic.side_effect = [0, 0, 14]  # the first point needed a retry
+            timeouts = []
+            now = 0.0
+
+            def backoff(delay):
+                nonlocal now
+                now += delay
+
+            def respond(*args, timeout_s, **kwargs):
+                nonlocal now
+                timeouts.append(timeout_s)
+                if len(timeouts) == 1:
+                    now += min(timeout_s, first_delay)
+                    if lost_reply or timeout_s <= first_delay:
+                        raise worker_module.ServerUnreachable("response lost")
+                return contextlib.nullcontext(io.BytesIO(b"{}"))
+
+            worker.client.sleep = backoff
+            with (
+                mock.patch.object(worker.client, "_open", side_effect=respond),
+                mock.patch.object(worker_module, "backoff_delays", return_value=iter([1.0])),
+                mock.patch.object(worker_module, "time") as clock,
+            ):
+                clock.monotonic.side_effect = lambda: now
                 worker._flush_progress(state)
-            self.assertEqual(post.call_count, 2)
-            for call, remaining in zip(post.call_args_list, (20, 6)):
-                timeout = call.kwargs.get("timeout_s", client_timeout)
-                self.assertLessEqual(timeout, min(10, client_timeout))
-                self.assertLessEqual(timeout * call.kwargs["attempts"], remaining)
+            self.assertEqual(timeouts, expected)
+            self.assertEqual(len(state.pending_metrics), 2 if first_delay == 20 else 0)
 
     def test_background_step_reports_do_not_hold_up_training(self) -> None:
         srv = self.server(jobs=[train_job()], progress_delay_s=0.3)
@@ -598,6 +619,17 @@ class WorkerProtocolTests(unittest.TestCase):
         self.assertIn(f"saving a checkpoint at step {progress[-1]}", logs[1])
         self.assertNotIn("spot", json.dumps(events).lower())
         self.assertNotIn("preempt", json.dumps(events).lower())
+
+    def test_lease_loss_finishes_a_slow_tracker_after_logging_returns(self) -> None:
+        worker = self.worker(self.server())
+        state = worker_module._JobState(job_id="run_1", attempt=1, lease_lost=True)
+        state.progress = Future()
+        trackers = mock.Mock()
+        worker._finish_trackers(state, trackers)
+        trackers.finish.assert_not_called()
+        state.tracker_logged.set()
+        state.progress.set_exception(worker_module.LeaseLost())
+        trackers.finish.assert_called_once()
 
     def test_tracker_shutdown_respects_remaining_grace_and_never_races_log(self) -> None:
         worker = self.worker(self.server())
