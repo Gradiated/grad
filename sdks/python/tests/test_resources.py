@@ -1057,7 +1057,17 @@ class EvalTests(unittest.TestCase):
             client.evals.wait(eid)
         self.assertIn("503", str(ctx.exception))
         self.assertEqual(ctx.exception.eval.status, "failed")
+        self.assertEqual(ctx.exception.code, "eval_failed")
         self.assertEqual(client.evals.wait(eid, raise_on_failure=False).status, "failed")
+        cancelled = {**completed, "status": "cancelled"}
+        client, _, _ = make_client({f"GET /v1/evals/{eid}": json_reply(cancelled)})
+        ev = grad.Eval.from_api({**completed, "status": "running"}, client)
+        with self.assertRaises(grad.EvalFailedError) as ctx:
+            ev.wait()
+        self.assertIn("ended cancelled", str(ctx.exception))
+        self.assertEqual(ctx.exception.code, "eval_cancelled")
+        self.assertEqual(ev.status, "cancelled")
+        self.assertEqual(client.evals.wait(eid, raise_on_failure=False).status, "cancelled")
         queued = fixture("python-eval-queued.json")
         client, _, _ = make_client(
             {
