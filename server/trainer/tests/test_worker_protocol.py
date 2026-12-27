@@ -470,6 +470,23 @@ class WorkerProtocolTests(unittest.TestCase):
         self.assertEqual((complete["status"], complete["tokens_processed"]), ("cancelled", 100))
         self.assertFalse(srv.bodies("uploads"))
 
+    def test_live_progress_limits_slow_posts_and_respects_shorter_client_timeouts(self) -> None:
+        worker = self.worker(self.server())
+        for client_timeout in (60.0, 3.0):
+            state = worker_module._JobState(job_id="run_1", attempt=1)
+            state.pending_metrics.extend([{"step": 1}, {"step": 2}])
+            worker.client.timeout_s = client_timeout
+            with mock.patch.object(worker.client, "post_json", return_value={}) as post, mock.patch.object(
+                worker_module, "time"
+            ) as clock:
+                clock.monotonic.side_effect = [0, 0, 14]  # the first point needed a retry
+                worker._flush_progress(state)
+            self.assertEqual(post.call_count, 2)
+            for call, remaining in zip(post.call_args_list, (20, 6)):
+                timeout = call.kwargs.get("timeout_s", client_timeout)
+                self.assertLessEqual(timeout, min(10, client_timeout))
+                self.assertLessEqual(timeout * call.kwargs["attempts"], remaining)
+
     def test_background_step_reports_do_not_hold_up_training(self) -> None:
         srv = self.server(jobs=[train_job()], progress_delay_s=0.3)
         runner = StubRunner(checkpoint_at=None, steps=6, step_sleep=0.3)
@@ -526,27 +543,25 @@ class WorkerProtocolTests(unittest.TestCase):
         self.assertEqual(runner.exports, 0)
 
     def test_lease_lost_during_progress_skips_export(self) -> None:
-        reporting = threading.Event()
-
-        def progress(_: int) -> dict[str, Any]:
-            # Hold the first step report until the heartbeat revokes this attempt.
-            state = worker._current
-            assert state is not None
-            reporting.set()
-            state.stop.wait(5)
-            return {}
-
+        release = threading.Event()
         srv = self.server(
             jobs=[train_job()],
-            progress_reply=progress,
-            heartbeat_reply=lambda _: (409, {}) if reporting.is_set() else (200, {}),
+            gates={"progress": release},
+            heartbeat_reply=lambda _: (409, {}) if srv.calls("progress") else (200, {}),
         )
         runner = StubRunner(steps=1, checkpoint_at=None)
         worker = self.worker(srv, runner)
         worker.background_report_max_step_s = 0.0
-        self.assertEqual(worker.run_once(), {"job_id": "run_1", "status": "lease_lost"})
-        self.assertEqual(runner.exports, 0)
-        self.assertEqual(srv.bodies("complete"), [])
+        thread, out = self._run_until_progress(worker, srv, 1)
+        try:
+            thread.join(2)
+            self.assertFalse(thread.is_alive(), "lost lease still waiting on /progress")
+            self.assertEqual(out["result"], {"job_id": "run_1", "status": "lease_lost"})
+            self.assertEqual(runner.exports, 0)
+            self.assertEqual(srv.bodies("complete"), [])
+        finally:
+            release.set()
+            thread.join(5)
 
     def _run_until_progress(self, worker: TrainerWorker, srv: FakeProtocolServer, n: int) -> tuple[threading.Thread, dict]:
         out: dict = {}
@@ -610,6 +625,18 @@ class WorkerProtocolTests(unittest.TestCase):
             healthy.finish.assert_called_once_with("abandoned")
         finally:
             release.set()
+
+    def test_completed_run_keeps_remaining_tracker_grace(self) -> None:
+        worker = self.worker(self.server())
+        worker._current = state = worker_module._JobState(job_id="run_1", attempt=1, phase="uploading")
+        worker.request_shutdown(grace_s=10)
+        state.final_status = "completed"
+        for progress in (None, Future()):
+            state.progress = progress
+            state.tracker_logged.set()
+            trackers = mock.Mock()
+            worker._finish_trackers(state, trackers)
+            trackers.finish.assert_called_once_with("completed", deadline=state.reclaim_deadline)
 
     def test_sigterm_exits_before_a_stalled_progress_reply(self) -> None:
         from test_loggers import FakeTracker, LOOPBACK_ALLOWED, MLFLOW_REPLIES, WANDB_REPLIES

@@ -777,8 +777,8 @@ class TrainerWorker:
             payload["error"] = logs.redact_secrets(error)[:4000]
         self.telemetry.set_phase("completing")
         try:
-            # A reclaim already cut the wait short to save the checkpoint.
-            # Do not spend the remaining grace waiting on that same POST.
+            # During shutdown prioritize requeueing over the last metric. The
+            # watchdog and immediate hand-back may have no grace left at all.
             if not self._shutdown.is_set():
                 self._settle_progress(state, quiet=True, timeout=_HAND_BACK_SETTLE_S)
             return self._post(state, "complete", payload, attempts=self.complete_attempts, force=True)
@@ -1007,8 +1007,8 @@ class TrainerWorker:
         self.telemetry.observe_step(tokens if isinstance(tokens, (int, float)) else None)
         self._settle_progress(state)
         if state.progress is not None:
-            # Reclaim interrupted the previous step's report. Do not queue more
-            # work behind it. The hand-back carries this step's token count.
+            # Reclaim or lease loss interrupted the previous report. A saved
+            # step can lack metrics, but hand-back includes its token count.
             return True
 
         state.tracker_logged.clear()
@@ -1046,19 +1046,19 @@ class TrainerWorker:
         # Catch up one extra point per step in order. After the upload, give
         # the remaining tail ten seconds so metrics cannot strand a model.
         pending = state.pending_metrics
-        deadline = time.monotonic() + 10 if finishing else None
-        for _ in range(len(pending) if finishing else min(2, len(pending))):
-            # Live replies carry cancellation. Only best-effort final replay
-            # should use a shorter timeout than the configured client.
-            timeout = None
-            if deadline is not None:
-                timeout = min(5.0, deadline - time.monotonic())
-                if timeout <= 0 or self._shutdown.is_set():
-                    break
+        # Live replies carry cancellation. Allow a slow response, but share
+        # the step's socket timeout budget across retries and catch-up.
+        deadline = time.monotonic() + (10 if finishing else 20)
+        for index in range(len(pending) if finishing else min(2, len(pending))):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or (finishing and self._shutdown.is_set()):
+                break
+            # A failed catch-up point stays first in line for the next step.
+            attempts = 1 if finishing or index else 2
+            timeout = min(self.client.timeout_s, 5.0 if finishing else 10.0, remaining / attempts)
             try:
                 reply = self._post(
-                    state, "progress", {"metric": pending[0]},
-                    attempts=1 if finishing else 2, timeout_s=timeout,
+                    state, "progress", {"metric": pending[0]}, attempts=attempts, timeout_s=timeout,
                 )
             except (WorkerAuthError, LeaseLost):
                 raise
@@ -1083,11 +1083,10 @@ class TrainerWorker:
         pending = state.progress
         if pending is None:
             return
-        # A live POST can outlast the entire checkpoint grace period. Keep
-        # its normal network timeout, but let reclaim interrupt the wait.
+        # A stalled POST must not delay checkpointing or releasing a lost lease.
         if timeout is None:
             while not pending.done() and not wait([pending], timeout=0.1).done:
-                if state.reclaim_deadline is not None or state.handed_back:
+                if state.lease_lost or state.reclaim_deadline is not None or state.handed_back:
                     return
         elif not wait([pending], timeout=timeout).done:
             _log(f"progress report still in flight after {timeout:.0f}s; not waiting for it", "warn")
@@ -1570,16 +1569,16 @@ class TrainerWorker:
     def _finish_trackers(self, state: _JobState, trackers: Loggers) -> None:
         if not trackers.active:
             return
-        if not self._shutdown.is_set() and state.progress is None:
-            trackers.finish(state.final_status)
-            return
-
-        # On reclaim, wait only for log(), not the subsequent Grad POST. Both
-        # logging and finalization share at most two seconds of remaining grace.
-        now = time.monotonic()
-        deadline = min(now + 2.0, state.reclaim_deadline or now)
-        if state.progress is not None and not state.tracker_logged.wait(max(0.0, deadline - now)):
-            return
+        # Completed uploads keep the remaining grace. On hand-back or lease
+        # loss give log() and finish() two seconds without waiting on the POST.
+        deadline = state.reclaim_deadline
+        if state.handed_back or state.lease_lost or state.final_status == "abandoned":
+            limit = time.monotonic() + 2.0
+            deadline = limit if deadline is None else min(limit, deadline)
+        if state.progress is not None:
+            # Only reclaim or a lost attempt can interrupt the final settle.
+            if deadline is None or not state.tracker_logged.wait(max(0.0, deadline - time.monotonic())):
+                return
         trackers.finish(state.final_status, deadline=deadline)
 
     def _train(
