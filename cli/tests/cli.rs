@@ -1130,8 +1130,11 @@ fn direct_plan_shows_the_selected_gpu() {
         r#"{"messages":[{"role":"user","content":"hey"},{"role":"assistant","content":"hello"}]}"#,
     )
     .unwrap();
+    // A fake Python supplies the GPU independently of host device nodes.
+    let mut cmd = native_command(&sb, None);
+    cmd.env("GRAD_TRAINER_PYTHON", sb.path("uv"));
     let r = run(
-        native_command(&sb, None),
+        cmd,
         &[
             "train",
             "--direct",
@@ -6445,6 +6448,7 @@ fn checkpoints_update_and_console_url_and_sampled_usage() {
 
 #[test]
 fn doctor_checks_health_models_permissions_and_failures() {
+    use std::fs;
     let sb = Sandbox::new("doctor");
     let srv = MockServer::start(|req: &Recorded| match (req.method.as_str(), req.path()) {
         ("GET", "/health/ready") => {
@@ -6521,6 +6525,34 @@ fn doctor_checks_health_models_permissions_and_failures() {
         "{}",
         srv_check
     );
+
+    let db = sb
+        .dir
+        .join("data/gradiated/local/workspace/workspace.sqlite3");
+    assert!(!db.exists(), "doctor should not create a workspace");
+    fs::create_dir_all(db.parent().unwrap()).unwrap();
+    fs::write(&db, b"not a database").unwrap();
+    let broken = run(sb.grad(None), &["doctor", "--json"]);
+    expect(&broken, 1);
+    let diagnostics = broken.err_json();
+    let local = diagnostics["error"]["details"]["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "local")
+        .unwrap();
+    assert_eq!(local["status"], "fail");
+    assert!(local["detail"]
+        .as_str()
+        .unwrap()
+        .contains("workspace.sqlite3"));
+    assert!(local["hint"].as_str().unwrap().contains("back up"));
+    assert_eq!(fs::read(&db).unwrap(), b"not a database");
+    fs::remove_file(&db).unwrap();
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch("CREATE TABLE sample(id INTEGER)")
+        .unwrap();
 
     // 2. Permissive 0644 config file triggers a warning in both `grad doctor` and `grad config show`.
     #[cfg(unix)]

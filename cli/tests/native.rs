@@ -82,6 +82,8 @@ fn assert_preflight_error(home: &TempDir, args: &[&str], message: &str) {
     fs::set_permissions(&uv, fs::Permissions::from_mode(0o700)).unwrap();
     let output = grad(home)
         .env_remove("GRAD_TRAINER_PYTHON")
+        .env("CUDA_VISIBLE_DEVICES", "-1")
+        .env("HIP_VISIBLE_DEVICES", "")
         .env("PATH", home.path())
         .env("GRAD_SERVER_BIN", "/bin/sh")
         .arg("--json")
@@ -107,10 +109,10 @@ fn assert_preflight_error(home: &TempDir, args: &[&str], message: &str) {
 #[test]
 fn rejects_bad_devices_before_fetching_data_or_installing_a_runtime() {
     let home = tempfile::tempdir().unwrap();
-    let mut invalid = vec!["bogus", "cpu:0", "mps:0", "cuda:-1", "rocm:", "xpu:0"];
-    if cfg!(target_os = "macos") {
-        invalid.extend(["cuda:99", "cuda", "rocm:0", "rocm"]);
-    } else {
+    let mut invalid = vec![
+        "bogus", "cpu:0", "mps:0", "cuda:-1", "rocm:", "xpu:0", "cuda:99", "cuda", "rocm:0", "rocm",
+    ];
+    if !cfg!(target_os = "macos") {
         invalid.push("mps");
     }
     let train = [
@@ -214,6 +216,16 @@ else:
             cli.arg("--qlora");
         }
         let output = cli.output().unwrap();
+        if !output.status.success() && matches!(locks, "gpu" | "gpu,nf4" | "rocm") {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let expected = if locks == "rocm" {
+                "No AMD GPU is visible"
+            } else {
+                "No NVIDIA GPU is visible"
+            };
+            assert!(stderr.contains(expected), "{device}: {stderr}");
+            continue;
+        }
         assert!(
             output.status.success(),
             "{device}: {}",

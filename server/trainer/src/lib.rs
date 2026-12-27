@@ -120,6 +120,21 @@ impl Backend {
         runtime: Runtime,
     ) -> Result<&'static str, &'static str> {
         let apple = os == "macos" && arch == "aarch64";
+        // A runtime can remap ordinals. Only rule out an entire backend here,
+        // before uv downloads several GiB. PyTorch verifies actual devices.
+        let hidden = |key| std::env::var(key).is_ok_and(|v| matches!(v.trim(), "" | "-1"));
+        let present = |file: &str| Path::new(file).try_exists().unwrap_or(true);
+        // WSL exposes one vendor-neutral node. Don't guess the vendor in auto.
+        let dxg = || self != Self::Auto && present("/dev/dxg");
+        let cuda = || {
+            !hidden("CUDA_VISIBLE_DEVICES")
+                && (present("/dev/nvidiactl") || present("/dev/nvidia0") || dxg())
+        };
+        let rocm = || {
+            !hidden("HIP_VISIBLE_DEVICES")
+                && !hidden("ROCR_VISIBLE_DEVICES")
+                && (present("/dev/kfd") || dxg())
+        };
         let lock = match self {
             Self::Cuda | Self::Rocm if os != "linux" => {
                 return Err("Managed CUDA and ROCm training require Linux. Use --device auto or --device cpu.");
@@ -136,17 +151,17 @@ impl Backend {
             Self::Cpu if apple && !matches!(runtime, Runtime::Preview | Runtime::Probe) => "mps",
             Self::Cpu => "cpu",
             Self::Mps => "mps",
+            Self::Cuda if !cuda() => {
+                return Err("No NVIDIA GPU is visible. Check the driver, container GPU access and CUDA_VISIBLE_DEVICES, or use --device cpu.");
+            }
+            Self::Rocm if !rocm() => {
+                return Err("No AMD GPU is visible. Check the driver, container GPU access and HIP_VISIBLE_DEVICES or ROCR_VISIBLE_DEVICES, or use --device cpu.");
+            }
             Self::Cuda => "gpu",
             Self::Rocm => "rocm",
             Self::Auto if apple => "mps",
-            Self::Auto
-                if os == "linux"
-                    && (Path::new("/dev/nvidiactl").exists()
-                        || Path::new("/dev/nvidia0").exists()) =>
-            {
-                "gpu"
-            }
-            Self::Auto if os == "linux" && Path::new("/dev/kfd").exists() => "rocm",
+            Self::Auto if os == "linux" && cuda() => "gpu",
+            Self::Auto if os == "linux" && rocm() => "rocm",
             Self::Auto => "cpu",
         };
         if runtime == Runtime::Mlx && apple && !matches!(self, Self::Mps | Self::Auto) {

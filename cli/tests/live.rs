@@ -1507,6 +1507,7 @@ request = json.load(sys.stdin)
 if request['action'] == 'local_worker':
     assert request['key'].startswith('gradwr_')
     assert os.environ['GRAD_WORKER_KINDS'] == 'train'
+    assert pathlib.Path(os.environ['XDG_DATA_HOME']) == pathlib.Path.home() / 'custom-data'
     assert 'PERSONAL_TOKEN' not in os.environ
     sys.exit(0)
 out = pathlib.Path('.grad/runs') / request['run_id']
@@ -1537,11 +1538,17 @@ print('{}')
     .unwrap();
     fs::set_permissions(&runtime, fs::Permissions::from_mode(0o700)).unwrap();
     let run = |who: &Home, args: &[&str]| {
+        let data = who.dir.join(if who.dir == other.dir {
+            "custom-data"
+        } else {
+            ".local/share"
+        });
         let o = grad(
             who,
             &[&["--json"][..], args].concat(),
             &[
                 ("GRAD_TRAINER_PYTHON", runtime.to_str().unwrap()),
+                ("XDG_DATA_HOME", data.to_str().unwrap()),
                 ("PERSONAL_TOKEN", "must-stay-with-cli"),
             ],
         );

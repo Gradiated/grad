@@ -335,6 +335,60 @@ class WorkerProtocolTests(unittest.TestCase):
         self.assertEqual(failed["status"], "failed")
         self.assertIn("sha256", failed["error"])
 
+    def test_progress_recovers_mid_run_outage_and_lost_final_response(self) -> None:
+        # The worker makes two transport attempts per step. Lose 17 reports
+        # and both responses for the last step, as on a flapping tunnel.
+        accepted = []
+
+        def record(_: int) -> dict[str, Any]:
+            accepted.append(srv.bodies("progress")[-1]["metric"])
+            return {}
+
+        srv = self.server(
+            jobs=[train_job()],
+            fail_next={"progress": [None] * 2 + [503, 429] * 17 + [None] * 38 + [0, 0]},
+            progress_reply=record,
+        )
+        with mock.patch.object(worker_module.Loggers, "log") as log:
+            result = self.worker(srv, StubRunner(steps=41, checkpoint_at=None)).run_once()
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(log.call_count, 41)
+        self.assertEqual([m["step"] for m in accepted], list(range(1, 42)))
+        self.assertEqual(accepted, [call.args[0] for call in log.call_args_list])
+
+    def test_progress_rejection_does_not_block_later_steps(self) -> None:
+        srv = self.server(jobs=[train_job()], fail_next={"progress": [503, 503, 400]})
+        result = self.worker(srv, StubRunner(checkpoint_at=None)).run_once()
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual([p["metric"]["step"] for p in srv.bodies("progress")], [1, 1, 1, 2, 3])
+
+    def test_progress_buffer_is_bounded_and_scoped_to_the_attempt(self) -> None:
+        srv = self.server(jobs=[train_job(), train_job(job_id="run_2")])
+        worker = self.worker(srv, StubRunner(steps=70, checkpoint_at=None))
+        post = worker._post
+        reported = []
+
+        def unreachable(state, action, payload, **kwargs):
+            if action != "progress":
+                return post(state, action, payload, **kwargs)
+            if state.job_id == "run_1":
+                raise worker_module.ServerUnreachable("offline")
+            reported.append(payload["metric"]["step"])
+            return {}
+
+        with mock.patch.object(worker, "_post", side_effect=unreachable), contextlib.redirect_stdout(io.StringIO()) as log:
+            self.assertEqual(worker.run_once()["status"], "completed")
+            self.assertEqual(worker.run_once()["status"], "completed")
+        self.assertIn("64 undelivered progress reports", log.getvalue())
+        self.assertEqual(reported, list(range(1, 71)))
+
+    def test_lost_lease_during_replay_stops_the_attempt(self) -> None:
+        srv = self.server(jobs=[train_job()], fail_next={"progress": [503, 503, 409]})
+        worker = self.worker(srv, StubRunner(steps=10, checkpoint_at=None))
+        self.assertEqual(worker.run_once()["status"], "lease_lost")
+        self.assertEqual([p["metric"]["step"] for p in srv.bodies("progress")], [1, 1, 1])
+        self.assertFalse(srv.bodies("complete"))
+
     def test_cancel_from_progress_completes_cancelled_without_upload(self) -> None:
         # Short steps report in the background: the second step's answer (stop) lands
         # while the third trains. Long steps wait for it and stop right after the second.

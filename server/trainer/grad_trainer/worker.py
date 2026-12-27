@@ -34,6 +34,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeout
 from dataclasses import dataclass, field
@@ -477,6 +478,8 @@ class _JobState:
     setup_progress: "_SetupProgress | None" = None
     # The step report in flight (sent while the next step trains).
     progress: Future[dict[str, Any]] | None = None
+    # Per attempt, owned by the single reporting thread until completion.
+    pending_metrics: deque[dict[str, Any]] = field(default_factory=lambda: deque(maxlen=64))
     # Compute reclaimed: save by this monotonic deadline, then hand the job back.
     reclaim_deadline: float | None = None
     emergency: bool = False
@@ -1001,12 +1004,46 @@ class TrainerWorker:
 
         def send() -> dict[str, Any]:
             trackers.log(point)
-            return self._post(state, "progress", {"metric": point}, attempts=2)
+            pending = state.pending_metrics
+            if len(pending) == pending.maxlen:
+                _log(f"progress buffer full; dropping step {pending[0].get('step')}", "warn")
+            pending.append(point)
+            return self._flush_progress(state)
 
         state.progress = self._reports.submit(send)
         if state.step_seconds is None or state.step_seconds >= self.background_report_max_step_s:
             self._settle_progress(state)
         return state.stop.is_set()
+
+    def _flush_progress(self, state: _JobState, *, finishing: bool = False) -> dict[str, Any]:
+        # The server deduplicates by attempt and step, including lost responses.
+        # Catch up one extra point per step in order. After the upload, give
+        # the remaining tail ten seconds so metrics cannot strand a model.
+        pending = state.pending_metrics
+        deadline = time.monotonic() + 10 if finishing else None
+        for _ in range(len(pending) if finishing else min(2, len(pending))):
+            timeout = 5.0 if deadline is None else min(5.0, deadline - time.monotonic())
+            if timeout <= 0 or (finishing and self._shutdown.is_set()):
+                break
+            try:
+                reply = self._post(
+                    state, "progress", {"metric": pending[0]},
+                    attempts=1 if finishing else 2, timeout_s=timeout,
+                )
+            except (WorkerAuthError, LeaseLost):
+                raise
+            except Exception as exc:
+                if _transient(exc):
+                    _log(f"progress delayed; {len(pending)} steps buffered: {exc}", "warn")
+                    break
+                # A malformed point must not poison later steps or completion.
+                _log(f"progress rejected for step {pending[0].get('step')}: {exc}", "warn")
+                pending.popleft()
+                continue
+            pending.popleft()
+            if isinstance(reply, dict) and reply.get("should_stop"):
+                return reply
+        return {}
 
     def _settle_progress(self, state: _JobState, *, quiet: bool = False, timeout: float | None = None) -> None:
         """Waits for the step report in flight (at most ``timeout`` seconds) and applies its
@@ -1405,6 +1442,10 @@ class TrainerWorker:
         if setup_progress is not None:
             setup_progress.stop()
         self.telemetry.set_phase("completing")
+        if state.pending_metrics and not state.stop.is_set():
+            self._flush_progress(state, finishing=True)
+            if state.pending_metrics:
+                _log(f"finishing without {len(state.pending_metrics)} undelivered progress reports", "warn")
         return self._until_answered(
             "/complete",
             lambda: self._post(state, "complete", payload, attempts=self.complete_attempts),

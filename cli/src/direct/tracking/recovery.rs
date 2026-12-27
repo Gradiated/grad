@@ -69,14 +69,22 @@ pub(super) async fn resume(
     if source == &old && job.report.dataset_sha256.is_empty() {
         // A path alone cannot identify a remounted volume. Only explicit
         // sync may read potentially large archives to recover that identity.
-        if !transfers || !job.directory.join("records.sha256").try_exists()? {
+        if !transfers {
             return Ok(None);
         }
+        let records = job.directory.join("records.sha256");
         let receipt = dir.join("bundle.sha256");
         let bundle = job.directory.join("artifact.grad.tar.gz");
         if receipt.try_exists()? {
             if !bundle.try_exists()? {
                 return Ok(None);
+            }
+            if !records.try_exists()? {
+                let mut error = job.unavailable();
+                error
+                    .message
+                    .push_str(". The dataset fingerprint (records.sha256) is missing.");
+                return Err(error);
             }
             if !bundle.symlink_metadata()?.is_file()
                 || grad_sdk::sha256_file(&bundle)? != fs::read_to_string(receipt)?
@@ -84,6 +92,9 @@ pub(super) async fn resume(
                 return Err(job.unavailable());
             }
         } else {
+            if !records.try_exists()? {
+                return Ok(None);
+            }
             let snapshot = if !bundle.try_exists()? && job.report.status == Status::Running {
                 checkpoints::snapshot(dir)?
             } else {

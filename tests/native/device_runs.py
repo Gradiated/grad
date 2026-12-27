@@ -113,6 +113,12 @@ def exercise(home, args):
             return
         if args.registered:
             name = "lab-gpu"
+            # Reject a hidden GPU before registering a machine or installing
+            # any runtime. The CPU worker below can then use the same name.
+            base["CUDA_VISIBLE_DEVICES"] = "-1"
+            cli("worker", "start", "--name", name, "--device", "cuda", "--detach",
+                user="observer", expect_error="Cannot use training device")
+            assert not cli("worker", "list")["data"]
             train = (*train[:2], name, *train[3:])
             plan = cli(*train, "--plan")
             assert plan["estimated_cost_usd"] == 0 and not plan["input"]["uploaded"]
@@ -120,6 +126,17 @@ def exercise(home, args):
             # A local inference session may occupy the GPU at startup. The
             # worker must still acknowledge readiness without a remote claim.
             import fcntl
+
+            def wait_for_exit(worker_lock):
+                with worker_lock.open("ab") as lease:
+                    for _ in range(150):
+                        try:
+                            fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            return
+                        except BlockingIOError:
+                            time.sleep(.1)
+                raise RuntimeError("Worker still running after shutdown")
+
             lock = home / "observer/data/gradiated/local/inference-v2/performance.lock"
             lock.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             # A foreground worker must release its registration even when
@@ -137,15 +154,7 @@ def exercise(home, args):
                 foreground.kill()
                 foreground.wait(timeout=10)
                 worker_lock, = (lock.parent.parent / "workers").glob("*/jobs/worker.lock")
-                with worker_lock.open("ab") as lease:
-                    for _ in range(100):
-                        try:
-                            fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                            break
-                        except BlockingIOError:
-                            time.sleep(.1)
-                    else:
-                        raise RuntimeError("Orphaned foreground worker")
+                wait_for_exit(worker_lock)
             finally:
                 if foreground.poll() is None:
                     foreground.kill()
@@ -176,6 +185,8 @@ def exercise(home, args):
                 assert state["compute"] == name and state["cost_usd"] == 0
                 assert state["status"] == "completed" and state["artifact_id"], state["status"]
                 assert drained
+                metrics = cli("runs", "metrics", submitted["id"])["data"]
+                assert [p["step"] for p in metrics] == list(range(1, state["current_step"] + 1))
                 assert not cli("worker", "list")["data"][0].get("active_run_id")
                 for _ in range(100):
                     if "Drained private machine." in Path(started["log"]).read_text():
@@ -191,6 +202,9 @@ def exercise(home, args):
             finally:
                 cli("worker", "revoke", name)
                 assert not cli("worker", "list")["data"]
+                # Keep the API up until the detached process observes revocation.
+                for path in (lock.parent.parent / "workers").glob("*/jobs/worker.lock"):
+                    wait_for_exit(path)
             return
         plan = cli(*train, "--plan")
         assert plan["sharing"]["dataset"] is False and plan["sharing"]["model"] is True
@@ -271,6 +285,14 @@ def exercise(home, args):
             parked = journal.rename(journal.with_name("unstarted.json"))
             receipt = parked.parent / "bundle.sha256"
             digest = receipt.read_text()
+            # A saved adapter proves the run started. Explicit sync should
+            # identify missing inputs and keep the receipt for a later retry.
+            fingerprint = original / "records.sha256"
+            removed = fingerprint.rename(home / "missing-fingerprint")
+            cli("runs", "list")
+            cli("runs", "sync", expect_error="records.sha256")
+            assert parked.exists() and receipt.read_text() == digest
+            removed.rename(fingerprint)
             receipt.unlink()
             assert cli("runs", "sync")["delivered"] == 0 and parked.exists()
             if offline:
