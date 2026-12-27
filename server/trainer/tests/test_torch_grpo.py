@@ -304,7 +304,7 @@ class GRPOUnitTests(unittest.TestCase):
 
     def test_special_reasoning_tokens_and_explicit_references(self) -> None:
         class Tokenizer:
-            vocab = ["<think>", "</think>", "x", "4", "<eos>", "Label .", "Use </think> to close.", " x", " 4", "<think>x</think>", "Answer: C"]
+            vocab = ["<think>", "</think>", "x", "4", "<eos>", "Label .", "Use </think> to close.", " x", " 4", "<think>x</think>", "Answer: C", "\x1c4"]
 
             def encode(self, text, **kwargs):
                 return [self.vocab.index(text)]
@@ -363,6 +363,15 @@ class GRPOUnitTests(unittest.TestCase):
                 for value in (expected, wrong):
                     rollout = {"tokens": [], "text": "Answer: B</think>" + value}
                     self.assertEqual(task._reward(trace, rollout), float(value == expected))
+        # Tokenized and literal reasoning boundaries must use the same whitespace policy.
+        self.assertEqual(answer_reference("<think>x</think>\x1c4"), "4")
+        for validator in ("json", "json_fenced", "regex"):
+            params = {"validator": validator}
+            if validator == "regex":
+                params["validator_pattern"] = "^4$"
+            task.settings, task.score_fn = resolve_grpo_settings(params)
+            for rollout in ({"tokens": [0, 2, 1, 11], "text": "x\x1c4"}, {"tokens": [], "text": "<think>x</think>\x1c4"}):
+                self.assertEqual(task._reward({"reference": None, "in_reasoning": False}, rollout), float(validator == "regex"))
         for validator in ("json", "regex", "non_empty"):
             params = {"validator": validator}
             if validator == "regex":

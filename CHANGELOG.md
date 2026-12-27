@@ -7,7 +7,7 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
-- If you score JSON locally in Python or train with GRPO, the existing `json` validator now rejects non-finite numbers, unpaired surrogates, non-JSON whitespace and nesting beyond 127 levels, as server evals do.
+- Python and GRPO `json` scores now reject non-finite numbers, unpaired surrogates, non-JSON whitespace and nesting beyond 127 levels. GRPO ignores leading `<think>` blocks. Use `json_fenced` for Markdown blocks and put the closing fence on its own line.
 
 ## [0.10.1] - 2026-12-25
 

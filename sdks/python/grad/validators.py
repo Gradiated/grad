@@ -1620,24 +1620,35 @@ def _json_members(pairs: list[tuple[str, Any]]) -> list[Any]:
     return [item for pair in pairs for item in pair]
 
 
+def _check_json_number(token: str) -> None:
+    # Validate the range without retaining a float per element of a large numeric array.
+    if not math.isfinite(float(token)):
+        raise ValueError("JSON number out of range")
+
+
 def _parses_as_json(text: str) -> bool:
     """Check serde_json's depth, finite number and Unicode constraints."""
     try:
-        parsed = json.loads(text, object_pairs_hook=_json_members, parse_int=float)
+        parsed = json.loads(
+            text, object_pairs_hook=_json_members, parse_int=_check_json_number,
+            parse_float=_check_json_number, parse_constant=_check_json_number,
+        )
     except (ValueError, RecursionError):
         return False
 
-    stack = [(parsed, 0)]
+    # One iterator per container, including a synthetic root for scalar inputs.
+    stack = [iter((parsed,))]
     while stack:
-        node, depth = stack.pop()
-        if isinstance(node, list):
-            if depth >= _MAX_JSON_DEPTH:
+        for node in stack[-1]:
+            if isinstance(node, list):
+                if len(stack) > _MAX_JSON_DEPTH:
+                    return False
+                stack.append(iter(node))
+                break
+            if isinstance(node, str) and re.search(r"[\ud800-\udfff]", node):
                 return False
-            stack.extend((child, depth + 1) for child in node)
-        elif isinstance(node, float) and not math.isfinite(node):
-            return False
-        elif isinstance(node, str) and re.search(r"[\ud800-\udfff]", node):
-            return False
+        else:
+            stack.pop()
     return True
 
 
@@ -1672,7 +1683,7 @@ def _json_fenced_valid(text: str) -> bool:
 
 
 class JSONFenced(Validator):
-    """1.0 when the output is JSON, bare or in a single ```json fenced block with nothing around it."""
+    """1.0 for bare JSON or a single JSON block with a closing fence on its own line."""
 
     validator = "json_fenced"
     default_name = "valid_json_fenced"

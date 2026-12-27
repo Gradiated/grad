@@ -28,7 +28,7 @@ from ..runner_types import BaseArtifact
 from ..telemetry import setup_step
 from ..templates import decode_raw
 from ..trainer import EvalResult
-from ..validators import ANSWER_VALIDATORS, PROMPT_ONLY_VALIDATORS, answer_reference, answer_text, build_validator
+from ..validators import ANSWER_VALIDATORS, JSON_WHITESPACE, PROMPT_ONLY_VALIDATORS, answer_reference, answer_text, build_validator
 from .base import RecipeRunner
 from .data import own_messages, prompt_messages, record_id, split_answer
 
@@ -335,9 +335,10 @@ class GRPOTask(TorchTask):
 
     def _answer(self, sample: dict[str, Any], opened: bool) -> str | None:
         """Locate hidden boundaries by token ID, then decode the answer in one pass."""
+        whitespace = JSON_WHITESPACE if self.settings.validator in ("json", "json_fenced") else None
         tokens = sample["tokens"]
         if not self._tags or self._tags.keys().isdisjoint(tokens):
-            return answer_text(sample["text"], in_reasoning=opened)
+            return answer_text(sample["text"], in_reasoning=opened, whitespace=whitespace)
 
         decode = self.tokenizer.decode
         start = 0
@@ -346,8 +347,8 @@ class GRPOTask(TorchTask):
             if tag is None:
                 continue
             if not opened:
-                prefix = decode(tokens[start:i], skip_special_tokens=True).lstrip()
-                if tag == "<think>" and answer_text(prefix) == "":
+                prefix = decode(tokens[start:i], skip_special_tokens=True).lstrip(whitespace)
+                if tag == "<think>" and answer_text(prefix, whitespace=whitespace) == "":
                     opened = True
                 elif tag == "</think>" and "<think>" not in self._tags.values() and prefix.startswith("<think>"):
                     opened = True  # only the closing tag is special
@@ -359,7 +360,7 @@ class GRPOTask(TorchTask):
         if opened and "</think>" in self._tags.values():
             return None
         text = decode(tokens[start:], skip_special_tokens=True) if start else sample["text"]
-        return answer_text(text.lstrip() if start else text, in_reasoning=opened)
+        return answer_text(text.lstrip(whitespace) if start else text, in_reasoning=opened, whitespace=whitespace)
 
     def _trace_text(self, tokens: list[int]) -> str:
         """Decode a literal trace in one pass so spaces after special tags survive.
