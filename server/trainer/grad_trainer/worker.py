@@ -35,10 +35,11 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections import deque
-from concurrent.futures import Future, ThreadPoolExecutor, wait
+from concurrent.futures import Future, wait
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
+from queue import SimpleQueue
 from typing import Any, BinaryIO, Callable, Mapping, Sequence, TypeVar
 
 import duckdb
@@ -477,6 +478,7 @@ class _JobState:
     setup_progress: "_SetupProgress | None" = None
     # The step report in flight (sent while the next step trains).
     progress: Future[dict[str, Any]] | None = None
+    reports: SimpleQueue[tuple[dict[str, Any], Future[dict[str, Any]]] | None] = field(default_factory=SimpleQueue)
     # Per attempt, owned by the single reporting thread until completion.
     pending_metrics: deque[dict[str, Any]] = field(default_factory=lambda: deque(maxlen=64))
     # Compute reclaimed: save by this monotonic deadline, then hand the job back.
@@ -679,8 +681,6 @@ class TrainerWorker:
         self._current: _JobState | None = None
         # Reentrant: the SIGTERM handler takes it on the training thread, which may hold it.
         self._lock = threading.RLock()
-        # Step reports (trackers, then /progress) run here, one at a time and in order.
-        self._reports = ThreadPoolExecutor(max_workers=1, thread_name_prefix="grad-progress")
         # Steps shorter than this report in the background (see _report_step).
         self.background_report_max_step_s = 10.0
         self.give_up_s = UNANSWERED_GIVE_UP_S
@@ -990,7 +990,7 @@ class TrainerWorker:
         _log(summary, **{f"{k}_s": round(v, 2) for k, v in setup.items()}, total_s=round(total, 2))
         self._note(state, "log", summary)
 
-    def _report_step(self, state: _JobState, trackers: Loggers, metric: dict[str, Any]) -> bool:
+    def _report_step(self, state: _JobState, metric: dict[str, Any]) -> bool:
         """Reports a step: the trackers, then the /progress POST (a round trip to grad-server,
         100-250 ms from a GPU host on another continent). Short steps (under
         ``background_report_max_step_s``) don't wait for it: it runs while the next step
@@ -1008,23 +1008,31 @@ class TrainerWorker:
             # work behind it. The hand-back carries this step's token count.
             return True
 
-        def send() -> dict[str, Any]:
-            trackers.log(point)
-            pending = state.pending_metrics
-            if len(pending) == pending.maxlen:
-                # The connection may have recovered just as the buffer filled.
-                reply = self._flush_progress(state)
-                if len(pending) == pending.maxlen:
-                    _log(f"progress buffer full; dropping step {pending[0].get('step')}", "warn")
-                pending.append(point)
-                return reply
-            pending.append(point)
-            return self._flush_progress(state)
-
-        state.progress = self._reports.submit(send)
+        state.progress = Future()
+        state.reports.put((point, state.progress))
         if state.step_seconds is None or state.step_seconds >= self.background_report_max_step_s:
             self._settle_progress(state)
         return state.stop.is_set()
+
+    def _report_loop(self, state: _JobState, trackers: Loggers) -> None:
+        pending = state.pending_metrics
+        while (report := state.reports.get()) is not None:
+            point, result = report
+            try:
+                trackers.log(point)
+                if len(pending) == pending.maxlen:
+                    # The connection may have recovered just as the buffer filled.
+                    reply = self._flush_progress(state)
+                    if len(pending) == pending.maxlen:
+                        _log(f"progress buffer full; dropping step {pending[0].get('step')}", "warn")
+                    pending.append(point)
+                else:
+                    pending.append(point)
+                    reply = self._flush_progress(state)
+            except BaseException as exc:
+                result.set_exception(exc)
+            else:
+                result.set_result(reply)
 
     def _flush_progress(self, state: _JobState, *, finishing: bool = False) -> dict[str, Any]:
         # The server deduplicates by attempt and step, including lost responses.
@@ -1542,9 +1550,13 @@ class TrainerWorker:
             {"id": run.get("id"), "name": run.get("name"), "config": run.get("resolved_config") or {}},
             lambda message: self._tracker_warning(state, run, message),
         )
+        # Python joins executor threads at exit. A per-attempt daemon can leave a
+        # stalled POST behind after the checkpoint and hand-back are acknowledged.
+        threading.Thread(target=self._report_loop, args=(state, trackers), name="grad-progress", daemon=True).start()
         try:
-            return self._train(job, run, state, job_dir, records, resume, base, runner, trackers)
+            return self._train(job, run, state, job_dir, records, resume, base, runner)
         finally:
+            state.reports.put(None)
             self._settle_progress(state, quiet=True)
             # Even on reclaim, never finish a tracker concurrently with log().
             pending = state.progress
@@ -1563,7 +1575,6 @@ class TrainerWorker:
         resume: ResumeState | None,
         base: BaseArtifact | None,
         runner: RecipeRunner,
-        trackers: Loggers,
     ) -> dict[str, Any]:
         def on_step(metric: dict[str, Any]) -> bool | str:
             now = time.monotonic()
@@ -1579,7 +1590,7 @@ class TrainerWorker:
                 raise LeaseLost()
             if stop and state.reclaim_deadline is None:
                 return True
-            stop = self._report_step(state, trackers, metric)
+            stop = self._report_step(state, metric)
             # A heartbeat can revoke the lease during the progress POST.
             # Returning a normal stop would let the recipe evaluate and export.
             if state.handed_back or state.lease_lost:

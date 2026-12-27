@@ -9,6 +9,8 @@ import io
 import json
 import os
 import signal
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -582,34 +584,80 @@ class WorkerProtocolTests(unittest.TestCase):
         self.assertNotIn("spot", json.dumps(events).lower())
         self.assertNotIn("preempt", json.dumps(events).lower())
 
-    def test_reclaim_saves_and_hands_back_before_a_stalled_progress_reply(self) -> None:
-        # Step one waits inline. Step two reports while step three trains.
-        for blocked, saved in ((1, 1), (2, 3)):
-            with self.subTest(blocked=blocked):
-                release = threading.Event()
+    def test_sigterm_exits_before_a_stalled_progress_reply(self) -> None:
+        release = threading.Event()
+        srv = self.server(jobs=[train_job()], gates={"progress": release}, fail_next={"progress": [0]})
+        # Only a subprocess exercises Python's interpreter shutdown hooks.
+        script = """
+import sys
+sys.path.insert(0, "tests")
+from fixtures.stub_runners import StubRunner
+from grad_trainer.worker import TrainerWorker
 
-                def progress(n):
-                    if n == blocked:
-                        release.wait(10)
-                    return {}
+worker = TrainerWorker(server_url=sys.argv[1], workdir=sys.argv[2], api_key=sys.argv[3],
+                       recipe_runner_factory=lambda _: StubRunner(checkpoint_at=None),
+                       reclaim_grace_s=5, gpu=False)
+sys.exit(worker.serve_forever())
+"""
+        with subprocess.Popen(
+            [sys.executable, "-c", script, srv.base_url, self.tmp.name, KEY],
+            cwd=Path(__file__).resolve().parents[1],
+        ) as process:
+            try:
+                deadline = time.monotonic() + 20
+                while not srv.calls("progress"):
+                    self.assertIsNone(process.poll(), "worker exited before step one")
+                    self.assertLess(time.monotonic(), deadline, "worker never sent step one")
+                    time.sleep(0.01)
+                process.terminate()
+                self.assertEqual(process.wait(timeout=5), 0)
+                self.assert_reclaimed(srv, 1)
+            finally:
+                release.set()
+                if process.poll() is None:
+                    process.kill()
 
-                srv = self.server(jobs=[train_job()], progress_reply=progress)
-                worker = self.worker(srv, StubRunner(steps=20, checkpoint_at=None, step_sleep=0.01))
-                thread, out = self._run_until_progress(worker, srv, blocked)
-                try:
-                    worker.request_shutdown(grace_s=2)
-                    thread.join(3)
-                    self.assertFalse(thread.is_alive())
-                    self.assertEqual(out["result"]["status"], "abandoned")
-                    checkpoint, = srv.bodies("checkpoints")
-                    self.assertEqual(checkpoint["step"], saved)
-                    self.assertEqual(checkpoint_reason(checkpoint["metadata"]), "emergency")
-                    complete, = srv.bodies("complete")
-                    self.assertEqual(complete["tokens_processed"], 100 * saved)
-                    self.assertEqual(complete["reason"], "compute_reclaimed")
-                finally:
-                    release.set()
-                    thread.join(5)
+    def test_reclaim_during_step_three_does_not_wait_for_step_two(self) -> None:
+        release, third_step = threading.Event(), threading.Event()
+
+        def progress(n):
+            if n == 2:
+                release.wait(15)
+            return {}
+
+        srv = self.server(jobs=[train_job()], progress_reply=progress)
+        runner = StubRunner(steps=20, checkpoint_at=None)
+        run = runner.run
+
+        def observe(*args, callbacks, **kwargs):
+            def on_step(metric):
+                if metric["step"] == 3:
+                    third_step.set()
+                return callbacks.on_step(metric)
+
+            return run(*args, callbacks=replace(callbacks, on_step=on_step), **kwargs)
+
+        runner.run = observe
+        worker = self.worker(srv, runner)
+        thread, out = self._run_until_progress(worker, srv, 2)
+        try:
+            self.assertTrue(third_step.wait(5))
+            worker.request_shutdown(grace_s=2)
+            thread.join(3)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(out["result"]["status"], "abandoned")
+            self.assert_reclaimed(srv, 3)
+        finally:
+            release.set()
+            thread.join(5)
+
+    def assert_reclaimed(self, srv: FakeProtocolServer, saved: int) -> None:
+        checkpoint, = srv.bodies("checkpoints")
+        self.assertEqual(checkpoint["step"], saved)
+        self.assertEqual(checkpoint_reason(checkpoint["metadata"]), "emergency")
+        complete, = srv.bodies("complete")
+        self.assertEqual(complete["tokens_processed"], 100 * saved)
+        self.assertEqual(complete["reason"], "compute_reclaimed")
 
     def test_a_periodic_checkpoint_handed_over_after_a_reclaim_stays_periodic(self) -> None:
         # With and without the runner saying which save is which.
