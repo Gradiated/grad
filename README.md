@@ -327,11 +327,42 @@ A fresh install runs locally. The first local call downloads a pinned llama.cpp 
 
 `grad target` shows where inference runs. Signing in with `grad login` selects Cloud only when the login grants inference access and no target is saved. Training-only logins leave the target unchanged. A saved local target survives login and logout. A Cloud API key also selects Cloud when no target is saved. Cloud requests send the prompt to Gradiated and can incur charges. Use `grad target local` or `grad target cloud` to switch persistently, or pass `--local` or `--cloud` to override once. These settings apply to inference. Unflagged `grad models list` and `grad models get` query the training server. Use `--local` or `--cloud` for the inference catalog, or `grad capabilities` for the active inference target.
 
+### Train on a private machine
+
+On a Linux or macOS training machine, sign in and start a worker.
+
+```sh
+grad login --device
+grad worker start --name lab-gpu --detach
+```
+
+From another machine signed into the same account and workspace, submit text LoRA training. The name binds to a specific registration. If the machine goes offline the run waits for it. Grad never moves it to paid compute. Your hosting provider may charge for the machine.
+
+```sh
+grad compute list
+grad train --compute lab-gpu --name support --recipe sft --model qwen/qwen3.5-0.8b --dataset ./support.jsonl --wait
+grad worker list
+```
+
+Choosing a registered machine authorizes saving the input file to the workspace. Check the destination and file size with `--plan`. A worker needs outbound HTTPS access to the API, signed storage URLs, and the sources of any uncached dependencies and base weights. No inbound port or connection between the two machines is required. Loopback HTTP is supported for development. The worker polls with a separate revocable training credential. Run it under a dedicated OS account on a machine you trust with the training data.
+
+With `--detach`, the CLI waits for the worker to authenticate. Interrupting the wait leaves the worker running. Omit `--detach` to tie the worker to the foreground command.
+
+A private worker reserves this user's local runtime before claiming work. A conflicting Grad training, calibration or inference session keeps the assignment queued. Other users, containers and applications can still use the same GPU. Dedicate the GPU to your worker where possible.
+
+Run `grad worker drain lab-gpu` on the worker machine to stop after the current job. Restart with the original start command. Run `grad worker revoke lab-gpu` from either machine to invalidate its credential and cancel unfinished jobs. Revocation cannot erase downloaded data on that machine. Signing out of the submitting CLI leaves the worker registered.
+
+The worker accepts catalog SFT without external integrations or a managed spending cap. The workspace validates the uploaded adapter before attaching its version to the run. Use the resulting version with `grad chat` or `grad serve`. Serving always runs on the machine invoking it.
+
 ### Choose compute for one command
 
 Use `--compute local` or `--compute cloud` with `grad train`, `grad runs create`, `grad chat`, `grad infer` or `grad launch`. The shorter `--local` and `--cloud` flags still work. Choose one selector. `--device` chooses hardware on this machine. A standalone installation can train directly from a file. Named datasets use the workspace queue.
 
 After a verified `grad login` to a server supporting device reports, new local text SFT runs share settings, an input fingerprint, status and numeric metrics with that workspace. With artifact write access, Grad also saves the completed LoRA for workspace members. The training file stays here. Check `grad train --compute local --plan --json` for the destination in `data.sharing`. Existing profiles need a fresh login to activate sharing. Old runs stay on disk.
+
+To add a completed standalone text SFT adapter to a workspace, run `grad runs import .grad/runs/RUN_ID` in the training directory. This previews the workspace, settings and model size. Repeat with `--yes` to send the model, settings, input fingerprint and numeric metrics. Training examples and old optimizer checkpoints stay on this machine. A retry uses the same workspace run ID. Use `grad runs sync` for interrupted uploads from signed-in training.
+
+After signing in, `grad models list` includes saved workspace versions alongside the base catalog. A cached version is available on this machine. Use `grad models get NAME@VERSION` to inspect it or `grad models list --local` for this machine's library.
 
 Use `grad runs watch RUN_ID` on a second machine signed into the same workspace. The owner can request cancellation with `grad runs cancel RUN_ID`. If disconnected, training continues locally and cancellation stays pending. Grad retries progress on reconnect during training or when you run `grad runs list` on the training machine. Run `grad runs sync` on the training machine to wait for pending transfers. Keep the original `.grad/runs` folder until delivery completes. The workspace validates the uploaded model before assigning its version. Check `grad runs get RUN_ID` for the resulting `artifact_id`. Signing into a different workspace never redirects a pending report.
 
@@ -450,7 +481,7 @@ For direct SFT, `--plan` also shows estimated memory, sequence length, truncatio
 
 Once the PyTorch runtime and original model weights are installed, run `grad optimize qwen/qwen3.5-0.8b --training` on an idle machine. It uses synthetic text, a zero learning rate and no network. The selected token budget applies to matching short local SFT workloads (batch up to four and estimated length up to 256). Explicit overrides take priority. Successful runs also inform duration estimates for similar batches and lengths. The local measurements database stores hashed settings and numbers only. Read `data.local_plan` and `data.local_data` with `--json`.
 
-For SFT on a supported CUDA GPU, add `--qlora` to train a LoRA adapter on a frozen 4-bit NF4 base. This requires the CUDA dependencies and a compatible model. For Cloud, use `grad train --cloud` with a registered dataset and a Cloud login. Cloud assigns hardware automatically and estimates duration and cost. Switching targets does not upload a local file. Import it explicitly into the destination workspace first.
+For SFT on a supported CUDA GPU, add `--qlora` to train a LoRA adapter on a frozen 4-bit NF4 base. This requires the CUDA dependencies and a compatible model. For Cloud, use `grad train --cloud` with a registered dataset and a Cloud login. Cloud assigns hardware automatically and estimates duration and cost. Explicit remote SFT submissions can stage a local file in the selected workspace. Use `--plan` to preview the transfer.
 
 Try a full training and export cycle with a tiny randomly initialized test model. Its outputs only check the pipeline.
 
@@ -462,6 +493,8 @@ grad datasets preview demo.jsonl --model test/tiny-qwen3 --limit 1
 grad train --local --dataset demo.jsonl --recipe sft --name demo --model test/tiny-qwen3 --plan
 grad train --local --dataset demo.jsonl --recipe sft --name demo --model test/tiny-qwen3 --export peft_dir
 ```
+
+Signed-in local text SFT also saves recovery checkpoints when your account has artifact upload access. If you signed in before checkpoint backup was added, run `grad login` once to refresh permissions. While offline, Grad keeps up to three pending recovery steps per run. Leave space for those snapshots and the next save. Use `grad runs sync` to finish transfers. If a previously uploaded step has expired, Grad skips that step and prints the directory containing the retained local recovery files. On another machine signed into the same account, run `grad runs checkpoints RUN_ID`, then `grad checkpoints restore CHECKPOINT_ID --output ./resume`. Repeat the original local training command with `--resume ./resume`, the same input records, settings and engine. This starts a new run. Only the original account can restore the optimizer state. Other members can use the validated final model.
 
 Pass a JSONL file of Grad records or `hf://owner/dataset@revision` for the default configuration's train split. Records must fit in memory. Server-side labeling, checkpoint eval jobs and Cloud budgets require a queued run. The plan reports Cloud estimates for comparison. Direct training incurs no Grad charges.
 

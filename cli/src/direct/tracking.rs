@@ -1,10 +1,13 @@
 //! A delivery cursor over the direct trainer's existing append-only journal.
 //! The trainer never handles workspace credentials or waits on HTTP.
+mod checkpoints;
+mod import;
 use super::{invoke, json, CliError, CliResult, Ctx, Runtime, Value};
 use grad_sdk::{
     config::{self, ConfigFile, Profile, Source},
     Client, DeviceMetric, DeviceRunReport, DeviceRunReportStatus as Status, WhoamiResponse,
 };
+pub(crate) use import::historical;
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File},
@@ -14,13 +17,15 @@ use std::{
 };
 
 const OWNER: &str = "device_reporting";
-#[derive(Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
 struct Owner {
     server: String,
     workspace: String,
     identity: String,
     #[serde(default)]
     models: bool,
+    #[serde(default)]
+    checkpoints: bool,
 }
 
 impl Owner {
@@ -56,13 +61,22 @@ pub(crate) fn bind_login(ctx: &Ctx, profile: &mut Profile, who: Option<WhoamiRes
         workspace: who.workspace_id,
         identity,
         models: who.device_model_upload == Some(true),
+        checkpoints: who.device_checkpoint_upload == Some(true),
     };
     ctx.out.note(format!("New local text SFT runs share settings, input fingerprints and metrics with workspace {}. Training examples stay on this device.",owner.workspace));
     if owner.models {
         ctx.out
             .note("Completed LoRA models are uploaded for workspace members automatically.");
     }
+    if owner.checkpoints {
+        ctx.out
+            .note("Recovery checkpoints are backed up for this account.");
+    }
     profile.extra.insert(OWNER.into(), json!(owner));
+}
+
+pub(crate) fn workspace(client: &Client) -> Option<String> {
+    owner(client).map(|o| o.workspace)
 }
 
 fn owner(client: &Client) -> Option<Owner> {
@@ -92,32 +106,13 @@ struct Delivery {
     bundle_sha: Option<String>,
     #[serde(default)]
     validation: Option<String>,
+    #[serde(default)]
+    backed_up_step: Option<i64>,
 }
 
 fn outbox() -> CliResult<PathBuf> {
     Ok(crate::local::data_dir()?.join("device-reports"))
 }
-fn private_dir(dir: &Path) -> CliResult {
-    let mut builder = fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder.recursive(true).create(dir)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let meta = dir.symlink_metadata()?;
-        if !meta.is_dir() || meta.permissions().mode() & 0o077 != 0 {
-            return Err(CliError::usage(
-                "Device reports require a private directory (0700)",
-            ));
-        }
-    }
-    Ok(())
-}
-
 fn read_metrics(path: &Path, start: u64) -> io::Result<(Vec<DeviceMetric>, u64)> {
     let file = match File::open(path) {
         Ok(f) => f,
@@ -204,37 +199,48 @@ impl Delivery {
             // If a reply was lost, the next batch can overlap the committed
             // prefix. Advance only to the server's acknowledged boundary.
             let delta = ack.offset - self.report.offset;
-            if delta != count as i64 {
+            // A fresh historical import can start behind an already
+            // committed full batch. Verify the exact cursor at EOF.
+            if delta < count as i64 || (count < 128 && delta != count as i64) {
                 return Err(CliError::usage("Unexpected workspace metric cursor."));
             }
-            if self.position != position {
+            // The first ACK also commits the project of a historical
+            // import, even when it has no metrics to advance the cursor.
+            if self.position != position || (batch.offset == 0 && batch.status == Status::Completed)
+            {
                 self.position = position;
-                self.report.offset = ack.offset;
+                self.report.offset += count as i64;
                 self.save(dir)?;
             }
             if count < 128 {
                 if self.report.status != Status::Running {
-                    if !transfers && self.bundle_sha.is_some() {
+                    if !transfers
+                        && (self.bundle_sha.is_some() || checkpoints::remaining(dir) != Some(0))
+                    {
                         return Err(CliError::usage(
                             "Use grad runs sync to finish pending uploads.",
                         ));
                     }
-                    if let Some(expected) = &self.bundle_sha {
-                        let path = self.directory.join("artifact.grad.tar.gz");
-                        let snapshot = model_snapshot(path, expected.clone()).await?;
-                        if !self.owner.can_upload(client) {
-                            return Err(CliError::usage("Login changed during model backup."));
-                        }
-                        let import = client
-                            .runs()
-                            .save_device_model(
-                                &self.report.run_id,
-                                &self.owner.identity,
-                                &snapshot.path().join("adapter.tar.gz"),
-                            )
-                            .await?;
-                        self.validation = Some(import.id);
+                    if let (Some(expected), None) = (&self.bundle_sha, &self.validation) {
+                        let import = upload_model(
+                            client,
+                            &self.owner,
+                            &self.report.run_id,
+                            &self.directory,
+                            expected,
+                        )
+                        .await?;
+                        self.validation = Some(import);
+                        self.save(dir)?;
                     }
+                    checkpoints::upload(
+                        client,
+                        dir,
+                        &self.report.run_id,
+                        &self.owner,
+                        &mut self.backed_up_step,
+                    )
+                    .await?;
                     fs::remove_file(dir.join("state.json"))?;
                     for marker in ["bundle.sha256", "rejected"] {
                         let _ = fs::remove_file(dir.join(marker));
@@ -254,9 +260,9 @@ fn prepare(args: &Value, owner: Owner, config: Value) -> CliResult<(Delivery, Pa
         .map_err(|e| CliError::general("execution_id", e.to_string()))?;
     let run_id = format!("run_{}", hex::encode(bytes));
     let root = outbox()?;
-    private_dir(&root)?;
+    crate::local::private_dir(&root)?;
     let dir = root.join(&run_id);
-    private_dir(&dir)?;
+    crate::local::private_dir(&dir)?;
     let guard = File::create_new(dir.join("delivery.lock"))?;
     guard.try_lock().map_err(io::Error::other)?;
     let report = DeviceRunReport {
@@ -277,6 +283,7 @@ fn prepare(args: &Value, owner: Owner, config: Value) -> CliResult<(Delivery, Pa
         position: 0,
         bundle_sha: None,
         validation: None,
+        backed_up_step: None,
     };
     job.save(&dir)?;
     Ok((job, dir, guard))
@@ -311,7 +318,7 @@ pub(super) async fn execute(
         ctx.out
             .note("Saving the trained LoRA in this workspace for all members.");
     }
-    let sharing = json!({"workspace_id":owner.workspace,"metrics":true,"dataset":false,"model":save_model,"estimated_model_bytes":null});
+    let sharing = json!({"workspace_id":owner.workspace,"metrics":true,"dataset":false,"model":save_model,"checkpoints":owner.checkpoints,"estimated_model_bytes":null});
     if args["plan"] == true {
         let mut output = invoke(ctx, args, mode).await?;
         if let Some(data) = output.as_mut() {
@@ -333,25 +340,50 @@ pub(super) async fn execute(
     if save_model {
         args["device_receipt"] = json!(dir.join("bundle.sha256"));
     }
+    if job.owner.checkpoints {
+        args["checkpoint_outbox"] = json!(dir);
+    }
     args["run_id"] = json!(run_id);
     ctx.out.note(format!(
         "Follow from another machine with grad runs watch {run_id}"
     ));
     let mut cancelled = false;
     let mut training = Box::pin(invoke(ctx, args, mode));
-    let mut result = loop {
-        tokio::select! {
-            result=&mut training=>break result,
-            cancel=async{
-                tokio::time::sleep(Duration::from_secs(2)).await;
-                job.flush(&client,&dir,false).await.unwrap_or(false)
-            }=>if cancel && !cancelled {
-                cancelled=true;
-                #[cfg(unix)]
-                let _=ctx.shutdown.send(rustix::process::Signal::INT);
+    let backup_owner = job.owner.clone();
+    let mut last_step = None;
+    let mut result = {
+        // Checkpoint I/O cannot block metric delivery or remote cancellation.
+        // On completion the terminal flush prioritizes the adapter and picks
+        // up any unacknowledged checkpoints, including an interrupted upload.
+        let backups = async {
+            let account = &backup_owner;
+            loop {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                if checkpoints::upload(&client, &dir, &run_id, account, &mut last_step)
+                    .await
+                    .is_err()
+                {
+                    tokio::time::sleep(Duration::from_secs(15)).await;
+                }
+            }
+        };
+        tokio::pin!(backups);
+        loop {
+            tokio::select! {
+                result=&mut training=>break result,
+                _=&mut backups=>unreachable!(),
+                cancel=async{
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    job.flush(&client,&dir,false).await.unwrap_or(false)
+                }=>if cancel && !cancelled {
+                    cancelled=true;
+                    #[cfg(unix)]
+                    let _=ctx.shutdown.send(rustix::process::Signal::INT);
+                }
             }
         }
     };
+    job.backed_up_step = last_step;
     job.report.status = match &result {
         Ok(Some(_)) => Status::Completed,
         Err(e) if cancelled || matches!(e.exit, 130 | 143) => Status::Cancelled,
@@ -386,6 +418,7 @@ pub(super) async fn execute(
                 Ok(Ok(_))
             )
     };
+    checkpoints::warn_expired(ctx, &dir);
     if !delivered && dir.exists() {
         ctx.out.warn(format!(
             "Workspace delivery for {run_id} is pending. Run grad runs sync when connected to retry."
@@ -395,6 +428,8 @@ pub(super) async fn execute(
         data["run_id"] = json!(run_id);
         data["sharing"] = sharing;
         data["sharing"]["delivered"] = json!(delivered);
+        data["sharing"]["checkpoint_step"] = json!(job.backed_up_step);
+        data["sharing"]["checkpoint_pending_bytes"] = json!(checkpoints::remaining(&dir));
         if let Some(id) = &job.validation {
             data["sharing"]["model_import_id"] = json!(id);
             let api = client.artifacts();
@@ -451,7 +486,7 @@ async fn model_snapshot(path: PathBuf, digest: String) -> CliResult<tempfile::Te
 pub(crate) async fn retry(ctx: &Ctx, client: &Client) {
     if owner(client).is_some()
         && !matches!(
-            tokio::time::timeout(Duration::from_secs(4), sync(client, false)).await,
+            tokio::time::timeout(Duration::from_secs(4), sync(ctx, client, false)).await,
             Ok(Ok(_))
         )
     {
@@ -460,7 +495,7 @@ pub(crate) async fn retry(ctx: &Ctx, client: &Client) {
     }
 }
 
-pub(crate) async fn sync(client: &Client, transfers: bool) -> CliResult<Vec<Value>> {
+pub(crate) async fn sync(ctx: &Ctx, client: &Client, transfers: bool) -> CliResult<Vec<Value>> {
     let account = owner(client)
         .ok_or_else(|| CliError::usage("Sign in with grad login to sync local runs."))?;
     let root = outbox()?;
@@ -517,7 +552,9 @@ pub(crate) async fn sync(client: &Client, transfers: bool) -> CliResult<Vec<Valu
                 continue;
             }
         }
-        match job.flush(client, &dir, transfers).await {
+        let result = job.flush(client, &dir, transfers).await;
+        checkpoints::warn_expired(ctx, &dir);
+        match result {
             Ok(_) => {
                 delivered.push(json!({"run_id":job.report.run_id,"model_import_id":job.validation}))
             }
@@ -549,4 +586,27 @@ fn batches_resume_on_complete_lines_and_drop_unrelated_fields() {
     writeln!(f, ",\"tokens\":100,\"loss\":0.1}}").unwrap();
     let (last, _) = read_metrics(&path, end).unwrap();
     assert_eq!(last[0].step, 130);
+}
+
+async fn upload_model(
+    client: &Client,
+    account: &Owner,
+    id: &str,
+    directory: &Path,
+    expected: &str,
+) -> CliResult<String> {
+    let path = directory.join("artifact.grad.tar.gz");
+    let snapshot = model_snapshot(path, expected.to_owned()).await?;
+    if !account.can_upload(client) {
+        return Err(CliError::usage("Login changed during model backup."));
+    }
+    Ok(client
+        .runs()
+        .save_device_model(
+            id,
+            &account.identity,
+            &snapshot.path().join("adapter.tar.gz"),
+        )
+        .await?
+        .id)
 }

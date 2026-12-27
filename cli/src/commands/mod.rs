@@ -23,6 +23,7 @@ pub mod train;
 pub mod trainers;
 pub mod ui;
 pub mod usage;
+pub mod worker;
 
 use grad_sdk::{
     Client, CursorTrail, Error as SdkError, EvalFilter, ListParams, Run, RunFilter, Trainer,

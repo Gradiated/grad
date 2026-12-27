@@ -1,6 +1,6 @@
 //! CLI orchestration for the inference catalog and one-shot generation.
 mod bridge;
-mod catalog;
+pub(super) mod catalog;
 mod cloud;
 mod connection;
 mod local;
@@ -57,6 +57,20 @@ pub async fn models(ctx: &Ctx, action: ModelsCmd) -> CliResult {
         }
         ModelsCmd::Get { target, model } => {
             if target.selected().is_none() {
+                if !model.contains('/') {
+                    if crate::local::selected(&ctx.global)?
+                        && (model.contains('@') || crate::native::library::resolve(&model).is_ok())
+                    {
+                        return catalog::inspect(ctx, Target::Local, Some(model), None, None).await;
+                    }
+                    if model.contains('@')
+                        || crate::direct::tracking::workspace(&ctx.client_sync()?).is_some()
+                    {
+                        return ctx
+                            .out
+                            .done(&workspace::show(ctx, &ctx.client().await?, &model).await?);
+                    }
+                }
                 return data::get_model(ctx, model.trim().to_owned()).await;
             }
             let resolved = target::current(ctx, &target)?;

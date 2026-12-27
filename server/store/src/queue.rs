@@ -144,7 +144,11 @@ impl Store {
                 id
             }
             None => {
-                let Some(id) = self.candidate(&tx, pool).await? else {
+                let candidate = match key.strip_prefix("registered:") {
+                    Some(worker_id) => crate::registered::candidate(&tx, worker_id).await?,
+                    None => self.candidate(&tx, pool).await?,
+                };
+                let Some(id) = candidate else {
                     outcomes::commit(tx, done).await?;
                     return Ok(None);
                 };
@@ -382,7 +386,7 @@ impl Store {
         let row=tx.query_opt("SELECT j.status,r.max_cost_usd,(r.billed_tokens+r.attempt_tokens)*r.price_per_million_tokens/1000000,
             r.resolved_config->>'label_eval_id' IS NULL OR EXISTS(
                 SELECT FROM grad_jobs e WHERE e.id=r.resolved_config->>'label_eval_id' AND e.status='completed' AND e.workspace_id=j.workspace_id)
-          FROM grad_jobs j JOIN grad_runs r USING(id) WHERE j.workspace_id=$1 AND j.id=$2 AND j.payload->>'executor' IS DISTINCT FROM 'device' FOR UPDATE",&[&ws,&id]).await?.ok_or(StoreError::NotFound)?;
+          FROM grad_jobs j JOIN grad_runs r USING(id) WHERE j.workspace_id=$1 AND j.id=$2 AND coalesce(j.payload->>'executor','local')='local' FOR UPDATE",&[&ws,&id]).await?.ok_or(StoreError::NotFound)?;
         let status: &str = row.get(0);
         if !matches!(status, "running" | "queued") {
             let cap = budget.or(row.get(1));
@@ -506,7 +510,7 @@ impl Store {
     /// Avoid provisioning the local ML environment just to browse the dashboard.
     pub async fn needs_worker(&self) -> Result<bool, StoreError> {
         Ok(self.db().await?.query_one("SELECT EXISTS(SELECT 1 FROM grad_jobs WHERE kind IN ('train','trainer','import','dataset')
-            AND waiting_on IS NULL AND (status='queued' OR (status='running' AND lease_expires_at<=now()))
+            AND payload->>'executor' IS DISTINCT FROM 'registered' AND waiting_on IS NULL AND (status='queued' OR (status='running' AND lease_expires_at<=now()))
             AND (kind<>'dataset' OR (payload->>'op'='fold' AND (payload->>'retry_at' IS NULL
               OR (payload->>'retry_at')::timestamptz<=now()) AND (status='queued' OR attempt<max_attempts))))",&[]).await?.get(0))
     }

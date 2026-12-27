@@ -1016,6 +1016,16 @@ string_enum! {
     }
 }
 
+/// Generated from the OpenAPI schema `DeviceCheckpointRequest`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DeviceCheckpointRequest {
+    pub execution_identity: String,
+    pub step: i64,
+    pub run_id: String,
+    pub upload_id: String,
+}
+
 /// Generated from the OpenAPI schema `DeviceMetric`.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -2699,6 +2709,18 @@ string_enum! {
         NonEmpty => "non_empty",
         Regex => "regex",
     }
+}
+
+/// Generated from the OpenAPI schema `RegisteredWorker`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RegisteredWorker {
+    pub id: String,
+    pub name: String,
+    pub workspace_id: String,
+    pub created_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_seen_at: Option<String>,
 }
 
 /// Generated from the OpenAPI schema `RenderDatasetRequest`.
@@ -4413,6 +4435,9 @@ pub struct UsageSummary {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WhoamiResponse {
+    /// This identity can save recovery checkpoints through the device run API.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_checkpoint_upload: Option<bool>,
     /// This identity can save trained LoRA bundles through the device run API.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub device_model_upload: Option<bool>,
@@ -4429,6 +4454,21 @@ pub struct WhoamiResponse {
     /// The web console's runs page for this workspace when GRAD_CONSOLE_URL is configured; null otherwise. `grad ui` opens it on Gradiated Cloud.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub console_url: Option<String>,
+}
+
+/// Generated from the OpenAPI schema `WorkerList`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WorkerList {
+    pub data: Vec<RegisteredWorker>,
+}
+
+/// Generated from the OpenAPI schema `WorkerRegistration`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WorkerRegistration {
+    pub name: String,
+    pub token_sha256: String,
 }
 
 /// Largest `limit` accepted by `list_api_keys` (the server clamps larger values).

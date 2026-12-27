@@ -430,6 +430,25 @@ func (c *Client) CreateUpload(ctx context.Context, body *CreateUploadRequest, op
 	return &out, nil
 }
 
+// CreateWorkerRun calls POST /v1/workers/{id}/runs.
+//
+// Enqueue a catalog SFT run on your registered machine. No managed training charges or automatic fallback.
+func (c *Client) CreateWorkerRun(ctx context.Context, id string, body *PlanRunRequest, opts ...RequestOption) (*Run, error) {
+	p0, err := EscapePathParam("id", id)
+	if err != nil {
+		return nil, err
+	}
+	if body == nil {
+		return nil, &GradError{Code: "invalid_request", Message: "CreateWorkerRun: body is required"}
+	}
+	spec := RequestSpec{Method: "POST", Path: "/v1/workers/" + p0 + "/runs", Body: body, Idempotent: true}
+	var out Run
+	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
 // DeleteDataset calls DELETE /v1/datasets/{name}.
 //
 // Delete a dataset and its versions (409 while referenced by runs, evals, sources, or active imports).
@@ -511,6 +530,18 @@ func (c *Client) DownloadArtifact(ctx context.Context, id string, opts ...Reques
 		return nil, err
 	}
 	spec := RequestSpec{Method: "GET", Path: "/v1/artifacts/" + p0 + "/download", Accept: "application/octet-stream"}
+	return c.T.DoStream(ctx, spec, opts...)
+}
+
+// DownloadDeviceCheckpoint calls GET /v1/device-checkpoints/{id}/download.
+//
+// Download your own local recovery state. Verify X-Artifact-Sha256.
+func (c *Client) DownloadDeviceCheckpoint(ctx context.Context, id string, opts ...RequestOption) (*StreamResponse, error) {
+	p0, err := EscapePathParam("id", id)
+	if err != nil {
+		return nil, err
+	}
+	spec := RequestSpec{Method: "GET", Path: "/v1/device-checkpoints/" + p0 + "/download", Accept: "application/octet-stream"}
 	return c.T.DoStream(ctx, spec, opts...)
 }
 
@@ -1616,6 +1647,18 @@ func (c *Client) ListUsage(ctx context.Context, params *ListUsageParams, opts ..
 	return &out, nil
 }
 
+// ListWorkers calls GET /v1/workers.
+//
+// List your active registrations. Requires runs:read.
+func (c *Client) ListWorkers(ctx context.Context, opts ...RequestOption) (*WorkerList, error) {
+	spec := RequestSpec{Method: "GET", Path: "/v1/workers"}
+	var out WorkerList
+	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
 // LogTrainerMetrics calls POST /v1/trainers/{id}/metrics.
 //
 // Log client-side scalar metrics (e.g. mean_reward, mean_turns) for a trainer step.
@@ -1795,6 +1838,21 @@ func (c *Client) PushDatasetRecords(ctx context.Context, name string, body *Push
 	return &out, nil
 }
 
+// RegisterWorker calls POST /v1/workers.
+//
+// Register a private training machine for this account and workspace. Requires runs:write.
+func (c *Client) RegisterWorker(ctx context.Context, body *WorkerRegistration, opts ...RequestOption) (*RegisteredWorker, error) {
+	if body == nil {
+		return nil, &GradError{Code: "invalid_request", Message: "RegisterWorker: body is required"}
+	}
+	spec := RequestSpec{Method: "POST", Path: "/v1/workers", Body: body}
+	var out RegisteredWorker
+	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
 // ReleaseTrainerSnapshot calls DELETE /v1/trainers/{id}/snapshots/{seq}.
 //
 // Release a snapshot (idempotent): its queued samples fail snapshot_released.
@@ -1881,6 +1939,18 @@ func (c *Client) RevokeAPIKey(ctx context.Context, id string, opts ...RequestOpt
 	return &out, nil
 }
 
+// RevokeWorker calls DELETE /v1/workers/{id}.
+//
+// Revoke a registration and cancel its unfinished runs. Requires runs:write.
+func (c *Client) RevokeWorker(ctx context.Context, id string, opts ...RequestOption) error {
+	p0, err := EscapePathParam("id", id)
+	if err != nil {
+		return err
+	}
+	spec := RequestSpec{Method: "DELETE", Path: "/v1/workers/" + p0}
+	return c.T.DoJSON(ctx, spec, nil, opts...)
+}
+
 // SampleTrainerSnapshot calls POST /v1/trainers/{id}/snapshots/{seq}/sample.
 //
 // Sample from a snapshot on the sample lane (no seq; runs between train ops).
@@ -1898,6 +1968,21 @@ func (c *Client) SampleTrainerSnapshot(ctx context.Context, id string, seq int, 
 	}
 	spec := RequestSpec{Method: "POST", Path: "/v1/trainers/" + p0 + "/snapshots/" + p1 + "/sample", Body: body, Idempotent: true}
 	var out TrainerOp
+	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// SaveDeviceCheckpoint calls POST /v1/device-runs/checkpoint.
+//
+// Back up a complete recovery snapshot from a local run. Requires runs:write and artifacts:write.
+func (c *Client) SaveDeviceCheckpoint(ctx context.Context, body *DeviceCheckpointRequest, opts ...RequestOption) (*Checkpoint, error) {
+	if body == nil {
+		return nil, &GradError{Code: "invalid_request", Message: "SaveDeviceCheckpoint: body is required"}
+	}
+	spec := RequestSpec{Method: "POST", Path: "/v1/device-runs/checkpoint", Body: body}
+	var out Checkpoint
 	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
 		return nil, err
 	}

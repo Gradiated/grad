@@ -196,3 +196,58 @@ pub(super) async fn save_model(
         .await?;
     Ok((axum::http::StatusCode::ACCEPTED, Json(result)))
 }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Backup {
+    execution_identity: String,
+    run_id: String,
+    upload_id: String,
+    step: i32,
+}
+
+pub(super) async fn backup(
+    State(state): State<AppState>,
+    Extension(user): Extension<Principal>,
+    Json(input): Json<Backup>,
+) -> Result<Json<Value>> {
+    let ws = user.require("artifacts:write")?;
+    user.require("runs:write")?;
+    if user.execution_identity() != input.execution_identity || input.step < 1 {
+        return Err(Problem::invalid(
+            "Check the signed-in workspace and checkpoint step.",
+        ));
+    }
+    let staged = crate::uploads::staging(ws, &input.upload_id)?;
+    Ok(Json(
+        state
+            .store
+            .save_device_checkpoint(
+                ws,
+                &input.execution_identity,
+                &input.run_id,
+                input.step,
+                &input.upload_id,
+                &staged,
+            )
+            .await?,
+    ))
+}
+
+pub(super) async fn restore(
+    State(state): State<AppState>,
+    Extension(user): Extension<Principal>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Result<axum::response::Response> {
+    let ws = user.require("artifacts:read")?;
+    user.require("runs:read")?;
+    let (mut meta, key) = state
+        .store
+        .device_checkpoint(ws, &user.execution_identity(), &id)
+        .await?;
+    meta["name"] = Value::from("recovery");
+    meta["version"] = Value::from(id);
+    crate::artifacts::Download::new(&meta, key, state.store.objects()?.clone())?
+        .stream()
+        .await
+}

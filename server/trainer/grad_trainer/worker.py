@@ -1198,15 +1198,44 @@ class TrainerWorker:
         finally:
             self._stop_prewarm()
 
+    def _poll(self) -> dict[str, Any] | None:
+        # A registered worker shares the local runtime's admission lock.
+        # Reserve before claiming so a busy device leaves the job queued.
+        reservation = os.environ.get("GRAD_COMPUTE_LOCK")
+        if not reservation:
+            return self.run_once()
+        with open(reservation, "ab") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return None
+            return self.run_once()
+
     def _serve(self) -> int:
         if self.termination_notice == "aws":
             threading.Thread(target=self._watch_aws_notice, name="termination-notice", daemon=True).start()
         delays = backoff_delays(max(self.poll_interval_s, 0.5), 30.0)
         jobs_run = 0
+        drain = os.environ.get("GRAD_DRAIN_PATH")
+        generation = os.environ.pop("GRAD_WORKER_START_ID", None)
         while not self._shutdown.is_set():
+            if drain and Path(drain).exists():
+                _log("Drained private machine.")
+                return 0
             try:
-                result = self.run_once()
+                if drain and generation:
+                    # Authenticate even when inference owns the device. An
+                    # empty poll cannot lease work or advertise capacity.
+                    self.client.post_json(
+                        "/v1/trainer-jobs/claim", {"worker_id": self.worker_id, "kinds": []}, attempts=1
+                    )
+                    Path(drain).with_name("ready").write_text(generation)
+                    generation = None
+                result = self._poll()
             except WorkerAuthError as exc:
+                if drain:
+                    _log("Private worker registration rejected or revoked. Check grad worker list and restart with grad worker start --name NAME.", "error")
+                    return 2
                 _log(
                     f"the server rejected the worker token (HTTP {exc.status}: {exc.detail}). "
                     "Set GRAD_WORKER_TOKEN or GRAD_WORKER_TOKEN_FILE (a lease or service-account token), "
@@ -2193,6 +2222,8 @@ def main() -> None:
     logs.install()
     limits.raise_open_files()
     worker = worker_from_env(os.environ)
+    if os.environ.get("GRAD_WORKER_TOKEN", "").startswith("gradwr_"):
+        del os.environ["GRAD_WORKER_TOKEN"]
     configure_device(worker)
     marker = os.environ.get("GRAD_LOCAL_WORKER_MARKER")
     active = None

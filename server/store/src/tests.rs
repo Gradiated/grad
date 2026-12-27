@@ -4702,6 +4702,45 @@ async fn device_reports_are_isolated_monotone_and_never_runnable() {
         )
         .await
         .is_err());
+    let bytes = b"private recovery data".to_vec();
+    let sha = blobs::hash(&bytes);
+    let key = "staging/recovery";
+    s.objects().unwrap().put(key, bytes).await.unwrap();
+    let backup = |owner| s.save_device_checkpoint("a", owner, id, 1, &sha, key);
+    assert!(backup("intruder").await.is_err());
+    let saved = backup("owner").await.unwrap();
+    assert_eq!(backup("owner").await.unwrap()["id"], saved["id"]);
+    let ckpt = saved["id"].as_str().unwrap();
+    assert!(s.device_checkpoint("a", "intruder", ckpt).await.is_err());
+    assert!(s.device_checkpoint("b", "owner", ckpt).await.is_err());
+    assert_eq!(
+        s.device_checkpoint("a", "owner", ckpt).await.unwrap().0["sha256"],
+        sha
+    );
+    assert!(s.promote_checkpoint("a", ckpt, None).await.is_err());
+    let other = b"new recovery data".to_vec();
+    let digest = blobs::hash(&other);
+    s.objects()
+        .unwrap()
+        .put("staging/other", other)
+        .await
+        .unwrap();
+    let replay = || s.save_device_checkpoint("a", "owner", id, 1, &digest, "staging/other");
+    assert!(matches!(replay().await, Err(StoreError::CheckpointExists)));
+    s.db()
+        .await
+        .unwrap()
+        .execute(
+            "UPDATE grad_artifacts SET expired_at=now() WHERE id=$1",
+            &[&ckpt],
+        )
+        .await
+        .unwrap();
+    assert!(matches!(replay().await, Err(StoreError::CheckpointExpired)));
+    assert!(matches!(
+        backup("owner").await,
+        Err(StoreError::CheckpointExpired)
+    ));
     assert!(!s.request_device_cancel("a", id, "intruder").await.unwrap());
     assert!(s.claim_run("worker").await.unwrap().is_none());
     assert!(s.request_device_cancel("a", id, "owner").await.unwrap());
@@ -4778,5 +4817,194 @@ async fn training_input_is_workspace_scoped_and_never_appends() {
         s.training_input("a", &other, Some(&records)).await,
         Err(StoreError::Conflict)
     ));
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn registered_worker_assignments_are_fenced() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    let a = s
+        .register_worker("a", "owner", "lab", "hash-a")
+        .await
+        .unwrap();
+    let b = s
+        .register_worker("b", "owner", "lab", "hash-b")
+        .await
+        .unwrap();
+    assert!(s
+        .register_worker("a", "other", "lab", "hash-other")
+        .await
+        .is_err());
+    let id = a["id"].as_str().unwrap();
+    s.create_dataset("a", "examples", &json!({})).await.unwrap();
+    s.append_records("a", "examples", &[json!({"prompt":"one"})], None)
+        .await
+        .unwrap();
+    let ds = s
+        .dataset_records("a", "examples", None)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut cfg = plan("flowers");
+    cfg["assignment"] = json!(id);
+    cfg["price_per_million_tokens"] = json!(0.0);
+    cfg["owner"] = json!("other");
+    assert!(s.create_run("a", &ds, &cfg, None, None).await.is_err());
+    cfg["owner"] = json!("owner");
+    let run = s.create_run("a", &ds, &cfg, None, None).await.unwrap();
+    assert_eq!(run["compute"], "lab");
+    let demand = s.metrics_snapshot(true).await.unwrap();
+    assert!(demand
+        .kinds
+        .get("train")
+        .is_none_or(|v| v.open == 0 && v.queued_gpu_gb == 0.));
+    assert!(demand.workspaces.is_empty());
+    let poll = |who: &str| json!({"worker_id":who,"worker_key":format!("registered:{who}"),"lease_seconds":120});
+    let managed = json!({"worker_id":"m","worker_key":"managed","lease_seconds":120});
+    assert!(s.claim_run("local").await.unwrap().is_none());
+    assert!(s
+        .claim_training(&s.worker_claim(&managed).unwrap())
+        .await
+        .unwrap()
+        .is_none());
+    assert!(s
+        .claim_training(&s.worker_claim(&poll(b["id"].as_str().unwrap())).unwrap())
+        .await
+        .unwrap()
+        .is_none());
+    let request = poll(id);
+    let registered = s.worker_claim(&request).unwrap();
+    assert_eq!(
+        s.claim_training(&registered).await.unwrap().unwrap()["id"],
+        run["id"]
+    );
+    let run_id = run["id"].as_str().unwrap();
+    let mut progress = request.clone();
+    progress["attempt"] = json!(1);
+    let lease = s.training_lease(run_id, &progress).await.unwrap();
+    s.flush_training_usage(&lease, 1024).await.unwrap();
+    assert!(s
+        .db()
+        .await
+        .unwrap()
+        .query_opt("SELECT FROM grad_usage WHERE ref_id=$1", &[&run_id])
+        .await
+        .unwrap()
+        .is_none());
+    s.revoke_worker("a", "other", id).await.unwrap();
+    assert!(s.registered_key("hash-a").await.unwrap().is_some());
+    s.revoke_worker("a", "owner", id).await.unwrap();
+    assert!(s.registered_key("hash-a").await.unwrap().is_none());
+    assert_eq!(
+        s.run("a", run["id"].as_str().unwrap())
+            .await
+            .unwrap()
+            .unwrap()["status"],
+        "cancelled"
+    );
+    let new = s
+        .register_worker("a", "owner", "lab", "hash-new")
+        .await
+        .unwrap();
+    assert_ne!(new["id"], id);
+    // A queued successor fills the only submission slot. Validation belongs
+    // to the current assignment and cannot wait for the successor to run.
+    let limited = s.clone().with_queue_limits(QueueLimits {
+        queued: 1,
+        ..Default::default()
+    });
+    cfg["assignment"] = new["id"].clone();
+    let first = limited
+        .create_run("a", &ds, &cfg, None, None)
+        .await
+        .unwrap();
+    let mut request = poll(new["id"].as_str().unwrap());
+    limited
+        .claim_training(&limited.worker_claim(&request).unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    request["attempt"] = json!(1);
+    let first_id = first["id"].as_str().unwrap();
+    let lease = limited.training_lease(first_id, &request).await.unwrap();
+    let next = limited
+        .create_run("a", &ds, &cfg, None, None)
+        .await
+        .unwrap();
+    assert!(matches!(
+        limited.create_run("a", &ds, &cfg, None, None).await,
+        Err(StoreError::QueueLimit { .. })
+    ));
+    // Managed work has its own queue even when this owner's GPU is offline.
+    limited
+        .create_run("a", &ds, &plan("managed"), None, None)
+        .await
+        .unwrap();
+    assert!(matches!(
+        limited
+            .create_run("a", &ds, &plan("overflow"), None, None)
+            .await,
+        Err(StoreError::QueueLimit { .. })
+    ));
+    let key = "uploads/workspace/pending-adapter";
+    limited
+        .complete_private(&lease, "pending-adapter", key, 1024)
+        .await
+        .unwrap();
+    assert_eq!(
+        s.run("a", first_id).await.unwrap().unwrap()["status"],
+        "completed"
+    );
+    assert!(s
+        .db()
+        .await
+        .unwrap()
+        .query_one(include_str!("referenced.sql"), &[&key])
+        .await
+        .unwrap()
+        .get::<_, bool>(0));
+    assert_eq!(
+        limited
+            .claim_training(
+                &limited
+                    .worker_claim(&poll(new["id"].as_str().unwrap()))
+                    .unwrap()
+            )
+            .await
+            .unwrap()
+            .unwrap()["id"],
+        next["id"]
+    );
+    // The pending validation still counts against its original owner.
+    assert!(matches!(
+        limited.create_run("a", &ds, &cfg, None, None).await,
+        Err(StoreError::QueueLimit { .. })
+    ));
+    let two = s.clone().with_queue_limits(QueueLimits {
+        queued: 2,
+        ..Default::default()
+    });
+    two.create_run("a", &ds, &plan("managed-second"), None, None)
+        .await
+        .unwrap();
+    s.revoke_worker("a", "owner", new["id"].as_str().unwrap())
+        .await
+        .unwrap();
+    let new = s
+        .register_worker("a", "owner", "lab", "hash-next")
+        .await
+        .unwrap();
+    s.create_run("a", &ds, &plan("managed"), None, None)
+        .await
+        .unwrap();
+    assert!(s
+        .claim_training(&s.worker_claim(&poll(new["id"].as_str().unwrap())).unwrap())
+        .await
+        .unwrap()
+        .is_none());
     db.cleanup().await;
 }

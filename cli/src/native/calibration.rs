@@ -76,13 +76,17 @@ fn save(
 
 // Normal workers share the reservation for their lifetime. Calibration holds
 // it exclusively across all trials, including gaps between measurements.
+pub fn reservation_path() -> CliResult<PathBuf> {
+    Ok(database()?.with_extension("lock"))
+}
+
 #[cfg(unix)]
 fn reservation() -> CliResult<fs::File> {
     Ok(fs::File::options()
         .create(true)
         .read(true)
         .append(true)
-        .open(database()?.with_extension("lock"))?)
+        .open(reservation_path()?)?)
 }
 
 #[cfg(unix)]
@@ -96,8 +100,12 @@ fn lock_error(error: fs::TryLockError, busy: &str) -> CliError {
 #[cfg(unix)]
 pub fn reserve_worker() -> CliResult<fs::File> {
     let file = reservation()?;
-    file.try_lock_shared()
-        .map_err(|e| lock_error(e, "Calibration is in progress. Retry after it finishes."))?;
+    file.try_lock_shared().map_err(|e| {
+        lock_error(
+            e,
+            "Calibration or a private training job is in progress. Retry after it finishes.",
+        )
+    })?;
     Ok(file)
 }
 

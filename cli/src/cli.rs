@@ -28,6 +28,8 @@ pub const ROOT_HELP_GROUPS: &[(&str, &[&str])] = &[
             "fork",
             "papers",
             "train",
+            "compute",
+            "worker",
             "infer",
             #[cfg(unix)]
             "optimize",
@@ -485,6 +487,16 @@ Use grad runs to manage existing training runs.")]
         action: EnvsCmd,
     },
 
+    /// Discover available training destinations
+    Compute {
+        #[command(subcommand)]
+        action: ComputeCmd,
+    },
+    /// Register and manage your private training machines
+    Worker {
+        #[command(subcommand)]
+        action: WorkerCmd,
+    },
     /// Plan or start a training run
     #[command(after_help = "\
 Examples:
@@ -1701,13 +1713,62 @@ pub struct RunSpecArgs {
     pub set: Vec<String>,
 }
 
+#[derive(clap::Subcommand, Debug)]
+pub enum ComputeCmd {
+    /// List this machine, the managed service and private training machines
+    List,
+}
+
+#[derive(clap::Subcommand, Debug)]
+pub enum WorkerCmd {
+    /// Register this machine and wait for training jobs over outbound HTTPS
+    Start {
+        /// Machine name to use with grad train --compute
+        #[arg(long)]
+        name: String,
+        /// Run in the background. Revoke the registration to stop polling.
+        #[arg(long)]
+        detach: bool,
+        /// Device for training on this machine (defaults to auto)
+        #[arg(long)]
+        device: Option<String>,
+    },
+    /// List your registered training machines
+    #[command(visible_alias = "status")]
+    List,
+    /// Stop this machine's worker after its current job, keeping the registration
+    Drain {
+        /// Registered machine name
+        name: String,
+    },
+    /// Cancel unfinished work and invalidate this machine's credential
+    Revoke {
+        /// Registered machine name
+        name: String,
+    },
+}
+
+#[derive(Args, Debug, Default)]
+#[group(multiple = false)]
+struct TrainingTarget {
+    /// local, cloud, or the name of a machine registered with grad worker start
+    #[arg(long, value_name = "COMPUTE")]
+    compute: Option<String>,
+    /// Use this machine (shorthand for --compute local)
+    #[arg(long)]
+    local: bool,
+    /// Use managed Cloud (shorthand for --compute cloud)
+    #[arg(long)]
+    cloud: bool,
+}
+
 #[derive(Args, Debug, Default)]
 #[command(allow_negative_numbers = true)]
 pub struct TrainArgs {
     #[command(flatten)]
-    target: ComputeArgs,
+    target: TrainingTarget,
     /// Legacy alias for --compute local
-    #[arg(long, conflicts_with = "ComputeArgs", hide = true)]
+    #[arg(long, conflicts_with = "TrainingTarget", hide = true)]
     direct: bool,
     /// Train an SFT adapter with a frozen 4-bit NF4 base on CUDA
     #[arg(long)]
@@ -1749,11 +1810,23 @@ pub struct TrainArgs {
     pub timeout: Option<u64>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrainingCompute<'a> {
+    Local,
+    Cloud,
+    Worker(&'a str),
+}
+
 impl TrainArgs {
-    pub fn compute(&self) -> Option<Compute> {
-        self.target
-            .selected()
-            .or(self.direct.then_some(Compute::Local))
+    pub fn compute(&self) -> Option<TrainingCompute<'_>> {
+        match self.target.compute.as_deref() {
+            Some("local") => Some(TrainingCompute::Local),
+            Some("cloud") => Some(TrainingCompute::Cloud),
+            Some(name) => Some(TrainingCompute::Worker(name)),
+            None if self.target.local || self.direct => Some(TrainingCompute::Local),
+            None if self.target.cloud => Some(TrainingCompute::Cloud),
+            None => None,
+        }
     }
 
     pub fn validate_mode(&self, direct: bool) -> crate::output::CliResult {
@@ -1822,6 +1895,17 @@ pub enum ProjectsCmd {
 
 #[derive(Subcommand, Debug)]
 pub enum RunsCmd {
+    /// Preview a completed standalone text SFT run or import it into the signed-in workspace
+    Import {
+        /// Original .grad/runs/run_… directory
+        directory: std::path::PathBuf,
+        /// Workspace project to receive the imported run
+        #[arg(long)]
+        project: Option<String>,
+        /// Submit settings, numeric metrics, input fingerprint and model after preview
+        #[arg(long)]
+        yes: bool,
+    },
     /// Finish sending pending local run reports and models to the original workspace
     Sync,
     /// Plan a training run: resolve defaults and estimate cost ($0)
@@ -2072,6 +2156,14 @@ pub struct RunExamplesArgs {
 
 #[derive(Subcommand, Debug)]
 pub enum CheckpointsCmd {
+    /// Restore your local training state for use with grad train --local --resume
+    Restore {
+        /// Checkpoint id from grad runs checkpoints RUN
+        checkpoint: String,
+        /// New directory for resume state (the original input file is required separately)
+        #[arg(long)]
+        output: std::path::PathBuf,
+    },
     /// Get an active checkpoint by id
     #[command(aliases = ["show", "inspect"])]
     Get {

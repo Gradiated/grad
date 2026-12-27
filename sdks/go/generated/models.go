@@ -1561,6 +1561,14 @@ func (m *DeploymentPlaygroundCredential) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+// DeviceCheckpointRequest is generated from the OpenAPI schema.
+type DeviceCheckpointRequest struct {
+	ExecutionIdentity string `json:"execution_identity"`
+	Step              int    `json:"step"`
+	RunID             string `json:"run_id"`
+	UploadID          string `json:"upload_id"`
+}
+
 // DeviceMetric is generated from the OpenAPI schema.
 type DeviceMetric struct {
 	Step         int      `json:"step"`
@@ -3973,6 +3981,15 @@ const (
 	RecipeSpecValidatorNonEmpty        RecipeSpecValidator = "non_empty"
 	RecipeSpecValidatorRegex           RecipeSpecValidator = "regex"
 )
+
+// RegisteredWorker is generated from the OpenAPI schema.
+type RegisteredWorker struct {
+	ID          string  `json:"id"`
+	Name        string  `json:"name"`
+	WorkspaceID string  `json:"workspace_id"`
+	CreatedAt   string  `json:"created_at"`
+	LastSeenAt  *string `json:"last_seen_at,omitempty"`
+}
 
 // RenderDatasetRequest is generated from the OpenAPI schema.
 type RenderDatasetRequest struct {
@@ -6413,6 +6430,8 @@ const (
 
 // WhoamiResponse is generated from the OpenAPI schema.
 type WhoamiResponse struct {
+	// DeviceCheckpointUpload This identity can save recovery checkpoints through the device run API.
+	DeviceCheckpointUpload *bool `json:"device_checkpoint_upload,omitempty"`
 	// DeviceModelUpload This identity can save trained LoRA bundles through the device run API.
 	DeviceModelUpload *bool `json:"device_model_upload,omitempty"`
 	// ExecutionIdentity Opaque binding of the authenticated principal and workspace for reporting device runs. Never a credential.
@@ -6426,4 +6445,15 @@ type WhoamiResponse struct {
 	DeploymentMode DeploymentMode `json:"deployment_mode"`
 	// ConsoleURL The web console's runs page for this workspace when GRAD_CONSOLE_URL is configured; null otherwise. `grad ui` opens it on Gradiated Cloud.
 	ConsoleURL *string `json:"console_url,omitempty"`
+}
+
+// WorkerList is generated from the OpenAPI schema.
+type WorkerList struct {
+	Data []RegisteredWorker `json:"data"`
+}
+
+// WorkerRegistration is generated from the OpenAPI schema.
+type WorkerRegistration struct {
+	Name        string `json:"name"`
+	TokenSHA256 string `json:"token_sha256"`
 }

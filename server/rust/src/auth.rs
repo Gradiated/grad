@@ -166,6 +166,10 @@ pub(crate) struct Worker {
 }
 
 impl Worker {
+    pub fn registered(&self) -> bool {
+        self.key.starts_with("registered:")
+    }
+
     /// Dataset jobs (folds) read and write datasets only: the workers that run
     /// imports run them, as in v0.4.2.
     pub fn allows(&self, kind: &str) -> bool {
@@ -243,10 +247,18 @@ pub(crate) async fn worker(
     mut req: Request,
     next: Next,
 ) -> Result<Response> {
-    let worker = state
-        .worker_auth
-        .authenticate(&state, req.headers())
-        .await?;
+    let token = crate::internal::token(req.headers())?;
+    let worker = if token.starts_with("gradwr_") {
+        if !req.uri().path().starts_with("/trainer-jobs/") {
+            return Err(unauthorized());
+        }
+        crate::registered::authenticate(&state, token).await?
+    } else {
+        state
+            .worker_auth
+            .authenticate(&state, req.headers())
+            .await?
+    };
     if let Some(id) = req
         .uri()
         .path()

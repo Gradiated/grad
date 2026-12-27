@@ -156,10 +156,112 @@ impl Store {
             &[&id,&ws,&identity]).await?.ok_or(StoreError::NotFound)?;
         let name: &str = row.try_get(0)?;
         let model: &str = row.try_get(1)?;
-        let payload = json!({"upload_key":key,"device_run":id,"artifact":{"name":name,"format":"peft_lora","base_model":model,
-            "source":{"kind":"upload","upload_id":upload,"size_bytes":bytes},"artifact_id":null,"error_code":null,
-            "provenance":{"source":"run","run_id":id}}});
+        let payload = result_payload(id, name, model, upload, key, bytes);
         self.queue_import(ws, &payload, Some(&format!("device-result-{id}")))
             .await
+    }
+}
+
+pub(crate) fn result_payload(
+    id: &str,
+    name: &str,
+    model: &str,
+    upload: &str,
+    key: &str,
+    bytes: u64,
+) -> Value {
+    json!({"upload_key":key,"device_run":id,"artifact":{"name":name,"format":"peft_lora","base_model":model,
+            "source":{"kind":"upload","upload_id":upload,"size_bytes":bytes},"artifact_id":null,"error_code":null,
+            "provenance":{"source":"run","run_id":id}}})
+}
+
+impl Store {
+    /// Device checkpoints are opaque, owner-only recovery bytes. They are
+    /// never promoted, scheduled, or interpreted by a managed trainer.
+    pub async fn save_device_checkpoint(
+        &self,
+        ws: &str,
+        owner: &str,
+        run: &str,
+        step: i32,
+        sha: &str,
+        staged: &str,
+    ) -> Result<Value, StoreError> {
+        let row=self.db().await?.query_opt("SELECT r.resolved_config->>'model',r.resolved_config->>'checkpoint_ttl_days'
+            FROM grad_jobs j JOIN grad_runs r USING(id) WHERE j.workspace_id=$1 AND j.id=$2
+            AND j.payload->>'executor'='device' AND j.payload->>'owner'=$3 AND $4::int BETWEEN 1 AND r.total_steps",
+            &[&ws,&run,&owner,&step]).await?.ok_or(StoreError::NotFound)?;
+        let model: &str = row.try_get(0)?;
+        let ttl: i32 = row
+            .try_get::<_, Option<&str>>(1)?
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(30);
+        let digest: [u8; 32] = hex::decode(sha)
+            .map_err(|_| StoreError::InvalidRecord)?
+            .try_into()
+            .map_err(|_| StoreError::InvalidRecord)?;
+        let key = crate::queue::job_blob(ws, run, 1, sha);
+        let objects = self.objects()?;
+        let size = objects.head(staged).await?;
+        objects.copy(staged, &key).await?;
+        objects.verify_release(&key, &digest, size).await?;
+        let mut client = self.db().await?;
+        let tx = client.transaction().await?;
+        crate::maintenance::protect_blob(&tx, &key).await?;
+        objects.head(&key).await?;
+        let state = tx
+            .query_one(
+                "SELECT status FROM grad_jobs WHERE id=$1 FOR UPDATE",
+                &[&run],
+            )
+            .await?;
+        let row=tx.query_opt("INSERT INTO grad_artifacts (workspace_id,id,kind,run_id,attempt,step,base_model,recipe_kind,storage_key,sha256,size_bytes,manifest,created_at,expires_at)
+            VALUES($1,$2,'checkpoint',$3,1,$4,$5,'sft',$6,$7,$8,'{}',now(),now()+make_interval(days=>$9))
+            ON CONFLICT(run_id,attempt,step) WHERE kind='checkpoint' DO UPDATE SET step=excluded.step
+              RETURNING id,sha256,expired_at IS NOT NULL OR coalesce(expires_at<=now(),false)",
+            &[&ws,&crate::new_id("ckpt"),&run,&step,&model,&key,&sha,&(size as i64),&ttl.clamp(1,365)]).await?.ok_or(StoreError::Conflict)?;
+        // Only a live checkpoint can acknowledge a duplicate step. An
+        // expired row must never tell the CLI to discard recovery bytes.
+        if row.try_get::<_, bool>(2)? {
+            return Err(StoreError::CheckpointExpired);
+        }
+        if row.try_get::<_, &str>(1)? != sha {
+            return Err(StoreError::CheckpointExists);
+        }
+        let id: &str = row.try_get(0)?;
+        if state.try_get::<_, &str>(0)? == "running" {
+            crate::checkpoints::trim(&tx, run).await?;
+        } else {
+            crate::checkpoints::pin(&tx, run).await?;
+        }
+        tx.commit().await?;
+        drop(client);
+        // Retention may have expired this step during the commit.
+        self.checkpoint(ws, id, None)
+            .await
+            .map_err(|error| match error {
+                StoreError::Conflict => StoreError::CheckpointExpired,
+                other => other,
+            })
+    }
+
+    pub async fn device_checkpoint(
+        &self,
+        ws: &str,
+        owner: &str,
+        id: &str,
+    ) -> Result<(Value, String), StoreError> {
+        let row = self
+            .db()
+            .await?
+            .query_opt(
+                "SELECT a.storage_key FROM grad_artifacts a JOIN grad_jobs j ON j.id=a.run_id
+           WHERE a.workspace_id=$1 AND a.id=$2 AND a.kind='checkpoint' AND j.workspace_id=$1
+           AND j.payload->>'owner'=$3 AND j.payload->>'executor'='device'",
+                &[&ws, &id, &owner],
+            )
+            .await?
+            .ok_or(StoreError::NotFound)?;
+        Ok((self.checkpoint(ws, id, None).await?, row.try_get(0)?))
     }
 }

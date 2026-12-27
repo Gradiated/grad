@@ -120,6 +120,8 @@ def _train(args: dict, device: Device, stdout, locks: contextlib.ExitStack) -> d
             raise ValueError("Invalid local execution ID")
         directory = Path(".grad/runs") / run_id
         local = LocalRun.create(directory, resolved, Path(args["records_path"]), args.get("resume"))
+        if args.get("checkpoint_outbox"):
+            local.backup = Path(args["checkpoint_outbox"])
         locks.enter_context(run_lock(directory))
         if budget := resolved.get("local_plan", {}).get("micro_batch_tokens"):
             config = {**config, "micro_batch_tokens": budget}
@@ -233,23 +235,27 @@ def main():
         _run(stdout)
 
 
-def _watch_cli(records_path: str) -> None:
+def _watch_cli(lock_path: str) -> None:
     # Rust holds the only other lock until this process exits. No PID reuse
     # race, polling or dependence on how uv forwards signals and pipes.
     import fcntl
 
-    with open(records_path, "rb") as records:
-        fcntl.flock(records, fcntl.LOCK_SH)
-    os._exit(1)
+    try:
+        with open(lock_path, "rb") as lock:
+            fcntl.flock(lock, fcntl.LOCK_SH)
+    finally:
+        # Also stop if the launcher removed the lock before we opened it.
+        os._exit(1)
 
 
 def _run(stdout):
     os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", ALLOC_CONF)
     args = json.load(sys.stdin)
-    if args.get("watch_cli"):
+    parent_lock = args["records_path"] if args.get("watch_cli") else args.get("parent_lock")
+    if parent_lock:
         import threading
 
-        threading.Thread(target=_watch_cli, args=(args["records_path"],), daemon=True).start()
+        threading.Thread(target=_watch_cli, args=(parent_lock,), daemon=True).start()
     # This process runs one CLI request. Torch imports distributed logging even
     # for single-device training, and PEFT still probes the old property name.
     if sys.platform == "darwin":
@@ -308,6 +314,18 @@ def _run(stdout):
                     GRAD_WORKER_KINDS=os.environ.get("GRAD_WORKER_KINDS", "").strip() or default_kinds,
                     GRAD_KERNEL_PREWARM="0",  # local workers start for a job: no idle time to warm in
                 )
+                if args.get("registered"):
+                    import fcntl
+
+                    root = Path(os.environ["GRAD_WORKDIR"])
+                    root.mkdir(parents=True, exist_ok=True)
+                    with (root / "worker.lock").open("ab") as lock:
+                        try:
+                            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        except BlockingIOError:
+                            raise ValueError("This worker is already running.") from None
+                        Path(os.environ["GRAD_DRAIN_PATH"]).unlink(missing_ok=True)
+                        return worker.main()
                 if embedded:
                     return worker.main()
                 os.environ["GRAD_LOCAL_STORAGE_PORT"] = str(args["s3_port"])

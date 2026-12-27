@@ -741,6 +741,13 @@ export interface DeploymentPlaygroundCredential {
   [key: string]: unknown;
 }
 
+export interface DeviceCheckpointRequest {
+  executionIdentity: string;
+  step: number;
+  runId: string;
+  uploadId: string;
+}
+
 export interface DeviceMetric {
   step: number;
   tokens: number;
@@ -1925,6 +1932,14 @@ export interface RecipeSpec {
   evals?: Array<RecipeEval> | undefined;
   /** Experiment trackers that receive the run's metrics. A tracker that fails is reported and dropped; it never fails the run. */
   loggers?: Array<LoggerSpec> | undefined;
+}
+
+export interface RegisteredWorker {
+  id: string;
+  name: string;
+  workspaceId: string;
+  createdAt: string;
+  lastSeenAt?: string | null | undefined;
 }
 
 export interface RenderDatasetRequest {
@@ -3191,6 +3206,8 @@ export interface WarningEvent {
 }
 
 export interface WhoamiResponse {
+  /** This identity can save recovery checkpoints through the device run API. */
+  deviceCheckpointUpload?: boolean | undefined;
   /** This identity can save trained LoRA bundles through the device run API. */
   deviceModelUpload?: boolean | undefined;
   /** Opaque binding of the authenticated principal and workspace for reporting device runs. Never a credential. */
@@ -3204,4 +3221,13 @@ export interface WhoamiResponse {
   deploymentMode: DeploymentMode;
   /** The web console's runs page for this workspace when GRAD_CONSOLE_URL is configured; null otherwise. `grad ui` opens it on Gradiated Cloud. */
   consoleUrl?: string | null | undefined;
+}
+
+export interface WorkerList {
+  data: Array<RegisteredWorker>;
+}
+
+export interface WorkerRegistration {
+  name: string;
+  tokenSha256: string;
 }

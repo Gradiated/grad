@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import fcntl
 from datetime import timedelta
 import io
 import json
@@ -192,6 +193,17 @@ class WorkerProtocolTests(unittest.TestCase):
             client=client,
             **kwargs,
         )
+
+    def test_busy_machine_leaves_assignment_unclaimed(self) -> None:
+        srv = self.server(jobs=[train_job()])
+        worker = self.worker(srv, StubRunner())
+        path = str(Path(self.tmp.name) / "performance.lock")
+        with mock.patch.dict(os.environ, GRAD_COMPUTE_LOCK=path):
+            with open(path, "ab") as held:
+                fcntl.flock(held, fcntl.LOCK_SH)
+                with mock.patch.object(worker, "claim", side_effect=AssertionError):
+                    self.assertIsNone(worker._poll())
+            self.assertEqual(worker._poll()["status"], "completed")
 
     def test_happy_path_train(self) -> None:
         srv = self.server(jobs=[train_job()])
@@ -988,6 +1000,18 @@ class WorkerProtocolTests(unittest.TestCase):
         complete = srv.bodies("complete")[0]
         self.assertEqual(complete["status"], "abandoned")
         self.assertEqual(len(srv.calls("claim")), 1)
+
+    def test_rejected_private_worker_never_announces_ready(self) -> None:
+        srv = self.server()
+        srv.api_key = "revoked"
+        worker = self.worker(srv)
+        with tempfile.TemporaryDirectory() as root:
+            with mock.patch.dict(os.environ, {
+                "GRAD_DRAIN_PATH": str(Path(root) / "drain"),
+                "GRAD_WORKER_START_ID": "generation",
+            }):
+                self.assertEqual(worker._serve(), 2)
+            self.assertFalse((Path(root) / "ready").exists())
 
     def test_auth_failure_exits_with_clear_message(self) -> None:
         srv = self.server()

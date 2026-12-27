@@ -122,6 +122,7 @@ fn grad(home: &Home, args: &[&str], extra_env: &[(&str, &str)]) -> Out {
         .current_dir(&home.dir)
         .env("HOME", &home.dir)
         .env("XDG_CONFIG_HOME", home.dir.join("xdg"))
+        .env_remove("XDG_DATA_HOME")
         .env("GRAD_TELEMETRY_DISABLED", "1")
         .env_remove("GRADIATED_API_KEY")
         .env_remove("GRADIATED_BASE_URL")
@@ -653,6 +654,7 @@ fn grad_pty(
         .current_dir(&home.dir)
         .env("HOME", &home.dir)
         .env("XDG_CONFIG_HOME", home.dir.join("xdg"))
+        .env_remove("XDG_DATA_HOME")
         .env("GRAD_TELEMETRY_DISABLED", "1")
         .env("TERM", "xterm-256color")
         .env_remove("GRADIATED_API_KEY")
@@ -1473,4 +1475,219 @@ async fn live_cloud_keys_through_a_login() {
     )
     .await;
     request(http.get(&keys).bearer_auth(&admin), 503).await;
+}
+
+// Exercise the actual CLI, SDK, HTTP server and object store. The tiny trainer
+// stand-in avoids downloading weights in the Rust coverage job. Real optimizer
+// recovery and adapter validation run in tests/native/device_runs.py.
+#[cfg(unix)]
+#[test]
+fn live_device_training_and_private_dispatch() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let Some(stack) = start(&["--auth", "api_key", "--worker", "none"]) else {
+        return;
+    };
+    let home = Home::new("device");
+    let other = Home::new("observer");
+    let runtime = home.dir.join("runtime");
+    fs::write(
+        &runtime,
+        r#"#!/usr/bin/env python3
+import hashlib, io, json, os, pathlib, sys, tarfile
+request = json.load(sys.stdin)
+if request['action'] == 'local_worker':
+    assert request['key'].startswith('gradwr_')
+    assert os.environ['GRAD_WORKER_KINDS'] == 'train'
+    assert 'PERSONAL_TOKEN' not in os.environ
+    sys.exit(0)
+out = pathlib.Path('.grad/runs') / request['run_id']
+out.mkdir(parents=True)
+(out / 'records.sha256').write_text('b'*64)
+(out / 'metrics.jsonl').write_text('{"step":1,"loss":0.5,"tokens":13}\n')
+(out / 'plan.json').write_text(json.dumps(request['resolved']))
+archive = io.BytesIO()
+state = b'checkpoint payload'
+manifest = {'schema':'grad.artifact/1','files':{'state':hashlib.sha256(state).hexdigest()}}
+with tarfile.open(fileobj=archive, mode='w:gz') as tar:
+    for name, data in [('manifest.json',json.dumps(manifest).encode()),('state',state)]:
+        entry = tarfile.TarInfo(name)
+        entry.size = len(data)
+        tar.addfile(entry, io.BytesIO(data))
+payload = archive.getvalue()
+sha = hashlib.sha256(payload).hexdigest()
+for step in (1, 2):
+    (pathlib.Path(request['checkpoint_outbox']) / f'{step}-{sha}.recovery').write_bytes(payload)
+# Another writer generation for step 2 has different gzip bytes.
+second = payload + bytes(8)
+digest = hashlib.sha256(second).hexdigest()
+(pathlib.Path(request['checkpoint_outbox']) / f'2-{digest}.recovery').write_bytes(second)
+(out / 'artifact.grad.tar.gz').write_bytes(payload)
+print('{}')
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&runtime, fs::Permissions::from_mode(0o700)).unwrap();
+    let run = |who: &Home, args: &[&str]| {
+        let o = grad(
+            who,
+            &[&["--json"][..], args].concat(),
+            &[
+                ("GRAD_TRAINER_PYTHON", runtime.to_str().unwrap()),
+                ("PERSONAL_TOKEN", "must-stay-with-cli"),
+            ],
+        );
+        ok(&o);
+        o.json()["data"].clone()
+    };
+    for who in [&home, &other] {
+        ok(&grad(
+            who,
+            &[
+                "login",
+                "--base-url",
+                &stack.url(),
+                "--api-key",
+                &stack.key(),
+            ],
+            &[],
+        ));
+    }
+    write_sft(&home.dir.join("flowers.jsonl"), 14);
+    let train = |target: &str, flags: &[&str]| {
+        run(
+            &home,
+            &[
+                &[
+                    "train",
+                    "--compute",
+                    target,
+                    "--name",
+                    "flowers",
+                    "--recipe",
+                    "sft",
+                    "--batch-size",
+                    "4",
+                    "--epochs",
+                    "1",
+                    "--model",
+                    "qwen/qwen3.5-0.8b",
+                    "--dataset",
+                    "flowers.jsonl",
+                ][..],
+                flags,
+            ]
+            .concat(),
+        )
+    };
+    let local = train("local", &[]);
+    assert_eq!(local["sharing"]["delivered"], true, "{local}");
+    assert_eq!(local["sharing"]["checkpoint_step"], 2);
+    let id = local["run_id"].as_str().unwrap();
+    let state = run(&other, &["runs", "get", id]);
+    assert_eq!(state["status"], "completed");
+    assert_eq!(state["compute"], "local");
+    let checkpoints = run(&other, &["runs", "checkpoints", id]);
+    let entries = checkpoints["data"].as_array().unwrap();
+    assert_eq!(entries.len(), 2);
+    for entry in entries {
+        assert_eq!(entry["expires_at"].is_null(), entry["step"] == 2, "{entry}");
+    }
+    let checkpoint = checkpoints["data"][0]["id"].as_str().unwrap();
+    let restore = ["checkpoints", "restore", checkpoint, "--output", "resume"];
+    assert_eq!(run(&other, &restore)["requires_dataset"], true);
+    assert_eq!(
+        fs::read(other.dir.join("resume/state")).unwrap(),
+        b"checkpoint payload"
+    );
+    assert_ne!(grad(&other, &restore, &[]).code, 0);
+
+    // Prior standalone results are opt-in, with a private preview and a
+    // stable run identity even after the delivery journal was removed.
+    let prior = format!(".grad/runs/run_{}", "1".repeat(32));
+    fs::rename(home.dir.join(".grad/runs").join(id), home.dir.join(&prior)).unwrap();
+    let preview = run(&home, &["runs", "import", &prior]);
+    assert_eq!(preview["submitted"], false);
+    assert!(!preview.to_string().contains("password"));
+    assert_eq!(
+        run(&other, &["runs", "list"])["data"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let import = ["runs", "import", &prior, "--yes"];
+    let wrong = [
+        "runs",
+        "import",
+        &prior,
+        "--yes",
+        "--project",
+        "nonexistent",
+    ];
+    assert_ne!(grad(&home, &wrong, &[]).code, 0);
+    let journal = home
+        .dir
+        .join(".local/share/gradiated/local/device-reports")
+        .join(preview["run_id"].as_str().unwrap());
+    let state = journal.join("state.json");
+    // Fail while reading the first batch to capture the real pre-ACK
+    // journal after correcting a project rejected by the server.
+    let metrics = home.dir.join(&prior).join("metrics.jsonl");
+    let original = fs::read(&metrics).unwrap();
+    fs::write(&metrics, [0xff, b'\n']).unwrap();
+    assert_ne!(grad(&home, &import, &[]).code, 0);
+    fs::write(&metrics, original).unwrap();
+    let pending = fs::read(&state).unwrap();
+    let sent = run(&home, &import);
+
+    // Restore that exact journal as though the server's reply was lost.
+    // Even a conflicting retry must still leave sync able to recover.
+    fs::create_dir_all(&journal).unwrap();
+    fs::set_permissions(&journal, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::File::create(journal.join("delivery.lock")).unwrap();
+    fs::write(&state, pending).unwrap();
+    let rejected = grad(&home, &wrong, &[]);
+    assert_eq!(rejected.code, 5, "{}", rejected.stderr);
+    assert_eq!(run(&home, &["runs", "sync"])["delivered"], 1);
+    assert_eq!(sent["run_id"], preview["run_id"]);
+    assert!(sent["model_import_id"].is_string());
+    assert_eq!(
+        run(
+            &other,
+            &[
+                "runs",
+                "import",
+                home.dir.join(&prior).to_str().unwrap(),
+                "--yes"
+            ]
+        )["model_import_id"],
+        sent["model_import_id"]
+    );
+    assert_eq!(run(&home, &import)["run_id"], sent["run_id"]);
+    assert_eq!(run(&home, &["runs", "sync"])["delivered"], 0);
+
+    let start = ["worker", "start", "--name", "lab", "--device", "cpu"];
+    let worker = run(&other, &start);
+    assert_eq!(worker["name"], "lab");
+    assert_eq!(run(&other, &start)["id"], worker["id"]);
+    assert_eq!(
+        run(&home, &["worker", "list"])["data"][0]["id"],
+        worker["id"]
+    );
+    assert_eq!(run(&home, &["compute", "list"])[1]["name"], "lab");
+    assert_eq!(train("lab", &["--plan"])["input"]["uploaded"], false);
+    let submit = ["--idempotency-key", "dispatch-live-device"];
+    let job = train("lab", &submit);
+    assert_eq!(train("lab", &submit)["id"], job["id"]);
+    let job_id = job["id"].as_str().unwrap();
+    let state = run(&home, &["runs", "get", job_id]);
+    assert_eq!(state["status"], "queued");
+    assert_eq!(state["compute"], "lab");
+    assert_eq!(run(&other, &["worker", "drain", "lab"])["draining"], "lab");
+    assert_eq!(
+        run(&home, &["worker", "revoke", "lab"])["revoked"],
+        worker["id"]
+    );
+    assert_eq!(run(&home, &["runs", "get", job_id])["status"], "cancelled");
+    assert_eq!(run(&home, &["worker", "list"])["data"], json!([]));
 }

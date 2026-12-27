@@ -19,6 +19,9 @@ pub(super) fn show(out: &Out, run: &Run) -> CliResult {
         ("watch", format!("grad runs watch {id}")),
         ("view", format!("grad runs view {id}")),
     ];
+    if run.dataset_sha256.is_some() {
+        commands.retain(|(label, _)| *label != "examples");
+    }
     if let Some(artifact) = &run.artifact_id {
         commands.insert(4, ("artifact", format!("grad artifacts get {artifact}")));
     }
@@ -40,12 +43,21 @@ pub(super) fn show(out: &Out, run: &Run) -> CliResult {
 
     let config = &run.resolved_config;
     out.line(format!("{}  ·  {}", run.name, run.status));
+    if let Some(compute) = &run.compute {
+        out.line(format!("Compute  {compute}"));
+    }
+    if run.cancel_requested == Some(true) {
+        out.line("Cancellation requested. Waiting for the training machine to confirm.");
+    }
     let mut fields = vec![
         ("run", id.clone()),
         ("recipe", format!("{} · {}", run.recipe_kind, config.model)),
         (
             "dataset",
-            format!("{} v{}", run.dataset_name, run.dataset_version),
+            run.dataset_sha256.as_ref().map_or_else(
+                || format!("{} v{}", run.dataset_name, run.dataset_version),
+                |digest| format!("local input · SHA-256 {digest}"),
+            ),
         ),
         (
             "configuration",

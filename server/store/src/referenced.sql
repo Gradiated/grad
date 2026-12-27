@@ -17,5 +17,5 @@ SELECT EXISTS (SELECT FROM grad_artifacts WHERE storage_key=$1 AND expired_at IS
                     AND d.id=coalesce(j.payload->>'dataset_id',j.payload#>>'{params,source_dataset_id}'))
                 AND payload#>'{result,files}' @> jsonb_build_array(jsonb_build_object('key',$1::text)))))
     OR EXISTS (SELECT FROM grad_jobs WHERE split_part($1,'/',1)='uploads' AND kind='import'
-        AND status IN ('queued','running') AND (payload->'source'->>'sha256'=split_part($1,'/',3)
+        AND status IN ('queued','running') AND (payload->>'upload_key'=$1 OR payload->'source'->>'sha256'=split_part($1,'/',3)
         OR payload->'artifact'->'source'->>'sha256'=split_part($1,'/',3)))

@@ -84,6 +84,10 @@ async fn dispatch(cli: Cli, ctx: &Ctx) -> CliResult {
             }
             inference::serve(ctx, bundle, port, detach, download).await
         }
+        Command::Compute {
+            action: cli::ComputeCmd::List,
+        } => commands::worker::compute(ctx).await,
+        Command::Worker { action } => commands::worker::run(ctx, action).await,
         Command::Train(a) => train::train(ctx, *a).await,
         Command::Runs { action } => train::runs(ctx, action).await,
         Command::Eval(a) => eval::eval(ctx, *a).await,
@@ -269,7 +273,7 @@ async fn main_cli(argv: Vec<String>) -> ExitCode {
     if cli
         .command
         .training_submission()
-        .is_some_and(|args| args.compute() == Some(cli::Compute::Cloud))
+        .is_some_and(|args| args.compute() == Some(cli::TrainingCompute::Cloud))
         && global.profile.is_none()
     {
         // Preserve environment-only authentication on machines without a saved login.

@@ -300,6 +300,27 @@ pub(crate) async fn stop(ctx: &Ctx, force: bool) -> CliResult {
     ctx.out.done(&json!({"running":false}))
 }
 
+pub(crate) fn private_dir(dir: &std::path::Path) -> CliResult {
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.recursive(true).create(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = dir.symlink_metadata()?;
+        if !meta.is_dir() || meta.permissions().mode() & 0o077 != 0 {
+            return Err(CliError::usage(
+                "Grad credentials require a private directory (0700)",
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::uses_workspace;
@@ -332,9 +353,22 @@ mod tests {
             let cloud = Cli::try_parse_from(args.iter().copied().chain(["--cloud"])).unwrap();
             assert_eq!(
                 cloud.command.training_submission().unwrap().compute(),
-                Some(crate::cli::Compute::Cloud)
+                Some(crate::cli::TrainingCompute::Cloud)
             );
             assert!(!uses_workspace(&cloud.command));
+            let machine =
+                Cli::try_parse_from(args.iter().copied().chain(["--compute", "lab"])).unwrap();
+            assert!(!uses_workspace(&machine.command));
+            assert_eq!(
+                machine.command.training_submission().unwrap().compute(),
+                Some(crate::cli::TrainingCompute::Worker("lab"))
+            );
+            assert!(Cli::try_parse_from(args.iter().copied().chain([
+                "--compute",
+                "lab",
+                "--local"
+            ]))
+            .is_err());
         }
     }
 }

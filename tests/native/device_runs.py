@@ -1,7 +1,7 @@
 """Real CPU SFT -> workspace -> second CLI. Use a disposable empty Postgres database.
 
 Set GRAD_TEST_DATABASE_URL, GRAD_MODEL_PATHS and build grad-cli + grad-server.
-Run python3 tests/native/device_runs.py [--drop | --cancel] [--cache target/inference-assets].
+Run python3 tests/native/device_runs.py [--drop | --cancel | --registered | --historical] [--cache target/inference-assets].
 """
 
 import argparse
@@ -71,7 +71,8 @@ def exercise(home, args):
     process = start()
     training = None
     try:
-        for user in ("laptop", "observer"):
+        (home / "laptop").mkdir()
+        for user in (("observer",) if args.historical else ("laptop", "observer")):
             cli("login", "--base-url", url, "--api-key-stdin", user=user)
         device = home / "laptop"
         with (device / "flowers.jsonl").open("w") as out:
@@ -82,6 +83,106 @@ def exercise(home, args):
                 ]}), file=out)
         train = ("train", "--compute", "local", "--name", "flowers", "--recipe", "sft",
                  "--batch-size", "4", "--epochs", "1", "--model", MODEL, "--dataset", "flowers.jsonl")
+        if args.historical:
+            cli(*train)
+            original, = (device / ".grad/runs").glob("run_*")
+            cli("login", "--base-url", url, "--api-key-stdin")
+            assert not cli("runs", "list", user="observer")["data"]
+            command = ("runs", "import", str(original))
+            preview = cli(*command)
+            assert not preview["submitted"] and not preview["dataset"]
+            assert "Private flower" not in json.dumps(preview)
+            assert not cli("runs", "list", user="observer")["data"]
+            sent = cli(*command, "--yes")
+            assert sent["run_id"] == preview["run_id"] and sent["model_import_id"]
+            assert cli(*command, "--yes")["run_id"] == sent["run_id"]
+            for _ in range(90):
+                run = cli("runs", "get", sent["run_id"], user="observer")
+                if run.get("artifact_id"):
+                    break
+                time.sleep(1)
+            assert run["artifact_id"] and run["status"] == "completed"
+            assert len(cli("runs", "list", user="observer")["data"]) == 1
+            print("Verified explicit import, preview and replay", run["artifact_id"])
+            return
+        if args.registered:
+            name = "lab-gpu"
+            train = (*train[:2], name, *train[3:])
+            plan = cli(*train, "--plan")
+            assert plan["estimated_cost_usd"] == 0 and not plan["input"]["uploaded"]
+            start_args = ("worker", "start", "--name", name, "--detach", "--device", "cpu")
+            # A local inference session may occupy the GPU at startup. The
+            # worker must still acknowledge readiness without a remote claim.
+            import fcntl
+            lock = home / "observer/data/gradiated/local/inference-v2/performance.lock"
+            lock.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            # A foreground worker must release its registration even when
+            # the launcher disappears without forwarding a shutdown signal.
+            foreground = cli("worker", "start", "--name", "probe", "--device", "cpu",
+                             user="observer", background=True)
+            try:
+                for _ in range(120):
+                    assert foreground.poll() is None
+                    if any(w.get("last_seen_at") for w in cli("worker", "list")["data"]):
+                        break
+                    time.sleep(.5)
+                else:
+                    raise RuntimeError("Foreground worker did not poll")
+                foreground.kill()
+                foreground.wait(timeout=10)
+                worker_lock, = (lock.parent.parent / "workers").glob("*/jobs/worker.lock")
+                with worker_lock.open("ab") as lease:
+                    for _ in range(100):
+                        try:
+                            fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            break
+                        except BlockingIOError:
+                            time.sleep(.1)
+                    else:
+                        raise RuntimeError("Orphaned foreground worker")
+            finally:
+                if foreground.poll() is None:
+                    foreground.kill()
+                    foreground.wait(timeout=10)
+                cli("worker", "revoke", "probe")
+            try:
+                with lock.open("ab") as held:
+                    fcntl.flock(held, fcntl.LOCK_SH)
+                    started = cli(*start_args, user="observer")
+                    assert not cli("worker", "list")["data"][0].get("last_seen_at")
+                assert cli("worker", "list")["data"][0]["id"] == started["worker"]["id"]
+                assert [v["name"] for v in cli("compute", "list")] == ["local", name]
+                key = secrets.token_hex(16)
+                submitted = cli(*train, "--idempotency-key", key)
+                again = cli(*train, "--idempotency-key", key)
+                assert submitted["id"] == again["id"]
+                drained = False
+                for _ in range(150):
+                    state = cli("runs", "get", submitted["id"])
+                    if state["status"] == "running" and not drained:
+                        cli("worker", "drain", name, user="observer")
+                        drained = True
+                    if state["status"] not in ("running", "queued", "completed") or state.get("artifact_id"):
+                        break
+                    time.sleep(1)
+                assert state["compute"] == name and state["cost_usd"] == 0
+                assert state["status"] == "completed" and state["artifact_id"], state["status"]
+                assert drained
+                for _ in range(100):
+                    if "Drained private machine." in Path(started["log"]).read_text():
+                        break
+                    time.sleep(.1)
+                else:
+                    raise RuntimeError("The worker did not drain")
+                restarted = cli(*start_args, user="observer")
+                assert restarted["worker"]["id"] == started["worker"]["id"]
+                artifact = cli("artifacts", "get", state["artifact_id"])
+                assert artifact["run_id"] == submitted["id"]
+                print("Verified private training", submitted["id"], artifact["size_bytes"], "bytes")
+            finally:
+                cli("worker", "revoke", name)
+                assert not cli("worker", "list")["data"]
+            return
         plan = cli(*train, "--plan")
         assert plan["sharing"]["dataset"] is False and plan["sharing"]["model"] is True
         assert not (device / ".grad/runs").exists()
@@ -109,6 +210,13 @@ def exercise(home, args):
         stdout, _ = training.communicate(timeout=300)
         if args.drop:
             assert not json.loads(stdout)["data"]["sharing"]["delivered"]
+            # Replay a delivery journal from before separate checkpoint
+            # grants. The current login must still authorize the upload.
+            journal = device / "data/gradiated/local/device-reports" / run_id / "state.json"
+            saved = json.loads(journal.read_text())
+            assert saved["owner"].pop("checkpoints") and saved["owner"]["models"]
+            assert list(journal.parent.glob("*.recovery"))
+            journal.write_text(json.dumps(saved))
             process = start()
             assert cli("runs", "sync")["delivered"] == 1
             assert cli("runs", "sync")["delivered"] == 0
@@ -120,6 +228,30 @@ def exercise(home, args):
             assert state["status"] == "cancelled"
             return
         assert state["status"] == "completed" and state["current_step"] == plan["estimated_steps"]
+        recovery = cli("runs", "checkpoints", run_id, user="observer")["data"]
+        assert recovery and max(row["step"] for row in recovery) == state["current_step"], recovery
+        chosen = min(recovery, key=lambda row: row["step"])
+        restored = cli("checkpoints", "restore", chosen["id"], "--output", "resume", user="observer")
+        assert restored["sha256"] == chosen["sha256"]
+        prior = home / "observer/resume"
+        assert (prior / "latest").read_text() == str(chosen["step"])
+        assert b"Private flower" not in (prior / "plan.json").read_bytes()
+        assert not list(prior.rglob("*.jsonl"))
+        print("Verified", len(recovery), "checkpoints and second-machine recovery", flush=True)
+        if args.drop:
+            # A fresh signed-out profile must be able to continue using
+            # only the restored state and the original local input.
+            import shutil
+            resume_home = home / "recovery"
+            resume_home.mkdir()
+            shutil.copyfile(device / "flowers.jsonl", resume_home / "flowers.jsonl")
+            resumed = cli(*train, "--resume", str(prior), user="recovery")
+            assert resumed["sha256"] and not resumed.get("sharing")
+            runs = list((resume_home / ".grad/runs").glob("run_*"))
+            assert len(runs) == 1
+            first = (runs[0] / "metrics.jsonl").read_text().splitlines()[0]
+            assert json.loads(first)["step"] == chosen["step"] + 1
+            print("Verified resumed optimizer step", json.loads(first)["step"], flush=True)
         for _ in range(90):
             if state.get("artifact_id"):
                 break
@@ -130,9 +262,14 @@ def exercise(home, args):
         artifact = cli("artifacts", "get", version, user="observer")
         assert artifact["run_id"] == run_id and artifact["format"] == "peft_lora"
         seed(home / "observer", args.cache)
+        models = cli("models", "list", user="observer")
+        saved = next(m for m in models if m["id"] == version)
+        assert saved["sha256"] == artifact["sha256"] and not saved["cached_locally"]
+        assert cli("models", "get", version, user="observer")["run_id"] == run_id
         response = cli("infer", version, "Private flower 6", "--local", "--temperature", "0",
                        "--quantization", "q4", "--max-tokens", "16", user="observer")
         assert response["text"].strip()
+        assert next(m for m in cli("models", "list", user="observer") if m["id"] == version)["cached_locally"]
         assert cli("ps", user="observer")[0]["version"] == "flowers@" + artifact["sha256"]
         print("Verified", run_id, version, artifact["size_bytes"], "bytes")
     finally:
@@ -152,6 +289,8 @@ if __name__ == "__main__":
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--drop", action="store_true")
     mode.add_argument("--cancel", action="store_true")
+    mode.add_argument("--historical", action="store_true")
+    mode.add_argument("--registered", action="store_true")
     options = parser.parse_args()
     options.bin = options.bin.resolve()
     with tempfile.TemporaryDirectory() as work:
