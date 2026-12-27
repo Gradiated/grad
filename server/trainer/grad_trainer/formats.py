@@ -535,6 +535,16 @@ def _message_parts(parts: list[dict[str, Any]], calls: list[dict[str, Any]], blo
     return parts
 
 
+def _has_json_example(text: str) -> bool:
+    """A complete JSON example followed by prose is literal text, not a cut-off envelope."""
+    text = text.lstrip()
+    try:
+        _, end = json.JSONDecoder().raw_decode(text)
+    except ValueError:
+        return False
+    return bool(text[end:].strip())
+
+
 def _decode_blocks(value: Any) -> Any:
     """Decode serialized blocks without treating plain text like '[draft]' as JSON."""
     if not isinstance(value, str):
@@ -543,7 +553,8 @@ def _decode_blocks(value: Any) -> Any:
     decoded = maybe_json(text)
     if isinstance(decoded, str):
         if re.match(r'^\[\s*\{\s*"|^\{\s*"(?:type|content|text)"\s*:', text):
-            raise IncompleteSpan("truncated content blocks")
+            if not _has_json_example(text):
+                raise IncompleteSpan("truncated content blocks")
         return value
     return decoded
 
@@ -688,7 +699,8 @@ def _json_messages(value: Any, default_role: str) -> list[dict[str, Any]]:
             value = json.loads(value)
         except ValueError:
             if re.match(r'^\s*(?:\[\s*)?\{\s*(?:"|$)', value):
-                raise IncompleteSpan("truncated message envelope") from None
+                if not _has_json_example(value):
+                    raise IncompleteSpan("truncated message envelope") from None
             return [{"role": default_role, "content": value}]
     if isinstance(value, dict) and "role" not in value:
         nested = value.get("messages", value.get("message"))
@@ -764,13 +776,43 @@ def _check_calls(messages: list[dict[str, Any]], attrs: dict[str, Any]) -> None:
             if not _blank_arguments(fn.get("arguments")):
                 continue
             if schemas is None:
-                schemas = {t["function"]["name"]: t["function"].get("parameters") for t in otel_tools(attrs)}
+                schemas = {t["function"]["name"]: t["function"].get("parameters") for t in otel_tools(attrs, messages)}
             schema = schemas.get(fn["name"])
             if not schema or schema.get("type") != "object" or schema.get("required") or schema.get("minProperties"):
                 raise IncompleteSpan("missing tool arguments")
             if any(k in schema for k in ("$ref", "allOf", "anyOf", "oneOf", "not", "if", "const", "enum")):
                 raise IncompleteSpan("cannot infer arguments for a complex schema")
             fn["arguments"] = {}
+
+
+def _join_tool_results(history: list[dict[str, Any]], reply: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Join overlapping batches of parallel results once per call, preserving first-seen order."""
+    start = len(history) - 1
+    while start and history[start - 1]["role"] == "tool":
+        start -= 1
+    end = next(i for i, msg in enumerate(reply) if msg["role"] != "tool")
+    results = history[start:] + reply[:end]
+    if any(not m.get("tool_call_id") for m in results):
+        if history[-end:] != reply[:end]:
+            raise IncompleteSpan("ambiguous overlapping tool results")
+        return history + reply[end:]
+
+    calls = history[start - 1].get("tool_calls", []) if start else []
+    names = {call["id"]: call["function"]["name"] for call in calls if call.get("id")}
+    merged = {}
+    for result in results:
+        cid = result["tool_call_id"]
+        old = merged.setdefault(cid, result.copy())
+        if old["content"] != result["content"]:
+            raise IncompleteSpan("conflicting tool results")
+        if result.get("name"):
+            expected = names.get(cid) or old.get("name")
+            if expected and result["name"] != expected:
+                raise IncompleteSpan("conflicting tool result names")
+            old["name"] = result["name"]
+    if calls and len(names) == len(calls) and names.keys() != merged.keys():
+        raise IncompleteSpan("tool results do not match the captured calls")
+    return history[:start] + list(merged.values()) + reply[end:]
 
 
 def _span_history(attrs: dict[str, Any]) -> list[dict[str, Any]]:
@@ -811,11 +853,9 @@ def _span_history(attrs: dict[str, Any]) -> list[dict[str, Any]]:
     if history and reply:
         # The second source may repeat the tool results before its answer.
         if history[-1]["role"] == reply[0]["role"] == "tool":
-            end = next(i for i, m in enumerate(reply) if m["role"] != "tool")
-            if history[-end:] != reply[:end]:
-                raise IncompleteSpan("ambiguous overlapping tool results")
-            reply = reply[end:]
-        messages = history + reply
+            messages = _join_tool_results(history, reply)
+        else:
+            messages = history + reply
         _check_media(messages)
         return messages
     if incomplete:
@@ -842,9 +882,10 @@ def otel_messages(attrs: dict[str, Any]) -> list[dict[str, Any]]:
     while messages and _is_empty_reply(messages[-1]) and not any(m["role"] == "assistant" and not _is_empty_reply(m) for m in messages):
         messages.pop()
     messages = [{**m, "train": False} if _is_empty_reply(m) else m for m in messages]
-    system = _system_instructions(attrs.get("gen_ai.system_instructions"))
-    if system and messages and messages[0]["role"] != "system":
-        messages.insert(0, {"role": "system", "content": system})
+    if messages and messages[0]["role"] != "system":
+        system = _system_instructions(attrs.get("gen_ai.system_instructions"))
+        if system:
+            messages.insert(0, {"role": "system", "content": system})
     return messages
 
 
@@ -903,8 +944,9 @@ def _is_text_part(part: dict[str, Any]) -> bool:
     return kind == "text" or (isinstance(kind, str) and isinstance(part.get("content", part.get("text")), str))
 
 
-def otel_tools(attrs: dict[str, Any]) -> list[dict[str, Any]]:
-    """The span's function tools in OpenAI format, from the first exporter's keys that have any."""
+def otel_tools(attrs: dict[str, Any], messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Prefer the first usable tool list and repair damaged definitions by function name."""
+    called = {call["function"]["name"] for msg in messages for call in msg.get("tool_calls", [])}
     raw = attrs.get("gen_ai.tool.definitions")
     definitions = maybe_json(raw.strip()) if isinstance(raw, str) else raw
     incomplete = definitions is not None and not isinstance(definitions, list)
@@ -938,8 +980,6 @@ def otel_tools(attrs: dict[str, Any]) -> list[dict[str, Any]]:
                 # A complete fallback list need not introduce a new tool.
                 if all(value is None or _json_object(value) is not None for value in (schema, fn.get("response"))):
                     recovered = True
-                else:
-                    malformed = True
                 continue
             fields = tools.setdefault(name, {"type": "function", "function": {"name": name}})["function"]
             for field in ("description", "strict"):
@@ -956,9 +996,11 @@ def otel_tools(attrs: dict[str, Any]) -> list[dict[str, Any]]:
                 continue
             missing.pop(name, None)
             recovered = True
-        if recovered and not missing and not malformed:
+        # A truncated entry may not even have a readable name. In recovery
+        # mode, keep looking until every captured function is accounted for.
+        if recovered and not missing and not malformed and (not incomplete or called.issubset(tools)):
             return list(tools.values())
-        incomplete |= malformed
+        incomplete |= malformed or bool(missing)
     if incomplete or missing:
         raise IncompleteSpan("no complete tool definitions")
     return list(tools.values())
@@ -968,7 +1010,7 @@ def parse_otel(row: dict[str, Any]) -> dict[str, Any]:
     attrs = otel_attributes(row)
     record: dict[str, Any] = {"messages": otel_messages(attrs)}  # raises IncompleteSpan to skip the span
     try:
-        tools = otel_tools(attrs)
+        tools = otel_tools(attrs, record["messages"])
     except IncompleteSpan:
         # A damaged definition cannot describe a captured call. Plain exchanges
         # can still be imported without attaching the broken tool set.

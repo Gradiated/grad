@@ -1166,6 +1166,60 @@ class ConnectorEdgeCaseTests(unittest.TestCase):
         attrs["llm.tools.0.tool.json_schema"] = json.dumps(lookup)
         self.assertEqual(normalize_traces_with_stats([{"attributes": attrs}]), ([], {"otel:incomplete": 1}))
 
+    def test_otel_recovered_tools_cover_captured_calls(self) -> None:
+        lookup = {"name": "lookup", "parameters": {"type": "object"}}
+        attrs = {
+            "gen_ai.prompt.0.content": "q",
+            "gen_ai.completion.0.tool_calls.0.name": "other",
+            "gen_ai.completion.0.tool_calls.0.arguments": "{}",
+            "gen_ai.tool.definitions": [lookup, '{"name":"other","parameters":'],
+            "llm.tools.0.tool.json_schema": json.dumps(lookup),
+        }
+        self.assertEqual(normalize_traces_with_stats([{"attributes": attrs}]), ([], {"otel:incomplete": 1}))
+        attrs["llm.request.functions.0.name"] = "other"
+        attrs["llm.request.functions.0.parameters"] = {"type": "object"}
+        record = normalize_traces([{"attributes": attrs}])[0]
+        self.assertEqual([tool["function"]["name"] for tool in record["tools"]], ["lookup", "other"])
+
+    def test_otel_complementary_tool_schemas(self) -> None:
+        lookup = {"name": "lookup", "parameters": {"type": "object"}}
+        other = {**lookup, "name": "other"}
+        attrs = {
+            "gen_ai.completion": [{"tool_calls": [{"name": name, "arguments": {}} for name in ("lookup", "other")]}],
+            "gen_ai.tool.definitions": [lookup, {**other, "parameters": "{"}],
+            "llm.tools.0.tool.json_schema": json.dumps({**lookup, "parameters": "{"}),
+            "llm.tools.1.tool.json_schema": json.dumps(other),
+        }
+        tools = normalize_traces([{"attributes": attrs}])[0]["tools"]
+        self.assertEqual([t["function"] for t in tools], [lookup, other])
+
+    def test_otel_parallel_tool_results_across_exporters(self) -> None:
+        calls = [{"id": cid, "name": "lookup", "arguments": {"q": cid}} for cid in ("a", "b")]
+        a = {"role": "tool", "tool_call_id": "a", "content": "rain"}
+        b = {"role": "tool", "tool_call_id": "b", "content": "sun"}
+        answer = {"role": "assistant", "content": "summary"}
+        attrs = {"gen_ai.prompt": [{"role": "assistant", "tool_calls": calls}], "gen_ai.completion": [a]}
+        for results in ([{**a, "name": "lookup"}, b], [b], [b, a]):
+            with self.subTest(results=results):
+                attrs["gen_ai.output.messages"] = [*results, answer]
+                messages = normalize_traces([{"attributes": attrs}])[0]["messages"]
+                self.assertEqual([m["content"] for m in messages[1:]], ["rain", "sun", "summary"])
+        for bad in ([a], [{**a, "content": "snow"}, b], [{**a, "name": "wrong"}, b], [{**b, "tool_call_id": "unknown"}]):
+            attrs["gen_ai.output.messages"] = [*bad, answer]
+            self.assertEqual(normalize_traces_with_stats([{"attributes": attrs}]), ([], {"otel:incomplete": 1}))
+
+    def test_otel_system_history_takes_precedence_over_cut_off_copy(self) -> None:
+        history = [{"role": "system", "content": "Be brief."}, {"role": "user", "content": "q"}]
+        attrs = {"gen_ai.input.messages": history, "gen_ai.system_instructions": '[{"type":"text","text":"Be'}
+        self.assertEqual(normalize_traces([{"attributes": attrs}])[0]["messages"], history)
+
+    def test_otel_json_example_followed_by_prose(self) -> None:
+        for field in ("gen_ai.completion.0.content", "gen_ai.output.messages"):
+            for text in ('[{"id": 1}] is an array.', '  {"type":"example"} followed by prose'):
+                with self.subTest(field=field, text=text):
+                    attrs = {"gen_ai.prompt.0.content": "q", field: text}
+                    self.assertEqual(normalize_traces([{"attributes": attrs}])[0]["messages"][-1]["content"], text)
+
     def test_otel_conflicting_truncated_arguments(self) -> None:
         full = {"name": "city", "id": "c", "arguments": '{"city":"Berlin"}'}
         cut = {**full, "arguments": '{"city":"Pari'}
