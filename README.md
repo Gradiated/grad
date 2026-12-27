@@ -492,7 +492,7 @@ grad train --local --dataset demo.jsonl --recipe sft --name demo --model test/ti
 grad train --local --dataset demo.jsonl --recipe sft --name demo --model test/tiny-qwen3 --export peft_dir
 ```
 
-Signed-in local text SFT also saves recovery checkpoints when your account has artifact upload access. Leave space for pending backups while offline. Use `grad runs sync` to finish transfers. On another machine signed into the same account, run `grad runs checkpoints RUN_ID`, then `grad checkpoints restore CHECKPOINT_ID --output ./resume`. Repeat the original local training command with `--resume ./resume`, the same input records, settings and engine. This starts a new run. Only the original account can restore the optimizer state. Other members can use the validated final model.
+Signed-in local text SFT also saves recovery checkpoints when your account has artifact upload access. While offline, Grad keeps up to three pending recovery steps per run. Leave space for those snapshots and the next save. Use `grad runs sync` to finish transfers. On another machine signed into the same account, run `grad runs checkpoints RUN_ID`, then `grad checkpoints restore CHECKPOINT_ID --output ./resume`. Repeat the original local training command with `--resume ./resume`, the same input records, settings and engine. This starts a new run. Only the original account can restore the optimizer state. Other members can use the validated final model.
 
 Pass a JSONL file of Grad records or `hf://owner/dataset@revision` for the default configuration's train split. Records must fit in memory. Server-side labeling, checkpoint eval jobs and Cloud budgets require a queued run. The plan reports Cloud estimates for comparison. Direct training incurs no Grad charges.
 

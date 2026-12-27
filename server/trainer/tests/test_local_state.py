@@ -38,6 +38,23 @@ class LocalRunTest(unittest.TestCase):
     def resume(self):
         return LocalRun.create(self.root / "next", self.plan, self.records, str(self.run.directory))
 
+    def test_offline_outbox_keeps_three_steps_and_replaces_same_step(self):
+        import json
+        self.run.backup = self.root / "backups"
+        self.run.backup.mkdir()
+        self.plan["resolved_config"]["rule_version"] = "rule-1"
+        (self.run.directory / "plan.json").write_text(json.dumps(self.plan))
+        marker = self.run.backup / "foreign.recovery"
+        marker.touch()
+        for generation, step in enumerate((1, 2, 3, 4, 5, 5)):
+            work = self.root / "scratch"
+            (work / "trainer_state").mkdir(parents=True)
+            (work / "trainer_state/state").write_text(str(generation))
+            self.run.save(step, None, work, {})
+            self.assertFalse(self.run.backup_failed)
+        self.assertTrue(marker.exists())
+        self.assertEqual(sorted(p.name.split("-")[0] for p in self.run.backup.glob("*-*.recovery")), ["3", "4", "5"])
+
     def test_backup_survives_rotation_and_rechecks_inputs(self):
         from grad_trainer.bundles import extract_bundle
 

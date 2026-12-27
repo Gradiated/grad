@@ -1217,6 +1217,9 @@ class TrainerWorker:
         delays = backoff_delays(max(self.poll_interval_s, 0.5), 30.0)
         jobs_run = 0
         drain = os.environ.get("GRAD_DRAIN_PATH")
+        generation = os.environ.pop("GRAD_WORKER_START_ID", None)
+        if drain and generation:
+            Path(drain).with_name("ready").write_text(generation)
         while not self._shutdown.is_set():
             if drain and Path(drain).exists():
                 _log("Drained private machine.")
@@ -1224,6 +1227,9 @@ class TrainerWorker:
             try:
                 result = self._poll()
             except WorkerAuthError as exc:
+                if drain:
+                    _log("Private worker registration rejected or revoked. Check grad worker list and restart with grad worker start --name NAME.", "error")
+                    return 2
                 _log(
                     f"the server rejected the worker token (HTTP {exc.status}: {exc.detail}). "
                     "Set GRAD_WORKER_TOKEN or GRAD_WORKER_TOKEN_FILE (a lease or service-account token), "

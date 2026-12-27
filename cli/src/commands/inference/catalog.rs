@@ -158,7 +158,15 @@ pub(in crate::commands) async fn saved(
     if !standalone && workspace.is_none() {
         return Ok(());
     }
-    let local = crate::native::library::list()?;
+    let local = match crate::native::library::list() {
+        Ok(local) => local,
+        Err(e) if standalone => return Err(e),
+        Err(_) => {
+            ctx.out
+                .warn("Could not check which workspace models are cached locally.");
+            Vec::new()
+        }
+    };
     if standalone {
         for a in local {
             ctx.out.line(format!("{}  {}  local", a.id, a.base_model));

@@ -1,6 +1,10 @@
 //! Private machines are addressed by immutable registration, never by a
 //! user-supplied host name or by the worker ID in a claim request.
-use crate::{new_id, Store, StoreError};
+use crate::{
+    new_id,
+    outcomes::{self, Failure, Finished},
+    Store, StoreError,
+};
 use serde_json::Value;
 
 const VIEW: &str = "jsonb_build_object('id',id,'name',name,'workspace_id',workspace_id,'last_seen_at',last_seen_at,'created_at',created_at)";
@@ -35,12 +39,14 @@ impl Store {
         let tx = db.transaction().await?;
         tx.execute("UPDATE grad_registered_workers SET revoked_at=now() WHERE id=$1 AND workspace_id=$2 AND owner=$3 AND revoked_at IS NULL",
             &[&id,&ws,&owner]).await?;
-        tx.execute("UPDATE grad_jobs SET status='cancelled',finished_at=now(),updated_at=now(),lease_expires_at=NULL
+        let changed=tx.query(&format!("UPDATE grad_jobs SET status='cancelled',finished_at=now(),updated_at=now(),lease_expires_at=NULL
             WHERE workspace_id=$2 AND payload->>'executor'='registered' AND payload->>'assignment'=$1
             AND status IN ('queued','running') AND EXISTS(SELECT FROM grad_registered_workers
-            WHERE id=$1 AND workspace_id=$2 AND owner=$3 AND revoked_at IS NOT NULL)", &[&id,&ws,&owner]).await?;
-        tx.commit().await?;
-        Ok(())
+            WHERE id=$1 AND workspace_id=$2 AND owner=$3 AND revoked_at IS NOT NULL) RETURNING id, {}",outcomes::columns("grad_jobs")), &[&id,&ws,&owner]).await?;
+        for row in &changed {
+            crate::checkpoints::pin(&tx, row.try_get("id")?).await?;
+        }
+        outcomes::commit(tx, Finished::read(&changed, Failure::JobError)?).await
     }
 
     pub async fn registered_key(&self, hash: &str) -> Result<Option<String>, StoreError> {

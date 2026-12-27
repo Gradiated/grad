@@ -200,7 +200,9 @@ async fn start(
             name: name.clone(),
             token_sha256: hex::encode(Sha256::digest(token.as_bytes())),
         })
-        .await?;
+        .await.map_err(|e| if e.status()==409 {
+            CliError::usage("Worker name already registered. Choose a different name or revoke the old registration with grad worker revoke NAME.")
+        } else {e.into()})?;
     drop(setup);
     // Inherit only the runtime's explicit settings and host essentials.
     let settings: Vec<_> = cmd
@@ -244,6 +246,10 @@ async fn start(
         .stdin(Stdio::piped())
         .stdout(Stdio::null());
     let log = dir.join("worker.log");
+    let generation = crate::oauth::random_base64url(16);
+    if detach {
+        cmd.env("GRAD_WORKER_START_ID", &generation);
+    }
     // The CLI forwards foreground signals once, including a supervisor's
     // PID-only SIGTERM. Detached workers have an independent lifetime.
     #[cfg(unix)]
@@ -281,14 +287,14 @@ async fn start(
                     log.display()
                 )));
             }
-            if let Ok(current) = lookup(c, &name).await {
-                if current.id == w.id && current.last_seen_at != w.last_seen_at {
-                    ctx.out
-                        .line(format!("{name} is polling. Logs in {}", log.display()));
-                    return ctx
-                        .out
-                        .done(&json!({"worker":current,"log":log,"pid":child.id()}));
-                }
+            // A busy GPU prevents claims. Only the child holding this
+            // registration's lock can acknowledge this startup generation.
+            if fs::read_to_string(dir.join("ready")).as_deref().ok() == Some(generation.as_str()) {
+                ctx.out
+                    .line(format!("{name} started. Logs in {}", log.display()));
+                return ctx
+                    .out
+                    .done(&json!({"worker":w,"log":log,"pid":child.id()}));
             }
             tokio::time::sleep(Duration::from_secs(1)).await;
         }

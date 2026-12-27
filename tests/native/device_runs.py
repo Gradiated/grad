@@ -111,8 +111,16 @@ def exercise(home, args):
             plan = cli(*train, "--plan")
             assert plan["estimated_cost_usd"] == 0 and not plan["input"]["uploaded"]
             start_args = ("worker", "start", "--name", name, "--detach", "--device", "cpu")
-            started = cli(*start_args, user="observer")
+            # A local inference session may occupy the GPU at startup. The
+            # worker must still acknowledge readiness without a remote claim.
+            import fcntl
+            lock = home / "observer/data/gradiated/local/inference-v2/performance.lock"
+            lock.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             try:
+                with lock.open("ab") as held:
+                    fcntl.flock(held, fcntl.LOCK_SH)
+                    started = cli(*start_args, user="observer")
+                    assert not cli("worker", "list")["data"][0].get("last_seen_at")
                 assert cli("worker", "list")["data"][0]["id"] == started["worker"]["id"]
                 assert [v["name"] for v in cli("compute", "list")] == ["local", name]
                 key = secrets.token_hex(16)

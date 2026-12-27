@@ -69,7 +69,21 @@ def _backup(directory: Path, checkpoint: Path, destination: Path, step: int) -> 
                         copy_function=link_or_copy, symlinks=True)
         bundle = bundle_directory(root, Path(spool) / "pending", manifest={"kind": "recovery", "step": step},
                                   validate=False)
-        bundle.path.replace(destination / f"{step}-{bundle.sha256}.recovery")
+        published = destination / f"{step}-{bundle.sha256}.recovery"
+        bundle.path.replace(published)
+        # Keep the same rolling window as server-side recovery. Publish
+        # first so an interrupted save cannot discard the last good copy.
+        pending = []
+        for path in destination.glob("*.recovery"):
+            match = re.fullmatch(r"([0-9]+)-[a-f0-9]{64}\.recovery", path.name)
+            if match and path != published:
+                pending.append((int(match[1]), path))
+        keep = {step}
+        for previous, path in sorted(pending, reverse=True):
+            if previous in keep or len(keep) == 3:
+                path.unlink(missing_ok=True)
+            else:
+                keep.add(previous)
 
 
 @dataclass

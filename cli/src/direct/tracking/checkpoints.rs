@@ -24,8 +24,13 @@ fn pending(dir: &Path) -> CliResult<Vec<Pending>> {
         let Ok(step) = step.parse::<i64>() else {
             continue;
         };
+        // The trainer can rotate an older archive while we scan or upload.
+        let metadata = match entry.metadata() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            result => result?,
+        };
         if step > 0
-            && entry.file_type()?.is_file()
+            && metadata.is_file()
             && sha.len() == 64
             && sha.bytes().all(|b| b.is_ascii_hexdigit())
         {
@@ -33,7 +38,7 @@ fn pending(dir: &Path) -> CliResult<Vec<Pending>> {
                 step,
                 sha: sha.into(),
                 path: entry.path(),
-                bytes: entry.metadata()?.len(),
+                bytes: metadata.len(),
             });
         }
     }
@@ -81,6 +86,7 @@ pub(super) async fn upload(
             // A periodic and final save can represent the same optimizer
             // step with different archive digests. The first commit wins.
             Err(e) if e.status() == 409 && e.code() == "checkpoint_exists" => {}
+            Err(_) if !file.path.try_exists()? => continue,
             Err(e) if matches!(e.status(), 400 | 404 | 409 | 413 | 422) => {
                 failure.get_or_insert(e);
                 continue;
@@ -88,7 +94,11 @@ pub(super) async fn upload(
             Err(e) => return Err(e.into()),
         }
         *last = Some(last.unwrap_or_default().max(file.step));
-        fs::remove_file(file.path)?;
+        if let Err(e) = fs::remove_file(file.path) {
+            if e.kind() != io::ErrorKind::NotFound {
+                return Err(e.into());
+            }
+        }
     }
     failure.map_or(Ok(()), |e| Err(e.into()))
 }
