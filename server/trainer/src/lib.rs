@@ -34,6 +34,7 @@ pub enum Runtime {
     Preview,
     Probe,
     Standard,
+    Training,
     Nf4,
     Mlx,
 }
@@ -166,9 +167,12 @@ impl Backend {
 
 // Triton compiles extensions on the first training step. A distro Python
 // can import torch and pass device discovery yet ship without Python.h.
-fn python_args(lock: &str) -> &'static [&'static str] {
+fn python_args(lock: &str, runtime: Runtime) -> &'static [&'static str] {
     match lock {
-        "gpu" | "rocm" => &["--managed-python", "--python", "3.12"],
+        "gpu" | "rocm" if matches!(runtime, Runtime::Training | Runtime::Nf4) => {
+            &["--managed-python", "--python", "3.12"]
+        }
+        "gpu" | "rocm" => &["--python", "3.12"],
         _ => &["--python", "3.13"],
     }
 }
@@ -231,7 +235,7 @@ pub fn command_with_offline(
         }
         let mut uv = Command::new(uv::resolve(cache, offline)?);
         uv.args(["run", "--no-project", "--no-config"]);
-        uv.args(python_args(lock));
+        uv.args(python_args(lock, runtime));
         // Preview can ask Metal directly. A worker probe still needs to
         // exercise PyTorch and its optimizer before advertising GPU support.
         metal_preview = runtime == Runtime::Preview && lock == "mps";
@@ -310,10 +314,14 @@ mod tests {
     #[test]
     fn triton_requires_an_interpreter_with_headers() {
         for lock in ["gpu", "rocm"] {
-            assert!(python_args(lock).contains(&"--managed-python"));
+            for runtime in [Runtime::Training, Runtime::Nf4] {
+                assert!(python_args(lock, runtime).contains(&"--managed-python"));
+            }
+            // Existing offline conversion environments can use system Python.
+            assert_eq!(python_args(lock, Runtime::Standard), ["--python", "3.12"]);
         }
         for lock in ["cpu", "mps"] {
-            assert!(!python_args(lock).contains(&"--managed-python"));
+            assert!(!python_args(lock, Runtime::Training).contains(&"--managed-python"));
         }
     }
 

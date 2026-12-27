@@ -200,7 +200,7 @@ async fn start(
     let mut cmd = grad_runtime::command(
         &home.join("runtime"),
         device.as_deref(),
-        grad_runtime::Runtime::Standard,
+        grad_runtime::Runtime::Training,
     )?;
     let token = if existing.is_some() {
         fs::read_to_string(&key).map_err(|_|CliError::usage("This name is registered on another machine. Choose a different name or revoke the old registration."))?

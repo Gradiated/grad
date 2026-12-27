@@ -126,7 +126,7 @@ async fn launch(
         grad_runtime::command(
             &storage.join("runtime"),
             device.as_deref(),
-            grad_runtime::Runtime::Standard,
+            grad_runtime::Runtime::Training,
         )
     })
     .await??;

@@ -36,15 +36,30 @@ pub(super) async fn resume(
         return Ok(None);
     }
     if source == &old && job.report.dataset_sha256.is_empty() {
-        // A parked launch may never have started. A path alone is not
-        // evidence that the files now mounted there belong to this run.
-        let bundle = job.directory.join("artifact.grad.tar.gz");
-        let receipt = dir.join("bundle.sha256");
-        if !receipt.try_exists()? || !bundle.try_exists()? {
+        // A path alone cannot identify a remounted volume. Only explicit
+        // sync may read potentially large archives to recover that identity.
+        if !transfers || !job.directory.join("records.sha256").try_exists()? {
             return Ok(None);
         }
-        if grad_sdk::sha256_file(&bundle)? != fs::read_to_string(receipt)? {
-            return Err(job.unavailable());
+        let receipt = dir.join("bundle.sha256");
+        let bundle = job.directory.join("artifact.grad.tar.gz");
+        if receipt.try_exists()? {
+            if !bundle.try_exists()? {
+                return Ok(None);
+            }
+            if !bundle.symlink_metadata()?.is_file()
+                || grad_sdk::sha256_file(&bundle)? != fs::read_to_string(receipt)?
+            {
+                return Err(job.unavailable());
+            }
+        } else {
+            if bundle.try_exists()? || job.report.status != Status::Running {
+                return Ok(None);
+            }
+            let Some(digest) = checkpoints::snapshot(dir)? else {
+                return Ok(None);
+            };
+            job.report.dataset_sha256 = digest;
         }
     }
     let interrupted = job.report.status == Status::Running;
@@ -54,7 +69,9 @@ pub(super) async fn resume(
     if interrupted || source == &old {
         job.save(dir)?;
     }
-    if source == &old {
+    // A previous sync may have stopped between saving and removing the
+    // parked receipt. Never leave it behind when flush removes the lock.
+    if old.try_exists()? {
         fs::remove_file(old)?;
     }
     job.flush(client, dir, transfers).await?;

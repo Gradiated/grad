@@ -1137,7 +1137,7 @@ impl Live {
 fn resume_guidance(run: &Run) -> Option<String> {
     match run.compute.as_deref()? {
         "cloud" => None,
-        "local" => Some("For a local checkpoint, repeat the original training command with --local --resume RUN_DIR on the training machine.".into()),
+        "local" => Some("On the training machine, repeat the original command and add --resume RUN_DIR. Keep --compute local or --local if already present, otherwise add --local.".into()),
         name => Some(format!(
             "Private runs cannot be resumed manually. Check `grad worker list` and start a new run with `grad train --compute {name}` and the original training options."
         )),
@@ -2864,7 +2864,9 @@ mod tests {
         run.compute = Some("cloud".into());
         assert_eq!(resume_guidance(&run), None);
         run.compute = Some("local".into());
-        assert!(resume_guidance(&run).unwrap().contains("--resume RUN_DIR"));
+        let hint = resume_guidance(&run).unwrap();
+        assert!(hint.contains("add --resume RUN_DIR"));
+        assert!(hint.contains("Keep --compute local or --local"));
         run.compute = Some("lab".into());
         assert!(resume_guidance(&run).unwrap().contains("--compute lab"));
     }

@@ -91,7 +91,7 @@ async fn prepare(ctx: &Ctx, args: &mut Value, dir: &Path) -> CliResult<Runtime> 
     Ok(if args["engine"] == "mlx" && args["plan"] != true {
         Runtime::Mlx
     } else if args["plan"] != true {
-        Runtime::Standard
+        Runtime::Training
     } else if remote {
         // Fetch already installed the runtime. Check the real accelerator.
         Runtime::Probe
@@ -124,7 +124,7 @@ pub async fn calibrate(ctx: &Ctx, model: &str) -> CliResult {
     ctx.out.line(format!(
         "Calibrating {model} with synthetic examples. No runs or adapters will be saved."
     ));
-    let Some(data) = invoke(ctx, &args, Runtime::Standard).await? else {
+    let Some(data) = invoke(ctx, &args, Runtime::Training).await? else {
         return Ok(());
     };
     ctx.out.line(format!(

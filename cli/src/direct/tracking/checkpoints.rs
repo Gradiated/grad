@@ -48,6 +48,33 @@ fn pending(dir: &Path) -> CliResult<Vec<Pending>> {
     Ok(files)
 }
 
+// A legacy receipt can predate the first metric report. Its checkpoint
+// carries the original dataset digest even if no adapter was produced.
+pub(super) fn snapshot(dir: &Path) -> CliResult<Option<String>> {
+    use std::io::Read;
+    let Some(file) = pending(dir)?.into_iter().next() else {
+        return Ok(None);
+    };
+    if grad_sdk::sha256_file(&file.path)? != file.sha {
+        return Err(CliError::usage("The pending local checkpoint has changed."));
+    }
+    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(File::open(file.path)?));
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        if entry.path()? == Path::new("records.sha256")
+            && entry.header().entry_type().is_file()
+            && entry.size() == 64
+        {
+            let mut digest = String::new();
+            entry.read_to_string(&mut digest)?;
+            return Ok(Some(digest));
+        }
+    }
+    Err(CliError::usage(
+        "The pending checkpoint has no dataset digest.",
+    ))
+}
+
 // Retention is final on the server. Keep local recovery bytes outside
 // the upload queue without counting this step as a successful backup.
 fn retain_expired(file: &Pending) -> CliResult {

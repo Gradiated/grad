@@ -258,11 +258,43 @@ def exercise(home, args):
             digest = receipt.read_text()
             receipt.unlink()
             assert cli("runs", "sync")["delivered"] == 0 and parked.exists()
+            if offline:
+                # A second interrupted launch only reached its first checkpoint.
+                # A different snapshot at the same path must not be reported.
+                failed_id = "run_" + secrets.token_hex(12)
+                interrupted = original.parent / failed_id
+                interrupted.mkdir()
+                snapshots = interrupted / "records.sha256"
+                queue = parked.parent.parent / failed_id
+                queue.mkdir()
+                (queue / "delivery.lock").touch()
+                archive = next(parked.parent.glob("*.recovery"))
+                (queue / archive.name).hardlink_to(archive)
+                partial = json.loads(parked.read_text())
+                partial["directory"] = str(interrupted)
+                partial["report"]["run_id"] = failed_id
+                (queue / "unstarted.json").write_text(json.dumps(partial))
+                assert cli("runs", "sync")["delivered"] == 0
+                snapshots.write_text("0" * 64)
+                cli("runs", "sync", expect_error="run_unavailable")
+                snapshots.write_text((original / "records.sha256").read_text())
+                cli("runs", "list")
+                assert (queue / "unstarted.json").exists()
+                assert cli("runs", "sync")["delivered"] == 1
+                assert cli("runs", "get", failed_id)["status"] == "failed"
+                assert cli("runs", "checkpoints", failed_id)["data"]
             receipt.write_text("0" * 64)
             cli("runs", "sync", expect_error="run_unavailable")
             receipt.write_text(digest)
             (original / ".run.lock").unlink()
+            # Simulate interruption just after promoting the parked journal.
+            if offline:
+                cli("runs", "list")
+                assert parked.exists() and not journal.exists()
+                saved["report"]["dataset_sha256"] = (original / "records.sha256").read_text()
+                journal.write_text(json.dumps(saved))
             assert cli("runs", "sync")["delivered"] == 1
+            assert not parked.exists()
             assert cli("runs", "sync")["delivered"] == 0
         assert training.returncode == (130 if args.cancel else 0)
         state = cli("runs", "get", run_id, user="observer")
