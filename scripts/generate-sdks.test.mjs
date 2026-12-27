@@ -122,6 +122,9 @@ test("x-internal operations and the schemas only they use are left out of the pu
   assert.deepEqual(internal.filter((id) => !/Trainer|ImportRecords|ImportPart/.test(id)), [
     "localInferenceChatCompletions", "localInferenceHealth", "localInferenceMessages",
     "localInferenceModels", "localInferenceResponses",
+    "registeredWorkerCheckpoints", "registeredWorkerClaim", "registeredWorkerComplete",
+    "registeredWorkerDataset", "registeredWorkerEvents", "registeredWorkerHeartbeat",
+    "registeredWorkerProgress", "registeredWorkerUploads",
   ]);
   assert.ok(internal.length >= 8, `trainer-job ops are x-internal (${internal.length})`);
   assert.ok(!spec.files["sdks/typescript/src/generated/models.ts"].includes("export interface ClaimJobRequest"));
