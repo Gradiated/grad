@@ -876,6 +876,9 @@ fn is_valid_json_fenced(raw: &str) -> bool {
         let Some(body) = rest[nl_pos + 1..].strip_suffix("```") else {
             return false;
         };
+        if !body.trim_end_matches([' ', '\t']).ends_with('\n') {
+            return false;
+        }
         body.trim()
     } else {
         text
@@ -1142,6 +1145,7 @@ mod tests {
         for ok in [
             r#"{"a": 1}"#,
             "  [1, 2, 3]  ",
+            "\u{a0}<think>x</think>\n```json\n1e308\n  ```",
             "```json\n{\"a\": 1}\n```",
             "```JSON\n{\"a\": 1}\n```",
             "```\n{\"a\": 1}\n```",
@@ -1154,7 +1158,15 @@ mod tests {
                 "expected valid: {ok:?}"
             );
         }
+        let duplicate = format!(r#"{{"x":{}0{},"x":0}}"#, "[".repeat(127), "]".repeat(127));
         for bad in [
+            duplicate.as_str(),
+            "```json\n{} ```",
+            r#"{"amount":1e309}"#,
+            "\u{1c}{}",
+            "<think>x</think>\u{1c}{}",
+            r#""\ud800""#,
+            r#"{"\ud800":0}"#,
             "Here is JSON:\n```json\n{\"a\": 1}\n```",
             "```json\n{\"a\": 1}\n```\nDone.",
             "```json\n{\"a\": 1}\n```\n```json\n{\"b\": 2}\n```",

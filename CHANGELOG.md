@@ -7,7 +7,7 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
-- Add `json_fenced` validator across eval rubrics, GRPO trainer, CLI, OpenAPI, UI, and SDKs (accepts plain JSON or a single ` ``` ` / ` ```json ` fenced block, with shared 127-level nesting parity).
+- If you score JSON locally in Python or train with GRPO, the existing `json` validator now rejects non-finite numbers, unpaired surrogates, non-JSON whitespace and nesting beyond 127 levels, as server evals do.
 
 ## [0.10.1] - 2026-12-25
 

@@ -115,7 +115,16 @@ class ValidatorTests(unittest.TestCase):
         self.assertEqual(is_fenced('```j\u017fon\n{"a": 1}\n```', None), 0.0)
         self.assertEqual(is_fenced('<think>unclosed\n```json\n{"a": 1}\n```', None), 0.0)
         self.assertEqual(is_fenced("[" * 100_000, None), 0.0)
+        duplicate = '{"x":' + "[" * 127 + "0" + "]" * 127 + ',"x":0}'
+        for bad in ("```json\n{} ```", '{"amount":1e309}', "9" * 400, duplicate, "\x1c{}", "<think>x</think>\x1c{}", r'"\ud800"', r'{"\ud800":0}', "NaN"):
+            with self.subTest(bad=bad):
+                self.assertEqual(is_fenced(bad, None), 0.0)
+                self.assertEqual(is_json(bad, None), 0.0)
         self.assertEqual(is_json("[" * 100_000, None), 0.0)
+        self.assertEqual(is_json("{}\u00a0", None), 0.0)
+        self.assertEqual(is_json("<think>x</think>\u00a0{}", None), 1.0)
+        self.assertEqual(is_json(r'"\ud83d\ude00"', None), 1.0)
+        self.assertEqual(is_fenced("\u00a0<think>x</think>\n```json\n1e308\n  ```", None), 1.0)
         # Nesting boundary matches serde_json's default 128 remaining_depth limit (127 ok, 128 rejected)
         self.assertEqual(is_fenced("```json\n" + "[" * 127 + "0" + "]" * 127 + "\n```", None), 1.0)
         self.assertEqual(is_fenced("```json\n" + "[" * 128 + "0" + "]" * 128 + "\n```", None), 0.0)

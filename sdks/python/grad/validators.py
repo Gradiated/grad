@@ -1597,7 +1597,7 @@ class Validator:
 
 
 class JSON(Validator):
-    """1.0 when the trimmed output parses as JSON."""
+    """1.0 when the output after any leading reasoning parses as JSON."""
 
     validator = "json"
     default_name = "valid_json"
@@ -1605,50 +1605,70 @@ class JSON(Validator):
     def __call__(self, output: Any, expected: Any = None) -> float:
         """Score ``output`` locally."""
         text, _ = _text_and_expected(output, expected)
-        try:
-            json.loads(_strip_leading_think(text).strip())
-        except ValueError:
-            return 0.0
-        return 1.0
+        return 1.0 if _parses_as_json(_json_answer(text)) else 0.0
 
 
 _MAX_JSON_DEPTH = 127
 
 
-def _reject_json_constant(name: str) -> None:
-    raise ValueError(f"non-standard JSON constant {name}")
+# Unicode White_Space, as used by Rust str::trim (Python also strips U+001C–U+001F).
+_UNICODE_WHITESPACE = " \t\n\r\v\f\x85\xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000"
 
 
-def _within_json_depth(value: Any, max_depth: int = _MAX_JSON_DEPTH) -> bool:
-    """Iterative container-depth check matching serde_json's default 128 remaining_depth limit."""
-    if not isinstance(value, (dict, list)):
-        return True
-    stack: list[tuple[Any, int]] = [(value, 1)]
+def _json_members(pairs: list[tuple[str, Any]]) -> list[Any]:
+    # Keep every key and value, including overwritten members, at one container level.
+    return [item for pair in pairs for item in pair]
+
+
+def _parses_as_json(text: str) -> bool:
+    """Check serde_json's depth, finite number and Unicode constraints."""
+    try:
+        parsed = json.loads(text, object_pairs_hook=_json_members, parse_int=float)
+    except (ValueError, RecursionError):
+        return False
+
+    stack = [(parsed, 0)]
     while stack:
         node, depth = stack.pop()
-        if depth > max_depth:
+        if isinstance(node, list):
+            if depth >= _MAX_JSON_DEPTH:
+                return False
+            stack.extend((child, depth + 1) for child in node)
+        elif isinstance(node, float) and not math.isfinite(node):
             return False
-        children = node.values() if isinstance(node, dict) else node
-        for child in children:
-            if isinstance(child, (dict, list)):
-                stack.append((child, depth + 1))
+        elif isinstance(node, str) and re.search(r"[\ud800-\udfff]", node):
+            return False
     return True
 
 
+def _json_answer(text: str) -> str:
+    """Like the Rust scorer, skip whitespace only when removing leading think blocks."""
+    start = 0
+    while True:
+        after_block = start > 0
+        while start < len(text) and text[start] in _UNICODE_WHITESPACE:
+            start += 1
+        if not text.startswith("<think>", start):
+            return text[start:] if after_block else text
+        end = text.find("</think>", start)
+        if end == -1:
+            return ""
+        start = end + len("</think>")
+
+
 def _json_fenced_valid(text: str) -> bool:
-    text = _strip_leading_think(text).strip()
+    text = _json_answer(text).strip(_UNICODE_WHITESPACE)
     if not text:
         return False
     if text.startswith("```"):
         match = _JSON_FENCE_OPEN_RE.match(text)
         if match is None or not text.endswith("```"):
             return False
-        text = text[match.end() : -3].strip()
-    try:
-        parsed = json.loads(text, parse_constant=_reject_json_constant)
-    except (ValueError, RecursionError):
-        return False
-    return _within_json_depth(parsed)
+        body = text[match.end() : -3].rstrip(" \t")
+        if not body.endswith("\n"):
+            return False
+        text = body.strip(_UNICODE_WHITESPACE)
+    return _parses_as_json(text)
 
 
 class JSONFenced(Validator):
@@ -1794,7 +1814,7 @@ class Regex(Validator):
 def _unavailable(name: str) -> NotAvailableInV0Error:
     return NotAvailableInV0Error(
         f"validators.{name}",
-        "the v0 server has no such validator (built-ins: JSON, NonEmpty, ExactMatch, Regex, MathEquivalence, IFEval).",
+        "the v0 server has no such validator (built-ins: JSON, JSONFenced, NonEmpty, ExactMatch, Regex, MathEquivalence, IFEval).",
         alternative=f"Write the check as a Python function and use Scorer('{name.lower()}', fn=your_check); "
         "it runs in your process during evals.",
     )

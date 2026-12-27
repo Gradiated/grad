@@ -13,7 +13,7 @@ func TestP9BenchmarksValidatorsAndLosses(t *testing.T) {
 		t.Fatalf("unexpected benchmarks: %q, %q", grad.BenchmarkMATH500, grad.BenchmarkIFEval)
 	}
 	if grad.ValidatorMathEquivalence != "math_equivalence" || grad.ValidatorIFEval != "ifeval" || grad.ValidatorJSONFenced != "json_fenced" {
-		t.Fatalf("unexpected validators: %q, %q", grad.ValidatorMathEquivalence, grad.ValidatorIFEval)
+		t.Fatalf("unexpected validators: %q, %q, %q", grad.ValidatorMathEquivalence, grad.ValidatorIFEval, grad.ValidatorJSONFenced)
 	}
 
 	ctx := context.Background()

@@ -64,6 +64,10 @@ _LATEX_IDENT_RE = re.compile(r"\\([A-Za-z]+)")
 _ALPHA_RUN_RE = re.compile(r"[A-Za-z]+")
 
 
+# Unicode White_Space, as used by Rust str::trim (Python also strips U+001C–U+001F).
+_UNICODE_WHITESPACE = " \t\n\r\v\f\x85\xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000"
+
+
 def answer_text(reply: str, *, in_reasoning: bool = False) -> str | None:
     """Skip leading reasoning blocks, returning None if generation stopped inside one.
 
@@ -73,7 +77,7 @@ def answer_text(reply: str, *, in_reasoning: bool = False) -> str | None:
     start = 0
     while True:
         after_block = start > 0
-        while start < len(reply) and reply[start].isspace():
+        while start < len(reply) and reply[start] in _UNICODE_WHITESPACE:
             start += 1
         if not in_reasoning and not reply.startswith("<think>", start):
             return reply[start:] if after_block else reply
@@ -101,33 +105,30 @@ _JSON_FENCE_OPEN_RE = re.compile(r"^```(?:[ \t]*json)?[ \t]*\r?\n", re.IGNORECAS
 _MAX_JSON_DEPTH = 127
 
 
-def _reject_constant(name: str) -> None:
-    raise ValueError(f"non-standard JSON constant {name}")
-
-
-def _within_json_depth(value: object, max_depth: int = _MAX_JSON_DEPTH) -> bool:
-    """Iterative container-depth check matching serde_json's default 128 remaining_depth limit."""
-    if not isinstance(value, (dict, list)):
-        return True
-    stack: list[tuple[object, int]] = [(value, 1)]
-    while stack:
-        node, depth = stack.pop()
-        if depth > max_depth:
-            return False
-        children = node.values() if isinstance(node, dict) else node
-        for child in children:
-            if isinstance(child, (dict, list)):
-                stack.append((child, depth + 1))
-    return True
+def _json_members(pairs: list[tuple[str, Any]]) -> list[Any]:
+    # Keep every key and value, including overwritten members, at one container level.
+    return [item for pair in pairs for item in pair]
 
 
 def _parses_as_json(text: str) -> bool:
-    """Strict JSON check matching the eval scorer: no NaN/Infinity and same nesting limit."""
+    """Check serde_json's depth, finite number and Unicode constraints."""
     try:
-        parsed = json.loads(text, parse_constant=_reject_constant)
+        parsed = json.loads(text, object_pairs_hook=_json_members, parse_int=float)
     except (ValueError, RecursionError):
         return False
-    return _within_json_depth(parsed)
+
+    stack = [(parsed, 0)]
+    while stack:
+        node, depth = stack.pop()
+        if isinstance(node, list):
+            if depth >= _MAX_JSON_DEPTH:
+                return False
+            stack.extend((child, depth + 1) for child in node)
+        elif isinstance(node, float) and not math.isfinite(node):
+            return False
+        elif isinstance(node, str) and re.search(r"[\ud800-\udfff]", node):
+            return False
+    return True
 
 
 def json_fenced_valid(output: str) -> bool:
@@ -138,18 +139,18 @@ def json_fenced_valid(output: str) -> bool:
     unwrapped = answer_text(output)
     if unwrapped is None:
         return False
-    text = unwrapped.strip()
+    text = unwrapped.strip(_UNICODE_WHITESPACE)
     if not text:
         return False
     if text.startswith("```"):
         match = _JSON_FENCE_OPEN_RE.match(text)
         if match is None or not text.endswith("```"):
             return False
-        # A second fence or trailing prose makes the body invalid JSON; backticks inside strings are fine.
-        candidate = text[match.end() : -3].strip()
-    else:
-        candidate = text
-    return _parses_as_json(candidate)
+        body = text[match.end() : -3].rstrip(" \t")
+        if not body.endswith("\n"):
+            return False
+        text = body.strip(_UNICODE_WHITESPACE)
+    return _parses_as_json(text)
 
 
 def normalize_validator(name: str | None) -> str:
@@ -570,7 +571,7 @@ def build_validator(name: str | None, pattern: str | None = None) -> tuple[str, 
     if canonical == "contains":
         return canonical, lambda output, ref: 1.0 if ref is not None and ref.strip() and ref.strip() in output else 0.0
     if canonical == "json":
-        return canonical, lambda output, _ref: 1.0 if _parses_as_json(output.strip()) else 0.0
+        return canonical, lambda output, _ref: 1.0 if _parses_as_json(answer_text(output) or "") else 0.0
     if canonical == "json_fenced":
         return canonical, lambda output, _ref: 1.0 if json_fenced_valid(output) else 0.0
     if canonical == "non_empty":
