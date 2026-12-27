@@ -81,6 +81,9 @@ pub(super) async fn report(
     if !state
         .catalog
         .contains(config["model"].as_str().unwrap_or_default())
+        // An existing run keeps its immutable settings even if an operator
+        // removes the model while the device is offline.
+        && state.store.run(ws, &body.run_id).await?.is_none()
     {
         return Err(Problem::invalid("Expected a catalog model."));
     }

@@ -161,6 +161,13 @@ impl Delivery {
         Ok(())
     }
 
+    fn unstarted(&self, dir: &Path) -> io::Result<bool> {
+        Ok(self.report.dataset_sha256.is_empty()
+            && !self.directory.join("records.sha256").try_exists()?
+            && !dir.join("bundle.sha256").try_exists()?
+            && checkpoints::remaining(dir) == Some(0))
+    }
+
     fn unavailable(&self) -> CliError {
         CliError::general(
             "run_unavailable",
@@ -429,11 +436,7 @@ pub(super) async fn execute(
     }
     // Only discard a launch that never produced a run. A completed run
     // or a known snapshot must survive a temporarily disconnected volume.
-    let delivered = if result.is_err()
-        && job.report.dataset_sha256.is_empty()
-        && matches!(job.directory.try_exists(), Ok(false))
-        && checkpoints::remaining(&dir) == Some(0)
-    {
+    let delivered = if result.is_err() && job.unstarted(&dir).unwrap_or(false) {
         let _ = fs::remove_file(dir.join("state.json"));
         let _ = fs::remove_file(dir.join("delivery.lock"));
         let _ = fs::remove_dir(&dir);
@@ -538,20 +541,26 @@ pub(crate) async fn sync(ctx: &Ctx, client: &Client, transfers: bool) -> CliResu
     let mut delivered = Vec::new();
     let mut first_error = None;
     for entry in fs::read_dir(root)? {
-        let entry = entry?;
-        if !entry.file_type()?.is_dir() {
-            continue;
-        }
-        let dir = entry.path();
+        let dir = match entry.and_then(|e| Ok((e.path(), e.file_type()?))) {
+            Ok((path, kind)) if kind.is_dir() => path,
+            Ok(_) => continue,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                first_error.get_or_insert(e.into());
+                continue;
+            }
+        };
         match recovery::resume(client, &account, &dir, transfers).await {
-            Ok(Some(run)) => delivered.push(run),
+            Ok(Some(run)) => {
+                checkpoints::warn_expired(ctx, &dir);
+                delivered.push(run);
+            }
             Ok(None) => {}
             Err(err) => {
                 // A broken or unavailable run must not block other deliveries.
                 first_error.get_or_insert(err);
             }
         }
-        checkpoints::warn_expired(ctx, &dir);
     }
     first_error.map_or(Ok(delivered), Err)
 }

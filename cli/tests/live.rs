@@ -1141,7 +1141,16 @@ fn direct_plan_and_train_share_a_config_without_a_profile() {
     let saved: Value =
         serde_json::from_slice(&std::fs::read(path.parent().unwrap().join("plan.json")).unwrap())
             .unwrap();
-    assert_eq!(saved, plan.json()["data"]);
+    // Free RAM is sampled separately at preview and launch.
+    let stable_plan = |mut value: Value| {
+        value["local_plan"]
+            .as_object_mut()
+            .unwrap()
+            .remove("available_gib")
+            .unwrap();
+        value
+    };
+    assert_eq!(stable_plan(saved), stable_plan(plan.json()["data"].take()));
     assert!(home
         .dir
         .join(output["export"].as_str().unwrap())

@@ -35,11 +35,27 @@ pub(super) async fn resume(
     if !job.owner.matches(account) {
         return Ok(None);
     }
-    if source == &old {
-        fs::rename(old, path)?;
+    if source == &old && job.report.dataset_sha256.is_empty() {
+        // A parked launch may never have started. A path alone is not
+        // evidence that the files now mounted there belong to this run.
+        let bundle = job.directory.join("artifact.grad.tar.gz");
+        let receipt = dir.join("bundle.sha256");
+        if !receipt.try_exists()? || !bundle.try_exists()? {
+            return Ok(None);
+        }
+        if grad_sdk::sha256_file(&bundle)? != fs::read_to_string(receipt)? {
+            return Err(job.unavailable());
+        }
     }
-    if job.report.status == Status::Running && !recover(&mut job, dir)? {
+    let interrupted = job.report.status == Status::Running;
+    if interrupted && !recover(&mut job, dir)? {
         return Ok(None);
+    }
+    if interrupted || source == &old {
+        job.save(dir)?;
+    }
+    if source == &old {
+        fs::remove_file(old)?;
     }
     job.flush(client, dir, transfers).await?;
     Ok(Some(
@@ -57,9 +73,21 @@ fn available(result: Result<(), fs::TryLockError>) -> io::Result<bool> {
 
 // Absence of a bundle means failure only in a verified, idle run directory.
 fn recover(job: &mut Delivery, dir: &Path) -> CliResult<bool> {
-    let guard = File::open(job.directory.join(".run.lock")).map_err(|_| job.unavailable())?;
-    if !available(guard.try_lock_shared())? {
+    if job.unstarted(dir)? {
+        // A crash before the trainer created its snapshot. Leave the
+        // receipt dormant in case the volume is simply disconnected.
         return Ok(false);
+    }
+    let guard = match File::open(job.directory.join(".run.lock")) {
+        Ok(file) => Some(file),
+        // Older runs predate the lock. New trainers create it before the snapshot.
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(_) => return Err(job.unavailable()),
+    };
+    if let Some(lock) = &guard {
+        if !available(lock.try_lock_shared())? {
+            return Ok(false);
+        }
     }
     let bundle = job.directory.join("artifact.grad.tar.gz");
     let complete = match bundle.symlink_metadata() {
@@ -77,6 +105,5 @@ fn recover(job: &mut Delivery, dir: &Path) -> CliResult<bool> {
     } else {
         Status::Failed
     };
-    job.save(dir)?;
     Ok(true)
 }

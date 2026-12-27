@@ -192,12 +192,19 @@ def exercise(home, args):
         plan = cli(*train, "--plan")
         assert plan["sharing"]["dataset"] is False and plan["sharing"]["model"] is True
         assert not (device / ".grad/runs").exists()
+        # A tiny run can finish before the first periodic report. Start it
+        # disconnected to exercise replay independently of machine speed.
+        offline = args.drop and args.tiny
+        if offline:
+            stop()
         training = cli(*train, background=True)
         deadline = time.monotonic() + 180
-        while training.poll() is None and time.monotonic() < deadline:
+        while time.monotonic() < deadline:
             runs = list((device / ".grad/runs").glob("run_*"))
             if runs:
                 run_id = runs[0].name
+                if offline:
+                    break
                 try:
                     state = cli("runs", "get", run_id, user="observer")
                 except RuntimeError as err:
@@ -206,10 +213,12 @@ def exercise(home, args):
                 else:
                     assert state["compute"] == "local" and state["status"] == "running"
                     break
+            if training.poll() is not None and not offline:
+                raise AssertionError("Training exited before reporting progress")
             time.sleep(.3)
         else:
             raise AssertionError("No progress visible during training")
-        if args.drop:
+        if args.drop and not offline:
             stop()
         if args.cancel:
             assert cli("runs", "cancel", run_id, user="observer")["cancel_requested"]
@@ -233,8 +242,26 @@ def exercise(home, args):
             cli("runs", "sync", expect_error="run_unavailable")
             assert json.loads(journal.read_text()) == saved
             moved.rename(original)
+            # A killed launch without a snapshot must not poison future syncs.
+            stalled = journal.parent.parent / "unstarted"
+            stalled.mkdir()
+            (stalled / "delivery.lock").touch()
+            stale = json.loads(journal.read_text())
+            stale["directory"] = str(home / "not-started")
+            stale["report"]["dataset_sha256"] = ""
+            (stalled / "state.json").write_text(json.dumps(stale))
             # An older CLI parked missing snapshots under this name.
-            journal.rename(journal.with_name("unstarted.json"))
+            saved["report"]["dataset_sha256"] = ""
+            journal.write_text(json.dumps(saved))
+            parked = journal.rename(journal.with_name("unstarted.json"))
+            receipt = parked.parent / "bundle.sha256"
+            digest = receipt.read_text()
+            receipt.unlink()
+            assert cli("runs", "sync")["delivered"] == 0 and parked.exists()
+            receipt.write_text("0" * 64)
+            cli("runs", "sync", expect_error="run_unavailable")
+            receipt.write_text(digest)
+            (original / ".run.lock").unlink()
             assert cli("runs", "sync")["delivered"] == 1
             assert cli("runs", "sync")["delivered"] == 0
         assert training.returncode == (130 if args.cancel else 0)
