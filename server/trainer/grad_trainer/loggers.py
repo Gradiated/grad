@@ -20,6 +20,7 @@ import urllib.parse
 import uuid
 from typing import Any, Callable
 
+from . import logs
 from .providers.http import HttpClient
 
 TIMEOUT_S = 10.0
@@ -201,12 +202,16 @@ class Loggers:
 
         # On reclaim, a slow endpoint must not consume another tracker's grace.
         # Daemons let the worker exit even if an HTTP call outlives the deadline.
-        threads = [
-            threading.Thread(target=self._call, args=(tracker, "finish", status), daemon=True)
-            for tracker in trackers
-        ]
-        for thread in threads:
-            thread.start()
+        threads = []
+        for tracker in trackers:
+            try:
+                thread = threading.Thread(target=self._call, args=(tracker, "finish", status), daemon=True)
+                thread.start()
+            except (RuntimeError, OSError) as exc:
+                # The warning callback can make a network request during hand-back.
+                logs.log("warn", f"Could not start {tracker.name} finalizer: {_describe(exc)}")
+                continue
+            threads.append(thread)
         for thread in threads:
             thread.join(max(0.0, deadline - time.monotonic()))
 

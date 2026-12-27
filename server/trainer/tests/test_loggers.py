@@ -8,6 +8,7 @@ import os
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
@@ -127,6 +128,19 @@ class LoggerTests(unittest.TestCase):
         self.assertEqual(streams[2], {"complete": True, "exitcode": 1})
         auth = fake.requests[0][2]["Authorization"]
         self.assertEqual(base64.b64decode(auth.split()[1]).decode(), "api:k")
+
+    def test_reclaim_joins_only_tracker_threads_that_started(self) -> None:
+        group = loggers.Loggers([], RUN, self.fail)
+        group.active = [mock.Mock() for _ in range(3)]
+        first, failed, last = mock.Mock(), mock.Mock(), mock.Mock()
+        failed.start.side_effect = RuntimeError("can't start new thread")
+        with mock.patch.object(loggers.threading, "Thread", side_effect=[first, failed, last]):
+            group.finish("abandoned", deadline=time.monotonic() + 1)
+        for thread in (first, last):
+            thread.start.assert_called_once()
+            thread.join.assert_called_once()
+        failed.join.assert_not_called()
+        self.assertEqual(group.active, [])
 
     def test_failures_disable_one_tracker_and_never_raise(self) -> None:
         fake = self.tracker({**WANDB_REPLIES, "/files/": (500, {})})
