@@ -17622,6 +17622,10 @@ paths:
     post:
       operationId: registeredWorkerClaim
       summary: Claim training assigned to the registered machine or withdraw availability
+      description: >-
+        Set worker_id to the id returned by registration, optionally followed by a hyphen
+        and 1–32 ASCII alphanumeric characters to identify a worker process.
+        Other IDs receive 403 worker_host_mismatch.
       tags: *a5
       x-internal: true
       security:
