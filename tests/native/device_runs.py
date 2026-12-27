@@ -153,12 +153,14 @@ def exercise(home, args):
                     fcntl.flock(held, fcntl.LOCK_SH)
                     started = cli(*start_args, user="observer")
                     assert not cli("worker", "list")["data"][0].get("last_seen_at")
+                cli(*start_args, user="observer", expect_error="already running on this machine")
                 assert cli("worker", "list")["data"][0]["id"] == started["worker"]["id"]
                 assert [v["name"] for v in cli("compute", "list")] == ["local", name]
                 key = secrets.token_hex(16)
                 submitted = cli(*train, "--idempotency-key", key)
                 again = cli(*train, "--idempotency-key", key)
                 assert submitted["id"] == again["id"]
+                assert all("Local training on" not in msg for msg in submitted.get("warnings", []))
                 drained = False
                 for _ in range(150):
                     if not drained and cli("compute", "list")[1].get("active_run_id") == submitted["id"]:

@@ -164,6 +164,15 @@ impl Backend {
     }
 }
 
+// Triton compiles extensions on the first training step. A distro Python
+// can import torch and pass device discovery yet ship without Python.h.
+fn python_args(lock: &str) -> &'static [&'static str] {
+    match lock {
+        "gpu" | "rocm" => &["--managed-python", "--python", "3.12"],
+        _ => &["--python", "3.13"],
+    }
+}
+
 fn device_selector<'a>(requested: Option<&'a str>, inherited: Option<&'a str>) -> &'a str {
     requested
         .into_iter()
@@ -220,13 +229,9 @@ pub fn command_with_offline(
         if backend == Backend::Auto && lock == "cpu" {
             device = "cpu";
         }
-        let python = if matches!(lock, "gpu" | "rocm") {
-            "3.12"
-        } else {
-            "3.13"
-        };
         let mut uv = Command::new(uv::resolve(cache, offline)?);
-        uv.args(["run", "--no-project", "--no-config", "--python", python]);
+        uv.args(["run", "--no-project", "--no-config"]);
+        uv.args(python_args(lock));
         // Preview can ask Metal directly. A worker probe still needs to
         // exercise PyTorch and its optimizer before advertising GPU support.
         metal_preview = runtime == Runtime::Preview && lock == "mps";
@@ -299,6 +304,16 @@ mod tests {
             "auto", "cpu", "mps", "cuda", "cuda:1", "rocm", "rocm:2", "xpu:0",
         ] {
             assert!(Backend::parse(selector).is_ok(), "{selector}");
+        }
+    }
+
+    #[test]
+    fn triton_requires_an_interpreter_with_headers() {
+        for lock in ["gpu", "rocm"] {
+            assert!(python_args(lock).contains(&"--managed-python"));
+        }
+        for lock in ["cpu", "mps"] {
+            assert!(!python_args(lock).contains(&"--managed-python"));
         }
     }
 

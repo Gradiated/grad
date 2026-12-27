@@ -810,7 +810,15 @@ pub async fn train(ctx: &Ctx, a: TrainArgs) -> CliResult {
         ));
     }
     let worker = match worker {
-        Some(name) => Some(super::worker::lookup(&c, &name).await?),
+        Some(name) => {
+            let machine = super::worker::lookup(&c, &name).await?;
+            if machine.last_seen_at.is_none() {
+                ctx.out.warn(format!(
+                    "{name} has never connected. The run will queue until it starts. Check `grad worker list` and the startup log on {name}."
+                ));
+            }
+            Some(machine)
+        }
         None => None,
     };
     if cloud
@@ -1125,6 +1133,17 @@ impl Live {
     }
 }
 
+// Only workspace queue runs support the resume endpoint.
+fn resume_guidance(run: &Run) -> Option<String> {
+    match run.compute.as_deref()? {
+        "cloud" => None,
+        "local" => Some("For a local checkpoint, repeat the original training command with --local --resume RUN_DIR on the training machine.".into()),
+        name => Some(format!(
+            "Private runs cannot be resumed manually. Check `grad worker list` and start a new run with `grad train --compute {name}` and the original training options."
+        )),
+    }
+}
+
 /// Follow a run until it finishes: the full-screen view on a terminal, metric
 /// lines otherwise. Returns the terminal run and earliest observed held-out eval loss.
 async fn follow_run(
@@ -1170,7 +1189,7 @@ async fn follow_run(
         Ok(r) => Ok(r),
         Err(SdkError::RunFailed(r)) => {
             let mut err = CliError::from(SdkError::RunFailed(r.clone()));
-            err.hint = Some(match r.status {
+            err.hint = Some(resume_guidance(&r).unwrap_or_else(|| match r.status {
                 RunStatus::StoppedBudget => format!(
                     "The run hit its cost cap ({} spent). Raise it and continue: grad runs resume {} --max-cost-usd <USD>",
                     usd(r.cost_usd),
@@ -1186,7 +1205,7 @@ async fn follow_run(
                     "Inspect it with `grad runs get {}`; resume from the last checkpoint with `grad runs resume {}`",
                     r.id, r.id
                 ),
-            });
+            }));
             Err(err)
         }
         Err(e) => Err(e.into()),
@@ -2541,6 +2560,9 @@ pub async fn runs(ctx: &Ctx, action: RunsCmd) -> CliResult {
                 r.status.is_terminal() && r.status != RunStatus::Completed
             })
             .await?;
+            if let Some(hint) = resume_guidance(&r) {
+                return Err(CliError::usage("This run cannot use grad runs resume.").hint(hint));
+            }
             let r = c.runs().resume(&r.id, cap).await?;
             // The next claim starts a new attempt; `attempt` is still the last one.
             if !progress_jsonl {
@@ -2833,6 +2855,18 @@ mod tests {
             .collect(),
         );
         assert_eq!(eval_metrics_cell(&m), format!("eval_loss={}", num(0.5)));
+    }
+
+    #[test]
+    fn resume_guidance_matches_the_executor() {
+        let mut run = Run::default();
+        assert_eq!(resume_guidance(&run), None);
+        run.compute = Some("cloud".into());
+        assert_eq!(resume_guidance(&run), None);
+        run.compute = Some("local".into());
+        assert!(resume_guidance(&run).unwrap().contains("--resume RUN_DIR"));
+        run.compute = Some("lab".into());
+        assert!(resume_guidance(&run).unwrap().contains("--compute lab"));
     }
 
     #[test]

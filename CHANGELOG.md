@@ -7,6 +7,12 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
+### Fixed
+
+- CUDA and ROCm training now use a managed Python with the headers needed to compile GPU kernels.
+- Private workers report duplicate starts and warn before queuing on a machine that has never polled.
+- Failed runs now suggest recovery commands for the machine that ran them.
+
 ## [0.12.0] - 2026-12-27
 
 ### Upgrading

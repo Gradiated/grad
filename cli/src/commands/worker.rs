@@ -183,6 +183,18 @@ async fn start(
     setup
         .try_lock()
         .map_err(|_| CliError::usage("Worker registration already in progress."))?;
+    // Fail fast before starting another Python runtime. The trainer still
+    // takes the exclusive lock itself to arbitrate concurrent starts.
+    if let Ok(lock) = fs::File::options()
+        .write(true)
+        .open(dir.join("jobs/worker.lock"))
+    {
+        if matches!(lock.try_lock(), Err(fs::TryLockError::WouldBlock)) {
+            return Err(CliError::usage(format!(
+                "{name} is already running on this machine. Check `grad worker list` or run `grad worker drain {name}` to stop it after the current job."
+            )));
+        }
+    }
     let existing = c.workers().await?.data.into_iter().find(|w| w.name == name);
     let key = dir.join("credential");
     let mut cmd = grad_runtime::command(

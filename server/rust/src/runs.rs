@@ -326,11 +326,11 @@ pub(super) async fn resolve(
     if let Some(specs) = evals {
         checkpoint_evals(state, ws, &mut plan, specs).await?;
     }
-    if let Some(notice) = &state.local_notice {
+    if let Some(notice) = state.local_notice.as_deref().filter(|_| !private) {
         let warnings = plan["warnings"]
             .as_array_mut()
             .ok_or_else(Problem::internal)?;
-        warnings.insert(0, Value::from(notice.as_ref()));
+        warnings.insert(0, Value::from(notice));
     }
     if let Some(project) = project {
         plan["project_id"] = project.into();
