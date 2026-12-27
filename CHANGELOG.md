@@ -7,7 +7,17 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
-- Registered training machines now use `/v1/workers/trainer-jobs/`. Upgrade the server and worker CLI together, then restart registered workers. Keep `/v1/trainer-jobs/` private for platform workers.
+## [0.12.0] - 2026-12-27
+
+### Upgrading
+
+**Breaking change for registered training machines.** A registered worker on 0.11.0 cannot claim jobs from a 0.12.0 server, and a 0.12.0 worker cannot claim jobs from a 0.11.0 server. A version mismatch can look like a rejected registration. Upgrading a server during training can interrupt active jobs. ([#322](https://github.com/Gradiated/grad/pull/322))
+
+1. On each registered machine, run `grad worker drain NAME` and wait for the current job to finish and the worker to exit.
+2. Upgrade the worker CLI to 0.12.0 while the worker is stopped.
+   - If you self-host, upgrade all server replicas to 0.12.0 before restarting workers. Route `/v1/workers` and its subpaths to the workspace API over HTTPS. Keep `/v1/trainer-jobs/` private for platform workers.
+   - If you use Grad Cloud, wait until the service supports registered workers before starting the new CLI worker. Grad handles the server upgrade.
+3. Restart each worker using its original `grad worker start` command and environment. Preserve `--device` and `--detach` if used. Omitting `--device` can select a different GPU.
 
 ## [0.11.0] - 2026-12-27
 
