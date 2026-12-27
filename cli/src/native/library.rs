@@ -92,6 +92,7 @@ fn insert(name: String, base: &str, data: &Value, cached: bool) -> CliResult<Str
             "INSERT INTO bundles(id,name,base,format,digest,run,path,created)
          VALUES(?1,?2,?3,?4,?5,?6,?7,CASE WHEN ?8 THEN 0 ELSE CAST(unixepoch('subsec')*1000 AS INTEGER) END)
          ON CONFLICT(id) DO UPDATE SET path=excluded.path,
+           rowid=CASE WHEN bundles.created=0 THEN excluded.rowid ELSE bundles.rowid END,
            run=CASE WHEN ?8 AND bundles.created<>0 THEN bundles.run ELSE excluded.run END,
            created=CASE WHEN bundles.created=0 THEN excluded.created ELSE bundles.created END",
             params![id, name, base, data["format"].as_str(), digest, run, path, cached],
@@ -178,7 +179,7 @@ pub fn list() -> CliResult<Vec<Artifact>> {
 }
 
 fn select(rows: &mut [Artifact], pins: &mut BTreeMap<String, String>) {
-    // Stable sort preserves reverse insertion order within the cache
+    // Stable sort preserves most recently downloaded order within the cache
     // (created = 0), behind all locally produced versions.
     rows.sort_by_key(|row| std::cmp::Reverse(row.created));
     for row in rows {

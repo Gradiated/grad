@@ -343,6 +343,8 @@ grad serve support@2026-12-01-1 --detach
 
 Cloud chat and inference qualify a supported LoRA as a workspace serving version. This requires publication and inference permissions and uses standard inference pricing. Production traffic stays on the existing version. Use `grad deploy` to change it. Local serving downloads and verifies the bundle before preparing it. Use the resulting local digest version for offline work. Local files always require local compute.
 
+When you set a profile, API key or endpoint explicitly (including through environment variables), a missing workspace version is an error. To use a standalone version with the same name, run `grad chat support@latest --local --offline`. Among downloaded copies the latest pull wins. Local training results and explicit pins take precedence.
+
 ### Tune local inference
 
 `grad models recommend --json` shows the detected hardware and each model's estimated memory at the selected context and quantization. `grad ps --json` shows the running engine and profile. Use `--device cpu` to force managed CPU inference or `--device auto` to leave placement to llama.cpp. An explicit `GRAD_LLAMA_SERVER` keeps its own launch settings.
