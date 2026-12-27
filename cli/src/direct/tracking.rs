@@ -329,7 +329,7 @@ pub(super) async fn execute(
     };
     if !delivered && dir.exists() {
         ctx.out.warn(format!(
-            "Workspace delivery for {run_id} is pending. Run grad runs list when connected to retry."
+            "Workspace delivery for {run_id} is pending. Run grad runs sync when connected to retry."
         ));
     }
     if let Ok(Some(data)) = &mut result {
@@ -338,9 +338,31 @@ pub(super) async fn execute(
         data["sharing"]["delivered"] = json!(delivered);
         if let Some(id) = &job.validation {
             data["sharing"]["model_import_id"] = json!(id);
-            ctx.out.note(format!(
-                "Workspace validation {id} · check grad runs get {run_id} for the saved version."
-            ));
+            let api = client.artifacts();
+            let opts = grad_sdk::WaitOptions::default();
+            let validation = api.wait_import(id, &opts);
+            match tokio::time::timeout(Duration::from_secs(20), validation).await {
+                Ok(Ok(artifact))
+                    if artifact.run_id.as_deref() == Some(&run_id)
+                        && artifact.workspace_id == job.owner.workspace =>
+                {
+                    ctx.out
+                        .note(format!("Workspace model ready · grad chat {}", artifact.id));
+                    data["sharing"]["model_status"] = json!("ready");
+                    data["sharing"]["model_version"] = json!(artifact.id);
+                    data["sharing"]["model_sha256"] = json!(artifact.sha256);
+                }
+                Ok(Err(grad_sdk::Error::ArtifactImportFailed(failed))) => {
+                    data["sharing"]["model_status"] = json!("failed");
+                    ctx.out.warn(format!("Workspace validation failed for {id}. Local model retained. Check grad artifacts get-import {} ({})",id,failed.error_code.as_deref().unwrap_or("validation error")));
+                }
+                _ => {
+                    data["sharing"]["model_status"] = json!("pending");
+                    ctx.out.note(format!(
+                        "Workspace validation pending · grad artifacts get-import {id}"
+                    ));
+                }
+            }
         }
     }
     result
@@ -368,60 +390,70 @@ async fn model_snapshot(path: PathBuf, digest: String) -> CliResult<tempfile::Te
 }
 
 pub(crate) async fn retry(ctx: &Ctx, client: &Client) {
-    let Some(account) = owner(client) else { return };
-    let Ok(root) = outbox() else { return };
-    let Ok(entries) = fs::read_dir(root) else {
-        return;
-    };
-    let retry = async {
-        for entry in entries.flatten() {
-            if !entry.file_type().is_ok_and(|t| t.is_dir()) {
-                continue;
-            }
-            let dir = entry.path();
-            let Ok(lock) = File::open(&dir) else { continue };
-            if lock.try_lock().is_err() {
-                continue;
-            }
-            let Ok(state) = fs::read(dir.join("state.json")) else {
-                continue;
-            };
-            let Ok(mut job) = serde_json::from_slice::<Delivery>(&state) else {
-                continue;
-            };
-            if job.owner != account {
-                continue;
-            }
-            if job.report.status == Status::Running {
-                // A killed CLI leaves its journal behind. The trainer may
-                // still be unwinding. Wait for its own lock before recovery.
-                if let Ok(f) = File::open(job.directory.join(".run.lock")) {
-                    if f.try_lock_shared().is_err() {
-                        continue;
-                    }
-                }
-                job.report.status = if job.directory.join("artifact.grad.tar.gz").is_file() {
-                    Status::Completed
-                } else {
-                    Status::Failed
-                };
-                if job.save(&dir).is_err() {
+    if owner(client).is_some()
+        && !matches!(
+            tokio::time::timeout(Duration::from_secs(4), sync(client)).await,
+            Ok(Ok(_))
+        )
+    {
+        ctx.out
+            .warn("Workspace delivery pending. Run grad runs sync to finish.");
+    }
+}
+
+pub(crate) async fn sync(client: &Client) -> CliResult<usize> {
+    let account = owner(client)
+        .ok_or_else(|| CliError::usage("Sign in with grad login to sync local runs."))?;
+    let root = outbox()?;
+    if !root.try_exists()? {
+        return Ok(0);
+    }
+    let entries = fs::read_dir(root)?;
+    let mut delivered = 0;
+    let mut first_error = None;
+    for entry in entries.flatten() {
+        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let dir = entry.path();
+        let Ok(lock) = File::open(&dir) else { continue };
+        if lock.try_lock().is_err() {
+            continue;
+        }
+        let Ok(state) = fs::read(dir.join("state.json")) else {
+            continue;
+        };
+        let Ok(mut job) = serde_json::from_slice::<Delivery>(&state) else {
+            continue;
+        };
+        if job.owner != account {
+            continue;
+        }
+        if job.report.status == Status::Running {
+            // A killed CLI leaves its journal behind. The trainer may
+            // still be unwinding. Wait for its own lock before recovery.
+            if let Ok(f) = File::open(job.directory.join(".run.lock")) {
+                if f.try_lock_shared().is_err() {
                     continue;
                 }
             }
-            if job.flush(client, &dir).await.is_err() {
-                ctx.out
-                    .warn(format!("Pending device report for {}.", job.report.run_id));
+            job.report.status = if job.directory.join("artifact.grad.tar.gz").is_file() {
+                Status::Completed
+            } else {
+                Status::Failed
+            };
+            if job.save(&dir).is_err() {
+                continue;
             }
         }
-    };
-    if tokio::time::timeout(Duration::from_secs(4), retry)
-        .await
-        .is_err()
-    {
-        ctx.out
-            .warn("Some device reports are pending. The workspace view may be incomplete.");
+        match job.flush(client, &dir).await {
+            Ok(_) => delivered += 1,
+            Err(err) => {
+                first_error.get_or_insert(err);
+            }
+        }
     }
+    first_error.map_or(Ok(delivered), Err)
 }
 
 #[test]

@@ -92,8 +92,10 @@ impl Store {
         {
             return Err(StoreError::Conflict);
         }
-        if current == "running" && offset == cursor {
-            for metric in metrics {
+        // A lost response can leave the journal behind the server. Apply
+        // only the missing suffix, even if the retry also closes the run.
+        if current == "running" && offset + metrics.len() as i64 >= cursor {
+            for metric in metrics.iter().skip((cursor - offset) as usize) {
                 let mut point = metric.clone();
                 let next = point["step"]
                     .as_i64()

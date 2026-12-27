@@ -1822,6 +1822,8 @@ pub enum ProjectsCmd {
 
 #[derive(Subcommand, Debug)]
 pub enum RunsCmd {
+    /// Finish sending pending local run reports and models to the original workspace
+    Sync,
     /// Plan a training run: resolve defaults and estimate cost ($0)
     #[command(after_help = "\
 Examples:

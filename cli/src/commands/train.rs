@@ -2068,6 +2068,11 @@ pub async fn runs(ctx: &Ctx, action: RunsCmd) -> CliResult {
     let out = &ctx.out;
     match action {
         RunsCmd::Plan(_) | RunsCmd::Create(_) => unreachable!(),
+        RunsCmd::Sync => {
+            let count = crate::direct::tracking::sync(&c).await?;
+            out.line(format!("Delivered {count} pending local run(s)."));
+            return out.done(&serde_json::json!({"delivered":count}));
+        }
         RunsCmd::List {
             project,
             all_projects,

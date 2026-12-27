@@ -4710,7 +4710,16 @@ async fn device_reports_are_isolated_monotone_and_never_runnable() {
         metrics: &[],
         ..report()
     };
-    s.report_device("a", finish()).await.unwrap();
+    // Lose the first ACK, then deliver cancellation with the original batch.
+    s.report_device(
+        "a",
+        DeviceReport {
+            status: "cancelled",
+            ..report()
+        },
+    )
+    .await
+    .unwrap();
     s.report_device("a", finish()).await.unwrap();
     assert!(s.report_device("a", report()).await.is_err());
     assert!(s.resume_training("a", id, None).await.is_err());
