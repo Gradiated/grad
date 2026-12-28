@@ -106,10 +106,13 @@ struct Delivery {
     // Preserve the trainer's actual stopping point across interrupted restores.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     final_step: Option<u64>,
-    // A checkpoint is a lower bound. Only the stopped trainer or an explicit
-    // user decision can establish that a torn last row is really the end.
+    // Recorded only when the trainer stops, never inferred from a restore.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     final_bytes: Option<u64>,
+    // Once the workspace has accepted an explicit recovery, only the
+    // checkpoint transfers remain. A later restore cannot reopen the cursor.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    salvage_acked: bool,
     #[serde(default)]
     bundle_sha: Option<String>,
     #[serde(default)]
@@ -128,7 +131,7 @@ const METRIC_BATCH_SIZE: usize = 128;
 enum MetricMode {
     Normal,
     ProgressOnly,
-    Salvage,
+    Salvage(Option<u64>),
 }
 
 fn read_metrics(
@@ -139,11 +142,9 @@ fn read_metrics(
 ) -> io::Result<(Vec<DeviceMetric>, u64)> {
     // The trainer creates the log before publishing the adapter.
     let completed = *status == Status::Completed;
-    if completed && !path.symlink_metadata()?.is_file() {
-        return Err(io::Error::other("Expected a regular metrics file."));
-    }
-    let file = match File::open(path) {
-        Ok(f) => f,
+    let file = match path.symlink_metadata() {
+        Ok(meta) if meta.is_file() => File::open(path)?,
+        Ok(_) => return Err(io::Error::other("Expected a regular metrics file.")),
         // A launch can fail before creating its log. An absent run directory
         // is ambiguous even at offset zero, as the volume may be offline.
         Err(e)
@@ -199,7 +200,7 @@ fn read_metrics(
             damaged = true;
             continue;
         };
-        if damaged && mode != MetricMode::Salvage {
+        if damaged && !matches!(mode, MetricMode::Salvage(_)) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "A metric before the last readable row is corrupt.",
@@ -238,6 +239,7 @@ impl Delivery {
             "bundle.sha256",
             "rejected",
             "step-notice",
+            "metrics-notice",
             "delivery.lock",
         ] {
             let _ = fs::remove_file(dir.join(marker));
@@ -269,6 +271,9 @@ impl Delivery {
     fn log_bytes(&self) -> CliResult<Option<u64>> {
         match self.directory.join("metrics.jsonl").symlink_metadata() {
             Ok(meta) if meta.is_file() => Ok(Some(meta.len())),
+            Ok(_) => Err(self
+                .unavailable()
+                .hint("Restore metrics.jsonl as a regular file, then retry grad runs sync.")),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
             _ => Err(self.unavailable()),
         }
@@ -350,6 +355,7 @@ impl Delivery {
             dir,
             &self.report.run_id,
             &self.owner,
+            Some(&self.report.dataset_sha256),
             &mut self.backed_up_step,
         )
         .await?;
@@ -358,10 +364,13 @@ impl Delivery {
     }
 
     fn metric_batch(&self, mode: MetricMode) -> CliResult<(Vec<DeviceMetric>, u64)> {
-        if mode == MetricMode::Salvage && self.final_bytes.is_none_or(|n| n < self.position) {
-            // The remaining file cannot contain any new complete rows.
-            return Ok((vec![], self.position));
-        }
+        let boundary = match mode {
+            MetricMode::Salvage(len) if len.is_none_or(|n| n < self.position) => {
+                return Ok((vec![], self.position));
+            }
+            MetricMode::Salvage(len) => len,
+            _ => self.final_bytes,
+        };
         let path = self.directory.join("metrics.jsonl");
         let status = if mode == MetricMode::ProgressOnly {
             if !path.symlink_metadata().is_ok_and(|meta| meta.is_file()) {
@@ -388,7 +397,7 @@ impl Delivery {
         if interrupted && metrics.len() < METRIC_BATCH_SIZE {
             // Recheck at EOF before permanently closing the workspace cursor.
             let end = self.log_bytes()?;
-            match self.final_bytes {
+            match boundary {
                 Some(n) if end == Some(n) && position <= n => {}
                 None if end.unwrap_or(0) == position => {}
                 _ => return Err(self.unavailable()),
@@ -429,18 +438,21 @@ impl Delivery {
                 }
                 result => result?,
             };
-            // If a reply was lost, the next batch can overlap the committed
-            // prefix. Advance only to the server's acknowledged boundary.
-            if mode == MetricMode::Salvage && at_end && ack.offset > batch.offset + count as i64 {
-                // A lost ACK can leave the journal behind the workspace.
-                // The server only applies a terminal report at its cursor.
-                batch.offset = ack.offset;
-                batch.metrics.clear();
-                if client.runs().report_device(&batch).await?.offset != batch.offset {
+            // Salvage may have fewer readable rows than the workspace
+            // already accepted. Close at the acknowledged cursor in that case.
+            if at_end && matches!(mode, MetricMode::Salvage(_)) {
+                if ack.offset > batch.offset + count as i64 {
+                    batch.offset = ack.offset;
+                    batch.metrics.clear();
+                    if client.runs().report_device(&batch).await?.offset != batch.offset {
+                        return Err(CliError::usage("Unexpected workspace metric cursor."));
+                    }
+                } else if ack.offset < batch.offset + count as i64 {
                     return Err(CliError::usage("Unexpected workspace metric cursor."));
                 }
-                self.report.offset = batch.offset;
+                self.report.offset = ack.offset;
                 self.position = position;
+                self.salvage_acked = true;
                 self.save(dir)?;
                 return Ok(false);
             }
@@ -494,6 +506,7 @@ fn prepare(args: &Value, owner: Owner, config: Value) -> CliResult<(Delivery, Pa
         position: 0,
         final_step: None,
         final_bytes: None,
+        salvage_acked: false,
         bundle_sha: None,
         validation: None,
         backed_up_step: None,
@@ -573,7 +586,7 @@ pub(super) async fn execute(
             let account = &backup_owner;
             loop {
                 tokio::time::sleep(Duration::from_secs(5)).await;
-                if checkpoints::upload(&client, &dir, &run_id, account, &mut last_step)
+                if checkpoints::upload(&client, &dir, &run_id, account, None, &mut last_step)
                     .await
                     .is_err()
                 {
@@ -851,7 +864,8 @@ fn interior_damage_requires_explicit_recovery_even_across_batch_boundaries() {
         assert_eq!(start, prefix.len() as u64);
         for status in [Status::Failed, Status::Cancelled] {
             assert!(read_metrics(&path, start, &status, MetricMode::Normal).is_err());
-            let (batch, end) = read_metrics(&path, start, &status, MetricMode::Salvage).unwrap();
+            let (batch, end) =
+                read_metrics(&path, start, &status, MetricMode::Salvage(None)).unwrap();
             assert_eq!(batch.len(), 1);
             assert_eq!(end, path.metadata().unwrap().len());
         }

@@ -91,6 +91,7 @@ fn archive_snapshot(file: &Pending) -> CliResult<String> {
 fn decode_snapshot(file: File) -> io::Result<Option<String>> {
     use std::io::Read;
     let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(file));
+    let mut snapshot = None;
     for entry in archive.entries()? {
         let mut entry = entry?;
         if entry.path()? == Path::new("records.sha256")
@@ -100,12 +101,13 @@ fn decode_snapshot(file: File) -> io::Result<Option<String>> {
             let mut digest = String::new();
             entry.read_to_string(&mut digest)?;
             if digest.bytes().all(|b| b.is_ascii_hexdigit()) && digest.len() == 64 {
-                return Ok(Some(digest));
+                snapshot = Some(digest);
             }
-            break;
         }
     }
-    Ok(None)
+    // Read through the gzip trailer, including the checksum.
+    io::copy(&mut archive.into_inner(), &mut io::sink())?;
+    Ok(snapshot)
 }
 
 // Retention is final on the server. Keep local recovery bytes outside
@@ -142,6 +144,7 @@ pub(super) async fn upload(
     dir: &Path,
     id: &str,
     account: &Owner,
+    dataset: Option<&str>,
     last: &mut Option<i64>,
 ) -> CliResult {
     let mut failure = None;
@@ -154,6 +157,23 @@ pub(super) async fn upload(
             return Err(CliError::usage(
                 "Sign back into the original workspace for checkpoint backup.",
             ));
+        }
+        // The live trainer atomically publishes its own archives. Recovered
+        // files may come from a partial restore, even with a matching hash.
+        if let Some(expected) = dataset {
+            let path = file.path.clone();
+            let decoded = tokio::task::spawn_blocking(move || decode_snapshot(File::open(path)?))
+                .await
+                .map_err(io::Error::other)?;
+            if !matches!(decoded, Ok(Some(ref digest)) if digest.eq_ignore_ascii_case(expected)) {
+                if !file.path.try_exists()? {
+                    continue;
+                }
+                failure.get_or_insert_with(|| CliError::usage(format!(
+                    "Checkpoint changed before backup or has no matching readable dataset digest. Restore {} and retry grad runs sync.", file.path.display()
+                )));
+                continue;
+            }
         }
         let result = client
             .runs()
@@ -180,7 +200,7 @@ pub(super) async fn upload(
                 if matches!(e, grad_sdk::Error::InvalidInput(_))
                     || matches!(e.status(), 400 | 404 | 409 | 413 | 422) =>
             {
-                failure.get_or_insert(e);
+                failure.get_or_insert_with(|| e.into());
                 continue;
             }
             Err(e) => return Err(e.into()),
@@ -192,7 +212,7 @@ pub(super) async fn upload(
             }
         }
     }
-    failure.map_or(Ok(()), |e| Err(e.into()))
+    failure.map_or(Ok(()), Err)
 }
 
 #[test]

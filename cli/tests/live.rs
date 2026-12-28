@@ -1540,10 +1540,11 @@ out.mkdir(parents=True)
 (out / 'metrics.jsonl').write_text('{"step":1,"loss":0.5,"tokens":13}\n')
 (out / 'plan.json').write_text(json.dumps(request['resolved']))
 archive = io.BytesIO()
-state = b'checkpoint payload'
-manifest = {'schema':'grad.artifact/1','steps_completed':1,'files':{'state':hashlib.sha256(state).hexdigest()}}
+files = {'state': b'checkpoint payload', 'records.sha256': (out / 'records.sha256').read_bytes()}
+manifest = {'schema':'grad.artifact/1','steps_completed':1,
+            'files':{name:hashlib.sha256(data).hexdigest() for name,data in files.items()}}
 with tarfile.open(fileobj=archive, mode='w:gz') as tar:
-    for name, data in [('manifest.json',json.dumps(manifest).encode()),('state',state)]:
+    for name, data in [('manifest.json',json.dumps(manifest).encode()), *files.items()]:
         entry = tarfile.TarInfo(name)
         entry.size = len(data)
         tar.addfile(entry, io.BytesIO(data))

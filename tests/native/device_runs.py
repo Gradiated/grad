@@ -304,7 +304,7 @@ def exercise(home, args):
             saved["bundle_sha"] = None
             journal.write_text(json.dumps(saved))
             moved = original.rename(home / "unmounted")
-            cli("runs", "sync", expect_error="run_unavailable")
+            cli("runs", "sync", expect_error="private backup outside device-reports")
             assert json.loads(journal.read_text()) == saved
             if offline:
                 # A disconnected volume can still contain unsent metrics. Cover
@@ -343,6 +343,18 @@ def exercise(home, args):
                         cli("runs", "sync", terminal_id, expect_error="--discard-unsynced-metrics")
                     cli("runs", "list", expect_warning="Workspace delivery pending")
                     assert cli("runs", "get", terminal_id, user="observer")["status"] == "running"
+                    if outcome == "failed":
+                        # Without a trainer-recorded boundary the torn row is
+                        # ambiguous. Prompt once, then leave ordinary listings quiet.
+                        journal.rename(home / "pending")
+                        cli("runs", "list")
+                        (home / "pending").rename(journal)
+                    else:
+                        # No server acknowledgement means no discard decision.
+                        stop()
+                        cli("runs", "sync", terminal_id, "--discard-unsynced-metrics", expect_error="connection_error")
+                        assert json.loads(state_file.read_text()) == terminal
+                        process = start()
                     # Same byte length, but an interior row is corrupt. A retry
                     # after repair must still be able to deliver every point.
                     rows = full_log.splitlines(keepends=True)
@@ -359,11 +371,27 @@ def exercise(home, args):
                     assert [p["step"] for p in points] == [json.loads(row)["step"] for row in rows]
                     assert not queue.exists()
                     original.rename(moved)
+                # A known boundary permits background delivery past a malformed tail.
+                journal.rename(home / "pending")
+                moved.rename(original)
+                log_path.write_bytes(full_log + b"broken\n")
+                automatic = dict(terminal, final_bytes=log_path.stat().st_size, backed_up_step=actual_step, position=0)
+                auto_id = "run_" + secrets.token_hex(12)
+                automatic["report"] = dict(report, run_id=auto_id, offset=0, status="failed")
+                queue = journal.parent.parent / auto_id
+                queue.mkdir()
+                (queue / "state.json").write_text(json.dumps(automatic))
+                cli("runs", "list")
+                assert not queue.exists()
+                assert cli("runs", "get", auto_id, user="observer")["current_step"] == actual_step
+                log_path.write_bytes(full_log)
+                original.rename(moved)
+                (home / "pending").rename(journal)
                 # A permanent deletion needs an explicit single-run decision.
                 # Preserve the first row despite its lost ACK and back up the checkpoint.
                 discard = "--discard-unsynced-metrics"
                 cli("runs", "sync", discard, expect_error="RUN_ID")
-                cli("runs", "sync", run_id, discard, expect_error="Only a failed or cancelled run")
+                cli("runs", "sync", run_id, discard, expect_error="leaves the workspace run open")
                 deleted_id = "run_" + secrets.token_hex(12)
                 queue = journal.parent.parent / deleted_id
                 queue.mkdir()
@@ -529,7 +557,10 @@ def exercise(home, args):
                 damaged = queue / newest.name
                 damaged.write_bytes(b"truncated")
                 cli("runs", "sync", failed_id, "--discard-unsynced-metrics", expect_error="Checkpoint changed before backup")
-                assert json.loads((queue / "state.json").read_text())["final_bytes"] == restored_log.stat().st_size
+                assert json.loads((queue / "state.json").read_text())["salvage_acked"]
+                # Once the server accepted the terminal report, restoring a
+                # longer log must not prevent the remaining checkpoint upload.
+                restored_log.write_bytes(restored_log.read_bytes() + b'123}\n')
                 assert not (queue / archive.name).exists() and damaged.exists()
                 fallback, = cli("runs", "checkpoints", failed_id)["data"]
                 assert fallback["final"] and not fallback.get("expires_at")
@@ -697,7 +728,6 @@ def exercise(home, args):
                 cli("runs", "sync", run_id, expect_error="no readable dataset digest")
                 cli(*verify, expected, expect_error="metrics.jsonl")
                 assert broken.read_bytes() == corrupt
-                broken.unlink()
                 assert journal.exists() and receipt.read_text() == digest
                 cli("runs", "sync", run_id, expect_error="metrics.jsonl")
                 assert journal.exists()
@@ -710,6 +740,10 @@ def exercise(home, args):
                 missing.rename(metrics)
                 # Targeted sync must not process unrelated damaged receipts.
                 (stalled / "state.json").write_text("{")
+                cli(*verify, expected.upper(), expect_error="Checkpoint changed before backup")
+                assert not cli("runs", "checkpoints", run_id, user="observer")["data"]
+                assert broken.read_bytes() == corrupt
+                broken.unlink()
                 assert cli(*verify, expected.upper())["delivered"] == 1
                 assert not parked.exists() and not journal.exists()
                 (stalled / "state.json").write_text(json.dumps(stale))

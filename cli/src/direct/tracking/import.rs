@@ -154,6 +154,7 @@ pub(crate) async fn historical(
             position: 0,
             final_step: None,
             final_bytes: None,
+            salvage_acked: false,
             bundle_sha: Some(sha),
             validation: None,
             backed_up_step: None,

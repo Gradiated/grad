@@ -89,6 +89,24 @@ pub(super) async fn resume(
         }
         _ => (None, false),
     };
+    if job.salvage_acked {
+        if expected.is_some_and(|sha| !sha.eq_ignore_ascii_case(&job.report.dataset_sha256)) {
+            return Err(CliError::usage(
+                "The supplied dataset SHA-256 does not match the saved run.",
+            ));
+        }
+        if !transfers {
+            return Err(CliError::usage(
+                "Use grad runs sync to finish pending uploads.",
+            ));
+        }
+        remove_parked(&old)?;
+        job.finish_checkpoints(client, dir).await?;
+        checkpoints::warn_expired(ctx, dir);
+        return Ok(Some(
+            json!({"run_id":job.report.run_id,"discarded_unsynced_metrics":true}),
+        ));
+    }
     let deleted = discard && !job.directory.try_exists()?;
     if deleted && parked {
         return Err(CliError::usage(
@@ -99,6 +117,17 @@ pub(super) async fn resume(
         return Err(CliError::usage(
             "--dataset-sha256 cannot be used without the original run directory.",
         ));
+    }
+    if job.report.status == Status::Running
+        && !parked
+        && (!missing_snapshot
+            || !checkpoints::is_empty(dir)
+            || dir.join("bundle.sha256").try_exists()?)
+        && !job.directory.try_exists()?
+    {
+        return Err(job.unavailable().hint(format!(
+            "Restore the original run directory to verify how training ended. If permanently deleted, move {} to a private backup outside device-reports to stop retries. This leaves the workspace run open.", dir.display()
+        )));
     }
     if !deleted
         && !parked
@@ -160,10 +189,19 @@ pub(super) async fn resume(
     // A checkpoint is a lower bound, even if the trainer never exported a
     // model. Do not persist an inferred failure while a restore is incomplete.
     if matches!(job.report.status, Status::Failed | Status::Cancelled) {
-        verify_log_end(&job)?;
+        if let Err(error) = verify_log_end(&job) {
+            if !transfers && error.code == "incomplete_metrics" {
+                ctx.out.warn_once(source, dir.join("metrics-notice"), format!(
+                    "Workspace delivery pending for {}. Restore the full log, or run grad runs sync {} --discard-unsynced-metrics if the final row is permanently lost.",
+                    job.report.run_id, job.report.run_id
+                ));
+                return Ok(None);
+            }
+            return Err(error);
+        }
         if let Some(step) = checkpoints::latest_step(dir)?.max(job.backed_up_step) {
-            // Only explicit sync may search past damaged rows for a valid step.
-            require_metrics(&job, step as u64, transfers)?;
+            // A stopped trainer can prove a damaged row is at the true end.
+            require_metrics(&job, step as u64, transfers || job.final_bytes.is_some())?;
         }
     }
     if recovering || needs_step {
@@ -193,10 +231,11 @@ fn verify_log_end(job: &Delivery) -> CliResult {
         }
     } else if len.is_some_and(|n| n > 0) {
         let path = job.directory.join("metrics.jsonl");
-        let mut file = File::open(&path)?;
-        file.seek(io::SeekFrom::End(-1))?;
+        let mut file = File::open(&path).map_err(|_| job.unavailable())?;
         let mut last = [0];
-        file.read_exact(&mut last)?;
+        file.seek(io::SeekFrom::End(-1))
+            .and_then(|_| file.read_exact(&mut last))
+            .map_err(|_| job.unavailable())?;
         if last[0] != b'\n' {
             return Err(CliError::general("incomplete_metrics",
                 format!("The last row of {} is incomplete.", path.display()))
@@ -226,7 +265,11 @@ fn saved_digest(dir: &Path, replay: Replay<'_>) -> CliResult<Option<String>> {
                 io::ErrorKind::NotFound | io::ErrorKind::InvalidData
             ) =>
         {
-            return Err(e.into())
+            return Err(CliError::general(
+                "run_unavailable",
+                format!("Cannot read {}. {e}", dir.join("records.sha256").display()),
+            )
+            .hint("Check access to the saved dataset fingerprint and retry grad runs sync."))
         }
         _ => {}
     }
@@ -253,7 +296,7 @@ async fn finish_salvage(
             "Only a failed or cancelled run without a pending model can discard unsynced metrics.",
         ));
     }
-    if deleted {
+    let boundary = if deleted {
         if job.report.dataset_sha256.is_empty() {
             job.report.dataset_sha256 = saved_digest(dir, Replay::All)?.unwrap_or_default();
         }
@@ -264,15 +307,15 @@ async fn finish_salvage(
                 dir.display()
             )));
         }
-        job.final_bytes = None;
+        None
     } else {
         job.verify_snapshot()?;
-        job.final_bytes = job.log_bytes()?;
-    }
-    // Preserve the verified fingerprint before upload removes any archives.
-    job.save(dir)?;
+        job.log_bytes()?
+    };
+    // A rejected request must not lock in the length of a partial restore.
+    job.report_metrics(client, dir, MetricMode::Salvage(boundary))
+        .await?;
     remove_parked(old)?;
-    job.report_metrics(client, dir, MetricMode::Salvage).await?;
     job.finish_checkpoints(client, dir).await
 }
 
