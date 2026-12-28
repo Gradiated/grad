@@ -69,17 +69,6 @@ pub struct Sweep {
     next_pass: Option<Instant>,
 }
 
-// Opening local storage creates its root, masking a missing volume.
-async fn missing_root(objects: &Objects) -> Result<bool, StoreError> {
-    let Objects::Local(root) = objects else {
-        return Ok(false);
-    };
-    let exists = tokio::fs::try_exists(root)
-        .await
-        .inspect_err(|e| eprintln!("Cannot check local storage root: {:?}", e.kind()))?;
-    Ok(!exists)
-}
-
 fn digest(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit())
 }
@@ -123,11 +112,28 @@ pub(crate) async fn protect_blob(tx: &Transaction<'_>, key: &str) -> Result<(), 
 
 impl Store {
     async fn clean_content(&self, objects: &Objects) -> Result<(), StoreError> {
+        // Queue the bytes atomically with the checkpoint tombstone. Give newly
+        // expired checkpoints their own budget alongside the oldest pending work.
         let pending = self
             .db()
             .await?
             .query(
-                "SELECT key FROM grad_content_cleanup WHERE queued_at<=now() ORDER BY queued_at LIMIT 64",
+                "WITH expired AS (
+                   UPDATE grad_artifacts SET expired_at=now() WHERE (workspace_id,id) IN
+                   (SELECT workspace_id,id FROM grad_artifacts WHERE kind='checkpoint'
+                    AND expired_at IS NULL AND expires_at<=now() ORDER BY expires_at
+                    LIMIT 64 FOR UPDATE SKIP LOCKED) RETURNING storage_key
+                 ), checkpoints AS (
+                   INSERT INTO grad_content_cleanup(key)
+                   -- One-slash keys are reserved for legacy local dataset parts.
+                   SELECT DISTINCT storage_key FROM expired WHERE storage_key LIKE '%/%/%'
+                   ORDER BY storage_key
+                   ON CONFLICT (key) DO UPDATE SET queued_at=grad_content_cleanup.queued_at
+                   RETURNING key,queued_at
+                 )
+                 SELECT key FROM checkpoints WHERE queued_at<=now()
+                 UNION (SELECT key FROM grad_content_cleanup WHERE queued_at<=now()
+                        ORDER BY queued_at LIMIT 64)",
                 &[],
             )
             .await?;
@@ -165,30 +171,7 @@ impl Store {
 
     pub async fn sweep_objects(&self, sweep: &mut Sweep) -> Result<(), StoreError> {
         let objects = self.objects()?;
-        // A tombstone preserves trainer state history. Queue the bytes in the
-        // same statement so a storage outage cannot lose the deletion.
-        self.db()
-            .await?
-            .execute(
-                "WITH expired AS (
-                   UPDATE grad_artifacts SET expired_at=now() WHERE (workspace_id,id) IN
-                   (SELECT workspace_id,id FROM grad_artifacts WHERE kind='checkpoint'
-                    AND expired_at IS NULL AND expires_at<=now() ORDER BY expires_at
-                    LIMIT 64 FOR UPDATE SKIP LOCKED) RETURNING storage_key
-                 )
-                 INSERT INTO grad_content_cleanup(key)
-                 -- One-slash keys are reserved for legacy local dataset parts.
-                 SELECT DISTINCT storage_key FROM expired WHERE storage_key LIKE '%/%/%'
-                 ORDER BY storage_key
-                 ON CONFLICT (key) DO UPDATE SET queued_at=now()",
-                &[],
-            )
-            .await?;
         self.clean_content(objects).await?;
-        if missing_root(objects).await? {
-            sweep.listing = None;
-            return Ok(());
-        }
         if sweep.next_pass.is_some_and(|at| at > Instant::now()) {
             return Ok(());
         }
@@ -237,19 +220,19 @@ impl Store {
         if !locked {
             return Ok(());
         }
-        tx.query_opt(
-            "SELECT key FROM grad_content_cleanup WHERE key=$1 FOR UPDATE",
-            &[&key],
-        )
-        .await?;
+        // Claim only an existing entry. An error rolls this back, and an orphan
+        // scan cannot consume a new retry enqueued after its reference check.
+        let claimed = tx
+            .execute("DELETE FROM grad_content_cleanup WHERE key=$1", &[&key])
+            .await?;
+        if claimed == 0 && before.is_none() {
+            return Ok(());
+        }
         let referenced: bool = tx
             .query_one(include_str!("referenced.sql"), &[&key])
             .await?
             .try_get(0)?;
         if !referenced {
-            if missing_root(objects).await? {
-                return Err(StoreError::Storage);
-            }
             // A new PUT may have reused the same digest while listing was in progress.
             if let Some(cutoff) = before {
                 match objects.head_meta(key).await {
@@ -261,12 +244,13 @@ impl Store {
             }
             match objects.delete(key).await {
                 Ok(()) => (),
-                Err(StoreError::NotFound) if !missing_root(objects).await? => (),
+                Err(StoreError::NotFound) if matches!(objects, Objects::S3(_)) => (),
+                // An absent local file may be on an unmounted volume, even if a
+                // writer has recreated the directory. Never acknowledge its queue entry.
+                Err(StoreError::NotFound) if before.is_some() => return Ok(()),
                 Err(e) => return Err(e),
             }
         }
-        tx.execute("DELETE FROM grad_content_cleanup WHERE key=$1", &[&key])
-            .await?;
         tx.commit().await?;
         Ok(())
     }

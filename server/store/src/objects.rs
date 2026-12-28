@@ -377,14 +377,33 @@ impl Objects {
     }
     /// The store, for an observed call.
     fn open(&self) -> Result<Arc<dyn ObjectStore>, Failure> {
-        self.client().map_err(Failure::Unopened)
+        self.client().map_err(|error| match error {
+            StoreError::NotFound => Failure::Store(error),
+            _ => Failure::Unopened(error),
+        })
     }
+
+    async fn open_for_put(&self) -> Result<Arc<dyn ObjectStore>, Failure> {
+        if let Self::Local(dir) = self {
+            tokio::fs::create_dir_all(dir)
+                .await
+                .map_err(|e| Failure::Unopened(e.into()))?;
+        }
+        self.open()
+    }
+
     /// Only this module calls the bucket, so every call is observed.
     fn client(&self) -> Result<Arc<dyn ObjectStore>, StoreError> {
         match self {
             Self::S3(s) => Ok(s.internal.clone()),
             Self::Local(dir) => {
-                std::fs::create_dir_all(dir)?;
+                match std::fs::metadata(dir) {
+                    Ok(meta) if meta.is_dir() => (),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        return Err(StoreError::NotFound)
+                    }
+                    _ => return Err(StoreError::Storage),
+                }
                 Ok(Arc::new(
                     object_store::local::LocalFileSystem::new_with_prefix(dir).map_err(err)?,
                 ))
@@ -407,9 +426,14 @@ impl Objects {
     }
     pub(crate) fn list(&self, prefixes: &[&str]) -> Result<Listing, StoreError> {
         // A storage directory that can't be opened fails the listing it serves.
-        let client = self
-            .client()
-            .inspect_err(|_| crate::metrics::count_storage_error(LIST_OLDER))?;
+        let client = match self.client() {
+            Ok(client) => client,
+            Err(StoreError::NotFound) => return Ok(Box::pin(futures_util::stream::empty())),
+            Err(error) => {
+                crate::metrics::count_storage_error(LIST_OLDER);
+                return Err(error);
+            }
+        };
         let lists = prefixes
             .iter()
             .map(|prefix| client.list(Some(&Path::from(*prefix))));
@@ -607,7 +631,8 @@ impl Objects {
     pub async fn put(&self, key: &str, data: Vec<u8>) -> Result<(), StoreError> {
         let path = Self::path(key)?;
         observe(PUT, async {
-            self.open()?
+            self.open_for_put()
+                .await?
                 .put(&path, data.into())
                 .await
                 .map_err(failure)?;
@@ -721,7 +746,7 @@ impl Objects {
     async fn put_file_multipart(&self, path: Path, file: &std::path::Path) -> Result<(), Failure> {
         use tokio::io::AsyncReadExt;
         let mut reader = tokio::fs::File::open(file).await.map_err(Failure::local)?;
-        let store = self.open()?;
+        let store = self.open_for_put().await?;
         let mut writer =
             object_store::buffered::BufWriter::with_capacity(store, path, MULTIPART_AFTER);
         let mut buf = vec![0; 1024 * 1024];
@@ -1859,6 +1884,27 @@ mod tests {
         // Long enough for a seventh, wrongly made attempt to be accepted too.
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         assert_eq!(attempts.load(Ordering::Relaxed), 6);
+    }
+
+    #[tokio::test]
+    async fn only_writes_initialize_missing_local_storage() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("storage");
+        let objects = Objects::local(root.clone());
+
+        assert!(matches!(
+            objects.delete("ws/file").await,
+            Err(StoreError::NotFound)
+        ));
+        assert!(matches!(
+            objects.head("ws/file").await,
+            Err(StoreError::NotFound)
+        ));
+        assert!(objects.list(&["ws"]).unwrap().next().await.is_none());
+        assert!(!root.exists());
+
+        objects.put("ws/file", vec![1]).await.unwrap();
+        assert_eq!(objects.head("ws/file").await.unwrap(), 1);
     }
 
     #[tokio::test]

@@ -3931,6 +3931,15 @@ async fn collection_reclaims_expired_and_orphaned_objects_but_preserves_shared_b
             VALUES ($1,'w','dataset','completed',2,3,$2,now(),now(),now())",
             &[&id,&payload]).await.unwrap();
     }
+    // A full backlog must not consume this tick's checkpoint deletion budget.
+    client
+        .execute(
+            "INSERT INTO grad_content_cleanup(key,queued_at)
+             SELECT 'unknown-' || n, now()-interval '1 hour' FROM generate_series(1,64) n",
+            &[],
+        )
+        .await
+        .unwrap();
     let offline = db.blobs.path().join("offline");
     s.clone()
         .with_blob_dir(&offline)
@@ -6006,6 +6015,20 @@ async fn unavailable_legacy_storage_does_not_block_other_cleanup() {
     assert_eq!(row.get::<_, String>(0), legacy);
     assert!(row.get::<_, bool>(1));
 
+    // A job can recreate even the workspace directory on the bare mount point.
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    c.execute("UPDATE grad_content_cleanup SET queued_at=now()", &[])
+        .await
+        .unwrap();
+    s.sweep_objects(&mut Sweep::default()).await.unwrap();
+    let row = c
+        .query_one("SELECT key,queued_at>now() FROM grad_content_cleanup", &[])
+        .await
+        .unwrap();
+    assert_eq!(row.get::<_, String>(0), legacy);
+    assert!(row.get::<_, bool>(1));
+
+    std::fs::remove_dir_all(&root).unwrap();
     std::fs::rename(&offline, &root).unwrap();
     c.execute("UPDATE grad_content_cleanup SET queued_at=now()", &[])
         .await
