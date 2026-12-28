@@ -210,6 +210,7 @@ impl Snapshot {
             Quantization::Q8 => {
                 matches!(opts.quantization, Some(Quantization::Q8))
                     || self.loaded.get(id).is_some_and(|s| s.context == context)
+                    || (opts.offline && cached8 && !cached4)
                     || memory::fits(high, available)
             }
             Quantization::Auto if cached4 != cached8 => {
@@ -400,7 +401,22 @@ fn preference_respects_explicit_overrides_and_converted_bundles() {
 }
 
 #[test]
-fn growing_agent_context_can_downshift_inherited_q8_but_respects_explicit_q8() {
+fn growing_agent_context_respects_cached_and_explicit_precision() {
+    // Give this test a private model cache without changing other tests' environment.
+    if std::env::var_os("GRAD_TEST_Q8_CHILD").is_none() {
+        let home = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "native::plan::growing_agent_context_respects_cached_and_explicit_precision",
+            ])
+            .env("XDG_DATA_HOME", home.path())
+            .env("GRAD_TEST_Q8_CHILD", "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
     let id = "qwen/qwen3.5-4b";
     let q8 = assets::variant(id, "q8").unwrap().0;
     let active = Settings {
@@ -418,6 +434,28 @@ fn growing_agent_context_can_downshift_inherited_q8_but_respects_explicit_q8() {
     let plan = snapshot.recommend(id, Usage::Agent, &opts).unwrap();
     assert_eq!((plan.quant, plan.fits), ("q4", Some(true)));
     snapshot.reuse_catalog(id, &plan, plan.execution).unwrap();
+
+    let release: Value = serde_json::from_str(include_str!("releases.json")).unwrap();
+    let weights = root().unwrap().join("weights");
+    std::fs::create_dir(&weights).unwrap();
+    let cache = |q: &str| {
+        let asset = &release["models"][id][q];
+        let path = weights.join(format!("{}.gguf", asset["sha256"].as_str().unwrap()));
+        std::fs::File::create_new(path)
+            .unwrap()
+            .set_len(asset["bytes"].as_u64().unwrap())
+            .unwrap();
+    };
+    cache("q8");
+    opts.offline = true;
+    let offline = snapshot.recommend(id, Usage::Agent, &opts).unwrap();
+    assert_eq!((offline.quant, offline.fits), ("q8", Some(false)));
+    cache("q4");
+    assert_eq!(
+        snapshot.recommend(id, Usage::Agent, &opts).unwrap().quant,
+        "q4"
+    );
+
     snapshot.loaded.get_mut(id).unwrap().in_use = true;
     assert!(snapshot.reuse_catalog(id, &plan, plan.execution).is_err());
     opts.quantization = Some(Quantization::Q8);
