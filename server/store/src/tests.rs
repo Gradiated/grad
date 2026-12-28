@@ -5446,7 +5446,8 @@ async fn retention_preserves_source_configuration_and_allows_explicit_pending_de
     .await
     .unwrap();
     let c = s.db().await.unwrap();
-    c.batch_execute("UPDATE grad_datasets SET updated_at=now()-interval '10 days';
+    c.batch_execute("UPDATE grad_datasets SET updated_at=now()-interval '10 days',
+        created_at='2025-01-01',metadata='{\"description\":\"logs\"}',idempotency_key='key',request_hash='hash';
         INSERT INTO grad_sources(id,workspace_id,dataset_id,provider,schedule,status,created_at,updated_at)
         SELECT 'src','a',id,'test','daily','paused',now(),now() FROM grad_datasets").await.unwrap();
     let original: String = c
@@ -5456,7 +5457,9 @@ async fn retention_preserves_source_configuration_and_allows_explicit_pending_de
         .get(0);
     s.expire_content("a", 7).await.unwrap();
     let replacement:String=c.query_one("SELECT d.id FROM grad_sources s JOIN grad_datasets d ON d.id=s.dataset_id
-        WHERE s.id='src' AND s.status='paused' AND s.schedule='daily' AND d.name='logs' AND d.version=0 AND d.record_count=0",&[]).await.unwrap().get(0);
+        WHERE s.id='src' AND s.status='paused' AND s.schedule='daily' AND d.name='logs' AND d.version=0 AND d.record_count=0
+        AND d.created_at='2025-01-01' AND d.metadata->>'description'='logs'
+        AND d.idempotency_key='key' AND d.request_hash='hash'",&[]).await.unwrap().get(0);
     assert_ne!(original, replacement);
     assert!(c
         .query_opt(

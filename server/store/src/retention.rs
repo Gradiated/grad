@@ -95,7 +95,7 @@ impl Store {
         tx.execute(
             "UPDATE grad_evals e SET dataset_id=NULL,writeback_superseded=EXISTS (
               SELECT FROM grad_dataset_versions v WHERE v.dataset_id=$1 AND v.version=e.scored_dataset_version
-                AND v.version<>e.dataset_version AND v.state='superseded')
+                AND v.version<>e.dataset_version AND v.state IN ('pending','superseded'))
              WHERE e.dataset_id=$1",
             &[&id],
         )
@@ -118,8 +118,11 @@ impl Store {
         }
         tx.execute(
             "WITH removed AS (
-               DELETE FROM grad_datasets WHERE id=$1 AND workspace_id=$2 RETURNING name
-             ) UPDATE grad_datasets SET name=removed.name FROM removed WHERE id=$3",
+               DELETE FROM grad_datasets WHERE id=$1 AND workspace_id=$2
+               RETURNING name,metadata,created_at,idempotency_key,request_hash
+             ) UPDATE grad_datasets SET name=removed.name,metadata=removed.metadata,
+               created_at=removed.created_at,idempotency_key=removed.idempotency_key,
+               request_hash=removed.request_hash FROM removed WHERE id=$3",
             &[&id, &ws, &replacement],
         )
         .await?;

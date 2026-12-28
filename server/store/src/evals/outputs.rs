@@ -127,7 +127,7 @@ impl Store {
     ) -> Result<(u64, i32)> {
         let mut client = self.db().await?;
         let tx = client.transaction().await?;
-        guard.lock(&tx, id).await?;
+        let mut uploads = std::collections::BTreeMap::new();
         let attempt = match guard {
             Guard::Worker(l) => l.attempt,
             _ => 0,
@@ -144,13 +144,25 @@ impl Store {
                         "evals/{ws}/{id}/trajectories/{}.json",
                         crate::blobs::hash(&bytes)
                     );
-                    crate::maintenance::protect_blob(&tx, &key).await?;
-                    self.objects()?.put(&key, bytes).await?;
+                    uploads.entry(key.clone()).or_insert(bytes);
                     row["trajectory"] = Value::Null;
                     row["trajectory_key"] = json!(key);
                 }
             }
         }
+        // Protect each digest from cleanup through commit. Heartbeats and cancellation
+        // can still update the job during uploads. Recheck ownership after the last PUT.
+        use futures_util::{stream, TryStreamExt};
+        stream::iter(uploads.into_iter().map(Ok))
+            .try_for_each_concurrent(8, |(key, bytes)| {
+                let tx = &tx;
+                async move {
+                    crate::maintenance::protect_blob(tx, &key).await?;
+                    self.objects()?.put(&key, bytes).await
+                }
+            })
+            .await?;
+        guard.lock(&tx, id).await?;
         let batch=tx.query_one("WITH inserted AS (INSERT INTO grad_eval_outputs
             (id,eval_id,attempt,task_index,task_id,model,sample_index,record,input,output,expected_output,scores,error,
             prompt_tokens,completion_tokens,cost_usd,trajectory,trajectory_key,created_at)
