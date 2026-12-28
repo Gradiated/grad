@@ -377,6 +377,19 @@ impl Manager {
         if m.reusable(&spec, &revision, &worker_env)? {
             return m.attach(state, &id, access, None);
         }
+        // A file can change at the same path after planning. Only the manager
+        // has the revision, so check the replacement before stopping the old one.
+        if !(assets::gpu::accelerated(&spec) && spec.execution == Execution::LlamaCpp) {
+            if let Some(old) = m.workers.get(&id) {
+                let available = m.available(0);
+                if available != 0 {
+                    memory::check(
+                        spec.estimated_bytes(revision.bytes),
+                        available.saturating_add(old.settings().estimated_bytes),
+                    )?;
+                }
+            }
+        }
         // Keep calibration excluded across replacement, including the gap
         // between reaping the previous process and starting its successor.
         let reservation = calibration::reserve_worker()?;

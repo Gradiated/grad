@@ -128,45 +128,48 @@ pub(in crate::native) async fn place(
     }
     let mut probe = probe_command(cmd, &spec.binary);
     let output = probe_output(probe.arg("--list-devices")).await?;
-    let mut cards = placement(&output, required)?;
-    let devices = cards.iter().map(|c| c.0).collect::<Vec<_>>().join(",");
-    // Even --device CUDA1 can leave a CUDA context on card zero. Expose
-    // just the selected card, translating the caller's mask before launch.
+    let cards = visible_cards(&output);
+    let mut count = minimum_cards(&cards, required)?;
     let mask = probe
         .as_std()
         .get_envs()
         .find(|(k, _)| *k == "CUDA_VISIBLE_DEVICES")
         .and_then(|(_, v)| v?.to_str());
-    let selected = if let Some(card) = single_cuda(&devices, mask) {
-        cmd.env("CUDA_VISIBLE_DEVICES", card);
-        cards[0].0 = "CUDA0";
-        "CUDA0"
-    } else {
-        &devices
-    };
-    cmd.args(["--device", selected]);
-
-    // Give each slot the full requested context. Only expand on a single
-    // roomy CUDA device, and only if the runtime confirms the larger cache.
-    let batch = cards.len() == 1
-        && selected.starts_with("CUDA")
-        && spec.adapter.is_none()
-        && spec.context <= 262144
-        && available > 0
-        && memory::fits(required.saturating_mul(4), available.min(cards[0].1));
-    // The fit report excludes the adapter and host-side snapshots.
     let adapter = match &spec.adapter {
         Some(path) => path.metadata().ok()?.len(),
         None => 0,
     };
     let state =
         memory::recurrent_state(spec.base.as_ref().unwrap_or(&spec.model)).unwrap_or_default();
-    for slots in [4, 1] {
-        if slots == 4 && !batch {
-            continue;
-        }
+    let flags = ["--fit", "off", "--n-gpu-layers", "all"];
+    // The GGUF estimate is a starting point. A large KV cache may require
+    // more cards. Keep the caller's full mask until a fit is confirmed.
+    let mut slots = if count == 1
+        && cards[0].0.starts_with("CUDA")
+        && spec.adapter.is_none()
+        && spec.context <= 262144
+        && available > 0
+        && memory::fits(required.saturating_mul(4), available.min(cards[0].1))
+    {
+        4
+    } else {
+        1
+    };
+    loop {
+        let group = &cards[..count];
+        let devices = group.iter().map(|c| c.0).collect::<Vec<_>>().join(",");
+        // Expose only the selected CUDA card to avoid a context on card zero.
+        let remap = single_cuda(&devices, mask);
+        let single = [("CUDA0", group[0].1)];
+        let (selected, expected) = if remap.is_some() {
+            ("CUDA0", single.as_slice())
+        } else {
+            (devices.as_str(), group)
+        };
         let mut fit = probe_command(cmd, &spec.binary.with_file_name("llama-fit-params"));
-        let flags = ["--fit", "off", "--n-gpu-layers", "all"];
+        if let Some(card) = remap {
+            fit.env("CUDA_VISIBLE_DEVICES", card);
+        }
         fit.args(flags)
             .args(["--device", selected, "--fit-print", "on", "-m"])
             .arg(&spec.path)
@@ -174,29 +177,34 @@ pub(in crate::native) async fn place(
             .arg((spec.context * slots).to_string())
             .arg("--parallel")
             .arg(slots.to_string());
-        let Some(report) = probe_output(&mut fit).await else {
+        // The fit report excludes the adapter and host-side snapshots.
+        let report = probe_output(&mut fit).await;
+        let host = report
+            .as_deref()
+            .and_then(|text| host_projection(text, expected, adapter))
+            .map(|bytes| bytes.saturating_add(state * memory::CHECKPOINTS * u64::from(slots)));
+        if slots > 1 && !host.is_some_and(|bytes| memory::fits(bytes, available)) {
+            slots = 1;
             continue;
-        };
-        let Some(host) = host_projection(&report, &cards, adapter) else {
-            continue;
-        };
-        let host = host.saturating_add(state * memory::CHECKPOINTS * u64::from(slots));
-        if slots == 1 || memory::fits(host, available) {
-            // Pin the verified allocation so auto-fit cannot spill layers to RAM.
-            cmd.args(flags);
-            return Some(Placement {
-                devices,
-                slots,
-                host: Some(host),
-            });
         }
+        if host.is_none() && report.is_some() && count < cards.len() {
+            count += 1;
+            continue;
+        }
+        if let Some(card) = remap {
+            cmd.env("CUDA_VISIBLE_DEVICES", card);
+        }
+        cmd.args(["--device", selected]);
+        if host.is_some() {
+            // Pin only a verified offload. Otherwise require the CPU budget.
+            cmd.args(flags);
+        }
+        return Some(Placement {
+            devices,
+            slots,
+            host,
+        });
     }
-    // Leave partial offload to the runtime, with the full CPU budget.
-    Some(Placement {
-        devices,
-        slots: 1,
-        host: None,
-    })
 }
 
 #[cfg(unix)]
@@ -292,7 +300,7 @@ fn single_cuda<'a>(devices: &'a str, mask: Option<&'a str>) -> Option<&'a str> {
 
 // Prefer the most free card. Add cards only when needed. Leave partial
 // offload and unknown device formats to the runtime's own fitting logic.
-fn placement(list: &str, required: u64) -> Option<Vec<(&str, u64)>> {
+fn visible_cards(list: &str) -> Vec<(&str, u64)> {
     let mut cards: Vec<_> = list
         .lines()
         .filter_map(|line| {
@@ -307,20 +315,19 @@ fn placement(list: &str, required: u64) -> Option<Vec<(&str, u64)>> {
                 .1
                 .parse::<u64>()
                 .ok()?;
-            Some((id, free.saturating_mul(1 << 20)))
+            (free > 0).then_some((id, free.saturating_mul(1 << 20)))
         })
         .collect();
     cards.sort_by_key(|(_, free)| std::cmp::Reverse(*free));
+    cards
+}
+
+fn minimum_cards(cards: &[(&str, u64)], required: u64) -> Option<usize> {
     let mut available = 0_u64;
-    let mut ids = Vec::new();
-    for (id, free) in cards {
-        if free == 0 {
-            continue;
-        }
-        ids.push((id, free));
+    for (i, &(_, free)) in cards.iter().enumerate() {
         available = available.saturating_add(free);
         if memory::fits(required, available) {
-            return Some(ids);
+            return Some(i + 1);
         }
     }
     None
@@ -396,6 +403,32 @@ async fn fit_and_launch_share_the_device_and_fall_back_to_one_slot() {
         cmd.as_std().get_args().collect::<Vec<_>>(),
         ["--device", "CUDA1", "--fit", "off", "--n-gpu-layers", "all"]
     );
+    // A one-card estimate was too small. The second probe and final launch
+    // must use the original mask, even after probing a remapped single card.
+    script(
+        "llama-server",
+        "echo 'CUDA1: A (32000 MiB, 30000 MiB free)
+CUDA0: B (32000 MiB, 26000 MiB free)'",
+    );
+    script(
+        "llama-fit-params",
+        r#"
+        case "$CUDA_VISIBLE_DEVICES $*" in
+            "2 "*"--device CUDA0 "*) echo "CUDA0 4000 32000 200" ;;
+            "5,2 "*"--device CUDA1,CUDA0 "*) echo "CUDA1 2000 16000 100
+CUDA0 2000 16000 100" ;;
+            *) exit 1 ;;
+        esac
+        echo "Host 200 0 0"
+    "#,
+    );
+    let mut cmd = tokio::process::Command::new(&spec.binary);
+    cmd.env("CUDA_VISIBLE_DEVICES", "5,2");
+    let plan = place(&mut cmd, &spec, 6 << 30, 2 << 30).await.unwrap();
+    assert_eq!(plan.devices, "CUDA1,CUDA0");
+    assert!(plan.host.is_some());
+    assert_eq!(cmd.as_std().get_envs().next().unwrap().1.unwrap(), "5,2");
+    assert_eq!(cmd.as_std().get_args().nth(1).unwrap(), "CUDA1,CUDA0");
 }
 
 #[test]
@@ -414,20 +447,16 @@ fn selects_a_minimal_visible_set_by_free_memory() {
   CUDA0: A (80000 MiB, 1000 MiB free)
   CUDA1: B (80000 MiB, 70000 MiB free)
   CUDA2: C (80000 MiB, 50000 MiB free)";
+    let cards = visible_cards(list);
+    assert_eq!(cards[0], ("CUDA1", 70000 << 20));
+    assert_eq!(minimum_cards(&cards, 50000 << 20), Some(1));
+    assert_eq!(minimum_cards(&cards, 85000 << 20), Some(2));
+    assert_eq!(minimum_cards(&cards, 125000 << 20), None);
     assert_eq!(
-        placement(list, 50000 << 20),
-        Some(vec![("CUDA1", 70000 << 20)])
+        visible_cards("Vulkan0: AMD (9000 MiB, 6000 MiB free)"),
+        [("Vulkan0", 6000 << 20)]
     );
-    assert_eq!(
-        placement(list, 85000 << 20),
-        Some(vec![("CUDA1", 70000 << 20), ("CUDA2", 50000 << 20)])
-    );
-    assert_eq!(placement(list, 125000 << 20), None);
-    assert_eq!(
-        placement("Vulkan0: AMD (9000 MiB, 6000 MiB free)", 3000 << 20),
-        Some(vec![("Vulkan0", 6000 << 20)])
-    );
-    assert_eq!(placement("CPU: skipped\nCUDA0: unknown", 42), None);
+    assert!(visible_cards("CPU: skipped\nCUDA0: unknown").is_empty());
 }
 
 #[test]

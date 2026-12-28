@@ -106,24 +106,24 @@ impl Snapshot {
     }
     // The manager checks again when loading, after any downloads.
     #[cfg(any(unix, test))]
-    fn check_replacement(
+    fn reuse_catalog(
         &self,
         id: &str,
         plan: &Recommendation,
         execution: Execution,
-    ) -> CliResult {
-        if let Some(active) = self.loaded.get(id) {
-            if active.in_use
-                && (active.context != plan.context
-                    || active.quant != plan.quant
-                    || active.execution != execution)
-            {
-                return Err(err(format!(
-                    "{id} is in use with different settings. Finish the session or run grad stop {id} before reloading."
-                )));
-            }
+    ) -> CliResult<bool> {
+        let Some(active) = self.loaded.get(id) else {
+            return Ok(false);
+        };
+        let same = active.context == plan.context
+            && active.quant == plan.quant
+            && active.execution == execution;
+        if active.in_use && !same {
+            return Err(err(format!(
+                "{id} is in use with different settings. Finish the session or run grad stop {id} before reloading."
+            )));
         }
-        Ok(())
+        Ok(same)
     }
 
     fn execution(
@@ -292,11 +292,8 @@ pub async fn prepare(
             ModelRef::Catalog(id) => {
                 let plan = plan.expect("catalog plan");
                 // Pull is also useful for preparing files for another machine.
-                if usage != Usage::Pull {
-                    state.check_replacement(id, &plan, execution)?;
-                    if plan.fits == Some(false) {
-                        check_host(plan.bytes)?;
-                    }
+                if usage != Usage::Pull && !state.reuse_catalog(id, &plan, execution)? {
+                    check_host(plan.bytes)?;
                 }
                 (
                     match execution {
@@ -420,13 +417,9 @@ fn growing_agent_context_can_downshift_inherited_q8_but_respects_explicit_q8() {
     let mut opts = DownloadArgs::default();
     let plan = snapshot.recommend(id, Usage::Agent, &opts).unwrap();
     assert_eq!((plan.quant, plan.fits), ("q4", Some(true)));
-    snapshot
-        .check_replacement(id, &plan, plan.execution)
-        .unwrap();
+    snapshot.reuse_catalog(id, &plan, plan.execution).unwrap();
     snapshot.loaded.get_mut(id).unwrap().in_use = true;
-    assert!(snapshot
-        .check_replacement(id, &plan, plan.execution)
-        .is_err());
+    assert!(snapshot.reuse_catalog(id, &plan, plan.execution).is_err());
     opts.quantization = Some(Quantization::Q8);
     let plan = snapshot.recommend(id, Usage::Agent, &opts).unwrap();
     assert_eq!((plan.quant, plan.fits), ("q8", Some(false)));
@@ -443,7 +436,7 @@ fn pinned_catalog_worker_uses_resolved_offline_execution() {
         in_use: true,
     };
     let snapshot = Snapshot {
-        available: 0,
+        available: 1,
         loaded: BTreeMap::from([(id.into(), active)]),
     };
     let plan = snapshot
@@ -454,10 +447,11 @@ fn pinned_catalog_worker_uses_resolved_offline_execution() {
             Execution::LlamaCpp,
         )
         .unwrap();
-    snapshot
-        .check_replacement(id, &plan, Execution::CpuFallback)
-        .unwrap();
+    assert_eq!(plan.fits, Some(false));
     assert!(snapshot
-        .check_replacement(id, &plan, Execution::LlamaCpp)
+        .reuse_catalog(id, &plan, Execution::CpuFallback)
+        .unwrap());
+    assert!(snapshot
+        .reuse_catalog(id, &plan, Execution::LlamaCpp)
         .is_err());
 }

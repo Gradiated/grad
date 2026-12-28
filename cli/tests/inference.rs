@@ -881,6 +881,41 @@ fn queued_serve_replaces_an_idle_worker_that_exits_during_startup() {
     assert_ne!(reloaded["pid"].as_u64().unwrap(), original);
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn oversized_gguf_replacement_preserves_the_idle_worker() {
+    use std::fs;
+    let home = TempDir::new().unwrap();
+    let worker = fake_worker(&home);
+    let _stop = StopWorkers(&home);
+    let run = |args: &[&str]| result(grad(&home).env("GRAD_LLAMA_SERVER", &worker), args);
+    let model = home.path().join("idle.gguf");
+    fs::write(&model, "weights").unwrap();
+    let infer = || {
+        run(&[
+            "infer",
+            model.to_str().unwrap(),
+            "test",
+            "--local",
+            "--offline",
+        ])
+    };
+    assert_eq!(infer()["ok"], true);
+    let warm = run(&["ps"]);
+    // A sparse file exercises admission without allocating the weights.
+    let oversized = home.path().join("oversized");
+    fs::File::create(&oversized)
+        .unwrap()
+        .set_len(1 << 42)
+        .unwrap();
+    fs::rename(oversized, &model).unwrap();
+    assert!(infer()["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("Insufficient memory"));
+    assert_eq!(run(&["ps"]), warm);
+}
+
 #[cfg(unix)]
 #[test]
 fn replacing_a_gguf_refreshes_idle_workers_but_preserves_served_models() {
