@@ -342,6 +342,7 @@ class ProtocolClient:
         headers: dict[str, str] | None = None,
         timeout_s: float | None = None,
         deadline: float | None = None,
+        require_conflict_code: bool = False,
     ) -> Any:
         full = self.resolve(url)
         same_origin = self._same_origin(full)
@@ -379,7 +380,7 @@ class ProtocolClient:
                 except (OSError, http.client.HTTPException) as error:
                     # Only the problem code distinguishes a sync conflict from
                     # lease loss. Replay these idempotent requests to recover it.
-                    if exc.code == 409 and url.endswith(("/complete", "/source-page", "/source-records")):
+                    if exc.code == 409 and require_conflict_code:
                         raise ServerUnreachable(f"{shown}: incomplete conflict response") from error
                     # A rejected token or a progress conflict is definitive even
                     # without its detail. Do not retry it as a network error.
@@ -399,6 +400,7 @@ class ProtocolClient:
     def post_json(
         self, path: str, payload: dict[str, Any], *, attempts: int = 1,
         timeout_s: float | None = None, deadline: float | None = None,
+        require_conflict_code: bool = False,
     ) -> dict[str, Any]:
         """POST JSON; retries connection errors (also a response cut off after the
         server committed), 429 and 5xx. A monotonic deadline limits the socket
@@ -413,6 +415,7 @@ class ProtocolClient:
                     data=body,
                     timeout_s=timeout_s,
                     deadline=deadline,
+                    require_conflict_code=require_conflict_code,
                     headers={"Content-Type": "application/json"},
                 ) as resp:
                     try:
@@ -1484,6 +1487,7 @@ class TrainerWorker:
         force: bool = False,
         timeout_s: float | None = None,
         deadline: float | None = None,
+        require_conflict_code: bool = False,
     ) -> dict[str, Any]:
         # Once a reclaimed attempt was handed back, only that hand-back may still post.
         if state.lease_lost or (state.handed_back and not force):
@@ -1495,6 +1499,7 @@ class TrainerWorker:
                 attempts=attempts,
                 **({"timeout_s": timeout_s} if timeout_s is not None else {}),
                 **({"deadline": deadline} if deadline is not None else {}),
+                **({"require_conflict_code": True} if require_conflict_code else {}),
             )
         except WorkerAuthError:
             raise
@@ -1553,7 +1558,9 @@ class TrainerWorker:
         grad-server fails it as busy, without counting it against the source."""
         return self._retry_later(state, "the dataset changed during the sync", "source_dataset_busy")
 
-    def _complete(self, state: _JobState, payload: dict[str, Any]) -> dict[str, Any]:
+    def _complete(
+        self, state: _JobState, payload: dict[str, Any], *, provider_sync: bool = False
+    ) -> dict[str, Any]:
         """Retries until the server answers (see ``_until_answered``): completion is
         idempotent per attempt, and the bundle stays on disk meanwhile."""
         self._settle_progress(state, quiet=True)
@@ -1572,7 +1579,9 @@ class TrainerWorker:
                 _log(f"finishing without {len(state.pending_metrics)} undelivered progress reports", "warn")
         return self._until_answered(
             "/complete",
-            lambda: self._post(state, "complete", payload, attempts=self.complete_attempts),
+            lambda: self._post(
+                state, "complete", payload, attempts=self.complete_attempts, require_conflict_code=provider_sync
+            ),
         )
 
     def _until_answered(self, what: str, call: Callable[[], T]) -> T:
@@ -2139,7 +2148,7 @@ class TrainerWorker:
         def source_page(cursor: str | None) -> dict[str, Any]:
             if state.stop.is_set():
                 raise _StopImport()
-            return self._post(state, "source-page", {"cursor": cursor}, attempts=5)
+            return self._post(state, "source-page", {"cursor": cursor}, attempts=5, require_conflict_code=True)
 
         def source_records(
             ids: list[str], metadata_only: bool, cursor: str | None, replay_version: int | None = None,
@@ -2157,7 +2166,7 @@ class TrainerWorker:
                 if state.stop.is_set():
                     raise _StopImport()
                 try:
-                    return self._post(state, "source-records", body, attempts=5)
+                    return self._post(state, "source-records", body, attempts=5, require_conflict_code=True)
                 except ServerError as exc:
                     # The pinned version is committed but not folded yet: wait with the
                     # lease held (the heartbeat renews it) instead of spending an attempt.
@@ -2241,7 +2250,7 @@ class TrainerWorker:
                     **({"sync": summary.sync, "dataset_version": summary.dataset_version}
                        if summary.sync is not None else {}),
                 },
-            })
+            }, provider_sync=source.get("kind") == "provider")
         except ServerError as exc:
             if exc.code == "source_dataset_version_changed":
                 return self._dataset_changed(state)

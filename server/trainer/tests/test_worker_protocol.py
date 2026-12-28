@@ -1249,6 +1249,22 @@ sys.exit(worker.serve_forever())
         result = self.worker(srv, StubRunner(checkpoint_at=None), complete_attempts=1).run_once()
         self.assertEqual(result["status"], "lease_lost")
 
+    def test_truncated_conflict_fences_non_sync_completions_immediately(self) -> None:
+        for job in (train_job(), import_job({"kind": "hf"})):
+            with self.subTest(kind=job["kind"]):
+                srv = self.server(jobs=[job], fail_next={"complete": [409, 409]})
+                read = worker_module._read_reply
+
+                def read_reply(response, deadline):
+                    if response.status == 409 and len(srv.calls("complete")) == 1:
+                        raise ConnectionResetError()
+                    return read(response, deadline)
+
+                with mock.patch.object(worker_module, "_read_reply", side_effect=read_reply):
+                    result = self.worker(srv, importer=StubImporter(batches=0)).run_once()
+                self.assertEqual(result["status"], "lease_lost")
+                self.assertEqual(len(srv.calls("complete")), 1)
+
     def test_import_recovers_after_a_truncated_conflict(self) -> None:
         for code, status in (("source_dataset_version_changed", "abandoned"), ("source_removed", "failed")):
             with self.subTest(code=code):
