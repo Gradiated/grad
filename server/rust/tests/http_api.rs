@@ -307,6 +307,49 @@ async fn exercise(url: String) {
         .as_str()
         .unwrap()
         .contains("new idempotency key"));
+    for (name, source) in [
+        ("hf-retry", json!({"kind":"hf","repo":"example/data"})),
+        (
+            "benchmark-retry",
+            json!({"kind":"benchmark","benchmark":"gsm8k"}),
+        ),
+    ] {
+        let body = json!({"source":source, "metadata":{"origin":"example"}});
+        let job = data(submit(name, name, &body), 202).await;
+        let replay = submit(name, name, &body).send().await.unwrap();
+        assert_eq!(replay.headers()["idempotent-replayed"], "true");
+        assert_eq!(replay.json::<Value>().await.unwrap()["id"], job["id"]);
+        let mut changed = body.clone();
+        changed["metadata"]["rubric"] = Value::Null;
+        assert_eq!(
+            data(submit(name, name, &changed), 422).await["code"],
+            "idempotency_key_reused"
+        );
+        client
+            .execute(
+                "UPDATE grad_jobs SET status='failed',finished_at=now() WHERE id=$1",
+                &[&job["id"].as_str().unwrap()],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            api.request(Method::DELETE, &format!("/v1/datasets/{name}"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            204
+        );
+        assert_eq!(
+            data(submit(name, name, &body), 410).await["code"],
+            "dataset_deleted"
+        );
+        data(
+            api.request(Method::GET, &format!("/v1/datasets/{name}")),
+            404,
+        )
+        .await;
+    }
     dataset_push_retries(&api, tmp.path(), &sha).await;
     // The push test removed the shared staged upload. Both the original
     // import and a later key bound by content deduplication still replay.
@@ -653,6 +696,12 @@ async fn dataset_push_retries(api: &Api, storage: &std::path::Path, sha: &str) {
     };
     let initial =
         json!({"records":[{"prompt":"test","completion":"one"}],"metadata":{"stage":"first"}});
+    let mut invalid = initial.clone();
+    invalid["metadata"]["rubric"] = Value::Null;
+    assert_eq!(
+        data(push("first", &invalid), 422).await["code"],
+        "validation_error"
+    );
     let (a, b) = tokio::join!(
         push("first", &initial).send(),
         push("first", &initial).send()

@@ -329,6 +329,7 @@ pub(super) async fn push(
     }
     let Json(body) = Json::<Push>::from_bytes(&raw)
         .map_err(|_| Problem::invalid("Expected dataset records or an upload."))?;
+    validate_dataset_rubric(&body.metadata)?;
     let records = match (body.records, body.upload_id, body.format.as_deref()) {
         (Some(records), None, None) if records.len() <= 50_000 => records,
         (None, Some(sha), fmt @ (None | Some("jsonl" | "jsonl.gz"))) => {
@@ -401,6 +402,10 @@ pub(crate) fn validate_import_metadata(metadata: &Map<String, Value>) -> Result<
             )));
         }
     }
+    validate_dataset_rubric(metadata)
+}
+
+pub(crate) fn validate_dataset_rubric(metadata: &Map<String, Value>) -> Result<()> {
     if let Some(rubric) = metadata.get("rubric") {
         let mut items = rubric
             .as_array()
@@ -481,8 +486,8 @@ pub(super) async fn import(
         payload["dataset_metadata"] = Value::Object(body.metadata);
         payload["dataset_metadata"].sort_all_objects();
     }
-    if let (Some(_), Some(key)) = (&upload, key) {
-        if let Some(job) = state.store.replay_upload_import(ws, key, &payload).await? {
+    if let Some(key) = key {
+        if let Some(job) = state.store.replay_dataset_import(ws, key, &payload).await? {
             return Ok((
                 StatusCode::ACCEPTED,
                 crate::common::replay_headers(true),

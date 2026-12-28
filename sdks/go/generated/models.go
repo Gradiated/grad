@@ -3753,7 +3753,7 @@ type PushDatasetRequest struct {
 	// UploadID Staged JSONL or gzipped JSONL uploaded via `POST /v1/uploads` (`purpose: "dataset_import"`). Commits all records atomically as one dataset version; mutually exclusive with `records`.
 	UploadID *string            `json:"upload_id,omitempty"`
 	Format   *PushDatasetFormat `json:"format,omitempty"`
-	// Metadata Keys merged into the dataset's metadata.
+	// Metadata Keys merged into the dataset's metadata. A custom rubric must be a nonempty list of valid evaluation rubric items.
 	Metadata map[string]any `json:"metadata,omitempty"`
 }
 

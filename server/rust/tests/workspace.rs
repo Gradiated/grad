@@ -77,6 +77,14 @@ async fn versions_and_idempotency_survive_restart() {
         api.request(Method::POST, "datasets/tiny/records")
             .json(&json!({"records":[{"prompt":text,"completion":"Hi!"}]}))
     };
+    let invalid = api
+        .request(Method::POST, "datasets/tiny/records")
+        .header("idempotency-key", "one")
+        .json(&json!({"records":[{"prompt":"one"}],"metadata":{"rubric":[]}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(invalid.status(), StatusCode::UNPROCESSABLE_ENTITY);
     let first = json_response(push(&api, "one").header("idempotency-key", "one")).await;
     assert_eq!(first["version"], 1);
     let next = json_response(push(&api, "two")).await;

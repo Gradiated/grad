@@ -147,14 +147,16 @@ impl Store {
 
     /// Look up the retry before touching staging. Older servers stored only
     /// the first key on the job, so also check that key for in-flight upgrades.
-    pub async fn replay_upload_import(
+    pub async fn replay_dataset_import(
         &self,
         ws: &str,
         key: &str,
         payload: &Value,
     ) -> Result<Option<Value>> {
         let row = self.db().await?.query_opt(
-            "SELECT j.id, k.request_hash, d.id IS NOT NULL, CASE WHEN k.request_hash IS NULL THEN j.payload END
+            "SELECT j.id, coalesce(k.request_hash,j.request_hash), d.id IS NOT NULL,
+                    CASE WHEN k.request_hash IS NULL AND j.payload->'source'->>'kind'='upload' THEN j.payload END,
+                    j.payload->>'dataset_id'
              FROM (
                 SELECT job_id, request_hash FROM grad_import_keys
                  WHERE workspace_id=$1 AND idempotency_key=$2
@@ -164,11 +166,21 @@ impl Store {
              LEFT JOIN grad_datasets d ON d.id=j.payload->>'dataset_id' AND d.workspace_id=$1
              ORDER BY k.request_hash IS NULL LIMIT 1", &[&ws,&key]).await?;
         let Some(row) = row else { return Ok(None) };
-        let expected = match row.try_get::<_, Option<String>>(1)? {
-            Some(hash) => hash,
-            None => upload_fingerprint(&row.try_get(3)?),
+        let saved = match row.try_get::<_, Option<Value>>(3)? {
+            Some(original) => upload_fingerprint(&original),
+            None => row
+                .try_get::<_, Option<String>>(1)?
+                .ok_or(StoreError::IdempotencyReused)?,
         };
-        if expected != upload_fingerprint(payload) {
+        let requested = if payload["source"]["kind"] == "upload" {
+            upload_fingerprint(payload)
+        } else {
+            // Remote job hashes include the original dataset ID, even after deletion.
+            let mut request = payload.clone();
+            request["dataset_id"] = json!(row.try_get::<_, Option<&str>>(4)?);
+            hash(request.to_string())
+        };
+        if saved != requested {
             return Err(StoreError::IdempotencyReused);
         }
         if !row.try_get::<_, bool>(2)? {
@@ -221,6 +233,25 @@ impl Store {
                 WriteOutcome::Duplicate | WriteOutcome::Replay => None,
             };
             let pending = version.filter(|_| dataset["version"] != dataset["ready_version"]);
+            if let (WriteOutcome::PendingDuplicate(v), Some(fields)) =
+                (append, payload.get("dataset_metadata"))
+            {
+                if v < integer(&dataset, "version")? {
+                    // A queued reset would discard this edit. Leave its replacement intact.
+                    if tx
+                        .query_opt(
+                            "SELECT 1 FROM grad_dataset_parts
+                             WHERE dataset_id=$1 AND version>$2 AND resets LIMIT 1",
+                            &[&ds, &v],
+                        )
+                        .await?
+                        .is_some()
+                    {
+                        return Err(StoreError::DatasetBusy);
+                    }
+                    crate::datasets::supersede_pending_fields(&tx, &ds, v, fields).await?;
+                }
+            }
             save_import_metadata(&tx, &ds, &payload, pending).await?;
             let scores: std::collections::BTreeSet<_> = rows
                 .iter()
@@ -774,7 +805,7 @@ impl Store {
                 {
                     // A later fold of this head must not overwrite this no-op import.
                     payload["benchmark_override_version"] = json!(version);
-                    crate::datasets::pending_benchmark_rubric(&tx, &ds, None).await?;
+                    crate::datasets::pending_benchmark_rubric(&tx, &ds, 0, None).await?;
                     tx.execute(
                         "UPDATE grad_datasets SET metadata=metadata||$2::jsonb,updated_at=now() WHERE id=$1",
                         &[&ds, &metadata],

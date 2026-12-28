@@ -1814,7 +1814,7 @@ export interface PushDatasetRequest {
   /** Staged JSONL or gzipped JSONL uploaded via `POST /v1/uploads` (`purpose: "dataset_import"`). Commits all records atomically as one dataset version; mutually exclusive with `records`. */
   uploadId?: string | undefined;
   format?: PushDatasetFormat | undefined;
-  /** Keys merged into the dataset's metadata. */
+  /** Keys merged into the dataset's metadata. A custom rubric must be a nonempty list of valid evaluation rubric items. */
   metadata?: Record<string, unknown> | undefined;
 }
 

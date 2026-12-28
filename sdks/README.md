@@ -38,7 +38,7 @@ Use [typed decision models](../docs/MODEL_CONTRACTS.md#use-a-trained-decision-mo
 
 ## Retrying file imports
 
-Reuse one key for retries of the same import. A fresh upload ticket lets you retry after an upload URL expires. Changing the file or metadata under the same key fails. A new import merges metadata into the dataset on success. A fresh key can update metadata on an already imported file without duplicating rows. If the file is still being imported, wait for publication before changing metadata. Reusing the original key leaves the current metadata alone. After deleting a dataset, use a new key even if you reuse its name. Grad manages the `view` and `benchmark` fields. A custom `rubric` must be a valid, nonempty list of evaluation rubric items. Imports reject `null`.
+Reuse one key for retries of the same import. A fresh upload ticket lets you retry after an upload URL expires. Changing the file or metadata under the same key fails. A new import merges metadata into the dataset on success. A fresh key can update metadata on an already imported file without duplicating rows. If the file is still being imported, wait for publication before changing metadata. Reusing the original key leaves the current metadata alone. After deleting a dataset, use a new key even if you reuse its name. Grad manages the `view` and `benchmark` fields. A custom `rubric` must be a valid, nonempty list of evaluation rubric items. Imports and record pushes reject `null`.
 
 | SDK | File import options |
 | --- | --- |

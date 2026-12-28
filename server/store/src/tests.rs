@@ -559,12 +559,15 @@ async fn duplicate_inline_rows_wait_only_for_the_matching_version() {
             .unwrap();
     }
     // Version 1 is readable, version 2 is awaiting publication, and a
-    // different push takes the head while the inline import is in flight.
+    // different import takes the head while the inline import is in flight.
     s.client().await.unwrap().batch_execute(
         "UPDATE grad_dataset_versions SET state='pending',ready_at=NULL,record_count=NULL WHERE version=2;
          UPDATE grad_datasets SET ready_version=1,record_count=1 WHERE name='tiny';"
     ).await.unwrap();
-    s.push_records("a", "tiny", &[json!({"prompt":"later"})], json!({}), None)
+    let later = json!({"id":"three","prompt":"later"});
+    let head = json!({"dataset":"tiny","source":{"kind":"upload","sha256":"c".repeat(64)},
+        "dataset_metadata":{"pending_only":false,"third_only":true}});
+    s.import_dataset("a", head, None, Some(std::slice::from_ref(&later)))
         .await
         .unwrap();
     let mut payload = json!({"dataset":"tiny","source":{"kind":"upload","sha256":"a".repeat(64)},"dataset_metadata":{"origin":"local"}});
@@ -606,6 +609,14 @@ async fn duplicate_inline_rows_wait_only_for_the_matching_version() {
     assert_eq!(
         s.dataset("a", "tiny").await.unwrap().unwrap()["metadata"],
         json!({"origin":"latest","tag":"push","pending_only":true})
+    );
+    // The edit to version 2 arrived after version 3 was staged. Only the
+    // unrelated fields from version 3 should be added when it publishes.
+    let all = [rows[0].clone(), rows[1].clone(), later];
+    assert_eq!(fold_as_worker(s, &all, 3).await["status"], "completed");
+    assert_eq!(
+        s.dataset("a", "tiny").await.unwrap().unwrap()["metadata"],
+        json!({"origin":"latest","tag":"push","pending_only":true,"third_only":true})
     );
     db.cleanup().await;
 }
@@ -1269,6 +1280,13 @@ async fn overlapping_imports(reset: bool) {
         }
     }
     if reset {
+        // A fresh upload matching the old push cannot edit its replacement.
+        let stale = json!({"dataset":"overlap","source":{"kind":"upload","sha256":"d".repeat(64)},
+            "dataset_metadata":{"second":false}});
+        assert!(matches!(
+            s.import_dataset("a", stale, None, Some(&pushed)).await,
+            Err(StoreError::DatasetBusy)
+        ));
         assert_eq!(
             fold_as_worker(s, &rows[1..], 1).await["status"],
             "completed"

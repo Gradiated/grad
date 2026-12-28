@@ -32,18 +32,30 @@ pub(crate) async fn merge_metadata(
         .await?
         .ok_or(StoreError::NotFound)?;
     if row.try_get::<_, bool>(2)? {
-        tx.execute(
-            "UPDATE grad_dataset_versions SET import_metadata=import_metadata - edits.keys
-             FROM (SELECT ARRAY(SELECT jsonb_object_keys($2::jsonb)) AS keys) edits
-             WHERE dataset_id=$1 AND state='pending' AND import_metadata ?| edits.keys",
-            &[&id, fields],
-        )
-        .await?;
-        if let Some(rubric) = fields.get("rubric") {
-            pending_benchmark_rubric(tx, id, Some(rubric)).await?;
-        }
+        supersede_pending_fields(tx, id, 0, fields).await?;
     }
     Ok((row.try_get(0)?, row.try_get(1)?))
+}
+
+/// A later request can target an earlier version when the rows already exist.
+/// Keep its edits from being undone by versions still waiting to publish.
+pub(crate) async fn supersede_pending_fields(
+    tx: &Transaction<'_>,
+    id: &str,
+    after: i32,
+    fields: &Value,
+) -> Result<(), StoreError> {
+    tx.execute(
+        "UPDATE grad_dataset_versions SET import_metadata=import_metadata - edits.keys
+         FROM (SELECT ARRAY(SELECT jsonb_object_keys($2::jsonb)) AS keys) edits
+         WHERE dataset_id=$1 AND state='pending' AND version>$3 AND import_metadata ?| edits.keys",
+        &[&id, fields, &after],
+    )
+    .await?;
+    if let Some(rubric) = fields.get("rubric") {
+        pending_benchmark_rubric(tx, id, after, Some(rubric)).await?;
+    }
+    Ok(())
 }
 
 // A benchmark generates its default rubric at publication. Carry forward
@@ -52,17 +64,18 @@ pub(crate) async fn merge_metadata(
 pub(crate) async fn pending_benchmark_rubric(
     tx: &Transaction<'_>,
     id: &str,
+    after: i32,
     rubric: Option<&Value>,
 ) -> Result<(), StoreError> {
     let patch = rubric.map_or_else(|| json!({}), |r| json!({"rubric":r}));
     tx.execute(
         "UPDATE grad_dataset_versions v SET import_metadata=(coalesce(import_metadata,'{}') - 'benchmark' - 'rubric') || $2::jsonb
-         WHERE v.dataset_id=$1 AND v.state='pending' AND EXISTS (
+         WHERE v.dataset_id=$1 AND v.state='pending' AND v.version>$3 AND EXISTS (
             SELECT FROM grad_dataset_parts p JOIN grad_jobs j ON j.id=p.job_id
             WHERE p.dataset_id=v.dataset_id AND p.version=v.version
               AND j.kind='import' AND j.payload->'source'->>'benchmark' IS NOT NULL
          )",
-        &[&id,&patch],
+        &[&id,&patch,&after],
     ).await?;
     Ok(())
 }

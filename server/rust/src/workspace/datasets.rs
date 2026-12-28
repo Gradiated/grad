@@ -367,6 +367,7 @@ async fn push(
         _ => return Err(Problem::invalid("Expected dataset records or an upload.")),
     };
     s.db.write(identity, move |db| {
+        datasets::validate_dataset_rubric(&req.metadata)?;
         append(db, &name, req.metadata.into(), rows, None)
     })
     .await
