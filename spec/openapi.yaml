@@ -1850,7 +1850,7 @@ components:
         metadata:
           type: object
           additionalProperties: {}
-          description: Keys merged into dataset metadata when a new import succeeds. Replaying an import leaves metadata unchanged.
+          description: Fields merged on success. A new key can update metadata on a completed upload without adding rows. Replaying the same key leaves metadata unchanged. Grad reserves view and benchmark. Custom rubrics must be valid evaluation rubrics.
         source:
           $ref: "#/components/schemas/ImportSource"
         connector:

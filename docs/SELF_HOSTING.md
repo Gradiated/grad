@@ -48,6 +48,8 @@ New filesystem transfers use encrypted, signed links. Treat the entire URL as se
 
 ## Container deployments
 
+During a rolling upgrade, wait for **all Grad server replicas** to finish upgrading before sending metadata with dataset imports. An older replica can publish the rows without applying the pending metadata.
+
 Compose remains available for testing the images and exercising presigned S3 transfers against SeaweedFS. Use the deployment files directly. Set `GRAD_AUTH_MODE=api_key`, `GRAD_ADMIN_API_KEY_HASH` (SHA-256 hex of your `GRADIATED_API_KEY`), `GRAD_TRAINER_API_KEY`, `GRAD_SECRETS_KEY` (32 random bytes, base64 encoded), `GRAD_S3_ACCESS_KEY`, `GRAD_S3_SECRET_KEY` and a URL-safe `GRAD_POSTGRES_PASSWORD` in your environment. Keep these values outside version control and reuse them when restarting.
 
 ```bash

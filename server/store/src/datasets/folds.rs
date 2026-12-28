@@ -1334,7 +1334,7 @@ async fn commit_fold(
     crate::imports::publish_benchmark(tx, &input.dataset_id, published, input.version).await?;
     tx.execute(
         "UPDATE grad_datasets d SET ready_version=greatest(d.ready_version,$2),
-           record_count=$3, metadata=d.metadata || coalesce(v.import_metadata,'{}')
+           record_count=$3, updated_at=now(), metadata=d.metadata || coalesce(v.import_metadata,'{}')
          FROM grad_dataset_versions v WHERE d.id=$1 AND v.dataset_id=d.id AND v.version=$2",
         &[&input.dataset_id, &input.version, &records],
     )

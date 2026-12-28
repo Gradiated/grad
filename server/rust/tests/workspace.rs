@@ -356,6 +356,32 @@ async fn committed_uploads_replay_after_expiry_without_reparsing_the_file() {
         api.get("datasets/imported").await["metadata"]["origin"],
         "example"
     );
+    let (route, original) = &requests[1];
+    let mut changed = original.clone();
+    changed["metadata"]["view"] = json!({});
+    assert_eq!(
+        api.request(Method::POST, route)
+            .json(&changed)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    changed["metadata"] = json!({"origin":"updated"});
+    for (key, body) in [("fresh", &changed), (*route, original)] {
+        let response = json_response(
+            api.request(Method::POST, route)
+                .header("idempotency-key", key)
+                .json(body),
+        )
+        .await;
+        assert_eq!(response["id"], replies[1]["id"]);
+    }
+    let updated = api.get("datasets/imported").await;
+    assert_eq!(updated["metadata"]["origin"], "updated");
+    assert_eq!(updated["metadata"]["nested"]["a"], 1);
+    assert_eq!(updated["version"], 1);
     let records = api.get("datasets/imported/records").await;
     let messages = &records["data"][0]["messages"];
     assert_eq!(messages[0]["content"], "Hi");

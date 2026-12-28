@@ -6,6 +6,15 @@ use crate::{blobs::hash, segments, workspace_key};
 use crate::{new_id, text, RunQuery, Store, StoreError};
 use serde_json::{json, Value};
 
+/// A content match can still carry new metadata. Only a key replay
+/// must leave the dataset untouched.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WriteOutcome {
+    Created,
+    Duplicate,
+    Replay,
+}
+
 pub struct DatasetRecords {
     pub id: String,
     pub name: String,
@@ -157,7 +166,7 @@ impl Store {
             .0)
     }
 
-    async fn append_batch(
+    pub(crate) async fn append_batch(
         &self,
         tx: &Transaction<'_>,
         workspace: &str,
@@ -165,7 +174,7 @@ impl Store {
         records: &[Value],
         (idempotency_key, request_hash): (Option<&str>, Option<&str>),
         push: bool,
-    ) -> Result<(Value, bool), StoreError> {
+    ) -> Result<(Value, WriteOutcome), StoreError> {
         let row=tx.query_opt("SELECT version,ready_version,metadata ? 'view' FROM grad_datasets WHERE workspace_id=$1 AND id=$2 FOR UPDATE",
             &[&workspace,&id]).await?.ok_or(StoreError::NotFound)?;
         let current: i32 = row.try_get(0)?;
@@ -178,8 +187,9 @@ impl Store {
                 &[&id, &idempotency_key, &fingerprint],
             )
             .await?;
-        let mut replayed = false;
+        let mut outcome = WriteOutcome::Duplicate;
         if previous.is_empty() {
+            outcome = WriteOutcome::Created;
             let ready = row.try_get::<_, i32>(1)?;
             // Each accepted write can pin its own version. Bound the outstanding
             // queue rather than silently skipping versions promised to callers.
@@ -288,13 +298,13 @@ impl Store {
                     StoreError::Conflict
                 });
             }
-            replayed = true;
+            outcome = WriteOutcome::Replay;
         }
         let result = tx
             .query_one(&format!("{DATASET} AND id=$1"), &[&id])
             .await?
             .try_get(0)?;
-        Ok((result, replayed))
+        Ok((result, outcome))
     }
 
     pub(crate) async fn load_parts(
@@ -892,9 +902,10 @@ impl Store {
         let id:String=tx.query_one("INSERT INTO grad_datasets AS d(id,workspace_id,name,metadata,created_at,updated_at)
             VALUES($1,$2,$3,$4,now(),now()) ON CONFLICT(workspace_id,name) DO UPDATE SET name=EXCLUDED.name RETURNING id",
             &[&new_id("ds"),&ws,&name,&metadata]).await?.try_get(0)?;
-        let (mut result, replayed) = self
+        let (mut result, outcome) = self
             .append_batch(&tx, ws, &id, records, identity, true)
             .await?;
+        let replayed = outcome == WriteOutcome::Replay;
         if !replayed && metadata.as_object().is_some_and(|m| !m.is_empty()) {
             result["metadata"]=tx.query_one("UPDATE grad_datasets SET metadata=metadata || $2 WHERE id=$1 RETURNING metadata", &[&id,&metadata]).await?.try_get(0)?;
         }

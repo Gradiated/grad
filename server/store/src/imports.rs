@@ -2,6 +2,7 @@
 //! Parts stay invisible until the owning attempt finalizes the new version.
 use crate::{
     blobs::hash,
+    datasets::WriteOutcome,
     new_id,
     outcomes::{self, Failure, Finished},
     page::Filter,
@@ -60,7 +61,7 @@ pub(crate) async fn publish_benchmark(
     if let Some(row) = row {
         if let Some(metadata) = benchmark_metadata(row.try_get(0)?) {
             tx.execute(
-                "UPDATE grad_datasets SET metadata=metadata||$2::jsonb WHERE id=$1",
+                "UPDATE grad_datasets SET metadata=metadata||$2::jsonb,updated_at=now() WHERE id=$1",
                 &[&ds, &metadata],
             )
             .await?;
@@ -119,7 +120,7 @@ async fn save_import_metadata(
         ).await?;
     } else {
         tx.execute(
-            "UPDATE grad_datasets SET metadata=metadata || $2::jsonb WHERE id=$1",
+            "UPDATE grad_datasets SET metadata=metadata || $2::jsonb,updated_at=now() WHERE id=$1",
             &[&ds, metadata],
         )
         .await?;
@@ -137,8 +138,8 @@ impl Store {
         let artifact = payload.get("artifact").is_some();
         let mut client = self.db().await?;
         let tx = client.transaction().await?;
-        let (id, inserted) = self.insert_import(&tx, ws, payload, key).await?;
-        if inserted {
+        let (id, outcome) = self.insert_import(&tx, ws, payload, key).await?;
+        if outcome == WriteOutcome::Created {
             self.check_admission(&tx, ws, "import").await?;
         }
         tx.commit().await?;
@@ -171,8 +172,11 @@ impl Store {
             Some(hash) => hash,
             None => upload_fingerprint(&row.try_get(3)?),
         };
-        if !row.try_get::<_, bool>(2)? || expected != upload_fingerprint(payload) {
+        if expected != upload_fingerprint(payload) {
             return Err(StoreError::IdempotencyReused);
+        }
+        if !row.try_get::<_, bool>(2)? {
+            return Err(StoreError::NotFound);
         }
         self.import_record(ws, row.try_get(0)?, false).await
     }
@@ -208,12 +212,16 @@ impl Store {
                 .try_get(0)?,
         };
         payload["dataset_id"] = json!(ds);
-        let (id, inserted) = self.insert_import(&tx, ws, &payload, key).await?;
-        let finished = if let (true, Some(rows)) = (inserted, rows) {
-            let dataset = self.append_in(&tx, ws, &ds, rows, Some(&id)).await?;
-            let pending = (dataset["version"] != dataset["ready_version"])
+        let (id, outcome) = self.insert_import(&tx, ws, &payload, key).await?;
+        let finished = if let (WriteOutcome::Created, Some(rows)) = (outcome, rows) {
+            let (dataset, append) = self
+                .append_batch(&tx, ws, &ds, rows, (Some(&id), None), false)
+                .await?;
+            // A digest match creates no version and owns no pending fold.
+            let version = (append == WriteOutcome::Created)
                 .then(|| integer(&dataset, "version"))
                 .transpose()?;
+            let pending = version.filter(|_| dataset["version"] != dataset["ready_version"]);
             save_import_metadata(&tx, &ds, &payload, pending).await?;
             let scores: std::collections::BTreeSet<_> = rows
                 .iter()
@@ -222,12 +230,28 @@ impl Store {
                 .collect();
             payload["detected_scores"] = json!(scores);
             payload["imported_count"] = json!(rows.len());
-            payload["dataset_version"] = dataset["version"].clone();
+            payload["dataset_version"] = json!(version);
             let saved = tx.query(&format!("UPDATE grad_jobs SET status='completed',attempt=1,payload=$2,finished_at=now() WHERE id=$1{}", outcomes::returning()), &[&id,&payload]).await?;
             Some(Finished::read(&saved, Failure::JobError)?)
         } else {
-            if inserted {
+            if outcome == WriteOutcome::Created {
                 self.check_admission(&tx, ws, "import").await?;
+            } else if outcome == WriteOutcome::Duplicate
+                && payload.get("dataset_metadata").is_some()
+            {
+                // A fresh key can update metadata on an already published upload.
+                // While it is still running, only accept the original metadata.
+                let prior = tx.query_one(
+                    "SELECT j.status='completed' AND v.state IS DISTINCT FROM 'pending',
+                            j.payload->'dataset_metadata' IS NOT DISTINCT FROM $2::jsonb
+                     FROM grad_jobs j LEFT JOIN grad_dataset_versions v
+                       ON v.dataset_id=j.payload->>'dataset_id' AND v.version=(j.payload->>'dataset_version')::int
+                     WHERE j.id=$1", &[&id,&payload["dataset_metadata"]]).await?;
+                if prior.try_get::<_, bool>(0)? {
+                    save_import_metadata(&tx, &ds, &payload, None).await?;
+                } else if !prior.try_get::<_, bool>(1)? {
+                    return Err(StoreError::DatasetBusy);
+                }
             }
             None
         };
@@ -238,7 +262,7 @@ impl Store {
         drop(client);
         self.import_record(ws, &id, false)
             .await?
-            .map(|job| (job, !inserted))
+            .map(|job| (job, outcome == WriteOutcome::Replay))
             .ok_or(StoreError::NotFound)
     }
 
@@ -248,7 +272,7 @@ impl Store {
         ws: &str,
         payload: &Value,
         key: Option<&str>,
-    ) -> Result<(String, bool)> {
+    ) -> Result<(String, WriteOutcome)> {
         let fingerprint = hash(payload.to_string());
         // A second key may resolve to an existing upload. Reserve it before
         // deduplication so concurrent requests cannot bind it to another job.
@@ -272,14 +296,14 @@ impl Store {
                 if prior.try_get::<_, &str>(1)? != fingerprint {
                     return Err(StoreError::IdempotencyReused);
                 }
-                return Ok((prior.try_get(0)?, false));
+                return Ok((prior.try_get(0)?, WriteOutcome::Replay));
             }
         }
         let row=tx.query_opt(
             "INSERT INTO grad_jobs(id,workspace_id,kind,status,max_attempts,payload,idempotency_key,request_hash,created_at,updated_at)
              VALUES($1,$2,'import','queued',$6,$3,$4,$5,now(),now()) ON CONFLICT DO NOTHING RETURNING id",
             &[&new_id("imp"),&ws,&payload,&key,&fingerprint,&self.policy.max_attempts]).await?;
-        let inserted = row.is_some();
+        let mut outcome = WriteOutcome::Created;
         let id = if let Some(row) = row {
             row.try_get(0)?
         } else {
@@ -290,18 +314,21 @@ impl Store {
                 AND payload->'source'->>'sha256'=$4 AND status<>'failed'))
                 ORDER BY (idempotency_key=$2) DESC NULLS LAST LIMIT 1",
                 &[&ws,&key,&payload["dataset_id"].as_str(),&payload["source"]["sha256"].as_str()]).await?.ok_or(StoreError::Conflict)?;
-            if previous.try_get::<_, Option<bool>>(1)? == Some(true)
-                && previous.try_get::<_, Option<&str>>(2)? != Some(&fingerprint)
-            {
-                return Err(StoreError::IdempotencyReused);
-            }
+            outcome = if previous.try_get::<_, Option<bool>>(1)? == Some(true) {
+                if previous.try_get::<_, Option<&str>>(2)? != Some(&fingerprint) {
+                    return Err(StoreError::IdempotencyReused);
+                }
+                WriteOutcome::Replay
+            } else {
+                WriteOutcome::Duplicate
+            };
             previous.try_get(0)?
         };
         if let Some(key) = key {
             tx.execute("UPDATE grad_import_keys SET job_id=$3 WHERE workspace_id=$1 AND idempotency_key=$2",
                 &[&ws,&key,&id]).await?;
         }
-        Ok((id, inserted))
+        Ok((id, outcome))
     }
     pub async fn import_record(&self, ws: &str, id: &str, artifact: bool) -> Result<Option<Value>> {
         let public = if artifact { ARTIFACT_IMPORT } else { IMPORT };
@@ -756,7 +783,7 @@ impl Store {
                         &[&ds],
                     ).await?;
                     tx.execute(
-                        "UPDATE grad_datasets SET metadata=metadata||$2::jsonb WHERE id=$1",
+                        "UPDATE grad_datasets SET metadata=metadata||$2::jsonb,updated_at=now() WHERE id=$1",
                         &[&ds, &metadata],
                     )
                     .await?;

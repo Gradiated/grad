@@ -511,8 +511,19 @@ async fn import_retry_keys_are_shared_with_artifacts_even_after_deduplication() 
         .import_dataset("a", upload.clone(), Some("alias"), None)
         .await
         .unwrap();
-    assert!(replayed);
+    assert!(!replayed);
     assert_eq!(job["id"], alias["id"]);
+    let mut changed = upload.clone();
+    changed["dataset_metadata"] = json!({"origin":"other"});
+    assert!(matches!(
+        s.import_dataset("a", changed, Some("new"), None).await,
+        Err(StoreError::DatasetBusy)
+    ));
+    let (_, replayed) = s
+        .import_dataset("a", upload.clone(), Some("new"), None)
+        .await
+        .unwrap();
+    assert!(!replayed);
     for key in ["original", "alias"] {
         assert!(matches!(
             s.queue_import("a", &artifact, Some(key)).await,
@@ -528,6 +539,48 @@ async fn import_retry_keys_are_shared_with_artifacts_even_after_deduplication() 
         s.import_dataset("b", upload, Some("alias"), None).await,
         Err(StoreError::IdempotencyReused)
     ));
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn duplicate_inline_rows_do_not_belong_to_an_unrelated_pending_version() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    let rows = [json!({"prompt":"existing"})];
+    let ds = s
+        .push_records("a", "tiny", &rows, json!({}), None)
+        .await
+        .unwrap();
+    let id = ds["id"].as_str().unwrap();
+    let client = s.client().await.unwrap();
+    client
+        .execute("UPDATE grad_datasets SET version=2 WHERE id=$1", &[&id])
+        .await
+        .unwrap();
+    client
+        .execute(
+            "INSERT INTO grad_dataset_versions(dataset_id,version,created_at) VALUES($1,2,now())",
+            &[&id],
+        )
+        .await
+        .unwrap();
+    let payload = json!({"dataset":"tiny","source":{"kind":"upload","sha256":"a".repeat(64)},"dataset_metadata":{"origin":"local"}});
+    let (job, _) = s
+        .import_dataset("a", payload.clone(), Some("retry"), Some(&rows))
+        .await
+        .unwrap();
+    assert_eq!(job["status"], "completed");
+    assert!(job["dataset_version"].is_null());
+    assert_eq!(
+        s.dataset("a", "tiny").await.unwrap().unwrap()["metadata"]["origin"],
+        "local"
+    );
+    let pending = client.query_one("SELECT import_metadata IS NULL FROM grad_dataset_versions WHERE dataset_id=$1 AND version=2",&[&id]).await.unwrap();
+    assert!(pending.get::<_, bool>(0));
+    drop(client);
     db.cleanup().await;
 }
 

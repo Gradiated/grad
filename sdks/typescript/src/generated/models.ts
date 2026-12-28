@@ -342,7 +342,7 @@ export interface CreateEnvironmentRequest {
 }
 
 export interface CreateImportRequest {
-  /** Keys merged into dataset metadata when a new import succeeds. Replaying an import leaves metadata unchanged. */
+  /** Fields merged on success. A new key can update metadata on a completed upload without adding rows. Replaying the same key leaves metadata unchanged. Grad reserves view and benchmark. Custom rubrics must be valid evaluation rubrics. */
   metadata?: Record<string, unknown> | undefined;
   source: ImportSource;
   connector?: "auto" | "grad_trajectories" | "openai_chat" | "gradiated" | "otel" | "langfuse" | "posthog" | "braintrust" | "langsmith" | undefined;

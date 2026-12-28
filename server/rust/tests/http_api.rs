@@ -153,16 +153,20 @@ async fn exercise(url: String) {
             .header("Idempotency-Key", key)
             .json(body)
     };
+    for field in ["view", "benchmark", "rubric"] {
+        let mut invalid = source.clone();
+        invalid["metadata"][field] = json!({});
+        data(submit("demo", "retry-42", &invalid), 422).await;
+    }
     let import = data(submit("demo", "retry-42", &source), 202).await;
     let mut reordered = source.clone();
     reordered["metadata"] = json!({"nested":{"b":2,"a":1},"origin":"example"});
     let replay = submit("demo", "retry-42", &reordered).send().await.unwrap();
     assert_eq!(replay.headers()["idempotent-replayed"], "true");
     assert_eq!(replay.json::<Value>().await.unwrap()["id"], import["id"]);
-    assert_eq!(
-        data(submit("demo", "alias", &source), 202).await["id"],
-        import["id"]
-    );
+    let alias = submit("demo", "alias", &source).send().await.unwrap();
+    assert!(!alias.headers().contains_key("idempotent-replayed"));
+    assert_eq!(alias.json::<Value>().await.unwrap()["id"], import["id"]);
     let mut changed = source.clone();
     changed["metadata"]["origin"] = json!("changed");
     for key in ["retry-42", "alias"] {
@@ -202,6 +206,15 @@ async fn exercise(url: String) {
         import["id"]
     );
     assert_eq!(api.get("/v1/imports?dataset=dem").await["data"], json!([]));
+    assert_eq!(
+        data(submit("demo", "update", &changed), 202).await["id"],
+        import["id"]
+    );
+    data(submit("demo", "retry-42", &source), 202).await;
+    let updated = api.get("/v1/datasets/demo").await;
+    assert_eq!(updated["metadata"]["origin"], "changed");
+    assert_eq!(updated["version"], 1);
+    assert_eq!(updated["record_count"], 1);
     let request =
         json!({"dataset":"demo","name":"smoke","recipe":{"kind":"sft","model":"test/tiny-qwen3"}});
     let mut quantized = request.clone();

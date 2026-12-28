@@ -393,6 +393,24 @@ pub(super) struct Import {
     source: Value,
 }
 
+pub(crate) fn validate_import_metadata(metadata: &Map<String, Value>) -> Result<()> {
+    for key in ["view", "benchmark"] {
+        if metadata.contains_key(key) {
+            return Err(Problem::invalid(format!(
+                "Dataset metadata field '{key}' is managed by Grad. Remove it from the import."
+            )));
+        }
+    }
+    if let Some(rubric) = metadata.get("rubric") {
+        let mut items = rubric
+            .as_array()
+            .cloned()
+            .ok_or_else(|| Problem::invalid("Expected a list of rubric items."))?;
+        crate::evals::plan::rubric(&mut items)?;
+    }
+    Ok(())
+}
+
 pub(super) async fn import(
     State(state): State<AppState>,
     Extension(user): Extension<Principal>,
@@ -402,6 +420,7 @@ pub(super) async fn import(
 ) -> Result<(StatusCode, HeaderMap, Json<Value>)> {
     let ws = user.require("datasets:write")?;
     check_slug(&name)?;
+    validate_import_metadata(&body.metadata)?;
     let connector = body.connector.as_deref().unwrap_or("auto");
     let key = idempotency(&headers)?;
     if !matches!(

@@ -255,7 +255,7 @@ impl Store {
             }
             tx.execute(
                 "UPDATE grad_datasets d SET ready_version=$2,record_count=$3,
-                   metadata=d.metadata || coalesce(v.import_metadata,'{}')
+                   updated_at=now(), metadata=d.metadata || coalesce(v.import_metadata,'{}')
                  FROM grad_dataset_versions v WHERE d.id=$1 AND v.dataset_id=d.id AND v.version=$2",
                 &[&id, &version, &count],
             )

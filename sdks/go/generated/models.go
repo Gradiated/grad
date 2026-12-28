@@ -583,7 +583,7 @@ type CreateEnvironmentRequest struct {
 
 // CreateImportRequest is generated from the OpenAPI schema.
 type CreateImportRequest struct {
-	// Metadata Keys merged into dataset metadata when a new import succeeds. Replaying an import leaves metadata unchanged.
+	// Metadata Fields merged on success. A new key can update metadata on a completed upload without adding rows. Replaying the same key leaves metadata unchanged. Grad reserves view and benchmark. Custom rubrics must be valid evaluation rubrics.
 	Metadata  map[string]any                `json:"metadata,omitempty"`
 	Source    ImportSource                  `json:"source"`
 	Connector *CreateImportRequestConnector `json:"connector,omitempty"`

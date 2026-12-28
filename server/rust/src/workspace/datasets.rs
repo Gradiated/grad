@@ -269,6 +269,19 @@ async fn versions(
     .await
 }
 
+fn merge_metadata(data: &mut Value, metadata: Value) -> Result<()> {
+    if let Value::Object(fields) = metadata {
+        if !fields.is_empty() {
+            data["metadata"]
+                .as_object_mut()
+                .ok_or_else(Problem::internal)?
+                .extend(fields);
+            data["updated_at"] = store::now().into();
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn append(
     db: &Connection,
     name: &str,
@@ -278,12 +291,7 @@ pub(super) fn append(
 ) -> Result<Value> {
     insert(db, name, json!({}))?;
     let mut data = dataset(db, name)?;
-    if let Value::Object(fields) = metadata {
-        data["metadata"]
-            .as_object_mut()
-            .ok_or_else(Problem::internal)?
-            .extend(fields);
-    }
+    merge_metadata(&mut data, metadata)?;
     let digest = hex::encode(Sha256::digest(
         serde_json::to_vec(&rows).map_err(|_| Problem::internal())?,
     ));
@@ -392,11 +400,11 @@ async fn import(
         ));
     }
     let metadata = body.get("metadata").cloned().unwrap_or_else(|| json!({}));
-    if !metadata.is_object() {
-        return Err(Problem::invalid(
-            "Expected dataset metadata to be an object.",
-        ));
-    }
+    datasets::validate_import_metadata(
+        metadata
+            .as_object()
+            .ok_or_else(|| Problem::invalid("Expected dataset metadata to be an object."))?,
+    )?;
     let source = &body["source"];
     if source["kind"] != "upload" || !matches!(body["connector"].as_str(), None | Some("auto")) {
         return Err(Problem::unsupported(
@@ -425,6 +433,12 @@ async fn import(
                 )
                 .optional()?;
             if let Some(job) = existing {
+                let mut data = dataset(db, &name)?;
+                merge_metadata(&mut data, metadata)?;
+                db.execute(
+                    "UPDATE datasets SET body=? WHERE name=?",
+                    params![data, name],
+                )?;
                 return Ok(job);
             }
             let id = store::id("imp");
