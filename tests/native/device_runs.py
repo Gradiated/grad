@@ -309,6 +309,16 @@ def exercise(home, args):
             parked = journal.rename(journal.with_name("unstarted.json"))
             receipt = parked.parent / "bundle.sha256"
             digest = receipt.read_text()
+            # Automatic replay must skip this receipt without touching the
+            # training volume. A symlink loop fails even when tested as root.
+            lock = original / ".run.lock"
+            lock.unlink()
+            lock.symlink_to(lock.name)
+            cli("runs", "list")
+            cli("runs", "sync", expect_error="run_unavailable")
+            assert parked.exists() and not journal.exists()
+            lock.unlink()
+            lock.touch()
             # A saved adapter proves the run started. Explicit sync should
             # identify missing inputs and keep the receipt for a later retry.
             removed = fingerprint.rename(home / "missing-fingerprint")

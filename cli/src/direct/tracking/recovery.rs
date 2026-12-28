@@ -67,8 +67,14 @@ pub(super) async fn resume(
         return Ok(None);
     }
     let parked = source == &old;
-    if job.report.status == Status::Running || parked || job.report.dataset_sha256.is_empty() {
-        if !recover(ctx, &mut job, dir, parked, transfers)? {
+    let missing_snapshot = job.report.dataset_sha256.is_empty();
+    // Decide from the local outbox alone. Automatic replay must not touch
+    // a disconnected training volume for a run that needs explicit sync.
+    if !transfers && missing_snapshot && (parked || checkpoints::remaining(dir) != Some(0)) {
+        return Ok(None);
+    }
+    if job.report.status == Status::Running || parked || missing_snapshot {
+        if !recover(ctx, &mut job, dir, parked)? {
             return Ok(None);
         }
         job.save(dir)?;
@@ -96,13 +102,7 @@ fn available(result: Result<(), fs::TryLockError>) -> io::Result<bool> {
 
 // Keep the trainer idle throughout local validation, but release the
 // shared lock before any network transfers.
-fn recover(
-    ctx: &Ctx,
-    job: &mut Delivery,
-    dir: &Path,
-    parked: bool,
-    transfers: bool,
-) -> CliResult<bool> {
+fn recover(ctx: &Ctx, job: &mut Delivery, dir: &Path, parked: bool) -> CliResult<bool> {
     let guard = match File::open(job.directory.join(".run.lock")) {
         Ok(file) => Some(file),
         // Older runs predate the lock. New trainers create it before the snapshot.
@@ -115,11 +115,6 @@ fn recover(
         }
     }
     if job.report.dataset_sha256.is_empty() {
-        // Either journal can predate the first metric report. Only explicit
-        // sync may read large archives to recover the original fingerprint.
-        if !transfers && (parked || checkpoints::remaining(dir) != Some(0)) {
-            return Ok(false);
-        }
         let records = job.directory.join("records.sha256");
         let receipt = dir.join("bundle.sha256");
         let bundle = job.directory.join("artifact.grad.tar.gz");
