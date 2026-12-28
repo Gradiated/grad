@@ -331,11 +331,42 @@ def exercise(home, args):
                     remote = cli("runs", "get", terminal_id, user="observer")
                     assert remote["status"] == "running" and remote["current_step"] == 1
                     moved.rename(original)
+                    cli("runs", "sync", terminal_id, "--discard-unsynced-metrics", expect_error="deleted directory")
                     assert cli("runs", "sync", terminal_id.upper())["delivered"] == 1
                     remote = cli("runs", "get", terminal_id, user="observer")
                     assert remote["status"] == outcome and remote["current_step"] == actual_step > 1
                     assert not queue.exists()
                     original.rename(moved)
+                # A permanent deletion needs an explicit single-run decision.
+                # Preserve the first row despite its lost ACK and back up the checkpoint.
+                discard = "--discard-unsynced-metrics"
+                cli("runs", "sync", discard, expect_error="RUN_ID")
+                cli("runs", "sync", run_id, discard, expect_error="deleted directory")
+                deleted_id = "run_" + secrets.token_hex(12)
+                queue = journal.parent.parent / deleted_id
+                queue.mkdir()
+                archive, repair = list(journal.parent.glob("*.recovery"))[:2]
+                (queue / archive.name).hardlink_to(archive)
+                (queue / repair.name).write_bytes(b"damaged")
+                report.update(run_id=deleted_id, status="running", offset=0)
+                report_first_step(report, first_row)
+                report.update(status="failed", dataset_sha256="")
+                terminal["position"] = 0
+                (queue / "state.json").write_text(json.dumps(terminal))
+                cli("runs", "sync", deleted_id, expect_error=discard)
+                fingerprint = (moved / "records.sha256").read_text()
+                cli("runs", "sync", deleted_id, discard, "--dataset-sha256", fingerprint,
+                    expect_error="cannot be used")
+                cli("runs", "sync", deleted_id, discard, expect_error="Checkpoint changed before backup")
+                assert not (queue / archive.name).exists()
+                assert json.loads((queue / "state.json").read_text())["report"]["dataset_sha256"] == fingerprint
+                (queue / repair.name).unlink()
+                (queue / repair.name).hardlink_to(repair)
+                assert cli("runs", "sync", deleted_id, discard)["delivered"] == 1
+                remote = cli("runs", "get", deleted_id, user="observer")
+                assert remote["status"] == "failed" and remote["current_step"] == 1
+                assert cli("runs", "checkpoints", deleted_id, user="observer")["data"]
+                assert not queue.exists()
             moved.rename(original)
             # A killed launch without a snapshot must not poison future syncs.
             stalled = journal.parent.parent / "unstarted"
@@ -450,7 +481,7 @@ def exercise(home, args):
                     assert json.loads((queue / "unstarted.json").read_text()) == partial
                     cli("runs", "get", failed_id, user="observer", expect_error="not_found")
                 # A crash can tear the next row after the last complete checkpoint.
-                restored_log.write_bytes((original / "metrics.jsonl").read_bytes() + b'{"step":')
+                restored_log.write_bytes((original / "metrics.jsonl").read_bytes() + b'broken\n{"step":')
                 # A damaged newer archive must not block a verified older one.
                 # Even a torn outbox fingerprint can be recovered from the
                 # intact checkpoint. The run directory alone is never trusted.

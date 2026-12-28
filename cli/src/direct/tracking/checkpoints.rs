@@ -64,14 +64,12 @@ pub(super) fn snapshot(dir: &Path, trusted_backup: bool) -> CliResult<Option<Str
     for file in pending(dir)? {
         match archive_snapshot(&file) {
             Ok(digest) => return Ok(Some(digest)),
-            Err(err) => failure = Some(err),
+            Err(err) if !trusted_backup || err.code == "io_error" => failure = Some(err),
+            Err(_) => continue,
         }
     }
     // A caller-supplied fingerprint is checked against the restored run by
     // resume. Keep damaged archives pending for the normal upload diagnostics.
-    if trusted_backup {
-        return Ok(None);
-    }
     failure.map_or(Ok(None), Err)
 }
 

@@ -2205,9 +2205,11 @@ pub async fn runs(ctx: &Ctx, action: RunsCmd) -> CliResult {
         RunsCmd::Sync {
             run_id,
             dataset_sha256,
+            discard_unsynced_metrics,
         } => {
             use crate::direct::tracking::{sync, Replay};
             let replay = match run_id.as_deref() {
+                Some(id) if discard_unsynced_metrics => Replay::DiscardMetrics(id),
                 Some(id) => Replay::Run(id, dataset_sha256.as_deref()),
                 None => Replay::All,
             };

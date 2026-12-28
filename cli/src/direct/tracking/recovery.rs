@@ -69,15 +69,38 @@ pub(super) async fn resume(
         return Ok(None);
     }
     let expected = match replay {
-        Replay::Run(id, _) if job.report.run_id != id => {
+        Replay::Run(id, _) | Replay::DiscardMetrics(id)
+            if job.report.run_id != id.to_ascii_lowercase() =>
+        {
             return Err(CliError::usage(
                 "The saved delivery belongs to a different run.",
+            ));
+        }
+        Replay::DiscardMetrics(_) => {
+            if old.try_exists()? {
+                return Err(CliError::usage(
+                    "Restore this interrupted run before syncing it.",
+                ));
+            }
+            finish_deleted(client, dir, &mut job).await?;
+            checkpoints::warn_expired(ctx, dir);
+            return Ok(Some(
+                json!({"run_id":job.report.run_id,"discarded_unsynced_metrics":true}),
             ));
         }
         Replay::Run(_, expected) => expected,
         _ => None,
     };
     let parked = source == &old;
+    if !parked
+        && matches!(job.report.status, Status::Failed | Status::Cancelled)
+        && !job.directory.try_exists()?
+    {
+        return Err(job.unavailable().hint(format!(
+            "Reconnect the drive and retry grad runs sync {}. Only if the directory was permanently deleted, use grad runs sync {} --discard-unsynced-metrics to finish without the missing metrics.",
+            job.report.run_id, job.report.run_id
+        )));
+    }
     let missing_snapshot = job.report.dataset_sha256.is_empty();
     // Never touch a disconnected training volume for an unbound receipt.
     if !transfers && missing_snapshot && !dir.join("records.sha256").try_exists()? {
@@ -149,6 +172,51 @@ pub(super) async fn resume(
     ))
 }
 
+// Only an explicit, single-run request can close the cursor without the log.
+// Never infer an outcome or discard a model when the training drive is absent.
+async fn finish_deleted(client: &Client, dir: &Path, job: &mut Delivery) -> CliResult {
+    if !matches!(job.report.status, Status::Failed | Status::Cancelled)
+        || job.directory.try_exists()?
+        || job.bundle_sha.is_some()
+        || dir.join("bundle.sha256").try_exists()?
+    {
+        return Err(CliError::usage(
+            "Only a failed or cancelled run with a deleted directory can discard unsynced metrics.",
+        ));
+    }
+    let needs_fingerprint = job.report.dataset_sha256.is_empty();
+    if needs_fingerprint {
+        job.report.dataset_sha256 = match fs::read_to_string(dir.join("records.sha256")) {
+            Ok(hash) => hash,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                checkpoints::snapshot(dir, false)?.unwrap_or_default()
+            }
+            Err(e) => return Err(e.into()),
+        };
+    }
+    let digest = &job.report.dataset_sha256;
+    if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(job.unavailable());
+    }
+    if needs_fingerprint {
+        // Upload can remove the only readable archive before a later retry.
+        job.save(dir)?;
+    }
+    let report = &mut job.report;
+    report.metrics.clear();
+    let mut ack = client.runs().report_device(report).await?;
+    // A lost ACK can leave the local cursor behind. The server only applies
+    // an empty terminal report at the current cursor.
+    if ack.offset > report.offset {
+        report.offset = ack.offset;
+        ack = client.runs().report_device(report).await?;
+    }
+    if ack.offset != report.offset {
+        return Err(CliError::usage("Unexpected workspace metric cursor."));
+    }
+    job.finish_checkpoints(client, dir).await
+}
+
 fn bundle_step(path: &Path) -> io::Result<u64> {
     if !path.symlink_metadata()?.is_file() {
         return Err(io::Error::other("Expected a regular model bundle."));
@@ -171,20 +239,24 @@ fn bundle_step(path: &Path) -> io::Result<u64> {
 }
 
 fn require_metrics(job: &Delivery, step: u64) -> CliResult {
-    let last = last_metric_step(&job.directory, &job.report.status)
-        .ok()
-        .flatten();
-    if last == Some(step) || (job.report.status != Status::Completed && last > Some(step)) {
-        return Ok(());
-    }
+    let detail = match last_metric_step(&job.directory, &job.report.status) {
+        Ok(Some(last))
+            if last == step || (job.report.status != Status::Completed && last > step) =>
+        {
+            return Ok(())
+        }
+        Ok(Some(last)) => format!("The last complete step is {last}."),
+        Ok(None) => "No complete final metric was found.".to_owned(),
+        Err(e) => e.to_string(),
+    };
     Err(CliError::general(
         "run_unavailable",
         format!(
-            "Cannot verify metrics.jsonl through step {step} for {}.",
+            "Cannot verify metrics.jsonl through step {step} for {}. {detail}",
             job.report.run_id
         ),
     )
-    .hint("Restore the complete original metrics.jsonl and retry grad runs sync."))
+    .hint("Check access to the original metrics.jsonl and retry grad runs sync."))
 }
 
 // Scan backwards in blocks so a retry never decodes the acknowledged prefix.
@@ -211,29 +283,24 @@ fn last_metric_step(directory: &Path, status: &Status) -> io::Result<Option<u64>
     let mut file = File::open(path)?;
     let len = file.metadata()?.len();
     if len != 0 {
-        let Some(end) = previous_newline(&mut file, len)? else {
-            return Ok(None);
-        };
-        // Only interrupted writers can leave an unfinished row after the
-        // checkpoint. A successful export requires a complete log through EOF.
-        if end + 1 != len && !matches!(status, Status::Failed | Status::Cancelled) {
-            return Ok(None);
+        let interrupted = matches!(status, Status::Failed | Status::Cancelled);
+        let mut limit = len;
+        while let Some(end) = previous_newline(&mut file, limit)? {
+            if !interrupted && end + 1 != len {
+                return Ok(None);
+            }
+            let start = previous_newline(&mut file, end)?.map_or(0, |i| i + 1);
+            file.seek(io::SeekFrom::Start(start))?;
+            let mut line = Vec::new();
+            (&mut file).take(end - start).read_to_end(&mut line)?;
+            match metric_step(&line) {
+                Ok(Some(step)) => return Ok(Some(step)),
+                // Match read_metrics, which skips malformed rows after a crash.
+                _ if interrupted => limit = start,
+                result => return Ok(result?),
+            }
         }
-        let start = previous_newline(&mut file, end)?.map_or(0, |i| i + 1);
-        file.seek(io::SeekFrom::Start(start))?;
-        let mut line = String::new();
-        file.take(end - start).read_to_string(&mut line)?;
-        // Python may emit non-finite floats. Only read the step here.
-        // read_metrics still skips the original unreportable row.
-        let row: Value = serde_json::from_str(&line).or_else(|_| {
-            serde_json::from_str(
-                &line
-                    .replace("-Infinity", "null")
-                    .replace("Infinity", "null")
-                    .replace("NaN", "null"),
-            )
-        })?;
-        return Ok(row["step"].as_u64());
+        return Ok(None);
     }
     // A resume at the final checkpoint can export without another step.
     let source = match fs::read_to_string(directory.join("resumed_from")) {
@@ -247,6 +314,22 @@ fn last_metric_step(directory: &Path, status: &Status) -> io::Result<Option<u64>
         .and_then(|name| name.strip_prefix("checkpoint-"))
         .and_then(|suffix| suffix.split('-').next()?.parse::<u64>().ok());
     Ok(resumed)
+}
+
+fn metric_step(line: &[u8]) -> serde_json::Result<Option<u64>> {
+    // Python may serialize non-finite floats. Only the step is needed here.
+    let row: Value = serde_json::from_slice(line).or_else(|error| {
+        let Ok(line) = std::str::from_utf8(line) else {
+            return Err(error);
+        };
+        serde_json::from_str(
+            &line
+                .replace("-Infinity", "null")
+                .replace("Infinity", "null")
+                .replace("NaN", "null"),
+        )
+    })?;
+    Ok(row["step"].as_u64())
 }
 
 fn available(result: Result<(), fs::TryLockError>) -> io::Result<bool> {
@@ -454,15 +537,22 @@ fn interrupted_logs_ignore_only_the_unfinished_tail() {
     let path = dir.join("metrics.jsonl");
     let row = b"{\"step\":10,\"loss\":0.2,\"tokens\":90}\n";
     let tail = [b'x'; 9000];
-    fs::write(&path, [row.as_slice(), &tail, &[0xe2]].concat()).unwrap();
+    fs::write(
+        &path,
+        [row.as_slice(), b"broken\n{}\n", &tail, &[0xe2]].concat(),
+    )
+    .unwrap();
     for status in [Status::Failed, Status::Cancelled] {
         assert_eq!(last_metric_step(dir, &status).unwrap(), Some(10));
         let (batch, cursor) = read_metrics(&path, 0, &status).unwrap();
         assert_eq!(batch.len(), 1);
-        assert_eq!(cursor, row.len() as u64);
+        assert_eq!(cursor, (row.len() + b"broken\n{}\n".len()) as u64);
     }
     assert_eq!(last_metric_step(dir, &Status::Completed).unwrap(), None);
     assert!(read_metrics(&path, 0, &Status::Completed).is_err());
+    fs::write(&path, [row.as_slice(), b"broken\n"].concat()).unwrap();
+    assert!(last_metric_step(dir, &Status::Completed).is_err());
+    assert_eq!(last_metric_step(dir, &Status::Failed).unwrap(), Some(10));
     fs::write(&path, b"{\"step\":10}").unwrap();
     assert_eq!(last_metric_step(dir, &Status::Failed).unwrap(), None);
 }

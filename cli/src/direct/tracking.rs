@@ -167,11 +167,18 @@ fn read_metrics(path: &Path, start: u64, status: &Status) -> io::Result<(Vec<Dev
         position += size as u64;
         // Python can serialize a divergent sample as NaN or Infinity. A
         // complete but unreportable row cannot strand subsequent events.
-        let line = std::str::from_utf8(&bytes)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let line = match std::str::from_utf8(&bytes) {
+            Ok(line) => line,
+            Err(_) if matches!(status, Status::Failed | Status::Cancelled) => continue,
+            Err(e) => return Err(io::Error::new(io::ErrorKind::InvalidData, e)),
+        };
         let Ok(row) = serde_json::from_str::<Value>(line) else {
             continue;
         };
+        // The generated SDK defaults missing numeric fields to zero.
+        if row["step"].as_u64().is_none() {
+            continue;
+        }
         let Ok(mut point) = serde_json::from_value::<DeviceMetric>(row.clone()) else {
             continue;
         };
@@ -294,6 +301,11 @@ impl Delivery {
             self.validation = Some(import);
             self.save(dir)?;
         }
+        self.finish_checkpoints(client, dir).await?;
+        Ok(cancelled)
+    }
+
+    async fn finish_checkpoints(&mut self, client: &Client, dir: &Path) -> CliResult {
         checkpoints::upload(
             client,
             dir,
@@ -303,7 +315,7 @@ impl Delivery {
         )
         .await?;
         Self::remove_receipt(dir)?;
-        Ok(cancelled)
+        Ok(())
     }
 
     async fn report_metrics(
@@ -631,13 +643,14 @@ pub(crate) enum Replay<'a> {
     Automatic,
     All,
     Run(&'a str, Option<&'a str>),
+    DiscardMetrics(&'a str),
 }
 
 pub(crate) async fn sync(ctx: &Ctx, client: &Client, replay: Replay<'_>) -> CliResult<Vec<Value>> {
     let account = owner(client)
         .ok_or_else(|| CliError::usage("Sign in with grad login to sync local runs."))?;
     let root = outbox()?;
-    if let Replay::Run(id, expected) = replay {
+    if let Replay::Run(id, _) | Replay::DiscardMetrics(id) = replay {
         let id = id.to_ascii_lowercase();
         if !id
             .strip_prefix("run_")
@@ -647,15 +660,13 @@ pub(crate) async fn sync(ctx: &Ctx, client: &Client, replay: Replay<'_>) -> CliR
                 "Use the full local run ID shown by grad runs sync.",
             ));
         }
-        if expected
-            .is_some_and(|sha| sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()))
+        if matches!(replay, Replay::Run(_, Some(sha)) if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()))
         {
             return Err(CliError::usage(
                 "Expected a 64-digit hexadecimal dataset SHA-256.",
             ));
         }
         let dir = root.join(&id);
-        let replay = Replay::Run(&id, expected);
         if dir.try_exists()? && dir.symlink_metadata()?.is_dir() {
             if let Some(run) = recovery::resume(ctx, client, &account, &dir, replay).await? {
                 return Ok(vec![run]);
