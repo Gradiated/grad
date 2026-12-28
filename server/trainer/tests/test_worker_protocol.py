@@ -1158,10 +1158,12 @@ sys.exit(worker.serve_forever())
 
     def test_reconnect_retries_only_the_newest_packed_checkpoint(self) -> None:
         srv = self.server(jobs=[train_job()], fail_next={"uploads": [503] * 6})
-        worker = self.worker(srv, StubRunner(checkpoint_at=(1, 3)))
+        labels = _CheckpointLabels()
+        worker = self.worker(srv, StubRunner(checkpoint_at=(1, 3)), telemetry=labels)
         with mock.patch.object(worker_module, "bundle_directory", wraps=bundle_directory) as pack:
             self.assertEqual(worker.run_once()["status"], "completed")
         self.assertEqual(pack.call_count, 3)  # two checkpoints and the final model
+        self.assertEqual((labels.reasons, labels.failed), (["periodic"], ["periodic"]))
         self.assertEqual([c["step"] for c in srv.bodies("checkpoints")], [3])
         self.assertEqual([b["kind"] for b in srv.bodies("uploads")][-2:], ["artifact", "checkpoint"])
 
@@ -1207,7 +1209,8 @@ sys.exit(worker.serve_forever())
 
     def test_replay_uses_one_bounded_storage_attempt(self) -> None:
         srv = self.server(jobs=[train_job()], fail_next={"uploads": [503] * 3})
-        worker = self.worker(srv)
+        labels = _CheckpointLabels()
+        worker = self.worker(srv, telemetry=labels)
         put = worker.client.put_file
 
         def unavailable(url, path, headers, **options):
@@ -1217,6 +1220,7 @@ sys.exit(worker.serve_forever())
 
         with mock.patch.object(worker.client, "put_file", side_effect=unavailable) as calls:
             self.assertEqual(worker.run_once()["status"], "completed")
+        self.assertEqual((labels.reasons, labels.failed), ([], ["periodic"]))
         self.assertEqual(calls.call_args.kwargs["attempts"], 1)
         self.assertLessEqual(calls.call_args.kwargs["deadline"], time.monotonic() + 10)
         self.assertEqual(sum(r.method == "PUT" for r in srv.requests), 2)
@@ -1261,12 +1265,13 @@ sys.exit(worker.serve_forever())
                 with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                     self.assertEqual(worker.run_once()["status"], "completed")
                 self.assertEqual([c["step"] for c in srv.bodies("checkpoints")], [2, 3])
-                self.assertEqual((labels.reasons, labels.failed), (["periodic"] * 2, ["periodic"] * 2))
+                self.assertEqual((labels.reasons, labels.failed), (["periodic"] * 2, ["periodic"]))
                 warnings = [e["message"] for e in srv.bodies("events") if e["type"] == "warning"]
-                lost = [w for w in warnings if "was not saved" in w]
-                self.assertEqual(len(lost), 2, warnings)
-                self.assertIn("step 1", lost[0])
-                self.assertIn("step 3", lost[1])
+                retries = [w for w in warnings if "will retry" in w]
+                self.assertEqual(len(retries), 2, warnings)
+                self.assertIn("step 1", retries[0])
+                self.assertIn("step 3", retries[1])
+                self.assertFalse(any("was not saved" in w for w in warnings))
 
     def test_reclaimed_compute_without_time_to_save_hands_back_at_once(self) -> None:
         srv = self.server(jobs=[train_job()])

@@ -21,6 +21,11 @@ pub(super) fn recurrent_state(id: &str) -> Option<u64> {
     layout(id).map(|(blocks, _, heads)| (blocks - blocks / 4) * heads * 128 * 128 * 4)
 }
 
+// Even a full GPU offload keeps recurrent snapshots on the host.
+pub(super) fn minimum_host(id: &str) -> u64 {
+    HOST_OVERHEAD + recurrent_state(id).unwrap_or_default() * CHECKPOINTS
+}
+
 pub fn estimate(id: &str, bytes: u64, context: u32) -> u64 {
     let per_token = layout(id).map_or(65536, |(blocks, kv, _)| blocks / 4 * kv * 256 * 2 * 2);
     let recurrent = recurrent_state(id).unwrap_or_default() * (1 + CHECKPOINTS);
@@ -36,6 +41,8 @@ fn context_cost_uses_only_attention_layers() {
     ] {
         assert_eq!(estimate(id, 0, 8193) - estimate(id, 0, 8192), per_token);
     }
+    assert_eq!(minimum_host("file"), HOST_OVERHEAD);
+    assert_eq!(minimum_host("qwen/qwen3.8-27b"), (512 + 8 * 144) << 20);
     assert_eq!(estimate("file", u64::MAX, u32::MAX), u64::MAX);
 }
 pub fn fits(required: u64, available: u64) -> bool {

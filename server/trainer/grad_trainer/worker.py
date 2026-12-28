@@ -531,6 +531,15 @@ class BundleTooLarge(ValueError):
 
 
 @dataclass
+class _PendingCheckpoint:
+    step: int
+    score: float | None
+    info: BundleInfo
+    metadata: dict[str, Any]
+    reason: str
+
+
+@dataclass
 class _JobState:
     job_id: str
     attempt: int
@@ -551,6 +560,7 @@ class _JobState:
     checkpoint_started: float | None = None
     checkpoint_seconds: float | None = None
     checkpoint_failures: int = 0  # in a row
+    pending_checkpoint: _PendingCheckpoint | None = None
     # Setup up to the first training step (telemetry.setup_step seconds), reported once.
     setup: dict[str, float] | None = None
     setup_started: float | None = None
@@ -1713,7 +1723,19 @@ class TrainerWorker:
             # populated cache may belong to a previous interrupted download.
             if self._compute_fd is not None:
                 self._start_prewarm()
-            return self._setup_and_train(job, state, job_dir)
+            try:
+                return self._setup_and_train(job, state, job_dir)
+            finally:
+                # A cancelled or reclaimed job may finish without a replay.
+                self._discard_pending_checkpoint(state)
+
+    def _discard_pending_checkpoint(self, state: _JobState) -> None:
+        pending, state.pending_checkpoint = state.pending_checkpoint, None
+        if pending:
+            try:
+                self.telemetry.observe_checkpoint(None, reason=pending.reason, ok=False)
+            except Exception:
+                _log_traceback(f"Could not report discarded checkpoint at step {pending.step}")
 
     def _setup_and_train(
         self, job: dict[str, Any], state: _JobState, job_dir: Path
@@ -1820,35 +1842,32 @@ class TrainerWorker:
                 return "checkpoint"
             raise _HandBack()
 
-        def checkpoint_failed(step: int, reason: str, exc: Exception) -> None:
-            # Training goes on without it, but the run can't resume from or promote this
-            # step: tell the user once per streak of failures (a full disk fails them all).
-            self.telemetry.observe_checkpoint(None, reason=reason, ok=False)
+        def checkpoint_failed(step: int, reason: str, exc: Exception, *, retained: bool) -> None:
+            # Count a retained save only when replay succeeds, fails or is abandoned.
+            if not retained:
+                self.telemetry.observe_checkpoint(None, reason=reason, ok=False)
             _log_traceback(f"checkpoint step {step} failed", step=step, reason=reason)
             state.checkpoint_failures += 1
             if state.checkpoint_failures == 1:
-                self._note(
-                    state,
-                    "warning",
-                    f"The checkpoint at step {step} was not saved ({exc}). Training continues; "
-                    "until a checkpoint saves, an interruption restarts from the last saved one.",
-                )
-
-        # The writer serializes saves and joins before the recipe returns.
-        # Keep at most one packed backup through a transient outage.
-        pending: tuple[int, float | None, BundleInfo, dict[str, Any]] | None = None
+                if retained:
+                    message = (
+                        f"Checkpoint upload at step {step} failed ({exc}). The worker will retry after "
+                        "the final model uploads if the backup is still available."
+                    )
+                else:
+                    message = f"The checkpoint at step {step} was not saved ({exc})."
+                self._note(state, "warning", f"{message} Only saved checkpoints can be used to resume training.")
 
         def clear_pending() -> None:
-            nonlocal pending
-            if pending:
-                pending[2].path.unlink(missing_ok=True)
-                pending = None
+            if state.pending_checkpoint:
+                state.pending_checkpoint.info.path.unlink(missing_ok=True)
+                self._discard_pending_checkpoint(state)
 
         def pack(source: Path, path: Path, **options: Any) -> BundleInfo:
             try:
                 return bundle_directory(source, path, **options)
             except OSError as exc:
-                if exc.errno != errno.ENOSPC or not pending:
+                if exc.errno != errno.ENOSPC or not state.pending_checkpoint:
                     raise
                 # A fresh checkpoint or the final model outranks the retained backup.
                 clear_pending()
@@ -1860,7 +1879,6 @@ class TrainerWorker:
             checkpoint_dir: Path | BundleInfo,
             metadata: dict[str, Any],
         ) -> None:
-            nonlocal pending
             # The training loop calls this from its checkpoint thread, one checkpoint at a
             # time and in order, while training continues.
             if state.stop_reason == "lease_lost" or state.handed_back:
@@ -1871,8 +1889,8 @@ class TrainerWorker:
             # One short budget for the replay ticket, storage PUT and registration.
             deadline = started + 10 if isinstance(checkpoint_dir, BundleInfo) else None
             if isinstance(checkpoint_dir, BundleInfo):
-                pending = None  # one retry, using the original packed file
-            elif pending and pending[0] == step:
+                state.pending_checkpoint = None  # one retry, using the original packed file
+            elif state.pending_checkpoint and state.pending_checkpoint.step == step:
                 clear_pending()  # a fresh save will reuse this path
 
             def decide() -> tuple[str, dict[str, Any]]:
@@ -1932,13 +1950,14 @@ class TrainerWorker:
                 if isinstance(exc, ServerError) and exc.status == 409:
                     _log(f"checkpoint step {step} ignored: {exc}", "warn", step=step, reason=reason)
                 else:
-                    if (
+                    retained = (
                         isinstance(checkpoint_dir, Path) and info is not None
                         and isinstance(exc, (ServerError, ServerUnreachable)) and _transient(exc)
-                    ):
+                    )
+                    if retained:
                         clear_pending()
-                        pending = (step, eval_score, info, metadata)
-                    checkpoint_failed(step, reason, exc)
+                        state.pending_checkpoint = _PendingCheckpoint(step, eval_score, info, metadata, reason)
+                    checkpoint_failed(step, reason, exc, retained=retained)
             else:
                 # Registered: nothing from here on can count it as a lost save.
                 clear_pending()
@@ -1957,7 +1976,7 @@ class TrainerWorker:
                 except Exception:
                     _log_traceback(f"checkpoint step {step} saved, but reporting it failed", step=step)
             finally:
-                if not pending or pending[2].path != bundle:
+                if not state.pending_checkpoint or state.pending_checkpoint.info.path != bundle:
                     bundle.unlink(missing_ok=True)
                 if state.checkpoint_started is not None:
                     state.checkpoint_seconds = time.monotonic() - state.checkpoint_started
@@ -2129,9 +2148,10 @@ class TrainerWorker:
                 return self._complete(state, {"status": "failed", "error": str(exc), "tokens_processed": tokens})
             # The server stores the bundle's own manifest: files, format_version, created_by.
             payload["manifest"] = info.manifest
+            pending = state.pending_checkpoint
             if pending and not self._shutdown.is_set() and state.stop_reason != "cancelled":
-                _log(f"Retrying checkpoint step {pending[0]} after reconnecting")
-                on_checkpoint(*pending)
+                _log(f"Retrying checkpoint step {pending.step} after reconnecting")
+                on_checkpoint(pending.step, pending.score, pending.info, pending.metadata)
         self._phase(state, "completing")
         return self._complete(state, payload)
 

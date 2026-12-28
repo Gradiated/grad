@@ -500,8 +500,12 @@ fn offline_cpu_can_reuse_accelerated_builds_with_hidden_gpus() {
         std::fs::rename(fake_worker(&home), &binary).unwrap();
         let model = home.path().join("override.gguf");
         std::fs::write(&model, "weights").unwrap();
+        use std::os::unix::ffi::OsStrExt;
         let response = result(
-            grad(&home).env(mask, "-1"),
+            grad(&home).env(mask, "-1").env(
+                "LD_LIBRARY_PATH",
+                std::ffi::OsStr::from_bytes(b"/tmp/invalid-\xff"),
+            ),
             &[
                 "infer",
                 model.to_str().unwrap(),

@@ -191,9 +191,15 @@ pub(super) fn worker_env(spec: &Spec) -> CliResult<BTreeMap<String, String>> {
                     | "HSA_OVERRIDE_GFX_VERSION"
             ) || name.starts_with("GGML_")))
         {
-            let value = value
-                .into_string()
-                .map_err(|_| CliError::usage(format!("{name} must be UTF-8 for llama-server")))?;
+            let Ok(value) = value.into_string() else {
+                // Managed builds include their libraries. Never drop a device mask.
+                if spec.managed && name == "LD_LIBRARY_PATH" {
+                    continue;
+                }
+                return Err(CliError::usage(format!(
+                    "{name} must be UTF-8 for llama-server"
+                )));
+            };
             vars.insert(name, value);
         }
     }

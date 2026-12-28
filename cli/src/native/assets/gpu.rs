@@ -126,6 +126,10 @@ pub(in crate::native) async fn place(
     if !accelerated(spec) || spec.execution != Execution::LlamaCpp {
         return None;
     }
+    let id = spec.base.as_ref().unwrap_or(&spec.model);
+    if !memory::fits(memory::minimum_host(id), available) {
+        return None; // the full host estimate will fail too
+    }
     let mut probe = probe_command(cmd, &spec.binary);
     let output = probe_output(probe.arg("--list-devices")).await?;
     let cards = visible_cards(&output);
@@ -139,8 +143,7 @@ pub(in crate::native) async fn place(
         Some(path) => path.metadata().ok()?.len(),
         None => 0,
     };
-    let state =
-        memory::recurrent_state(spec.base.as_ref().unwrap_or(&spec.model)).unwrap_or_default();
+    let state = memory::recurrent_state(id).unwrap_or_default();
     let flags = ["--fit", "off", "--n-gpu-layers", "all"];
     // The GGUF estimate is a starting point. A large KV cache may require
     // more cards. Keep the caller's full mask until a fit is confirmed.
@@ -394,6 +397,7 @@ async fn fit_and_launch_share_the_device_and_fall_back_to_one_slot() {
     "#,
     );
     let mut cmd = tokio::process::Command::new(&spec.binary);
+    assert!(place(&mut cmd, &spec, 6 << 30, 1 << 30).await.is_none());
     cmd.env("CUDA_VISIBLE_DEVICES", "GPU-abc");
     let plan = place(&mut cmd, &spec, 6 << 30, 30 << 30).await.unwrap();
     assert_eq!(plan.slots, 1);

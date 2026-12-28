@@ -281,11 +281,10 @@ pub async fn prepare(
         }
         // The manager probes the selected runtime after installation, under
         // its startup lock. Only then can it account for GPU offload.
+        let offload = gpu_build && execution == Execution::LlamaCpp;
         let check_host = |bytes| {
-            if gpu_build && execution == Execution::LlamaCpp {
-                return Ok(());
-            }
-            memory::check(bytes, state.capacity(id))
+            let required = if offload { memory::minimum_host(id) } else { bytes };
+            memory::check(required, state.capacity(id))
         };
         let mut adapter = None;
         let mut base = None;
@@ -295,6 +294,11 @@ pub async fn prepare(
                 // Pull is also useful for preparing files for another machine.
                 if usage != Usage::Pull && !state.reuse_catalog(id, &plan, execution)? {
                     check_host(plan.bytes)?;
+                    if offload && !opts.offline && plan.fits == Some(false)
+                        && !execution.variant(id, plan.quant)?.1
+                    {
+                        ctx.out.note(format!("{id} needs GPU memory to fit. Grad can check VRAM for this context only after downloading the weights."));
+                    }
                 }
                 (
                     match execution {
