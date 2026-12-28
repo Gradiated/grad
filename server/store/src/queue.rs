@@ -385,7 +385,7 @@ impl Store {
         let tx = client.transaction().await?;
         let row=tx.query_opt("SELECT j.status,r.max_cost_usd,(r.billed_tokens+r.attempt_tokens)*r.price_per_million_tokens/1000000,
             r.resolved_config->>'label_eval_id' IS NULL OR EXISTS(
-                SELECT FROM grad_jobs e WHERE e.id=r.resolved_config->>'label_eval_id' AND e.status='completed' AND e.workspace_id=j.workspace_id)
+                SELECT FROM grad_jobs e JOIN grad_evals labels USING(id) WHERE e.id=r.resolved_config->>'label_eval_id' AND e.status='completed' AND e.workspace_id=j.workspace_id AND NOT labels.outputs_expired FOR SHARE OF labels)
           FROM grad_jobs j JOIN grad_runs r USING(id) WHERE j.workspace_id=$1 AND j.id=$2 AND r.deleted_dataset_id IS NULL AND coalesce(j.payload->>'executor','local')='local' FOR UPDATE",&[&ws,&id]).await?.ok_or(StoreError::NotFound)?;
         let status: &str = row.get(0);
         if !matches!(status, "running" | "queued") {

@@ -96,6 +96,14 @@ impl Store {
         let artifact = payload.get("artifact").is_some();
         let mut client = self.db().await?;
         let tx = client.transaction().await?;
+        if let Some(dataset) = payload["dataset_id"].as_str() {
+            tx.query_opt(
+                "SELECT id FROM grad_datasets WHERE workspace_id=$1 AND id=$2 FOR KEY SHARE",
+                &[&ws, &dataset],
+            )
+            .await?
+            .ok_or(StoreError::NotFound)?;
+        }
         let (id, inserted) = self.insert_import(&tx, ws, payload, key).await?;
         if inserted {
             self.check_admission(&tx, ws, "import").await?;

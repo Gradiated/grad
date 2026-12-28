@@ -75,9 +75,15 @@ pub(crate) fn retention(store: Store, cloud: Arc<crate::cloud::Cloud>) -> AbortO
         loop {
             match store.next_retention_workspace(&after).await {
                 Ok(Some(ws)) => {
-                    after.clone_from(&ws);
-                    if let Err(e) = cloud.apply_retention(&store, ws).await {
-                        eprintln!("Workspace retention failed: {e}");
+                    after = ws;
+                    match cloud.retention_days(&after).await {
+                        Ok(Some(days)) => {
+                            if let Err(e) = store.expire_content(&after, days).await {
+                                eprintln!("Workspace retention failed: {e}");
+                            }
+                        }
+                        Ok(None) => (),
+                        Err(e) => eprintln!("Workspace retention lookup failed: {e}"),
                     }
                     sleep(Duration::from_millis(250)).await;
                 }

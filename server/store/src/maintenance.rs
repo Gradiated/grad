@@ -69,9 +69,19 @@ pub struct Sweep {
     next_pass: Option<Instant>,
 }
 
+fn digest(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit())
+}
+
+fn dataset_file(file: &str) -> bool {
+    file.strip_suffix(".parquet")
+        .or_else(|| file.strip_suffix(".jsonl.gz"))
+        .is_some_and(digest)
+}
+
 fn owned_key(key: &str) -> bool {
     let parts: Vec<_> = key.split('/').collect();
-    let digest = match parts.as_slice() {
+    let sha = match parts.as_slice() {
         ["artifacts" | "uploads", ws, sha] if !ws.is_empty() => sha,
         ["ws", ws, "jobs", id, attempt, sha]
             if !ws.is_empty() && !id.is_empty() && attempt.parse::<u32>().is_ok() =>
@@ -81,11 +91,14 @@ fn owned_key(key: &str) -> bool {
         ["ws", ws, "datasets", dataset, file] | ["ws", ws, "datasets", dataset, "plans", file]
             if !ws.is_empty() && !dataset.is_empty() =>
         {
-            file.strip_suffix(".parquet").unwrap_or("")
+            return dataset_file(file);
+        }
+        ["evals", ws, id, "trajectories", file] if !ws.is_empty() && !id.is_empty() => {
+            file.strip_suffix(".json").unwrap_or("")
         }
         _ => return false,
     };
-    digest.len() == 64 && digest.bytes().all(|c| c.is_ascii_hexdigit())
+    digest(sha)
 }
 
 pub(crate) async fn protect_blob(tx: &Transaction<'_>, key: &str) -> Result<(), StoreError> {
@@ -98,24 +111,21 @@ pub(crate) async fn protect_blob(tx: &Transaction<'_>, key: &str) -> Result<(), 
 }
 
 impl Store {
-    pub async fn sweep_objects(&self, sweep: &mut Sweep) -> Result<(), StoreError> {
-        let objects = self.objects()?;
+    async fn clean_content(&self) -> Result<(), StoreError> {
         let pending = self
             .db()
             .await?
             .query(
-                "SELECT key FROM grad_content_cleanup ORDER BY queued_at LIMIT 64",
+                "SELECT key FROM grad_content_cleanup WHERE queued_at<=now() ORDER BY queued_at LIMIT 64",
                 &[],
             )
             .await?;
         for row in pending {
             let key: &str = row.get(0);
-            let local_part = matches!(objects, crate::Objects::Local(_))
-                && key.split_once('/').is_some_and(|(ws, file)| {
-                    let digest =
-                        |s: &str| s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit());
-                    digest(ws) && file.strip_suffix(".parquet").is_some_and(digest)
-                });
+            let local_part = matches!(self.objects()?, crate::Objects::Local(_))
+                && key
+                    .split_once('/')
+                    .is_some_and(|(ws, file)| digest(ws) && dataset_file(file));
             if !owned_key(key) && !local_part {
                 self.db()
                     .await?
@@ -123,8 +133,17 @@ impl Store {
                     .await?;
                 continue;
             }
-            self.collect_blob(key, None).await?;
+            if let Err(error) = self.collect_blob(key, None).await {
+                self.db().await?.execute("UPDATE grad_content_cleanup SET queued_at=now()+interval '5 minutes' WHERE key=$1",&[&key]).await?;
+                eprintln!("Content cleanup will retry: {error}");
+            }
         }
+        Ok(())
+    }
+
+    pub async fn sweep_objects(&self, sweep: &mut Sweep) -> Result<(), StoreError> {
+        let objects = self.objects()?;
+        self.clean_content().await?;
         // A tombstone preserves trainer state history. Removing the bytes is
         // retryable independently of the metadata change.
         let expired = self
@@ -148,7 +167,7 @@ impl Store {
             return Ok(());
         }
         if sweep.listing.is_none() {
-            sweep.listing = Some(objects.list(&["uploads", "ws", "artifacts"])?);
+            sweep.listing = Some(objects.list(&["uploads", "ws", "artifacts", "evals"])?);
         }
         let cutoff = time::OffsetDateTime::now_utc().unix_timestamp()
             - i64::from(self.policy.orphan_days) * 86400;
@@ -187,6 +206,11 @@ impl Store {
         if !locked {
             return Ok(());
         }
+        tx.query_opt(
+            "SELECT key FROM grad_content_cleanup WHERE key=$1 FOR UPDATE",
+            &[&key],
+        )
+        .await?;
         let referenced: bool = tx
             .query_one(include_str!("referenced.sql"), &[&key])
             .await?

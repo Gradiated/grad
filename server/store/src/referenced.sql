@@ -5,6 +5,8 @@ SELECT EXISTS (SELECT FROM grad_artifacts WHERE storage_key=$1 AND expired_at IS
         AND starts_with(storage_key, 'ws/' || split_part($1,'/',2) || '/jobs/'))
     OR EXISTS (SELECT FROM grad_datasets WHERE split_part($1,'/',3)='datasets' AND id=split_part($1,'/',4))
     OR EXISTS (SELECT FROM grad_dataset_parts WHERE key=$1)
+    OR EXISTS (SELECT FROM grad_dataset_parts p JOIN grad_datasets d ON d.id=p.dataset_id
+        WHERE p.key=split_part($1,'/',2) AND $1=encode(sha256(convert_to(d.workspace_id,'UTF8')),'hex')||'/'||p.key)
     OR EXISTS (SELECT FROM grad_dataset_fold_files WHERE key=$1)
     OR EXISTS (SELECT FROM grad_trainer_ops WHERE request_key=$1 OR result_key=$1)
     OR EXISTS (SELECT FROM grad_eval_outputs WHERE trajectory_key=$1)

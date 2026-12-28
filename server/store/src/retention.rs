@@ -29,23 +29,24 @@ impl Store {
             &[&ws, &days],
         )
         .await?;
-        tx.execute("WITH removed AS (
-            DELETE FROM grad_eval_outputs WHERE id IN (
-              SELECT o.id FROM grad_eval_outputs o JOIN grad_jobs j ON j.id=o.eval_id
-              WHERE j.workspace_id=$1 AND j.kind='eval' AND j.finished_at<=now()-make_interval(days=>$2)
-              LIMIT 1000 FOR UPDATE OF o SKIP LOCKED)
-            RETURNING trajectory_key)
-            INSERT INTO grad_content_cleanup(key) SELECT trajectory_key FROM removed
-            WHERE trajectory_key IS NOT NULL ON CONFLICT DO NOTHING", &[&ws,&days]).await?;
-        let candidates=tx.query("SELECT d.id FROM grad_datasets d WHERE d.workspace_id=$1
-          AND d.updated_at<=now()-make_interval(days=>$2)
-          AND NOT EXISTS (SELECT FROM grad_runs r JOIN grad_jobs j USING(id)
-            WHERE r.dataset_id=d.id AND (j.finished_at IS NULL OR j.finished_at>now()-make_interval(days=>$2)))
-          AND NOT EXISTS (SELECT FROM grad_evals e JOIN grad_jobs j USING(id)
-            WHERE e.dataset_id=d.id AND (j.finished_at IS NULL OR j.finished_at>now()-make_interval(days=>$2)))
-          AND NOT EXISTS (SELECT FROM grad_jobs j WHERE j.workspace_id=$1 AND (j.finished_at IS NULL OR j.finished_at>now()-make_interval(days=>$2))
-            AND (j.payload->>'dataset_id'=d.id OR j.payload#>>'{params,source_dataset_id}'=d.id))
-          ORDER BY d.updated_at LIMIT 16 FOR UPDATE OF d SKIP LOCKED", &[&ws,&days]).await?;
+        let evals = tx
+            .query(
+                "SELECT e.id FROM grad_evals e JOIN grad_jobs j USING(id)
+             WHERE j.workspace_id=$1 AND j.kind='eval' AND NOT e.outputs_expired
+               AND j.finished_at<=now()-make_interval(days=>$2)
+               AND NOT EXISTS (SELECT FROM grad_active_eval_inputs WHERE workspace_id=$1 AND eval_id=e.id)
+             ORDER BY j.finished_at LIMIT 16 FOR UPDATE OF e SKIP LOCKED",
+                &[&ws, &days],
+            )
+            .await?;
+        for row in evals {
+            let id: &str = row.get(0);
+            tx.execute(include_str!("expire_evals.sql"), &[&id, &ws])
+                .await?;
+        }
+        let candidates = tx
+            .query(include_str!("expired_datasets.sql"), &[&ws, &days])
+            .await?;
         for row in candidates {
             Self::remove_dataset(&tx, ws, row.get(0), Some(days)).await?;
         }
@@ -59,22 +60,43 @@ impl Store {
         id: &str,
         days: Option<i32>,
     ) -> Result<bool, StoreError> {
-        // Serialize with resume, then check again after acquiring the job locks.
-        let jobs=tx.query("SELECT finished_at IS NULL OR finished_at>now()-make_interval(days=>$3)
-          FROM grad_jobs WHERE workspace_id=$1 AND (id IN (SELECT id FROM grad_runs WHERE dataset_id=$2
-          UNION ALL SELECT id FROM grad_evals WHERE dataset_id=$2)
-          OR payload->>'dataset_id'=$2 OR payload#>>'{params,source_dataset_id}'=$2)
-          FOR UPDATE", &[&ws,&id,&days.unwrap_or(0)]).await?;
-        if jobs.iter().any(|r| r.get::<_, bool>(0)) {
+        // A busy consumer may be writing back scores with the opposite lock order.
+        let locks = tx
+            .query_one(
+                "WITH consumers AS MATERIALIZED (
+             SELECT DISTINCT id FROM grad_dataset_consumers WHERE workspace_id=$1 AND dataset_id=$2
+           ), locked AS (
+             SELECT j.id FROM grad_jobs j JOIN consumers USING(id) FOR UPDATE OF j SKIP LOCKED
+           ) SELECT (SELECT count(*) FROM locked) = (SELECT count(*) FROM consumers)",
+                &[&ws, &id],
+            )
+            .await?;
+        if !locks.get::<_, bool>(0) {
+            return Ok(false);
+        }
+        let busy = tx
+            .query_one(
+                "SELECT EXISTS (SELECT FROM grad_dataset_consumers
+              WHERE workspace_id=$1 AND dataset_id=$2 AND last_use>now()-make_interval(days=>$3))
+           OR EXISTS (SELECT FROM grad_dataset_versions WHERE dataset_id=$2 AND state='pending')",
+                &[&ws, &id, &days.unwrap_or(0)],
+            )
+            .await?;
+        if busy.get::<_, bool>(0) {
             return Ok(false);
         }
         tx.execute("INSERT INTO grad_content_cleanup(key)
-          SELECT key FROM grad_dataset_parts WHERE dataset_id=$1 AND key IS NOT NULL
+          SELECT CASE WHEN position('/' in key)=0 THEN $2||'/'||key ELSE key END
+          FROM grad_dataset_parts WHERE dataset_id=$1 AND key IS NOT NULL
           UNION SELECT key FROM grad_dataset_fold_files f JOIN grad_dataset_folds d ON d.id=f.fold_id WHERE d.dataset_id=$1
-          ON CONFLICT DO NOTHING", &[&id]).await?;
+          ON CONFLICT (key) DO UPDATE SET queued_at=now()", &[&id,&crate::blobs::hash(ws)]).await?;
+        tx.execute("UPDATE grad_jobs SET input_expired=true WHERE id IN (SELECT id FROM grad_runs WHERE dataset_id=$1)",&[&id]).await?;
         tx.execute("UPDATE grad_runs SET deleted_dataset_id=dataset_id,dataset_id=NULL WHERE dataset_id=$1",&[&id]).await?;
         tx.execute(
-            "UPDATE grad_evals SET dataset_id=NULL WHERE dataset_id=$1",
+            "UPDATE grad_evals e SET dataset_id=NULL,writeback_superseded=EXISTS (
+              SELECT FROM grad_dataset_versions v WHERE v.dataset_id=$1 AND v.version=e.scored_dataset_version
+                AND v.version<>e.dataset_version AND v.state='superseded')
+             WHERE e.dataset_id=$1",
             &[&id],
         )
         .await?;

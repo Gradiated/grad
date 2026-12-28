@@ -451,7 +451,7 @@ func (c *Client) CreateWorkerRun(ctx context.Context, id string, body *PlanRunRe
 
 // DeleteDataset calls DELETE /v1/datasets/{name}.
 //
-// Delete a dataset and its versions (409 while referenced by runs, evals, sources, or active imports).
+// Delete a dataset and its versions, preserving finished run and evaluation history (409 while in use).
 func (c *Client) DeleteDataset(ctx context.Context, name string, opts ...RequestOption) error {
 	p0, err := EscapePathParam("name", name)
 	if err != nil {

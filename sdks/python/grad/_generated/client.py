@@ -3986,7 +3986,7 @@ class GeneratedApiClient:
         return cast("Run", self._t.request("POST", f"/v1/workers/{quote_path_param(id, 'id')}/runs", json_body=body, headers={"Idempotency-Key": idempotency_key or new_idempotency_key()}, timeout=timeout))
 
     def delete_dataset(self, name: str, *, timeout: float | None = None) -> Any:
-        """Delete a dataset and its versions (409 while referenced by runs, evals, sources, or active imports)."""
+        """Delete a dataset and its versions, preserving finished run and evaluation history (409 while in use)."""
         return self._t.request("DELETE", f"/v1/datasets/{quote_path_param(name, 'name')}", timeout=timeout)
 
     def delete_environment(self, id: str, *, timeout: float | None = None) -> DeleteEnvironmentResponse:

@@ -51,6 +51,24 @@ fn token(headers: &HeaderMap) -> Result<gradiated_auth::Classified<'_>> {
     }
 }
 impl Cloud {
+    pub(crate) async fn retention_days(
+        &self,
+        workspace: &str,
+    ) -> std::result::Result<Option<i32>, grad_store::StoreError> {
+        let row = self
+            .db
+            .auth_query_opt(
+                format!(
+                    "SELECT {}.grad_retention_days_v1($1::text::uuid)::integer",
+                    self.schema
+                ),
+                [workspace.to_owned()],
+            )
+            .await?
+            .ok_or(grad_store::StoreError::InvalidRecord)?;
+        Ok(row.try_get(0)?)
+    }
+
     pub(crate) fn read(
         get: &impl Fn(&str) -> Option<String>,
     ) -> std::result::Result<Self, ServerError> {
@@ -445,30 +463,5 @@ mod tests {
         assert!(role_scopes("member", Some(vec![]), false)
             .unwrap()
             .contains(&"sources:read".to_string()));
-    }
-}
-
-impl Cloud {
-    pub(crate) async fn apply_retention(
-        &self,
-        store: &Store,
-        workspace: String,
-    ) -> std::result::Result<(), grad_store::StoreError> {
-        let row = self
-            .db
-            .auth_query_opt(
-                format!(
-                    "SELECT {}.grad_retention_days_v1($1::text::uuid)",
-                    self.schema
-                ),
-                [workspace.clone()],
-            )
-            .await?;
-        if let Some(row) = row {
-            if let Some(days) = row.try_get::<_, Option<i16>>(0)? {
-                store.expire_content(&workspace, days.into()).await?;
-            }
-        }
-        Ok(())
     }
 }

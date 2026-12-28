@@ -925,7 +925,7 @@ export class ApiClient {
   }
 
   /**
-   * Delete a dataset and its versions (409 while referenced by runs, evals, sources, or active imports)
+   * Delete a dataset and its versions, preserving finished run and evaluation history (409 while in use)
    *
    * `DELETE /v1/datasets/{name}`
    */

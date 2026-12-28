@@ -5428,3 +5428,51 @@ async fn workspace_retention_protects_active_runs_and_preserves_history() {
     drop(c);
     db.cleanup().await;
 }
+
+#[tokio::test]
+async fn retention_keeps_in_use_eval_outputs_then_removes_the_trajectory() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    queued_eval(s).await;
+    let c = s.db().await.unwrap();
+    let key = format!("evals/a/eval/trajectories/{}.json", "a".repeat(64));
+    s.objects().unwrap().put(&key, vec![1]).await.unwrap();
+    c.execute("INSERT INTO grad_eval_outputs(id,eval_id,attempt,task_index,task_id,model,sample_index,record,input,created_at,trajectory_key)
+       VALUES ('answer','eval',1,0,'task','m',0,'{}','{}',now(),$1)",&[&key]).await.unwrap();
+    c.execute("UPDATE grad_jobs SET status='completed',finished_at=now()-interval '10 days' WHERE id='eval'",&[]).await.unwrap();
+    s.expire_content("a", 7).await.unwrap();
+    assert!(c
+        .query_opt("SELECT FROM grad_eval_outputs WHERE id='answer'", &[])
+        .await
+        .unwrap()
+        .is_some());
+    c.execute(
+        "UPDATE grad_jobs SET status='failed',finished_at=now() WHERE id='dependent'",
+        &[],
+    )
+    .await
+    .unwrap();
+    s.expire_content("a", 7).await.unwrap();
+    assert!(c
+        .query_opt("SELECT FROM grad_eval_outputs WHERE id='answer'", &[])
+        .await
+        .unwrap()
+        .is_none());
+    assert!(c
+        .query_one(
+            "SELECT outputs_expired FROM grad_evals WHERE id='eval'",
+            &[]
+        )
+        .await
+        .unwrap()
+        .get::<_, bool>(0));
+    s.sweep_objects(&mut Sweep::default()).await.unwrap();
+    assert!(matches!(
+        s.objects().unwrap().head(&key).await,
+        Err(StoreError::NotFound)
+    ));
+    drop(c);
+    db.cleanup().await;
+}

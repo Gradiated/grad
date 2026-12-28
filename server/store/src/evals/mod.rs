@@ -126,6 +126,15 @@ impl Store {
                 &[&workspace,&key,&digest]).await?.ok_or(StoreError::Conflict)?;
             return Ok((row.try_get(0)?, true));
         }
+        if let Some(base) = config["baseline_eval"]["id"].as_str() {
+            tx.query_opt(
+                "SELECT e.id FROM grad_evals e JOIN grad_jobs j USING(id)
+              WHERE e.id=$1 AND j.workspace_id=$2 AND NOT e.outputs_expired FOR SHARE OF e",
+                &[&base, &workspace],
+            )
+            .await?
+            .ok_or(StoreError::Conflict)?;
+        }
         let inserted=tx.execute("INSERT INTO grad_evals
             (id,name,models,model_targets,baseline,dataset_id,dataset_name,dataset_version,rubric,mode,samples,
              temperature,max_tokens,\"limit\",pass_threshold,judge_models,judge_targets,local_scorers,total_outputs,env,baseline_eval,gate,run_id,run_step)
