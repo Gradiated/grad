@@ -60,13 +60,13 @@ def exercise(home, args):
                            for w in reply.get("warnings", []))
         return reply["data"]
 
-    def report_first_step(report, row):
-        first = json.loads(row)
-        batch = dict(report, metrics=[{k: first[k] for k in ("step", "tokens", "loss")}])
+    def report_steps(report, *rows):
+        batch = dict(report, metrics=[{k: point[k] for k in ("step", "tokens", "loss")}
+                                      for point in map(json.loads, rows)])
         request = urllib.request.Request(url + "/v1/device-runs", json.dumps(batch).encode(),
                                          {"Content-Type": "application/json", "Authorization": f"Bearer {key}"})
         with urllib.request.urlopen(request, timeout=5) as response:
-            assert json.load(response)["offset"] == 1
+            assert json.load(response)["offset"] == report["offset"] + len(rows)
 
     def start():
         process = subprocess.Popen([server], env=env, cwd=home)
@@ -317,7 +317,7 @@ def exercise(home, args):
                     report = terminal["report"]
                     report.update(run_id=terminal_id, status="running", offset=0,
                                   dataset_sha256=(moved / "records.sha256").read_text())
-                    report_first_step(report, first_row)
+                    report_steps(report, first_row)
                     report["status"] = outcome
                     report["offset"] = 1 if outcome == "cancelled" else 0
                     terminal["position"] = len(first_row) if report["offset"] else 0
@@ -399,7 +399,7 @@ def exercise(home, args):
                 (queue / archive.name).hardlink_to(archive)
                 (queue / repair.name).write_bytes(b"damaged")
                 report.update(run_id=deleted_id, status="running", offset=0)
-                report_first_step(report, first_row)
+                report_steps(report, first_row)
                 report.update(status="failed", dataset_sha256="")
                 terminal["position"] = 0
                 # A disconnected, unbound receipt stays quiet during listings.
@@ -572,6 +572,39 @@ def exercise(home, args):
                 older, repaired = sorted(cli("runs", "checkpoints", failed_id)["data"], key=lambda row: row["step"])
                 assert older["expires_at"] and not older["final"]
                 assert repaired["final"] and not repaired.get("expires_at")
+                # A lost ACK leaves the receipt two points behind. Losing a
+                # committed row locally must not shift step 3 into its slot.
+                for case in ("short", "full", "closed"):
+                    closed = case == "closed"
+                    retry_id = "run_" + secrets.token_hex(12)
+                    queue = parked.parent.parent / retry_id
+                    queue.mkdir()
+                    retry = dict(partial, position=0, final_bytes=len(rows[0]) if closed else None)
+                    retry["report"] = dict(partial["report"], status="failed", run_id=retry_id,
+                                           dataset_sha256=expected, offset=0)
+                    (queue / "state.json").write_text(json.dumps(retry))
+                    (queue / archive.name).hardlink_to(archive)
+                    if closed:
+                        # The workspace already closed at the shorter log. An
+                        # ordinary sync must still transfer the pending backup.
+                        report_steps(retry["report"], rows[0])
+                        restored_log.write_bytes(b"".join(rows))
+                        assert cli("runs", "sync", retry_id)["delivered"] == 1
+                        wanted = rows[:1]
+                    else:
+                        wanted = rows.copy()
+                        if case == "full":
+                            # Filtering the overlap must not make a full batch
+                            # look like EOF. Leave one more row for batch two.
+                            wanted.extend((json.dumps(dict(json.loads(rows[-1]), step=i)) + "\n").encode()
+                                          for i in range(len(rows) + 1, 131))
+                        report_steps(dict(retry["report"], status="running"), *wanted[:2])
+                        restored_log.write_bytes(wanted[0] + b"bad\n" + b"".join(wanted[2:]))
+                        assert cli("runs", "sync", retry_id, discard)["delivered"] == 1
+                    points = cli("runs", "metrics", retry_id, user="observer")["data"]
+                    assert [p["step"] for p in points] == [json.loads(row)["step"] for row in wanted]
+                    assert cli("runs", "checkpoints", retry_id, user="observer")["data"]
+                    assert not queue.exists()
                 # Discard can rescue complete rows even below the saved checkpoint.
                 # A mismatched directory must never change the saved boundary.
                 for trusted in (False, True):
@@ -651,7 +684,7 @@ def exercise(home, args):
                 metrics_id = "run_" + secrets.token_hex(12)
                 report = finished["report"]
                 report.update(run_id=metrics_id, status="running", dataset_sha256=expected, offset=0)
-                report_first_step(report, rows[0])
+                report_steps(report, rows[0])
                 report.update(status="completed", offset=1)
                 finished["position"] = len(rows[0])
                 queue = parked.parent.parent / metrics_id

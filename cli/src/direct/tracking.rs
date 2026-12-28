@@ -413,10 +413,16 @@ impl Delivery {
         mode: MetricMode,
     ) -> CliResult<bool> {
         let progress_only = mode == MetricMode::ProgressOnly;
+        let mut reconcile = matches!(mode, MetricMode::Salvage(_));
         loop {
-            let (metrics, position) = self.metric_batch(mode)?;
+            let (mut metrics, position) = self.metric_batch(mode)?;
+            // Determine EOF before removing any already committed points.
+            let at_end = metrics.len() < METRIC_BATCH_SIZE;
+            if reconcile && !metrics.is_empty() {
+                recovery::reconcile(client, &mut self.report, &mut metrics).await?;
+                reconcile = false;
+            }
             let count = metrics.len();
-            let at_end = count < METRIC_BATCH_SIZE;
             if progress_only && count == 0 {
                 return Ok(false);
             }

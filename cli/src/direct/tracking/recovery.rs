@@ -148,11 +148,39 @@ pub(super) async fn resume(
             "The supplied dataset SHA-256 does not match the saved run. Check the original backup and restore the matching run directory.",
         ));
     }
-    if discard {
-        finish_salvage(client, dir, &mut job, &old, deleted).await?;
-        checkpoints::warn_expired(ctx, dir);
-        return Ok(Some(
-            json!({"run_id":job.report.run_id,"discarded_unsynced_metrics":true}),
+    let interrupted = matches!(job.report.status, Status::Failed | Status::Cancelled);
+    if transfers
+        && interrupted
+        && job.bundle_sha.is_none()
+        && !dir.join("bundle.sha256").try_exists()?
+    {
+        let boundary = if discard {
+            salvage_boundary(&mut job, dir, deleted)?
+        } else {
+            job.verify_snapshot()?;
+            None
+        };
+        // If a terminal ACK was lost, the workspace cannot accept more
+        // metrics. Confirm ownership and outcome with an empty replay before
+        // continuing checkpoint delivery, even if a longer log was restored.
+        let closed = match client.runs().get(&job.report.run_id).await {
+            Ok(run) => run.status.as_str() == job.report.status.as_str(),
+            Err(e) if e.status() == 404 => false,
+            Err(e) => return Err(e.into()),
+        };
+        if discard || closed {
+            let mode = MetricMode::Salvage(if closed { None } else { boundary });
+            job.report_metrics(client, dir, mode).await?;
+            remove_parked(&old)?;
+            job.finish_checkpoints(client, dir).await?;
+            checkpoints::warn_expired(ctx, dir);
+            return Ok(Some(
+                json!({"run_id":job.report.run_id,"discarded_unsynced_metrics":discard}),
+            ));
+        }
+    } else if discard {
+        return Err(CliError::usage(
+            "Only a failed or cancelled run without a pending model can discard unsynced metrics.",
         ));
     }
     let completed = job.report.status == Status::Completed && job.validation.is_none();
@@ -188,7 +216,7 @@ pub(super) async fn resume(
     }
     // A checkpoint is a lower bound, even if the trainer never exported a
     // model. Do not persist an inferred failure while a restore is incomplete.
-    if matches!(job.report.status, Status::Failed | Status::Cancelled) {
+    if interrupted {
         if let Err(error) = verify_log_end(&job) {
             if !transfers && error.code == "incomplete_metrics" {
                 ctx.out.warn_once(source, dir.join("metrics-notice"), format!(
@@ -281,22 +309,8 @@ fn saved_digest(dir: &Path, replay: Replay<'_>) -> CliResult<Option<String>> {
 
 // Only an explicit, single-run request can close the cursor without the log.
 // Never infer an outcome or discard a model when the training drive is absent.
-async fn finish_salvage(
-    client: &Client,
-    dir: &Path,
-    job: &mut Delivery,
-    old: &Path,
-    deleted: bool,
-) -> CliResult {
-    if !matches!(job.report.status, Status::Failed | Status::Cancelled)
-        || job.bundle_sha.is_some()
-        || dir.join("bundle.sha256").try_exists()?
-    {
-        return Err(CliError::usage(
-            "Only a failed or cancelled run without a pending model can discard unsynced metrics.",
-        ));
-    }
-    let boundary = if deleted {
+fn salvage_boundary(job: &mut Delivery, dir: &Path, deleted: bool) -> CliResult<Option<u64>> {
+    if deleted {
         if job.report.dataset_sha256.is_empty() {
             job.report.dataset_sha256 = saved_digest(dir, Replay::All)?.unwrap_or_default();
         }
@@ -307,16 +321,71 @@ async fn finish_salvage(
                 dir.display()
             )));
         }
-        None
+        Ok(None)
     } else {
         job.verify_snapshot()?;
-        job.log_bytes()?
+        job.log_bytes()
+    }
+}
+
+// A lost ACK can leave one batch ahead of the journal. Corruption changes
+// the number of readable rows, so an offset alone cannot identify duplicates.
+// Match in delivery order: an OOM retry can repeat an optimizer step.
+pub(super) async fn reconcile(
+    client: &Client,
+    report: &mut DeviceRunReport,
+    metrics: &mut Vec<DeviceMetric>,
+) -> CliResult {
+    let mut probe = report.clone();
+    probe.status = Status::Running;
+    probe.metrics.clear();
+    let cursor = client.runs().report_device(&probe).await?.offset;
+    if cursor == report.offset {
+        return Ok(());
+    }
+    if cursor < report.offset || cursor - report.offset > METRIC_BATCH_SIZE as i64 {
+        return Err(CliError::usage("Unexpected workspace metric cursor."));
+    }
+    let mut query = grad_sdk::MetricsQuery {
+        limit: Some(5000),
+        ..Default::default()
     };
-    // A rejected request must not lock in the length of a partial restore.
-    job.report_metrics(client, dir, MetricMode::Salvage(boundary))
-        .await?;
-    remove_parked(old)?;
-    job.finish_checkpoints(client, dir).await
+    let mut index = 0;
+    let mut committed = Vec::new();
+    loop {
+        let page = client.runs().metrics(&report.run_id, &query).await?;
+        for point in page.data {
+            if index >= report.offset {
+                committed.push(point);
+            }
+            index += 1;
+            if index == cursor {
+                break;
+            }
+        }
+        if index == cursor {
+            break;
+        }
+        query.cursor = page.next_cursor;
+        if query.cursor.is_none() {
+            return Err(CliError::usage(
+                "Missing workspace metrics. Retry grad runs sync.",
+            ));
+        }
+    }
+    let mut remaining = committed.as_slice();
+    metrics.retain(|local| {
+        if let Some(i) = remaining
+            .iter()
+            .position(|p| p.step == local.step && p.tokens == local.tokens && p.loss == local.loss)
+        {
+            remaining = &remaining[i + 1..];
+            return false;
+        }
+        true
+    });
+    report.offset = cursor;
+    Ok(())
 }
 
 fn bundle_step(path: &Path) -> io::Result<u64> {
