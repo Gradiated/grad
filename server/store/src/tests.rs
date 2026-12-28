@@ -494,6 +494,44 @@ fn bundle(id: &str) -> Vec<u8> {
 }
 
 #[tokio::test]
+async fn import_retry_keys_are_shared_with_artifacts_even_after_deduplication() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    let upload = json!({"dataset":"tiny","source":{"kind":"upload","sha256":"a".repeat(64)}});
+    let artifact =
+        json!({"artifact":{"name":"model","source":{"kind":"hf","repo":"example/model"}}});
+    let (job, _) = s
+        .import_dataset("a", upload.clone(), Some("original"), None)
+        .await
+        .unwrap();
+    let (alias, replayed) = s
+        .import_dataset("a", upload.clone(), Some("alias"), None)
+        .await
+        .unwrap();
+    assert!(replayed);
+    assert_eq!(job["id"], alias["id"]);
+    for key in ["original", "alias"] {
+        assert!(matches!(
+            s.queue_import("a", &artifact, Some(key)).await,
+            Err(StoreError::IdempotencyReused)
+        ));
+    }
+    let other = s.queue_import("b", &artifact, Some("alias")).await.unwrap();
+    assert_eq!(
+        s.queue_import("b", &artifact, Some("alias")).await.unwrap()["id"],
+        other["id"]
+    );
+    assert!(matches!(
+        s.import_dataset("b", upload, Some("alias"), None).await,
+        Err(StoreError::IdempotencyReused)
+    ));
+    db.cleanup().await;
+}
+
+#[tokio::test]
 async fn successful_publication_and_workspace_scoping() {
     let Some(db) = Database::new().await else {
         return;
@@ -1060,7 +1098,9 @@ async fn overlapping_imports(reset: bool) {
     let mut rows = Vec::new();
     let first = json!({"dataset":"overlap","dataset_id":ds["id"],"dataset_metadata":{"first":true},"connector":"auto","source":{"kind":"upload","sha256":"a".repeat(64)}});
     for n in 1..=2 {
-        let payload = json!({"dataset":"overlap","dataset_id":ds["id"],"connector":"auto","source":{"kind":"hf","repo":"example/data"}});
+        let payload = json!({"dataset":"overlap","dataset_id":ds["id"],"connector":"auto",
+            "source":{"kind":"hf","repo":"example/data","benchmark":"gsm8k"},
+            "dataset_metadata":{"rubric":[{"name":"old"}],"second":true}});
         let job = s
             .queue_import("a", if n == 1 { &first } else { &payload }, None)
             .await
@@ -1090,10 +1130,9 @@ async fn overlapping_imports(reset: bool) {
         let failed = s.import_record("a", &ids[0], false).await.unwrap().unwrap();
         assert_eq!(failed["status"], "failed");
         assert!(failed["dataset_version"].is_null());
-        assert_eq!(
-            s.dataset("a", "overlap").await.unwrap().unwrap()["metadata"],
-            json!({})
-        );
+        let metadata = &s.dataset("a", "overlap").await.unwrap().unwrap()["metadata"];
+        assert!(metadata.get("first").is_none());
+        assert_eq!(metadata["second"], true);
         assert_ne!(
             s.queue_import("a", &first, None).await.unwrap()["id"],
             ids[0]
@@ -1101,6 +1140,19 @@ async fn overlapping_imports(reset: bool) {
         db.cleanup().await;
         return;
     }
+    // A newer benchmark without rows takes effect before either fold.
+    let empty = json!({"dataset":"overlap","dataset_id":ds["id"],"connector":"auto",
+        "source":{"kind":"hf","repo":"example/data","benchmark":"mmlu"}});
+    let job = s.queue_import("a", &empty, None).await.unwrap();
+    let req = json!({"worker_key":"key","worker_id":"importer","attempt":1,"status":"completed"});
+    s.claim_import(&req).await.unwrap().unwrap();
+    s.import_complete(job["id"].as_str().unwrap(), &req)
+        .await
+        .unwrap();
+    let mut expected = s.dataset("a", "overlap").await.unwrap().unwrap()["metadata"].clone();
+    assert_eq!(expected["benchmark"]["name"], "mmlu");
+    expected["first"] = json!(true);
+    expected["second"] = json!(true);
     for n in 1..=2 {
         assert_eq!(
             fold_as_worker(s, &rows[..n], n).await["status"],
@@ -1121,7 +1173,7 @@ async fn overlapping_imports(reset: bool) {
     }
     assert_eq!(
         s.dataset("a", "overlap").await.unwrap().unwrap()["metadata"],
-        json!({"first":true})
+        expected
     );
     db.cleanup().await;
 }

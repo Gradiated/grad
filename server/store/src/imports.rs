@@ -159,7 +159,7 @@ impl Store {
         let row = self.db().await?.query_opt(
             "SELECT j.id, k.request_hash, d.id IS NOT NULL, CASE WHEN k.request_hash IS NULL THEN j.payload END
              FROM (
-                SELECT job_id, request_hash FROM grad_dataset_import_keys
+                SELECT job_id, request_hash FROM grad_import_keys
                  WHERE workspace_id=$1 AND idempotency_key=$2
                 UNION ALL
                 SELECT id, NULL FROM grad_jobs WHERE workspace_id=$1 AND idempotency_key=$2 AND kind='import'
@@ -252,19 +252,22 @@ impl Store {
         let fingerprint = hash(payload.to_string());
         // A second key may resolve to an existing upload. Reserve it before
         // deduplication so concurrent requests cannot bind it to another job.
-        let dataset_key = key.filter(|_| payload.get("dataset_id").is_some());
-        if let Some(key) = dataset_key {
+        if let Some(key) = key {
             let fingerprint = if payload["source"]["kind"] == "upload" {
                 upload_fingerprint(payload)
             } else {
                 fingerprint.clone()
             };
-            let reserved = tx.execute(
-                "INSERT INTO grad_dataset_import_keys(workspace_id,idempotency_key,request_hash)
-                 VALUES($1,$2,$3) ON CONFLICT DO NOTHING", &[&ws,&key,&fingerprint]).await?;
+            let reserved = tx
+                .execute(
+                    "INSERT INTO grad_import_keys(workspace_id,idempotency_key,request_hash)
+                 VALUES($1,$2,$3) ON CONFLICT DO NOTHING",
+                    &[&ws, &key, &fingerprint],
+                )
+                .await?;
             if reserved == 0 {
                 let prior = tx.query_one(
-                    "SELECT job_id,request_hash FROM grad_dataset_import_keys WHERE workspace_id=$1 AND idempotency_key=$2",
+                    "SELECT job_id,request_hash FROM grad_import_keys WHERE workspace_id=$1 AND idempotency_key=$2",
                     &[&ws,&key]).await?;
                 if prior.try_get::<_, &str>(1)? != fingerprint {
                     return Err(StoreError::IdempotencyReused);
@@ -294,8 +297,8 @@ impl Store {
             }
             previous.try_get(0)?
         };
-        if let Some(key) = dataset_key {
-            tx.execute("UPDATE grad_dataset_import_keys SET job_id=$3 WHERE workspace_id=$1 AND idempotency_key=$2",
+        if let Some(key) = key {
+            tx.execute("UPDATE grad_import_keys SET job_id=$3 WHERE workspace_id=$1 AND idempotency_key=$2",
                 &[&ws,&key,&id]).await?;
         }
         Ok((id, inserted))
@@ -745,6 +748,13 @@ impl Store {
                 {
                     // A later fold of this head must not overwrite this no-op import.
                     payload["benchmark_override_version"] = json!(version);
+                    // Pending versions can still publish unrelated fields, but
+                    // this benchmark owns both the descriptor and its rubric.
+                    tx.execute(
+                        "UPDATE grad_dataset_versions SET import_metadata=import_metadata - 'benchmark' - 'rubric'
+                         WHERE dataset_id=$1 AND state='pending' AND import_metadata IS NOT NULL",
+                        &[&ds],
+                    ).await?;
                     tx.execute(
                         "UPDATE grad_datasets SET metadata=metadata||$2::jsonb WHERE id=$1",
                         &[&ds, &metadata],

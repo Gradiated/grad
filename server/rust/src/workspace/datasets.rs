@@ -369,14 +369,22 @@ async fn import(
     State(s): State<Workspace>,
     Path(name): Path<String>,
     headers: HeaderMap,
-    Json(mut body): Json<Value>,
+    Json(body): Json<Value>,
 ) -> Result<(StatusCode, HeaderMap, Json<Value>)> {
     common::check_slug(&name)?;
-    if let Some(metadata) = body.get_mut("metadata") {
-        metadata.sort_all_objects();
-    }
-    let identity = Identity::new(&headers, &format!("import:{name}"), &body)?;
-    if let Some(job) = s.db.replay(&identity).await? {
+    let scope = format!("import:{name}");
+    let mut canonical = body.clone();
+    canonical.sort_all_objects();
+    let identity = Identity::new(&headers, &scope, &canonical)?;
+    let replay = match s.db.replay(&identity).await {
+        // Existing workspaces hashed the request in its original key order.
+        Err(err) if err.code() == "idempotency_key_reused" => {
+            s.db.replay(&Identity::new(&headers, &scope, &body)?)
+                .await?
+        }
+        result => result?,
+    };
+    if let Some(job) = replay {
         return Ok((
             StatusCode::ACCEPTED,
             common::replay_headers(true),

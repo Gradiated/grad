@@ -284,7 +284,7 @@ async fn exercise(url: String) {
     }
     // Before the key table, only the job carried the original key.
     client.execute(
-        "DELETE FROM grad_dataset_import_keys WHERE workspace_id='local' AND idempotency_key='retry-42'",
+        "DELETE FROM grad_import_keys WHERE workspace_id='local' AND idempotency_key='retry-42'",
         &[],
     ).await.unwrap();
     assert_eq!(

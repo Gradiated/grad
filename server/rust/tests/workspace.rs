@@ -363,8 +363,30 @@ async fn committed_uploads_replay_after_expiry_without_reparsing_the_file() {
     assert!(messages[1]["content"].is_null() && messages[2]["content"].is_null());
     assert_eq!(messages[3]["content"], "");
     api.stop().await;
+    // Older workspaces stored the digest in the caller's original key order.
+    let legacy = &requests[1].1;
+    let legacy_hash = Sha256::new()
+        .chain_update(b"import:imported\0")
+        .chain_update(legacy.to_string())
+        .finalize();
+    rusqlite::Connection::open(dir.path().join("workspace.sqlite3"))
+        .unwrap()
+        .execute(
+            "INSERT INTO requests SELECT 'legacy',?1,response FROM requests WHERE key=?2",
+            [hex::encode(legacy_hash), requests[1].0.to_owned()],
+        )
+        .unwrap();
     std::fs::remove_file(&path).unwrap();
     let api = Api::start(dir.path()).await;
+    let retry = api
+        .request(Method::POST, requests[1].0)
+        .header("idempotency-key", "legacy")
+        .json(legacy)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(retry.status(), StatusCode::ACCEPTED);
+    assert_eq!(retry.json::<Value>().await.unwrap(), replies[1]);
     for ((route, body), original) in requests.iter().zip(replies) {
         let post = |body: &Value| {
             api.request(Method::POST, route)
