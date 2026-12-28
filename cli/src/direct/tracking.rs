@@ -151,9 +151,9 @@ fn read_metrics(path: &Path, start: u64, status: &Status) -> io::Result<(Vec<Dev
     let mut position = start;
     let mut batch = vec![];
     while batch.len() < METRIC_BATCH_SIZE {
-        let mut line = String::new();
-        let size = reader.read_line(&mut line)?;
-        if !line.ends_with('\n') {
+        let mut bytes = Vec::new();
+        let size = reader.read_until(b'\n', &mut bytes)?;
+        if !bytes.ends_with(b"\n") {
             if completed && size != 0 {
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
@@ -167,7 +167,9 @@ fn read_metrics(path: &Path, start: u64, status: &Status) -> io::Result<(Vec<Dev
         position += size as u64;
         // Python can serialize a divergent sample as NaN or Infinity. A
         // complete but unreportable row cannot strand subsequent events.
-        let Ok(row) = serde_json::from_str::<Value>(&line) else {
+        let line = std::str::from_utf8(&bytes)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let Ok(row) = serde_json::from_str::<Value>(line) else {
             continue;
         };
         let Ok(mut point) = serde_json::from_value::<DeviceMetric>(row.clone()) else {

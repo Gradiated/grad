@@ -171,7 +171,9 @@ fn bundle_step(path: &Path) -> io::Result<u64> {
 }
 
 fn require_metrics(job: &Delivery, step: u64) -> CliResult {
-    let last = last_metric_step(&job.directory).ok().flatten();
+    let last = last_metric_step(&job.directory, &job.report.status)
+        .ok()
+        .flatten();
     if last == Some(step) || (job.report.status != Status::Completed && last > Some(step)) {
         return Ok(());
     }
@@ -185,7 +187,23 @@ fn require_metrics(job: &Delivery, step: u64) -> CliResult {
     .hint("Restore the complete original metrics.jsonl and retry grad runs sync."))
 }
 
-fn last_metric_step(directory: &Path) -> io::Result<Option<u64>> {
+// Scan backwards in blocks so a retry never decodes the acknowledged prefix.
+fn previous_newline(file: &mut File, mut end: u64) -> io::Result<Option<u64>> {
+    let mut block = [0; 8192];
+    while end > 0 {
+        let start = end.saturating_sub(block.len() as u64);
+        file.seek(io::SeekFrom::Start(start))?;
+        let bytes = &mut block[..(end - start) as usize];
+        file.read_exact(bytes)?;
+        if let Some(i) = bytes.iter().rposition(|b| *b == b'\n') {
+            return Ok(Some(start + i as u64));
+        }
+        end = start;
+    }
+    Ok(None)
+}
+
+fn last_metric_step(directory: &Path, status: &Status) -> io::Result<Option<u64>> {
     let path = directory.join("metrics.jsonl");
     if !path.symlink_metadata()?.is_file() {
         return Ok(None);
@@ -193,32 +211,18 @@ fn last_metric_step(directory: &Path) -> io::Result<Option<u64>> {
     let mut file = File::open(path)?;
     let len = file.metadata()?.len();
     if len != 0 {
-        // Find the last row in blocks so retry cost depends on the final
-        // metric, even when the acknowledged prefix is many gigabytes.
-        let mut block = [0; 8192];
-        let mut start = len;
-        while start > 0 {
-            let end = start;
-            start = end.saturating_sub(block.len() as u64);
-            file.seek(io::SeekFrom::Start(start))?;
-            let bytes = &mut block[..(end - start) as usize];
-            file.read_exact(bytes)?;
-            let body = if end == len {
-                let Some(body) = bytes.strip_suffix(b"\n") else {
-                    return Ok(None);
-                };
-                body
-            } else {
-                &*bytes
-            };
-            if let Some(i) = body.iter().rposition(|b| *b == b'\n') {
-                start += i as u64 + 1;
-                break;
-            }
+        let Some(end) = previous_newline(&mut file, len)? else {
+            return Ok(None);
+        };
+        // Only interrupted writers can leave an unfinished row after the
+        // checkpoint. A successful export requires a complete log through EOF.
+        if end + 1 != len && !matches!(status, Status::Failed | Status::Cancelled) {
+            return Ok(None);
         }
+        let start = previous_newline(&mut file, end)?.map_or(0, |i| i + 1);
         file.seek(io::SeekFrom::Start(start))?;
         let mut line = String::new();
-        file.read_to_string(&mut line)?;
+        file.take(end - start).read_to_string(&mut line)?;
         // Python may emit non-finite floats. Only read the step here.
         // read_metrics still skips the original unreportable row.
         let row: Value = serde_json::from_str(&line).or_else(|_| {
@@ -420,27 +424,47 @@ fn restored_log_must_reach_the_actual_final_step() {
     let dir = run.path();
     let path = dir.join("metrics.jsonl");
     fs::write(&path, "").unwrap();
-    assert_eq!(last_metric_step(dir).unwrap(), Some(0));
+    assert_eq!(last_metric_step(dir, &Status::Completed).unwrap(), Some(0));
     fs::write(dir.join("resumed_from"), "/prior/checkpoint-7-2").unwrap();
-    assert_eq!(last_metric_step(dir).unwrap(), Some(7));
+    assert_eq!(last_metric_step(dir, &Status::Completed).unwrap(), Some(7));
     fs::write(&path, "{\"step\":8}\n{\"step\":9}\n").unwrap();
-    assert_eq!(last_metric_step(dir).unwrap(), Some(9));
+    assert_eq!(last_metric_step(dir, &Status::Completed).unwrap(), Some(9));
     // The acknowledged prefix must never be decoded again. Exercise a
     // multi-block final row and a truncated row with the right step.
     fs::write(&path, [0xff; 16384]).unwrap();
     let mut file = File::options().append(true).open(&path).unwrap();
     write!(file, "\n{{\"step\":10,\"note\":\"{}\"}}", "x".repeat(9000)).unwrap();
-    assert_eq!(last_metric_step(dir).unwrap(), None);
+    assert_eq!(last_metric_step(dir, &Status::Completed).unwrap(), None);
     writeln!(file).unwrap();
-    assert_eq!(last_metric_step(dir).unwrap(), Some(10));
+    assert_eq!(last_metric_step(dir, &Status::Completed).unwrap(), Some(10));
     for value in ["NaN", "Infinity", "-Infinity"] {
         fs::write(&path, format!("{{\"loss\":{value},\"step\":10}}\n")).unwrap();
-        assert_eq!(last_metric_step(dir).unwrap(), Some(10));
+        assert_eq!(last_metric_step(dir, &Status::Completed).unwrap(), Some(10));
         assert!(read_metrics(&path, 0, &Status::Completed)
             .unwrap()
             .0
             .is_empty());
     }
+}
+
+#[test]
+fn interrupted_logs_ignore_only_the_unfinished_tail() {
+    let run = tempfile::tempdir().unwrap();
+    let dir = run.path();
+    let path = dir.join("metrics.jsonl");
+    let row = b"{\"step\":10,\"loss\":0.2,\"tokens\":90}\n";
+    let tail = [b'x'; 9000];
+    fs::write(&path, [row.as_slice(), &tail, &[0xe2]].concat()).unwrap();
+    for status in [Status::Failed, Status::Cancelled] {
+        assert_eq!(last_metric_step(dir, &status).unwrap(), Some(10));
+        let (batch, cursor) = read_metrics(&path, 0, &status).unwrap();
+        assert_eq!(batch.len(), 1);
+        assert_eq!(cursor, row.len() as u64);
+    }
+    assert_eq!(last_metric_step(dir, &Status::Completed).unwrap(), None);
+    assert!(read_metrics(&path, 0, &Status::Completed).is_err());
+    fs::write(&path, b"{\"step\":10}").unwrap();
+    assert_eq!(last_metric_step(dir, &Status::Failed).unwrap(), None);
 }
 
 #[test]

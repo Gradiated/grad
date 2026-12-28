@@ -449,7 +449,8 @@ def exercise(home, args):
                     cli("runs", "sync", failed_id, expect_error="metrics.jsonl")
                     assert json.loads((queue / "unstarted.json").read_text()) == partial
                     cli("runs", "get", failed_id, user="observer", expect_error="not_found")
-                restored_log.write_bytes((original / "metrics.jsonl").read_bytes())
+                # A crash can tear the next row after the last complete checkpoint.
+                restored_log.write_bytes((original / "metrics.jsonl").read_bytes() + b'{"step":')
                 # A damaged newer archive must not block a verified older one.
                 # Even a torn outbox fingerprint can be recovered from the
                 # intact checkpoint. The run directory alone is never trusted.
