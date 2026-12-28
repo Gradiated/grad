@@ -175,10 +175,12 @@ def exercise(home, args):
                 assert all("Local training on" not in msg for msg in submitted.get("warnings", []))
                 drained = False
                 for _ in range(150):
-                    if not drained and cli("compute", "list")[1].get("active_run_id") == submitted["id"]:
+                    state = cli("runs", "get", submitted["id"])
+                    # The live CLI fixture holds a claim to test active_run_id.
+                    # Real tiny training can finish between these polls.
+                    if not drained and state["status"] in ("running", "completed"):
                         cli("worker", "drain", name, user="observer")
                         drained = True
-                    state = cli("runs", "get", submitted["id"])
                     if state["status"] not in ("running", "queued", "completed") or state.get("artifact_id"):
                         break
                     time.sleep(1)
@@ -295,6 +297,13 @@ def exercise(home, args):
             cli("runs", "sync", expect_error="records.sha256")
             assert parked.exists() and receipt.read_text() == digest
             removed.rename(fingerprint)
+            # A matching adapter does not prove that the restored dataset
+            # belongs to this run. The checkpoint retains the original digest.
+            expected = fingerprint.read_text()
+            fingerprint.write_text("0" * 64)
+            cli("runs", "sync", expect_error="run_unavailable")
+            assert parked.exists() and not journal.exists()
+            fingerprint.write_text(expected)
             receipt.unlink()
             assert cli("runs", "sync")["delivered"] == 0 and parked.exists()
             if offline:

@@ -75,7 +75,8 @@ pub(super) async fn resume(
         let records = job.directory.join("records.sha256");
         let receipt = dir.join("bundle.sha256");
         let bundle = job.directory.join("artifact.grad.tar.gz");
-        if receipt.try_exists()? {
+        let has_receipt = receipt.try_exists()?;
+        if has_receipt {
             if !bundle.try_exists()? {
                 return Ok(None);
             }
@@ -91,24 +92,26 @@ pub(super) async fn resume(
             {
                 return Err(job.unavailable());
             }
-        } else {
-            if !records.try_exists()? {
-                return Ok(None);
-            }
-            let snapshot = if !bundle.try_exists()? && job.report.status == Status::Running {
+        } else if !records.try_exists()? {
+            return Ok(None);
+        }
+        // The adapter identifies the model, not the restored dataset. Always
+        // cross-check an available checkpoint before promoting the receipt.
+        let checkpoint =
+            if has_receipt || (!bundle.try_exists()? && job.report.status == Status::Running) {
                 checkpoints::snapshot(dir)?
             } else {
                 None
             };
-            if let Some(digest) = snapshot {
-                job.report.dataset_sha256 = digest;
-            } else {
-                ctx.out.warn(format!(
-                    "Skipped {}. No saved model digest or checkpoint can verify this run. Its pending files remain in {}.",
-                    job.report.run_id, dir.display()
-                ));
-                return Ok(None);
-            }
+        if let Some(digest) = checkpoint {
+            job.report.dataset_sha256 = digest;
+            job.verify_snapshot()?;
+        } else if !has_receipt {
+            ctx.out.warn(format!(
+                "Skipped {}. No saved model digest or checkpoint can verify this run. Its pending files remain in {}.",
+                job.report.run_id, dir.display()
+            ));
+            return Ok(None);
         }
     }
     let interrupted = job.report.status == Status::Running;

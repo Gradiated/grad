@@ -172,8 +172,9 @@ class _WorkerProxyHandler(urllib.request.ProxyHandler):
         if host == "localhost" or host.endswith(".localhost"):
             return None
         try:
-            address = ipaddress.ip_address(host)
-        except ValueError:
+            # Direct Python callers may supply IPv4 shorthand such as 127.1.
+            address = ipaddress.ip_address(host if ":" in host else socket.inet_aton(host))
+        except (ValueError, OSError):
             pass
         else:
             if address.is_loopback:

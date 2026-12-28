@@ -94,7 +94,7 @@ pub async fn run(ctx: &Ctx, action: WorkerCmd) -> CliResult {
     match action {
         WorkerCmd::Drain { name } => {
             validate_name(&name)?;
-            let dir = worker_dir(&c, &name).await?;
+            let (_, dir) = worker_location(&c, &name).await?;
             if !dir.join("credential").is_file() {
                 return Err(CliError::usage(
                     "Run drain on the machine that started this worker.",
@@ -132,9 +132,13 @@ pub async fn run(ctx: &Ctx, action: WorkerCmd) -> CliResult {
     }
 }
 
-fn endpoint(base: &str) -> CliResult<&str> {
-    let base = base.trim_end_matches('/').trim_end_matches("/v1");
-    let url = url::Url::parse(base).map_err(|_| CliError::usage("Invalid workspace URL."))?;
+fn workspace_key(base: &str) -> &str {
+    base.trim_end_matches('/').trim_end_matches("/v1")
+}
+
+fn endpoint(base: &str) -> CliResult<String> {
+    let url = url::Url::parse(workspace_key(base))
+        .map_err(|_| CliError::usage("Invalid workspace URL."))?;
     if !(url.scheme() == "https"
         || url.scheme() == "http"
             && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")))
@@ -147,11 +151,14 @@ fn endpoint(base: &str) -> CliResult<&str> {
             "Private training requires an HTTPS workspace URL or loopback for development.",
         ));
     }
-    Ok(base)
+    // Give Python the exact host we validated, including normalized IPv4 literals.
+    Ok(url.as_str().trim_end_matches('/').to_owned())
 }
 
-async fn worker_dir(c: &Client, name: &str) -> CliResult<std::path::PathBuf> {
+async fn worker_location(c: &Client, name: &str) -> CliResult<(String, std::path::PathBuf)> {
     let url = endpoint(c.base_url())?;
+    // Keep existing credential directories keyed by the saved workspace spelling.
+    let key = workspace_key(c.base_url());
     let owner = c
         .whoami()
         .await?
@@ -162,9 +169,9 @@ async fn worker_dir(c: &Client, name: &str) -> CliResult<std::path::PathBuf> {
     let dir = home
         .join("workers")
         .join(hex::encode(Sha256::digest(format!(
-            "{url}\n{owner}\n{name}"
+            "{key}\n{owner}\n{name}"
         ))));
-    Ok(dir)
+    Ok((url, dir))
 }
 
 async fn start(
@@ -175,8 +182,7 @@ async fn start(
     detach: bool,
 ) -> CliResult {
     validate_name(&name)?;
-    let url = endpoint(c.base_url())?;
-    let dir = worker_dir(c, &name).await?;
+    let (url, dir) = worker_location(c, &name).await?;
     crate::local::private_dir(&dir)?;
     let setup = fs::File::create(dir.join("register.lock"))?;
     setup
@@ -345,7 +351,18 @@ mod tests {
             endpoint("https://lab.example/api/v1/").unwrap(),
             "https://lab.example/api"
         );
-        assert!(endpoint("http://127.0.0.1:8080").is_ok());
+        for host in [
+            "127.0.0.1",
+            "127.1",
+            "2130706433",
+            "0x7f000001",
+            "0177.0.0.1",
+        ] {
+            assert_eq!(
+                endpoint(&format!("http://{host}:8080/v1")).unwrap(),
+                "http://127.0.0.1:8080"
+            );
+        }
         for url in [
             "http://lab.example",
             "http://localhost.example",

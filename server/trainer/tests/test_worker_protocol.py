@@ -1420,9 +1420,10 @@ sys.exit(worker.serve_forever())
         srv, proxy = self.server(), self.server()
         env = {"http_proxy": proxy.base_url, "NO_PROXY": "127.0.0.0/8"}
         with mock.patch.dict(os.environ, env, clear=True):
-            client = ProtocolClient(srv.base_url, KEY)
-            client.post_json("/v1/trainer-jobs/claim", {})
-            self.assertEqual(len(srv.calls("claim")), 1)
+            for host in ("127.0.0.1", "127.1", "2130706433", "0x7f000001"):
+                client = ProtocolClient(srv.base_url.replace("127.0.0.1", host), KEY)
+                client.post_json("/v1/trainer-jobs/claim", {})
+            self.assertEqual(len(srv.calls("claim")), 4)
             self.assertFalse(proxy.requests)
 
             # A remote object store can still require the proxy.

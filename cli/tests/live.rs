@@ -1521,6 +1521,14 @@ if request['action'] == 'local_worker':
     assert os.environ["HF_HUB_CACHE"] == "/lab/models"
     assert os.environ["http_proxy"] == "http://proxy.invalid"
     assert not any(key.startswith('UV_') for key in os.environ)
+    if pathlib.Path("claim").exists():
+        import urllib.request
+        body = {"worker_id": os.environ["GRAD_WORKER_ID"], "kinds": ["train"], "lease_seconds": 120}
+        claim = urllib.request.Request(request["url"] + "/v1/workers/trainer-jobs/claim",
+            data=json.dumps(body).encode(), headers={"Content-Type": "application/json",
+            "Authorization": "Bearer " + request["key"]})
+        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(claim, timeout=10) as response:
+            assert json.load(response)["job"]
     sys.exit(0)
 out = pathlib.Path('.grad/runs') / request['run_id']
 out.mkdir(parents=True)
@@ -1886,6 +1894,15 @@ else:
     let state = run(&home, &["runs", "get", job_id]);
     assert_eq!(state["status"], "queued");
     assert_eq!(state["compute"], "lab");
+    // The fixture claims without completing. Observe the lease from both
+    // CLI views before draining, independent of how fast a tiny model trains.
+    fs::write(other.dir.join("claim"), "").unwrap();
+    run(&other, &start);
+    assert_eq!(run(&home, &["compute", "list"])[1]["active_run_id"], job_id);
+    assert_eq!(
+        run(&home, &["worker", "list"])["data"][0]["active_run_id"],
+        job_id
+    );
     assert_eq!(run(&other, &["worker", "drain", "lab"])["draining"], "lab");
     assert_eq!(
         run(&home, &["worker", "revoke", "lab"])["revoked"],
