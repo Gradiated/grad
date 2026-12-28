@@ -194,6 +194,25 @@ class _WorkerProxyHandler(urllib.request.ProxyHandler):
         return super().proxy_open(req, proxy, type)
 
 
+class _UploadHandler(urllib.request.HTTPHandler, urllib.request.HTTPSHandler):
+    """Keep urllib's proxy and TLS handling, but charge the PUT body against the header wait."""
+
+    def do_open(self, http_class, req, **kwargs):
+        deadline = getattr(req, "upload_deadline", None)
+        if deadline is None:
+            return super().do_open(http_class, req, **kwargs)
+
+        class UploadConnection(http_class):
+            def getresponse(self):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("PUT deadline elapsed")
+                self.sock.settimeout(min(self.timeout, remaining))
+                return super().getresponse()
+
+        return super().do_open(UploadConnection, req, **kwargs)
+
+
 class _RefuseRedirects(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[no-untyped-def]
         return None
@@ -316,7 +335,7 @@ class ProtocolClient:
         self.sleep = sleep
         # The current job's W3C traceparent: its requests join the trace that created it.
         self.traceparent: str | None = None
-        self._opener = urllib.request.build_opener(_WorkerProxyHandler(), _RefuseRedirects)
+        self._opener = urllib.request.build_opener(_WorkerProxyHandler(), _UploadHandler, _RefuseRedirects)
 
     def resolve(self, url: str) -> str:
         """Absolute URLs pass through; server paths are joined to the base URL."""
@@ -371,7 +390,9 @@ class ProtocolClient:
                 if deadline is not None:
                     timeout = min(timeout, deadline - time.monotonic())
                     if timeout <= 0:
-                        raise ServerUnreachable("POST deadline elapsed")
+                        raise ServerUnreachable(f"{method} deadline elapsed")
+                    if method == "PUT":
+                        req.upload_deadline = deadline
                 return self._opener.open(req, timeout=timeout)
             except urllib.error.HTTPError as exc:
                 try:

@@ -650,6 +650,33 @@ class WorkerProtocolTests(unittest.TestCase):
                 self.assertEqual(len(srv.bodies("progress")), steps)  # every report is in before /complete
                 self.assertEqual(srv.bodies("uploads"), [])
 
+    def test_replay_put_subtracts_upload_time_before_waiting_for_headers(self) -> None:
+        from http.client import HTTPConnection
+
+        srv = self.server()
+        client = ProtocolClient(srv.base_url, KEY)
+        path = Path(self.tmp.name) / "checkpoint"
+        path.write_bytes(b"backup")
+        request, response = HTTPConnection.request, HTTPConnection.getresponse
+        clock = mock.Mock()
+        clock.monotonic.return_value = 100
+
+        def send(conn, *args, **kwargs):
+            request(conn, *args, **kwargs)
+            clock.monotonic.return_value = 108  # body took eight of the ten seconds
+
+        def receive(conn):
+            self.assertEqual(conn.sock.gettimeout(), 2)
+            return response(conn)
+
+        with (
+            mock.patch.object(worker_module, "time", clock),
+            mock.patch.object(HTTPConnection, "request", send),
+            mock.patch.object(HTTPConnection, "getresponse", receive),
+        ):
+            client.put_file("/blobs/uploads/backup", path, {}, attempts=1, deadline=110)
+        self.assertEqual(srv.uploads["backup"], b"backup")
+
     def test_progress_deadline_includes_response_body(self) -> None:
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
