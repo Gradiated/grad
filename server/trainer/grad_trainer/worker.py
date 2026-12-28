@@ -144,6 +144,10 @@ class ServerError(Exception):
         return self.status == 429 or self.status >= 500
 
 
+class _IncompleteProblem(ServerError):
+    """The server rejected the request but its problem code was lost in transit."""
+
+
 class PresignedUrlExpired(ServerError):
     """Storage refused a read plan's presigned URL (403): it outlived the credentials that
     signed it (EKS Pod Identity credentials last hours, the URLs up to 7 days). Another
@@ -342,7 +346,6 @@ class ProtocolClient:
         headers: dict[str, str] | None = None,
         timeout_s: float | None = None,
         deadline: float | None = None,
-        require_conflict_code: bool = False,
     ) -> Any:
         full = self.resolve(url)
         same_origin = self._same_origin(full)
@@ -378,12 +381,9 @@ class ProtocolClient:
                     with exc:
                         body = _read_reply(exc.fp, deadline) if same_origin else b""
                 except (OSError, http.client.HTTPException) as error:
-                    # Only the problem code distinguishes a sync conflict from
-                    # lease loss. Replay these idempotent requests to recover it.
-                    if exc.code == 409 and require_conflict_code:
-                        raise ServerUnreachable(f"{shown}: incomplete conflict response") from error
-                    # A rejected token or a progress conflict is definitive even
-                    # without its detail. Do not retry it as a network error.
+                    if exc.code in (404, 409):
+                        raise _IncompleteProblem(exc.code, f"http_{exc.code}", "Incomplete response", shown) from error
+                    # A rejected token is definitive even without its detail.
                     body = b""
                 # A token file rotated between the read and the request: one retry
                 # with the new token (a body stream cannot be re-sent).
@@ -400,7 +400,6 @@ class ProtocolClient:
     def post_json(
         self, path: str, payload: dict[str, Any], *, attempts: int = 1,
         timeout_s: float | None = None, deadline: float | None = None,
-        require_conflict_code: bool = False,
     ) -> dict[str, Any]:
         """POST JSON; retries connection errors (also a response cut off after the
         server committed), 429 and 5xx. A monotonic deadline limits the socket
@@ -415,7 +414,6 @@ class ProtocolClient:
                     data=body,
                     timeout_s=timeout_s,
                     deadline=deadline,
-                    require_conflict_code=require_conflict_code,
                     headers={"Content-Type": "application/json"},
                 ) as resp:
                     try:
@@ -1341,7 +1339,11 @@ class TrainerWorker:
     def serve_forever(self) -> int:
         """Run until a shutdown signal; returns a process exit code."""
 
+        shutdown_signal = None
+
         def _handle(signum: int, _frame: Any) -> None:
+            nonlocal shutdown_signal
+            shutdown_signal = signum
             if self._shutdown.is_set():
                 # A terminal hangup and a supervisor shutdown can both deliver
                 # TERM. Only an explicit interrupt should cut short a save.
@@ -1358,6 +1360,8 @@ class TrainerWorker:
             return self._serve()
         finally:
             self._stop_prewarm()
+            if shutdown_signal is not None:
+                _log(f"Worker exiting after {signal.Signals(shutdown_signal).name}", signal=shutdown_signal)
 
     def _poll(self) -> dict[str, Any] | None:
         # A registered worker shares the local runtime's admission lock.
@@ -1487,29 +1491,35 @@ class TrainerWorker:
         force: bool = False,
         timeout_s: float | None = None,
         deadline: float | None = None,
-        require_conflict_code: bool = False,
+        provider_sync: bool = False,
     ) -> dict[str, Any]:
-        # Once a reclaimed attempt was handed back, only that hand-back may still post.
-        if state.lease_lost or (state.handed_back and not force):
-            raise LeaseLost()
-        try:
-            return self.client.post_json(
-                f"/v1/trainer-jobs/{state.job_id}/{suffix}",
-                {**self._ref(state), **payload},
-                attempts=attempts,
-                **({"timeout_s": timeout_s} if timeout_s is not None else {}),
-                **({"deadline": deadline} if deadline is not None else {}),
-                **({"require_conflict_code": True} if require_conflict_code else {}),
-            )
-        except WorkerAuthError:
-            raise
-        except ServerError as exc:
-            if exc.status in (404, 409) and exc.code not in _SOURCE_SYNC_CONFLICTS and (
-                suffix in ("progress", "parts", "complete", "uploads", "source-page", "ready", "states", "park")
-                or (suffix.startswith(("ops/", "samples/")) and exc.code == "lease_lost")
-                # A missing pinned version (404 dataset_version_not_found) is the sync's error.
-                or (suffix == "source-records" and exc.code in ("lease_lost", "trainer_job_not_found"))
-            ):
+        needs_lease_code = suffix.startswith(("ops/", "samples/")) or suffix == "source-records"
+        for replay in (False, True):
+            if state.lease_lost or (state.handed_back and not force):
+                raise LeaseLost()
+            try:
+                return self.client.post_json(
+                    f"/v1/trainer-jobs/{state.job_id}/{suffix}",
+                    {**self._ref(state), **payload},
+                    attempts=attempts,
+                    **({"timeout_s": timeout_s} if timeout_s is not None else {}),
+                    **({"deadline": deadline} if deadline is not None else {}),
+                )
+            except ServerError as exc:
+                if exc.status not in (404, 409) or exc.code in _SOURCE_SYNC_CONFLICTS:
+                    raise
+                # Recover the problem code once where it can change the outcome.
+                # If both replies are truncated, stop using the uncertain lease.
+                incomplete = isinstance(exc, _IncompleteProblem)
+                sync_conflict = exc.status == 409 and (provider_sync or suffix == "source-page")
+                if not replay and incomplete and (needs_lease_code or sync_conflict):
+                    continue
+                if needs_lease_code:
+                    # A missing dataset version, for example, is the sync's error.
+                    if not incomplete and exc.code not in ("lease_lost", "trainer_job_not_found"):
+                        raise
+                elif suffix not in ("progress", "parts", "complete", "uploads", "source-page", "ready", "states", "park"):
+                    raise
                 # Cancellation also returns 409 on progress. Only /complete can
                 # distinguish it from a stale attempt and record final usage.
                 if suffix == "progress" and state.completing and exc.status == 409:
@@ -1517,7 +1527,6 @@ class TrainerWorker:
                 state.lease_lost = True
                 state.request_stop("lease_lost")
                 raise LeaseLost() from exc
-            raise
 
     def _upload(
         self, state: _JobState, kind: str, path: Path, sha256: str, size: int
@@ -1580,7 +1589,7 @@ class TrainerWorker:
         return self._until_answered(
             "/complete",
             lambda: self._post(
-                state, "complete", payload, attempts=self.complete_attempts, require_conflict_code=provider_sync
+                state, "complete", payload, attempts=self.complete_attempts, provider_sync=provider_sync
             ),
         )
 
@@ -1851,6 +1860,7 @@ class TrainerWorker:
         work = job_dir / "work"
         self.telemetry.set_phase("loading_model")
         failure: str | None = None
+        out_of_memory = False
         retried = False
         while True:
             shutil.rmtree(work, ignore_errors=True)
@@ -1877,6 +1887,7 @@ class TrainerWorker:
                     state.pending_metrics.clear()
                     retry_tokens = exc.micro_batch_tokens // 2
                 else:
+                    out_of_memory = True
                     failure = str(exc) + (" (already retried with micro_batch_tokens halved)" if retried else "")
             except Exception as exc:
                 _log_traceback(f"job {state.job_id} failed")
@@ -1901,10 +1912,19 @@ class TrainerWorker:
         if state.lease_lost or state.handed_back:
             raise LeaseLost()
         if failure is not None:
-            # The last step report can acknowledge cancellation while the GPU
-            # is failing. Complete outside the exception to release its tensors.
-            if state.stop_reason == "cancelled":
-                return self._complete(state, {"status": "cancelled", "tokens_processed": state.max_tokens})
+            # An OOM can race a stop acknowledged by the last step. No
+            # artifact was produced. Other recipe failures keep their error.
+            if out_of_memory:
+                if state.stop_reason == "reclaimed":
+                    return self._hand_back(state)
+                if state.stop_reason == "cancelled":
+                    return self._complete(state, {"status": "cancelled", "tokens_processed": state.max_tokens})
+                if state.stop_reason in ("budget", "insufficient_balance"):
+                    return self._complete(state, {
+                        "status": "stopped_budget",
+                        "stop_reason": state.stop_reason,
+                        "tokens_processed": state.max_tokens,
+                    })
             return self._complete(
                 state,
                 {"status": "failed", "error": failure[:4000], "tokens_processed": state.max_tokens},
@@ -2148,7 +2168,7 @@ class TrainerWorker:
         def source_page(cursor: str | None) -> dict[str, Any]:
             if state.stop.is_set():
                 raise _StopImport()
-            return self._post(state, "source-page", {"cursor": cursor}, attempts=5, require_conflict_code=True)
+            return self._post(state, "source-page", {"cursor": cursor}, attempts=5)
 
         def source_records(
             ids: list[str], metadata_only: bool, cursor: str | None, replay_version: int | None = None,
@@ -2166,7 +2186,7 @@ class TrainerWorker:
                 if state.stop.is_set():
                     raise _StopImport()
                 try:
-                    return self._post(state, "source-records", body, attempts=5, require_conflict_code=True)
+                    return self._post(state, "source-records", body, attempts=5)
                 except ServerError as exc:
                     # The pinned version is committed but not folded yet: wait with the
                     # lease held (the heartbeat renews it) instead of spending an attempt.

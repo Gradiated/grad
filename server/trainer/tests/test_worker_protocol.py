@@ -403,26 +403,57 @@ class WorkerProtocolTests(unittest.TestCase):
             self.assertEqual(worker.run_once()["status"], "completed")
         self.assertEqual(accepted, list(range(1, 66)))
 
-    def test_cancellation_during_oom_wins_over_retry_and_failure(self) -> None:
-        srv = self.server(
-            jobs=[train_job()],
-            progress_reply=lambda n: {"should_stop": True, "stop_reason": "cancelled"},
-        )
-        runner = StubRunner(oom_runs=1, checkpoint_at=None)
-        run = runner.run
+    def test_stop_during_oom_wins_over_retry_and_failure(self) -> None:
+        for reason, status in (
+            ("cancelled", "cancelled"),
+            ("budget", "stopped_budget"),
+            ("insufficient_balance", "stopped_budget"),
+            ("reclaimed", "abandoned"),
+        ):
+            with self.subTest(reason=reason):
+                srv = self.server(
+                    jobs=[train_job()],
+                    progress_reply=lambda n: {"should_stop": reason != "reclaimed", "stop_reason": reason},
+                )
+                runner = StubRunner(oom_runs=1, checkpoint_at=None)
+                worker = self.worker(srv, runner)
+                run = runner.run
 
-        def late_oom(*args, **kwargs):
-            kwargs["callbacks"].on_step({"step": 1, "tokens": 100, "loss": 1.0})
-            return run(*args, **kwargs)
+                def late_oom(*args, **kwargs):
+                    callbacks = kwargs["callbacks"]
+                    callbacks.on_phase("training", 0)
+                    callbacks.on_step({"step": 1, "tokens": 100, "loss": 1.0})
+                    if reason == "reclaimed":
+                        worker.request_shutdown()
+                    return run(*args, **kwargs)
 
-        with mock.patch.object(runner, "run", side_effect=late_oom):
+                with mock.patch.object(runner, "run", side_effect=late_oom):
+                    worker.run_once()
+                self.assertEqual(len(runner.calls), 1)
+                complete, = srv.bodies("complete")
+                self.assertEqual(complete["status"], status)
+                self.assertEqual(complete["tokens_processed"], 100)
+                if status == "stopped_budget":
+                    self.assertEqual(complete["stop_reason"], reason)
+                if status == "abandoned":
+                    self.assertEqual(complete["reason"], "compute_reclaimed")
+                self.assertNotIn("error", complete)
+                self.assertFalse(srv.calls("uploads"))
+
+    def test_recipe_crash_after_cancellation_preserves_the_error(self) -> None:
+        srv = self.server(jobs=[train_job()], progress_reply=lambda n: {"should_stop": True})
+        runner = StubRunner()
+
+        def crash(*args, callbacks, **kwargs):
+            if callbacks.on_step({"step": 1, "tokens": 100, "loss": 1.0}):
+                raise ValueError("recipe cleanup failed")
+            raise AssertionError("missing stop")
+
+        with mock.patch.object(runner, "run", side_effect=crash):
             self.worker(srv, runner).run_once()
-        self.assertEqual(len(runner.calls), 1)
         complete, = srv.bodies("complete")
-        self.assertEqual(complete["status"], "cancelled")
-        self.assertEqual(complete["tokens_processed"], 100)
-        self.assertNotIn("error", complete)
-        self.assertFalse(srv.calls("uploads"))
+        self.assertEqual(complete["status"], "failed")
+        self.assertIn("recipe cleanup failed", complete["error"])
 
     def test_progress_before_oom_is_not_replayed_over_replacement_steps(self) -> None:
         srv = self.server(jobs=[train_job()], fail_next={"progress": [503, 503]})
@@ -1249,19 +1280,50 @@ sys.exit(worker.serve_forever())
         result = self.worker(srv, StubRunner(checkpoint_at=None), complete_attempts=1).run_once()
         self.assertEqual(result["status"], "lease_lost")
 
+    def test_truncated_job_problems_recover_the_lease_code(self) -> None:
+        srv = self.server()
+        worker = self.worker(srv)
+        for suffix, status, code in (
+            ("ops/next", 409, "lease_lost"),
+            ("ops/1/result", 409, "lease_lost"),
+            ("samples/claim", 409, "lease_lost"),
+            ("samples/x/result", 409, "lease_lost"),
+            ("source-records", 404, "trainer_job_not_found"),
+            ("source-records", 404, "dataset_version_not_found"),
+        ):
+            with self.subTest(suffix=suffix, code=code):
+                state = worker_module._JobState(job_id="job", attempt=1)
+                missing_version = code == "dataset_version_not_found"
+                error = ServerError if missing_version else worker_module.LeaseLost
+                srv.truncate[f"/v1/trainer-jobs/job/{suffix}"] = 1
+                with mock.patch.object(srv, "dispatch", return_value=srv._problem(status, code)) as send:
+                    with self.assertRaises(error):
+                        worker._post(state, suffix, {})
+                self.assertEqual(send.call_count, 2)
+                self.assertEqual(state.lease_lost, not missing_version)
+
+    def test_persistent_truncation_stops_after_one_replay(self) -> None:
+        srv = self.server()
+        worker = self.worker(srv)
+        worker.give_up_s = 0
+        for suffix in ("complete", "ops/next", "source-records"):
+            with self.subTest(suffix=suffix):
+                state = worker_module._JobState(job_id="job", attempt=1)
+                srv.truncate[f"/v1/trainer-jobs/job/{suffix}"] = 10
+                with mock.patch.object(srv, "dispatch", return_value=srv._problem(409, "lease_lost")) as send:
+                    with self.assertRaises(worker_module.LeaseLost):
+                        if suffix == "complete":
+                            worker._complete(state, {"status": "completed"}, provider_sync=True)
+                        else:
+                            worker._post(state, suffix, {})
+                self.assertEqual(send.call_count, 2)
+
     def test_truncated_conflict_fences_non_sync_completions_immediately(self) -> None:
         for job in (train_job(), import_job({"kind": "hf"})):
             with self.subTest(kind=job["kind"]):
                 srv = self.server(jobs=[job], fail_next={"complete": [409, 409]})
-                read = worker_module._read_reply
-
-                def read_reply(response, deadline):
-                    if response.status == 409 and len(srv.calls("complete")) == 1:
-                        raise ConnectionResetError()
-                    return read(response, deadline)
-
-                with mock.patch.object(worker_module, "_read_reply", side_effect=read_reply):
-                    result = self.worker(srv, importer=StubImporter(batches=0)).run_once()
+                srv.truncate[f"/v1/trainer-jobs/{job['id']}/complete"] = 1
+                result = self.worker(srv, importer=StubImporter(batches=0)).run_once()
                 self.assertEqual(result["status"], "lease_lost")
                 self.assertEqual(len(srv.calls("complete")), 1)
 
@@ -1272,20 +1334,9 @@ sys.exit(worker.serve_forever())
                     jobs=[import_job({"kind": "provider", "provider": "langfuse"})],
                     fail_next={"complete": [409, 409]},
                 )
-                read = worker_module._read_reply
+                srv.truncate["/v1/trainer-jobs/imp_1/complete"] = 1
                 problem = srv._problem(409, code)
-                truncated = False
-
-                def read_reply(response, deadline):
-                    nonlocal truncated
-                    if response.status == 409 and not truncated:
-                        truncated = True
-                        raise ConnectionResetError()
-                    return read(response, deadline)
-
-                with mock.patch.object(srv, "_problem", return_value=problem), mock.patch.object(
-                    worker_module, "_read_reply", side_effect=read_reply
-                ):
+                with mock.patch.object(srv, "_problem", return_value=problem):
                     self.worker(srv, importer=StubImporter(batches=0)).run_once()
                 first, replay, recovery = srv.bodies("complete")
                 self.assertEqual(first["status"], "completed")
@@ -1420,6 +1471,20 @@ sys.exit(worker.serve_forever())
             worker.run_once()
         self.assertGreaterEqual(len(srv.calls("heartbeat")), 3)
 
+    def test_shutdown_logs_signal_after_handler_returns(self) -> None:
+        worker = self.worker(self.server())
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            self.addCleanup(signal.signal, sig, signal.getsignal(sig))
+
+        def stop():
+            with mock.patch.object(worker_module.logs, "log") as log:
+                signal.raise_signal(signal.SIGTERM)
+                log.assert_not_called()
+
+        with mock.patch.object(worker, "_poll", side_effect=stop), contextlib.redirect_stdout(io.StringIO()) as events:
+            self.assertEqual(worker.serve_forever(), 0)
+        self.assertIn("SIGTERM", events.getvalue())
+
     def test_repeated_sigterm_preserves_the_emergency_checkpoint(self) -> None:
         srv = self.server(jobs=[train_job()])
         runner = StubRunner(checkpoint_at=None)
@@ -1518,11 +1583,11 @@ sys.exit(worker.serve_forever())
     def test_broken_error_body_preserves_status(self) -> None:
         srv = self.server(fail_next={"claim": [403, 409]})
         client = self.worker(srv).client
-        with mock.patch("grad_trainer.worker._read_reply", side_effect=ConnectionResetError):
-            for status, error in ((403, WorkerAuthError), (409, ServerError)):
-                with self.assertRaises(error) as caught:
-                    client.post_json("/v1/trainer-jobs/claim", {}, attempts=2)
-                self.assertEqual(caught.exception.status, status)
+        srv.truncate["/v1/trainer-jobs/claim"] = 2
+        for status, error in ((403, WorkerAuthError), (409, ServerError)):
+            with self.assertRaises(error) as caught:
+                client.post_json("/v1/trainer-jobs/claim", {}, attempts=2)
+            self.assertEqual(caught.exception.status, status)
         self.assertEqual(len(srv.calls("claim")), 2)
 
     def test_loopback_claim_bypasses_proxy_even_with_cidr_no_proxy(self) -> None:
