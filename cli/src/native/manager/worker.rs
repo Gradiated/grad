@@ -208,12 +208,15 @@ impl Worker {
     pub(super) fn pending_loads(&self) -> usize {
         self.registration.receiver_count()
     }
-    pub(super) fn reserved(&self) -> u64 {
+    pub(super) fn reserved(&self) -> memory::Reservation {
         let Some(pid) = self.pid() else {
-            return 0;
+            return memory::Reservation::default();
         };
         let Some(host) = self.projection else {
-            return self.revision.reservation(&self.spec);
+            return memory::Reservation {
+                mapped: self.revision.reservation(&self.spec),
+                outstanding: 0,
+            };
         };
         if cfg!(target_os = "linux") {
             if let Ok(status) = fs::read_to_string(format!("/proc/{pid}/status")) {
@@ -222,10 +225,10 @@ impl Worker {
                 } else {
                     0
                 };
-                return host.remaining(&status, driver);
+                return host.reserve(&status, driver);
             }
         }
-        host.bytes
+        host.reserve("", 0)
     }
     pub(super) fn matches(
         &self,
@@ -337,18 +340,18 @@ impl Worker {
         let adapter = revision.files.get(1).map_or(0, |file| file.bytes);
         let headroom = async || match state {
             Some(manager) => manager.lock().await.available(0),
-            None => memory::available_memory(0),
+            None => memory::available_memory(Default::default()),
         };
         let available = headroom().await;
         let gpu = assets::gpu::place(&mut cmd, &spec, required, available, adapter, None).await?;
-        let slots = gpu.as_ref().map_or(1, |p| p.slots);
+        let mut slots = gpu.as_ref().map_or(1, |p| p.slots);
         let mut projection = gpu.as_ref().and_then(|p| p.host);
         memory::check(projection.map_or(required, |host| host.bytes), available)?;
         let (mut placement, retry) = match gpu {
             Some(plan) => (Some(plan.devices), plan.retry),
             None => (None, false),
         };
-        let spawn = |mut cmd: tokio::process::Command| -> CliResult<Child> {
+        let spawn = |mut cmd: tokio::process::Command, slots: u32| -> CliResult<Child> {
             if spec.execution != Execution::Mlx {
                 cmd.arg("--ctx-size")
                     .arg((spec.context * slots).to_string())
@@ -369,7 +372,7 @@ impl Worker {
             Ok(cmd.spawn()?)
         };
         cmd.stderr(if retry { Stdio::piped() } else { Stdio::null() });
-        let mut child = spawn(cmd)?;
+        let mut child = spawn(cmd, slots)?;
         let mut diagnostics = child
             .stderr
             .take()
@@ -412,7 +415,8 @@ impl Worker {
                         }
                         placement = Some(plan.devices);
                         fallback.stderr(Stdio::null());
-                        child = spawn(fallback)?;
+                        slots = plan.slots;
+                        child = spawn(fallback, slots)?;
                         deadline = Instant::now() + startup;
                         continue;
                     }

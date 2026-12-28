@@ -72,11 +72,15 @@ struct Manager {
 }
 impl Manager {
     fn available(&self, pending_bytes: u64) -> u64 {
-        let reserved = self
-            .workers
-            .values()
-            .map(Worker::reserved)
-            .fold(pending_bytes, u64::saturating_add);
+        let mut reserved = memory::Reservation {
+            mapped: pending_bytes,
+            outstanding: 0,
+        };
+        for worker in self.workers.values() {
+            let other = worker.reserved();
+            reserved.mapped = reserved.mapped.saturating_add(other.mapped);
+            reserved.outstanding = reserved.outstanding.saturating_add(other.outstanding);
+        }
         memory::available_memory(reserved)
     }
 

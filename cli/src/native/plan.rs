@@ -44,7 +44,7 @@ pub async fn snapshot() -> Snapshot {
         return state;
     }
     Snapshot {
-        available: memory::available_memory(0),
+        available: memory::available_memory(Default::default()),
         loaded: BTreeMap::new(),
     }
 }

@@ -178,8 +178,10 @@ pub(in crate::native) async fn place(
     } else {
         1
     };
-    if let Some((previous, _)) = retry {
-        slots = previous;
+    if retry.is_some() {
+        // Batching is optional. Preserve each request's context and try one
+        // slot on the original devices before spilling layers to host memory.
+        slots = 1;
         count = cards.len();
     }
     let mut rejected: Option<Placement> = None;
@@ -227,7 +229,7 @@ pub(in crate::native) async fn place(
                 .saturating_add(state * memory::CHECKPOINTS * u64::from(slots));
             Some(report)
         };
-        let report = if retry.is_none() {
+        let report = if !matches!(retry, Some((1, _))) {
             project(selected, expected, &full_offload).await
         } else {
             None
@@ -247,14 +249,6 @@ pub(in crate::native) async fn place(
         if retry.is_none() && slots > 1 && !fits_host {
             slots = 1;
             continue;
-        }
-        // A failed retry cannot override a measured RAM shortfall with the
-        // generic estimate. Return the original projection for admission.
-        if let Some(original) = &rejected {
-            if !fits_host {
-                cmd.args(["--device", &original.devices]).args(full_offload);
-                return Ok(rejected);
-            }
         }
         // A shared heap can look like the largest GPU while drawing from
         // scarce host RAM. Retry once with only dedicated devices.
@@ -310,6 +304,16 @@ pub(in crate::native) async fn place(
                     retry: false,
                 }));
             }
+        }
+        // Only a verified placement on dedicated GPUs can supersede the
+        // measured shared-memory shortfall.
+        if let Some(original) = &rejected {
+            if !fits_host {
+                cmd.args(["--device", &original.devices]).args(full_offload);
+                return Ok(rejected);
+            }
+        }
+        if needs_split && available > 0 {
             let cpu = ["--fit", "off", "--n-gpu-layers", "0"];
             if let Some(report) = project("none", &[], &cpu).await {
                 cmd.args(["--device", "none"]).args(cpu);
@@ -338,7 +342,7 @@ pub(in crate::native) async fn place(
             devices,
             slots,
             host,
-            retry: fits_host && rejected.is_none() && available > 0,
+            retry: retry.is_none() && fits_host && rejected.is_none() && available > 0,
         }));
     }
 }
@@ -652,6 +656,8 @@ Vulkan1: GPU (12000 MiB, 10000 MiB free)' "#,
         case "$*" in
             *"--n-gpu-layers 0 --device none "*) echo "Host 4200 1000 200"; exit 0 ;;
             *"--device Vulkan0 "*) echo "Vulkan0 4000 1000 200" ;;
+            *"--fit-target "*"--device Vulkan1 "*) echo "-c 32768 -ngl 12"; exit 0 ;;
+            *"--n-gpu-layers 12 --device Vulkan1 "*) echo "$SPLIT"; exit 0 ;;
             *"--device Vulkan1 "*)
                 case "$RETRY" in
                     vram) echo "Vulkan1 4000 6000 200" ;;
@@ -684,6 +690,17 @@ Vulkan1: GPU (12000 MiB, 10000 MiB free)' "#,
     // The generic estimate fits, but the verified shared allocation does not.
     let available = 7 << 30;
     assert!(memory::fits(6 << 30, available));
+    let mut cmd = tokio::process::Command::new(&spec.binary);
+    cmd.env("RETRY", "vram")
+        .env("SPLIT", "Vulkan1 3000 4000 200\nHost 1000 2000 200");
+    let plan = place(&mut cmd, &spec, 6 << 30, available, 0, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(plan.devices, "Vulkan1");
+    assert!(memory::fits(plan.host.unwrap().bytes, available));
+    assert_eq!(cmd.as_std().get_args().last().unwrap(), "12");
+
     for retry in ["vram", "ram", "invalid", "failed"] {
         let mut cmd = tokio::process::Command::new(&spec.binary);
         cmd.env("RETRY", retry);
@@ -742,9 +759,18 @@ async fn fit_and_launch_share_the_device_and_fall_back_to_one_slot() {
         plan.host.map(|h| h.bytes),
         Some((203 + 512 + 8 * 144) << 20)
     );
+    assert!(plan.retry);
+    let mut retry = tokio::process::Command::new(&spec.binary);
+    retry.env("CUDA_VISIBLE_DEVICES", "GPU-abc");
+    let plan = place(&mut retry, &spec, 6 << 30, 30 << 30, 0, Some((4, "CUDA1")))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((plan.slots, plan.devices.as_str()), (1, "CUDA1"));
+    assert!(!plan.retry);
+    assert_eq!(retry.as_std().get_args().last().unwrap(), "all");
     // Only the fallback may spill layers. Its reservation covers the CPU KV cache.
     assert!(cmd.as_std().get_args().any(|arg| arg == "--fit"));
-    assert!(plan.retry);
     // When the fitter has no valid mixed proposal, explicitly select CPU
     // and charge the full projected cache, even on a small GPU.
     script(
@@ -850,7 +876,7 @@ async fn mixed_placement_reserves_only_the_verified_host_share() {
     "#,
     );
     // Neither memory pool alone can hold this 4 GiB model and 16 GiB cache.
-    for retry in [None, Some((1, "CUDA1"))] {
+    for retry in [None, Some((1, "CUDA1")), Some((4, "CUDA1"))] {
         let mut cmd = tokio::process::Command::new(&spec.binary);
         cmd.env("CUDA_VISIBLE_DEVICES", "5,2")
             .env("MIXED", "CUDA0 2560 10240 200\nHost 1536 6144 300")
@@ -900,8 +926,8 @@ async fn fallback_requires_a_valid_projection_for_the_full_context() {
         "llama-fit-params",
         r#"
         case "$*" in
-            *"--device CUDA0 "*) echo "CUDA0 4000 32000 200"; echo "Host 200 0 0" ;;
-            *"--device none "*"--ctx-size 131072 --parallel 4") echo "$CPU" ;;
+            *"--device CUDA0 "*) echo "CUDA0 4000 72000 200"; echo "Host 200 0 0" ;;
+            *"--device none "*"--ctx-size 32768 --parallel 1") echo "$CPU" ;;
             *) exit 1 ;;
         esac
     "#,
@@ -917,7 +943,7 @@ async fn fallback_requires_a_valid_projection_for_the_full_context() {
         let plan = place(&mut cmd, &spec, 6 << 30, 30 << 30, 0, Some((4, "CUDA0"))).await;
         let fits = plan.is_ok_and(|plan| {
             let plan = plan.unwrap();
-            assert_eq!(plan.slots, 4);
+            assert_eq!(plan.slots, 1);
             memory::fits(plan.host.unwrap().bytes, 30 << 30)
         });
         assert_eq!(fits, admitted, "{cpu}");
