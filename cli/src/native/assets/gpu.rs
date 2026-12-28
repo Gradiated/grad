@@ -138,7 +138,7 @@ pub(in crate::native) async fn place(
     let output = probe_output(probe.arg("--list-devices")).await?;
     let list = String::from_utf8_lossy(&output.stdout);
     let diagnostics = String::from_utf8_lossy(&output.stderr);
-    let cards = visible_cards(&list);
+    let mut cards = visible_cards(&list);
     let mut count = minimum_cards(&cards, required)?;
     let mask = probe
         .as_std()
@@ -208,6 +208,20 @@ pub(in crate::native) async fn place(
             slots = 1;
             continue;
         }
+        // A shared heap can look like the largest GPU while drawing from
+        // scarce host RAM. Retry once with only dedicated devices.
+        if host.is_some_and(|h| h.shared > 0 && !memory::fits(h.bytes, available)) {
+            let dedicated: Vec<_> = cards
+                .iter()
+                .copied()
+                .filter(|(id, _)| !shares_ram(id, &diagnostics))
+                .collect();
+            if !dedicated.is_empty() {
+                cards = dedicated;
+                count = 1;
+                continue;
+            }
+        }
         if host.is_none() && report.is_some() && count < cards.len() {
             count += 1;
             continue;
@@ -267,6 +281,12 @@ fn dedicated_vram(log: &str, index: &str) -> bool {
             .is_some_and(|line| line.contains("Device type is CPU"))
 }
 
+fn shares_ram(device: &str, log: &str) -> bool {
+    device
+        .strip_prefix("Vulkan")
+        .is_some_and(|index| !dedicated_vram(log, index))
+}
+
 // --fit-print reports model, context and compute allocations in whole MiB.
 fn host_projection(
     report: &str,
@@ -298,10 +318,8 @@ fn host_projection(
         if total == 0 || !memory::fits(allocation, free) {
             return None;
         }
-        if let Some(index) = device.strip_prefix("Vulkan") {
-            if !dedicated_vram(diagnostics, index) {
-                shared = shared.checked_add(allocation)?;
-            }
+        if shares_ram(device, diagnostics) {
+            shared = shared.checked_add(allocation)?;
         }
     }
     let (model, total) = read("Host")?;
@@ -313,6 +331,7 @@ fn host_projection(
             .checked_add(shared)?
             .checked_add(memory::HOST_OVERHEAD)?,
         mapped: bytes(model)?,
+        shared,
     })
 }
 
@@ -428,24 +447,21 @@ fn pinned_linux_runtimes() {
     assert_eq!(select("other", true, true), None);
 }
 
-#[cfg(unix)]
-#[tokio::test]
-async fn fit_and_launch_share_the_device_and_fall_back_to_one_slot() {
+#[cfg(all(unix, test))]
+fn script(bin: &Path, name: &str, body: &str) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
-    let dir = tempfile::tempdir().unwrap();
-    let bin = dir.path().join(&RELEASES.engines["cuda-x64"].sha256);
+    let path = bin.join(name);
+    fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+#[cfg(all(unix, test))]
+fn test_spec(dir: &Path, backend: &str, devices: &str) -> Spec {
+    let bin = dir.join(&RELEASES.engines[backend].sha256);
     fs::create_dir(&bin).unwrap();
-    let script = |name: &str, body: &str| {
-        let path = bin.join(name);
-        fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
-        path
-    };
-    let spec = Spec {
-        binary: script(
-            "llama-server",
-            "echo 'CUDA1: GPU (32000 MiB, 30000 MiB free)'",
-        ),
+    Spec {
+        binary: script(&bin, "llama-server", devices),
         managed: true,
         execution: Execution::LlamaCpp,
         path: "model.gguf".into(),
@@ -455,8 +471,55 @@ async fn fit_and_launch_share_the_device_and_fall_back_to_one_slot() {
         base: None,
         version: None,
         adapter: None,
-    };
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn retry_on_discrete_vulkan_when_the_larger_shared_card_exceeds_ram() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = test_spec(
+        dir.path(),
+        "vulkan-x64",
+        r#"
+        echo 'D ggml_vulkan: 0 = APU | uma: 1 | rebar: 1
+D ggml_vulkan: 1 = GPU | uma: 0 | rebar: 1' >&2
+        echo 'Vulkan0: APU (16000 MiB, 14000 MiB free)
+Vulkan1: GPU (12000 MiB, 10000 MiB free)' "#,
+    );
     script(
+        spec.binary.parent().unwrap(),
+        "llama-fit-params",
+        r#"
+        case "$*" in
+            *"--device Vulkan0 "*) echo "Vulkan0 4000 1000 200" ;;
+            *"--device Vulkan1 "*) echo "Vulkan1 4000 1000 200" ;;
+            *) exit 1 ;;
+        esac
+        echo "Host 200 0 0"
+    "#,
+    );
+    for (available, expected) in [(12 << 30, "Vulkan0"), (3 << 30, "Vulkan1")] {
+        let mut cmd = tokio::process::Command::new(&spec.binary);
+        let plan = place(&mut cmd, &spec, 6 << 30, available).await.unwrap();
+        assert_eq!(plan.devices, expected);
+        assert!(memory::fits(plan.host.unwrap().bytes, available));
+        assert_eq!(cmd.as_std().get_args().nth(1).unwrap(), expected);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn fit_and_launch_share_the_device_and_fall_back_to_one_slot() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = test_spec(
+        dir.path(),
+        "cuda-x64",
+        "echo 'CUDA1: GPU (32000 MiB, 30000 MiB free)'",
+    );
+    let bin = spec.binary.parent().unwrap();
+    script(
+        bin,
         "llama-fit-params",
         r#"
         case "$*" in
@@ -484,11 +547,13 @@ async fn fit_and_launch_share_the_device_and_fall_back_to_one_slot() {
     // A one-card estimate was too small. The second probe and final launch
     // must use the original mask, even after probing a remapped single card.
     script(
+        bin,
         "llama-server",
         "echo 'CUDA1: A (32000 MiB, 30000 MiB free)
 CUDA0: B (32000 MiB, 26000 MiB free)'",
     );
     script(
+        bin,
         "llama-fit-params",
         r#"
         case "$CUDA_VISIBLE_DEVICES $*" in

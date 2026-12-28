@@ -171,7 +171,12 @@ impl Worker {
         };
         if cfg!(target_os = "linux") {
             if let Ok(status) = fs::read_to_string(format!("/proc/{pid}/status")) {
-                return host.remaining(&status);
+                let driver = if host.shared > 0 {
+                    memory::resident_gpu_memory(pid)
+                } else {
+                    0
+                };
+                return host.remaining(&status, driver);
             }
         }
         host.bytes

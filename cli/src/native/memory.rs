@@ -60,19 +60,23 @@ pub fn check(required: u64, available: u64) -> CliResult {
 pub(super) struct HostProjection {
     pub bytes: u64,
     pub mapped: u64,
+    pub shared: u64,
 }
 
 impl HostProjection {
     // Linux already deducts resident anonymous pages from MemAvailable. Keep
     // file-backed weights reserved even when the kernel could reclaim them.
-    pub(super) fn remaining(self, status: &str) -> u64 {
+    pub(super) fn remaining(self, status: &str, driver: u64) -> u64 {
         let resident = status
             .lines()
             .find_map(|line| line.strip_prefix("RssAnon:"))
             .and_then(|value| value.trim().strip_suffix(" kB")?.trim().parse::<u64>().ok())
             .and_then(|kb| kb.checked_mul(1024))
             .unwrap_or_default();
-        self.bytes.saturating_sub(resident).max(self.mapped)
+        self.bytes
+            .saturating_sub(resident)
+            .saturating_sub(driver.min(self.shared))
+            .max(self.mapped)
     }
 }
 
@@ -81,14 +85,75 @@ fn resident_buffers_reduce_the_reservation_but_never_release_mapped_weights() {
     let host = HostProjection {
         bytes: 10 << 20,
         mapped: 3 << 20,
+        shared: 0,
     };
     assert_eq!(
-        host.remaining("RssFile: 4096 kB\nRssAnon:\t2048 kB\n"),
+        host.remaining("RssFile: 4096 kB\nRssAnon:\t2048 kB\n", 0),
         8 << 20
     );
-    assert_eq!(host.remaining("RssAnon: 16384 kB"), host.mapped);
-    assert_eq!(host.remaining("RssAnon: unknown"), host.bytes);
-    assert_eq!(host.remaining(""), host.bytes);
+    assert_eq!(host.remaining("RssAnon: 16384 kB", 0), host.mapped);
+    assert_eq!(host.remaining("RssAnon: unknown", 0), host.bytes);
+    assert_eq!(host.remaining("", 0), host.bytes);
+}
+
+// A driver may expose the same buffers through several descriptors. Use
+// the largest reported resident system heap, never dedicated VRAM or totals.
+pub(super) fn resident_gpu_memory(pid: u32) -> u64 {
+    use std::fs;
+    let root = std::path::PathBuf::from(format!("/proc/{pid}"));
+    fs::read_dir(root.join("fdinfo"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let device = fs::read_link(root.join("fd").join(entry.file_name())).ok()?;
+            if !device.starts_with("/dev/dri") {
+                return None;
+            }
+            fs::read_to_string(entry.path())
+                .ok()?
+                .lines()
+                .filter_map(resident_heap)
+                .max()
+        })
+        .max()
+        .unwrap_or_default()
+}
+
+fn resident_heap(line: &str) -> Option<u64> {
+    let (key, value) = line.split_once(':')?;
+    if !matches!(
+        key,
+        "drm-resident-gtt" | "drm-memory-gtt" | "drm-resident-system" | "drm-resident-system0"
+    ) {
+        return None;
+    }
+    let mut fields = value.split_whitespace();
+    let size = fields.next()?.parse::<u64>().ok()?;
+    size.checked_mul(match fields.next() {
+        Some("KiB") => 1024,
+        Some("MiB") => 1 << 20,
+        None => 1,
+        _ => return None,
+    })
+}
+
+#[test]
+fn shared_memory_credit_is_bounded_by_the_selected_heap() {
+    let host = HostProjection {
+        bytes: 10 << 20,
+        mapped: 1 << 20,
+        shared: 4 << 20,
+    };
+    let status = "RssAnon: 2048 kB";
+    let driver = resident_heap("drm-resident-gtt: 3072 KiB").unwrap();
+    assert_eq!(host.remaining(status, driver), 5 << 20);
+    assert_eq!(host.remaining(status, 8 << 20), 4 << 20);
+    assert_eq!(host.remaining(status, 0), 8 << 20);
+    assert_eq!(resident_heap("drm-resident-system0: 3 MiB"), Some(driver));
+    assert_eq!(resident_heap("drm-resident-vram: 3 MiB"), None);
+    assert_eq!(resident_heap("drm-total-gtt: 3 MiB"), None);
+    assert_eq!(resident_heap("drm-resident-gtt: invalid"), None);
 }
 
 fn host_budget(host: u64, reserved: u64) -> u64 {
