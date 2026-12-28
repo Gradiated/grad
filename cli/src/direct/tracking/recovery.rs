@@ -70,7 +70,10 @@ pub(super) async fn resume(
     let missing_snapshot = job.report.dataset_sha256.is_empty();
     // Decide from the local outbox alone. Automatic replay must not touch
     // a disconnected training volume for a run that needs explicit sync.
-    if !transfers && missing_snapshot && (parked || !checkpoints::is_empty(dir)) {
+    if !transfers
+        && missing_snapshot
+        && (parked || dir.join("bundle.sha256").try_exists()? || !checkpoints::is_empty(dir))
+    {
         return Ok(None);
     }
     if job.report.status == Status::Running || parked || missing_snapshot {
@@ -121,20 +124,32 @@ fn recover(
         }
     }
     let missing_snapshot = job.report.dataset_sha256.is_empty();
-    // The trainer may have published its first checkpoint between the
+    // The trainer may have published a checkpoint or bundle between the
     // outbox scan and this lock. Automatic replay never hashes archives.
-    if missing_snapshot && !transfers && !checkpoints::is_empty(dir) {
+    let receipt = dir.join("bundle.sha256");
+    let has_receipt = receipt.try_exists()?;
+    if missing_snapshot && !transfers && (has_receipt || !checkpoints::is_empty(dir)) {
+        return Ok(false);
+    }
+    let bundle = job.directory.join("artifact.grad.tar.gz");
+    // The trainer writes the digest before the CLI saves completion. A
+    // partial restore can bring the dataset back before the adapter.
+    if has_receipt && !bundle.try_exists()? {
+        if !parked && !job.directory.join("records.sha256").try_exists()? {
+            return Err(job.unavailable());
+        }
+        if transfers {
+            ctx.out.warn(format!(
+                "Skipped {}. Restore {} and retry grad runs sync.",
+                job.report.run_id,
+                bundle.display()
+            ));
+        }
         return Ok(false);
     }
     if missing_snapshot && transfers {
         let records = job.directory.join("records.sha256");
-        let receipt = dir.join("bundle.sha256");
-        let bundle = job.directory.join("artifact.grad.tar.gz");
-        let has_receipt = receipt.try_exists()?;
-        if parked && has_receipt {
-            if !bundle.try_exists()? {
-                return Ok(false);
-            }
+        if has_receipt {
             if !records.try_exists()? {
                 let mut error = job.unavailable();
                 error
@@ -143,7 +158,7 @@ fn recover(
                 return Err(error);
             }
             if !bundle.symlink_metadata()?.is_file()
-                || grad_sdk::sha256_file(&bundle)? != fs::read_to_string(receipt)?
+                || grad_sdk::sha256_file(&bundle)? != fs::read_to_string(&receipt)?
             {
                 return Err(job.unavailable());
             }
@@ -177,17 +192,15 @@ fn recover(
     if job.unstarted(dir)? {
         return Ok(false);
     }
-    let bundle = job.directory.join("artifact.grad.tar.gz");
     let complete = match bundle.symlink_metadata() {
         Ok(meta) if meta.is_file() => true,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        Err(e) if e.kind() == io::ErrorKind::NotFound && !has_receipt => false,
         _ => return Err(job.unavailable()),
     };
     job.verify_snapshot()?;
     job.report.status = if complete {
-        let receipt = dir.join("bundle.sha256");
-        if job.owner.models && receipt.try_exists()? {
-            job.bundle_sha = Some(fs::read_to_string(receipt)?);
+        if job.owner.models && has_receipt {
+            job.bundle_sha = Some(fs::read_to_string(&receipt)?);
         }
         Status::Completed
     } else {
@@ -221,4 +234,37 @@ fn automatic_recovery_skips_a_checkpoint_published_after_the_first_scan() {
     assert!(archive.exists());
     let error = recover(&ctx, &mut job, dir, false, true).unwrap_err();
     assert!(error.message.contains("checkpoint has changed"));
+}
+
+#[test]
+fn current_receipt_waits_for_the_saved_adapter_after_a_partial_restore() {
+    let run = tempfile::tempdir().unwrap();
+    let outbox = tempfile::tempdir().unwrap();
+    let dir = outbox.path();
+    let ctx = Ctx::new(Default::default(), crate::output::Out::new(true));
+    let records = "1".repeat(64);
+    fs::write(run.path().join("records.sha256"), &records).unwrap();
+    let adapter = run.path().join("artifact.grad.tar.gz");
+    fs::write(&adapter, b"adapter").unwrap();
+    let digest = grad_sdk::sha256_file(&adapter).unwrap();
+    fs::write(dir.join("bundle.sha256"), &digest).unwrap();
+    fs::remove_file(&adapter).unwrap();
+
+    for snapshot in ["", records.as_str()] {
+        let mut job: Delivery = serde_json::from_value(json!({
+            "directory": run.path(), "position": 0,
+            "report": {"status":"running","dataset_sha256":snapshot},
+            "owner": {"server":"test", "workspace":"test", "identity":"test", "models":true}
+        }))
+        .unwrap();
+        for transfers in [false, true] {
+            assert!(!recover(&ctx, &mut job, dir, false, transfers).unwrap());
+            assert_eq!(job.report.status, Status::Running);
+        }
+        fs::write(&adapter, b"adapter").unwrap();
+        assert!(recover(&ctx, &mut job, dir, false, true).unwrap());
+        assert_eq!(job.report.status, Status::Completed);
+        assert_eq!(job.bundle_sha.as_ref(), Some(&digest));
+        fs::remove_file(&adapter).unwrap();
+    }
 }

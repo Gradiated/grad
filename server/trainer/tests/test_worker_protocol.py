@@ -358,6 +358,23 @@ class WorkerProtocolTests(unittest.TestCase):
         self.assertEqual([m["step"] for m in accepted], list(range(1, 42)))
         self.assertEqual(accepted, [call.args[0] for call in log.call_args_list])
 
+    def test_reconnected_progress_checks_current_usage_before_replaying_history(self) -> None:
+        def balance(_):
+            body = srv.bodies("progress")[-1]
+            used = body.get("tokens_processed", body["metric"]["tokens"])
+            return {"should_stop": used >= 400, "stop_reason": "insufficient_balance"}
+
+        srv = self.server(jobs=[train_job()], fail_next={"progress": [503] * 6}, progress_reply=balance)
+        worker = self.worker(srv, StubRunner(steps=10, checkpoint_at=None))
+        worker.background_report_max_step_s = 0
+        worker.run_once()
+        recovered = srv.bodies("progress")[6]
+        self.assertEqual(recovered["metric"]["tokens"], 100)
+        self.assertEqual(recovered["tokens_processed"], 400)
+        complete, = srv.bodies("complete")
+        self.assertEqual(complete["tokens_processed"], 400)
+        self.assertEqual(complete["stop_reason"], "insufficient_balance")
+
     def test_progress_rejection_does_not_block_later_steps(self) -> None:
         srv = self.server(jobs=[train_job()], fail_next={"progress": [503, 503, 400]})
         result = self.worker(srv, StubRunner(checkpoint_at=None)).run_once()

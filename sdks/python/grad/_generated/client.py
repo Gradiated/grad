@@ -1809,8 +1809,8 @@ RegisteredWorker = TypedDict(
         "name": "str",
         "workspace_id": "str",
         "created_at": "str",
-        "last_seen_at": "NotRequired[str]",
-        "active_run_id": "NotRequired[str]",
+        "last_seen_at": "NotRequired[str | None]",
+        "active_run_id": "NotRequired[str | None]",
     },
 )
 
@@ -1862,6 +1862,7 @@ ReportTrainerProgressRequest = TypedDict(
     {
         "worker_id": "str",
         "attempt": "int",
+        "tokens_processed": "NotRequired[int]",
         "metric": "MetricPointInput",
     },
 )
@@ -3588,7 +3589,7 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "RenderDatasetResponse": frozenset({"dataset", "examples", "model", "template_revision", "token_counts"}),
     "RenderResult": frozenset({"data", "type"}),
     "RenderedDatum": frozenset({"media", "tokens", "truncated", "weights"}),
-    "ReportTrainerProgressRequest": frozenset({"attempt", "metric", "worker_id"}),
+    "ReportTrainerProgressRequest": frozenset({"attempt", "metric", "tokens_processed", "worker_id"}),
     "ReportTrainerProgressResponse": frozenset({"cost_usd", "should_stop", "status", "stop_reason"}),
     "ResolvedRunConfig": frozenset({"adapter", "base_artifact", "batch_size", "checkpoint_evals", "checkpoint_every_steps", "checkpoint_ttl_days", "dataset", "dataset_version", "epochs", "eval_every_steps", "label_eval_id", "loggers", "lr", "lr_source", "max_seq_len", "model", "name", "optimizer", "preserve_thinking", "reasoning_effort", "recipe_kind", "recipe_params", "reduction", "rule_version", "schedule", "select", "split", "template_revision", "thinking", "train_on", "warmup"}),
     "ResumeRunRequest": frozenset({"max_cost_usd"}),

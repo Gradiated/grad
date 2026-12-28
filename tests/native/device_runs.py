@@ -306,6 +306,14 @@ def exercise(home, args):
             cli("runs", "sync", expect_error="run_unavailable")
             assert json.loads(journal.read_text()) == saved
             fingerprint.write_text(expected)
+            # The trainer saved its digest before the CLI recorded completion.
+            # Restoring the dataset first must never publish a failed run.
+            adapter = original / "artifact.grad.tar.gz"
+            held = adapter.rename(home / "pending-adapter")
+            cli("runs", "list")
+            assert cli("runs", "sync")["delivered"] == 0
+            assert json.loads(journal.read_text()) == saved
+            held.rename(adapter)
             parked = journal.rename(journal.with_name("unstarted.json"))
             receipt = parked.parent / "bundle.sha256"
             digest = receipt.read_text()

@@ -3617,11 +3617,9 @@ components:
         created_at:
           type: string
         last_seen_at:
-          type: string
-          nullable: true
+          type: [string, "null"]
         active_run_id:
-          type: string
-          nullable: true
+          type: [string, "null"]
           description: The training run with an unexpired lease on this registration, when listed.
     WorkerList:
       type: object
@@ -6962,6 +6960,10 @@ components:
         attempt:
           type: integer
           minimum: 1
+        tokens_processed:
+          type: integer
+          minimum: 0
+          description: Cumulative tokens for this attempt when replaying an earlier metric. The metric retains its original token count.
         metric:
           $ref: "#/components/schemas/MetricPointInput"
       required:

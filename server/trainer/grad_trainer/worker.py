@@ -1143,9 +1143,14 @@ class TrainerWorker:
                 break
             # A failed catch-up point stays first in line for the next step.
             attempts = 1 if finishing or index else 2
+            # Replaying an older step must not delay the balance check.
+            # Keep the original metric intact for history and deduplication.
+            payload: dict[str, Any] = {"metric": pending[0]}
+            if state.max_tokens != pending[0].get("tokens"):
+                payload["tokens_processed"] = state.max_tokens
             try:
                 reply = self._post(
-                    state, "progress", {"metric": pending[0]}, attempts=attempts,
+                    state, "progress", payload, attempts=attempts,
                     timeout_s=min(self.client.timeout_s, 5.0) if finishing else None,
                     deadline=deadline,
                 )

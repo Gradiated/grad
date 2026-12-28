@@ -272,12 +272,26 @@ async fn progress(
 ) -> Result<Json<Value>> {
     validate(&w, &mut req, Some(&id))?;
     let lease = s.store.training_lease(&id, &req).await?;
-    if !req["metric"]["step"].is_u64() || !req["metric"]["tokens"].is_u64() {
+    let metric = &req["metric"];
+    if !metric["step"]
+        .as_u64()
+        .is_some_and(|step| step <= i32::MAX as u64)
+        || !metric["tokens"].as_i64().is_some_and(|tokens| tokens >= 0)
+    {
         return Err(Problem::invalid(
             "A metric requires a step and token count.",
         ));
     }
-    s.store.metric(&lease, &req["metric"]).await?;
+    // A replay can duplicate an already accepted step. Account for current
+    // work independently of metric deduplication, before checking balance.
+    if let Some(tokens) = req.get("tokens_processed") {
+        let tokens = tokens
+            .as_i64()
+            .filter(|n| *n >= 0)
+            .ok_or_else(|| Problem::invalid("Invalid cumulative token count."))?;
+        s.store.flush_training_usage(&lease, tokens).await?;
+    }
+    s.store.metric(&lease, metric).await?;
     let run = s
         .store
         .run(&lease.workspace_id, &id)
