@@ -418,14 +418,6 @@ pub(super) async fn import(
     ) {
         return Err(Problem::invalid("Unknown connector."));
     }
-    // Import workers detect provider formats, report dropped rows and process
-    // large uploads in parts. Only workerless local stores need an inline fallback.
-    let local_fallback = matches!(state.store.objects()?, grad_store::Objects::Local(_))
-        && !state
-            .workers
-            .iter()
-            .any(|w| w.kinds.iter().any(|k| k == "import"));
-    let mut inline = None;
     let mut source = body.source;
     let upload = match source["kind"].as_str() {
         Some("upload") => {
@@ -433,14 +425,7 @@ pub(super) async fn import(
                 .as_str()
                 .ok_or_else(|| Problem::invalid("Expected an upload_id."))?;
             let key = crate::uploads::staging(ws, sha)?;
-            let format = source["format"].as_str().unwrap_or("auto");
-            if local_fallback && matches!(connector, "auto" | "grad_trajectories" | "openai_chat") {
-                inline = Some(
-                    validate(crate::uploads::read_records(&state, ws, sha, Some(format)).await?)
-                        .await?,
-                );
-            }
-            source = json!({"kind":"upload","sha256":sha,"format":format,"size_bytes":state.store.objects()?.head(&key).await?});
+            source = json!({"kind":"upload","sha256":sha,"format":source["format"].as_str().unwrap_or("auto")});
             Some(key)
         }
         Some("hf") => {
@@ -476,6 +461,33 @@ pub(super) async fn import(
         "imported_count":0,"dropped_count":0,"detected_scores":[],"drop_reasons":[],"dataset_version":null});
     if !body.metadata.is_empty() {
         payload["dataset_metadata"] = Value::Object(body.metadata);
+        payload["dataset_metadata"].sort_all_objects();
+    }
+    let mut inline = None;
+    if let Some(upload) = upload {
+        if let Some(key) = key {
+            if let Some(job) = state.store.replay_upload_import(ws, key, &payload).await? {
+                return Ok((
+                    StatusCode::ACCEPTED,
+                    crate::common::replay_headers(true),
+                    Json(job),
+                ));
+            }
+        }
+        // Only workerless local stores need an inline fallback.
+        if matches!(state.store.objects()?, grad_store::Objects::Local(_))
+            && !state
+                .workers
+                .iter()
+                .any(|w| w.kinds.iter().any(|k| k == "import"))
+            && matches!(connector, "auto" | "grad_trajectories" | "openai_chat")
+        {
+            let sha = source["sha256"].as_str().ok_or_else(Problem::internal)?;
+            let records =
+                crate::uploads::read_records(&state, ws, sha, source["format"].as_str()).await?;
+            inline = Some(validate(records).await?);
+        }
+        payload["source"]["size_bytes"] = json!(state.store.objects()?.head(&upload).await?);
     }
     let (job, replayed) = state
         .store

@@ -87,6 +87,21 @@ fn digest(v: &Value, key: &str) -> Result<String> {
     Ok(s.into())
 }
 
+// Use only caller inputs. The upload size comes from temporary storage and
+// the job's counts and version change when the worker finishes.
+fn upload_fingerprint(payload: &Value) -> String {
+    let source = &payload["source"];
+    let mut request = json!([
+        payload["dataset"],
+        payload["connector"],
+        source["sha256"],
+        source["format"],
+        payload["dataset_metadata"]
+    ]);
+    request.sort_all_objects();
+    hash(request.to_string())
+}
+
 async fn save_import_metadata(
     tx: &crate::db::Transaction<'_>,
     ds: &str,
@@ -133,6 +148,35 @@ impl Store {
             .ok_or(StoreError::NotFound)
     }
 
+    /// Look up the retry before touching staging. Older servers stored only
+    /// the first key on the job, so also check that key for in-flight upgrades.
+    pub async fn replay_upload_import(
+        &self,
+        ws: &str,
+        key: &str,
+        payload: &Value,
+    ) -> Result<Option<Value>> {
+        let row = self.db().await?.query_opt(
+            "SELECT j.id, k.request_hash, d.id IS NOT NULL, CASE WHEN k.request_hash IS NULL THEN j.payload END
+             FROM (
+                SELECT job_id, request_hash FROM grad_dataset_import_keys
+                 WHERE workspace_id=$1 AND idempotency_key=$2
+                UNION ALL
+                SELECT id, NULL FROM grad_jobs WHERE workspace_id=$1 AND idempotency_key=$2 AND kind='import'
+             ) k JOIN grad_jobs j ON j.id=k.job_id AND j.workspace_id=$1
+             LEFT JOIN grad_datasets d ON d.id=j.payload->>'dataset_id' AND d.workspace_id=$1
+             ORDER BY k.request_hash IS NULL LIMIT 1", &[&ws,&key]).await?;
+        let Some(row) = row else { return Ok(None) };
+        let expected = match row.try_get::<_, Option<String>>(1)? {
+            Some(hash) => hash,
+            None => upload_fingerprint(&row.try_get(3)?),
+        };
+        if !row.try_get::<_, bool>(2)? || expected != upload_fingerprint(payload) {
+            return Err(StoreError::IdempotencyReused);
+        }
+        self.import_record(ws, row.try_get(0)?, false).await
+    }
+
     /// The implicit dataset, retry key, and job must commit together.
     pub async fn import_dataset(
         &self,
@@ -164,9 +208,6 @@ impl Store {
                 .try_get(0)?,
         };
         payload["dataset_id"] = json!(ds);
-        if let Some(metadata) = payload.get_mut("dataset_metadata") {
-            metadata.sort_all_objects();
-        }
         let (id, inserted) = self.insert_import(&tx, ws, &payload, key).await?;
         let finished = if let (true, Some(rows)) = (inserted, rows) {
             let dataset = self.append_in(&tx, ws, &ds, rows, Some(&id)).await?;
@@ -213,6 +254,11 @@ impl Store {
         // deduplication so concurrent requests cannot bind it to another job.
         let dataset_key = key.filter(|_| payload.get("dataset_id").is_some());
         if let Some(key) = dataset_key {
+            let fingerprint = if payload["source"]["kind"] == "upload" {
+                upload_fingerprint(payload)
+            } else {
+                fingerprint.clone()
+            };
             let reserved = tx.execute(
                 "INSERT INTO grad_dataset_import_keys(workspace_id,idempotency_key,request_hash)
                  VALUES($1,$2,$3) ON CONFLICT DO NOTHING", &[&ws,&key,&fingerprint]).await?;

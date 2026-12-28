@@ -270,6 +270,31 @@ async fn exercise(url: String) {
     legacy_filter_retries(&api, &store, &client).await;
     run_retries(&api, &client).await;
     dataset_push_retries(&api, tmp.path(), &sha).await;
+    // The push test removed the shared staged upload. Both the original
+    // import and a later key bound by content deduplication still replay.
+    for key in ["retry-42", "alias"] {
+        let replay = submit("demo", key, &reordered).send().await.unwrap();
+        assert_eq!(replay.status(), 202);
+        assert_eq!(replay.headers()["idempotent-replayed"], "true");
+        assert_eq!(replay.json::<Value>().await.unwrap()["id"], import["id"]);
+        assert_eq!(
+            data(submit("demo", key, &changed), 422).await["code"],
+            "idempotency_key_reused"
+        );
+    }
+    // Before the key table, only the job carried the original key.
+    client.execute(
+        "DELETE FROM grad_dataset_import_keys WHERE workspace_id='local' AND idempotency_key='retry-42'",
+        &[],
+    ).await.unwrap();
+    assert_eq!(
+        data(submit("demo", "retry-42", &reordered), 202).await["id"],
+        import["id"]
+    );
+    assert_eq!(
+        data(submit("demo", "retry-42", &changed), 422).await["code"],
+        "idempotency_key_reused"
+    );
     let reader = Uuid::new_v4().to_string();
     client
         .execute(

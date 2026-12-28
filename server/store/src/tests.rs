@@ -904,7 +904,8 @@ async fn import_completion_leaves_a_pending_version_for_a_worker_fold() {
         json!({"id":"two","prompt":"b"}),
     ];
     s.append_records("a", "big", &existing, None).await.unwrap();
-    let payload = json!({"dataset":"big","dataset_id":ds["id"],"connector":"auto","source":{"kind":"hf","benchmark":"gsm8k","repo":"example/data"}});
+    let rubric = json!([{"name":"custom","kind":"validator","weight":1,"validator":"non_empty"}]);
+    let payload = json!({"dataset":"big","dataset_id":ds["id"],"connector":"auto","source":{"kind":"hf","benchmark":"gsm8k","repo":"example/data"},"dataset_metadata":{"rubric":rubric}});
     let job = s.queue_import("a", &payload, None).await.unwrap();
     let id = job["id"].as_str().unwrap();
     let mut request = json!({"worker_key":"key","worker_id":"importer","lease_seconds":120});
@@ -1014,6 +1015,7 @@ async fn import_completion_leaves_a_pending_version_for_a_worker_fold() {
         (Some(2), Some(3))
     );
     assert_eq!(dataset["metadata"]["benchmark"]["name"], "gsm8k");
+    assert_eq!(dataset["metadata"]["rubric"], rubric);
     let plan = s
         .folded_plan("a", ds["id"].as_str().unwrap(), 2)
         .await
