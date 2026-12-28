@@ -462,6 +462,36 @@ class WorkerProtocolTests(unittest.TestCase):
                 self.assertEqual(complete["tokens_processed"], 100 * step)
                 self.assertNotIn("reason", complete)
 
+    def test_transient_failure_rechecks_worker_credentials(self) -> None:
+        for refresh in (True, False):
+            with self.subTest(refresh=refresh):
+                srv = self.server(jobs=[train_job()])
+                path = Path(self.tmp.name) / "worker-token"
+                path.write_text(KEY)
+                runner = StubRunner()
+                worker = self.worker(srv, runner, heartbeat_interval_s=60)
+                worker.client = ProtocolClient(srv.base_url, FileToken(path))
+
+                def interrupted(*args, callbacks, **kwargs):
+                    callbacks.on_step({"step": 1, "tokens": 100, "loss": 1.0})
+                    srv.api_key = "rotated"
+                    callbacks.on_step({"step": 2, "tokens": 200, "loss": 0.9})
+                    # Rotate only after the background report has exhausted its own auth retry.
+                    self.assertIsInstance(worker._current.progress.exception(timeout=5), WorkerAuthError)
+                    if refresh:
+                        path.write_text(srv.api_key)
+                    raise worker_module.ServerUnreachable("evaluation upload interrupted")
+
+                with mock.patch.object(runner, "run", side_effect=interrupted):
+                    if not refresh:
+                        with self.assertRaises(WorkerAuthError):
+                            worker.run_once()
+                        continue
+                    self.assertEqual(worker.run_once()["status"], "abandoned")
+                complete, = srv.bodies("complete")
+                self.assertEqual(complete["reason"], "worker_error")
+                self.assertEqual(complete["tokens_processed"], 200)
+
     def test_recipe_crash_after_cancellation_preserves_the_error(self) -> None:
         srv = self.server(jobs=[train_job()], progress_reply=lambda n: {"should_stop": True})
         runner = StubRunner()

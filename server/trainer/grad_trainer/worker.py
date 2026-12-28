@@ -1913,7 +1913,8 @@ class TrainerWorker:
             retried = True
             self._phase(state, "loading_model")  # the retry reloads the model: not a hung step
         if transient:
-            self._settle_progress(state)
+            # Honor a stop reply, but let completion authenticate with the current token.
+            self._settle_progress(state, quiet=True)
         if state.lease_lost or state.handed_back:
             raise LeaseLost()
         if failure is not None:
