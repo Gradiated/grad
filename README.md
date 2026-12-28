@@ -321,7 +321,11 @@ grad infer qwen/qwen3.5-0.8b "What is two plus two?" --local
 echo "What is two plus two?" | grad infer qwen/qwen3.5-0.8b --local --offline --json
 ```
 
-A fresh install runs locally. The first local call downloads a pinned llama.cpp build and verified GGUF weights. Physical Apple Silicon Macs default to Metal. Grad uses CPU on virtual Macs that advertise a paravirtual GPU. The managed Linux x86-64 and arm64 builds use CPU. Set `GRAD_LLAMA_SERVER` to an installed `llama-server` for other builds. These native builds run catalog models without Python. On other platforms, plain `grad infer` and `grad models pull` fall back to the Python runtime where supported. On Intel Macs, set `GRAD_TRAINER_PYTHON` to a compatible environment for that fallback. Pause with Ctrl+C and repeat to resume. To download ahead of time, run `grad models pull qwen/qwen3.5-0.8b`. Use `--max-download-gb 2` to limit uncached model files to 2 GB. Runtime dependencies are separate. Use `grad models remove MODEL` or `grad models prune` to preview cleanup, then repeat with `--yes` to apply.
+A fresh install runs locally. The first local call downloads a pinned llama.cpp build and verified GGUF weights. Physical Apple Silicon Macs default to Metal. Grad uses CPU on virtual Macs that advertise a paravirtual GPU. Set `GRAD_LLAMA_SERVER` to an installed `llama-server` for other builds. These native builds run catalog models without Python. On other platforms, plain `grad infer` and `grad models pull` fall back to the Python runtime where supported. On Intel Macs, set `GRAD_TRAINER_PYTHON` to a compatible environment for that fallback. Pause with Ctrl+C and repeat to resume. To download ahead of time, run `grad models pull qwen/qwen3.5-0.8b`. Use `--max-download-gb 2` to limit uncached model files to 2 GB. Runtime dependencies are separate. Use `grad models remove MODEL` or `grad models prune` to preview cleanup, then repeat with `--yes` to apply.
+
+On Linux x86-64 and arm64, Grad selects CUDA for a visible NVIDIA GPU or Vulkan for an AMD render device. Install a compatible driver first. The first NVIDIA download includes about 850 MB of runtime files. Use `--device cpu` to skip GPU acceleration, or `GRAD_LLAMA_SERVER` to supply your own build. Set `CUDA_VISIBLE_DEVICES` before starting a model to restrict NVIDIA cards. Vulkan uses `GGML_VK_VISIBLE_DEVICES`. Grad skips automatic Vulkan selection when a HIP or ROCm visibility mask is set because the device numbers can differ.
+
+Grad reuses a warm model. For a new load it checks free GPU memory and prefers the smallest set of visible cards that fits the estimated weights, context and overhead. If the estimate exceeds available VRAM, the runtime can offload part of the model to CPU. Run `grad ps` to see the selected devices. Device numbers are relative to the visibility mask used at launch.
 
 `cached_locally` indicates that the pinned files are present at the expected sizes. Pull and inference verify changed files before use. Concurrent pulls and inference for the same model wait for the active operation. Set `GRAD_MODEL_LOCK_TIMEOUT_SECONDS` to bound the wait, or use `0` to fail immediately if busy.
 
@@ -335,6 +339,8 @@ On a Linux or macOS training machine, sign in and start a worker.
 grad login --device
 grad worker start --name lab-gpu --detach
 ```
+
+A private worker can start compiling GPU kernels during the first model download while it holds the compute lock. Set `GRAD_KERNEL_PREWARM=0` to disable this. If a temporary connection failure interrupts a checkpoint upload, the worker keeps one packed checkpoint for the current attempt. A newer successful save replaces it. Otherwise the worker retries it once after the final model uploads. If the worker exits first, recovery starts from the last checkpoint the server confirmed.
 
 Grad keeps the worker’s Python environment in its data directory. To use a larger disk, set `UV_CACHE_DIR=/mnt/fast/uv` and `GRAD_WORKER_ENV_DIR=/mnt/fast/grad-workers` before starting the worker. Separate directories on the same filesystem let uv link packages while keeping the worker usable after `uv cache clean`.
 
