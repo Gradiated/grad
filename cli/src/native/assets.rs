@@ -175,6 +175,9 @@ pub(super) fn worker_env(spec: &Spec) -> CliResult<BTreeMap<String, String>> {
             name.as_str(),
             "CUDA_VISIBLE_DEVICES"
                 | "CUDA_DEVICE_ORDER"
+                | "CUDA_CACHE_PATH"
+                | "CUDA_CACHE_MAXSIZE"
+                | "CUDA_CACHE_DISABLE"
                 | "LD_LIBRARY_PATH"
                 | "GGML_VK_VISIBLE_DEVICES"
                 | "VK_DRIVER_FILES"
@@ -194,8 +197,50 @@ pub(super) fn worker_env(spec: &Spec) -> CliResult<BTreeMap<String, String>> {
             vars.insert(name, value);
         }
     }
+    if spec.managed
+        && spec.execution == Execution::LlamaCpp
+        && engine_key(&spec.binary).is_some_and(|key| key.starts_with("cuda-"))
+    {
+        inference_cache(&mut vars, &root()?);
+    }
     Ok(vars)
 }
+
+// Training can evict the entire inference JIT cache on the same host.
+// Respect an explicit cache policy and tolerate read-only installations.
+fn inference_cache(vars: &mut BTreeMap<String, String>, root: &Path) {
+    if vars.contains_key("CUDA_CACHE_PATH")
+        || vars.get("CUDA_CACHE_DISABLE").is_some_and(|v| v == "1")
+    {
+        return;
+    }
+    let dir = root.join("cuda-cache");
+    let Some(path) = dir.to_str() else { return };
+    if fs::create_dir_all(&dir).is_ok() {
+        vars.insert("CUDA_CACHE_PATH".into(), path.into());
+    }
+}
+
+#[test]
+fn inference_cache_is_optional_and_respects_cuda_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut vars = BTreeMap::new();
+    inference_cache(&mut vars, dir.path());
+    let path = PathBuf::from(&vars["CUDA_CACHE_PATH"]);
+    assert!(path.is_dir());
+    inference_cache(&mut vars, &dir.path().join("other"));
+    assert_eq!(Path::new(&vars["CUDA_CACHE_PATH"]), path);
+    vars.clear();
+    vars.insert("CUDA_CACHE_DISABLE".into(), "1".into());
+    inference_cache(&mut vars, dir.path());
+    assert!(!vars.contains_key("CUDA_CACHE_PATH"));
+    vars.clear();
+    let file = dir.path().join("file");
+    fs::write(&file, "").unwrap();
+    inference_cache(&mut vars, &file);
+    assert!(vars.is_empty());
+}
+
 pub fn cleanup(model: Option<&str>, yes: bool) -> CliResult<Vec<PathBuf>> {
     let mut removed = mlx::cleanup(model, yes)?;
     if !weights()?.is_dir() {
