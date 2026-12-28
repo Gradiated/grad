@@ -452,9 +452,10 @@ async fn salvage(
     };
     if !sent.is_empty() {
         let history = committed_history(client, job, batch.offset).await?;
-        // An open run could still append a different machine's selection.
-        // On a closed run only an empty terminal confirmation is possible.
-        // Check the retained overlap, then require the exact final cursor.
+        // Never skip unverifiable rows while appending. Closed runs can only
+        // confirm the final cursor and retry transfers. Historical imports
+        // bind the run ID to the model SHA-256 and never import checkpoints.
+        // Direct training allocates a fresh ID for each execution.
         if !closed && history.len() < sent.len() {
             return Err(CliError::usage(format!(
                 "Workspace history no longer covers the unconfirmed metrics for {}. Recovery is still pending.",
@@ -486,18 +487,23 @@ async fn salvage(
             });
         match result {
             Ok(offset) => batch.offset = offset,
-            Err(mut error) => {
+            Err(error) => {
                 // Preserve previous ACKs on either a conflict or a failed POST.
                 if !closed && batch.offset > job.report.offset {
                     let confirmed = (batch.offset - job.report.offset) as usize;
                     job.recovery = Some(Recovery::Reconciling(selection[confirmed..].to_vec()));
                     job.report.offset = batch.offset;
                     if let Err(save) = job.save(dir) {
-                        error.hint.get_or_insert_default().push_str(&format!(
-                            " Could not save sync progress in {}. {}",
-                            dir.display(),
-                            save.message
-                        ));
+                        return Err(CliError::general(
+                            "delivery_save",
+                            format!(
+                                "Could not save sync progress in {}. {} Sync also failed. {}",
+                                dir.display(),
+                                save.message,
+                                error.message
+                            ),
+                        )
+                        .hint("Check disk space and write access, then retry grad runs sync."));
                     }
                 }
                 return Err(error);
@@ -606,7 +612,7 @@ fn reconcile_rows(
     // the old byte position nor the number of ACKs identifies its rows.
     if history.len() < cursor as usize {
         return Err(CliError::usage("Workspace metric history is incomplete. Grad cannot tell which rows in the restored log were already synced.")
-            .hint("Restore the original metrics.jsonl and run grad runs sync without --discard-unsynced-metrics. If the log is permanently damaged, move it to a private backup and repeat the discard command to keep only workspace metrics."));
+            .hint("If you have the complete original metrics.jsonl, restore it and run grad runs sync without --discard-unsynced-metrics. If the log is permanently damaged, move metrics.jsonl to a private backup and repeat the discard command. This skips ALL remaining local metrics, including readable rows."));
     }
     let mut committed = std::collections::HashMap::new();
     for (index, point) in history.into_iter().enumerate() {

@@ -91,7 +91,7 @@ jobs:
           files: server/ui/coverage/lcov.info
 
       - name: Build the server with the dashboard
-        run: cargo build --locked --bin grad-server --bin grad-test-stack
+        run: cargo build --locked -p grad-server -p grad-test-stack --bin grad-server --bin grad-test-stack
 
       - name: Check the dataset schemas against OpenAPI
         run: cargo run --locked -p grad-server --example record-schema -- --check
@@ -149,7 +149,7 @@ jobs:
           name: server-bins
 
       - name: Build Grad for live trainer tests
-        run: cargo build --locked --bin grad-server --bin grad-test-stack
+        run: cargo build --locked -p grad-server -p grad-test-stack --bin grad-server --bin grad-test-stack
 
       - name: Install pinned CPU torch stack
         run: |
@@ -261,7 +261,7 @@ jobs:
 
       # The live suites start grad-test-stack (its own Postgres container).
       - name: Build Grad for live tests
-        run: cargo build --locked --bin grad-server --bin grad-test-stack
+        run: cargo build --locked -p grad-server -p grad-test-stack --bin grad-server --bin grad-test-stack
 
       # The live stacks run the reference worker on `python3`; it validates bundles
       # with jsonschema (hash-pinned from server/trainer/requirements-cpu.lock).

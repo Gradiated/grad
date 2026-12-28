@@ -1,6 +1,6 @@
 """Real CPU SFT -> workspace -> second CLI. Use a disposable empty Postgres database.
 
-Set GRAD_TEST_DATABASE_URL and build grad-cli + grad-server. Use --tiny for local test weights.
+Set GRAD_TEST_DATABASE_URL and build grad-cli + grad-server. Use --tiny for local test weights. The --tiny --drop scenario also needs psql.
 Run python3 tests/native/device_runs.py [--drop | --cancel | --registered | --historical] [--cache target/inference-assets].
 """
 
@@ -140,6 +140,9 @@ def exercise(home, args):
                 bundle = original / "artifact.grad.tar.gz"
                 held = bundle.rename(home / "model-backup")
                 bundle.write_bytes(b"unrelated")
+                # A second import with different weights cannot target this
+                # run, even if its owner, source directory and metrics match.
+                assert cli(*command)["run_id"] != run_id
                 cli(*sync, expect_error="run_unavailable")
                 cli("runs", "get", run_id, user="observer", expect_error="not_found")
                 held.rename(bundle)
@@ -721,6 +724,17 @@ def exercise(home, args):
                 state.write_text(json.dumps(terminal))
                 cli("runs", "sync", terminal_id, expect_error="workspace metric count changed")
                 assert not cli("runs", "checkpoints", terminal_id, user="observer")["data"]
+                # Expire the events. The workspace still has the last point
+                # and the immutable terminal cursor. Reject a different tail.
+                expired = subprocess.run(
+                    ["psql", "-X", "-d", env["DATABASE_URL"], "-v", "ON_ERROR_STOP=1", "-v", f"run={terminal_id}"],
+                    input="DELETE FROM grad_job_events WHERE job_id=:'run' AND type='metric';", text=True)
+                assert expired.returncode == 0
+                assert not cli("runs", "metrics", terminal_id, user="observer")["data"]
+                terminal["recovery"]["reconciling"] = list(map(metric, rows))
+                terminal["recovery"]["reconciling"][-1]["loss"] = 42.0
+                state.write_text(json.dumps(terminal))
+                cli("runs", "sync", terminal_id, expect_error="Workspace metrics conflict")
                 terminal["recovery"]["reconciling"] = list(map(metric, rows))
                 state.write_text(json.dumps(terminal))
                 assert cli("runs", "sync", terminal_id)["delivered"] == 1
