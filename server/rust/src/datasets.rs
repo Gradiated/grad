@@ -420,7 +420,6 @@ pub(super) async fn import(
 ) -> Result<(StatusCode, HeaderMap, Json<Value>)> {
     let ws = user.require("datasets:write")?;
     check_slug(&name)?;
-    validate_import_metadata(&body.metadata)?;
     let connector = body.connector.as_deref().unwrap_or("auto");
     let key = idempotency(&headers)?;
     if !matches!(
@@ -482,17 +481,20 @@ pub(super) async fn import(
         payload["dataset_metadata"] = Value::Object(body.metadata);
         payload["dataset_metadata"].sort_all_objects();
     }
+    if let (Some(_), Some(key)) = (&upload, key) {
+        if let Some(job) = state.store.replay_upload_import(ws, key, &payload).await? {
+            return Ok((
+                StatusCode::ACCEPTED,
+                crate::common::replay_headers(true),
+                Json(job),
+            ));
+        }
+    }
+    if let Some(metadata) = payload["dataset_metadata"].as_object() {
+        validate_import_metadata(metadata)?;
+    }
     let mut inline = None;
     if let Some(upload) = upload {
-        if let Some(key) = key {
-            if let Some(job) = state.store.replay_upload_import(ws, key, &payload).await? {
-                return Ok((
-                    StatusCode::ACCEPTED,
-                    crate::common::replay_headers(true),
-                    Json(job),
-                ));
-            }
-        }
         // Only workerless local stores need an inline fallback.
         if matches!(state.store.objects()?, grad_store::Objects::Local(_))
             && !state

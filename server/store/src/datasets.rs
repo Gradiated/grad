@@ -12,6 +12,7 @@ use serde_json::{json, Value};
 pub(crate) enum WriteOutcome {
     Created,
     Duplicate,
+    PendingDuplicate(i32),
     Replay,
 }
 
@@ -178,11 +179,12 @@ impl Store {
         let row=tx.query_opt("SELECT version,ready_version,metadata ? 'view' FROM grad_datasets WHERE workspace_id=$1 AND id=$2 FOR UPDATE",
             &[&workspace,&id]).await?.ok_or(StoreError::NotFound)?;
         let current: i32 = row.try_get(0)?;
+        let ready: i32 = row.try_get(1)?;
         let mut data = records.to_vec();
         let fingerprint = hash(serde_json::to_vec(&data).map_err(|_| StoreError::InvalidRecord)?);
         let previous = tx
             .query(
-                "SELECT push_sha256,idempotency_key,request_hash FROM grad_dataset_parts WHERE dataset_id=$1
+                "SELECT push_sha256,idempotency_key,request_hash,version FROM grad_dataset_parts WHERE dataset_id=$1
             AND (idempotency_key=$2 OR push_sha256=$3)",
                 &[&id, &idempotency_key, &fingerprint],
             )
@@ -190,7 +192,6 @@ impl Store {
         let mut outcome = WriteOutcome::Duplicate;
         if previous.is_empty() {
             outcome = WriteOutcome::Created;
-            let ready = row.try_get::<_, i32>(1)?;
             // Each accepted write can pin its own version. Bound the outstanding
             // queue rather than silently skipping versions promised to callers.
             if current.saturating_sub(ready) >= 32 && push {
@@ -299,6 +300,12 @@ impl Store {
                 });
             }
             outcome = WriteOutcome::Replay;
+        } else {
+            // With no key match, the unique push digest identifies the part.
+            let version: i32 = previous[0].try_get("version")?;
+            if version > ready {
+                outcome = WriteOutcome::PendingDuplicate(version);
+            }
         }
         let result = tx
             .query_one(&format!("{DATASET} AND id=$1"), &[&id])

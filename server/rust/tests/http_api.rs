@@ -167,6 +167,16 @@ async fn exercise(url: String) {
     let alias = submit("demo", "alias", &source).send().await.unwrap();
     assert!(!alias.headers().contains_key("idempotent-replayed"));
     assert_eq!(alias.json::<Value>().await.unwrap()["id"], import["id"]);
+    let mut invalid = source.clone();
+    invalid["metadata"]["rubric"] = Value::Null;
+    assert_eq!(
+        data(submit("demo", "retry-42", &invalid), 422).await["code"],
+        "idempotency_key_reused"
+    );
+    assert_eq!(
+        data(submit("demo", "new-key", &invalid), 422).await["code"],
+        "validation_error"
+    );
     let mut changed = source.clone();
     changed["metadata"]["origin"] = json!("changed");
     for key in ["retry-42", "alias"] {

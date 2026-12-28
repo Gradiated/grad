@@ -543,44 +543,60 @@ async fn import_retry_keys_are_shared_with_artifacts_even_after_deduplication() 
 }
 
 #[tokio::test]
-async fn duplicate_inline_rows_do_not_belong_to_an_unrelated_pending_version() {
+async fn duplicate_inline_rows_wait_only_for_the_matching_version() {
     let Some(db) = Database::new().await else {
         return;
     };
     let s = &db.store;
     s.migrate().await.unwrap();
-    let rows = [json!({"prompt":"existing"})];
-    let ds = s
-        .push_records("a", "tiny", &rows, json!({}), None)
-        .await
-        .unwrap();
-    let id = ds["id"].as_str().unwrap();
-    let client = s.client().await.unwrap();
-    client
-        .execute("UPDATE grad_datasets SET version=2 WHERE id=$1", &[&id])
-        .await
-        .unwrap();
-    client
-        .execute(
-            "INSERT INTO grad_dataset_versions(dataset_id,version,created_at) VALUES($1,2,now())",
-            &[&id],
-        )
+    let rows = [
+        json!({"id":"one","prompt":"existing"}),
+        json!({"id":"two","prompt":"pending"}),
+    ];
+    for row in &rows {
+        s.push_records("a", "tiny", std::slice::from_ref(row), json!({}), None)
+            .await
+            .unwrap();
+    }
+    // Version 1 is readable, version 2 is awaiting publication, and a
+    // different push takes the head while the inline import is in flight.
+    s.client().await.unwrap().batch_execute(
+        "UPDATE grad_dataset_versions SET state='pending',ready_at=NULL,record_count=NULL WHERE version=2;
+         UPDATE grad_datasets SET ready_version=1,record_count=1 WHERE name='tiny';"
+    ).await.unwrap();
+    s.push_records("a", "tiny", &[json!({"prompt":"later"})], json!({}), None)
         .await
         .unwrap();
     let payload = json!({"dataset":"tiny","source":{"kind":"upload","sha256":"a".repeat(64)},"dataset_metadata":{"origin":"local"}});
     let (job, _) = s
-        .import_dataset("a", payload.clone(), Some("retry"), Some(&rows))
+        .import_dataset("a", payload, Some("retry"), Some(&rows[..1]))
         .await
         .unwrap();
     assert_eq!(job["status"], "completed");
     assert!(job["dataset_version"].is_null());
+    let pending = json!({"dataset":"tiny","source":{"kind":"upload","sha256":"b".repeat(64)},"dataset_metadata":{"origin":"second"}});
+    let (job, _) = s
+        .import_dataset("a", pending.clone(), Some("second"), Some(&rows[1..]))
+        .await
+        .unwrap();
+    assert_eq!(job["status"], "running");
     assert_eq!(
         s.dataset("a", "tiny").await.unwrap().unwrap()["metadata"]["origin"],
         "local"
     );
-    let pending = client.query_one("SELECT import_metadata IS NULL FROM grad_dataset_versions WHERE dataset_id=$1 AND version=2",&[&id]).await.unwrap();
-    assert!(pending.get::<_, bool>(0));
-    drop(client);
+    assert_eq!(fold_as_worker(s, &rows, 2).await["status"], "completed");
+    let (done, replayed) = s
+        .import_dataset("a", pending, Some("second"), Some(&rows[1..]))
+        .await
+        .unwrap();
+    assert!(replayed);
+    assert_eq!(done["id"], job["id"]);
+    assert_eq!(done["status"], "completed");
+    assert_eq!(done["dataset_version"], 2);
+    assert_eq!(
+        s.dataset("a", "tiny").await.unwrap().unwrap()["metadata"]["origin"],
+        "second"
+    );
     db.cleanup().await;
 }
 
@@ -1154,6 +1170,8 @@ async fn overlapping_imports(reset: bool) {
     let first = json!({"dataset":"overlap","dataset_id":ds["id"],
         "dataset_metadata":{"first":true,"rubric":file_rubric},
         "connector":"auto","source":{"kind":"upload","sha256":"a".repeat(64)}});
+    let pushed = [json!({"prompt":"pending"})];
+    let upload = json!({"dataset":"overlap","source":{"kind":"upload","sha256":"b".repeat(64)}});
     for n in 1..=2 {
         let payload = json!({"dataset":"overlap","dataset_id":ds["id"],"connector":"auto",
             "source":{"kind":"hf","repo":"example/data","benchmark":"gsm8k"},
@@ -1178,15 +1196,35 @@ async fn overlapping_imports(reset: bool) {
         s.import_part(id, &part).await.unwrap();
         req["status"] = json!("completed");
         s.import_complete(id, &req).await.unwrap();
+        if reset && n == 1 {
+            // An inline import can be waiting on a push that has no job_id.
+            s.push_batch(
+                "a",
+                "overlap",
+                &pushed,
+                json!({}),
+                (Some("push"), Some("digest")),
+            )
+            .await
+            .unwrap();
+            let (waiting, _) = s
+                .import_dataset("a", upload.clone(), None, Some(&pushed))
+                .await
+                .unwrap();
+            assert_eq!(waiting["status"], "running");
+            ids.push(waiting["id"].as_str().unwrap().to_owned());
+        }
     }
     if reset {
         assert_eq!(
             fold_as_worker(s, &rows[1..], 1).await["status"],
             "completed"
         );
-        let failed = s.import_record("a", &ids[0], false).await.unwrap().unwrap();
-        assert_eq!(failed["status"], "failed");
-        assert!(failed["dataset_version"].is_null());
+        for id in &ids[..2] {
+            let failed = s.import_record("a", id, false).await.unwrap().unwrap();
+            assert_eq!(failed["status"], "failed");
+            assert!(failed["dataset_version"].is_null());
+        }
         let metadata = &s.dataset("a", "overlap").await.unwrap().unwrap()["metadata"];
         assert!(metadata.get("first").is_none());
         assert_eq!(metadata["second"], true);
@@ -1194,6 +1232,17 @@ async fn overlapping_imports(reset: bool) {
             s.queue_import("a", &first, None).await.unwrap()["id"],
             ids[0]
         );
+        let (retry, _) = s
+            .import_dataset("a", upload, None, Some(&pushed))
+            .await
+            .unwrap();
+        assert_ne!(retry["id"], ids[1]);
+        assert_eq!(retry["dataset_version"], 4);
+        assert!(s
+            .replay_push("a", "overlap", "push", "digest")
+            .await
+            .unwrap()
+            .is_some());
         db.cleanup().await;
         return;
     }

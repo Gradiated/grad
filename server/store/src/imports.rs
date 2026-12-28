@@ -214,13 +214,16 @@ impl Store {
         payload["dataset_id"] = json!(ds);
         let (id, outcome) = self.insert_import(&tx, ws, &payload, key).await?;
         let finished = if let (WriteOutcome::Created, Some(rows)) = (outcome, rows) {
+            // The import job already owns the retry key.
             let (dataset, append) = self
-                .append_batch(&tx, ws, &ds, rows, (Some(&id), None), false)
+                .append_batch(&tx, ws, &ds, rows, (None, None), false)
                 .await?;
-            // A digest match creates no version and owns no pending fold.
-            let version = (append == WriteOutcome::Created)
-                .then(|| integer(&dataset, "version"))
-                .transpose()?;
+            // Wait for the matching rows, even if a newer push owns the head.
+            let version = match append {
+                WriteOutcome::Created => Some(integer(&dataset, "version")?),
+                WriteOutcome::PendingDuplicate(version) => Some(version),
+                WriteOutcome::Duplicate | WriteOutcome::Replay => None,
+            };
             let pending = version.filter(|_| dataset["version"] != dataset["ready_version"]);
             save_import_metadata(&tx, &ds, &payload, pending).await?;
             let scores: std::collections::BTreeSet<_> = rows

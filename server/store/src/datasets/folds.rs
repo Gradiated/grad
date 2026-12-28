@@ -359,12 +359,22 @@ pub(super) async fn supersede_covered(tx: &Transaction<'_>, dataset: &str) -> Re
              ready_at=CASE WHEN v.version=d.ready_version THEN coalesce(v.ready_at,now()) ELSE v.ready_at END
            FROM grad_datasets d WHERE d.id=$1 AND v.dataset_id=$1 AND v.state='pending'
              AND v.version<=greatest(d.ready_version,(SELECT coalesce(max(version),0) FROM grad_dataset_versions
-               WHERE dataset_id=$1 AND state='ready')) RETURNING v.version,v.state)
+               WHERE dataset_id=$1 AND state='ready')) RETURNING v.version,v.state,d.ready_version),
+         released AS (
+           -- A reset dropped these rows. Allow a fresh import, preserving
+           -- older keyed pushes whose only retry evidence is the digest.
+           UPDATE grad_dataset_parts p SET push_sha256=NULL FROM changed c
+           WHERE c.state='superseded' AND p.dataset_id=$1 AND p.version=c.version
+             AND p.push_sha256 IS NOT NULL AND (p.idempotency_key IS NULL OR p.request_hash IS NOT NULL)
+             AND EXISTS (SELECT FROM grad_dataset_parts r WHERE r.dataset_id=$1 AND r.resets
+                         AND r.version>p.version AND r.version<=c.ready_version))
          UPDATE grad_jobs j SET status='failed',updated_at=now(),
             last_error='Import version superseded before publication. Check the latest dataset version.'
-         FROM changed c JOIN grad_dataset_parts p ON p.dataset_id=$1 AND p.version=c.version
-         WHERE c.state='superseded' AND j.id=p.job_id AND j.kind='import' AND j.status='completed'
-           AND j.payload->>'dataset_id'=$1 AND j.payload->>'dataset_version'=c.version::text",
+         -- Inline imports may share a push's version without owning a part.
+         WHERE EXISTS (SELECT FROM changed WHERE state='superseded')
+           AND j.workspace_id=(SELECT workspace_id FROM grad_datasets WHERE id=$1)
+           AND j.kind='import' AND j.status='completed' AND j.payload->>'dataset_id'=$1
+           AND j.payload->>'dataset_version' IN (SELECT version::text FROM changed WHERE state='superseded')",
         &[&dataset],
     ).await?;
     Ok(())
