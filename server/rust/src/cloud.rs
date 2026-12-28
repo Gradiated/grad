@@ -447,3 +447,28 @@ mod tests {
             .contains(&"sources:read".to_string()));
     }
 }
+
+impl Cloud {
+    pub(crate) async fn apply_retention(
+        &self,
+        store: &Store,
+        workspace: String,
+    ) -> std::result::Result<(), grad_store::StoreError> {
+        let row = self
+            .db
+            .auth_query_opt(
+                format!(
+                    "SELECT {}.grad_retention_days_v1($1::text::uuid)",
+                    self.schema
+                ),
+                [workspace.clone()],
+            )
+            .await?;
+        if let Some(row) = row {
+            if let Some(days) = row.try_get::<_, Option<i16>>(0)? {
+                store.expire_content(&workspace, days.into()).await?;
+            }
+        }
+        Ok(())
+    }
+}

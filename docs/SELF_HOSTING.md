@@ -557,6 +557,15 @@ Any job active at snapshot time resumes automatically from its latest checkpoint
 
 ## Retention
 
+Managed Cloud checks the workspace retention period through the product auth
+reader. A missing policy or failed lookup never enables expiration. A configured
+period (7–365 days) applies to inactive datasets after their latest update or
+job completion, per-example evaluation outputs after completion and expiring
+intermediate checkpoints. Released models and best and final checkpoints are
+excluded. Deleting a dataset detaches finished jobs and preserves run history.
+Cleanup of unreferenced objects is asynchronous. Versioned storage can retain
+noncurrent versions independently. Self-hosted servers do not poll Cloud.
+
 - **Run checkpoints:** active runs retain their last 3 checkpoints plus their best by eval score. Kept checkpoints expire after `checkpoint_ttl_days` (default 30), while every completed run's best and final checkpoints are retained permanently.
 - **Trainer checkpoints:** expire according to `ttl_s` / `checkpoint_ttl_s` (`PATCH /v1/checkpoints/{id}` updates TTL or makes them permanent).
 - **Released artifacts:** immutable and never expire (promoting a checkpoint copies it under `artifacts/`).

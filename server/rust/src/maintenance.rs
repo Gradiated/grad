@@ -68,3 +68,27 @@ async fn collect_objects(store: Store, period: Duration, health: Arc<Health>) {
         sleep(period).await;
     }
 }
+
+pub(crate) fn retention(store: Store, cloud: Arc<crate::cloud::Cloud>) -> AbortOnDropHandle<()> {
+    AbortOnDropHandle::new(tokio::spawn(async move {
+        let mut after = String::new();
+        loop {
+            match store.next_retention_workspace(&after).await {
+                Ok(Some(ws)) => {
+                    after.clone_from(&ws);
+                    if let Err(e) = cloud.apply_retention(&store, ws).await {
+                        eprintln!("Workspace retention failed: {e}");
+                    }
+                    sleep(Duration::from_millis(250)).await;
+                }
+                result => {
+                    if let Err(e) = result {
+                        eprintln!("Workspace retention scan failed: {e}");
+                    }
+                    after.clear();
+                    sleep(Duration::from_secs(60)).await;
+                }
+            }
+        }
+    }))
+}

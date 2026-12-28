@@ -3,6 +3,7 @@ SELECT EXISTS (SELECT FROM grad_artifacts WHERE storage_key=$1 AND expired_at IS
     OR EXISTS (SELECT FROM grad_artifacts WHERE kind='release' AND expired_at IS NULL
         AND split_part($1,'/',1)='artifacts' AND sha256=split_part($1,'/',3)
         AND starts_with(storage_key, 'ws/' || split_part($1,'/',2) || '/jobs/'))
+    OR EXISTS (SELECT FROM grad_datasets WHERE split_part($1,'/',3)='datasets' AND id=split_part($1,'/',4))
     OR EXISTS (SELECT FROM grad_dataset_parts WHERE key=$1)
     OR EXISTS (SELECT FROM grad_dataset_fold_files WHERE key=$1)
     OR EXISTS (SELECT FROM grad_trainer_ops WHERE request_key=$1 OR result_key=$1)

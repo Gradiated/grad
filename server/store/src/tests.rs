@@ -5355,3 +5355,76 @@ async fn registered_worker_assignments_are_fenced() {
         .is_none());
     db.cleanup().await;
 }
+
+#[tokio::test]
+async fn workspace_retention_protects_active_runs_and_preserves_history() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    s.create_dataset("a", "train", &json!({})).await.unwrap();
+    s.create_dataset("b", "train", &json!({})).await.unwrap();
+    s.append_records("a", "train", &[json!({"id":"one","prompt":"abc"})], None)
+        .await
+        .unwrap();
+    let ds = s
+        .dataset_records("a", "train", None)
+        .await
+        .unwrap()
+        .unwrap();
+    let run = s
+        .create_run("a", &ds, &plan("one"), None, None)
+        .await
+        .unwrap();
+    let id = run["id"].as_str().unwrap();
+    assert_eq!(
+        s.next_retention_workspace("").await.unwrap().as_deref(),
+        Some("a")
+    );
+    let c = s.db().await.unwrap();
+    c.execute(
+        "UPDATE grad_datasets SET updated_at=now()-interval '10 days'",
+        &[],
+    )
+    .await
+    .unwrap();
+    let key: String = c
+        .query_one(
+            "SELECT key FROM grad_dataset_parts WHERE dataset_id=$1",
+            &[&ds.id],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert!(s.objects().unwrap().head(&key).await.is_ok());
+    assert!(s.expire_content("a", 6).await.is_err());
+    s.expire_content("a", 7).await.unwrap();
+    assert!(s.dataset("a", "train").await.unwrap().is_some());
+    c.execute(
+        "UPDATE grad_jobs SET status='failed',finished_at=now() WHERE id=$1",
+        &[&id],
+    )
+    .await
+    .unwrap();
+    s.expire_content("a", 7).await.unwrap();
+    assert!(s.dataset("a", "train").await.unwrap().is_some());
+    c.execute(
+        "UPDATE grad_jobs SET finished_at=now()-interval '8 days' WHERE id=$1",
+        &[&id],
+    )
+    .await
+    .unwrap();
+    s.expire_content("a", 7).await.unwrap();
+    assert!(s.dataset("a", "train").await.unwrap().is_none());
+    assert!(s.dataset("b", "train").await.unwrap().is_some());
+    assert_eq!(s.run("a", id).await.unwrap().unwrap()["dataset_id"], ds.id);
+    assert!(s.resume_training("a", id, None).await.is_err());
+    s.sweep_objects(&mut Sweep::default()).await.unwrap();
+    assert!(matches!(
+        s.objects().unwrap().head(&key).await,
+        Err(StoreError::NotFound)
+    ));
+    drop(c);
+    db.cleanup().await;
+}

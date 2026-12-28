@@ -268,6 +268,7 @@ impl Store {
                 }
                 tx.control("RELEASE SAVEPOINT enqueue_append").await?;
             }
+            crate::maintenance::protect_blob(tx, &key).await?;
             self.objects()?.put(&key, bytes).await?;
         } else if let Some(hit) = previous.iter().find(|r| {
             idempotency_key.is_some()
@@ -616,16 +617,9 @@ impl Store {
             return Ok(false);
         };
         let id: &str = row.try_get(0)?;
-        if tx.query_opt("SELECT id FROM grad_jobs WHERE kind IN ('dataset','import') AND status IN ('queued','running') AND payload->>'dataset_id'=$1 LIMIT 1",&[&id]).await?.is_some(){return Err(StoreError::Conflict);}
-        tx.execute("DELETE FROM grad_datasets WHERE id=$1", &[&id])
-            .await
-            .map_err(|e| {
-                if e.code().is_some_and(|s| s.code() == "23503") {
-                    StoreError::Conflict
-                } else {
-                    e.into()
-                }
-            })?;
+        if !Self::remove_dataset(&tx, ws, id, None).await? {
+            return Err(StoreError::Conflict);
+        }
         tx.commit().await?;
         Ok(true)
     }

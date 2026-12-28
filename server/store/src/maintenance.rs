@@ -78,6 +78,11 @@ fn owned_key(key: &str) -> bool {
         {
             sha
         }
+        ["ws", ws, "datasets", dataset, file] | ["ws", ws, "datasets", dataset, "plans", file]
+            if !ws.is_empty() && !dataset.is_empty() =>
+        {
+            file.strip_suffix(".parquet").unwrap_or("")
+        }
         _ => return false,
     };
     digest.len() == 64 && digest.bytes().all(|c| c.is_ascii_hexdigit())
@@ -95,6 +100,31 @@ pub(crate) async fn protect_blob(tx: &Transaction<'_>, key: &str) -> Result<(), 
 impl Store {
     pub async fn sweep_objects(&self, sweep: &mut Sweep) -> Result<(), StoreError> {
         let objects = self.objects()?;
+        let pending = self
+            .db()
+            .await?
+            .query(
+                "SELECT key FROM grad_content_cleanup ORDER BY queued_at LIMIT 64",
+                &[],
+            )
+            .await?;
+        for row in pending {
+            let key: &str = row.get(0);
+            let local_part = matches!(objects, crate::Objects::Local(_))
+                && key.split_once('/').is_some_and(|(ws, file)| {
+                    let digest =
+                        |s: &str| s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit());
+                    digest(ws) && file.strip_suffix(".parquet").is_some_and(digest)
+                });
+            if !owned_key(key) && !local_part {
+                self.db()
+                    .await?
+                    .execute("DELETE FROM grad_content_cleanup WHERE key=$1", &[&key])
+                    .await?;
+                continue;
+            }
+            self.collect_blob(key, None).await?;
+        }
         // A tombstone preserves trainer state history. Removing the bytes is
         // retryable independently of the metadata change.
         let expired = self
@@ -177,6 +207,8 @@ impl Store {
                 Err(e) => return Err(e),
             }
         }
+        tx.execute("DELETE FROM grad_content_cleanup WHERE key=$1", &[&key])
+            .await?;
         tx.commit().await?;
         Ok(())
     }
