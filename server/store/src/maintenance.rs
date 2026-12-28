@@ -244,10 +244,13 @@ impl Store {
             }
             match objects.delete(key).await {
                 Ok(()) => (),
-                Err(StoreError::NotFound) if matches!(objects, Objects::S3(_)) => (),
-                // An absent local file may be on an unmounted volume, even if a
-                // writer has recreated the directory. Never acknowledge its queue entry.
-                Err(StoreError::NotFound) if before.is_some() => return Ok(()),
+                // The orphan scan revisits primary keys after a remount. Legacy
+                // parts have no such scan, so an absent file must stay queued.
+                Err(StoreError::NotFound) => match objects {
+                    Objects::S3(_) => (),
+                    Objects::Local(root) if owned_key(key) && root.is_dir() => (),
+                    Objects::Local(_) => return Err(StoreError::Storage),
+                },
                 Err(e) => return Err(e),
             }
         }

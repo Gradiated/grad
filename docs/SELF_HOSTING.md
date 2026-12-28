@@ -569,10 +569,13 @@ Cleanup of unreferenced objects is asynchronous. Versioned storage can retain
 noncurrent versions independently. Self-hosted servers do not poll Cloud.
 
 After switching to S3, keep the original `GRAD_STORAGE_DIR` mounted and writable
-until legacy local dataset parts are gone. Cleanup retries missing local files
-and permission errors every five minutes, even if another job recreated the
-directory. Other objects can still be cleaned up. A file removed outside Grad
-can leave a retry pending indefinitely. Check the original mount. To match
+until legacy local dataset parts are gone. Cleanup retries inaccessible storage
+and missing legacy parts every five minutes. A legacy part removed outside
+Grad can leave a retry pending indefinitely because the orphan scan does not
+cover that layout. For current local storage, a missing file under an accessible
+root counts as deleted. If the mount was replaced by an empty directory, the
+orphan scan can recover unreferenced files after remounting once they reach
+the orphan age. Check the original mount when investigating retries. To match
 the hash in the log to a row in `grad_content_cleanup`, compare it with
 `encode(sha256(convert_to(key, 'UTF8')), 'hex')` in PostgreSQL.
 

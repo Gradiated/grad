@@ -3957,6 +3957,21 @@ async fn collection_reclaims_expired_and_orphaned_objects_but_preserves_shared_b
         .await
         .unwrap();
 
+    // A replacement directory can hide a primary object. Once the original
+    // volume returns the orphan scan must still recover it without the queue.
+    std::fs::create_dir(&offline).unwrap();
+    s.clone()
+        .with_blob_dir(&offline)
+        .sweep_objects(&mut Sweep::default())
+        .await
+        .unwrap();
+    assert!(client
+        .query("SELECT FROM grad_content_cleanup", &[])
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(objects.head(&expired).await.unwrap(), 1);
+
     s.sweep_objects(&mut Sweep::default()).await.unwrap();
     for key in [&expired, &staged, &orphan, &unlisted, &wrong_workspace] {
         assert!(
@@ -5966,6 +5981,33 @@ async fn retention_removes_legacy_parts_from_the_original_blob_directory() {
     assert_eq!(s.objects().unwrap().head(&key).await.unwrap(), 9);
     drop(c);
     drop(s);
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn local_cleanup_recovers_after_a_delete_loses_its_commit() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    let c = s.client().await.unwrap();
+    let key = format!("uploads/a/{}", blobs::hash("already deleted"));
+    let objects = s.objects().unwrap();
+    objects.put(&key, vec![1]).await.unwrap();
+    c.execute("INSERT INTO grad_content_cleanup(key) VALUES ($1)", &[&key])
+        .await
+        .unwrap();
+
+    // The unlink succeeded, but the queue entry survived the transaction.
+    objects.delete(&key).await.unwrap();
+    s.sweep_objects(&mut Sweep::default()).await.unwrap();
+    assert!(c
+        .query("SELECT FROM grad_content_cleanup", &[])
+        .await
+        .unwrap()
+        .is_empty());
+    drop(c);
     db.cleanup().await;
 }
 
