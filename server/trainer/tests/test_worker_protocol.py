@@ -1254,6 +1254,32 @@ sys.exit(worker.serve_forever())
         self.assertIs(complete.get("unstarted"), True)
         validate.assert_not_called()
 
+    def test_shutdown_at_import_setup_boundary(self) -> None:
+        for started in (False, True):
+            with self.subTest(started=started):
+                job = {"id": "imp_1", "attempt": 1, "kind": "import", "artifact_import": {"name": "flowers"}}
+                srv = self.server(jobs=[job])
+                worker = self.worker(srv)
+                handler = worker._run_artifact_import
+
+                def enter(*args):
+                    if not started:
+                        worker.request_shutdown()
+                    return handler(*args)
+
+                def validating(*args, **kwargs):
+                    worker.request_shutdown()
+                    raise worker_module.LeaseLost()
+
+                with (
+                    mock.patch.object(worker, "_run_artifact_import", side_effect=enter),
+                    mock.patch.object(worker_module.artifact_import, "run", side_effect=validating) as validate,
+                ):
+                    worker.run_once()
+                complete, = srv.bodies("complete")
+                self.assertEqual(validate.call_count, int(started))
+                self.assertEqual(complete.get("unstarted", False), not started)
+
     def test_shutdown_during_trainer_claim_returns_before_load(self) -> None:
         srv = self.server(jobs=[{"id": "session", "attempt": 1, "kind": "trainer"}])
         worker = self.worker(srv)

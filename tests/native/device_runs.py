@@ -451,7 +451,16 @@ def exercise(home, args):
                 queue.mkdir()
                 current = queue / "state.json"
                 current.write_text(json.dumps(finished))
-                metrics.write_bytes(rows[0])
+                # An older receipt has no final step. Replay intact rows without
+                # consuming the partial row or reporting a premature completion.
+                metrics.write_bytes(b"".join(rows[:2]) + rows[2][:5])
+                cli("runs", "list", expect_warning=f"grad runs sync {metrics_id} to verify the final step")
+                progress = cli("runs", "get", metrics_id, user="observer")
+                assert progress["current_step"] == 2 and progress["status"] == "running"
+                pending = json.loads(current.read_text())
+                assert pending["report"]["status"] == "completed" and pending["report"]["offset"] == 2
+                assert pending["position"] == sum(map(len, rows[:2]))
+                metrics.write_bytes(b"".join(rows[:2]))
                 cli("runs", "sync", metrics_id, expect_error="metrics.jsonl")
                 assert json.loads(current.read_text())["final_step"] == final_step
                 assert actual_step == final_step

@@ -218,6 +218,12 @@ impl Delivery {
         Ok(())
     }
 
+    fn needs_final_step(&self) -> bool {
+        self.report.status == Status::Completed
+            && self.validation.is_none()
+            && self.final_step.is_none()
+    }
+
     async fn flush(&mut self, client: &Client, dir: &Path, transfers: bool) -> CliResult<bool> {
         if !owner(client).is_some_and(|o| self.owner.matches(&o)) {
             return Err(CliError::usage(
@@ -235,23 +241,37 @@ impl Delivery {
             self.verify_snapshot()?;
         }
         let path = self.directory.join("metrics.jsonl");
+        // An older receipt can advance the workspace cursor, but only
+        // explicit sync can verify its final step from the model archive.
+        // Keep the terminal status on disk as we save each acknowledged batch.
+        let progress_only = !transfers && self.needs_final_step();
+        if progress_only && !path.symlink_metadata().is_ok_and(|meta| meta.is_file()) {
+            return Err(self.unavailable());
+        }
+        let status = if progress_only {
+            &Status::Running
+        } else {
+            &self.report.status
+        };
         loop {
-            let (metrics, position) = read_metrics(&path, self.position, &self.report.status)
-                .map_err(|e| {
-                    CliError::general(
-                        "run_unavailable",
-                        format!(
-                            "Cannot read {} for {}. {e}",
-                            path.display(),
-                            self.report.run_id
-                        ),
-                    )
-                    .hint("Restore the original metrics.jsonl and retry grad runs sync.")
-                })?;
+            let (metrics, position) = read_metrics(&path, self.position, status).map_err(|e| {
+                CliError::general(
+                    "run_unavailable",
+                    format!(
+                        "Cannot read {} for {}. {e}",
+                        path.display(),
+                        self.report.run_id
+                    ),
+                )
+                .hint("Restore the original metrics.jsonl and retry grad runs sync.")
+            })?;
             let count = metrics.len();
+            if progress_only && count == 0 {
+                return Ok(false);
+            }
             let mut batch = self.report.clone();
             batch.metrics = metrics;
-            if count == 128 {
+            if progress_only || count == 128 {
                 batch.status = Status::Running
             }
             let ack = match client.runs().report_device(&batch).await {
@@ -284,7 +304,7 @@ impl Delivery {
                 self.save(dir)?;
             }
             if count < 128 {
-                if self.report.status != Status::Running {
+                if batch.status != Status::Running {
                     if !transfers && (self.bundle_sha.is_some() || !checkpoints::is_empty(dir)) {
                         return Err(CliError::usage(
                             "Use grad runs sync to finish pending uploads.",

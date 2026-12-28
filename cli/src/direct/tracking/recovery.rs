@@ -97,7 +97,7 @@ pub(super) async fn resume(
         ));
     }
     let completed = job.report.status == Status::Completed && job.validation.is_none();
-    let needs_step = completed && job.final_step.is_none();
+    let needs_step = job.needs_final_step();
     // Only explicit recovery may scan an archive. Current trainers save
     // the actual step separately so background replay needs only metrics.
     if needs_step && !transfers {
@@ -105,6 +105,7 @@ pub(super) async fn resume(
             "Run grad runs sync {} to verify the final step from the local model bundle.",
             job.report.run_id
         ));
+        job.flush(client, dir, false).await?;
         return Ok(None);
     }
     let bundle = job.directory.join("artifact.grad.tar.gz");
