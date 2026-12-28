@@ -411,7 +411,10 @@ if weights.name=='slow.gguf' or weights.with_suffix('.pause').exists():
   if time.monotonic()>deadline: sys.exit(1)
   time.sleep(0.02)
 revision=weights.read_text() if weights.name=='revision.gguf' else None
-if revision=='unloadable': sys.exit(1)
+if revision=='unloadable':
+ import signal,resource
+ resource.setrlimit(resource.RLIMIT_CORE,(0,0))
+ os.kill(os.getpid(),signal.SIGBUS)
 if weights.with_suffix('.fail').exists():
  with weights.with_suffix('.fail').open('a') as f: f.write('x')
  sys.exit(1)
@@ -1330,6 +1333,13 @@ async fn dead_worker_uses_new_weights_only_on_explicit_load() {
     assert!(run(&["ps"])["data"][0]["pid"].is_null());
     let refused = run(&["serve", id, "--detach", "--offline", "--port", &port]);
     assert_eq!(refused["ok"], false, "{refused}");
+    assert!(
+        refused["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("checksums"),
+        "{refused}"
+    );
     assert_eq!(
         run(&["ps"])["data"][0]["endpoint"],
         format!("http://127.0.0.1:{port}/v1")

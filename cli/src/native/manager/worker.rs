@@ -306,8 +306,14 @@ impl Worker {
         let deadline = Instant::now() + Duration::from_secs(180);
         loop {
             if let Some(exit) = child.try_wait()? {
+                use std::os::unix::process::ExitStatusExt;
+                let hint = if exit.signal() == Some(libc::SIGBUS) {
+                    "A model or runtime file may be incomplete. Verify file sizes and checksums, then re-download any damaged files."
+                } else {
+                    "Check the weights, available memory and runtime compatibility."
+                };
                 return Err(err(format!(
-                    "Model worker exited during startup ({exit}). Check the weights, available memory and runtime compatibility."
+                    "Model worker exited during startup ({exit}). {hint}"
                 )));
             }
             if client.ready().await {
