@@ -454,6 +454,16 @@ impl Delivery {
         Ok((metrics, position))
     }
 
+    fn report_error(&self, error: grad_sdk::Error) -> CliError {
+        if error.status() == 409 {
+            return CliError::from(error).hint(format!(
+                "Delivery for {} is still pending. Check grad runs get {} and the original workspace. If another machine started this import, finish syncing there.",
+                self.report.run_id, self.report.run_id
+            ));
+        }
+        error.into()
+    }
+
     async fn report_metrics(
         &mut self,
         client: &Client,
@@ -468,7 +478,12 @@ impl Delivery {
                 Err(_) if self.report.status == Status::Running => {
                     let mut probe = self.report.clone();
                     probe.metrics.clear();
-                    return Ok(client.runs().report_device(&probe).await?.cancel_requested);
+                    return Ok(client
+                        .runs()
+                        .report_device(&probe)
+                        .await
+                        .map_err(|e| self.report_error(e))?
+                        .cancel_requested);
                 }
                 result => result?,
             };
@@ -493,7 +508,7 @@ impl Delivery {
                         batch.project.as_deref().unwrap_or("(default)")
                     )));
                 }
-                result => result?,
+                result => result.map_err(|e| self.report_error(e))?,
             };
             let delta = ack.offset - self.report.offset;
             // A fresh historical import can start behind an already

@@ -4886,6 +4886,60 @@ async fn device_retention_follows_the_latest_verified_step_and_preserves_user_pi
 }
 
 #[tokio::test]
+async fn device_retry_accepts_a_pre_upgrade_observation() {
+    use crate::device::DeviceReport;
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    let config: Value = serde_json::from_str(
+        r#"{"name":"flowers","recipe_kind":"sft","model":"tiny","warmup":0.09090909090909091}"#,
+    )
+    .unwrap();
+    let id = "run_012345678901234567890123";
+    let metrics = [json!({"step":1,"loss":0.09090909090909091,"tokens":100})];
+    let report = || DeviceReport {
+        id,
+        identity: "owner",
+        config: &config,
+        digest: "abc",
+        project: None,
+        steps: 2,
+        offset: 0,
+        metrics: &metrics,
+        status: "running",
+    };
+    s.report_device("a", report()).await.unwrap();
+    // Values persisted by 0.12.0 after parsing the original JSON.
+    s.client().await.unwrap().execute(
+        "UPDATE grad_runs SET resolved_config=jsonb_set(resolved_config,'{warmup}','0.09090909090909093') WHERE id=$1",
+        &[&id],
+    ).await.unwrap();
+    s.client().await.unwrap().execute(
+        "UPDATE grad_job_events SET payload=jsonb_set(payload,'{loss}','0.09090909090909093') WHERE job_id=$1 AND type='metric'",
+        &[&id],
+    ).await.unwrap();
+    let retry = [
+        metrics[0].clone(),
+        json!({"step":2,"loss":0.05,"tokens":200}),
+    ];
+    let ack = s
+        .report_device(
+            "a",
+            DeviceReport {
+                metrics: &retry,
+                status: "completed",
+                ..report()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(ack["offset"], 2);
+    db.cleanup().await;
+}
+
+#[tokio::test]
 async fn device_reports_are_isolated_monotone_and_never_runnable() {
     use crate::device::DeviceReport;
     let Some(db) = Database::new().await else {

@@ -129,18 +129,31 @@ impl Store {
         // and this write. Check overlapping observations under the job lock
         // before accepting any new suffix or closing the run.
         if offset < cursor && !metrics.is_empty() {
-            let overlap = metrics.len().min((cursor - offset) as usize);
-            let conflict = tx
-                .query_opt(
-                    "SELECT 1 FROM jsonb_array_elements($2::jsonb) WITH ORDINALITY AS m(point, n)
+            let overlap = (cursor - offset).min(metrics.len() as i64);
+            let rows = tx
+                .query(
+                    "SELECT n - 1, e.payload FROM generate_series(1::bigint, $2) AS n
                  JOIN grad_job_events e ON e.job_id=$1 AND e.attempt=1 AND e.type='metric'
-                    AND e.key=($3::bigint + m.n)::text
-                 WHERE e.payload - 'timestamp' - 'cost_usd' <> m.point LIMIT 1",
-                    &[&id, &json!(&metrics[..overlap]), &offset],
+                    AND e.key=($3::bigint + n)::text",
+                    &[&id, &overlap, &offset],
                 )
                 .await?;
-            if conflict.is_some() {
-                return Err(StoreError::Conflict);
+            for row in rows {
+                let saved: Value = row.get(1);
+                let incoming = &metrics[row.get::<_, i64>(0) as usize];
+                if saved["step"] != incoming["step"]
+                    || saved["tokens"] != incoming["tokens"]
+                    || ["loss", "lr", "eval_loss", "tokens_per_sec"]
+                        .iter()
+                        .any(|key| {
+                            !grad_core::same_metric_value(
+                                saved[key].as_f64(),
+                                incoming[key].as_f64(),
+                            )
+                        })
+                {
+                    return Err(StoreError::Conflict);
+                }
             }
         }
         // A lost response can leave the journal behind the server. Apply

@@ -16,6 +16,7 @@ bytes = "1"
 deadpool-postgres = { version = "0.14.2", features = ["with-serde_json-1"] }
 flate2 = "1"
 futures-util = "0.3"
+grad-core = { path = "../../core" }
 hex = "0.4"
 http = "1"
 md-5 = "0.10"
@@ -26,7 +27,7 @@ redis = { version = "1.8", default-features = false, features = ["tokio-rustls-c
 reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls", "stream"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["float_roundtrip"] }
+serde_json = "1"
 sha2 = "0.10"
 tar = "0.4"
 tempfile = "3"

@@ -7,7 +7,7 @@ mod distill;
 mod media;
 mod observation;
 pub use media::{record_has_images, ImageEstimate};
-pub use observation::device_config;
+pub use observation::{device_config, same_metric_value};
 mod records;
 mod render;
 mod request;

@@ -410,11 +410,22 @@ async fn salvage(
     if !closed {
         let mut pending = recovered_metrics(job, boundary)?;
         batch.status = Status::Running;
-        batch.offset = client.runs().report_device(&batch).await?.offset;
+        batch.offset = client
+            .runs()
+            .report_device(&batch)
+            .await
+            .map_err(|e| job.report_error(e))?
+            .offset;
         if job.recovery.is_none() {
             if batch.offset > 0 && !pending.is_empty() {
                 let history = committed_history(client, job, batch.offset).await?;
-                reconcile_rows(history, batch.offset, job.report.offset, &mut pending)?;
+                reconcile_rows(
+                    history,
+                    batch.offset,
+                    job.report.offset,
+                    &mut pending,
+                    &job.directory,
+                )?;
             }
             // Freeze the selection before any append. Re-reading a changed
             // log on retry could silently drop rows or create a false rewind.
@@ -437,16 +448,17 @@ async fn salvage(
             .checked_add(selection.len() as i64)
             .ok_or_else(|| CliError::usage("Invalid metric recovery offset."))?;
     }
-    let accepted = (batch.offset - job.report.offset) as usize;
+    let accepted =
+        usize::try_from(batch.offset - job.report.offset).map_err(|_| cursor_changed(job))?;
     let Some((sent, remaining)) = selection.split_at_checked(accepted) else {
-        return Err(recovery_conflict(job));
+        return Err(cursor_changed(job));
     };
     if !sent.is_empty() {
         // The same historical import on a second machine has the same ID
         // but a different local lock. A count alone cannot identify its rows.
         let history = committed_history(client, job, batch.offset).await?;
         let overlap = sent.len().min(history.len());
-        if !sent.ends_with(&history[history.len() - overlap..]) {
+        if !matches_tail(sent, &history[history.len() - overlap..]) {
             return Err(recovery_conflict(job));
         }
     }
@@ -456,11 +468,15 @@ async fn salvage(
         if rows.len() == 0 {
             batch.status = job.report.status.clone();
         }
-        let ack = client.runs().report_device(&batch).await?;
+        let ack = client
+            .runs()
+            .report_device(&batch)
+            .await
+            .map_err(|e| job.report_error(e))?;
         if (!closed || job.recovery.is_some())
             && ack.offset != batch.offset + batch.metrics.len() as i64
         {
-            return Err(recovery_conflict(job));
+            return Err(cursor_changed(job));
         }
         batch.offset = ack.offset;
         if rows.len() == 0 {
@@ -483,9 +499,35 @@ fn device_metric(p: grad_sdk::MetricPoint) -> DeviceMetric {
     }
 }
 
+fn same_point(a: &DeviceMetric, b: &DeviceMetric) -> bool {
+    use grad_core::same_metric_value;
+    a.step == b.step
+        && a.tokens == b.tokens
+        && same_metric_value(Some(a.loss), Some(b.loss))
+        && same_metric_value(a.lr, b.lr)
+        && same_metric_value(a.eval_loss, b.eval_loss)
+        && same_metric_value(a.tokens_per_sec, b.tokens_per_sec)
+}
+
+fn matches_tail(points: &[DeviceMetric], tail: &[DeviceMetric]) -> bool {
+    points.len() >= tail.len()
+        && points
+            .iter()
+            .rev()
+            .zip(tail.iter().rev())
+            .all(|(a, b)| same_point(a, b))
+}
+
+fn cursor_changed(job: &Delivery) -> CliError {
+    CliError::usage(format!(
+        "The workspace metric count changed for {}. Local recovery is still pending. Check the workspace and retry grad runs sync {}.",
+        job.report.run_id, job.report.run_id
+    ))
+}
+
 fn recovery_conflict(job: &Delivery) -> CliError {
     CliError::usage(format!(
-        "Workspace metrics conflict with the saved recovery for {}. Finish syncing on the machine that uploaded those metrics. This local recovery is still pending.",
+        "Workspace metrics conflict with the saved recovery for {}. Local recovery is still pending. Check the original log. If another machine started this import, finish syncing there.",
         job.report.run_id
     ))
 }
@@ -509,7 +551,7 @@ async fn committed_history(
         }
     }
     if history.len() > cursor as usize {
-        return Err(recovery_conflict(job));
+        return Err(cursor_changed(job));
     }
     if history.len() < cursor as usize {
         // Retention can prune events, but the run keeps its latest point.
@@ -519,14 +561,35 @@ async fn committed_history(
             .await?
             .latest_metric
             .map(device_metric)
-            .ok_or_else(|| recovery_conflict(job))?;
+            .ok_or_else(|| CliError::usage("The workspace has no latest metric to verify against. Keep the local log and retry grad runs sync when workspace history is available."))?;
         if history.is_empty() {
             history.push(latest);
-        } else if history.last() != Some(&latest) {
-            return Err(recovery_conflict(job));
+        } else if !history
+            .last()
+            .is_some_and(|point| same_point(point, &latest))
+        {
+            return Err(cursor_changed(job));
         }
     }
     Ok(history)
+}
+
+// A salvage scan omits corrupt rows. Before using step numbers as an
+// independent count, confirm the original prefix has no such omissions.
+fn intact_prefix(directory: &Path, prefix: &[DeviceMetric]) -> bool {
+    let path = directory.join("metrics.jsonl");
+    let mut position = 0;
+    for chunk in prefix.chunks(METRIC_BATCH_SIZE) {
+        let Ok((rows, next)) = read_metrics(&path, position, &Status::Failed, MetricMode::Normal)
+        else {
+            return false;
+        };
+        if rows.len() < chunk.len() || !rows.iter().zip(chunk).all(|(a, b)| same_point(a, b)) {
+            return false;
+        }
+        position = next;
+    }
+    true
 }
 
 fn reconcile_rows(
@@ -534,17 +597,25 @@ fn reconcile_rows(
     cursor: i64,
     acknowledged: i64,
     pending: &mut Vec<DeviceMetric>,
+    directory: &Path,
 ) -> CliResult {
     let count = cursor as usize;
     if history.len() < count {
-        // A restored log can shift inside the pruned prefix. Repeated steps
-        // can still match its end, so a lost ACK makes the count ambiguous.
-        if acknowledged != cursor
-            || !pending
-                .get(..count)
-                .is_some_and(|prefix| prefix.ends_with(&history))
-        {
-            return Err(CliError::usage("Workspace metric history is incomplete. Restore the original metrics.jsonl and run grad runs sync without --discard-unsynced-metrics."));
+        // A torn tail can follow an intact batch whose ACK was lost.
+        // Require independent step numbering before trusting its row count.
+        // A gap or a repeated optimizer step makes that inference unsafe.
+        let verified = pending.get(..count).is_some_and(|prefix| {
+            matches_tail(prefix, &history)
+                && (acknowledged == cursor
+                    || prefix
+                        .iter()
+                        .enumerate()
+                        .all(|(i, point)| point.step == i as i64 + 1)
+                        && intact_prefix(directory, prefix))
+        });
+        if !verified {
+            return Err(CliError::usage("Workspace metric history is incomplete. Restore the original metrics.jsonl and run grad runs sync without --discard-unsynced-metrics.")
+                .hint("If the log is permanently damaged, move metrics.jsonl to a private backup and repeat the discard command to finish with only the metrics already in the workspace."));
         }
         pending.drain(..count);
         return Ok(());
@@ -563,7 +634,7 @@ fn reconcile_rows(
         let matched = committed
             .get_mut(&(local.step, local.tokens))
             .and_then(|matches| {
-                let i = matches.iter().position(|(_, p)| p == local)?;
+                let i = matches.iter().position(|(_, p)| same_point(p, local))?;
                 Some(matches.remove(i).0)
             });
         let Some(index) = matched else {
@@ -840,23 +911,56 @@ fn interrupted_outcome(directory: &Path, has_receipt: bool) -> io::Result<Status
 }
 
 #[test]
+fn a_torn_tail_can_follow_a_pruned_batch_with_a_lost_ack() {
+    let point = |step| DeviceMetric {
+        step,
+        tokens: step * 32,
+        loss: 0.09090909090909091,
+        ..Default::default()
+    };
+    let mut pending = (1..=257).map(point).collect::<Vec<_>>();
+    let mut latest = point(256);
+    latest.loss = 0.09090909090909093;
+    let run = tempfile::tempdir().unwrap();
+    let path = run.path().join("metrics.jsonl");
+    let mut log = pending
+        .iter()
+        .map(|p| serde_json::to_string(p).unwrap())
+        .collect::<Vec<_>>()
+        .join("\n");
+    log.push_str("\n{");
+    fs::write(&path, format!("bad\n{log}")).unwrap();
+    assert!(reconcile_rows(vec![latest.clone()], 256, 128, &mut pending, run.path()).is_err());
+    fs::write(&path, log).unwrap();
+    reconcile_rows(vec![latest], 256, 128, &mut pending, run.path()).unwrap();
+    assert_eq!(pending, [point(257)]);
+    let mut different = point(256);
+    different.tokens += 1;
+    assert!(!same_point(&different, &point(256)));
+    different = point(256);
+    different.lr = Some(0.);
+    assert!(!same_point(&different, &point(256)));
+}
+
+#[test]
 fn a_repeated_step_cannot_prove_a_lost_ack_after_retention() {
     let point = |step| DeviceMetric {
         step,
         ..Default::default()
     };
+    let run = tempfile::tempdir().unwrap();
     let shifted = vec![point(2), point(2), point(3)];
     let mut pending = shifted.clone();
-    assert!(reconcile_rows(vec![point(2)], 2, 0, &mut pending).is_err());
+    assert!(reconcile_rows(vec![point(2)], 2, 0, &mut pending, run.path()).is_err());
     assert_eq!(pending, shifted);
 
     // With full history the first 2 is already committed and the second is new.
-    reconcile_rows(vec![point(1), point(2)], 2, 0, &mut pending).unwrap();
+    reconcile_rows(vec![point(1), point(2)], 2, 0, &mut pending, run.path()).unwrap();
     assert_eq!(pending, [point(2), point(3)]);
 
     // A confirmed cursor and matching retained suffix still allow recovery.
     let mut pending = vec![point(1), point(2), point(2), point(3)];
-    reconcile_rows(vec![point(2)], 2, 2, &mut pending).unwrap();
+    reconcile_rows(vec![point(2)], 2, 2, &mut pending, run.path()).unwrap();
     assert_eq!(pending, [point(2), point(3)]);
 }
 
