@@ -20,6 +20,8 @@ from inference import MODEL, ROOT, seed
 
 
 def exercise(home, args):
+    import fcntl
+
     key = secrets.token_hex(32)
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
@@ -125,8 +127,6 @@ def exercise(home, args):
             start_args = ("worker", "start", "--name", name, "--detach", "--device", "cpu")
             # A local inference session may occupy the GPU at startup. The
             # worker must still acknowledge readiness without a remote claim.
-            import fcntl
-
             def wait_for_exit(worker_lock):
                 with worker_lock.open("ab") as lease:
                     for _ in range(150):
@@ -287,6 +287,15 @@ def exercise(home, args):
             # An older CLI parked missing snapshots under this name.
             saved["report"]["dataset_sha256"] = ""
             journal.write_text(json.dumps(saved))
+            # A surviving trainer can still rotate checkpoints after the
+            # launcher dies. Sync must skip the run before reading archives.
+            with (original / ".run.lock").open("ab") as active:
+                fcntl.flock(active, fcntl.LOCK_EX)
+                rotating = journal.parent / ("999999-" + "0" * 64 + ".recovery")
+                rotating.write_bytes(b"unfinished")
+                assert cli("runs", "sync")["delivered"] == 0
+                assert json.loads(journal.read_text()) == saved
+                rotating.unlink()
             # A current journal can also predate the first metric report.
             # Neither automatic nor explicit replay may adopt the wrong data.
             fingerprint = original / "records.sha256"

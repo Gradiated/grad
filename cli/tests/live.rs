@@ -1519,8 +1519,9 @@ if request['action'] == 'local_worker':
     assert os.environ["HF_HUB_DISABLE_IMPLICIT_TOKEN"] == "1"
     assert os.environ["HF_HOME"] == "/lab/hf"
     assert os.environ["HF_HUB_CACHE"] == "/lab/models"
-    assert os.environ["GRAD_MODELS_MIRROR"] in ("/lab/mirror", "s3://fixture/models")
-    assert os.environ["GRAD_MIRROR_CACHE_ONLY"] == "1"
+    mirror = os.environ["GRAD_MODELS_MIRROR"]
+    assert mirror in ("/lab/mirror", "s3://fixture/models", "s3://fixture/opt-in")
+    assert os.environ["GRAD_MIRROR_CACHE_ONLY"] == ("0" if mirror == "s3://fixture/opt-in" else "1")
     assert "AWS_SECRET_ACCESS_KEY" not in os.environ
     assert os.environ["http_proxy"] == "http://proxy.invalid"
     assert not any(key.startswith('UV_') for key in os.environ)
@@ -1579,6 +1580,7 @@ print('{}')
                 ("HF_HOME", "/lab/hf"),
                 ("HF_HUB_CACHE", "/lab/models"),
                 ("GRAD_MODELS_MIRROR", "/lab/mirror"),
+                ("GRAD_MIRROR_CACHE_ONLY", ""),
                 ("AWS_SECRET_ACCESS_KEY", "fixture"),
                 ("http_proxy", "http://proxy.invalid"),
                 ("no_proxy", "127.0.0.1,localhost"),
@@ -1880,6 +1882,16 @@ else:
             retry.status.success(),
             "{}",
             String::from_utf8_lossy(&retry.stderr)
+        );
+        let opt_in = managed
+            .env("GRAD_MODELS_MIRROR", "s3://fixture/opt-in")
+            .env("GRAD_MIRROR_CACHE_ONLY", "0")
+            .output()
+            .unwrap();
+        assert!(
+            opt_in.status.success(),
+            "{}",
+            String::from_utf8_lossy(&opt_in.stderr)
         );
     }
     let worker = run(&other, &start);

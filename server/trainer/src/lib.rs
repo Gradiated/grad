@@ -107,9 +107,10 @@ fn launcher(program: impl AsRef<std::ffi::OsStr>, runtime: Runtime) -> Command {
             cmd.env(k, v);
         }
     }
-    // A private worker inherits local model files, never AWS credentials.
-    // Use completed mirror copies and fall back to the Hub on cache misses.
-    cmd.env("GRAD_MIRROR_CACHE_ONLY", "1");
+    // Private workers default to completed mirror copies. An explicit 0
+    // permits S3 via the host's credential chain, without forwarding AWS keys.
+    let download = std::env::var("GRAD_MIRROR_CACHE_ONLY").as_deref() == Ok("0");
+    cmd.env("GRAD_MIRROR_CACHE_ONLY", if download { "0" } else { "1" });
     let endpoint = std::env::var("HF_ENDPOINT").ok();
     let policy = std::env::var("HF_HUB_DISABLE_IMPLICIT_TOKEN").ok();
     if let Some(url) = &endpoint {

@@ -67,61 +67,10 @@ pub(super) async fn resume(
         return Ok(None);
     }
     let parked = source == &old;
-    let missing_snapshot = job.report.dataset_sha256.is_empty();
-    if missing_snapshot {
-        // Either journal can predate the first metric report. Only explicit
-        // sync may read large archives to recover the original fingerprint.
-        if !transfers && (parked || checkpoints::remaining(dir) != Some(0)) {
+    if job.report.status == Status::Running || parked || job.report.dataset_sha256.is_empty() {
+        if !recover(ctx, &mut job, dir, parked, transfers)? {
             return Ok(None);
         }
-        let records = job.directory.join("records.sha256");
-        let receipt = dir.join("bundle.sha256");
-        let bundle = job.directory.join("artifact.grad.tar.gz");
-        let has_receipt = receipt.try_exists()?;
-        if parked && has_receipt {
-            if !bundle.try_exists()? {
-                return Ok(None);
-            }
-            if !records.try_exists()? {
-                let mut error = job.unavailable();
-                error
-                    .message
-                    .push_str(". The dataset fingerprint (records.sha256) is missing.");
-                return Err(error);
-            }
-            if !bundle.symlink_metadata()?.is_file()
-                || grad_sdk::sha256_file(&bundle)? != fs::read_to_string(receipt)?
-            {
-                return Err(job.unavailable());
-            }
-        } else if parked && !records.try_exists()? {
-            return Ok(None);
-        }
-        let expects_model =
-            job.owner.models && job.report.config.adapter.merge_on_export != Some(true);
-        if parked && !has_receipt && expects_model && bundle.try_exists()? {
-            ctx.out.warn(format!(
-                "Skipped {}. Restore its missing model digest (bundle.sha256) in {} and retry grad runs sync.",
-                job.report.run_id, dir.display()
-            ));
-            return Ok(None);
-        }
-        if let Some(digest) = checkpoints::snapshot(dir)? {
-            job.report.dataset_sha256 = digest;
-            job.verify_snapshot()?;
-        } else if parked && !has_receipt {
-            ctx.out.warn(format!(
-                "Skipped {}. No saved model digest or checkpoint can verify this run. Its pending files remain in {}.",
-                job.report.run_id, dir.display()
-            ));
-            return Ok(None);
-        }
-    }
-    let interrupted = job.report.status == Status::Running;
-    if interrupted && !recover(&mut job, dir)? {
-        return Ok(None);
-    }
-    if interrupted || parked || missing_snapshot {
         job.save(dir)?;
     }
     // A previous sync may have stopped between saving and removing the
@@ -145,13 +94,15 @@ fn available(result: Result<(), fs::TryLockError>) -> io::Result<bool> {
     }
 }
 
-// Absence of a bundle means failure only in a verified, idle run directory.
-fn recover(job: &mut Delivery, dir: &Path) -> CliResult<bool> {
-    if job.unstarted(dir)? {
-        // A crash before the trainer created its snapshot. Leave the
-        // receipt dormant in case the volume is simply disconnected.
-        return Ok(false);
-    }
+// Keep the trainer idle throughout local validation, but release the
+// shared lock before any network transfers.
+fn recover(
+    ctx: &Ctx,
+    job: &mut Delivery,
+    dir: &Path,
+    parked: bool,
+    transfers: bool,
+) -> CliResult<bool> {
     let guard = match File::open(job.directory.join(".run.lock")) {
         Ok(file) => Some(file),
         // Older runs predate the lock. New trainers create it before the snapshot.
@@ -162,6 +113,62 @@ fn recover(job: &mut Delivery, dir: &Path) -> CliResult<bool> {
         if !available(lock.try_lock_shared())? {
             return Ok(false);
         }
+    }
+    if job.report.dataset_sha256.is_empty() {
+        // Either journal can predate the first metric report. Only explicit
+        // sync may read large archives to recover the original fingerprint.
+        if !transfers && (parked || checkpoints::remaining(dir) != Some(0)) {
+            return Ok(false);
+        }
+        let records = job.directory.join("records.sha256");
+        let receipt = dir.join("bundle.sha256");
+        let bundle = job.directory.join("artifact.grad.tar.gz");
+        let has_receipt = receipt.try_exists()?;
+        if parked && has_receipt {
+            if !bundle.try_exists()? {
+                return Ok(false);
+            }
+            if !records.try_exists()? {
+                let mut error = job.unavailable();
+                error
+                    .message
+                    .push_str(". The dataset fingerprint (records.sha256) is missing.");
+                return Err(error);
+            }
+            if !bundle.symlink_metadata()?.is_file()
+                || grad_sdk::sha256_file(&bundle)? != fs::read_to_string(receipt)?
+            {
+                return Err(job.unavailable());
+            }
+        } else if parked && !records.try_exists()? {
+            return Ok(false);
+        }
+        let expects_model =
+            job.owner.models && job.report.config.adapter.merge_on_export != Some(true);
+        if parked && !has_receipt && expects_model && bundle.try_exists()? {
+            ctx.out.warn(format!(
+                "Skipped {}. Restore its missing model digest (bundle.sha256) in {} and retry grad runs sync.",
+                job.report.run_id, dir.display()
+            ));
+            return Ok(false);
+        }
+        if let Some(digest) = checkpoints::snapshot(dir)? {
+            job.report.dataset_sha256 = digest;
+            job.verify_snapshot()?;
+        } else if parked && !has_receipt {
+            ctx.out.warn(format!(
+                "Skipped {}. No saved model digest or checkpoint can verify this run. Its pending files remain in {}.",
+                job.report.run_id, dir.display()
+            ));
+            return Ok(false);
+        }
+    }
+    if job.report.status != Status::Running {
+        return Ok(true);
+    }
+    // A crash before any snapshot can look like a disconnected volume.
+    if job.unstarted(dir)? {
+        return Ok(false);
     }
     let bundle = job.directory.join("artifact.grad.tar.gz");
     let complete = match bundle.symlink_metadata() {
