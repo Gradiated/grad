@@ -110,6 +110,15 @@ pub(super) fn worker(
             HARDWARE.tuned_cpu,
             spec.execution,
             HARDWARE.logical_cpus,
+            // The runtime projection excludes host-side snapshots. Avoid an
+            // unbounded reservation for an unknown recurrent architecture.
+            if assets::gpu::accelerated(spec)
+                && memory::recurrent_state(spec.base.as_ref().unwrap_or(&spec.model)).is_none()
+            {
+                0
+            } else {
+                memory::CHECKPOINTS
+            },
         );
         if matches!(
             spec.execution,
@@ -154,46 +163,20 @@ pub(super) fn worker(
     Ok((cmd, client))
 }
 
-// Each slot gets the requested context. Only batch on one roomy CUDA device.
-// Budget a whole model per slot on both sides, even though weights are shared,
-// so a larger batch never drives placement onto another card or the CPU.
-pub(super) fn slots(devices: &str, free: u64, host: u64, required: u64) -> u32 {
-    let capacity = host.min(free);
-    if capacity > 0
-        && devices.starts_with("CUDA")
-        && !devices.contains(',')
-        && memory::fits(required.saturating_mul(4), capacity)
-    {
-        4
-    } else {
-        1
-    }
-}
-
-#[test]
-fn batching_does_not_expand_the_device_set_or_exhaust_host_memory() {
-    assert_eq!(slots("CUDA2", 100, 100, 20), 4);
-    assert_eq!(slots("CUDA0", 70, 100, 20), 1);
-    assert_eq!(slots("CUDA0", 100, 70, 20), 1);
-    assert_eq!(slots("CUDA0", 100, 0, 20), 1);
-    assert_eq!(slots("CUDA0,CUDA1", 100, 100, 20), 1);
-    assert_eq!(slots("Vulkan0", 100, 100, 20), 1);
-}
-
 fn tune_worker(
     cmd: &mut Command,
     managed: bool,
     tuned_cpu: bool,
     execution: Execution,
     threads: usize,
+    checkpoints: u64,
 ) {
     if !managed {
         return;
     }
     // Recurrent checkpoints can each cost tens of MiB, even with --cache-ram 0.
     // Keep recent turns fast and recompute older branches from the prompt.
-    cmd.arg("--ctx-checkpoints")
-        .arg(memory::CHECKPOINTS.to_string());
+    cmd.arg("--ctx-checkpoints").arg(checkpoints.to_string());
     if execution == Execution::CompactCpu {
         let compact = threads.div_ceil(if tuned_cpu { 4 } else { 2 });
         cmd.arg("--threads").arg(compact.to_string());
@@ -211,7 +194,14 @@ fn tune_worker(
 fn managed_workers_bound_checkpoints_independently_of_cpu_tuning() {
     let args = |managed, tuned| {
         let mut cmd = Command::new("llama-server");
-        tune_worker(&mut cmd, managed, tuned, Execution::LlamaCpp, 16);
+        tune_worker(
+            &mut cmd,
+            managed,
+            tuned,
+            Execution::LlamaCpp,
+            16,
+            memory::CHECKPOINTS,
+        );
         cmd.as_std()
             .get_args()
             .map(|arg| arg.to_owned())

@@ -107,6 +107,13 @@ pub(in crate::native) fn same_devices(
     keys.iter().all(|&key| old.get(key) == new.get(key))
 }
 
+#[cfg(unix)]
+pub(in crate::native) struct Placement {
+    pub devices: String,
+    pub slots: u32,
+    pub host: Option<u64>,
+}
+
 // Query the exact build and masks used for the load. Runtime ordinals are
 // relative to the visible set, which may be reordered or contain MIG slices.
 #[cfg(unix)]
@@ -114,13 +121,15 @@ pub(in crate::native) async fn place(
     cmd: &mut tokio::process::Command,
     spec: &Spec,
     required: u64,
-) -> Option<(String, u64)> {
+    available: u64,
+) -> Option<Placement> {
     if !accelerated(spec) || spec.execution != Execution::LlamaCpp {
         return None;
     }
     let mut probe = probe_command(cmd, &spec.binary);
     let output = probe_output(probe.arg("--list-devices")).await?;
-    let (devices, free) = placement(&output, required)?;
+    let mut cards = placement(&output, required)?;
+    let devices = cards.iter().map(|c| c.0).collect::<Vec<_>>().join(",");
     // Even --device CUDA1 can leave a CUDA context on card zero. Expose
     // just the selected card, translating the caller's mask before launch.
     let mask = probe
@@ -128,12 +137,66 @@ pub(in crate::native) async fn place(
         .get_envs()
         .find(|(k, _)| *k == "CUDA_VISIBLE_DEVICES")
         .and_then(|(_, v)| v?.to_str());
-    if let Some(card) = single_cuda(&devices, mask) {
+    let selected = if let Some(card) = single_cuda(&devices, mask) {
         cmd.env("CUDA_VISIBLE_DEVICES", card);
+        cards[0].0 = "CUDA0";
+        "CUDA0"
     } else {
-        cmd.args(["--device", &devices]);
+        &devices
+    };
+    cmd.args(["--device", selected]);
+
+    // Give each slot the full requested context. Only expand on a single
+    // roomy CUDA device, and only if the runtime confirms the larger cache.
+    let batch = cards.len() == 1
+        && selected.starts_with("CUDA")
+        && spec.adapter.is_none()
+        && spec.context <= 262144
+        && available > 0
+        && memory::fits(required.saturating_mul(4), available.min(cards[0].1));
+    // The fit report excludes the adapter and host-side snapshots.
+    let adapter = match &spec.adapter {
+        Some(path) => path.metadata().ok()?.len(),
+        None => 0,
+    };
+    let state =
+        memory::recurrent_state(spec.base.as_ref().unwrap_or(&spec.model)).unwrap_or_default();
+    for slots in [4, 1] {
+        if slots == 4 && !batch {
+            continue;
+        }
+        let mut fit = probe_command(cmd, &spec.binary.with_file_name("llama-fit-params"));
+        let flags = ["--fit", "off", "--n-gpu-layers", "all"];
+        fit.args(flags)
+            .args(["--device", selected, "--fit-print", "on", "-m"])
+            .arg(&spec.path)
+            .arg("--ctx-size")
+            .arg((spec.context * slots).to_string())
+            .arg("--parallel")
+            .arg(slots.to_string());
+        let Some(report) = probe_output(&mut fit).await else {
+            continue;
+        };
+        let Some(host) = host_projection(&report, &cards, adapter) else {
+            continue;
+        };
+        let host = host.saturating_add(state * memory::CHECKPOINTS * u64::from(slots));
+        if slots == 1 || memory::fits(host, available) {
+            // Pin the verified allocation so auto-fit cannot spill layers to RAM.
+            cmd.args(flags);
+            return Some(Placement {
+                devices,
+                slots,
+                host: Some(host),
+            });
+        }
     }
-    Some((devices, free))
+    // Leave partial offload to the runtime, with the full CPU budget.
+    Some(Placement {
+        devices,
+        slots: 1,
+        host: None,
+    })
 }
 
 #[cfg(unix)]
@@ -163,42 +226,8 @@ async fn probe_output(cmd: &mut tokio::process::Command) -> Option<String> {
         .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-// Only needed when host RAM cannot cover a partial offload. Ask the pinned
-// runtime to size this exact model, then prevent it from quietly moving layers
-// back to the CPU. Adapter allocations are not included in the projection.
-#[cfg(unix)]
-pub(in crate::native) async fn offload_budget(
-    cmd: &mut tokio::process::Command,
-    spec: &Spec,
-    devices: &str,
-) -> Option<u64> {
-    if spec.adapter.is_some() || !devices.starts_with("CUDA") {
-        return None;
-    }
-    // A single card was remapped into a one-device CUDA namespace by place().
-    let selected = if devices.contains(',') {
-        devices
-    } else {
-        "CUDA0"
-    };
-    let mut fit = probe_command(cmd, &spec.binary.with_file_name("llama-fit-params"));
-    let flags = ["--fit", "off", "--n-gpu-layers", "all"];
-    fit.args(flags)
-        .args(["--device", selected, "--fit-print", "on", "-m"])
-        .arg(&spec.path)
-        .arg("--ctx-size")
-        .arg(spec.context.to_string())
-        .args(["--parallel", "1"]);
-    let budget = host_projection(&probe_output(&mut fit).await?, selected)?;
-    cmd.args(flags);
-    if !devices.contains(',') {
-        cmd.args(["--device", selected]);
-    }
-    Some(budget)
-}
-
 // --fit-print reports model, context and compute allocations in whole MiB.
-fn host_projection(report: &str, devices: &str) -> Option<u64> {
+fn host_projection(report: &str, cards: &[(&str, u64)], adapter: u64) -> Option<u64> {
     let mut rows = report.lines().filter(|line| !line.trim().is_empty());
     let mut read = |name: &str| {
         let mut fields = rows.next()?.split_whitespace();
@@ -211,29 +240,41 @@ fn host_projection(report: &str, devices: &str) -> Option<u64> {
         }
         fields.next().is_none().then_some(total)
     };
-    for device in devices.split(',') {
-        if read(device)? == 0 {
+    let bytes = |mib: u64| {
+        mib.checked_add(3)?
+            .checked_mul(1 << 20)?
+            .checked_add(adapter)
+    };
+    for &(device, free) in cards {
+        let total = read(device)?;
+        if total == 0 || !memory::fits(bytes(total)?, free) {
             return None;
         }
     }
-    let host = read("Host")?;
+    let host = bytes(read("Host")?)?;
     if rows.next().is_some() {
         return None;
     }
-    host.checked_add(3)?
-        .checked_mul(1 << 20)?
-        .checked_add(memory::HOST_OVERHEAD)
+    host.checked_add(memory::HOST_OVERHEAD)
 }
 
 #[test]
 fn offload_requires_the_selected_devices_and_room_for_host_buffers() {
     let report = "CUDA0 3800 2000 200 \nHost 700 20 80 \n";
-    let host = host_projection(report, "CUDA0").unwrap();
+    let cards = [("CUDA0", 8 << 30)];
+    let host = host_projection(report, &cards, 0).unwrap();
     assert!(memory::check(host, 1 << 30).is_err());
     assert!(memory::check(host, 2 << 30).is_ok());
-    assert!(host_projection(report, "CUDA0,CUDA1").is_none());
-    assert!(host_projection("CUDA0 0 0 0\nHost 1 1 1", "CUDA0").is_none());
-    assert!(host_projection("CUDA0 1 2 3\nHost 1 2", "CUDA0").is_none());
+    assert!(host_projection(report, &[("CUDA1", 8 << 30)], 0).is_none());
+    assert!(host_projection(report, &[("CUDA0", 6 << 30)], 0).is_none());
+    assert!(host_projection(report, &cards, 2 << 30).is_none());
+    assert!(host_projection("CUDA0 0 0 0\nHost 1 1 1", &cards, 0).is_none());
+    assert!(host_projection("CUDA0 1 2 3\nHost 1 2", &cards, 0).is_none());
+    let vulkan = report.replace("CUDA0", "Vulkan0");
+    assert_eq!(
+        host_projection(&vulkan, &[("Vulkan0", 8 << 30)], 1 << 28),
+        Some(host + (1 << 28))
+    );
 }
 
 fn single_cuda<'a>(devices: &'a str, mask: Option<&'a str>) -> Option<&'a str> {
@@ -251,7 +292,7 @@ fn single_cuda<'a>(devices: &'a str, mask: Option<&'a str>) -> Option<&'a str> {
 
 // Prefer the most free card. Add cards only when needed. Leave partial
 // offload and unknown device formats to the runtime's own fitting logic.
-fn placement(list: &str, required: u64) -> Option<(String, u64)> {
+fn placement(list: &str, required: u64) -> Option<Vec<(&str, u64)>> {
     let mut cards: Vec<_> = list
         .lines()
         .filter_map(|line| {
@@ -276,10 +317,10 @@ fn placement(list: &str, required: u64) -> Option<(String, u64)> {
         if free == 0 {
             continue;
         }
-        ids.push(id);
+        ids.push((id, free));
         available = available.saturating_add(free);
         if memory::fits(required, available) {
-            return Some((ids.join(","), available));
+            return Some(ids);
         }
     }
     None
@@ -306,6 +347,57 @@ fn pinned_linux_runtimes() {
     assert_eq!(select("other", true, true), None);
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn fit_and_launch_share_the_device_and_fall_back_to_one_slot() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join(&RELEASES.engines["cuda-x64"].sha256);
+    fs::create_dir(&bin).unwrap();
+    let script = |name: &str, body: &str| {
+        let path = bin.join(name);
+        fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    };
+    let spec = Spec {
+        binary: script(
+            "llama-server",
+            "echo 'CUDA1: GPU (32000 MiB, 30000 MiB free)'",
+        ),
+        managed: true,
+        execution: Execution::LlamaCpp,
+        path: "model.gguf".into(),
+        model: "qwen/qwen3.8-27b".into(),
+        context: 32768,
+        quant: "q4".into(),
+        base: None,
+        version: None,
+        adapter: None,
+    };
+    script(
+        "llama-fit-params",
+        r#"
+        case "$*" in
+            *"--device CUDA1 "*"--ctx-size 131072 --parallel 4") echo "CUDA1 4000 64000 200" ;;
+            *"--device CUDA1 "*"--ctx-size 32768 --parallel 1") echo "CUDA1 4000 16000 200" ;;
+            *) exit 1 ;;
+        esac
+        echo "Host 200 0 0"
+    "#,
+    );
+    let mut cmd = tokio::process::Command::new(&spec.binary);
+    cmd.env("CUDA_VISIBLE_DEVICES", "GPU-abc");
+    let plan = place(&mut cmd, &spec, 6 << 30, 30 << 30).await.unwrap();
+    assert_eq!(plan.slots, 1);
+    assert_eq!(plan.devices, "CUDA1");
+    assert_eq!(plan.host, Some((203 + 512 + 8 * 144) << 20));
+    assert_eq!(
+        cmd.as_std().get_args().collect::<Vec<_>>(),
+        ["--device", "CUDA1", "--fit", "off", "--n-gpu-layers", "all"]
+    );
+}
+
 #[test]
 fn cuda_placement_respects_the_original_mask() {
     assert_eq!(single_cuda("CUDA1", None), Some("1"));
@@ -324,16 +416,16 @@ fn selects_a_minimal_visible_set_by_free_memory() {
   CUDA2: C (80000 MiB, 50000 MiB free)";
     assert_eq!(
         placement(list, 50000 << 20),
-        Some(("CUDA1".into(), 70000 << 20))
+        Some(vec![("CUDA1", 70000 << 20)])
     );
     assert_eq!(
         placement(list, 85000 << 20),
-        Some(("CUDA1,CUDA2".into(), 120000 << 20))
+        Some(vec![("CUDA1", 70000 << 20), ("CUDA2", 50000 << 20)])
     );
     assert_eq!(placement(list, 125000 << 20), None);
     assert_eq!(
         placement("Vulkan0: AMD (9000 MiB, 6000 MiB free)", 3000 << 20),
-        Some(("Vulkan0".into(), 6000 << 20))
+        Some(vec![("Vulkan0", 6000 << 20)])
     );
     assert_eq!(placement("CPU: skipped\nCUDA0: unknown", 42), None);
 }

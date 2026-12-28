@@ -1842,6 +1842,16 @@ class TrainerWorker:
                 pending[2].path.unlink(missing_ok=True)
                 pending = None
 
+        def pack(source: Path, path: Path, **options: Any) -> BundleInfo:
+            try:
+                return bundle_directory(source, path, **options)
+            except OSError as exc:
+                if exc.errno != errno.ENOSPC or not pending:
+                    raise
+                # A fresh checkpoint or the final model outranks the retained backup.
+                clear_pending()
+                return bundle_directory(source, path, **options)
+
         def on_checkpoint(
             step: int,
             eval_score: float | None,
@@ -1883,7 +1893,7 @@ class TrainerWorker:
             try:
                 inner = dict(metadata.get("manifest") or {})
                 fmt = metadata.get("artifact_format") or inner.get("format")
-                info = checkpoint_dir if isinstance(checkpoint_dir, BundleInfo) else bundle_directory(
+                info = checkpoint_dir if isinstance(checkpoint_dir, BundleInfo) else pack(
                     checkpoint_dir,
                     bundle,
                     manifest={**inner, "kind": "checkpoint", "step": step, "format": fmt},
@@ -2088,8 +2098,8 @@ class TrainerWorker:
             self._phase(state, "uploading")
             bundle = job_dir / "artifact.grad.tar.gz"
 
-            def pack_artifact() -> BundleInfo:
-                return bundle_directory(
+            try:
+                info = pack(
                     artifact_dir,
                     bundle,
                     manifest={
@@ -2099,16 +2109,6 @@ class TrainerWorker:
                     },
                     eval_report=output.eval_report or None,
                 )
-
-            try:
-                try:
-                    info = pack_artifact()
-                except OSError as exc:
-                    if exc.errno != errno.ENOSPC or not pending:
-                        raise
-                    # Give the final model priority over a best-effort backup.
-                    clear_pending()
-                    info = pack_artifact()
             except ValueError as exc:
                 # A bundle that breaks its format spec won't pass on a retry either.
                 return self._complete(

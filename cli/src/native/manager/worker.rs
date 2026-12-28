@@ -265,31 +265,18 @@ impl Worker {
         let path = directory.path().join("model.sock");
         let (mut cmd, client) = launch::worker(&spec, &path, &worker_env)?;
         let required = spec.estimated_bytes(revision.bytes);
-        let placement = assets::gpu::place(&mut cmd, &spec, required).await;
-        let slots = match &placement {
-            Some((devices, free)) if spec.adapter.is_none() && spec.context <= 262144 => {
-                launch::slots(devices, *free, available, required)
-            }
-            _ => 1,
-        };
-        let placement = placement.map(|(devices, _)| devices);
+        let gpu = assets::gpu::place(&mut cmd, &spec, required, available).await;
+        let slots = gpu.as_ref().map_or(1, |p| p.slots);
+        let projected = gpu.as_ref().and_then(|p| p.host);
+        memory::check(projected.unwrap_or(required), available)?;
+        let host_reservation = projected.unwrap_or_else(|| revision.reservation(&spec));
         if spec.execution != Execution::Mlx {
             cmd.arg("--ctx-size")
                 .arg((spec.context * slots).to_string())
                 .arg("--parallel")
                 .arg(slots.to_string());
         }
-        // Device selection alone cannot tell us which layers will stay on the host.
-        let mut host_reservation = revision.reservation(&spec);
-        if !memory::fits(required, available) {
-            let host = match &placement {
-                Some(devices) => assets::gpu::offload_budget(&mut cmd, &spec, devices).await,
-                None => None,
-            };
-            let budget = host.unwrap_or(required);
-            memory::check(budget, available)?;
-            host_reservation = host_reservation.min(budget);
-        }
+        let placement = gpu.map(|p| p.devices);
         cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())

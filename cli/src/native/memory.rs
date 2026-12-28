@@ -7,20 +7,23 @@ pub(super) const HOST_OVERHEAD: u64 = 512 << 20;
 // Qwen3.5 stores K and V in two-byte elements on full attention layers.
 // Budget fp32 recurrent state for the active sequence and eight checkpoints.
 // Keep the original generic estimate for user-provided files.
-pub fn estimate(id: &str, bytes: u64, context: u32) -> u64 {
+fn layout(id: &str) -> Option<(u64, u64, u64)> {
     // (transformer blocks, KV heads, recurrent value heads)
-    let layout: Option<(u64, u64, u64)> = match id {
+    match id {
         "qwen/qwen3.5-0.8b" | "qwen/qwen3.5-2b" => Some((24, 2, 16)),
         "qwen/qwen3.5-4b" | "qwen/qwen3.5-9b" => Some((32, 4, 32)),
         "qwen/qwen3.8-27b" => Some((64, 4, 48)),
         _ => None,
-    };
-    let (per_token, recurrent) = layout.map_or((65536, 0), |(blocks, kv, heads)| {
-        let attention = blocks / 4;
-        let kv_bytes = attention * kv * 256 * 2 * 2;
-        let state_bytes = (blocks - attention) * heads * 128 * 128 * 4;
-        (kv_bytes, state_bytes * (1 + CHECKPOINTS))
-    });
+    }
+}
+
+pub(super) fn recurrent_state(id: &str) -> Option<u64> {
+    layout(id).map(|(blocks, _, heads)| (blocks - blocks / 4) * heads * 128 * 128 * 4)
+}
+
+pub fn estimate(id: &str, bytes: u64, context: u32) -> u64 {
+    let per_token = layout(id).map_or(65536, |(blocks, kv, _)| blocks / 4 * kv * 256 * 2 * 2);
+    let recurrent = recurrent_state(id).unwrap_or_default() * (1 + CHECKPOINTS);
     bytes.saturating_add(HOST_OVERHEAD + recurrent + u64::from(context) * per_token)
 }
 

@@ -1165,22 +1165,27 @@ sys.exit(worker.serve_forever())
         self.assertEqual([c["step"] for c in srv.bodies("checkpoints")], [3])
         self.assertEqual([b["kind"] for b in srv.bodies("uploads")][-2:], ["artifact", "checkpoint"])
 
-    def test_final_model_takes_disk_priority_over_pending_checkpoint(self) -> None:
-        srv = self.server(jobs=[train_job()], fail_next={"uploads": [503] * 3})
-        attempts = []
+    def test_new_checkpoint_and_final_model_take_disk_priority_over_pending_backup(self) -> None:
+        for target in ("artifact", "checkpoint-3"):
+            with self.subTest(target=target):
+                srv = self.server(jobs=[train_job()], fail_next={"uploads": [503] * 3})
+                attempts = []
 
-        def pack(source, path, **kwargs):
-            if path.name == "artifact.grad.tar.gz":
-                attempts.append(any(path.parent.glob("checkpoint-*.grad.tar.gz")))
-                if attempts[-1]:
-                    path.write_bytes(b"partial")
-                    raise OSError(errno.ENOSPC, "disk full")
-            return bundle_directory(source, path, **kwargs)
+                def pack(source, path, **kwargs):
+                    if path.name == f"{target}.grad.tar.gz":
+                        attempts.append((path.parent / "checkpoint-1.grad.tar.gz").exists())
+                        if attempts[-1]:
+                            path.write_bytes(b"partial")
+                            raise OSError(errno.ENOSPC, "disk full")
+                    return bundle_directory(source, path, **kwargs)
 
-        with mock.patch.object(worker_module, "bundle_directory", side_effect=pack):
-            self.assertEqual(self.worker(srv).run_once()["status"], "completed")
-        self.assertEqual(attempts, [True, False])
-        self.assertEqual(srv.bodies("uploads")[-1]["kind"], "artifact")
+                steps = (1,) if target == "artifact" else (1, 3)
+                with mock.patch.object(worker_module, "bundle_directory", side_effect=pack):
+                    worker = self.worker(srv, StubRunner(checkpoint_at=steps))
+                    self.assertEqual(worker.run_once()["status"], "completed")
+                self.assertEqual(attempts, [True, False])
+                self.assertEqual(srv.bodies("uploads")[-1]["kind"], "artifact")
+                self.assertEqual([c["step"] for c in srv.bodies("checkpoints")], list(steps[1:]))
 
     def test_replay_ticket_conflict_still_reports_final_usage(self) -> None:
         for status in (404, 409):
