@@ -213,7 +213,7 @@ async fn control(op: Control) -> CliResult<Value> {
     // Older managers ignore unknown spec fields. Fail closed instead of
     // starting an MLX executable with llama-server arguments.
     let mut payload = serde_json::to_value(&op).map_err(err)?;
-    if matches!(&op, Control::Load {spec,..} if assets::gpu::accelerated(spec)) {
+    if matches!(&op, Control::Load {spec,..} if assets::gpu::is_gpu_binary(&spec.binary)) {
         payload["op"] = json!("load_gpu");
     } else if matches!(
         &op,

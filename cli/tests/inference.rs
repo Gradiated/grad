@@ -522,6 +522,51 @@ fn offline_cpu_can_reuse_accelerated_builds_with_hidden_gpus() {
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
+fn cached_cuda_override_respects_the_served_workers_device_mask() {
+    let home = TempDir::new().unwrap();
+    let _stop = StopWorkers(&home);
+    let release: Value = serde_json::from_str(include_str!("../src/native/releases.json")).unwrap();
+    let dir = home
+        .path()
+        .join(release["engines"]["cuda-x64"]["sha256"].as_str().unwrap());
+    std::fs::create_dir(&dir).unwrap();
+    let binary = dir.join("llama-server");
+    std::fs::rename(fake_worker(&home), &binary).unwrap();
+    let model = home.path().join("override.gguf");
+    std::fs::write(&model, "weights").unwrap();
+    let id = model.to_str().unwrap();
+    let run = |mask: &str, args: &[&str]| {
+        result(
+            grad(&home)
+                .env("GRAD_LLAMA_SERVER", &binary)
+                .env("CUDA_VISIBLE_DEVICES", mask),
+            args,
+        )
+    };
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+        .to_string();
+    let served = run(
+        "0",
+        &["serve", id, "--detach", "--offline", "--port", &port],
+    );
+    assert_eq!(served["ok"], true, "{served}");
+    let request = ["infer", id, "prompt", "--local", "--offline"];
+    let excluded = run("1", &request);
+    assert!(
+        excluded["error"]["message"]
+            .as_str()
+            .is_some_and(|s| s.contains("in use")),
+        "{excluded}"
+    );
+    assert_eq!(run("0", &request)["ok"], true);
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
 fn explicit_override_of_cached_engine_shares_served_worker_and_retunes_idle_worker() {
     let home = TempDir::new().unwrap();
     let _stop = StopWorkers(&home);

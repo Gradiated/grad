@@ -173,8 +173,8 @@ impl Worker {
         revision: &Revision,
         env: &BTreeMap<String, String>,
     ) -> bool {
-        // The same executable can be selected automatically or by explicit path.
-        (!assets::gpu::accelerated(spec)
+        // An explicit path to a cached runtime still uses its device mask.
+        (spec.execution != Execution::LlamaCpp
             || assets::gpu::same_devices(&spec.binary, &self.worker_env, env))
             && self.spec.execution == spec.execution
             && self.spec.binary == spec.binary
