@@ -118,6 +118,8 @@ fn outbox() -> CliResult<PathBuf> {
     Ok(crate::local::data_dir()?.join("device-reports"))
 }
 
+const METRIC_BATCH_SIZE: usize = 128;
+
 fn read_metrics(path: &Path, start: u64, status: &Status) -> io::Result<(Vec<DeviceMetric>, u64)> {
     // The trainer creates the log before publishing the adapter. A missing
     // file can mean "no steps yet" only before successful completion.
@@ -142,7 +144,7 @@ fn read_metrics(path: &Path, start: u64, status: &Status) -> io::Result<(Vec<Dev
     reader.seek(io::SeekFrom::Start(start))?;
     let mut position = start;
     let mut batch = vec![];
-    while batch.len() < 128 {
+    while batch.len() < METRIC_BATCH_SIZE {
         let mut line = String::new();
         let size = reader.read_line(&mut line)?;
         if !line.ends_with('\n') {
@@ -259,11 +261,52 @@ impl Delivery {
             // Still verify the fingerprint before reading any restored data.
             self.verify_snapshot()?;
         }
-        let path = self.directory.join("metrics.jsonl");
         // An older receipt can advance the workspace cursor, but only
         // explicit sync can verify its final step from the model archive.
         // Keep the terminal status on disk as we save each acknowledged batch.
         let progress_only = !transfers && self.needs_final_step();
+        let cancelled = self.report_metrics(client, dir, progress_only).await?;
+        if progress_only || self.report.status == Status::Running {
+            return Ok(cancelled);
+        }
+
+        // Retire the receipt only after every requested transfer has succeeded.
+        if !transfers && (self.bundle_sha.is_some() || !checkpoints::is_empty(dir)) {
+            return Err(CliError::usage(
+                "Use grad runs sync to finish pending uploads.",
+            ));
+        }
+        if let (Some(expected), None) = (&self.bundle_sha, &self.validation) {
+            let import = upload_model(
+                client,
+                &self.owner,
+                &self.report.run_id,
+                &self.directory,
+                expected,
+            )
+            .await?;
+            self.validation = Some(import);
+            self.save(dir)?;
+        }
+        checkpoints::upload(
+            client,
+            dir,
+            &self.report.run_id,
+            &self.owner,
+            &mut self.backed_up_step,
+        )
+        .await?;
+        Self::remove_receipt(dir)?;
+        Ok(cancelled)
+    }
+
+    async fn report_metrics(
+        &mut self,
+        client: &Client,
+        dir: &Path,
+        progress_only: bool,
+    ) -> CliResult<bool> {
+        let path = self.directory.join("metrics.jsonl");
         if progress_only && !path.symlink_metadata().is_ok_and(|meta| meta.is_file()) {
             return Err(self.unavailable());
         }
@@ -285,12 +328,13 @@ impl Delivery {
                 .hint("Restore the original metrics.jsonl and retry grad runs sync.")
             })?;
             let count = metrics.len();
+            let at_end = count < METRIC_BATCH_SIZE;
             if progress_only && count == 0 {
                 return Ok(false);
             }
             let mut batch = self.report.clone();
             batch.metrics = metrics;
-            if progress_only || count == 128 {
+            if progress_only || !at_end {
                 batch.status = Status::Running
             }
             let ack = match client.runs().report_device(&batch).await {
@@ -311,7 +355,7 @@ impl Delivery {
             let delta = ack.offset - self.report.offset;
             // A fresh historical import can start behind an already
             // committed full batch. Verify the exact cursor at EOF.
-            if delta < count as i64 || (count < 128 && delta != count as i64) {
+            if delta < count as i64 || (at_end && delta != count as i64) {
                 return Err(CliError::usage("Unexpected workspace metric cursor."));
             }
             // The first ACK also commits the project of a historical
@@ -322,35 +366,7 @@ impl Delivery {
                 self.report.offset += count as i64;
                 self.save(dir)?;
             }
-            if count < 128 {
-                if batch.status != Status::Running {
-                    if !transfers && (self.bundle_sha.is_some() || !checkpoints::is_empty(dir)) {
-                        return Err(CliError::usage(
-                            "Use grad runs sync to finish pending uploads.",
-                        ));
-                    }
-                    if let (Some(expected), None) = (&self.bundle_sha, &self.validation) {
-                        let import = upload_model(
-                            client,
-                            &self.owner,
-                            &self.report.run_id,
-                            &self.directory,
-                            expected,
-                        )
-                        .await?;
-                        self.validation = Some(import);
-                        self.save(dir)?;
-                    }
-                    checkpoints::upload(
-                        client,
-                        dir,
-                        &self.report.run_id,
-                        &self.owner,
-                        &mut self.backed_up_step,
-                    )
-                    .await?;
-                    Self::remove_receipt(dir)?;
-                }
+            if at_end {
                 return Ok(ack.cancel_requested);
             }
         }

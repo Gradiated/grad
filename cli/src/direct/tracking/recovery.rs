@@ -342,7 +342,10 @@ fn recover(
                 job.report.run_id, dir.display(), job.report.run_id
             ));
         }
-        // resume checks any caller-supplied digest before saving or reporting.
+    }
+    // Verify once under the trainer lock before reconstructing the receipt.
+    // resume checks any caller-supplied digest before saving or reporting.
+    if missing_snapshot || job.report.status == Status::Running {
         job.verify_snapshot()?;
     }
     if has_receipt
@@ -355,16 +358,11 @@ fn recover(
     if job.report.status != Status::Running {
         return Ok(true);
     }
-    // A crash before any snapshot can look like a disconnected volume.
-    if job.unstarted(dir)? {
-        return Ok(false);
-    }
     let complete = match bundle.symlink_metadata() {
         Ok(meta) if meta.is_file() => true,
         Err(e) if e.kind() == io::ErrorKind::NotFound && !has_receipt => false,
         _ => return Err(job.unavailable()),
     };
-    job.verify_snapshot()?;
     job.report.status = if complete {
         Status::Completed
     } else {
