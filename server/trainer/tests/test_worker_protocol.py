@@ -572,6 +572,26 @@ class WorkerProtocolTests(unittest.TestCase):
                     self.assertIn("upload_id", complete)
                 self.assertNotIn("examples", complete)
 
+    def test_cancellation_overrides_budget_stop_during_replay(self) -> None:
+        # Reconnect on the last training step or during the finishing flush.
+        for failures, reason in ((4, "budget"), (6, "insufficient_balance")):
+            with self.subTest(failures=failures, reason=reason):
+                replies = iter((reason, "cancelled"))
+                srv = self.server(
+                    jobs=[train_job()],
+                    fail_next={"progress": [503] * failures},
+                    progress_reply=lambda _: {"should_stop": True, "stop_reason": next(replies, "cancelled")},
+                )
+                worker = self.worker(srv, StubRunner(steps=3, checkpoint_at=None))
+                worker.background_report_max_step_s = 0
+                worker.run_once()
+                self.assertEqual([p["metric"]["step"] for p in srv.bodies("progress")[failures:]], [1, 2])
+                complete, = srv.bodies("complete")
+                self.assertEqual(complete["status"], "cancelled")
+                self.assertEqual(complete["tokens_processed"], 300)
+                self.assertNotIn("upload_id", complete)
+                self.assertNotIn("stop_reason", complete)
+
     def test_final_progress_auth_failure_still_attempts_completion(self) -> None:
         # The token has not rotated yet when replay gets a 401. Completion
         # must authenticate independently, and its own rejection still wins.

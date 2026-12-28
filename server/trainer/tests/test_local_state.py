@@ -42,15 +42,13 @@ class LocalRunTest(unittest.TestCase):
         outbox = self.root / "outbox"
         outbox.mkdir()
         receipt = outbox / "records.sha256"
-        write = Path.write_text
+        def interrupted(path, target):
+            self.assertEqual(target, receipt)
+            self.assertEqual(path, outbox / "records.sha256.tmp")
+            self.assertEqual(path.read_text(), (self.run.directory / "records.sha256").read_text())
+            raise OSError("disk full")
 
-        def interrupted(path, data):
-            if outbox in path.parents:
-                write(path, data[:7])
-                raise OSError("disk full")
-            return write(path, data)
-
-        with patch.object(Path, "write_text", interrupted):
+        with patch.object(Path, "replace", interrupted):
             run = LocalRun.create(self.root / "next", self.plan, self.records, None, snapshot_receipt=receipt)
         self.assertEqual(list(outbox.iterdir()), [])
         self.assertEqual((run.directory / "records.sha256").read_text(), (self.run.directory / "records.sha256").read_text())

@@ -585,7 +585,11 @@ class _JobState:
         self.handed_back = True
 
     def request_stop(self, reason: str) -> None:
-        if self.stop_reason is None:
+        # A budget stop still allows publishing the adapter. A later
+        # cancellation withdraws that permission, including during replay.
+        if self.stop_reason is None or (
+            reason == "cancelled" and self.stop_reason in ("budget", "insufficient_balance")
+        ):
             self.stop_reason = reason
         self.stop.set()
 
@@ -1631,7 +1635,7 @@ class TrainerWorker:
             _log(f"finishing without {len(state.pending_metrics)} undelivered progress reports", "warn")
         # A buffered step can be the first report to reach the server after
         # training. Keep the uploaded adapter for budget stops only.
-        if state.kind == "train" and payload.get("status") == "completed":
+        if state.kind == "train" and payload.get("status") in ("completed", "stopped_budget"):
             if state.stop_reason == "cancelled":
                 payload = {"status": "cancelled", "tokens_processed": payload["tokens_processed"]}
             elif state.stop_reason in ("budget", "insufficient_balance"):

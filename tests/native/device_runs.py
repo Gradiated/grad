@@ -433,6 +433,9 @@ def exercise(home, args):
                 finished["owner"].update(models=False, checkpoints=True)
                 finished["report"]["run_id"] = finished_id
                 (queue / "unstarted.json").write_text(json.dumps(finished))
+                # A crash before rename can leave even a complete-looking
+                # staging file. Only the checkpoint is trusted for recovery.
+                (queue / "records.sha256.tmp").write_text("0" * 64)
                 assert cli("runs", "sync")["delivered"] == 1
                 state = cli("runs", "get", finished_id, user="observer")
                 assert state["status"] == "completed" and not state.get("artifact_id")

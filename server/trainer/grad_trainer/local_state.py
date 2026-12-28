@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 import fcntl
 import hashlib
@@ -148,9 +148,12 @@ class LocalRun:
             # Delivery may outlive the launcher and the training volume.
             # Only the digest belongs in the outbox, never training data.
             try:
-                with tempfile.TemporaryDirectory(dir=snapshot_receipt.parent) as spool:
-                    staged = Path(spool) / snapshot_receipt.name
-                    staged.write_text(digest)
+                # A fixed name lets the CLI clean up after a hard stop.
+                staged = snapshot_receipt.with_name(snapshot_receipt.name + ".tmp")
+                with ExitStack() as cleanup:
+                    with staged.open("x") as stream:
+                        cleanup.callback(staged.unlink, missing_ok=True)
+                        stream.write(digest)
                     staged.replace(snapshot_receipt)
             except OSError as exc:
                 print(f"Could not journal dataset fingerprint: {exc}", file=sys.stderr)

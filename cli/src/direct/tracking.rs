@@ -185,6 +185,23 @@ impl Delivery {
         Ok(())
     }
 
+    // Called with the delivery lock after the trainer has exited. Only
+    // remove known files, including a fingerprint left mid-publication.
+    fn remove_receipt(dir: &Path) -> io::Result<()> {
+        let _ = fs::remove_file(dir.join("records.sha256.tmp"));
+        fs::remove_file(dir.join("state.json"))?;
+        for marker in [
+            "records.sha256",
+            "bundle.sha256",
+            "rejected",
+            "delivery.lock",
+        ] {
+            let _ = fs::remove_file(dir.join(marker));
+        }
+        let _ = fs::remove_dir(dir);
+        Ok(())
+    }
+
     fn unstarted(&self, dir: &Path) -> io::Result<bool> {
         Ok(self.report.dataset_sha256.is_empty()
             && !self.directory.join("records.sha256").try_exists()?
@@ -331,12 +348,7 @@ impl Delivery {
                         &mut self.backed_up_step,
                     )
                     .await?;
-                    fs::remove_file(dir.join("state.json"))?;
-                    for marker in ["records.sha256", "bundle.sha256", "rejected"] {
-                        let _ = fs::remove_file(dir.join(marker));
-                    }
-                    let _ = fs::remove_file(dir.join("delivery.lock"));
-                    let _ = fs::remove_dir(dir);
+                    Self::remove_receipt(dir)?;
                 }
                 return Ok(ack.cancel_requested);
             }
@@ -498,9 +510,7 @@ pub(super) async fn execute(
     // Only discard a launch that never produced a run. A completed run
     // or a known snapshot must survive a temporarily disconnected volume.
     let delivered = if result.is_err() && job.unstarted(&dir).unwrap_or(false) {
-        let _ = fs::remove_file(dir.join("state.json"));
-        let _ = fs::remove_file(dir.join("delivery.lock"));
-        let _ = fs::remove_dir(&dir);
+        let _ = Delivery::remove_receipt(&dir);
         false
     } else {
         job.save(&dir).is_ok()
