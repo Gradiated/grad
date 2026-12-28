@@ -1308,6 +1308,7 @@ sys.exit(worker.serve_forever())
         for suffix, status, code in (
             ("ops/next", 409, "lease_lost"),
             ("ops/1/result", 409, "lease_lost"),
+            ("ops/op_1/chunks", 409, "lease_lost"),
             ("samples/claim", 409, "lease_lost"),
             ("samples/x/result", 409, "lease_lost"),
             ("source-records", 404, "trainer_job_not_found"),
@@ -1323,6 +1324,21 @@ sys.exit(worker.serve_forever())
                         worker._post(state, suffix, {})
                 self.assertEqual(send.call_count, 2)
                 self.assertEqual(state.lease_lost, not missing_version)
+
+    def test_truncated_chunk_conflicts_do_not_block_the_final_result(self) -> None:
+        srv = self.server(truncate={"/v1/trainer-jobs/job/ops/op_1/chunks": 2})
+        worker = self.worker(srv)
+        state = worker_module._JobState(job_id="job", attempt=1, kind="trainer")
+        conflict = srv._problem(409, "invalid_chunk_seq")
+        accepted = (200, {"accepted": True}, None, None)
+        with mock.patch.object(srv, "dispatch", side_effect=[conflict, conflict, accepted]) as send:
+            with self.assertRaises(ServerError):
+                worker._post(state, "ops/op_1/chunks", {"start_seq": 3}, attempts=1)
+            self.assertFalse(state.lease_lost)
+            self.assertFalse(state.stop.is_set())
+            result = worker._post(state, "samples/op_1/result", {"status": "done"})
+        self.assertTrue(result["accepted"])
+        self.assertEqual(send.call_count, 3)
 
     def test_persistent_truncation_stops_after_one_replay(self) -> None:
         srv = self.server()

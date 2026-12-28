@@ -1509,11 +1509,14 @@ class TrainerWorker:
                 if exc.status not in (404, 409) or exc.code in _SOURCE_SYNC_CONFLICTS:
                     raise
                 # Recover the problem code once where it can change the outcome.
-                # If both replies are truncated, stop using the uncertain lease.
                 incomplete = isinstance(exc, _IncompleteProblem)
                 sync_conflict = exc.status == 409 and (provider_sync or suffix == "source-page")
                 if not replay and incomplete and (needs_lease_code or sync_conflict):
                     continue
+                # A missing stream batch also returns 409. Chunks are best
+                # effort, so let the final result confirm the lease if unsure.
+                if incomplete and suffix.startswith("ops/") and suffix.endswith("/chunks"):
+                    raise
                 if needs_lease_code:
                     # A missing dataset version, for example, is the sync's error.
                     if not incomplete and exc.code not in ("lease_lost", "trainer_job_not_found"):
