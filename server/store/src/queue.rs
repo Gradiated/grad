@@ -32,8 +32,7 @@ const LEASE: &str =
     "j.id=$1 AND j.worker_id=$2 AND j.worker_key=$3 AND j.attempt=$4 AND j.lease_expires_at>now()";
 const ACTIVE: &str = "j.status='running'";
 
-// The caller holds the job lock. Progress, checkpoints and final reports
-// all advance the same per-attempt high-water mark, even on a lost reply.
+// Older workers can omit the cumulative token count.
 async fn record_reported_usage(
     tx: &Transaction<'_>,
     id: &str,
@@ -44,13 +43,7 @@ async fn record_reported_usage(
             .as_i64()
             .filter(|n| *n >= 0)
             .ok_or(StoreError::InvalidRecord)?;
-        tx.execute(
-            "UPDATE grad_runs SET attempt_tokens=greatest(attempt_tokens,$2) WHERE id=$1",
-            &[&id, &tokens],
-        )
-        .await?;
-        tx.execute(include_str!("training_usage.sql"), &[&id, &tokens])
-            .await?;
+        crate::jobs::record_training_usage(tx, id, tokens).await?;
     }
     Ok(())
 }

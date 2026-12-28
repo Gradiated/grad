@@ -943,6 +943,15 @@ async fn promote_run_checkpoint(api: &Api, url: &str) {
         .await;
     assert_eq!(claim["job"]["run"]["id"], id);
     let digest = upload(api, &w, 1, "checkpoint", "sample weights").await;
+    for invalid in [Value::Null, json!(-1), json!(1.5)] {
+        api.worker(
+            &format!("{w}/checkpoints"),
+            json!({"step":1,"upload_id":digest,"tokens_processed":invalid}),
+            422,
+        )
+        .await;
+    }
+
     let saved = api
         .worker(
             &format!("{w}/checkpoints"),

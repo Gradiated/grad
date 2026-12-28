@@ -264,6 +264,16 @@ async fn event(
     Ok(StatusCode::NO_CONTENT)
 }
 
+fn reported_tokens(req: &Value) -> Result<Option<i64>> {
+    req.get("tokens_processed")
+        .map(|value| {
+            value.as_i64().filter(|n| *n >= 0).ok_or_else(|| {
+                Problem::invalid("Expected a non-negative integer for tokens_processed.")
+            })
+        })
+        .transpose()
+}
+
 async fn progress(
     State(s): State<AppState>,
     Extension(w): Extension<Worker>,
@@ -284,11 +294,7 @@ async fn progress(
     }
     // A replay can duplicate an already accepted step. Account for current
     // work independently of metric deduplication, before checking balance.
-    if let Some(tokens) = req.get("tokens_processed") {
-        let tokens = tokens
-            .as_i64()
-            .filter(|n| *n >= 0)
-            .ok_or_else(|| Problem::invalid("Invalid cumulative token count."))?;
+    if let Some(tokens) = reported_tokens(&req)? {
         s.store.flush_training_usage(&lease, tokens).await?;
     }
     s.store.metric(&lease, metric).await?;
@@ -390,6 +396,8 @@ async fn checkpoint(
     Json(mut req): Json<Value>,
 ) -> Result<Json<Value>> {
     validate(&w, &mut req, Some(&id))?;
+    // Validate before reading the upload. The store commits usage with the checkpoint.
+    reported_tokens(&req)?;
     let lease = s.store.training_lease(&id, &req).await?;
     let (key, bytes) = verified(&s, &lease, &req, None).await?;
     // A private checkpoint can resume only on its assigned machine. It
@@ -436,6 +444,7 @@ async fn complete(
         }
         _ => (),
     }
+    let tokens = reported_tokens(&req)?;
     let lease = match s.store.training_lease(&id, &req).await {
         Ok(lease) => lease,
         Err(grad_store::StoreError::Conflict) => {
@@ -469,11 +478,7 @@ async fn complete(
         } else {
             None
         };
-    if let Some(tokens) = req.get("tokens_processed") {
-        let tokens = tokens
-            .as_i64()
-            .filter(|n| *n >= 0)
-            .ok_or_else(|| Problem::invalid("Invalid final token count."))?;
+    if let Some(tokens) = tokens {
         s.store.flush_training_usage(&lease, tokens).await?;
     }
     match status {
