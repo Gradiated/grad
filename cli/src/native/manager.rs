@@ -224,7 +224,9 @@ impl Manager {
         } else {
             (&old.spec, &old.worker_env)
         };
-        let replacing = model_changed || old.spec.managed != spec.managed || &old.worker_env != env;
+        let replacing = model_changed
+            || old.spec.managed != spec.managed
+            || (!assets::gpu::accelerated(spec) && &old.worker_env != env);
         // Share a failed startup only with requests already waiting for
         // that launch. A metadata error never counts as a startup attempt.
         if !replacing
@@ -251,6 +253,7 @@ impl Manager {
         let old = m.workers.get_mut(id).ok_or_else(stopped)?;
         let mut worker = match result {
             Ok(worker) => worker,
+            Err(error) if error.code == memory::INSUFFICIENT => return Err(error),
             Err(error) => {
                 if !replacing {
                     old.last_restart_failure = Some(Instant::now());

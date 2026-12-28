@@ -1183,10 +1183,11 @@ sys.exit(worker.serve_forever())
         self.assertEqual(srv.bodies("uploads")[-1]["kind"], "artifact")
 
     def test_replay_ticket_conflict_still_reports_final_usage(self) -> None:
-        srv = self.server(jobs=[train_job()], fail_next={"uploads": [503] * 3 + [None, 409]})
-        self.worker(srv).run_once()
-        self.assertEqual(srv.bodies("uploads")[-1]["kind"], "checkpoint")
-        self.assertGreater(srv.bodies("complete")[0]["tokens_processed"], 0)
+        for status in (404, 409):
+            srv = self.server(jobs=[train_job()], fail_next={"uploads": [503] * 3 + [None, status]})
+            self.worker(srv).run_once()
+            self.assertEqual(srv.bodies("uploads")[-1]["kind"], "checkpoint")
+            self.assertGreater(srv.bodies("complete")[0]["tokens_processed"], 0)
 
     def test_replay_uses_one_bounded_storage_attempt(self) -> None:
         srv = self.server(jobs=[train_job()], fail_next={"uploads": [503] * 3})

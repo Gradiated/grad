@@ -1587,9 +1587,8 @@ class TrainerWorker:
                 raise
             # Cancellation also returns 409 on progress. Only /complete can
             # distinguish it from a stale attempt and record final usage.
-            if exc.status == 409 and (
-                (suffix == "progress" and state.completing)
-                or (suffix == "uploads" and payload.get("kind") == "checkpoint" and deadline is not None)
+            if (exc.status == 409 and suffix == "progress" and state.completing) or (
+                suffix == "uploads" and payload.get("kind") == "checkpoint" and deadline is not None
             ):
                 raise
             state.lease_lost = True
@@ -1951,7 +1950,7 @@ class TrainerWorker:
                 if state.checkpoint_started is not None:
                     state.checkpoint_seconds = time.monotonic() - state.checkpoint_started
             # As decided before the post, unless the notice landed during the post itself.
-            if state.emergency and step >= state.step:
+            if state.emergency and step >= state.step and deadline is None:
                 raise _HandBack()
 
         def on_phase(phase: str, step: int) -> None:

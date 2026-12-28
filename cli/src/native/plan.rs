@@ -106,12 +106,17 @@ impl Snapshot {
     }
     // The manager checks again when loading, after any downloads.
     #[cfg(any(unix, test))]
-    fn check_replacement(&self, id: &str, plan: &Recommendation) -> CliResult {
+    fn check_replacement(
+        &self,
+        id: &str,
+        plan: &Recommendation,
+        execution: Execution,
+    ) -> CliResult {
         if let Some(active) = self.loaded.get(id) {
             if active.in_use
                 && (active.context != plan.context
                     || active.quant != plan.quant
-                    || active.execution != plan.execution)
+                    || active.execution != execution)
             {
                 return Err(err(format!(
                     "{id} is in use with different settings. Finish the session or run grad stop {id} before reloading."
@@ -271,7 +276,7 @@ pub async fn prepare(
         let gpu_build = managed && assets::gpu::is_gpu_binary(&binary);
         let cpu_fallback = gpu_build && !assets::gpu::preferred(&binary);
         if cpu_fallback && execution == Execution::LlamaCpp {
-            execution = Execution::Cpu;
+            execution = Execution::CpuFallback;
         }
         // The manager probes the selected runtime after installation, under
         // its startup lock. Only then can it account for GPU offload.
@@ -288,7 +293,7 @@ pub async fn prepare(
                 let plan = plan.expect("catalog plan");
                 // Pull is also useful for preparing files for another machine.
                 if usage != Usage::Pull {
-                    state.check_replacement(id, &plan)?;
+                    state.check_replacement(id, &plan, execution)?;
                     if plan.fits == Some(false) {
                         check_host(plan.bytes)?;
                     }
@@ -313,10 +318,12 @@ pub async fn prepare(
                 let path = Path::new(path).canonicalize()?;
                 let (context, _) = state.settings(id, usage, opts);
                 let required = memory::estimate(id, path.metadata()?.len(), context);
+                // The manager validates the file revision before reusing a worker.
+                // Its host reservation may be smaller than the model on disk.
                 if !state
                     .loaded
                     .get(id)
-                    .is_some_and(|w| w.context == context && w.estimated_bytes == required)
+                    .is_some_and(|w| w.context == context && w.execution == execution)
                 {
                     check_host(required)?;
                 }
@@ -413,10 +420,44 @@ fn growing_agent_context_can_downshift_inherited_q8_but_respects_explicit_q8() {
     let mut opts = DownloadArgs::default();
     let plan = snapshot.recommend(id, Usage::Agent, &opts).unwrap();
     assert_eq!((plan.quant, plan.fits), ("q4", Some(true)));
-    snapshot.check_replacement(id, &plan).unwrap();
+    snapshot
+        .check_replacement(id, &plan, plan.execution)
+        .unwrap();
     snapshot.loaded.get_mut(id).unwrap().in_use = true;
-    assert!(snapshot.check_replacement(id, &plan).is_err());
+    assert!(snapshot
+        .check_replacement(id, &plan, plan.execution)
+        .is_err());
     opts.quantization = Some(Quantization::Q8);
     let plan = snapshot.recommend(id, Usage::Agent, &opts).unwrap();
     assert_eq!((plan.quant, plan.fits), ("q8", Some(false)));
+}
+
+#[test]
+fn pinned_catalog_worker_uses_resolved_offline_execution() {
+    let id = "qwen/qwen3.5-0.8b";
+    let active = Settings {
+        execution: Execution::CpuFallback,
+        context: TEXT_CONTEXT,
+        quant: "q4".into(),
+        estimated_bytes: 0,
+        in_use: true,
+    };
+    let snapshot = Snapshot {
+        available: 0,
+        loaded: BTreeMap::from([(id.into(), active)]),
+    };
+    let plan = snapshot
+        .recommend_for(
+            id,
+            Usage::Text,
+            &DownloadArgs::default(),
+            Execution::LlamaCpp,
+        )
+        .unwrap();
+    snapshot
+        .check_replacement(id, &plan, Execution::CpuFallback)
+        .unwrap();
+    assert!(snapshot
+        .check_replacement(id, &plan, Execution::LlamaCpp)
+        .is_err());
 }

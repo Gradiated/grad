@@ -111,7 +111,10 @@ pub(super) fn worker(
             spec.execution,
             HARDWARE.logical_cpus,
         );
-        if matches!(spec.execution, Execution::Cpu | Execution::CompactCpu) {
+        if matches!(
+            spec.execution,
+            Execution::Cpu | Execution::CpuFallback | Execution::CompactCpu
+        ) {
             cmd.args(["--device", "none", "--n-gpu-layers", "0"]);
         }
         let library_var = if cfg!(target_os = "macos") {

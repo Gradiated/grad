@@ -10,6 +10,8 @@ pub enum Execution {
     #[default]
     LlamaCpp,
     Cpu,
+    // Offline reuse of a non-preferred build. Re-evaluate on the next load.
+    CpuFallback,
     CompactCpu,
     Mlx,
 }
@@ -24,7 +26,7 @@ impl Execution {
     pub fn device(self) -> &'static str {
         match self {
             Self::Mlx => "metal",
-            Self::Cpu | Self::CompactCpu => "cpu",
+            Self::Cpu | Self::CpuFallback | Self::CompactCpu => "cpu",
             Self::LlamaCpp => "auto",
         }
     }

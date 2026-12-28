@@ -118,24 +118,9 @@ pub(in crate::native) async fn place(
     if !accelerated(spec) || spec.execution != Execution::LlamaCpp {
         return None;
     }
-    let mut probe = tokio::process::Command::new(&spec.binary);
-    probe
-        .env_clear()
-        .envs(
-            cmd.as_std()
-                .get_envs()
-                .filter_map(|(k, v)| v.map(|v| (k, v))),
-        )
-        .arg("--list-devices")
-        .kill_on_drop(true);
-    let output = tokio::time::timeout(Duration::from_secs(10), probe.output())
-        .await
-        .ok()?
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let devices = placement(&String::from_utf8_lossy(&output.stdout), required)?;
+    let mut probe = probe_command(cmd, &spec.binary);
+    let output = probe_output(probe.arg("--list-devices")).await?;
+    let devices = placement(&output, required)?;
     // Even --device CUDA1 can leave a CUDA context on card zero. Expose
     // just the selected card, translating the caller's mask before launch.
     let mask = probe
@@ -149,6 +134,106 @@ pub(in crate::native) async fn place(
         cmd.args(["--device", &devices]);
     }
     Some(devices)
+}
+
+#[cfg(unix)]
+fn probe_command(worker: &tokio::process::Command, binary: &Path) -> tokio::process::Command {
+    let mut probe = tokio::process::Command::new(binary);
+    probe
+        .env_clear()
+        .envs(
+            worker
+                .as_std()
+                .get_envs()
+                .filter_map(|(k, v)| v.map(|v| (k, v))),
+        )
+        .kill_on_drop(true);
+    probe
+}
+
+#[cfg(unix)]
+async fn probe_output(cmd: &mut tokio::process::Command) -> Option<String> {
+    let output = tokio::time::timeout(Duration::from_secs(10), cmd.output())
+        .await
+        .ok()?
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+// Only needed when host RAM cannot cover a partial offload. Ask the pinned
+// runtime to size this exact model, then prevent it from quietly moving layers
+// back to the CPU. Adapter allocations are not included in the projection.
+#[cfg(unix)]
+pub(in crate::native) async fn offload_budget(
+    cmd: &mut tokio::process::Command,
+    spec: &Spec,
+    devices: &str,
+) -> Option<u64> {
+    if spec.adapter.is_some() || !devices.starts_with("CUDA") {
+        return None;
+    }
+    // A single card was remapped into a one-device CUDA namespace by place().
+    let selected = if devices.contains(',') {
+        devices
+    } else {
+        "CUDA0"
+    };
+    let mut fit = probe_command(cmd, &spec.binary.with_file_name("llama-fit-params"));
+    let flags = ["--fit", "off", "--n-gpu-layers", "all"];
+    fit.args(flags)
+        .args(["--device", selected, "--fit-print", "on", "-m"])
+        .arg(&spec.path)
+        .arg("--ctx-size")
+        .arg(spec.context.to_string())
+        .args(["--parallel", "1"]);
+    let budget = host_projection(&probe_output(&mut fit).await?, selected)?;
+    cmd.args(flags);
+    if !devices.contains(',') {
+        cmd.args(["--device", selected]);
+    }
+    Some(budget)
+}
+
+// --fit-print reports model, context and compute allocations in whole MiB.
+fn host_projection(report: &str, devices: &str) -> Option<u64> {
+    let mut rows = report.lines().filter(|line| !line.trim().is_empty());
+    let mut read = |name: &str| {
+        let mut fields = rows.next()?.split_whitespace();
+        if fields.next()? != name {
+            return None;
+        }
+        let mut total = 0u64;
+        for _ in 0..3 {
+            total = total.checked_add(fields.next()?.parse::<u64>().ok()?)?;
+        }
+        fields.next().is_none().then_some(total)
+    };
+    for device in devices.split(',') {
+        if read(device)? == 0 {
+            return None;
+        }
+    }
+    let host = read("Host")?;
+    if rows.next().is_some() {
+        return None;
+    }
+    host.checked_add(3)?
+        .checked_mul(1 << 20)?
+        .checked_add(memory::HOST_OVERHEAD)
+}
+
+#[test]
+fn offload_requires_the_selected_devices_and_room_for_host_buffers() {
+    let report = "CUDA0 3800 2000 200 \nHost 700 20 80 \n";
+    let host = host_projection(report, "CUDA0").unwrap();
+    assert!(memory::check(host, 1 << 30).is_err());
+    assert!(memory::check(host, 2 << 30).is_ok());
+    assert!(host_projection(report, "CUDA0,CUDA1").is_none());
+    assert!(host_projection("CUDA0 0 0 0\nHost 1 1 1", "CUDA0").is_none());
+    assert!(host_projection("CUDA0 1 2 3\nHost 1 2", "CUDA0").is_none());
 }
 
 fn single_cuda<'a>(devices: &'a str, mask: Option<&'a str>) -> Option<&'a str> {

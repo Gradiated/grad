@@ -54,6 +54,7 @@ impl Revision {
 }
 pub(in crate::native) struct Worker {
     revision: Revision,
+    host_reservation: u64,
     pub(super) placement: Option<String>,
     pub(super) worker_env: BTreeMap<String, String>,
     _weights: Vec<fs::File>,
@@ -133,9 +134,7 @@ impl Worker {
             execution: self.spec.execution,
             context: self.spec.context,
             quant: self.spec.quant.clone(),
-            estimated_bytes: self
-                .pid()
-                .map_or(0, |_| self.spec.estimated_bytes(self.revision.bytes)),
+            estimated_bytes: self.reserved(),
             in_use: self.pinned(),
         }
     }
@@ -155,10 +154,10 @@ impl Worker {
         self.registration.receiver_count()
     }
     pub(super) fn reserved(&self) -> u64 {
-        if self.pid().is_none() || self.placement.is_some() {
+        if self.pid().is_none() {
             return 0;
         }
-        self.revision.reservation(&self.spec)
+        self.host_reservation
     }
     pub(super) fn matches(
         &self,
@@ -267,10 +266,17 @@ impl Worker {
         let (mut cmd, client) = launch::worker(&spec, &path, &worker_env)?;
         let required = spec.estimated_bytes(revision.bytes);
         let placement = assets::gpu::place(&mut cmd, &spec, required).await;
-        memory::check(
-            memory::host_required(required, placement.is_some()),
-            available,
-        )?;
+        // Device selection alone cannot tell us which layers will stay on the host.
+        let mut host_reservation = revision.reservation(&spec);
+        if !memory::fits(required, available) {
+            let host = match &placement {
+                Some(devices) => assets::gpu::offload_budget(&mut cmd, &spec, devices).await,
+                None => None,
+            };
+            let budget = host.unwrap_or(required);
+            memory::check(budget, available)?;
+            host_reservation = host_reservation.min(budget);
+        }
         cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -312,6 +318,7 @@ impl Worker {
             registration: Default::default(),
             generation: Default::default(),
             worker_env,
+            host_reservation,
             placement,
             _weights: weights,
             _reservation: reservation,

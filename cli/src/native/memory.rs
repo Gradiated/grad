@@ -1,17 +1,8 @@
 //! Byte budgets used by both planning and final worker admission.
-use super::{err, CliResult};
+use super::{CliError, CliResult};
+pub(super) const INSUFFICIENT: &str = "insufficient_memory";
 pub(super) const CHECKPOINTS: u64 = 8;
-const HOST_OVERHEAD: u64 = 512 << 20;
-
-// A placement is returned only if the whole estimate fits in visible VRAM.
-// Keep the full host check for partial offload or an unavailable probe.
-pub(super) fn host_required(total: u64, placed: bool) -> u64 {
-    if placed {
-        HOST_OVERHEAD
-    } else {
-        total
-    }
-}
+pub(super) const HOST_OVERHEAD: u64 = 512 << 20;
 
 // Qwen3.5 stores K and V in two-byte elements on full attention layers.
 // Budget fp32 recurrent state for the active sequence and eight checkpoints.
@@ -51,7 +42,7 @@ pub fn check(required: u64, available: u64) -> CliResult {
     if fits(required, available) {
         Ok(())
     } else {
-        Err(err(format!("Insufficient memory. Estimated {required} bytes with {available} available. Stop another model or reduce context or quantization.")))
+        Err(CliError::general(INSUFFICIENT, format!("Insufficient memory. Estimated {required} bytes with {available} available. Stop another model or reduce context or quantization.")))
     }
 }
 fn host_budget(host: u64, reserved: u64) -> u64 {
@@ -198,12 +189,4 @@ file_writeback 20
         working_set(120, "inactive_file 100\nfile_dirty 120", 0),
         120
     );
-}
-
-#[test]
-fn offloaded_models_still_require_host_headroom() {
-    let model = 6 << 30;
-    assert!(check(host_required(model, true), 1 << 30).is_ok());
-    assert!(check(host_required(model, false), 1 << 30).is_err());
-    assert!(check(host_required(model, true), 256 << 20).is_err());
 }
