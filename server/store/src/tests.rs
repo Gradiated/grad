@@ -1149,7 +1149,11 @@ async fn overlapping_imports(reset: bool) {
     let ds = s.create_dataset("a", "overlap", &json!({})).await.unwrap();
     let mut ids = Vec::new();
     let mut rows = Vec::new();
-    let first = json!({"dataset":"overlap","dataset_id":ds["id"],"dataset_metadata":{"first":true},"connector":"auto","source":{"kind":"upload","sha256":"a".repeat(64)}});
+    let file_rubric =
+        json!([{"name":"file","kind":"validator","validator":"non_empty","weight":1}]);
+    let first = json!({"dataset":"overlap","dataset_id":ds["id"],
+        "dataset_metadata":{"first":true,"rubric":file_rubric},
+        "connector":"auto","source":{"kind":"upload","sha256":"a".repeat(64)}});
     for n in 1..=2 {
         let payload = json!({"dataset":"overlap","dataset_id":ds["id"],"connector":"auto",
             "source":{"kind":"hf","repo":"example/data","benchmark":"gsm8k"},
@@ -1204,6 +1208,10 @@ async fn overlapping_imports(reset: bool) {
         .unwrap();
     let mut expected = s.dataset("a", "overlap").await.unwrap().unwrap()["metadata"].clone();
     assert_eq!(expected["benchmark"]["name"], "mmlu");
+    // Only the older benchmark's rubric is superseded. The file import
+    // publishes its own rubric, which the older benchmark must not replace.
+    assert_ne!(expected["rubric"], file_rubric);
+    expected["rubric"] = file_rubric;
     expected["first"] = json!(true);
     expected["second"] = json!(true);
     for n in 1..=2 {

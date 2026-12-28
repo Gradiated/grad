@@ -775,11 +775,16 @@ impl Store {
                 {
                     // A later fold of this head must not overwrite this no-op import.
                     payload["benchmark_override_version"] = json!(version);
-                    // Pending versions can still publish unrelated fields, but
-                    // this benchmark owns both the descriptor and its rubric.
+                    // Supersede only earlier benchmarks. A pending file import
+                    // still owns its custom rubric when its rows become readable.
                     tx.execute(
-                        "UPDATE grad_dataset_versions SET import_metadata=import_metadata - 'benchmark' - 'rubric'
-                         WHERE dataset_id=$1 AND state='pending' AND import_metadata IS NOT NULL",
+                        "UPDATE grad_dataset_versions v SET import_metadata=import_metadata - 'benchmark' - 'rubric'
+                         WHERE v.dataset_id=$1 AND v.state='pending' AND v.import_metadata IS NOT NULL
+                         AND EXISTS (
+                            SELECT FROM grad_dataset_parts p JOIN grad_jobs j ON j.id=p.job_id
+                            WHERE p.dataset_id=v.dataset_id AND p.version=v.version
+                              AND j.kind='import' AND j.payload->'source'->>'benchmark' IS NOT NULL
+                         )",
                         &[&ds],
                     ).await?;
                     tx.execute(
