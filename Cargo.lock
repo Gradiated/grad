@@ -1938,6 +1938,7 @@ dependencies = [
  "object_store",
  "parquet",
  "percent-encoding",
+ "quick-xml",
  "redis",
  "reqwest",
  "rustls",

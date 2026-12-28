@@ -175,16 +175,34 @@ impl Failure {
     }
 }
 
-/// S3 names a missing bucket in the 404's body, which object_store keeps.
-/// A HEAD has no body, so its missing bucket looks like a missing key.
-fn no_bucket(e: &object_store::Error) -> bool {
-    matches!(e, object_store::Error::NotFound { source, .. }
-        if source.to_string().contains("<Code>NoSuchBucket</Code>"))
+// object_store keeps its HTTP error type private. Its 404 display ends
+// with the response body. A HEAD or an unrecognized format has no code.
+fn s3_missing_code(e: &object_store::Error) -> Option<String> {
+    use serde::Deserialize;
+
+    #[derive(Deserialize)]
+    enum Response {
+        Error {
+            #[serde(rename = "Code")]
+            code: String,
+        },
+    }
+
+    let object_store::Error::NotFound { source, .. } = e else {
+        return None;
+    };
+
+    let message = source.to_string();
+    let (_, body) = message.split_once("404 Not Found: ")?;
+    let mut xml = quick_xml::de::Deserializer::from_str(body.trim());
+    let Response::Error { code } = Response::deserialize(&mut xml).ok()?;
+
+    xml.is_empty().then_some(code)
 }
 
 /// The store's error in an observed call.
 fn failure(e: object_store::Error) -> Failure {
-    if no_bucket(&e) {
+    if s3_missing_code(&e).as_deref() == Some("NoSuchBucket") {
         Failure::NoBucket
     } else {
         Failure::Store(err(e))
@@ -646,9 +664,9 @@ impl Objects {
             match self.open()?.delete(&path).await {
                 // Some compatible stores report a missing key instead of 204.
                 // A missing bucket or ambiguous 404 must still be retried.
-                Err(object_store::Error::NotFound { source, .. })
+                Err(e)
                     if matches!(self, Self::S3(_))
-                        && source.to_string().contains("<Code>NoSuchKey</Code>") =>
+                        && s3_missing_code(&e).as_deref() == Some("NoSuchKey") =>
                 {
                     Ok(())
                 }
@@ -1281,8 +1299,14 @@ mod tests {
             path: "ws/a".into(),
             source: format!("404 Not Found: {body}").into(),
         };
-        assert!(no_bucket(&gone("<Error><Code>NoSuchBucket</Code></Error>")));
-        assert!(!no_bucket(&gone("<Error><Code>NoSuchKey</Code></Error>")));
+        assert!(matches!(
+            failure(gone("<Error><Code>NoSuchBucket</Code></Error>")),
+            Failure::NoBucket
+        ));
+        assert!(matches!(
+            failure(gone("<Error><Code>NoSuchKey</Code></Error>")),
+            Failure::Store(StoreError::NotFound)
+        ));
         let missing = observe::<()>("test-no-bucket", async { Err(Failure::NoBucket) });
         assert!(matches!(missing.await, Err(StoreError::NotFound)));
         assert_eq!(count("test-no-bucket"), (1, 1));
@@ -1542,15 +1566,25 @@ mod tests {
 
     #[tokio::test]
     async fn s3_delete_accepts_only_an_explicit_missing_key() {
-        for code in ["NoSuchBucket", "", "NoSuchKey"] {
-            let body = format!("<Error><Code>{code}</Code></Error>");
+        for (body, deleted) in [
+            ("<Error><Code>NoSuchBucket</Code></Error>", false),
+            ("", false),
+            ("<html><!-- <Code>NoSuchKey</Code> --></html>", false),
+            ("<Other><Code>NoSuchKey</Code></Other>", false),
+            ("<Error><Code>NoSuchKey</Code><Code>Other</Code></Error>", false),
+            ("<Error><Code>NoSuchKey</Code>", false),
+            ("<Error><Code>NoSuchKey</Code></Error><Other/>", false),
+            ("<Error><Code>NoSuchKey</Code></Error>", true),
+            ("<Error><Code><![CDATA[NoSuchKey]]></Code></Error>", true),
+            ("<?xml version='1.0'?>\n<Error><Code>NoSuchKey</Code><Message>Gone</Message></Error>\n", true),
+        ] {
             let reply = format!(
                 "HTTP/1.1 404 Not Found\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             );
             let objects = fake_store(vec![reply.leak()], |_| ()).await;
             let result = objects.delete("ws/file").await;
-            assert_eq!(result.is_ok(), code == "NoSuchKey", "{code}: {result:?}");
+            assert_eq!(result.is_ok(), deleted, "{body}: {result:?}");
         }
     }
 
