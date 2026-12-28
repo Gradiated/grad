@@ -1,7 +1,7 @@
 //! Live CLI suite against the real grad-server started by grad-test-stack.
 //!
 //! Skips cleanly when `grad-test-stack` is missing (run
-//! `cargo build --bin grad-test-stack --bin grad-server`) or `GRAD_SKIP_LIVE=1` is set.
+//! `cargo build --locked -p grad-server -p grad-test-stack --bin grad-server --bin grad-test-stack`) or `GRAD_SKIP_LIVE=1` is set.
 //! The torch test also uploads the harness's tiny LoRAs (`grad artifacts
 //! upload`), valid and invalid, and plans continued training from one. It
 //! needs `GRAD_TRAINER_PYTHON` pointing at a Python with the pinned torch stack

@@ -571,7 +571,7 @@ jobs:
           name: cli
 
       - name: Build the grad CLI
-        run: cargo build --locked --bin grad
+        run: cargo build --locked -p grad-cli --bin grad
 
       - name: Python SDK dependencies
         run: |

@@ -32,7 +32,7 @@ jobs:
         with:
           name: cli
 
-      - run: cargo build --locked --bin grad
+      - run: cargo build --locked -p grad-cli --bin grad
 
       # Only raw, pinned files. Grad verifies both and installs the runtime
       # in a brand new home on every run, even on a cache hit.
