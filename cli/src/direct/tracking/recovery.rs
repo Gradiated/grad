@@ -185,6 +185,9 @@ pub(super) async fn resume(
             }
         }
     }
+    if needs_step {
+        job.final_step = Some(bundle_step(&bundle).map_err(|_| job.unavailable())?);
+    }
     if discard || (transfers && interrupted_without_model) {
         let boundary = if discard {
             salvage_boundary(&mut job, dir, deleted)?
@@ -201,8 +204,7 @@ pub(super) async fn resume(
             Err(e) => return Err(e.into()),
         };
         if discard || closed {
-            let mode = MetricMode::Salvage(if closed { None } else { boundary });
-            job.report_metrics(client, dir, mode).await?;
+            salvage(client, dir, &mut job, boundary, closed).await?;
             remove_parked(&old)?;
             job.finish_transfers(client, dir, transfer_mode).await?;
             checkpoints::warn_expired(ctx, dir);
@@ -210,9 +212,6 @@ pub(super) async fn resume(
                 json!({"run_id":job.report.run_id,"discarded_unsynced_metrics":discard,"model_import_id":job.validation}),
             ));
         }
-    }
-    if needs_step {
-        job.final_step = Some(bundle_step(&bundle).map_err(|_| job.unavailable())?);
     }
     // A checkpoint is a lower bound, even if the trainer never exported a
     // model. Do not persist an inferred failure while a restore is incomplete.
@@ -336,63 +335,116 @@ fn salvage_boundary(job: &mut Delivery, dir: &Path, deleted: bool) -> CliResult<
     }
 }
 
-// A lost ACK can leave one batch ahead of the journal. Corruption changes
-// the number of readable rows, so an offset alone cannot identify duplicates.
-// Match in delivery order: an OOM retry can repeat an optimizer step.
-pub(super) async fn reconcile(
+// A restored log can shift or lose any row, even before the saved byte
+// position. Only explicit recovery rescans it and compares the complete
+// wire payload, including repeated optimizer steps after an OOM retry.
+async fn salvage(
     client: &Client,
-    report: &mut DeviceRunReport,
-    metrics: &mut Vec<DeviceMetric>,
+    dir: &Path,
+    job: &mut Delivery,
+    boundary: Option<u64>,
+    closed: bool,
 ) -> CliResult {
-    let mut probe = report.clone();
-    probe.status = Status::Running;
-    probe.metrics.clear();
-    let cursor = client.runs().report_device(&probe).await?.offset;
-    if cursor == report.offset {
-        return Ok(());
+    let mut pending = Vec::new();
+    if let Some(limit) = boundary.filter(|_| !closed) {
+        job.position = 0;
+        loop {
+            let (points, end) = job.metric_batch(MetricMode::Salvage(limit))?;
+            if let Some(step) = job.final_step {
+                if points.iter().any(|point| point.step as u64 > step) {
+                    return Err(job.unavailable().hint(format!(
+                        "metrics.jsonl contains a step past the trainer's final step {step}. Restore the original log and retry grad runs sync."
+                    )));
+                }
+            }
+            job.position = end;
+            let at_end = points.len() < METRIC_BATCH_SIZE;
+            pending.extend(points);
+            if at_end {
+                break;
+            }
+        }
     }
-    if cursor < report.offset || cursor - report.offset > METRIC_BATCH_SIZE as i64 {
-        return Err(CliError::usage("Unexpected workspace metric cursor."));
+
+    // Only the server knows which rows survived a lost ACK. A running
+    // probe verifies the execution identity and cannot close the cursor.
+    let mut batch = job.report.clone();
+    batch.metrics.clear();
+    if !closed {
+        batch.status = Status::Running;
+        batch.offset = client.runs().report_device(&batch).await?.offset;
+        if batch.offset > 0 && !pending.is_empty() {
+            remove_committed(client, &batch, &mut pending).await?;
+        }
     }
+    let mut rows = pending.into_iter();
+    loop {
+        batch.metrics = rows.by_ref().take(METRIC_BATCH_SIZE).collect();
+        if rows.len() == 0 {
+            batch.status = job.report.status.clone();
+        }
+        let ack = client.runs().report_device(&batch).await?;
+        if !closed && ack.offset != batch.offset + batch.metrics.len() as i64 {
+            return Err(CliError::usage(
+                "Workspace metrics changed. Retry grad runs sync.",
+            ));
+        }
+        batch.offset = ack.offset;
+        if rows.len() == 0 {
+            break;
+        }
+    }
+    job.report.offset = batch.offset;
+    job.salvage_acked = true;
+    job.save(dir)
+}
+
+async fn remove_committed(
+    client: &Client,
+    report: &DeviceRunReport,
+    pending: &mut Vec<DeviceMetric>,
+) -> CliResult {
+    let mut committed = std::collections::HashMap::new();
     let mut query = grad_sdk::MetricsQuery {
         limit: Some(5000),
         ..Default::default()
     };
-    let mut index = 0;
-    let mut committed = Vec::new();
+    let mut count = 0;
     loop {
         let page = client.runs().metrics(&report.run_id, &query).await?;
-        for point in page.data {
-            if index >= report.offset {
-                committed.push(point);
-            }
-            index += 1;
-            if index == cursor {
-                break;
-            }
-        }
-        if index == cursor {
-            break;
+        for p in page.data {
+            committed
+                .entry((p.step, p.tokens))
+                .or_insert_with(Vec::new)
+                .push(DeviceMetric {
+                    step: p.step,
+                    tokens: p.tokens,
+                    loss: p.loss,
+                    lr: p.lr,
+                    eval_loss: p.eval_loss,
+                    tokens_per_sec: p.tokens_per_sec,
+                });
+            count += 1;
         }
         query.cursor = page.next_cursor;
         if query.cursor.is_none() {
-            return Err(CliError::usage(
-                "Missing workspace metrics. Retry grad runs sync.",
-            ));
+            break;
         }
     }
-    let mut remaining = committed.as_slice();
-    metrics.retain(|local| {
-        if let Some(i) = remaining
-            .iter()
-            .position(|p| p.step == local.step && p.tokens == local.tokens && p.loss == local.loss)
-        {
-            remaining = &remaining[i + 1..];
-            return false;
+    if count != report.offset {
+        return Err(CliError::usage(
+            "Workspace metrics changed. Retry grad runs sync.",
+        ));
+    }
+    pending.retain(|local| {
+        if let Some(matches) = committed.get_mut(&(local.step, local.tokens)) {
+            if let Some(i) = matches.iter().position(|p| p == local) {
+                matches.swap_remove(i);
+                return false;
+            }
         }
         true
     });
-    report.offset = cursor;
     Ok(())
 }
 

@@ -61,8 +61,14 @@ def exercise(home, args):
         return reply["data"]
 
     def report_steps(report, *rows):
-        batch = dict(report, metrics=[{k: point[k] for k in ("step", "tokens", "loss")}
-                                      for point in map(json.loads, rows)])
+        def metric(row):
+            point = json.loads(row)
+            result = {k: point[k] for k in ("step", "tokens", "loss", "lr", "eval_loss", "tokens_per_sec")
+                      if point.get(k) is not None}
+            if (value := (point.get("eval_metrics") or {}).get("eval_loss")) is not None:
+                result.setdefault("eval_loss", value)
+            return result
+        batch = dict(report, metrics=list(map(metric, rows)))
         request = urllib.request.Request(url + "/v1/device-runs", json.dumps(batch).encode(),
                                          {"Content-Type": "application/json", "Authorization": f"Bearer {key}"})
         with urllib.request.urlopen(request, timeout=5) as response:
@@ -120,6 +126,13 @@ def exercise(home, args):
                 log.write_bytes(rows[0] + b"bad\n" + b"".join(rows[2:]) + b'{"step":')
                 cli(*command, "--yes", expect_error="--discard-unsynced-metrics")
                 run_id = preview["run_id"]
+                # Even an empty terminal report binds the project before
+                # model transfer. A retry cannot name a different project.
+                journal = device / "data/gradiated/local/device-reports" / run_id / "state.json"
+                pending = journal.read_bytes()
+                journal.write_text(json.dumps(dict(json.loads(pending), salvage_acked=True)))
+                cli(*command, "--yes", "--project", "elsewhere", expect_error="already pending")
+                journal.write_bytes(pending)
                 sync = ("runs", "sync", run_id, "--discard-unsynced-metrics")
                 bundle = original / "artifact.grad.tar.gz"
                 held = bundle.rename(home / "model-backup")
@@ -322,6 +335,7 @@ def exercise(home, args):
             # Simulate the CLI disappearing before it saves the terminal
             # result, then a temporarily disconnected training volume.
             actual_step = saved.pop("final_step", None)
+            assert saved.pop("final_bytes") == (original / "metrics.jsonl").stat().st_size
             saved["report"]["status"] = "running"
             saved["bundle_sha"] = None
             journal.write_text(json.dumps(saved))
@@ -598,9 +612,35 @@ def exercise(home, args):
                 older, repaired = sorted(cli("runs", "checkpoints", failed_id)["data"], key=lambda row: row["step"])
                 assert older["expires_at"] and not older["final"]
                 assert repaired["final"] and not repaired.get("expires_at")
+                # Recovery must start at the beginning even when the saved
+                # cursor falls inside a row after the log was restored.
+                for legacy in (False, True):
+                    retry_id = "run_" + secrets.token_hex(12)
+                    queue = parked.parent.parent / retry_id
+                    queue.mkdir()
+                    retry = dict(partial, directory=str(original), position=sum(map(len, rows[:2])))
+                    retry["report"] = dict(partial["report"], status="completed", run_id=retry_id,
+                                           dataset_sha256=expected, offset=0)
+                    report_steps(dict(retry["report"], status="running"), *rows[:2])
+                    retry["report"]["offset"] = 2
+                    if not legacy:
+                        retry.update(final_step=actual_step, final_bytes=sum(map(len, rows)))
+                    (queue / "state.json").write_text(json.dumps(retry))
+                    log = original / "metrics.jsonl"
+                    shortened = b"bad\n" + b"".join(rows[1:])
+                    beyond = (json.dumps(dict(json.loads(rows[-1]), step=actual_step + 1)) + "\n").encode()
+                    log.write_bytes(shortened + beyond)
+                    cli("runs", "sync", retry_id, discard, expect_error="trainer")
+                    assert cli("runs", "get", retry_id, user="observer")["current_step"] == 2
+                    log.write_bytes(shortened)
+                    assert cli("runs", "sync", retry_id, discard)["delivered"] == 1
+                    points = cli("runs", "metrics", retry_id, user="observer")["data"]
+                    assert [p["step"] for p in points] == [json.loads(row)["step"] for row in rows]
+                    log.write_bytes(b"".join(rows))
+                    assert not queue.exists()
                 # A lost ACK leaves the receipt up to a batch behind. Losing a
                 # committed row locally must not shift step 3 into its slot.
-                for case in ("short", "full", "closed"):
+                for case in ("short", "full", "retry", "closed"):
                     closed = case == "closed"
                     retry_id = "run_" + secrets.token_hex(12)
                     queue = parked.parent.parent / retry_id
@@ -625,6 +665,10 @@ def exercise(home, args):
                             wanted.extend((json.dumps(dict(json.loads(rows[-1]), step=i)) + "\n").encode()
                                           for i in range(len(rows) + 1, 131))
                         count, gap = (128, 5) if case == "full" else (2, 1)
+                        if case == "retry":
+                            # A repeated step may differ only in throughput.
+                            point = dict(json.loads(rows[1]), tokens_per_sec=12.5)
+                            wanted.insert(2, (json.dumps(point) + "\n").encode())
                         report_steps(dict(retry["report"], status="running"), *wanted[:count])
                         restored_log.write_bytes(b"".join(wanted[:gap] + [b"bad\n"] + wanted[gap + 1:]))
                         assert cli("runs", "sync", retry_id, discard)["delivered"] == 1

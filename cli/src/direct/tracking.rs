@@ -138,7 +138,7 @@ enum Transfers {
 enum MetricMode {
     Normal,
     ProgressOnly,
-    Salvage(Option<u64>),
+    Salvage(u64),
 }
 
 fn read_metrics(
@@ -393,10 +393,7 @@ impl Delivery {
 
     fn metric_batch(&self, mode: MetricMode) -> CliResult<(Vec<DeviceMetric>, u64)> {
         let boundary = match mode {
-            MetricMode::Salvage(len) if len.is_none_or(|n| n < self.position) => {
-                return Ok((vec![], self.position));
-            }
-            MetricMode::Salvage(len) => len,
+            MetricMode::Salvage(len) => Some(len),
             _ => self.final_bytes,
         };
         let path = self.directory.join("metrics.jsonl");
@@ -422,7 +419,7 @@ impl Delivery {
                 format!("Cannot read {} for {}. {e}", path.display(), self.report.run_id),
             ).hint(hint)
         })?;
-        if let MetricMode::Salvage(Some(limit)) = mode {
+        if let MetricMode::Salvage(limit) = mode {
             if position > limit {
                 return Err(self.unavailable());
             }
@@ -448,9 +445,8 @@ impl Delivery {
         mode: MetricMode,
     ) -> CliResult<bool> {
         let progress_only = mode == MetricMode::ProgressOnly;
-        let mut reconcile = matches!(mode, MetricMode::Salvage(_));
         loop {
-            let (mut metrics, position) = match self.metric_batch(mode) {
+            let (metrics, position) = match self.metric_batch(mode) {
                 // A broken log must not prevent live cancellation. Poll with
                 // no metrics and keep the last acknowledged byte position.
                 Err(_) if self.report.status == Status::Running => {
@@ -460,13 +456,8 @@ impl Delivery {
                 }
                 result => result?,
             };
-            // Determine EOF before removing any already committed points.
-            let at_end = metrics.len() < METRIC_BATCH_SIZE;
-            if reconcile && !metrics.is_empty() {
-                recovery::reconcile(client, &mut self.report, &mut metrics).await?;
-                reconcile = false;
-            }
             let count = metrics.len();
+            let at_end = count < METRIC_BATCH_SIZE;
             if progress_only && count == 0 {
                 return Ok(false);
             }
@@ -488,24 +479,6 @@ impl Delivery {
                 }
                 result => result?,
             };
-            // Salvage may have fewer readable rows than the workspace
-            // already accepted. Close at the acknowledged cursor in that case.
-            if at_end && matches!(mode, MetricMode::Salvage(_)) {
-                if ack.offset > batch.offset + count as i64 {
-                    batch.offset = ack.offset;
-                    batch.metrics.clear();
-                    if client.runs().report_device(&batch).await?.offset != batch.offset {
-                        return Err(CliError::usage("Unexpected workspace metric cursor."));
-                    }
-                } else if ack.offset < batch.offset + count as i64 {
-                    return Err(CliError::usage("Unexpected workspace metric cursor."));
-                }
-                self.report.offset = ack.offset;
-                self.position = position;
-                self.salvage_acked = true;
-                self.save(dir)?;
-                return Ok(false);
-            }
             let delta = ack.offset - self.report.offset;
             // A fresh historical import can start behind an already
             // committed full batch. Verify the exact cursor at EOF.
@@ -666,9 +639,7 @@ pub(super) async fn execute(
         Err(e) if cancelled || matches!(e.exit, 130 | 143) => Status::Cancelled,
         _ => Status::Failed,
     };
-    if matches!(job.report.status, Status::Failed | Status::Cancelled) {
-        job.final_bytes = job.log_bytes().ok().flatten();
-    }
+    job.final_bytes = job.log_bytes().ok().flatten();
     if let Ok(Some(data)) = &result {
         job.final_step = data["steps_completed"].as_u64();
         if save_model && data["format"] == "peft_lora" {
@@ -914,8 +885,13 @@ fn interior_damage_requires_explicit_recovery_even_across_batch_boundaries() {
         assert_eq!(start, prefix.len() as u64);
         for status in [Status::Failed, Status::Cancelled] {
             assert!(read_metrics(&path, start, &status, MetricMode::Normal).is_err());
-            let (batch, end) =
-                read_metrics(&path, start, &status, MetricMode::Salvage(None)).unwrap();
+            let (batch, end) = read_metrics(
+                &path,
+                start,
+                &status,
+                MetricMode::Salvage(path.metadata().unwrap().len()),
+            )
+            .unwrap();
             assert_eq!(batch.len(), 1);
             assert_eq!(end, path.metadata().unwrap().len());
         }

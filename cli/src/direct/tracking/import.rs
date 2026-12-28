@@ -80,7 +80,8 @@ pub(crate) async fn historical(
             serde_json::from_slice(&fs::read(dir.join("state.json"))?).map_err(io::Error::other)?;
         if !saved.owner.matches(&account)
             || saved.bundle_sha.as_ref() != Some(&sha)
-            || (saved.report.offset != 0 && saved.report.project != project)
+            || ((saved.report.offset != 0 || saved.salvage_acked)
+                && saved.report.project != project)
             || saved.report.dataset_sha256 != digest
         {
             return Err(CliError::usage(
