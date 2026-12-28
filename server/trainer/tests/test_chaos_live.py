@@ -112,6 +112,13 @@ class ChaosLiveTest(unittest.TestCase):
                 return points
         self.fail("metrics pagination did not end")
 
+    def checkpoint_tokens(self, run_id: str) -> int:
+        # SIGKILL can land after the checkpoint commits but before its asynchronous
+        # progress report arrives. The saved training state defines the resume point.
+        checkpoints = self.get(f"/v1/runs/{run_id}/checkpoints?limit=100")["data"]
+        latest = max(checkpoints, key=lambda checkpoint: checkpoint["step"])
+        return int(latest["metadata"]["tokens_total"])
+
     def new_run(self, name: str) -> str:
         body = {"dataset": "chaos", "name": name, "recipe": {"kind": "sft", "model": "test/tiny-qwen3", "batch_size": 1, "epochs": 4}}
         status, raw, _ = http(f"{self.api}/v1/runs", "POST", body)
@@ -153,8 +160,7 @@ class ChaosLiveTest(unittest.TestCase):
 
         at_kill = self.get(f"/v1/runs/{run_id}")
         self.assertEqual((at_kill["status"], at_kill["attempt"]), ("running", 1))
-        resume_step = max(c["step"] for c in self.get(f"/v1/runs/{run_id}/checkpoints?limit=100")["data"])
-        tokens_at_resume = next(m["tokens"] for m in self.all_metrics(run_id) if m["step"] == resume_step)
+        tokens_at_resume = self.checkpoint_tokens(run_id)
 
         self.start_worker("b")
         final = self.wait_run(run_id)
@@ -192,8 +198,7 @@ class ChaosLiveTest(unittest.TestCase):
         worker.wait(10)
         time.sleep(1)
         at_kill = self.get(f"/v1/runs/{run_id}")
-        resume_step = max(c["step"] for c in self.get(f"/v1/runs/{run_id}/checkpoints?limit=100")["data"])
-        tokens_at_resume = next(m["tokens"] for m in self.all_metrics(run_id) if m["step"] == resume_step)
+        tokens_at_resume = self.checkpoint_tokens(run_id)
 
         self.start_worker("b", worker_id="chaos-fixed")
         final = self.wait_run(run_id)
