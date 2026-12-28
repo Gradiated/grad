@@ -847,7 +847,7 @@ dependencies = [
 
 [[package]]
 name = "grad-sdk"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "flate2",
  "futures-core",
