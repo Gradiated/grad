@@ -2353,8 +2353,6 @@ class Media(_Resource):
                 ) from None
             return MediaObject.from_api(parsed, self._client)
 
-        import base64
-
         payload = {"kind": resolved_kind, "mime": resolved_mime, "data": base64.b64encode(raw_bytes).decode("ascii")}
         return MediaObject.from_api(self._wire.upload_media(payload), self._client)
 
