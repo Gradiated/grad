@@ -812,9 +812,12 @@ class TrainerWorker:
                 self._arm_deadline(state, grace)
                 return
             state.mark_handed_back()
+            # Capture this now. The signal can interrupt the dispatch check,
+            # and the job thread can resume before the sender runs.
+            unstarted = state.unstarted
             state.request_stop("reclaimed")
         # Too little time to save: hand the attempt back now (off the signal handler).
-        threading.Thread(target=self._send_hand_back, args=(state,), daemon=True).start()
+        threading.Thread(target=self._send_hand_back, args=(state,), kwargs={"unstarted": unstarted}, daemon=True).start()
 
     def _arm_deadline(self, state: _JobState, grace: float) -> None:
         """The grace is a promise to the platform: if the emergency save is still
@@ -851,16 +854,16 @@ class TrainerWorker:
             if state.handed_back:
                 return {"job_id": state.job_id, "status": "handed_back"}
             state.mark_handed_back()
-        return self._send_hand_back(state, reason, error)
+        return self._send_hand_back(state, reason, error, unstarted=state.unstarted)
 
     def _send_hand_back(
-        self, state: _JobState, reason: str = "compute_reclaimed", error: str | None = None
+        self, state: _JobState, reason: str = "compute_reclaimed", error: str | None = None, *, unstarted: bool = False
     ) -> dict[str, Any]:
         """Only the caller that marked the attempt under the lock sends its completion."""
         payload: dict[str, Any] = {"status": "abandoned", "reason": reason, "tokens_processed": state.max_tokens}
         if reason == "compute_reclaimed":
             _log(f"job {state.job_id}: handing back reclaimed compute during {state.phase or 'setup'}")
-            if state.kind in ("train", "import") and state.unstarted:
+            if state.kind in ("train", "import") and unstarted:
                 payload["unstarted"] = True
         if error:
             payload["error"] = logs.redact_secrets(error)[:4000]
@@ -1314,11 +1317,12 @@ class TrainerWorker:
             state.setup_progress = setup_progress
             setup_progress.start()
         try:
-            if self._shutdown.is_set():
-                # No work has started. Return even interactive claims before
-                # loading a model or marking the session ready.
+            with self._lock:
+                if not self._shutdown.is_set():
+                    state.unstarted = False
+            # SIGTERM can reenter the lock on the dispatch thread.
+            if state.handed_back or self._shutdown.is_set():
                 return self._hand_back(state)
-            state.unstarted = False
             if job.get("artifact_import"):
                 return self._run_artifact_import(job, state, job_dir)
             if job.get("kind") == "import":

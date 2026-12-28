@@ -1,5 +1,6 @@
 //! Replay an interrupted delivery only after its trainer has stopped.
 use super::*;
+use std::io::Read;
 
 fn delivery_lock(dir: &Path) -> io::Result<Option<File>> {
     // Restore a missing lock file, but never proceed without the lock.
@@ -97,7 +98,7 @@ pub(super) async fn resume(
     }
     let needs_step = job.report.status == Status::Completed
         && job.final_step.is_none()
-        && (recovering || (job.bundle_sha.is_some() && job.validation.is_none()));
+        && job.validation.is_none();
     if needs_step {
         // Only explicit recovery may scan an archive. A plan's estimated
         // steps can differ from the actual step at early stopping.
@@ -166,23 +167,46 @@ fn metrics_complete(directory: &Path, expected: u64) -> io::Result<bool> {
     if !path.symlink_metadata()?.is_file() {
         return Ok(false);
     }
-    let mut reader = BufReader::new(File::open(path)?);
-    let mut line = String::new();
-    while reader.read_line(&mut line)? != 0 {
-        if reader.fill_buf()?.is_empty() {
-            // Python may emit non-finite floats. Only read the step here.
-            // read_metrics still skips the original unreportable row.
-            let row: Value = serde_json::from_str(&line).or_else(|_| {
-                serde_json::from_str(
-                    &line
-                        .replace("-Infinity", "null")
-                        .replace("Infinity", "null")
-                        .replace("NaN", "null"),
-                )
-            })?;
-            return Ok(line.ends_with('\n') && row["step"].as_u64() == Some(expected));
+    let mut file = File::open(path)?;
+    let len = file.metadata()?.len();
+    if len != 0 {
+        // Find the last row in blocks so retry cost depends on the final
+        // metric, even when the acknowledged prefix is many gigabytes.
+        let mut block = [0; 8192];
+        let mut start = len;
+        while start > 0 {
+            let end = start;
+            start = end.saturating_sub(block.len() as u64);
+            file.seek(io::SeekFrom::Start(start))?;
+            let bytes = &mut block[..(end - start) as usize];
+            file.read_exact(bytes)?;
+            let body = if end == len {
+                let Some(body) = bytes.strip_suffix(b"\n") else {
+                    return Ok(false);
+                };
+                body
+            } else {
+                &*bytes
+            };
+            if let Some(i) = body.iter().rposition(|b| *b == b'\n') {
+                start += i as u64 + 1;
+                break;
+            }
         }
-        line.clear();
+        file.seek(io::SeekFrom::Start(start))?;
+        let mut line = String::new();
+        file.read_to_string(&mut line)?;
+        // Python may emit non-finite floats. Only read the step here.
+        // read_metrics still skips the original unreportable row.
+        let row: Value = serde_json::from_str(&line).or_else(|_| {
+            serde_json::from_str(
+                &line
+                    .replace("-Infinity", "null")
+                    .replace("Infinity", "null")
+                    .replace("NaN", "null"),
+            )
+        })?;
+        return Ok(row["step"].as_u64() == Some(expected));
     }
     // A resume at the final checkpoint can export without another step.
     if expected == 0 {
@@ -345,6 +369,14 @@ fn restored_log_must_reach_the_actual_final_step() {
     fs::write(&path, "{\"step\":8}\n{\"step\":9}\n").unwrap();
     assert!(metrics_complete(dir, 9).unwrap());
     assert!(!metrics_complete(dir, 10).unwrap());
+    // The acknowledged prefix must never be decoded again. Exercise a
+    // multi-block final row and a truncated row with the right step.
+    fs::write(&path, [0xff; 16384]).unwrap();
+    let mut file = File::options().append(true).open(&path).unwrap();
+    write!(file, "\n{{\"step\":10,\"note\":\"{}\"}}", "x".repeat(9000)).unwrap();
+    assert!(!metrics_complete(dir, 10).unwrap());
+    writeln!(file).unwrap();
+    assert!(metrics_complete(dir, 10).unwrap());
     for value in ["NaN", "Infinity", "-Infinity"] {
         fs::write(&path, format!("{{\"loss\":{value},\"step\":10}}\n")).unwrap();
         assert!(metrics_complete(dir, 10).unwrap());

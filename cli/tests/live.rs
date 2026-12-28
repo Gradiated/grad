@@ -1541,7 +1541,7 @@ out.mkdir(parents=True)
 (out / 'plan.json').write_text(json.dumps(request['resolved']))
 archive = io.BytesIO()
 state = b'checkpoint payload'
-manifest = {'schema':'grad.artifact/1','files':{'state':hashlib.sha256(state).hexdigest()}}
+manifest = {'schema':'grad.artifact/1','steps_completed':1,'files':{'state':hashlib.sha256(state).hexdigest()}}
 with tarfile.open(fileobj=archive, mode='w:gz') as tar:
     for name, data in [('manifest.json',json.dumps(manifest).encode()),('state',state)]:
         entry = tarfile.TarInfo(name)
@@ -1556,7 +1556,7 @@ second = payload + bytes(8)
 digest = hashlib.sha256(second).hexdigest()
 (pathlib.Path(request['checkpoint_outbox']) / f'2-{digest}.recovery').write_bytes(second)
 (out / 'artifact.grad.tar.gz').write_bytes(payload)
-print('{}')
+print(json.dumps({"steps_completed": manifest["steps_completed"]}))
 "#,
     )
     .unwrap();

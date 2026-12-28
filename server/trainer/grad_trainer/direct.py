@@ -207,6 +207,8 @@ def _train(args: dict, device: Device, stdout, locks: contextlib.ExitStack) -> d
         config = {**config, "micro_batch_tokens": retry_tokens}
         retried = True
     result = {"artifact": str(bundle), "sha256": info.sha256, "format": output.artifact_format}
+    if not queued:
+        result["steps_completed"] = info.manifest.get("steps_completed")
     if not queued and samples:
         result["local_plan"] = resolved["local_plan"]
         result["actual_micro_batch_tokens"] = config.get("micro_batch_tokens")

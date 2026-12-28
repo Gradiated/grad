@@ -257,6 +257,7 @@ def exercise(home, args):
             assert list(journal.parent.glob("*.recovery"))
             # Simulate the CLI disappearing before it saves the terminal
             # result, then a temporarily disconnected training volume.
+            actual_step = saved.pop("final_step", None)
             saved["report"]["status"] = "running"
             saved["bundle_sha"] = None
             journal.write_text(json.dumps(saved))
@@ -413,6 +414,39 @@ def exercise(home, args):
                 assert state["status"] == "completed" and not state.get("artifact_id")
                 assert cli("runs", "checkpoints", finished_id)["data"]
                 assert not queue.exists()
+                # Replay a completed metrics-only receipt after the first row
+                # was acknowledged. A restored prefix reaches the saved cursor.
+                metrics = original / "metrics.jsonl"
+                rows = metrics.read_bytes().splitlines(keepends=True)
+                final_step = json.loads(rows[-1])["step"]
+                metrics_id = "run_" + secrets.token_hex(12)
+                first = json.loads(rows[0])
+                report = finished["report"]
+                report.update(run_id=metrics_id, status="running", dataset_sha256=expected, offset=0)
+                batch = dict(report, metrics=[{k: first[k] for k in ("step", "tokens", "loss")}])
+                request = urllib.request.Request(url + "/v1/device-runs", json.dumps(batch).encode(),
+                                                 {"Content-Type": "application/json", "Authorization": f"Bearer {key}"})
+                with urllib.request.urlopen(request, timeout=5) as response:
+                    assert json.load(response)["offset"] == 1
+                report.update(status="completed", offset=1)
+                finished["position"] = len(rows[0])
+                queue = parked.parent.parent / metrics_id
+                queue.mkdir()
+                current = queue / "state.json"
+                current.write_text(json.dumps(finished))
+                metrics.write_bytes(rows[0])
+                cli("runs", "sync", metrics_id, expect_error="metrics.jsonl")
+                assert json.loads(current.read_text())["final_step"] == final_step
+                assert actual_step == final_step
+                # With a recorded step, a metrics-only retry needs no model.
+                held = adapter.rename(home / "held-model")
+                cli("runs", "sync", metrics_id, expect_error="metrics.jsonl")
+                assert cli("runs", "get", metrics_id, user="observer")["status"] == "running"
+                metrics.write_bytes(b"".join(rows))
+                assert cli("runs", "sync", metrics_id)["delivered"] == 1
+                restored = cli("runs", "get", metrics_id, user="observer")
+                assert restored["status"] == "completed" and restored["current_step"] == final_step
+                held.rename(adapter)
             receipt.write_text("0" * 64)
             cli("runs", "sync", expect_error="run_unavailable")
             receipt.write_text(digest)

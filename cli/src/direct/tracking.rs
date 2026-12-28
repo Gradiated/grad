@@ -460,6 +460,7 @@ pub(super) async fn execute(
         _ => Status::Failed,
     };
     if let Ok(Some(data)) = &result {
+        job.final_step = data["steps_completed"].as_u64();
         if save_model && data["format"] == "peft_lora" {
             job.bundle_sha = data["sha256"].as_str().map(str::to_owned);
             ctx.out.note(format!(

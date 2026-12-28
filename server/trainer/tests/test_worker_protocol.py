@@ -1223,6 +1223,37 @@ sys.exit(worker.serve_forever())
                 self.assertFalse(runner.calls)
                 self.assertFalse(srv.calls("dataset"))
 
+    def test_shutdown_between_claim_check_and_dispatch_keeps_import_untouched(self) -> None:
+        job = {"id": "imp_1", "attempt": 1, "kind": "import", "artifact_import": {"name": "flowers"}}
+        srv = self.server(jobs=[job])
+        worker = self.worker(srv)
+        checked = worker._shutdown.is_set
+        send = worker._send_hand_back
+        # Simulate SIGTERM just after is_set read False. Hold the sender
+        # until the claim thread has unwound to its cleanup.
+        unwinding = threading.Event()
+
+        def interrupted():
+            if worker._current is not None and not checked():
+                worker.request_shutdown()
+                return False
+            return checked()
+
+        def delayed(*args, **kwargs):
+            unwinding.wait(5)
+            return send(*args, **kwargs)
+
+        with (
+            mock.patch.object(worker._shutdown, "is_set", side_effect=interrupted),
+            mock.patch.object(worker, "_send_hand_back", side_effect=delayed),
+            mock.patch.object(worker_module._Heartbeat, "join", side_effect=lambda **kw: unwinding.set()),
+            mock.patch.object(worker, "_run_artifact_import") as validate,
+        ):
+            worker.run_once()
+        complete, = srv.bodies("complete")
+        self.assertIs(complete.get("unstarted"), True)
+        validate.assert_not_called()
+
     def test_shutdown_during_trainer_claim_returns_before_load(self) -> None:
         srv = self.server(jobs=[{"id": "session", "attempt": 1, "kind": "trainer"}])
         worker = self.worker(srv)
