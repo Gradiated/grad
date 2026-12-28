@@ -5445,7 +5445,7 @@ async fn retention_preserves_source_configuration_and_allows_explicit_pending_de
     )
     .await
     .unwrap();
-    let c = s.db().await.unwrap();
+    let mut c = s.db().await.unwrap();
     c.batch_execute("UPDATE grad_datasets SET updated_at=now()-interval '10 days',
         created_at='2025-01-01',metadata='{\"description\":\"logs\"}',idempotency_key='key',request_hash='hash';
         INSERT INTO grad_sources(id,workspace_id,dataset_id,provider,schedule,status,created_at,updated_at)
@@ -5455,6 +5455,21 @@ async fn retention_preserves_source_configuration_and_allows_explicit_pending_de
         .await
         .unwrap()
         .get(0);
+    // A sync holds this lock while enqueueing its import, before the job is visible.
+    let sync = c.transaction().await.unwrap();
+    sync.query_one("SELECT id FROM grad_sources WHERE id='src' FOR UPDATE", &[])
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        s.expire_content("a", 7).await.unwrap();
+        assert!(matches!(
+            s.delete_dataset("a", "logs").await,
+            Err(StoreError::Conflict)
+        ));
+    })
+    .await
+    .expect("cleanup must skip a source that is enqueueing a sync");
+    sync.commit().await.unwrap();
     s.expire_content("a", 7).await.unwrap();
     let replacement:String=c.query_one("SELECT d.id FROM grad_sources s JOIN grad_datasets d ON d.id=s.dataset_id
         WHERE s.id='src' AND s.status='paused' AND s.schedule='daily' AND d.name='logs' AND d.version=0 AND d.record_count=0

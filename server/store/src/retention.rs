@@ -60,14 +60,19 @@ impl Store {
         id: &str,
         days: Option<i32>,
     ) -> Result<bool, StoreError> {
-        // A busy consumer may be writing back scores with the opposite lock order.
+        // Syncs lock their source before enqueueing. Skip busy sources and jobs,
+        // then check consumers in a new statement so a just-committed import is visible.
         let locks = tx
             .query_one(
                 "WITH consumers AS MATERIALIZED (
              SELECT DISTINCT id FROM grad_dataset_consumers WHERE workspace_id=$1 AND dataset_id=$2
            ), locked AS (
              SELECT j.id FROM grad_jobs j JOIN consumers USING(id) FOR UPDATE OF j SKIP LOCKED
-           ) SELECT (SELECT count(*) FROM locked) = (SELECT count(*) FROM consumers)",
+           ), locked_sources AS (
+             SELECT id FROM grad_sources WHERE workspace_id=$1 AND dataset_id=$2 FOR UPDATE SKIP LOCKED
+           ) SELECT (SELECT count(*) FROM locked) = (SELECT count(*) FROM consumers)
+             AND (SELECT count(*) FROM locked_sources) =
+                 (SELECT count(*) FROM grad_sources WHERE workspace_id=$1 AND dataset_id=$2)",
                 &[&ws, &id],
             )
             .await?;
