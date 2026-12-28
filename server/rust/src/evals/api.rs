@@ -19,7 +19,7 @@ use sha2::{Digest, Sha256};
 
 pub(super) async fn load(store: &Store, ws: &str, id: &str) -> Result<Value> {
     store
-        .eval_by_id(ws, id)
+        .eval_by_id(ws, id, None)
         .await
         .map(|row| crate::console::Resource::Eval.decorate(row))
         .map_err(|e| match e {

@@ -52,14 +52,20 @@ impl Guard<'_> {
 }
 
 impl Store {
-    pub async fn eval_by_id(&self, workspace: &str, id: &str) -> Result<Value> {
+    pub async fn eval_by_id(
+        &self,
+        workspace: &str,
+        id: &str,
+        baseline_for: Option<&str>,
+    ) -> Result<Value> {
         let sql = format!(
-            "{} AND j.workspace_id=$1 AND j.id=$2",
+            "{} AND j.workspace_id=$1 AND j.id=$2
+             AND ($3::text IS NULL OR (e.dataset_id=$3 AND NOT e.outputs_expired))",
             include_str!("../eval.sql")
         );
         self.db()
             .await?
-            .query_opt(&sql, &[&workspace, &id])
+            .query_opt(&sql, &[&workspace, &id, &baseline_for])
             .await?
             .ok_or(StoreError::NotFound)?
             .try_get(0)
@@ -129,8 +135,9 @@ impl Store {
         if let Some(base) = config["baseline_eval"]["id"].as_str() {
             tx.query_opt(
                 "SELECT e.id FROM grad_evals e JOIN grad_jobs j USING(id)
-              WHERE e.id=$1 AND j.workspace_id=$2 AND NOT e.outputs_expired FOR SHARE OF e",
-                &[&base, &workspace],
+              WHERE e.id=$1 AND j.workspace_id=$2 AND e.dataset_id=$3
+                AND NOT e.outputs_expired FOR SHARE OF e",
+                &[&base, &workspace, &config["dataset_id"].as_str()],
             )
             .await?
             .ok_or(StoreError::Conflict)?;

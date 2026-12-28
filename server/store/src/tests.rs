@@ -3217,7 +3217,7 @@ async fn busy_score_writeback_stages_patches_and_releases_the_lease() {
         s.dataset("a", "demo").await.unwrap().unwrap()["ready_version"],
         1
     );
-    let pending = s.eval_by_id("a", "eval").await.unwrap();
+    let pending = s.eval_by_id("a", "eval", None).await.unwrap();
     assert_eq!(pending["status"], "running");
     assert!(pending["scored_dataset_version"].is_null());
     assert!(pending["completed_at"].is_null());
@@ -3225,7 +3225,7 @@ async fn busy_score_writeback_stages_patches_and_releases_the_lease() {
         .batch_execute("UPDATE grad_dataset_versions SET state='superseded' WHERE version=3")
         .await
         .unwrap();
-    let superseded = s.eval_by_id("a", "eval").await.unwrap();
+    let superseded = s.eval_by_id("a", "eval", None).await.unwrap();
     assert_eq!(superseded["status"], "failed");
     assert!(superseded["scored_dataset_version"].is_null());
     client
