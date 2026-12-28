@@ -179,37 +179,38 @@ enum Missing {
     Key,
 }
 
-/// Gateways can append a parenthesized note with arrows and links. Never
+/// Gateways can append parenthesized notes with arrows and links. Never
 /// discard a second XML error just because it appears in parentheses.
-fn without_gateway_note(body: &str) -> &str {
-    if !body.ends_with(')') {
-        return body;
-    }
-
+fn without_gateway_notes(body: &str) -> &str {
+    let mut xml = body;
     let mut depth = 0;
     for (i, ch) in body.rmatch_indices(['(', ')']) {
+        if !xml.ends_with(')') {
+            break;
+        }
         depth += if ch == ")" { 1 } else { -1 };
         if depth == 0 {
-            let (xml, note) = body.split_at(i);
-            return if note
-                .split('<')
-                .skip(1)
-                .all(|s| s.starts_with("https://") || s.starts_with("http://"))
-            {
-                xml
-            } else {
-                body
-            };
+            xml = body[..i].trim_end();
         }
     }
-    body
+
+    let notes = &body[xml.len()..];
+    if notes
+        .split('<')
+        .skip(1)
+        .all(|s| s.starts_with("https://") || s.starts_with("http://"))
+    {
+        xml
+    } else {
+        body
+    }
 }
 
 /// object_store keeps its HTTP error type private. Parse the 404 body with
 /// DTDs disabled.
 fn s3_missing(message: &str) -> Option<Missing> {
     let (_, body) = message.split_once("404 Not Found: ")?;
-    let xml = without_gateway_note(body.trim());
+    let xml = without_gateway_notes(body.trim());
     let Ok(doc) = roxmltree::Document::parse(xml) else {
         // Preserve the bucket alarm on malformed responses. A text match
         // must never confirm that an object is gone.
@@ -1642,6 +1643,8 @@ mod tests {
             ("<Error><Code>NoSuchKey</Code><Details><Error><Code>NoSuchBucket</Code></Error></Details></Error>", false),
             ("<Error><Code>NoSuchKey</Code></Error> <Error", false),
             ("<Error><Code>NoSuchKey</Code></Error> (<Error><Code>NoSuchBucket</Code></Error>)", false),
+            ("<Error><Code>NoSuchKey</Code></Error> (<Code>NoSuchBucket</Code>) (retry info)", false),
+            ("<Error><Code>NoSuchKey</Code></Error> (unfinished (retry info)", false),
             ("<!DOCTYPE Error><Error><Code>NoSuchKey</Code></Error>", false),
             ("", false),
             ("<html><!-- <Code>NoSuchKey</Code> --></html>", false),
@@ -1657,6 +1660,8 @@ mod tests {
             ("<Error><Code>NoSuchKey</Code></Error>", true),
             ("<Error><Code>NoSuchKey</Code><Message><Code>NoSuchBucket</Code></Message></Error>", true),
             ("<Error><Code>NoSuchKey</Code></Error> (proxy -> storage)", true),
+            ("<Error><Code>NoSuchKey</Code></Error> (retry info) (proxy -> storage)", true),
+            ("<Error><Code>NoSuchKey</Code></Error><!-- proxy -> storage --> (retry info)", true),
             ("<Error><Code>NoSuchKey</Code></Error> (see <https://docs/x> (retry))", true),
             ("<Error><Code>NoSuchKey</Code></Error><!-- (proxy -> storage) -->", true),
             ("<Error><Code>\n  NoSuchKey\n</Code></Error>", true),
