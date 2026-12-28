@@ -1010,6 +1010,15 @@ impl Store {
         format: &str,
         include_raw: bool,
     ) -> Result<Value, StoreError> {
+        self.db()
+            .await?
+            .query_opt(
+                "SELECT id FROM grad_datasets WHERE workspace_id=$1 AND id=$2",
+                &[&ws, &ds.id],
+            )
+            .await?
+            .ok_or(StoreError::NotFound)?;
+
         let rows = ds.records.len();
         let data = encode_export(ds.records, format, include_raw).await?;
         let id = new_id("djob");
@@ -1017,10 +1026,23 @@ impl Store {
         let payload = json!({"op":"export","dataset_id":ds.id,"params":{"source_dataset_id":ds.id,
             "version":ds.version,"format":format,"include_raw":include_raw},
             "result":{"files":[{"key":key,"rows":rows,"bytes":data.len()}]}});
+        self.objects()?.put(&key, data).await?;
+
+        // Lock only for publication. If the dataset expired during upload,
+        // enqueue this job's unique object instead of publishing a stale export.
         let mut client = self.db().await?;
         let tx = client.transaction().await?;
-        lock_input(&tx, ws, &ds.id).await?;
-        self.objects()?.put(&key, data).await?;
+        match lock_input(&tx, ws, &ds.id).await {
+            Ok(()) => (),
+            Err(StoreError::NotFound) => {
+                tx.execute("INSERT INTO grad_content_cleanup(key) VALUES ($1)", &[&key])
+                    .await?;
+                tx.commit().await?;
+                return Err(StoreError::NotFound);
+            }
+            Err(error) => return Err(error),
+        }
+
         let saved = tx.query(&format!("INSERT INTO grad_jobs(id,workspace_id,kind,status,attempt,max_attempts,payload,created_at,updated_at,finished_at)
             VALUES($1,$2,'dataset','completed',1,1,$3,now(),now(),now()){}", crate::outcomes::returning()),&[&id,&ws,&payload]).await?;
         let finished = crate::outcomes::Finished::read(&saved, crate::outcomes::Failure::JobError)?;

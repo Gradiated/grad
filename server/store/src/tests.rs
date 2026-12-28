@@ -5693,6 +5693,11 @@ async fn submissions_racing_dataset_expiry_return_not_found() {
         "dataset_name":"train","dataset_version":ds.version,"rubric":[],"mode":"eval","samples":1,
         "temperature":0,"max_tokens":10,"pass_threshold":0.5,"judge_models":[],"judge_targets":{},
         "local_scorers":[],"total_outputs":1});
+    let snapshot = s
+        .dataset_records("a", "train", None)
+        .await
+        .unwrap()
+        .unwrap();
     let mut c = s.db().await.unwrap();
     let tx = c.transaction().await.unwrap();
     tx.execute("DELETE FROM grad_datasets WHERE id=$1", &[&ds.id])
@@ -5702,22 +5707,36 @@ async fn submissions_racing_dataset_expiry_return_not_found() {
         const WAITERS: &str = "SELECT count(DISTINCT pid) FROM pg_locks
             WHERE relation='grad_datasets'::regclass AND cardinality(pg_blocking_pids(pid))>0";
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            while tx.query_one(WAITERS, &[]).await.unwrap().get::<_, i64>(0) < 2 {
+            while tx.query_one(WAITERS, &[]).await.unwrap().get::<_, i64>(0) < 3 {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
         })
         .await
-        .expect("run and eval must both wait for deletion");
+        .expect("run, eval and export publication must wait for deletion");
         tx.commit().await.unwrap();
     };
     let run_plan = plan("race");
-    let (run, eval, ()) = tokio::join!(
+    let (run, eval, export, ()) = tokio::join!(
         s.create_run("a", &ds, &run_plan, None, None),
         s.create_eval("a", &config, None, "test"),
+        s.create_export("a", snapshot, "parquet", false),
         release
     );
     assert!(matches!(run, Err(StoreError::NotFound)), "{run:?}");
     assert!(matches!(eval, Err(StoreError::NotFound)), "{eval:?}");
+    assert!(matches!(export, Err(StoreError::NotFound)), "{export:?}");
+    let key: String = c
+        .query_one("SELECT key FROM grad_content_cleanup", &[])
+        .await
+        .unwrap()
+        .get(0);
+    let objects = s.objects().unwrap();
+    assert!(objects.head(&key).await.is_ok());
+    s.sweep_objects(&mut Sweep::default()).await.unwrap();
+    assert!(matches!(
+        objects.head(&key).await,
+        Err(StoreError::NotFound)
+    ));
     assert!(c
         .query_opt("SELECT id FROM grad_jobs LIMIT 1", &[])
         .await
