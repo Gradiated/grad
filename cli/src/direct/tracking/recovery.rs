@@ -311,9 +311,20 @@ fn recover(
                 job.report.run_id, dir.display()
             ));
         }
+        // Treat a torn receipt like a missing one only on explicit sync.
+        // Never replace a well-formed fingerprint that disagrees with the run.
         let digest = match fs::read_to_string(fingerprint) {
-            Ok(hash) if !hash.is_empty() => Some(hash),
-            Err(e) if e.kind() == io::ErrorKind::NotFound && transfers => {
+            Ok(hash) if hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()) => {
+                Some(hash)
+            }
+            Ok(_) if transfers => checkpoints::snapshot(dir)?,
+            Err(e)
+                if transfers
+                    && matches!(
+                        e.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::InvalidData
+                    ) =>
+            {
                 checkpoints::snapshot(dir)?
             }
             _ => return Err(job.unavailable()),

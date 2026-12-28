@@ -148,7 +148,10 @@ class LocalRun:
             # Delivery may outlive the launcher and the training volume.
             # Only the digest belongs in the outbox, never training data.
             try:
-                snapshot_receipt.write_text(digest)
+                with tempfile.TemporaryDirectory(dir=snapshot_receipt.parent) as spool:
+                    staged = Path(spool) / snapshot_receipt.name
+                    staged.write_text(digest)
+                    staged.replace(snapshot_receipt)
             except OSError as exc:
                 print(f"Could not journal dataset fingerprint: {exc}", file=sys.stderr)
         if resume:

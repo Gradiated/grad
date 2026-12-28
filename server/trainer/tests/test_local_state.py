@@ -38,6 +38,23 @@ class LocalRunTest(unittest.TestCase):
     def resume(self):
         return LocalRun.create(self.root / "next", self.plan, self.records, str(self.run.directory))
 
+    def test_interrupted_fingerprint_write_leaves_no_receipt(self):
+        outbox = self.root / "outbox"
+        outbox.mkdir()
+        receipt = outbox / "records.sha256"
+        write = Path.write_text
+
+        def interrupted(path, data):
+            if outbox in path.parents:
+                write(path, data[:7])
+                raise OSError("disk full")
+            return write(path, data)
+
+        with patch.object(Path, "write_text", interrupted):
+            run = LocalRun.create(self.root / "next", self.plan, self.records, None, snapshot_receipt=receipt)
+        self.assertEqual(list(outbox.iterdir()), [])
+        self.assertEqual((run.directory / "records.sha256").read_text(), (self.run.directory / "records.sha256").read_text())
+
     def test_offline_outbox_keeps_three_steps_and_replaces_same_step(self):
         import json
         self.run.backup = self.root / "backups"

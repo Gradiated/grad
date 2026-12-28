@@ -1186,7 +1186,13 @@ class TrainerWorker:
                 continue
             pending.popleft()
             if isinstance(reply, dict) and reply.get("should_stop"):
-                return reply
+                if not finishing:
+                    return reply
+                # Training has ended. A budget stop applies to new work, not
+                # the remaining history within the same finishing deadline.
+                state.request_stop(str(reply.get("stop_reason") or "cancelled"))
+                if state.stop_reason not in ("budget", "insufficient_balance"):
+                    break
         return {}
 
     def _settle_progress(self, state: _JobState, *, quiet: bool = False, timeout: float | None = None) -> None:
@@ -1617,10 +1623,10 @@ class TrainerWorker:
         if setup_progress is not None:
             setup_progress.stop()
         self.telemetry.set_phase("completing")
-        if state.progress is None and state.pending_metrics and not state.stop.is_set():
-            reply = self._flush_progress(state, finishing=True)
-            if reply.get("should_stop"):
-                state.request_stop(str(reply.get("stop_reason") or "cancelled"))
+        if state.progress is None and state.pending_metrics and (
+            not state.stop.is_set() or state.stop_reason in ("budget", "insufficient_balance")
+        ):
+            self._flush_progress(state, finishing=True)
         if state.progress is None and state.pending_metrics:
             _log(f"finishing without {len(state.pending_metrics)} undelivered progress reports", "warn")
         # A buffered step can be the first report to reach the server after

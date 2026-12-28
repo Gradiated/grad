@@ -407,6 +407,9 @@ def exercise(home, args):
                 cli("runs", "list")
                 assert (queue / "unstarted.json").exists()
                 # A damaged newer archive must not block a verified older one.
+                # Even a torn outbox fingerprint can be recovered from the
+                # intact checkpoint. The run directory alone is never trusted.
+                (queue / "records.sha256").write_text(expected[:7])
                 damaged = queue / newest.name
                 damaged.write_bytes(b"truncated")
                 cli("runs", "sync", expect_error="Checkpoint changed before backup")
@@ -530,7 +533,11 @@ def exercise(home, args):
                 # A current receipt can also predate the first metric report.
                 # A valid-looking but unrelated digest must not be adopted.
                 parked.rename(journal)
+                # With no checkpoint, an empty receipt still requires an
+                # independent digest and must not prevent a verified retry.
+                evidence.write_bytes(b"")
                 fingerprint.write_text("0" * 64)
+                cli("runs", "list", expect_warning="Workspace delivery pending")
                 cli("runs", "sync", run_id, expect_error="--dataset-sha256")
                 cli(*verify, expected, expect_error="does not match the saved run")
                 assert journal.read_bytes() == pending

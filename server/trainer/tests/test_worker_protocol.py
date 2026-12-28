@@ -371,6 +371,7 @@ class WorkerProtocolTests(unittest.TestCase):
         recovered = srv.bodies("progress")[6]
         self.assertEqual(recovered["metric"]["tokens"], 100)
         self.assertEqual(recovered["tokens_processed"], 400)
+        self.assertEqual([p["metric"]["step"] for p in srv.bodies("progress")[6:]], [1, 2, 3, 4])
         complete, = srv.bodies("complete")
         self.assertEqual(complete["tokens_processed"], 400)
         self.assertEqual(complete["stop_reason"], "insufficient_balance")
@@ -552,13 +553,16 @@ class WorkerProtocolTests(unittest.TestCase):
             with self.subTest(reason=reason):
                 srv = self.server(
                     jobs=[train_job()],
-                    fail_next={"progress": [503, 503]},
+                    fail_next={"progress": [503] * 6},
                     progress_reply=lambda _: {"should_stop": True, "stop_reason": reason},
                 )
-                worker = self.worker(srv, StubRunner(steps=1, checkpoint_at=None))
+                worker = self.worker(srv, StubRunner(steps=3, checkpoint_at=None))
+                worker.background_report_max_step_s = 0
                 worker.run_once()
                 complete, = srv.bodies("complete")
-                self.assertEqual(complete["tokens_processed"], 100)
+                self.assertEqual(complete["tokens_processed"], 300)
+                steps = [p["metric"]["step"] for p in srv.bodies("progress")[6:]]
+                self.assertEqual(steps, [1] if reason == "cancelled" else [1, 2, 3])
                 if reason == "cancelled":
                     self.assertEqual(complete["status"], "cancelled")
                     self.assertNotIn("upload_id", complete)
