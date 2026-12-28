@@ -719,13 +719,7 @@ pub(crate) async fn sync(ctx: &Ctx, client: &Client, replay: Replay<'_>) -> CliR
         match recovery::resume(ctx, client, &account, &dir, replay).await {
             Ok(Some(run)) => delivered.push(run),
             Ok(None) => {}
-            Err(mut err) => {
-                if err.code == "run_unavailable" {
-                    err.hint = Some(format!(
-                        "Restore the original run directory and retry grad runs sync. If the run is permanently gone, move {} to a private backup outside device-reports to stop retries.",
-                        dir.display()
-                    ));
-                }
+            Err(err) => {
                 // A broken or unavailable run must not block other deliveries.
                 first_error.get_or_insert(err);
             }

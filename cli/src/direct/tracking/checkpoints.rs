@@ -64,7 +64,7 @@ pub(super) fn snapshot(dir: &Path, trusted_backup: bool) -> CliResult<Option<Str
     for file in pending(dir)? {
         match archive_snapshot(&file) {
             Ok(digest) => return Ok(Some(digest)),
-            Err(err) if !trusted_backup || err.code == "io_error" => failure = Some(err),
+            Err(err) if !trusted_backup || err.code != "usage_error" => failure = Some(err),
             Err(_) => continue,
         }
     }
@@ -74,11 +74,23 @@ pub(super) fn snapshot(dir: &Path, trusted_backup: bool) -> CliResult<Option<Str
 }
 
 fn archive_snapshot(file: &Pending) -> CliResult<String> {
-    use std::io::Read;
     if grad_sdk::sha256_file(&file.path)? != file.sha {
         return Err(CliError::usage("The pending local checkpoint has changed."));
     }
-    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(File::open(&file.path)?));
+    // Filesystem failures must survive a trusted fallback. The decoders
+    // also use io::Error for malformed gzip, tar and UTF-8 data.
+    match decode_snapshot(File::open(&file.path)?) {
+        Ok(Some(digest)) => Ok(digest),
+        Err(e) if e.raw_os_error().is_some() => Err(e.into()),
+        _ => Err(CliError::usage(
+            "The pending checkpoint has no readable dataset digest.",
+        )),
+    }
+}
+
+fn decode_snapshot(file: File) -> io::Result<Option<String>> {
+    use std::io::Read;
+    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(file));
     for entry in archive.entries()? {
         let mut entry = entry?;
         if entry.path()? == Path::new("records.sha256")
@@ -88,14 +100,12 @@ fn archive_snapshot(file: &Pending) -> CliResult<String> {
             let mut digest = String::new();
             entry.read_to_string(&mut digest)?;
             if digest.bytes().all(|b| b.is_ascii_hexdigit()) && digest.len() == 64 {
-                return Ok(digest);
+                return Ok(Some(digest));
             }
             break;
         }
     }
-    Err(CliError::usage(
-        "The pending checkpoint has no dataset digest.",
-    ))
+    Ok(None)
 }
 
 // Retention is final on the server. Keep local recovery bytes outside

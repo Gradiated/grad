@@ -68,6 +68,12 @@ pub(super) async fn resume(
     if !job.owner.matches(account) {
         return Ok(None);
     }
+    let missing_snapshot = job.report.dataset_sha256.is_empty();
+    // Never touch a disconnected training volume for an unbound receipt.
+    if !transfers && missing_snapshot && !dir.join("records.sha256").try_exists()? {
+        return Ok(None);
+    }
+    let parked = source == &old;
     let expected = match replay {
         Replay::Run(id, _) | Replay::DiscardMetrics(id)
             if job.report.run_id != id.to_ascii_lowercase() =>
@@ -77,12 +83,12 @@ pub(super) async fn resume(
             ));
         }
         Replay::DiscardMetrics(_) if !job.directory.try_exists()? => {
-            if old.try_exists()? {
+            if parked {
                 return Err(CliError::usage(
                     "Restore this interrupted run before syncing it.",
                 ));
             }
-            finish_deleted(client, dir, &mut job).await?;
+            finish_deleted(client, dir, &mut job, &old).await?;
             checkpoints::warn_expired(ctx, dir);
             return Ok(Some(
                 json!({"run_id":job.report.run_id,"discarded_unsynced_metrics":true}),
@@ -91,7 +97,6 @@ pub(super) async fn resume(
         Replay::Run(_, expected) => expected,
         _ => None,
     };
-    let parked = source == &old;
     if !parked
         && matches!(job.report.status, Status::Failed | Status::Cancelled)
         && !job.directory.try_exists()?
@@ -100,11 +105,6 @@ pub(super) async fn resume(
             "Reconnect the drive and retry grad runs sync {}. Only if the directory was permanently deleted, use grad runs sync {} --discard-unsynced-metrics to finish without the missing metrics.",
             job.report.run_id, job.report.run_id
         )));
-    }
-    let missing_snapshot = job.report.dataset_sha256.is_empty();
-    // Never touch a disconnected training volume for an unbound receipt.
-    if !transfers && missing_snapshot && !dir.join("records.sha256").try_exists()? {
-        return Ok(None);
     }
     let recovering = job.report.status == Status::Running || parked || missing_snapshot;
     if recovering && !recover(ctx, &mut job, dir, parked, replay)? {
@@ -155,7 +155,8 @@ pub(super) async fn resume(
     if matches!(job.report.status, Status::Failed | Status::Cancelled) {
         verify_log_end(&mut job, discard)?;
         if let Some(step) = checkpoints::latest_step(dir)?.max(job.backed_up_step) {
-            require_metrics(&job, step as u64)?;
+            // Only explicit sync may search past damaged rows for a valid step.
+            require_metrics(&job, step as u64, transfers)?;
         }
     }
     if recovering || needs_step || discard {
@@ -163,11 +164,9 @@ pub(super) async fn resume(
     }
     // A previous sync may have stopped between saving and removing the
     // parked receipt. Never leave it behind when flush removes the lock.
-    if old.try_exists()? {
-        fs::remove_file(old)?;
-    }
+    remove_parked(&old)?;
     if let Some(step) = job.final_step {
-        require_metrics(&job, step)?;
+        require_metrics(&job, step, false)?;
     }
     let result = job.flush(client, dir, transfers).await;
     checkpoints::warn_expired(ctx, dir);
@@ -214,9 +213,39 @@ fn verify_log_end(job: &mut Delivery, discard: bool) -> CliResult {
     Ok(())
 }
 
+fn remove_parked(old: &Path) -> io::Result<()> {
+    match fs::remove_file(old) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
+// A valid receipt takes precedence. Only explicit sync may open an archive
+// when the fingerprint was lost or torn during publication.
+fn saved_digest(dir: &Path, replay: Replay<'_>) -> CliResult<Option<String>> {
+    match fs::read_to_string(dir.join("records.sha256")) {
+        Ok(hash) if hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()) => {
+            return Ok(Some(hash))
+        }
+        Err(e)
+            if !matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::InvalidData
+            ) =>
+        {
+            return Err(e.into())
+        }
+        _ => {}
+    }
+    if matches!(replay, Replay::Automatic) {
+        return Ok(None);
+    }
+    checkpoints::snapshot(dir, matches!(replay, Replay::Run(_, Some(_))))
+}
+
 // Only an explicit, single-run request can close the cursor without the log.
 // Never infer an outcome or discard a model when the training drive is absent.
-async fn finish_deleted(client: &Client, dir: &Path, job: &mut Delivery) -> CliResult {
+async fn finish_deleted(client: &Client, dir: &Path, job: &mut Delivery, old: &Path) -> CliResult {
     if !matches!(job.report.status, Status::Failed | Status::Cancelled)
         || job.directory.try_exists()?
         || job.bundle_sha.is_some()
@@ -228,22 +257,21 @@ async fn finish_deleted(client: &Client, dir: &Path, job: &mut Delivery) -> CliR
     }
     let needs_fingerprint = job.report.dataset_sha256.is_empty();
     if needs_fingerprint {
-        job.report.dataset_sha256 = match fs::read_to_string(dir.join("records.sha256")) {
-            Ok(hash) => hash,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                checkpoints::snapshot(dir, false)?.unwrap_or_default()
-            }
-            Err(e) => return Err(e.into()),
-        };
+        job.report.dataset_sha256 =
+            saved_digest(dir, Replay::DiscardMetrics(&job.report.run_id))?.unwrap_or_default();
     }
     let digest = &job.report.dataset_sha256;
     if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(job.unavailable());
+        return Err(job.unavailable().hint(format!(
+            "Restore the original records.sha256 or a recovery checkpoint in {} and retry.",
+            dir.display()
+        )));
     }
     if needs_fingerprint {
         // Upload can remove the only readable archive before a later retry.
         job.save(dir)?;
     }
+    remove_parked(old)?;
     let report = &mut job.report;
     report.metrics.clear();
     let mut ack = client.runs().report_device(report).await?;
@@ -280,8 +308,8 @@ fn bundle_step(path: &Path) -> io::Result<u64> {
     Err(io::Error::other("Missing final training step."))
 }
 
-fn require_metrics(job: &Delivery, step: u64) -> CliResult {
-    let detail = match last_metric_step(&job.directory, &job.report.status) {
+fn require_metrics(job: &Delivery, step: u64, scan_damaged_tail: bool) -> CliResult {
+    let detail = match last_metric_step(&job.directory, scan_damaged_tail) {
         Ok(Some(last))
             if last == step || (job.report.status != Status::Completed && last > step) =>
         {
@@ -301,7 +329,7 @@ fn require_metrics(job: &Delivery, step: u64) -> CliResult {
     .hint("Check access to the original metrics.jsonl and retry grad runs sync."))
 }
 
-// Scan backwards in blocks so a retry never decodes the acknowledged prefix.
+// Find a row boundary without decoding earlier rows.
 fn previous_newline(file: &mut File, mut end: u64) -> io::Result<Option<u64>> {
     let mut block = [0; 8192];
     while end > 0 {
@@ -317,7 +345,7 @@ fn previous_newline(file: &mut File, mut end: u64) -> io::Result<Option<u64>> {
     Ok(None)
 }
 
-fn last_metric_step(directory: &Path, status: &Status) -> io::Result<Option<u64>> {
+fn last_metric_step(directory: &Path, scan_damaged_tail: bool) -> io::Result<Option<u64>> {
     let path = directory.join("metrics.jsonl");
     if !path.symlink_metadata()?.is_file() {
         return Ok(None);
@@ -325,29 +353,31 @@ fn last_metric_step(directory: &Path, status: &Status) -> io::Result<Option<u64>
     let mut file = File::open(path)?;
     let len = file.metadata()?.len();
     if len != 0 {
-        let interrupted = matches!(status, Status::Failed | Status::Cancelled);
-        let mut limit = len;
-        while let Some(end) = previous_newline(&mut file, limit)? {
-            if !interrupted && end + 1 != len {
+        let mut newline = previous_newline(&mut file, len)?;
+        while let Some(end) = newline {
+            if !scan_damaged_tail && end + 1 != len {
                 return Ok(None);
             }
-            let start = previous_newline(&mut file, end)?.map_or(0, |i| i + 1);
+            newline = previous_newline(&mut file, end)?;
+            let start = newline.map_or(0, |i| i + 1);
             file.seek(io::SeekFrom::Start(start))?;
             let mut line = Vec::new();
             (&mut file).take(end - start).read_to_end(&mut line)?;
             match metric_step(&line) {
                 Ok(Some(step)) => return Ok(Some(step)),
                 // Match read_metrics, which skips malformed rows after a crash.
-                _ if interrupted => limit = start,
+                _ if scan_damaged_tail => continue,
                 result => return Ok(result?),
             }
         }
-        return Ok(None);
+        if !scan_damaged_tail {
+            return Ok(None);
+        }
     }
     // A resume at the final checkpoint can export without another step.
     let source = match fs::read_to_string(directory.join("resumed_from")) {
         Ok(source) => source,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Some(0)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((len == 0).then_some(0)),
         Err(e) => return Err(e),
     };
     let resumed = Path::new(&source)
@@ -459,28 +489,11 @@ fn recover(
                 job.report.run_id, dir.display()
             ));
         }
-        // Treat a torn receipt like a missing one only on explicit sync.
-        // Never replace a well-formed fingerprint that disagrees with the run.
-        let trusted_backup = matches!(replay, Replay::Run(_, Some(_)));
-        let digest = match fs::read_to_string(fingerprint) {
-            Ok(hash) if hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()) => {
-                Some(hash)
-            }
-            Ok(_) if transfers => checkpoints::snapshot(dir, trusted_backup)?,
-            Err(e)
-                if transfers
-                    && matches!(
-                        e.kind(),
-                        io::ErrorKind::NotFound | io::ErrorKind::InvalidData
-                    ) =>
-            {
-                checkpoints::snapshot(dir, trusted_backup)?
-            }
-            _ => return Err(job.unavailable()),
-        };
-        if let Some(digest) = digest {
+        if let Some(digest) = saved_digest(dir, replay)? {
             job.report.dataset_sha256 = digest;
-        } else if !trusted_backup {
+        } else if !transfers {
+            return Err(job.unavailable());
+        } else if !matches!(replay, Replay::Run(_, Some(_))) {
             return skip(format!(
                 "Skipped {}. Restore its original recovery checkpoint in {}. If no checkpoint exists, use grad runs sync {} --dataset-sha256 <SHA256> with the original records.sha256 from an independent backup.",
                 job.report.run_id, dir.display(), job.report.run_id
@@ -549,22 +562,22 @@ fn restored_log_must_reach_the_actual_final_step() {
     let dir = run.path();
     let path = dir.join("metrics.jsonl");
     fs::write(&path, "").unwrap();
-    assert_eq!(last_metric_step(dir, &Status::Completed).unwrap(), Some(0));
+    assert_eq!(last_metric_step(dir, false).unwrap(), Some(0));
     fs::write(dir.join("resumed_from"), "/prior/checkpoint-7-2").unwrap();
-    assert_eq!(last_metric_step(dir, &Status::Completed).unwrap(), Some(7));
+    assert_eq!(last_metric_step(dir, false).unwrap(), Some(7));
     fs::write(&path, "{\"step\":8}\n{\"step\":9}\n").unwrap();
-    assert_eq!(last_metric_step(dir, &Status::Completed).unwrap(), Some(9));
+    assert_eq!(last_metric_step(dir, false).unwrap(), Some(9));
     // The acknowledged prefix must never be decoded again. Exercise a
     // multi-block final row and a truncated row with the right step.
     fs::write(&path, [0xff; 16384]).unwrap();
     let mut file = File::options().append(true).open(&path).unwrap();
     write!(file, "\n{{\"step\":10,\"note\":\"{}\"}}", "x".repeat(9000)).unwrap();
-    assert_eq!(last_metric_step(dir, &Status::Completed).unwrap(), None);
+    assert_eq!(last_metric_step(dir, false).unwrap(), None);
     writeln!(file).unwrap();
-    assert_eq!(last_metric_step(dir, &Status::Completed).unwrap(), Some(10));
+    assert_eq!(last_metric_step(dir, false).unwrap(), Some(10));
     for value in ["NaN", "Infinity", "-Infinity"] {
         fs::write(&path, format!("{{\"loss\":{value},\"step\":10}}\n")).unwrap();
-        assert_eq!(last_metric_step(dir, &Status::Completed).unwrap(), Some(10));
+        assert_eq!(last_metric_step(dir, false).unwrap(), Some(10));
         assert!(read_metrics(&path, 0, &Status::Completed)
             .unwrap()
             .0
@@ -585,18 +598,21 @@ fn interrupted_logs_ignore_only_the_unfinished_tail() {
     )
     .unwrap();
     for status in [Status::Failed, Status::Cancelled] {
-        assert_eq!(last_metric_step(dir, &status).unwrap(), Some(10));
+        assert_eq!(last_metric_step(dir, true).unwrap(), Some(10));
         let (batch, cursor) = read_metrics(&path, 0, &status).unwrap();
         assert_eq!(batch.len(), 1);
         assert_eq!(cursor, (row.len() + b"broken\n{}\n".len()) as u64);
     }
-    assert_eq!(last_metric_step(dir, &Status::Completed).unwrap(), None);
+    assert_eq!(last_metric_step(dir, false).unwrap(), None);
     assert!(read_metrics(&path, 0, &Status::Completed).is_err());
     fs::write(&path, [row.as_slice(), b"broken\n"].concat()).unwrap();
-    assert!(last_metric_step(dir, &Status::Completed).is_err());
-    assert_eq!(last_metric_step(dir, &Status::Failed).unwrap(), Some(10));
+    assert!(last_metric_step(dir, false).is_err());
+    assert_eq!(last_metric_step(dir, true).unwrap(), Some(10));
     fs::write(&path, b"{\"step\":10}").unwrap();
-    assert_eq!(last_metric_step(dir, &Status::Failed).unwrap(), None);
+    assert_eq!(last_metric_step(dir, true).unwrap(), None);
+    fs::write(dir.join("resumed_from"), "/prior/checkpoint-7-2").unwrap();
+    assert_eq!(last_metric_step(dir, true).unwrap(), Some(7));
+    assert_eq!(last_metric_step(dir, false).unwrap(), None);
 }
 
 #[test]

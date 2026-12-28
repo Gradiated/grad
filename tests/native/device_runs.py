@@ -365,13 +365,24 @@ def exercise(home, args):
                 report_first_step(report, first_row)
                 report.update(status="failed", dataset_sha256="")
                 terminal["position"] = 0
+                # A disconnected, unbound receipt stays quiet during listings.
+                # Explicit sync must preserve the specific recovery hint.
+                journal.rename(home / "pending")
+                stale_receipt = queue / "unstarted.json"
+                stale_receipt.write_text(json.dumps(terminal))
+                cli("runs", "sync", deleted_id, discard, expect_error="Restore this interrupted run")
                 (queue / "state.json").write_text(json.dumps(terminal))
+                cli("runs", "list")
+                cli("runs", "sync", expect_error=discard)
                 cli("runs", "sync", deleted_id, expect_error=discard)
+                (home / "pending").rename(journal)
+                # Interrupted promotion left both receipts and a torn fingerprint.
+                (queue / "records.sha256").write_bytes(b"01234567\xff")
                 fingerprint = (moved / "records.sha256").read_text()
                 cli("runs", "sync", deleted_id, discard, "--dataset-sha256", fingerprint,
                     expect_error="cannot be used")
                 cli("runs", "sync", deleted_id, discard, expect_error="Checkpoint changed before backup")
-                assert not (queue / archive.name).exists()
+                assert not stale_receipt.exists() and not (queue / archive.name).exists()
                 assert json.loads((queue / "state.json").read_text())["report"]["dataset_sha256"] == fingerprint
                 (queue / repair.name).unlink()
                 (queue / repair.name).hardlink_to(repair)
@@ -643,7 +654,15 @@ def exercise(home, args):
                 # the step log. Never close the workspace run without its metrics.
                 metrics = original / "metrics.jsonl"
                 missing = metrics.rename(home / "pending-metrics")
+                # A corrupt gzip stream may still match the archive filename.
+                # A trusted digest gets past decoding but cannot bypass log checks.
+                corrupt = b"invalid gzip"
+                broken = parked.parent / f"1-{hashlib.sha256(corrupt).hexdigest()}.recovery"
+                broken.write_bytes(corrupt)
+                cli("runs", "sync", run_id, expect_error="no readable dataset digest")
                 cli(*verify, expected, expect_error="metrics.jsonl")
+                assert broken.read_bytes() == corrupt
+                broken.unlink()
                 assert journal.exists() and receipt.read_text() == digest
                 cli("runs", "sync", run_id, expect_error="metrics.jsonl")
                 assert journal.exists()
