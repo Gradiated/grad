@@ -83,11 +83,20 @@ fn launcher(program: impl AsRef<std::ffi::OsStr>, runtime: Runtime) -> Command {
         "LD_LIBRARY_PATH",
         "DYLD_LIBRARY_PATH",
         "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
         "REQUESTS_CA_BUNDLE",
+        "HTTP_PROXY",
         "HTTPS_PROXY",
+        "ALL_PROXY",
         "NO_PROXY",
+        "http_proxy",
         "https_proxy",
+        "all_proxy",
         "no_proxy",
+        "HF_HOME",
+        "HF_HUB_CACHE",
+        "HF_ENDPOINT",
+        "HF_HUB_DISABLE_IMPLICIT_TOKEN",
         "GRAD_OFFLINE",
         "HF_HUB_OFFLINE",
         "TRANSFORMERS_OFFLINE",
@@ -206,6 +215,19 @@ impl Backend {
         }
     }
 
+    fn cuda_visible(self, hidden: bool, present: impl Fn(&str) -> bool) -> bool {
+        // On headless Linux the first CUDA call may create the device nodes.
+        // Driver files alone can also be visible in CPU-only containers, so
+        // accept them for explicit CUDA requests only. PyTorch checks access.
+        !hidden
+            && (present("/dev/nvidiactl")
+                || present("/dev/nvidia0")
+                || (self == Self::Cuda
+                    && (present("/dev/dxg")
+                        || present("/proc/driver/nvidia/version")
+                        || present("/sys/module/nvidia"))))
+    }
+
     fn managed_lock(
         self,
         os: &str,
@@ -217,16 +239,11 @@ impl Backend {
         // before uv downloads several GiB. PyTorch verifies actual devices.
         let hidden = |key| std::env::var(key).is_ok_and(|v| matches!(v.trim(), "" | "-1"));
         let present = |file: &str| Path::new(file).try_exists().unwrap_or(true);
-        // WSL exposes one vendor-neutral node. Don't guess the vendor in auto.
-        let dxg = || self != Self::Auto && present("/dev/dxg");
-        let cuda = || {
-            !hidden("CUDA_VISIBLE_DEVICES")
-                && (present("/dev/nvidiactl") || present("/dev/nvidia0") || dxg())
-        };
+        let cuda = || self.cuda_visible(hidden("CUDA_VISIBLE_DEVICES"), present);
         let rocm = || {
             !hidden("HIP_VISIBLE_DEVICES")
                 && !hidden("ROCR_VISIBLE_DEVICES")
-                && (present("/dev/kfd") || dxg())
+                && (present("/dev/kfd") || (self == Self::Rocm && present("/dev/dxg")))
         };
         let lock = match self {
             Self::Cuda | Self::Rocm if os != "linux" => {
@@ -305,7 +322,7 @@ fn configure_python(setup: &Setup, uv: &mut Command, lock: &str, runtime: Runtim
             "python", "-I", "-S", "-c",
             "import sysconfig, pathlib; raise SystemExit(not (pathlib.Path(sysconfig.get_path('include')) / 'Python.h').is_file())",
         ]))
-        .is_ok_and(|result| result.0.success());
+        .is_ok();
     if !ready {
         // Older uv releases don't recognize the --managed-python flag.
         uv.env("UV_PYTHON_PREFERENCE", "only-managed");
@@ -325,14 +342,12 @@ fn worker_python(
         if offline {
             cmd.env("UV_OFFLINE", "1");
         }
-        let (status, stdout) = setup.output(cmd)?;
-        if !status.success() {
-            // Installer diagnostics can contain authenticated URLs.
-            return Err(io::Error::other(format!(
-                "Could not {step} for the training worker. Check uv's Python and package index settings, offline cache and disk space, or set GRAD_TRAINER_PYTHON."
-            )));
-        }
-        Ok(stdout)
+        setup.output(cmd).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("Could not {step} for the training worker. {error}"),
+            )
+        })
     };
     let program = uv.get_program().to_owned();
     let resolved = installer(
@@ -621,6 +636,25 @@ mod tests {
         }
         for lock in ["cpu", "mps"] {
             assert!(!managed(lock, Runtime::Training, false, "false"));
+        }
+    }
+
+    #[test]
+    fn explicit_cuda_allows_driver_initialization_before_device_nodes_exist() {
+        for path in [
+            "/proc/driver/nvidia/version",
+            "/sys/module/nvidia",
+            "/dev/dxg",
+        ] {
+            let present = |file: &str| file == path;
+            assert!(Backend::Cuda.cuda_visible(false, present));
+            assert!(!Backend::Auto.cuda_visible(false, present));
+            assert!(!Backend::Cuda.cuda_visible(true, present));
+        }
+        for backend in [Backend::Cuda, Backend::Auto] {
+            assert!(backend.cuda_visible(false, |file| file == "/dev/nvidiactl"));
+            assert!(!backend.cuda_visible(true, |_| true));
+            assert!(!backend.cuda_visible(false, |_| false));
         }
     }
 

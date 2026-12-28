@@ -1514,6 +1514,10 @@ if request['action'] == 'local_worker':
     assert os.environ['GRAD_WORKER_KINDS'] == 'train'
     assert pathlib.Path(os.environ['XDG_DATA_HOME']) == pathlib.Path.home() / 'custom-data'
     assert 'PERSONAL_TOKEN' not in os.environ
+    assert 'HF_TOKEN' not in os.environ
+    assert os.environ["HF_HOME"] == "/lab/hf"
+    assert os.environ["HF_HUB_CACHE"] == "/lab/models"
+    assert os.environ["http_proxy"] == "http://proxy.invalid"
     assert not any(key.startswith('UV_') for key in os.environ)
     sys.exit(0)
 out = pathlib.Path('.grad/runs') / request['run_id']
@@ -1556,6 +1560,11 @@ print('{}')
                 ("GRAD_TRAINER_PYTHON", runtime.to_str().unwrap()),
                 ("XDG_DATA_HOME", data.to_str().unwrap()),
                 ("PERSONAL_TOKEN", "must-stay-with-cli"),
+                ("HF_TOKEN", "must-stay-with-cli"),
+                ("HF_HOME", "/lab/hf"),
+                ("HF_HUB_CACHE", "/lab/models"),
+                ("http_proxy", "http://proxy.invalid"),
+                ("no_proxy", "127.0.0.1,localhost"),
                 ("UV_DEFAULT_INDEX", "https://mirror.invalid/simple"),
             ],
         );
@@ -1728,7 +1737,7 @@ else:
     assert sys.argv[1:3] == ["pip", "install"] and sys.argv[-2] == "-r"
     assert "--require-hashes" in sys.argv
     if os.environ.get("UV_NO_INDEX") == "1":
-        sys.exit("installer-private-diagnostic")
+        sys.exit("installer-private-diagnostic: No space left on device")
     if os.environ.get("UV_OFFLINE") == "1":
         import signal, time
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
@@ -1754,6 +1763,11 @@ else:
             .env("XDG_DATA_HOME", other.dir.join("custom-data"))
             .env("PATH", path)
             .env("PERSONAL_TOKEN", "must-stay-with-cli")
+            .env("HF_TOKEN", "must-stay-with-cli")
+            .env("HF_HOME", "/lab/hf")
+            .env("HF_HUB_CACHE", "/lab/models")
+            .env("http_proxy", "http://proxy.invalid")
+            .env("no_proxy", "127.0.0.1,localhost")
             .env("UV_PYTHON_INSTALL_MIRROR", "https://mirror.invalid/python")
             .env("UV_PYTHON_DOWNLOADS", "never")
             .env("UV_PYTHON_PREFERENCE", "only-system")
@@ -1775,6 +1789,7 @@ else:
         assert!(!failed.status.success());
         let error = String::from_utf8_lossy(&failed.stderr);
         assert!(error.contains("install training packages"), "{error}");
+        assert!(error.contains("Free disk space"), "{error}");
         assert!(!error.contains("installer-private-diagnostic"));
         assert_eq!(run(&home, &["worker", "list"])["data"], json!([]));
         use rustix::process::{kill_process, test_kill_process, Pid, Signal};
