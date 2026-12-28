@@ -270,7 +270,7 @@ pub async fn prepare(
         None => state.execution(id, opts, usage, false)?,
     };
     let result = async {
-        let (binary, managed) = match execution {
+        let (mut binary, mut managed) = match execution {
             Execution::Mlx => (engine::mlx_binary()?, true),
             _ => assets::binary(execution, opts.offline)?,
         };
@@ -339,9 +339,6 @@ pub async fn prepare(
                 (ready.path, ready.quant, context)
             }
         };
-        if execution != Execution::Mlx {
-            assets::install(&binary, mode, id, opts).await?;
-        }
         if !cpu_fallback
             && matches!(model, ModelRef::Trained { .. })
             && state.can_calibrate(id, usage, opts)
@@ -350,7 +347,11 @@ pub async fn prepare(
                 calibration::lookup(model.pinned(), quant, context).filter(|p| *p != Execution::Mlx)
             {
                 execution = profile;
+                (binary, managed) = assets::binary(execution, opts.offline)?;
             }
+        }
+        if execution != Execution::Mlx {
+            assets::install(&binary, mode, id, opts).await?;
         }
         let version = matches!(model, ModelRef::Trained { .. }).then(|| model.pinned().to_owned());
         Ok(Spec {

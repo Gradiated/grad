@@ -276,7 +276,10 @@ pub(in crate::native) async fn place(
                 continue;
             }
         }
-        if host.is_none() && available > 0 {
+        // An unreadable GPU report isn't a measured shortfall. In that case
+        // keep runtime fitting instead of forcing an unrelated CPU-only budget.
+        let needs_split = host.is_none() && (report.is_some() || retry.is_some());
+        if needs_split && available > 0 {
             // Reserve the same VRAM margin as fits(), plus the adapter and
             // rounding allowance. A proposal alone isn't proof of a fit.
             let margins = expected
@@ -318,14 +321,19 @@ pub(in crate::native) async fn place(
                 }));
             }
         }
-        if host.is_none() && (report.is_some() || retry.is_some()) {
+        if needs_split {
             return Err(CliError::general(memory::INSUFFICIENT,
                 "Insufficient GPU memory and no verified CPU split. Stop another model or reduce context or quantization."));
         }
         if let Some(card) = remap {
             cmd.env("CUDA_VISIBLE_DEVICES", card);
         }
-        cmd.args(["--device", selected]).args(full_offload);
+        cmd.args(["--device", selected]);
+        // A missing report is not evidence that every layer fits. Only
+        // pin a measured placement. A measured shortfall returned above.
+        if host.is_some() {
+            cmd.args(full_offload);
+        }
         return Ok(Some(Placement {
             devices,
             slots,
@@ -951,7 +959,12 @@ CUDA1: B (8000 MiB, 6000 MiB free)'",
         script(
             spec.binary.parent().unwrap(),
             "llama-fit-params",
-            &format!("echo '{report}'"),
+            &format!(
+                r#"case "$*" in
+                *"--device none "*) echo "Host 16000 0 0" ;;
+                *) echo '{report}' ;;
+            esac"#
+            ),
         );
         let mut cmd = tokio::process::Command::new(&spec.binary);
         let plan = place(&mut cmd, &spec, 5 << 30, 8 << 30, 0, None)
@@ -960,6 +973,10 @@ CUDA1: B (8000 MiB, 6000 MiB free)'",
             .unwrap();
         assert_eq!(plan.devices, "CUDA0");
         assert!(plan.host.is_none());
+        assert_eq!(
+            cmd.as_std().get_args().collect::<Vec<_>>(),
+            ["--device", "CUDA0"]
+        );
     }
 }
 

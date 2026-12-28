@@ -35,7 +35,15 @@ impl Pending {
                 execution: spec.execution,
                 context: spec.context,
                 quant: spec.quant.clone(),
-                estimated_bytes: revision.reservation(spec),
+                // GPU placement is still unknown. Queued loads recheck RAM
+                // under the startup lock after this worker has a projection.
+                estimated_bytes: if assets::gpu::accelerated(spec)
+                    && spec.execution == Execution::LlamaCpp
+                {
+                    0
+                } else {
+                    revision.reservation(spec)
+                },
                 in_use: true,
             },
         })
@@ -243,12 +251,11 @@ impl Manager {
         let pending = Pending::new(&spec, &revision, serving);
         // Memory pressure can clear before the next request. Keep the endpoint
         // and its owners registered while the exited worker reserves no RAM.
-        let available = m.available(0);
         m.pending = Arc::downgrade(&pending);
         drop(m);
         let result = tokio::select! {
             _ = lifetime.changed() => return Err(stopped()),
-            result = Worker::spawn(spec, revision, env, available, Some(reservation)) => result,
+            result = Worker::spawn(spec, revision, env, Some(state), Some(reservation)) => result,
         };
         let mut m = state.lock().await;
         drop(lifetime);
@@ -419,10 +426,9 @@ impl Manager {
             }
             error
         };
-        let available = state.lock().await.available(0);
         let worker = tokio::select! {
             _ = cancellation.changed() => return Err(cancelled()),
-            result = Worker::spawn(spec, revision, worker_env, available, Some(reservation)) => result.map_err(reload_error)?,
+            result = Worker::spawn(spec, revision, worker_env, Some(state), Some(reservation)) => result.map_err(reload_error)?,
         };
         let mut m = state.lock().await;
         if cancellation.has_changed().unwrap_or(true) {
@@ -672,5 +678,5 @@ async fn stop_all_invalidates_queued_loads() {
 pub(super) async fn trial_worker(spec: Spec) -> CliResult<Worker> {
     let revision = Revision::read(&spec)?;
     let env = assets::worker_env(&spec)?;
-    Worker::spawn(spec, revision, env, memory::available_memory(0), None).await
+    Worker::spawn(spec, revision, env, None, None).await
 }

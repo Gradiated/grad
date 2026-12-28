@@ -3,6 +3,52 @@ use super::*;
 use std::{collections::BTreeSet, io::Write};
 use tokio::process::Child;
 
+// Drain the managed worker's diagnostics without retaining paths or prompts.
+// A bad model or unsupported flag should not trigger another expensive load.
+async fn device_allocation_failed(mut stderr: impl tokio::io::AsyncRead + Unpin) -> bool {
+    use tokio::io::AsyncReadExt;
+    let mut buffer = [0; 8192];
+    let mut tail = 0;
+    let mut failed = false;
+    while let Ok(n) = stderr.read(&mut buffer[tail..]).await {
+        if n == 0 {
+            break;
+        }
+        let len = n + tail;
+        if !failed {
+            let text = String::from_utf8_lossy(&buffer[..len]).to_ascii_lowercase();
+            failed = text.lines().any(|line| {
+                line.contains("outofdevicememory")
+                    || ((line.contains("cuda") || line.contains("vulkan"))
+                        && (line.contains("out of memory")
+                            || line.contains("failed to allocate")
+                            || line.contains("allocation failed")))
+            });
+        }
+        tail = len.min(256);
+        buffer.copy_within(len - tail..len, 0);
+    }
+    failed
+}
+
+#[tokio::test]
+async fn retry_only_device_allocation_failures() {
+    for line in [
+        "cudaMalloc failed: out of memory",
+        "vk::Device::allocateMemory: ErrorOutOfDeviceMemory",
+        "failed to allocate CUDA0 buffer",
+    ] {
+        assert!(device_allocation_failed(line.as_bytes()).await);
+    }
+    for line in [
+        "CUDA0: GPU\nfailed to allocate CPU buffer",
+        "invalid GGUF",
+        "unknown option",
+    ] {
+        assert!(!device_allocation_failed(line.as_bytes()).await);
+    }
+}
+
 #[derive(PartialEq, Eq)]
 struct FileRevision {
     device: u64,
@@ -271,7 +317,7 @@ impl Worker {
         spec: Spec,
         revision: Revision,
         worker_env: BTreeMap<String, String>,
-        available: u64,
+        state: Option<&Shared>,
         reservation: Option<fs::File>,
     ) -> CliResult<Self> {
         let mut weights = Vec::new();
@@ -289,11 +335,16 @@ impl Worker {
         let required = spec.estimated_bytes(revision.bytes);
         // The GGUF revision already captured the adapter after the base file.
         let adapter = revision.files.get(1).map_or(0, |file| file.bytes);
+        let headroom = async || match state {
+            Some(manager) => manager.lock().await.available(0),
+            None => memory::available_memory(0),
+        };
+        let available = headroom().await;
         let gpu = assets::gpu::place(&mut cmd, &spec, required, available, adapter, None).await?;
         let slots = gpu.as_ref().map_or(1, |p| p.slots);
         let mut projection = gpu.as_ref().and_then(|p| p.host);
         memory::check(projection.map_or(required, |host| host.bytes), available)?;
-        let (mut placement, mut retry) = match gpu {
+        let (mut placement, retry) = match gpu {
             Some(plan) => (Some(plan.devices), plan.retry),
             None => (None, false),
         };
@@ -306,7 +357,6 @@ impl Worker {
             }
             cmd.stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
                 .kill_on_drop(true);
             // Custom binaries may spawn long-lived helpers. Only Grad's own
             // workers should inherit the shared reservation across exec.
@@ -318,35 +368,52 @@ impl Worker {
             launch::bind_lifetime(&mut cmd, shared);
             Ok(cmd.spawn()?)
         };
+        cmd.stderr(if retry { Stdio::piped() } else { Stdio::null() });
         let mut child = spawn(cmd)?;
-        let deadline = Instant::now() + Duration::from_secs(180);
+        let mut diagnostics = child
+            .stderr
+            .take()
+            .map(|pipe| tokio::spawn(device_allocation_failed(pipe)));
+        let startup = Duration::from_secs(180);
+        let mut deadline = Instant::now() + startup;
         loop {
             if let Some(exit) = child.try_wait()? {
                 use std::os::unix::process::ExitStatusExt;
-                if retry && exit.code().is_some_and(|code| code != 0) && Instant::now() < deadline {
+                let retry = match diagnostics.take() {
+                    Some(reader) if !exit.success() && exit.signal() != Some(libc::SIGBUS) => {
+                        matches!(
+                            tokio::time::timeout(Duration::from_secs(1), reader).await,
+                            Ok(Ok(true))
+                        )
+                    }
+                    _ => false,
+                };
+                if retry {
                     // VRAM may have changed since the full-offload probe.
                     // Retry once with a fresh, measured split at the same context.
                     let (mut fallback, _) = launch::worker(&spec, &path, &worker_env)?;
-                    let fitting = assets::gpu::place(
+                    let plan = assets::gpu::place(
                         &mut fallback,
                         &spec,
                         required,
-                        available,
+                        headroom().await,
                         adapter,
                         placement.as_deref().map(|devices| (slots, devices)),
-                    );
-                    let plan = tokio::time::timeout_at(deadline.into(), fitting)
-                        .await
-                        .map_err(|_| err("Timed out loading the model"))??;
+                    )
+                    .await?;
                     if let Some(plan) = plan {
                         projection = plan.host;
-                        memory::check(projection.map_or(required, |host| host.bytes), available)?;
+                        memory::check(
+                            projection.map_or(required, |host| host.bytes),
+                            headroom().await,
+                        )?;
                         if path.try_exists()? {
                             fs::remove_file(&path)?;
                         }
                         placement = Some(plan.devices);
-                        retry = false;
+                        fallback.stderr(Stdio::null());
                         child = spawn(fallback)?;
+                        deadline = Instant::now() + startup;
                         continue;
                     }
                 }
