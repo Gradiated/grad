@@ -175,17 +175,18 @@ impl Failure {
     }
 }
 
-/// object_store keeps its HTTP error type private. Only acknowledge a missing
-/// key when the 404 display ends in a complete S3 error document.
-fn s3_error_code(message: &str) -> Option<String> {
+/// object_store keeps its HTTP error type private.
+fn s3_error_document(message: &str) -> Option<roxmltree::Document<'_>> {
     let (_, body) = message.split_once("404 Not Found: ")?;
-    let xml = roxmltree::Document::parse(body.trim()).ok()?;
-    let root = xml.root_element();
-    if !root.has_tag_name("Error") {
+    roxmltree::Document::parse(body.trim()).ok()
+}
+
+fn s3_error_code(error: roxmltree::Node<'_, '_>) -> Option<String> {
+    if !error.has_tag_name("Error") {
         return None;
     }
 
-    let mut codes = root.children().filter(|n| n.has_tag_name("Code"));
+    let mut codes = error.children().filter(|n| n.has_tag_name("Code"));
     let code = codes.next()?;
     if codes.next().is_some() || code.children().any(|n| n.is_element()) {
         return None;
@@ -204,9 +205,12 @@ fn s3_error_code(message: &str) -> Option<String> {
 fn failure(e: object_store::Error) -> Failure {
     if let object_store::Error::NotFound { source, .. } = &e {
         let message = source.to_string();
-        let missing_bucket = match s3_error_code(&message) {
-            Some(code) => code == "NoSuchBucket",
-            // Wrapped errors have no top-level code. This fallback is for metrics only.
+        // Metrics include errors wrapped by gateways, even under a generic outer code.
+        let missing_bucket = match s3_error_document(&message) {
+            Some(xml) => xml
+                .descendants()
+                .any(|node| s3_error_code(node).as_deref() == Some("NoSuchBucket")),
+            // Some stores append diagnostic text after the XML.
             None => message.contains("<Code>NoSuchBucket</Code>"),
         };
         if missing_bucket {
@@ -670,10 +674,13 @@ impl Objects {
         observe("delete", async {
             match self.open()?.delete(&path).await {
                 // Some compatible stores report a missing key instead of 204.
-                // A missing bucket or ambiguous 404 must still be retried.
+                // Only a complete document with a top-level NoSuchKey confirms deletion.
                 Err(object_store::Error::NotFound { ref source, .. })
                     if matches!(self, Self::S3(_))
-                        && s3_error_code(&source.to_string()).as_deref() == Some("NoSuchKey") =>
+                        && s3_error_document(&source.to_string())
+                            .and_then(|xml| s3_error_code(xml.root_element()))
+                            .as_deref()
+                            == Some("NoSuchKey") =>
                 {
                     Ok(())
                 }
@@ -1311,6 +1318,7 @@ mod tests {
             "<Error><Code>NoSuchBucket</Code></Error> (retry info)",
             "<Envelope><Error><Code>NoSuchBucket</Code></Error></Envelope>",
             "<Error><Details><Error><Code>NoSuchBucket</Code></Error></Details></Error>",
+            "<Error><Code>NotFound</Code><Details><Error><Code>NoSuchBucket</Code></Error></Details></Error>",
             "<Error><Code><![CDATA[NoSuchBucket]]></Code></Error>",
             "<Error><Code>NoSuch<!-- comment -->Bucket</Code></Error>",
         ] {
@@ -1320,6 +1328,8 @@ mod tests {
             "<Error><Code>NoSuchKey</Code></Error>",
             "<Error><Code>NoSuchKey</Code><!-- <Code>NoSuchBucket</Code> --></Error>",
             "<Error><Code>NoSuchKey</Code><Message><![CDATA[<Code>NoSuchBucket</Code>]]></Message></Error>",
+            "<Envelope><!-- <Error><Code>NoSuchBucket</Code></Error> --></Envelope>",
+            "<Error><Code>NotFound</Code><Details><![CDATA[<Error><Code>NoSuchBucket</Code></Error>]]></Details></Error>",
         ] {
             assert!(matches!(failure(gone(body)), Failure::Store(StoreError::NotFound)), "{body}");
         }
