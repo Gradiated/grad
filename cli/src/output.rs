@@ -472,10 +472,24 @@ impl From<std::io::Error> for CliError {
 
 pub type CliResult<T = ()> = Result<T, CliError>;
 
-#[derive(Default)]
-struct Warnings {
-    messages: Vec<String>,
-    markers: Vec<PathBuf>,
+struct Warning {
+    message: String,
+    marker: Option<PathBuf>,
+}
+
+impl Warning {
+    fn pending(&self) -> bool {
+        // A successful explicit sync removes the whole receipt directory.
+        self.marker
+            .as_ref()
+            .is_none_or(|path| !path.exists() && path.parent().is_some_and(|dir| dir.is_dir()))
+    }
+
+    fn mark_shown(self) {
+        if let Some(path) = self.marker {
+            let _ = std::fs::File::create_new(path);
+        }
+    }
 }
 
 /// Where human output goes; JSON mode collects one envelope.
@@ -483,7 +497,7 @@ pub struct Out {
     pub json: bool,
     pub tty: bool,
     /// Warnings for the JSON envelope (`warnings`); human mode prints them as they come.
-    warnings: std::sync::Mutex<Warnings>,
+    warnings: std::sync::Mutex<Vec<Warning>>,
 }
 
 /// Write to stdout and ignore errors: a reader that went away (`grad ... | grep -q`,
@@ -533,45 +547,51 @@ impl Out {
     /// JSON warnings are only visible if the command succeeds. Defer
     /// the marker until the envelope has been written.
     pub fn warn_once(&self, marker: PathBuf, message: String) {
-        if !marker.exists() {
-            self.warning(message, Some(marker));
-        }
+        self.warning(message, Some(marker));
     }
 
     fn warning(&self, message: String, marker: Option<PathBuf>) {
+        let warning = Warning { message, marker };
         if self.json {
             if let Ok(mut w) = self.warnings.lock() {
-                w.messages.push(message);
-                w.markers.extend(marker);
+                w.push(warning);
             }
-        } else if writeln!(std::io::stderr().lock(), "warning: {message}").is_ok() {
-            if let Some(path) = marker {
-                let _ = std::fs::File::create_new(path);
-            }
+        } else if warning.pending()
+            && writeln!(std::io::stderr().lock(), "warning: {}", warning.message).is_ok()
+        {
+            warning.mark_shown();
         }
     }
 
     /// Emit the success envelope (JSON mode) and return Ok.
     pub fn done<T: Serialize>(&self, data: &T) -> CliResult {
         if self.json {
-            let mut v = json!({ "ok": true, "data": data });
-            let warnings = self
-                .warnings
-                .lock()
-                .map(|mut w| std::mem::take(&mut *w))
-                .unwrap_or_default();
-            if !warnings.messages.is_empty() {
-                v["warnings"] = json!(warnings.messages);
-            }
-            let mut o = std::io::stdout().lock();
-            let text = serde_json::to_string_pretty(&v).unwrap_or_default();
-            if writeln!(o, "{text}").and_then(|_| o.flush()).is_ok() {
-                for path in warnings.markers {
-                    let _ = std::fs::File::create_new(path);
-                }
-            }
+            self.write_envelope(data, std::io::stdout().lock());
         }
         Ok(())
+    }
+
+    fn write_envelope(&self, data: &impl Serialize, mut out: impl Write) {
+        let mut v = json!({ "ok": true, "data": data });
+        let mut warnings = self
+            .warnings
+            .lock()
+            .map(|mut w| std::mem::take(&mut *w))
+            .unwrap_or_default();
+        // Another listing may have printed a notice while we fetched the runs.
+        warnings.retain(Warning::pending);
+        if !warnings.is_empty() {
+            v["warnings"] = warnings
+                .iter()
+                .map(|w| Value::String(w.message.clone()))
+                .collect();
+        }
+        let text = serde_json::to_string_pretty(&v).unwrap_or_default();
+        if writeln!(out, "{text}").and_then(|_| out.flush()).is_ok() {
+            for warning in warnings {
+                warning.mark_shown();
+            }
+        }
     }
 
     /// Print a table in human mode.
@@ -872,6 +892,39 @@ mod tests {
         assert_eq!(
             trainer_status_detail(&TrainerStatus::Queued, Some("waiting for GPU")),
             "queued (waiting for GPU)"
+        );
+    }
+
+    #[test]
+    fn overlapping_json_listings_skip_only_notices_already_printed() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("step-notice");
+        let first = Out::new(true);
+        let second = Out::new(true);
+        let failed = Out::new(true);
+        failed.warn_once(marker.clone(), "sync run A".into());
+        failed.write_envelope(&(), &mut [][..]); // Broken output must not consume the notice.
+        assert!(!marker.exists());
+        first.warn_once(marker.clone(), "sync run A".into());
+        second.warn_once(marker.clone(), "sync run A".into());
+        let completed = tempfile::tempdir().unwrap();
+        second.warn_once(
+            completed.path().join("step-notice"),
+            "already synced".into(),
+        );
+        completed.close().unwrap();
+        second.warn("ordinary warning");
+        second.warn_once(dir.path().join("other"), "sync run B".into());
+        let render = |out: &Out| {
+            let mut bytes = Vec::new();
+            out.write_envelope(&(), &mut bytes);
+            serde_json::from_slice::<Value>(&bytes).unwrap()
+        };
+        assert!(!marker.exists());
+        assert_eq!(render(&first)["warnings"], json!(["sync run A"]));
+        assert_eq!(
+            render(&second)["warnings"],
+            json!(["ordinary warning", "sync run B"])
         );
     }
 
