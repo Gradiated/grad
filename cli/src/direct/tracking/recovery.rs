@@ -494,16 +494,7 @@ async fn salvage(
                     job.recovery = Some(Recovery::Reconciling(selection[confirmed..].to_vec()));
                     job.report.offset = batch.offset;
                     if let Err(save) = job.save(dir) {
-                        return Err(CliError::general(
-                            "delivery_save",
-                            format!(
-                                "Could not save sync progress in {}. {} Sync also failed. {}",
-                                dir.display(),
-                                save.message,
-                                error.message
-                            ),
-                        )
-                        .hint("Check disk space and write access, then retry grad runs sync."));
+                        return Err(with_save_failure(error, dir, &save));
                     }
                 }
                 return Err(error);
@@ -516,6 +507,26 @@ async fn salvage(
     job.report.offset = batch.offset;
     job.recovery = Some(outcome);
     job.save(dir)
+}
+
+// A second failure writing the receipt must not hide an API error from
+// scripts or strip the original fix from the terminal output.
+fn with_save_failure(mut error: CliError, dir: &Path, save: &CliError) -> CliError {
+    let detail = format!(
+        "\nCould not save sync progress in {}. {}",
+        dir.display(),
+        save.message
+    );
+    error.message.push_str(&detail);
+    if let Some((text, _)) = &mut error.human {
+        text.push_str(&detail);
+    }
+    let hint = error.hint.get_or_insert_default();
+    if !hint.is_empty() {
+        hint.push(' ');
+    }
+    hint.push_str("Check disk space and write access before retrying grad runs sync.");
+    error
 }
 
 fn device_metric(p: grad_sdk::MetricPoint) -> DeviceMetric {
@@ -902,6 +913,29 @@ fn interrupted_outcome(directory: &Path, has_receipt: bool) -> io::Result<Status
     } else {
         Status::Failed
     })
+}
+
+#[test]
+fn a_failed_receipt_write_preserves_the_sync_error_and_both_remedies() {
+    let mut error = CliError::new(crate::output::EXIT_AUTH, "unauthorized", "POST failed")
+        .hint("Run grad login.");
+    error.status = Some(401);
+    error.request_id = Some("req_test".into());
+    error.human = Some(("Sign in again.".into(), None));
+    let save = CliError::general("io", "Disk full");
+    let combined = with_save_failure(error, Path::new("outbox"), &save);
+    let json = combined.envelope();
+    assert_eq!(json["error"]["exit_code"], 3);
+    assert_eq!(json["error"]["status"], 401);
+    assert_eq!(json["error"]["request_id"], "req_test");
+    assert_eq!(json["error"]["code"], "unauthorized");
+    assert!(combined.message.starts_with("POST failed\n"));
+    assert!(combined.message.contains("Disk full"));
+    assert!(combined.human.unwrap().0.contains("Disk full"));
+    assert!(combined
+        .hint
+        .unwrap()
+        .starts_with("Run grad login. Check disk space"));
 }
 
 #[test]
