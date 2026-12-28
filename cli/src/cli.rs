@@ -1907,7 +1907,13 @@ pub enum RunsCmd {
         yes: bool,
     },
     /// Finish sending pending local run reports and models to the original workspace
-    Sync,
+    Sync {
+        /// Only sync this pending local run
+        run_id: Option<String>,
+        /// Verify a restored run against its original records.sha256 from a trusted copy
+        #[arg(long, requires = "run_id", value_name = "SHA256")]
+        dataset_sha256: Option<String>,
+    },
     /// Plan a training run: resolve defaults and estimate cost ($0)
     #[command(after_help = "\
 Examples:

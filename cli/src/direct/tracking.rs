@@ -520,7 +520,8 @@ async fn model_snapshot(path: PathBuf, digest: String) -> CliResult<tempfile::Te
 pub(crate) async fn retry(ctx: &Ctx, client: &Client) {
     if owner(client).is_some()
         && !matches!(
-            tokio::time::timeout(Duration::from_secs(4), sync(ctx, client, false)).await,
+            tokio::time::timeout(Duration::from_secs(4), sync(ctx, client, Replay::Automatic))
+                .await,
             Ok(Ok(_))
         )
     {
@@ -529,10 +530,43 @@ pub(crate) async fn retry(ctx: &Ctx, client: &Client) {
     }
 }
 
-pub(crate) async fn sync(ctx: &Ctx, client: &Client, transfers: bool) -> CliResult<Vec<Value>> {
+#[derive(Clone, Copy)]
+pub(crate) enum Replay<'a> {
+    Automatic,
+    All,
+    Run(&'a str, Option<&'a str>),
+}
+
+pub(crate) async fn sync(ctx: &Ctx, client: &Client, replay: Replay<'_>) -> CliResult<Vec<Value>> {
     let account = owner(client)
         .ok_or_else(|| CliError::usage("Sign in with grad login to sync local runs."))?;
     let root = outbox()?;
+    if let Replay::Run(id, expected) = replay {
+        if !id
+            .strip_prefix("run_")
+            .is_some_and(|s| s.len() == 24 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            return Err(CliError::usage(
+                "Use the full local run ID shown by grad runs sync.",
+            ));
+        }
+        if expected
+            .is_some_and(|sha| sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            return Err(CliError::usage(
+                "Expected a 64-digit hexadecimal dataset SHA-256.",
+            ));
+        }
+        let dir = root.join(id);
+        if dir.try_exists()? && dir.symlink_metadata()?.is_dir() {
+            if let Some(run) = recovery::resume(ctx, client, &account, &dir, replay).await? {
+                return Ok(vec![run]);
+            }
+        }
+        return Err(CliError::usage(format!(
+            "No delivery ready for {id}. Check the original account and run directory, or retry after training or another sync finishes."
+        )));
+    }
     if !root.try_exists()? {
         return Ok(Vec::new());
     }
@@ -548,7 +582,7 @@ pub(crate) async fn sync(ctx: &Ctx, client: &Client, transfers: bool) -> CliResu
                 continue;
             }
         };
-        match recovery::resume(ctx, client, &account, &dir, transfers).await {
+        match recovery::resume(ctx, client, &account, &dir, replay).await {
             Ok(Some(run)) => delivered.push(run),
             Ok(None) => {}
             Err(mut err) => {

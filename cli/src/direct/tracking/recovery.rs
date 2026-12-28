@@ -16,8 +16,9 @@ pub(super) async fn resume(
     client: &Client,
     account: &Owner,
     dir: &Path,
-    transfers: bool,
+    replay: Replay<'_>,
 ) -> CliResult<Option<Value>> {
+    let transfers = !matches!(replay, Replay::Automatic);
     let path = dir.join("state.json");
     // Older CLIs parked receipts here when the training volume was missing.
     let old = dir.join("unstarted.json");
@@ -66,6 +67,15 @@ pub(super) async fn resume(
     if !job.owner.matches(account) {
         return Ok(None);
     }
+    let expected = match replay {
+        Replay::Run(id, _) if job.report.run_id != id => {
+            return Err(CliError::usage(
+                "The saved delivery belongs to a different run.",
+            ));
+        }
+        Replay::Run(_, expected) => expected,
+        _ => None,
+    };
     let parked = source == &old;
     let missing_snapshot = job.report.dataset_sha256.is_empty();
     // Decide from the local outbox alone. Automatic replay must not touch
@@ -76,10 +86,16 @@ pub(super) async fn resume(
     {
         return Ok(None);
     }
-    if job.report.status == Status::Running || parked || missing_snapshot {
-        if !recover(ctx, &mut job, dir, parked, transfers)? {
-            return Ok(None);
-        }
+    let recovering = job.report.status == Status::Running || parked || missing_snapshot;
+    if recovering && !recover(ctx, &mut job, dir, parked, replay)? {
+        return Ok(None);
+    }
+    if expected.is_some_and(|sha| !sha.eq_ignore_ascii_case(&job.report.dataset_sha256)) {
+        return Err(CliError::usage(
+            "The supplied dataset SHA-256 does not match the saved run. Check the original backup and restore the matching run directory.",
+        ));
+    }
+    if recovering {
         job.save(dir)?;
     }
     // A previous sync may have stopped between saving and removing the
@@ -110,8 +126,16 @@ fn recover(
     job: &mut Delivery,
     dir: &Path,
     parked: bool,
-    transfers: bool,
+    replay: Replay<'_>,
 ) -> CliResult<bool> {
+    let transfers = !matches!(replay, Replay::Automatic);
+    let skip = |message: String| {
+        if matches!(replay, Replay::Run(..)) {
+            return Err(CliError::usage(message));
+        }
+        ctx.out.warn(message);
+        Ok(false)
+    };
     let guard = match File::open(job.directory.join(".run.lock")) {
         Ok(file) => Some(file),
         // Older runs predate the lock. New trainers create it before the snapshot.
@@ -139,7 +163,7 @@ fn recover(
             return Err(job.unavailable());
         }
         if transfers {
-            ctx.out.warn(format!(
+            return skip(format!(
                 "Skipped {}. Restore {} and retry grad runs sync.",
                 job.report.run_id,
                 bundle.display()
@@ -163,32 +187,40 @@ fn recover(
                 return Err(job.unavailable());
             }
         } else if !records.try_exists()? && (parked || checkpoints::is_empty(dir)) {
-            ctx.out.warn(format!(
+            return skip(format!(
                 "Skipped {}. Restore {} and retry grad runs sync. If the run never started, move {} to a private backup outside device-reports to stop retries.",
                 job.report.run_id, job.directory.display(), dir.display()
             ));
-            return Ok(false);
         }
         let expects_model =
             job.owner.models && job.report.config.adapter.merge_on_export != Some(true);
         if parked && !has_receipt && expects_model && bundle.try_exists()? {
-            ctx.out.warn(format!(
+            return skip(format!(
                 "Skipped {}. Restore its missing model digest (bundle.sha256) in {} and retry grad runs sync.",
                 job.report.run_id, dir.display()
             ));
-            return Ok(false);
         }
         if let Some(digest) = checkpoints::snapshot(dir)? {
             job.report.dataset_sha256 = digest;
             job.verify_snapshot()?;
         } else if parked {
-            // The adapter digest only authenticates the model. After a
-            // volume restore, the dataset needs its own trusted digest.
-            ctx.out.warn(format!(
-                "Skipped {}. Restore the original recovery checkpoint in {} and retry grad runs sync to verify the dataset.",
-                job.report.run_id, dir.display()
-            ));
-            return Ok(false);
+            // The adapter proves model identity only. A trusted external
+            // fingerprint can fill a missing digest, never replace one.
+            if has_receipt && matches!(replay, Replay::Run(_, Some(_))) {
+                // Compare with the caller's fingerprint before saving the
+                // recovered receipt, just as for a checkpoint-backed run.
+                job.verify_snapshot()?;
+            } else {
+                let mut hint = format!(
+                    "Skipped {}. Restore its original recovery checkpoint in {}.",
+                    job.report.run_id,
+                    dir.display()
+                );
+                if has_receipt {
+                    hint.push_str(&format!(" If no checkpoint exists, use grad runs sync {} --dataset-sha256 <SHA256> with the original records.sha256 from an independent backup.", job.report.run_id));
+                }
+                return skip(hint);
+            }
         }
     }
     if job.report.status != Status::Running {
@@ -235,10 +267,10 @@ fn automatic_recovery_skips_a_checkpoint_published_after_the_first_scan() {
     let archive = dir.join(format!("1-{}.recovery", "0".repeat(64)));
     fs::write(&archive, b"checkpoint").unwrap();
     drop(trainer);
-    assert!(!recover(&ctx, &mut job, dir, false, false).unwrap());
+    assert!(!recover(&ctx, &mut job, dir, false, Replay::Automatic).unwrap());
     assert!(job.report.dataset_sha256.is_empty());
     assert!(archive.exists());
-    let error = recover(&ctx, &mut job, dir, false, true).unwrap_err();
+    let error = recover(&ctx, &mut job, dir, false, Replay::All).unwrap_err();
     assert!(error.message.contains("checkpoint has changed"));
 }
 
@@ -263,8 +295,8 @@ fn partial_restore_requires_the_saved_adapter_and_a_verified_parked_snapshot() {
             "owner": {"server":"test", "workspace":"test", "identity":"test", "models":true}
         }))
         .unwrap();
-        for transfers in [false, true] {
-            assert!(!recover(&ctx, &mut job, dir, false, transfers).unwrap());
+        for replay in [Replay::Automatic, Replay::All] {
+            assert!(!recover(&ctx, &mut job, dir, false, replay).unwrap());
             assert_eq!(job.report.status, Status::Running);
         }
         fs::write(&adapter, b"adapter").unwrap();
@@ -272,12 +304,12 @@ fn partial_restore_requires_the_saved_adapter_and_a_verified_parked_snapshot() {
             // A parked receipt outlived its original volume. The matching
             // adapter cannot authenticate a different dataset's fingerprint.
             fs::write(run.path().join("records.sha256"), "2".repeat(64)).unwrap();
-            assert!(!recover(&ctx, &mut job, dir, true, true).unwrap());
+            assert!(!recover(&ctx, &mut job, dir, true, Replay::All).unwrap());
             assert!(job.report.dataset_sha256.is_empty());
             assert_eq!(job.report.status, Status::Running);
             fs::write(run.path().join("records.sha256"), &records).unwrap();
         }
-        assert!(recover(&ctx, &mut job, dir, false, true).unwrap());
+        assert!(recover(&ctx, &mut job, dir, false, Replay::All).unwrap());
         assert_eq!(job.report.status, Status::Completed);
         assert_eq!(job.bundle_sha.as_ref(), Some(&digest));
         fs::remove_file(&adapter).unwrap();

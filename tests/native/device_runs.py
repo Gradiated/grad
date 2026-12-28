@@ -399,6 +399,33 @@ def exercise(home, args):
             if offline:
                 cli("runs", "list")
                 assert parked.exists() and not journal.exists()
+                # A supplied digest cannot replace the original checkpoint's.
+                verify = ("runs", "sync", run_id, "--dataset-sha256")
+                cli(*verify, "0" * 64, expect_error="does not match the saved run")
+                # Simulate an older login without checkpoint backup.
+                pending = parked.read_bytes()
+                held = [path.rename(home / path.name) for path in parked.parent.glob("*.recovery")]
+                assert held
+                cli("runs", "list")
+                assert cli("runs", "sync", expect_warning=f"sync {run_id} --dataset-sha256")["delivered"] == 0
+                cli("runs", "sync", run_id, expect_error="--dataset-sha256")
+                cli("runs", "sync", "--dataset-sha256", expected, expect_error="RUN_ID")
+                cli("runs", "sync", "../other", expect_error="full local run ID")
+                cli(*verify, "bad", expect_error="64-digit")
+                cli(*verify, "0" * 64, expect_error="does not match the saved run")
+                assert parked.read_bytes() == pending and not journal.exists()
+                # Targeted sync must not process unrelated damaged receipts.
+                (stalled / "state.json").write_text("{")
+                assert cli(*verify, expected.upper())["delivered"] == 1
+                assert not parked.exists() and not journal.exists()
+                (stalled / "state.json").write_text(json.dumps(stale))
+                # Replay a crash after promotion, including the original
+                # checkpoint uploads, against the same workspace run.
+                parked.parent.mkdir(exist_ok=True)
+                parked.write_bytes(pending)
+                receipt.write_text(digest)
+                for path in held:
+                    path.rename(parked.parent / path.name)
                 saved["report"]["dataset_sha256"] = (original / "records.sha256").read_text()
                 journal.write_text(json.dumps(saved))
             assert cli("runs", "sync")["delivered"] == 1
