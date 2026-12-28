@@ -343,11 +343,6 @@ fn recover(
             ));
         }
     }
-    // Verify once under the trainer lock before reconstructing the receipt.
-    // resume checks any caller-supplied digest before saving or reporting.
-    if missing_snapshot || job.report.status == Status::Running {
-        job.verify_snapshot()?;
-    }
     if has_receipt
         && job.owner.models
         && job.bundle_sha.is_none()
@@ -355,19 +350,19 @@ fn recover(
     {
         job.bundle_sha = Some(fs::read_to_string(&receipt).map_err(|_| job.unavailable())?);
     }
-    if job.report.status != Status::Running {
-        return Ok(true);
+    if job.report.status == Status::Running {
+        let outcome = match bundle.symlink_metadata() {
+            Ok(meta) if meta.is_file() => Status::Completed,
+            Err(e) if e.kind() == io::ErrorKind::NotFound && !has_receipt => Status::Failed,
+            _ => return Err(job.unavailable()),
+        };
+        // A missing bundle can also mean the volume disconnected. Confirm
+        // the dataset is still there before committing the inferred outcome.
+        job.verify_snapshot()?;
+        job.report.status = outcome;
+    } else if missing_snapshot {
+        job.verify_snapshot()?;
     }
-    let complete = match bundle.symlink_metadata() {
-        Ok(meta) if meta.is_file() => true,
-        Err(e) if e.kind() == io::ErrorKind::NotFound && !has_receipt => false,
-        _ => return Err(job.unavailable()),
-    };
-    job.report.status = if complete {
-        Status::Completed
-    } else {
-        Status::Failed
-    };
     Ok(true)
 }
 

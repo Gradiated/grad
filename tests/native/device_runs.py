@@ -60,6 +60,14 @@ def exercise(home, args):
                            for w in reply.get("warnings", []))
         return reply["data"]
 
+    def report_first_step(report, row):
+        first = json.loads(row)
+        batch = dict(report, metrics=[{k: first[k] for k in ("step", "tokens", "loss")}])
+        request = urllib.request.Request(url + "/v1/device-runs", json.dumps(batch).encode(),
+                                         {"Content-Type": "application/json", "Authorization": f"Bearer {key}"})
+        with urllib.request.urlopen(request, timeout=5) as response:
+            assert json.load(response)["offset"] == 1
+
     def start():
         process = subprocess.Popen([server], env=env, cwd=home)
         for _ in range(100):
@@ -299,19 +307,35 @@ def exercise(home, args):
             cli("runs", "sync", expect_error="run_unavailable")
             assert json.loads(journal.read_text()) == saved
             if offline:
-                # The outbox alone is sufficient for a failed or cancelled
-                # launch with a confirmed dataset and no metric cursor.
+                # The outbox can finish a known failure or cancellation with
+                # or without prior progress after the run directory is gone.
                 for outcome in ("failed", "cancelled"):
                     terminal = json.loads(journal.read_text())
                     terminal_id = "run_" + secrets.token_hex(12)
                     terminal["report"].update(run_id=terminal_id, status=outcome, offset=0)
                     terminal["report"]["dataset_sha256"] = (moved / "records.sha256").read_text()
                     terminal["position"] = 0
+                    if outcome == "cancelled":
+                        with (moved / "metrics.jsonl").open("rb") as log:
+                            first_row = log.readline()
+                        report_first_step(dict(terminal["report"], status="running"), first_row)
+                        terminal["report"]["offset"] = 1
+                        terminal["position"] = len(first_row)
                     queue = journal.parent.parent / terminal_id
                     queue.mkdir()
-                    (queue / "state.json").write_text(json.dumps(terminal))
+                    state_file = queue / "state.json"
+                    if outcome == "cancelled":
+                        # Without a known outcome, an absent volume is inconclusive.
+                        running = dict(terminal, report=dict(terminal["report"], status="running"))
+                        state_file.write_text(json.dumps(running))
+                        cli("runs", "sync", terminal_id, expect_error="run_unavailable")
+                        assert json.loads(state_file.read_text()) == running
+                    state_file.write_text(json.dumps(terminal))
                     assert cli("runs", "sync", terminal_id.upper())["delivered"] == 1
-                    assert cli("runs", "get", terminal_id, user="observer")["status"] == outcome
+                    remote = cli("runs", "get", terminal_id, user="observer")
+                    assert remote["status"] == outcome
+                    if outcome == "cancelled":
+                        assert remote["current_step"] == 1
                     assert not queue.exists()
             moved.rename(original)
             # A killed launch without a snapshot must not poison future syncs.
@@ -485,14 +509,9 @@ def exercise(home, args):
                 rows = metrics.read_bytes().splitlines(keepends=True)
                 final_step = json.loads(rows[-1])["step"]
                 metrics_id = "run_" + secrets.token_hex(12)
-                first = json.loads(rows[0])
                 report = finished["report"]
                 report.update(run_id=metrics_id, status="running", dataset_sha256=expected, offset=0)
-                batch = dict(report, metrics=[{k: first[k] for k in ("step", "tokens", "loss")}])
-                request = urllib.request.Request(url + "/v1/device-runs", json.dumps(batch).encode(),
-                                                 {"Content-Type": "application/json", "Authorization": f"Bearer {key}"})
-                with urllib.request.urlopen(request, timeout=5) as response:
-                    assert json.load(response)["offset"] == 1
+                report_first_step(report, rows[0])
                 report.update(status="completed", offset=1)
                 finished["position"] = len(rows[0])
                 queue = parked.parent.parent / metrics_id

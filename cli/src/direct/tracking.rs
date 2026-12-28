@@ -121,8 +121,7 @@ fn outbox() -> CliResult<PathBuf> {
 const METRIC_BATCH_SIZE: usize = 128;
 
 fn read_metrics(path: &Path, start: u64, status: &Status) -> io::Result<(Vec<DeviceMetric>, u64)> {
-    // The trainer creates the log before publishing the adapter. A missing
-    // file can mean "no steps yet" only before successful completion.
+    // The trainer creates the log before publishing the adapter.
     let completed = *status == Status::Completed;
     if completed && !path.symlink_metadata()?.is_file() {
         return Err(io::Error::other("Expected a regular metrics file."));
@@ -131,6 +130,17 @@ fn read_metrics(path: &Path, start: u64, status: &Status) -> io::Result<(Vec<Dev
         Ok(f) => f,
         Err(e) if !completed && start == 0 && e.kind() == io::ErrorKind::NotFound => {
             return Ok((vec![], 0))
+        }
+        // Keep the acknowledged cursor when the entire run was removed.
+        // A missing log alone may be a partial restore.
+        Err(e)
+            if e.kind() == io::ErrorKind::NotFound
+                && matches!(status, Status::Failed | Status::Cancelled)
+                && path
+                    .parent()
+                    .is_some_and(|dir| matches!(dir.try_exists(), Ok(false))) =>
+        {
+            return Ok((vec![], start))
         }
         Err(e) => return Err(e),
     };
@@ -690,6 +700,22 @@ pub(crate) async fn sync(ctx: &Ctx, client: &Client, replay: Replay<'_>) -> CliR
         }
     }
     first_error.map_or(Ok(delivered), Err)
+}
+
+#[test]
+fn only_confirmed_failures_and_cancellations_can_finish_without_the_synced_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("metrics.jsonl");
+    for status in [Status::Failed, Status::Cancelled] {
+        assert!(read_metrics(&path, 42, &status).is_err());
+    }
+    dir.close().unwrap();
+    for status in [Status::Failed, Status::Cancelled] {
+        assert_eq!(read_metrics(&path, 42, &status).unwrap(), (vec![], 42));
+    }
+    for status in [Status::Running, Status::Completed] {
+        assert!(read_metrics(&path, 42, &status).is_err());
+    }
 }
 
 #[test]
