@@ -210,6 +210,19 @@ class ValidatorTests(unittest.TestCase):
         for text, want in cases.items():
             self.assertEqual(validators._extract_last_boxed(text), want, text)
 
+    def test_final_number_keeps_the_exponent_with_its_mantissa(self) -> None:
+        _, score = build_validator("final_number")
+        self.assertEqual(score("Work\n#### 1.2e3", "1,200"), 1.0)
+        self.assertEqual(score("#### 1.2e3", "3"), 0.0)
+        self.assertEqual(score("-2.5E+3", "-2500"), 1.0)
+        self.assertEqual(score("1.2e3, then .5e2", "50"), 1.0)
+        self.assertEqual(score("1.e2", "100"), 1.0)
+        self.assertEqual(score("1e309", "309"), 0.0)
+
+        reference = extract_reference_text({"expected_output": 0.00001})
+        self.assertEqual(score("0.00001", reference), 1.0)
+        self.assertEqual(score("9e-5", reference), 0.0)
+
     def test_final_number_and_choice(self) -> None:
         self.assertTrue(final_number_matches("Work\n#### 1,234.5", "1234.5"))
         self.assertTrue(final_number_matches("Total is -7", "#### -7"))

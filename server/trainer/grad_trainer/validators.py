@@ -37,7 +37,7 @@ _ABS_TOL = 1e-9
 _REL_TOL = 1e-6
 _MAX_MATH_DEPTH = 48
 
-_NUMBER_RE = re.compile(r"(?<!\d)-?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)")
+_NUMBER_RE = re.compile(r"(?<!\d)-?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?")
 # The possessive *+ repeats match the same text as plain ones here, without cubic backtracking
 # over a long run of asterisks or spaces after "Answer".
 _CHOICE_PATTERNS: tuple[re.Pattern[str], ...] = (
