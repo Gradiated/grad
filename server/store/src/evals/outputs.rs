@@ -120,6 +120,7 @@ impl Store {
 
     pub async fn insert_eval_outputs(
         &self,
+        ws: &str,
         id: &str,
         guard: &Guard<'_>,
         mut rows: Vec<Value>,
@@ -133,6 +134,22 @@ impl Store {
         };
         for row in &mut rows {
             row["id"] = json!(new_id("evout"));
+            // Never trust a client-supplied key. Keep the upload protected until commit.
+            row["trajectory_key"] = Value::Null;
+            if !row["trajectory"].is_null() {
+                let bytes = serde_json::to_vec(&row["trajectory"])
+                    .map_err(|_| StoreError::InvalidRecord)?;
+                if bytes.len() > 16 * 1024 {
+                    let key = format!(
+                        "evals/{ws}/{id}/trajectories/{}.json",
+                        crate::blobs::hash(&bytes)
+                    );
+                    crate::maintenance::protect_blob(&tx, &key).await?;
+                    self.objects()?.put(&key, bytes).await?;
+                    row["trajectory"] = Value::Null;
+                    row["trajectory_key"] = json!(key);
+                }
+            }
         }
         let batch=tx.query_one("WITH inserted AS (INSERT INTO grad_eval_outputs
             (id,eval_id,attempt,task_index,task_id,model,sample_index,record,input,output,expected_output,scores,error,

@@ -9,5 +9,5 @@ WITH expired AS (
     RETURNING trajectory_key
 )
 INSERT INTO grad_content_cleanup(key)
-SELECT trajectory_key FROM removed WHERE trajectory_key IS NOT NULL
+SELECT DISTINCT trajectory_key FROM removed WHERE trajectory_key IS NOT NULL
 ON CONFLICT (key) DO UPDATE SET queued_at=now()

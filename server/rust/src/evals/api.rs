@@ -535,8 +535,6 @@ pub(super) async fn insert(
                     / 1e8
             )
         };
-        // Never allow an output to supply a storage key. Only the server can mint one.
-        row.as_object_mut().unwrap().remove("trajectory_key");
         if !row["trajectory"].is_null() {
             let trajectory = &row["trajectory"];
             if !trajectory["messages"].is_array()
@@ -545,21 +543,10 @@ pub(super) async fn insert(
             {
                 return Err(Problem::invalid("Malformed evaluation trajectory."));
             }
-            let bytes = serde_json::to_vec(trajectory).unwrap();
-            if bytes.len() > 16 * 1024 {
-                let key = format!(
-                    "evals/{ws}/{}/trajectories/{}.json",
-                    text(eval, "id"),
-                    hex::encode(Sha256::digest(&bytes))
-                );
-                store.objects()?.put(&key, bytes).await?;
-                row["trajectory"] = Value::Null;
-                row["trajectory_key"] = json!(key);
-            }
         }
     }
     Ok(store
-        .insert_eval_outputs(text(eval, "id"), guard, rows)
+        .insert_eval_outputs(ws, text(eval, "id"), guard, rows)
         .await?)
 }
 

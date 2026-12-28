@@ -25,7 +25,7 @@ impl Store {
             WHERE a.workspace_id=$1 AND a.run_id=j.id AND j.workspace_id=$1
             AND a.kind='checkpoint' AND NOT a.best AND NOT a.final
             AND a.expired_at IS NULL AND a.expires_at>now()
-            AND j.finished_at<=now()-make_interval(days=>$2)",
+            AND j.status='completed' AND j.finished_at<=now()-make_interval(days=>$2)",
             &[&ws, &days],
         )
         .await?;
@@ -78,7 +78,7 @@ impl Store {
             .query_one(
                 "SELECT EXISTS (SELECT FROM grad_dataset_consumers
               WHERE workspace_id=$1 AND dataset_id=$2 AND last_use>now()-make_interval(days=>$3))
-           OR EXISTS (SELECT FROM grad_dataset_versions WHERE dataset_id=$2 AND state='pending')",
+           OR ($3>0 AND EXISTS (SELECT FROM grad_dataset_versions WHERE dataset_id=$2 AND state='pending'))",
                 &[&ws, &id, &days.unwrap_or(0)],
             )
             .await?;
@@ -100,9 +100,27 @@ impl Store {
             &[&id],
         )
         .await?;
+        // A scheduled or paused source must outlive its expired content. Rebind
+        // it to a new empty dataset so old version IDs can never alias new rows.
+        let replacement = crate::new_id("ds");
+        if days.is_some() {
+            tx.execute(
+                "WITH dest AS (
+                   INSERT INTO grad_datasets(id,workspace_id,name,created_at,updated_at)
+                   SELECT $3,$1,$3,now(),now() WHERE EXISTS (
+                     SELECT FROM grad_sources WHERE dataset_id=$2 AND workspace_id=$1)
+                   RETURNING id
+                 ) UPDATE grad_sources SET dataset_id=dest.id,pending_records=0,last_version_at=NULL
+                   FROM dest WHERE dataset_id=$2 AND workspace_id=$1",
+                &[&ws, &id, &replacement],
+            )
+            .await?;
+        }
         tx.execute(
-            "DELETE FROM grad_datasets WHERE id=$1 AND workspace_id=$2",
-            &[&id, &ws],
+            "WITH removed AS (
+               DELETE FROM grad_datasets WHERE id=$1 AND workspace_id=$2 RETURNING name
+             ) UPDATE grad_datasets SET name=removed.name FROM removed WHERE id=$3",
+            &[&id, &ws, &replacement],
         )
         .await?;
         Ok(true)

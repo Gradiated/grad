@@ -3090,7 +3090,7 @@ async fn eval_handoffs_preserve_progress_and_fence_superseded_leases() {
         Err(StoreError::Conflict)
     ));
     let row = json!({"task_index":0,"task_id":"x","model":"m","sample_index":0,"record":{},"input":[],"output":"yes","prompt_tokens":4});
-    s.insert_eval_outputs("eval", &evals::Guard::Worker(&second), vec![row])
+    s.insert_eval_outputs("a", "eval", &evals::Guard::Worker(&second), vec![row])
         .await
         .unwrap();
     s.abandon_eval("eval", &second, true, None).await.unwrap();
@@ -5430,6 +5430,82 @@ async fn workspace_retention_protects_active_runs_and_preserves_history() {
 }
 
 #[tokio::test]
+async fn retention_preserves_source_configuration_and_allows_explicit_pending_deletion() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    s.push_records(
+        "a",
+        "logs",
+        &[json!({"id":"x","prompt":"one"})],
+        json!({}),
+        None,
+    )
+    .await
+    .unwrap();
+    let c = s.db().await.unwrap();
+    c.batch_execute("UPDATE grad_datasets SET updated_at=now()-interval '10 days';
+        INSERT INTO grad_sources(id,workspace_id,dataset_id,provider,schedule,status,created_at,updated_at)
+        SELECT 'src','a',id,'test','daily','paused',now(),now() FROM grad_datasets").await.unwrap();
+    let original: String = c
+        .query_one("SELECT dataset_id FROM grad_sources", &[])
+        .await
+        .unwrap()
+        .get(0);
+    s.expire_content("a", 7).await.unwrap();
+    let replacement:String=c.query_one("SELECT d.id FROM grad_sources s JOIN grad_datasets d ON d.id=s.dataset_id
+        WHERE s.id='src' AND s.status='paused' AND s.schedule='daily' AND d.name='logs' AND d.version=0 AND d.record_count=0",&[]).await.unwrap().get(0);
+    assert_ne!(original, replacement);
+    assert!(c
+        .query_opt(
+            "SELECT FROM grad_dataset_parts WHERE dataset_id=$1",
+            &[&original]
+        )
+        .await
+        .unwrap()
+        .is_none());
+    c.execute(
+        "INSERT INTO grad_dataset_versions(dataset_id,version,created_at) VALUES($1,1,now())",
+        &[&replacement],
+    )
+    .await
+    .unwrap();
+    assert!(s.delete_dataset("a", "logs").await.unwrap());
+    drop(c);
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn retention_only_shortens_checkpoint_lifetimes_for_completed_runs() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    let c = s.db().await.unwrap();
+    c.batch_execute("INSERT INTO grad_jobs(id,workspace_id,kind,status,max_attempts,created_at,updated_at,finished_at)
+        SELECT status,'a','train',status,1,now(),now(),now()-interval '8 days' FROM unnest(ARRAY['completed','failed','stopped_budget']) status;
+        INSERT INTO grad_runs(id,name,dataset_name,dataset_version,recipe_kind,resolved_config,price_per_million_tokens,total_steps)
+        SELECT id,id,'local',0,'sft','{}',0,10 FROM grad_jobs;
+        INSERT INTO grad_artifacts(id,workspace_id,kind,run_id,attempt,step,base_model,recipe_kind,storage_key,sha256,size_bytes,created_at,expires_at)
+        SELECT 'ck_'||id,'a','checkpoint',id,1,10,'base','sft',id,'digest',1,now(),now()+interval '1 day' FROM grad_jobs").await.unwrap();
+    s.expire_content("a", 7).await.unwrap();
+    let shortened: String = c
+        .query_one(
+            "SELECT run_id FROM grad_artifacts WHERE expires_at<=now()",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(shortened, "completed");
+    drop(c);
+    db.cleanup().await;
+}
+
+#[tokio::test]
 async fn retention_keeps_in_use_eval_outputs_then_removes_the_trajectory() {
     let Some(db) = Database::new().await else {
         return;
@@ -5437,14 +5513,29 @@ async fn retention_keeps_in_use_eval_outputs_then_removes_the_trajectory() {
     let s = &db.store;
     queued_eval(s).await;
     let c = s.db().await.unwrap();
-    let key = format!("evals/a/eval/trajectories/{}.json", "a".repeat(64));
-    s.objects().unwrap().put(&key, vec![1]).await.unwrap();
-    c.execute("INSERT INTO grad_eval_outputs(id,eval_id,attempt,task_index,task_id,model,sample_index,record,input,created_at,trajectory_key)
-       VALUES ('answer','eval',1,0,'task','m',0,'{}','{}',now(),$1)",&[&key]).await.unwrap();
+    let lease = claim_eval_attempt(s, 1).await;
+    let outputs = (0..2).map(|i| json!({"task_index":i,"task_id":"task","model":"m","sample_index":0,"record":{},"input":[],"trajectory":{"messages":["x".repeat(17000)]}})).collect();
+    s.insert_eval_outputs("a", "eval", &evals::Guard::Worker(&lease), outputs)
+        .await
+        .unwrap();
+    let keys = c
+        .query(
+            "SELECT trajectory_key FROM grad_eval_outputs WHERE eval_id='eval'",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(keys.len(), 2);
+    let key: String = keys[0].get(0);
+    assert_eq!(keys[1].get::<_, String>(0), key);
+    assert!(s.objects().unwrap().head(&key).await.is_ok());
     c.execute("UPDATE grad_jobs SET status='completed',finished_at=now()-interval '10 days' WHERE id='eval'",&[]).await.unwrap();
     s.expire_content("a", 7).await.unwrap();
     assert!(c
-        .query_opt("SELECT FROM grad_eval_outputs WHERE id='answer'", &[])
+        .query_opt(
+            "SELECT FROM grad_eval_outputs WHERE eval_id='eval' LIMIT 1",
+            &[]
+        )
         .await
         .unwrap()
         .is_some());
@@ -5456,7 +5547,10 @@ async fn retention_keeps_in_use_eval_outputs_then_removes_the_trajectory() {
     .unwrap();
     s.expire_content("a", 7).await.unwrap();
     assert!(c
-        .query_opt("SELECT FROM grad_eval_outputs WHERE id='answer'", &[])
+        .query_opt(
+            "SELECT FROM grad_eval_outputs WHERE eval_id='eval' LIMIT 1",
+            &[]
+        )
         .await
         .unwrap()
         .is_none());
