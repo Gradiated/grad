@@ -5,6 +5,7 @@ use grad_sdk::{Error as SdkError, TrainerStatus};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::io::{IsTerminal, Write};
+use std::path::PathBuf;
 
 pub const EXIT_ERROR: i32 = 1;
 pub const EXIT_USAGE: i32 = 2;
@@ -471,12 +472,18 @@ impl From<std::io::Error> for CliError {
 
 pub type CliResult<T = ()> = Result<T, CliError>;
 
+#[derive(Default)]
+struct Warnings {
+    messages: Vec<String>,
+    markers: Vec<PathBuf>,
+}
+
 /// Where human output goes; JSON mode collects one envelope.
 pub struct Out {
     pub json: bool,
     pub tty: bool,
     /// Warnings for the JSON envelope (`warnings`); human mode prints them as they come.
-    warnings: std::sync::Mutex<Vec<String>>,
+    warnings: std::sync::Mutex<Warnings>,
 }
 
 /// Write to stdout and ignore errors: a reader that went away (`grad ... | grep -q`,
@@ -499,7 +506,7 @@ impl Out {
         Out {
             json,
             tty: std::io::stdout().is_terminal(),
-            warnings: std::sync::Mutex::new(Vec::new()),
+            warnings: Default::default(),
         }
     }
 
@@ -520,13 +527,27 @@ impl Out {
 
     /// A warning: on stderr now, or in the JSON envelope's `warnings`.
     pub fn warn(&self, s: impl Into<String>) {
-        let s = s.into();
+        self.warning(s.into(), None);
+    }
+
+    /// JSON warnings are only visible if the command succeeds. Defer
+    /// the marker until the envelope has been written.
+    pub fn warn_once(&self, marker: PathBuf, message: String) {
+        if !marker.exists() {
+            self.warning(message, Some(marker));
+        }
+    }
+
+    fn warning(&self, message: String, marker: Option<PathBuf>) {
         if self.json {
             if let Ok(mut w) = self.warnings.lock() {
-                w.push(s);
+                w.messages.push(message);
+                w.markers.extend(marker);
             }
-        } else {
-            let _ = writeln!(std::io::stderr().lock(), "warning: {s}");
+        } else if writeln!(std::io::stderr().lock(), "warning: {message}").is_ok() {
+            if let Some(path) = marker {
+                let _ = std::fs::File::create_new(path);
+            }
         }
     }
 
@@ -534,16 +555,21 @@ impl Out {
     pub fn done<T: Serialize>(&self, data: &T) -> CliResult {
         if self.json {
             let mut v = json!({ "ok": true, "data": data });
-            let warnings = self.warnings.lock().map(|w| w.clone()).unwrap_or_default();
-            if !warnings.is_empty() {
-                v["warnings"] = json!(warnings);
+            let warnings = self
+                .warnings
+                .lock()
+                .map(|mut w| std::mem::take(&mut *w))
+                .unwrap_or_default();
+            if !warnings.messages.is_empty() {
+                v["warnings"] = json!(warnings.messages);
             }
             let mut o = std::io::stdout().lock();
-            let _ = writeln!(
-                o,
-                "{}",
-                serde_json::to_string_pretty(&v).unwrap_or_default()
-            );
+            let text = serde_json::to_string_pretty(&v).unwrap_or_default();
+            if writeln!(o, "{text}").and_then(|_| o.flush()).is_ok() {
+                for path in warnings.markers {
+                    let _ = std::fs::File::create_new(path);
+                }
+            }
         }
         Ok(())
     }

@@ -274,7 +274,16 @@ def exercise(home, args):
                 legacy = json.loads(journal.read_text())
                 del legacy["final_step"]
                 journal.write_text(json.dumps(legacy))
+                # A failed JSON listing never prints its queued warnings.
+                cli("runs", "list", "--project", "missing", expect_error="not found in this workspace")
+                assert not (journal.parent / "step-notice").exists()
+                # Lost terminal ACK. The server rejects replay as running,
+                # but the user still needs the specific recovery command.
+                behind = dict(legacy, position=0, report=dict(legacy["report"], offset=0))
+                journal.write_text(json.dumps(behind))
                 cli("runs", "list", expect_warning=f"grad runs sync {run_id} to verify the final step")
+                assert json.loads(journal.read_text()) == behind
+                journal.write_text(json.dumps(legacy))
                 cli("runs", "list")  # The same receipt should only prompt once.
                 cli("runs", "sync", run_id, expect_error="Restore the original run directory")
                 held.rename(adapter)
