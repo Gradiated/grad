@@ -177,25 +177,14 @@ impl Failure {
 
 /// object_store keeps its HTTP error type private. Only acknowledge a missing
 /// key when the 404 display ends in a complete S3 error document.
-fn s3_missing_code(e: &object_store::Error) -> Option<String> {
-    let object_store::Error::NotFound { source, .. } = e else {
-        return None;
-    };
-
-    let message = source.to_string();
-    let xml = message
-        .split_once("404 Not Found: ")
-        .and_then(|(_, body)| roxmltree::Document::parse(body.trim()).ok())
-        .filter(|xml| xml.root_element().has_tag_name("Error"));
-    let Some(xml) = xml else {
-        // Preserve the missing-bucket metric for wrapped errors. Never
-        // acknowledge a deletion from a substring match.
-        return message
-            .contains("<Code>NoSuchBucket</Code>")
-            .then(|| "NoSuchBucket".into());
-    };
-
+fn s3_error_code(message: &str) -> Option<String> {
+    let (_, body) = message.split_once("404 Not Found: ")?;
+    let xml = roxmltree::Document::parse(body.trim()).ok()?;
     let root = xml.root_element();
+    if !root.has_tag_name("Error") {
+        return None;
+    }
+
     let mut codes = root.children().filter(|n| n.has_tag_name("Code"));
     let code = codes.next()?;
     if codes.next().is_some() || code.children().any(|n| n.is_element()) {
@@ -213,11 +202,16 @@ fn s3_missing_code(e: &object_store::Error) -> Option<String> {
 
 /// The store's error in an observed call.
 fn failure(e: object_store::Error) -> Failure {
-    if s3_missing_code(&e).as_deref() == Some("NoSuchBucket") {
-        Failure::NoBucket
-    } else {
-        Failure::Store(err(e))
+    if let object_store::Error::NotFound { source, .. } = &e {
+        let message = source.to_string();
+        // Keep counting wrapped bucket errors. This fallback is for metrics only.
+        if message.contains("<Code>NoSuchBucket</Code>")
+            || s3_error_code(&message).as_deref() == Some("NoSuchBucket")
+        {
+            return Failure::NoBucket;
+        }
     }
+    Failure::Store(err(e))
 }
 
 /// One object storage call. Once it finishes, it's observed on
@@ -675,9 +669,9 @@ impl Objects {
             match self.open()?.delete(&path).await {
                 // Some compatible stores report a missing key instead of 204.
                 // A missing bucket or ambiguous 404 must still be retried.
-                Err(e)
+                Err(object_store::Error::NotFound { ref source, .. })
                     if matches!(self, Self::S3(_))
-                        && s3_missing_code(&e).as_deref() == Some("NoSuchKey") =>
+                        && s3_error_code(&source.to_string()).as_deref() == Some("NoSuchKey") =>
                 {
                     Ok(())
                 }
@@ -1314,6 +1308,7 @@ mod tests {
             "<Error><Code>NoSuchBucket</Code></Error>",
             "<Error><Code>NoSuchBucket</Code></Error> (retry info)",
             "<Envelope><Error><Code>NoSuchBucket</Code></Error></Envelope>",
+            "<Error><Details><Error><Code>NoSuchBucket</Code></Error></Details></Error>",
             "<Error><Code><![CDATA[NoSuchBucket]]></Code></Error>",
             "<Error><Code>NoSuch<!-- comment -->Bucket</Code></Error>",
         ] {
@@ -1587,6 +1582,7 @@ mod tests {
             ("", false),
             ("<html><!-- <Code>NoSuchKey</Code> --></html>", false),
             ("<Other><Code>NoSuchKey</Code></Other>", false),
+            ("<Error><Details><Error><Code>NoSuchKey</Code></Error></Details></Error>", false),
             ("<Error><Code invalid=>NoSuchKey</Code></Error>", false),
             ("<Error><Code>NoSuchKey</Code><Message invalid=>Gone</Message></Error>", false),
             ("<Error><Code>NoSuchKey<Other/></Code></Error>", false),
