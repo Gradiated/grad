@@ -403,6 +403,27 @@ class WorkerProtocolTests(unittest.TestCase):
             self.assertEqual(worker.run_once()["status"], "completed")
         self.assertEqual(accepted, list(range(1, 66)))
 
+    def test_cancellation_during_oom_wins_over_retry_and_failure(self) -> None:
+        srv = self.server(
+            jobs=[train_job()],
+            progress_reply=lambda n: {"should_stop": True, "stop_reason": "cancelled"},
+        )
+        runner = StubRunner(oom_runs=1, checkpoint_at=None)
+        run = runner.run
+
+        def late_oom(*args, **kwargs):
+            kwargs["callbacks"].on_step({"step": 1, "tokens": 100, "loss": 1.0})
+            return run(*args, **kwargs)
+
+        with mock.patch.object(runner, "run", side_effect=late_oom):
+            self.worker(srv, runner).run_once()
+        self.assertEqual(len(runner.calls), 1)
+        complete, = srv.bodies("complete")
+        self.assertEqual(complete["status"], "cancelled")
+        self.assertEqual(complete["tokens_processed"], 100)
+        self.assertNotIn("error", complete)
+        self.assertFalse(srv.calls("uploads"))
+
     def test_progress_before_oom_is_not_replayed_over_replacement_steps(self) -> None:
         srv = self.server(jobs=[train_job()], fail_next={"progress": [503, 503]})
         runner = StubRunner(oom_runs=1, steps=2, checkpoint_at=None)
@@ -1375,7 +1396,9 @@ sys.exit(worker.serve_forever())
         worker = self.worker(srv, runner, max_jobs=1)
         for sig in (signal.SIGTERM, signal.SIGINT):
             self.addCleanup(signal.signal, sig, signal.getsignal(sig))
-        self.assertEqual(worker.serve_forever(), 0)
+        with contextlib.redirect_stdout(io.StringIO()) as events:
+            self.assertEqual(worker.serve_forever(), 0)
+        self.assertIn("SIGINT", events.getvalue())
         self.assert_reclaimed(srv, 1)
         self.assertEqual(srv.bodies("complete")[0]["status"], "abandoned")
         with self.assertRaises(SystemExit) as forced:
@@ -1424,6 +1447,36 @@ sys.exit(worker.serve_forever())
         self.assertIn(
             "grad-server unreachable at http://127.0.0.1:9", stderr.getvalue()
         )
+
+    def test_worker_respects_no_proxy_networks(self) -> None:
+        env = {
+            "http_proxy": "http://proxy.invalid:8080",
+            "NO_PROXY": "192.0.2.0/24",
+            "no_proxy": "invalid/99, 10.0.0.0/8,fd00::/8,.lab.invalid",
+        }
+        with mock.patch.dict(os.environ, env, clear=True):
+            client = ProtocolClient("https://grad.invalid", KEY)
+            for host, destination in (
+                ("10.1.2.3", ("10.1.2.3", 9000)),
+                ("[fd00::1]", ("fd00::1", 9000)),
+                ("store.lab.invalid", ("store.lab.invalid", 9000)),
+                ("192.0.2.1", ("proxy.invalid", 8080)),
+                ("[2001:db8::1]", ("proxy.invalid", 8080)),
+            ):
+                with self.subTest(host=host), mock.patch("socket.create_connection", side_effect=OSError) as connect:
+                    with self.assertRaises(worker_module.ServerUnreachable):
+                        client.get_json(f"http://{host}:9000/object")
+                    self.assertEqual(connect.call_args.args[0], destination)
+
+    def test_broken_error_body_preserves_status(self) -> None:
+        srv = self.server(fail_next={"claim": [403, 409]})
+        client = self.worker(srv).client
+        with mock.patch("grad_trainer.worker._read_reply", side_effect=ConnectionResetError):
+            for status, error in ((403, WorkerAuthError), (409, ServerError)):
+                with self.assertRaises(error) as caught:
+                    client.post_json("/v1/trainer-jobs/claim", {}, attempts=2)
+                self.assertEqual(caught.exception.status, status)
+        self.assertEqual(len(srv.calls("claim")), 2)
 
     def test_loopback_claim_bypasses_proxy_even_with_cidr_no_proxy(self) -> None:
         srv, proxy = self.server(), self.server()

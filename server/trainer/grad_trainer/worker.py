@@ -179,6 +179,18 @@ class _WorkerProxyHandler(urllib.request.ProxyHandler):
         else:
             if address.is_loopback:
                 return None
+            # Use urllib's proxy snapshot (lowercase no_proxy takes precedence).
+            # Only compare literals, so hostnames still use urllib's matching
+            # without a DNS lookup on a network that may require the proxy.
+            for entry in self.proxies.get("no", "").split(","):
+                if "/" not in entry:
+                    continue
+                try:
+                    network = ipaddress.ip_network(entry.strip(), strict=False)
+                except ValueError:
+                    continue
+                if address in network:
+                    return None
         return super().proxy_open(req, proxy, type)
 
 
@@ -364,11 +376,9 @@ class ProtocolClient:
                 try:
                     with exc:
                         body = _read_reply(exc.fp, deadline) if same_origin else b""
-                except (OSError, http.client.HTTPException) as error:
-                    if deadline is None:
-                        raise ServerUnreachable(f"{shown}: response lost ({error!r})") from error
-                    # A progress deadline can cut off the problem detail, but
-                    # the status alone still signals lease or credential loss.
+                except (OSError, http.client.HTTPException):
+                    # Losing the problem detail does not erase the HTTP status.
+                    # In particular, never retry a rejected token as a network error.
                     body = b""
                 # A token file rotated between the read and the request: one retry
                 # with the new token (a body stream cannot be re-sent).
@@ -1329,6 +1339,7 @@ class TrainerWorker:
                 # A terminal hangup and a supervisor shutdown can both deliver
                 # TERM. Only an explicit interrupt should cut short a save.
                 if signum == signal.SIGTERM:
+                    _log("shutdown in progress. Send SIGINT to force exit and interrupt checkpointing.", "warn")
                     return
                 _log("interrupted during shutdown; exiting immediately", "warn", signal=signum)
                 raise SystemExit(128 + signum)
@@ -1872,14 +1883,18 @@ class TrainerWorker:
             config = {**config, "micro_batch_tokens": retry_tokens}
             retried = True
             self._phase(state, "loading_model")  # the retry reloads the model: not a hung step
+        if state.lease_lost or state.handed_back:
+            raise LeaseLost()
         if failure is not None:
+            # The last step report can acknowledge cancellation while the GPU
+            # is failing. Complete outside the exception to release its tensors.
+            if state.stop_reason == "cancelled":
+                return self._complete(state, {"status": "cancelled", "tokens_processed": state.max_tokens})
             return self._complete(
                 state,
                 {"status": "failed", "error": failure[:4000], "tokens_processed": state.max_tokens},
             )
 
-        if state.lease_lost:
-            raise LeaseLost()
         tokens = max(int(output.tokens_processed or 0), state.max_tokens)
         status = str(output.status)
         if status == "cancelled" and state.stop_reason == "reclaimed":
