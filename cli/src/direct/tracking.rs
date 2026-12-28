@@ -97,6 +97,16 @@ fn owner(client: &Client) -> Option<Owner> {
     (owner.server == r.base_url).then_some(owner)
 }
 
+// Once recovery may have changed the workspace's row order, the ordinary
+// byte cursor is no longer safe. Only a terminal ACK permits file-only retries.
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Recovery {
+    Reconciling,
+    Salvaged,
+    Confirmed,
+}
+
 #[derive(Serialize, Deserialize)]
 struct Delivery {
     owner: Owner,
@@ -109,10 +119,8 @@ struct Delivery {
     // Recorded only when the trainer stops, never inferred from a restore.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     final_bytes: Option<u64>,
-    // Once the workspace has accepted an explicit recovery, only the
-    // model and checkpoint transfers remain. A restore cannot reopen the cursor.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    salvage_acked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    recovery: Option<Recovery>,
     #[serde(default)]
     bundle_sha: Option<String>,
     #[serde(default)]
@@ -318,7 +326,13 @@ impl Delivery {
                 "Sign back into the original workspace to deliver local results.",
             ));
         }
-        if self.salvage_acked {
+        if let Some(state) = self.recovery {
+            if state == Recovery::Reconciling {
+                return Err(CliError::usage(format!(
+                    "Recovery is in progress. Run grad runs sync {} to finish it.",
+                    self.report.run_id
+                )));
+            }
             self.finish_transfers(client, dir, transfers).await?;
             return Ok(false);
         }
@@ -408,7 +422,8 @@ impl Delivery {
         let interrupted = matches!(status, Status::Failed | Status::Cancelled);
         let (metrics, position) = read_metrics(&path, self.position, status, mode).map_err(|e| {
             let mut hint = "Restore the original metrics.jsonl and retry grad runs sync.".to_owned();
-            if mode == MetricMode::Normal && *status != Status::Running {
+            if mode == MetricMode::Normal && *status != Status::Running
+                && (*status != Status::Completed || self.directory.is_dir()) {
                 hint.push_str(&format!(
                     " If the metrics are permanently lost, use grad runs sync {} --discard-unsynced-metrics.",
                     self.report.run_id
@@ -529,7 +544,7 @@ fn prepare(args: &Value, owner: Owner, config: Value) -> CliResult<(Delivery, Pa
         position: 0,
         final_step: None,
         final_bytes: None,
-        salvage_acked: false,
+        recovery: None,
         bundle_sha: None,
         validation: None,
         backed_up_step: None,

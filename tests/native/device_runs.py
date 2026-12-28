@@ -130,7 +130,9 @@ def exercise(home, args):
                 # model transfer. A retry cannot name a different project.
                 journal = device / "data/gradiated/local/device-reports" / run_id / "state.json"
                 pending = journal.read_bytes()
-                journal.write_text(json.dumps(dict(json.loads(pending), salvage_acked=True)))
+                journal.write_text(json.dumps(dict(json.loads(pending), recovery="reconciling")))
+                cli(*command, "--yes", expect_error=f"grad runs sync {run_id}")
+                journal.write_text(json.dumps(dict(json.loads(pending), recovery="salvaged")))
                 cli(*command, "--yes", "--project", "elsewhere", expect_error="already pending")
                 journal.write_bytes(pending)
                 sync = ("runs", "sync", run_id, "--discard-unsynced-metrics")
@@ -597,7 +599,7 @@ def exercise(home, args):
                 damaged = queue / newest.name
                 damaged.write_bytes(b"truncated")
                 cli("runs", "sync", failed_id, "--discard-unsynced-metrics", expect_error="Checkpoint changed before backup")
-                assert json.loads((queue / "state.json").read_text())["salvage_acked"]
+                assert json.loads((queue / "state.json").read_text())["recovery"] == "salvaged"
                 # Once the server accepted the terminal report, restoring a
                 # longer log must not prevent the remaining checkpoint upload.
                 restored_log.write_bytes(restored_log.read_bytes() + b'123}\n')
@@ -632,12 +634,36 @@ def exercise(home, args):
                     log.write_bytes(shortened + beyond)
                     cli("runs", "sync", retry_id, discard, expect_error="trainer")
                     assert cli("runs", "get", retry_id, user="observer")["current_step"] == 2
+                    if legacy:
+                        changed = dict(json.loads(rows[0]), loss=42.0)
+                        log.write_bytes((json.dumps(changed) + "\n").encode() + b"".join(rows[1:]))
+                        cli("runs", "sync", retry_id, discard, expect_error="conflict")
+                        assert cli("runs", "get", retry_id, user="observer")["status"] == "running"
                     log.write_bytes(shortened)
                     assert cli("runs", "sync", retry_id, discard)["delivered"] == 1
                     points = cli("runs", "metrics", retry_id, user="observer")["data"]
                     assert [p["step"] for p in points] == [json.loads(row)["step"] for row in rows]
                     log.write_bytes(b"".join(rows))
                     assert not queue.exists()
+                # Recovery saved steps 2..129 before interruption. Restoring
+                # step 1 shifts every byte offset and the order on the server.
+                retry_id = "run_" + secrets.token_hex(12)
+                queue = parked.parent.parent / retry_id
+                queue.mkdir()
+                retry = dict(partial, position=0, recovery="reconciling")
+                retry["report"] = dict(partial["report"], status="failed", run_id=retry_id,
+                                       dataset_sha256=expected, offset=0)
+                recovered_rows = [(json.dumps(dict(json.loads(rows[0]), step=i)) + "\n").encode()
+                                  for i in range(1, 131)]
+                report_steps(dict(retry["report"], status="running"), *recovered_rows[1:129])
+                (queue / "state.json").write_text(json.dumps(retry))
+                restored_log.write_bytes(b"".join(recovered_rows))
+                cli("runs", "list", expect_warning="finish interrupted metric recovery")
+                assert cli("runs", "get", retry_id, user="observer")["status"] == "running"
+                assert cli("runs", "sync", retry_id)["delivered"] == 1
+                points = cli("runs", "metrics", retry_id, user="observer")["data"]
+                assert sorted(p["step"] for p in points) == list(range(1, 131))
+                assert not queue.exists()
                 # A lost ACK leaves the receipt up to a batch behind. Losing a
                 # committed row locally must not shift step 3 into its slot.
                 for case in ("short", "full", "retry", "closed"):
@@ -655,7 +681,8 @@ def exercise(home, args):
                         # ordinary sync must still transfer the pending backup.
                         report_steps(retry["report"], rows[0])
                         restored_log.write_bytes(b"".join(rows))
-                        assert cli("runs", "sync", retry_id)["delivered"] == 1
+                        result = cli("runs", "sync", retry_id)
+                        assert result["delivered"] == 1 and not result["runs"][0]["discarded_unsynced_metrics"]
                         wanted = rows[:1]
                     else:
                         wanted = rows.copy()
