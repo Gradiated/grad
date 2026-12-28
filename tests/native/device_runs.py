@@ -707,6 +707,25 @@ def exercise(home, args):
                     points = cli("runs", "metrics", other_id, user="observer")["data"]
                     assert [p["step"] for p in points] == [json.loads(row)["step"] for row in other_rows]
                     queue.rename(home / other_id)
+                # A terminal ACK can be lost with model/checkpoint transfers
+                # pending. Only the matching final cursor permits the upload.
+                terminal_id = "run_" + secrets.token_hex(12)
+                queue = parked.parent.parent / terminal_id
+                queue.mkdir()
+                terminal_report = dict(retry["report"], run_id=terminal_id)
+                report_steps(terminal_report, *rows)
+                (queue / archive.name).hardlink_to(archive)
+                state = queue / "state.json"
+                terminal = dict(retry, report=terminal_report,
+                                recovery={"reconciling": list(map(metric, rows[1:]))})
+                state.write_text(json.dumps(terminal))
+                cli("runs", "sync", terminal_id, expect_error="workspace metric count changed")
+                assert not cli("runs", "checkpoints", terminal_id, user="observer")["data"]
+                terminal["recovery"]["reconciling"] = list(map(metric, rows))
+                state.write_text(json.dumps(terminal))
+                assert cli("runs", "sync", terminal_id)["delivered"] == 1
+                assert cli("runs", "checkpoints", terminal_id, user="observer")["data"]
+                assert not queue.exists()
                 # A lost ACK leaves the receipt up to a batch behind. Losing a
                 # committed row locally must not shift step 3 into its slot.
                 for case in ("short", "full", "retry", "closed"):

@@ -357,7 +357,8 @@ jobs:
 
       - name: Build and exercise the SQLite workspace
         run: |
-          cargo build --locked --bin grad --bin grad-server
+          cargo build --locked -p grad-cli --bin grad
+          cargo build --locked -p grad-server --bin grad-server
           GRAD_BIN="$PWD/target/debug/grad" tests/native/smoke.sh
 
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -450,7 +451,9 @@ jobs:
           echo "GRAD_UI_ASSETS=$PWD/server/ui/dist" >> "$GITHUB_ENV"
 
       - name: Build native CLI, server and test harness
-        run: cargo build --locked --bin grad --bin grad-server --bin grad-test-stack
+        run: |
+          cargo build --locked -p grad-cli --bin grad
+          cargo build --locked -p grad-server -p grad-test-stack --bin grad-server --bin grad-test-stack
 
       - name: Exercise native startup, restart and shutdown
         run: GRAD_BIN="$PWD/target/debug/grad" tests/native/smoke.sh

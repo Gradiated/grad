@@ -132,7 +132,9 @@ jobs:
           rustup target add "$TARGET"
           pnpm -C server/ui install --frozen-lockfile
           pnpm -C server/ui exec vite build
-          GRAD_UI_ASSETS="$PWD/server/ui/dist" cargo build --release --locked --bin grad --bin grad-server --target "$TARGET"
+          # Keep the CLI's JSON float_roundtrip feature out of server request fingerprints.
+          cargo build --release --locked -p grad-cli --bin grad --target "$TARGET"
+          GRAD_UI_ASSETS="$PWD/server/ui/dist" cargo build --release --locked -p grad-server --bin grad-server --target "$TARGET"
 
       - name: Build the native MLX worker
         if: matrix.target == 'aarch64-apple-darwin'
