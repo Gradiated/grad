@@ -194,6 +194,7 @@ impl Delivery {
             "records.sha256",
             "bundle.sha256",
             "rejected",
+            "step-notice",
             "delivery.lock",
         ] {
             let _ = fs::remove_file(dir.join(marker));

@@ -993,7 +993,16 @@ impl Store {
                 "failed"
             }
             ("abandoned", ..) => {
-                let next = if attempt < job.try_get::<_, i32>(1)? {
+                let untouched = req["reason"] == "compute_reclaimed" && req["unstarted"] == true;
+                if untouched {
+                    // Preserve the retry budget without reusing the lease's attempt number.
+                    tx.execute(
+                        "UPDATE grad_jobs SET max_attempts=max_attempts+1 WHERE id=$1",
+                        &[&id],
+                    )
+                    .await?;
+                }
+                let next = if untouched || attempt < job.try_get::<_, i32>(1)? {
                     "queued"
                 } else {
                     "failed"

@@ -97,11 +97,16 @@ pub(super) async fn resume(
     // Only explicit recovery may scan an archive. Current trainers save
     // the actual step separately so background replay needs only metrics.
     if needs_step && !transfers {
-        ctx.out.warn(format!(
-            "Run grad runs sync {} to verify the final step from the local model bundle.",
-            job.report.run_id
-        ));
         job.flush(client, dir, false).await?;
+        // A legacy receipt can stay pending across many unrelated commands.
+        let notice = dir.join("step-notice");
+        if !notice.exists() {
+            ctx.out.warn(format!(
+                "Run grad runs sync {} to verify the final step from the local model bundle.",
+                job.report.run_id
+            ));
+            let _ = File::create_new(notice);
+        }
         return Ok(None);
     }
     let bundle = job.directory.join("artifact.grad.tar.gz");

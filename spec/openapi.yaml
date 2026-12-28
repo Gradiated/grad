@@ -7978,7 +7978,7 @@ components:
             separate MAX_PREEMPTIONS cap), worker_error (default) or oom (both count toward max_attempts)."
         unstarted:
           type: boolean
-          description: A training or import claim returned with compute_reclaimed before setup began. No preemption is charged.
+          description: A training, import or dataset fold claim returned with compute_reclaimed before setup began. No retry or preemption is charged.
         upload_id:
           type: string
           minLength: 1

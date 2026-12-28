@@ -970,6 +970,34 @@ async fn import_completion_leaves_a_pending_version_for_a_worker_fold() {
     assert_eq!(timeout["status"], "running");
     assert!(timeout["error"].as_str().unwrap().contains("still pending"));
     assert!(timeout["dataset_version"].is_null());
+    // Shutdown wins the last available claim. A repeated hand-back refunds
+    // it once, and a replacement worker can still publish the import.
+    client
+        .execute(
+            "UPDATE grad_jobs SET max_attempts=1 WHERE kind='dataset'",
+            &[],
+        )
+        .await
+        .unwrap();
+    let worker = json!({"worker_id":"departing","worker_key":"old","lease_seconds":60});
+    let claim = s.claim_fold(&worker).await.unwrap().unwrap();
+    let fold = claim["id"].as_str().unwrap();
+    let returned = json!({"worker_id":"departing","worker_key":"old","attempt":1,
+        "status":"abandoned","reason":"compute_reclaimed","unstarted":true});
+    for _ in 0..2 {
+        assert_eq!(
+            s.fold_complete(fold, &returned).await.unwrap()["status"],
+            "queued"
+        );
+    }
+    let row = client
+        .query_one(
+            "SELECT attempt,max_attempts FROM grad_jobs WHERE id=$1",
+            &[&fold],
+        )
+        .await
+        .unwrap();
+    assert_eq!((row.get::<_, i32>(0), row.get::<_, i32>(1)), (1, 2));
     let merged = [existing[0].clone(), rows[0].clone(), rows[1].clone()];
     assert_eq!(fold_as_worker(s, &merged, 3).await["status"], "completed");
     let dataset = s.dataset("a", "big").await.unwrap().unwrap();

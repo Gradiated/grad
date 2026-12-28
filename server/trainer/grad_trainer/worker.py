@@ -875,7 +875,7 @@ class TrainerWorker:
         payload: dict[str, Any] = {"status": "abandoned", "reason": reason, "tokens_processed": state.max_tokens}
         if reason == "compute_reclaimed":
             _log(f"job {state.job_id}: handing back reclaimed compute during {state.phase or 'setup'}")
-            if state.kind in ("train", "import") and state.returned_before_setup:
+            if state.kind in ("train", "import", "dataset") and state.returned_before_setup:
                 payload["unstarted"] = True
         if error:
             payload["error"] = logs.redact_secrets(error)[:4000]
@@ -2143,6 +2143,7 @@ class TrainerWorker:
     def _run_dataset_job(self, job: dict[str, Any], state: _JobState, job_dir: Path) -> dict[str, Any]:
         """A fold (``dataset_jobs.run_fold``): its files upload as ``records`` and its result goes
         to ``/complete``."""
+        state.begin_setup()
         spec = dict(job.get("dataset_job") or {})
 
         def upload(path: Path, sha256: str, size: int) -> str:

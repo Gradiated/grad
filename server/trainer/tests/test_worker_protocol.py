@@ -1223,7 +1223,8 @@ sys.exit(worker.serve_forever())
 
     def test_shutdown_during_claim_returns_attempt_before_setup(self) -> None:
         artifact = {"id": "imp_1", "attempt": 1, "kind": "import", "artifact_import": {"name": "flowers"}}
-        for job in (train_job(), artifact):
+        fold = {"id": "dsj_1", "attempt": 3, "kind": "dataset", "dataset_job": {"op": "fold"}}
+        for job in (train_job(), artifact, fold):
             with self.subTest(job=job["id"]):
                 srv = self.server(jobs=[job])
                 runner = StubRunner()
@@ -1246,6 +1247,22 @@ sys.exit(worker.serve_forever())
                 validate.assert_not_called()
                 self.assertFalse(runner.calls)
                 self.assertFalse(srv.calls("dataset"))
+
+    def test_shutdown_during_fold_does_not_refund_started_work(self) -> None:
+        job = {"id": "dsj_1", "attempt": 3, "kind": "dataset", "dataset_job": {"op": "fold"}}
+        srv = self.server(jobs=[job])
+        worker = self.worker(srv)
+
+        def folding(*args, **kwargs):
+            worker.request_shutdown()
+            raise worker_module.LeaseLost()
+
+        with mock.patch.object(worker_module.dataset_jobs, "run_fold", side_effect=folding) as fold:
+            worker.run_once()
+        fold.assert_called_once()
+        complete, = srv.bodies("complete")
+        self.assertEqual(complete["reason"], "compute_reclaimed")
+        self.assertNotIn("unstarted", complete)
 
     def test_shutdown_between_claim_check_and_dispatch_keeps_import_untouched(self) -> None:
         job = {"id": "imp_1", "attempt": 1, "kind": "import", "artifact_import": {"name": "flowers"}}

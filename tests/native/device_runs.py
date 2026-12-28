@@ -56,7 +56,8 @@ def exercise(home, args):
         if expect_warning:
             assert any(expect_warning in w for w in reply.get("warnings", []))
         if command == ("runs", "list") and not expect_warning:
-            assert not any("Workspace delivery pending" in w for w in reply.get("warnings", []))
+            assert not any("Workspace delivery pending" in w or "to verify the final step" in w
+                           for w in reply.get("warnings", []))
         return reply["data"]
 
     def start():
@@ -274,6 +275,7 @@ def exercise(home, args):
                 del legacy["final_step"]
                 journal.write_text(json.dumps(legacy))
                 cli("runs", "list", expect_warning=f"grad runs sync {run_id} to verify the final step")
+                cli("runs", "list")  # The same receipt should only prompt once.
                 cli("runs", "sync", run_id, expect_error="Restore the original run directory")
                 held.rename(adapter)
             assert saved["owner"].pop("checkpoints") and saved["owner"]["models"]
