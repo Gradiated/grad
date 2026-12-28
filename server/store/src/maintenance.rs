@@ -1,5 +1,5 @@
 use crate::db::Transaction;
-use crate::{Store, StoreError};
+use crate::{Objects, Store, StoreError};
 use futures_util::StreamExt;
 use std::time::{Duration, Instant};
 
@@ -120,20 +120,25 @@ impl Store {
                 &[],
             )
             .await?;
+        let legacy = self.blob_dir.clone().map(Objects::local);
         for row in pending {
             let key: &str = row.get(0);
-            let local_part = matches!(self.objects()?, crate::Objects::Local(_))
-                && key
-                    .split_once('/')
-                    .is_some_and(|(ws, file)| digest(ws) && dataset_file(file));
-            if !owned_key(key) && !local_part {
+            let objects = if owned_key(key) {
+                self.objects()?
+            } else if key
+                .split_once('/')
+                .is_some_and(|(ws, file)| digest(ws) && dataset_file(file))
+            {
+                // Local dataset parts still live under blob_dir after switching to S3.
+                legacy.as_ref().ok_or(StoreError::Storage)?
+            } else {
                 self.db()
                     .await?
                     .execute("DELETE FROM grad_content_cleanup WHERE key=$1", &[&key])
                     .await?;
                 continue;
-            }
-            if let Err(error) = self.collect_blob(key, None).await {
+            };
+            if let Err(error) = self.collect_blob(objects, key, None).await {
                 self.db().await?.execute("UPDATE grad_content_cleanup SET queued_at=now()+interval '5 minutes' WHERE key=$1",&[&key]).await?;
                 eprintln!("Content cleanup will retry: {error}");
             }
@@ -160,7 +165,7 @@ impl Store {
         for row in expired {
             let key: &str = row.try_get(0)?;
             if owned_key(key) {
-                self.collect_blob(key, None).await?;
+                self.collect_blob(objects, key, None).await?;
             }
         }
         if sweep.next_pass.is_some_and(|at| at > Instant::now()) {
@@ -176,7 +181,7 @@ impl Store {
                 Some(Ok(meta)) => {
                     let key = meta.location.as_ref();
                     if meta.last_modified.timestamp() < cutoff && owned_key(key) {
-                        self.collect_blob(key, Some(cutoff)).await?;
+                        self.collect_blob(objects, key, Some(cutoff)).await?;
                     }
                 }
                 Some(Err(_)) => {
@@ -193,7 +198,12 @@ impl Store {
         Ok(())
     }
 
-    async fn collect_blob(&self, key: &str, before: Option<i64>) -> Result<(), StoreError> {
+    async fn collect_blob(
+        &self,
+        objects: &Objects,
+        key: &str,
+        before: Option<i64>,
+    ) -> Result<(), StoreError> {
         let mut client = self.db().await?;
         let tx = client.transaction().await?;
         let locked: bool = tx
@@ -216,7 +226,6 @@ impl Store {
             .await?
             .try_get(0)?;
         if !referenced {
-            let objects = self.objects()?;
             // A new PUT may have reused the same digest while listing was in progress.
             if let Some(cutoff) = before {
                 match objects.head_meta(key).await {

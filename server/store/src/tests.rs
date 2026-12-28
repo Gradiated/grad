@@ -5900,6 +5900,50 @@ async fn retention_preserves_source_configuration_and_allows_explicit_pending_de
 }
 
 #[tokio::test]
+async fn retention_removes_legacy_parts_from_the_original_blob_directory() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let other = tempdir().unwrap();
+    let mut s = db.store.clone();
+    s.objects = Some(Objects::local(other.path().to_owned()));
+    s.migrate().await.unwrap();
+    s.create_dataset("a", "legacy", &json!({})).await.unwrap();
+    let sha = blobs::hash("legacy");
+    let file = format!("{sha}.jsonl.gz");
+    let key = format!("{}/{file}", blobs::hash("a"));
+    let path = s.object_path("a", &sha, &file, "jsonl.gz").unwrap();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, "legacy").unwrap();
+    s.objects()
+        .unwrap()
+        .put(&key, b"unrelated".to_vec())
+        .await
+        .unwrap();
+    let c = s.client().await.unwrap();
+    c.batch_execute(
+        "INSERT INTO grad_dataset_versions(dataset_id,version,state,created_at,ready_at)
+        SELECT id,1,'ready',now(),now() FROM grad_datasets",
+    )
+    .await
+    .unwrap();
+    c.execute(
+        "INSERT INTO grad_dataset_parts(dataset_id,version,key,count,created_at,format)
+        SELECT id,1,$1,1,now(),'jsonl' FROM grad_datasets",
+        &[&file],
+    )
+    .await
+    .unwrap();
+    assert!(s.delete_dataset("a", "legacy").await.unwrap());
+    s.sweep_objects(&mut Sweep::default()).await.unwrap();
+    assert!(!path.exists());
+    assert_eq!(s.objects().unwrap().head(&key).await.unwrap(), 9);
+    drop(c);
+    drop(s);
+    db.cleanup().await;
+}
+
+#[tokio::test]
 async fn retention_only_shortens_checkpoint_lifetimes_for_completed_runs() {
     let Some(db) = Database::new().await else {
         return;
@@ -5913,6 +5957,16 @@ async fn retention_only_shortens_checkpoint_lifetimes_for_completed_runs() {
         SELECT id,id,'local',0,'sft','{}',0,10 FROM grad_jobs;
         INSERT INTO grad_artifacts(id,workspace_id,kind,run_id,attempt,step,base_model,recipe_kind,storage_key,sha256,size_bytes,created_at,expires_at)
         SELECT 'ck_'||id,'a','checkpoint',id,1,10,'base','sft',id,'digest',1,now(),now()+interval '1 day' FROM grad_jobs").await.unwrap();
+    queued_eval(s).await;
+    c.execute("UPDATE grad_evals SET run_id='completed',run_step=10,models=jsonb_build_array('ck_completed') WHERE id='eval'", &[]).await.unwrap();
+    s.expire_content("a", 7).await.unwrap();
+    assert!(s.checkpoint("a", "ck_completed", None).await.is_ok());
+    c.execute(
+        "UPDATE grad_jobs SET status='completed',finished_at=now() WHERE id='eval'",
+        &[],
+    )
+    .await
+    .unwrap();
     s.expire_content("a", 7).await.unwrap();
     let shortened: String = c
         .query_one(

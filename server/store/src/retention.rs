@@ -25,7 +25,12 @@ impl Store {
             WHERE a.workspace_id=$1 AND a.run_id=j.id AND j.workspace_id=$1
             AND a.kind='checkpoint' AND NOT a.best AND NOT a.final
             AND a.expired_at IS NULL AND a.expires_at>now()
-            AND j.status='completed' AND j.finished_at<=now()-make_interval(days=>$2)",
+            AND j.status='completed' AND j.finished_at<=now()-make_interval(days=>$2)
+            AND NOT EXISTS (
+                SELECT FROM grad_evals e JOIN grad_jobs eval USING(id)
+                WHERE e.run_id=a.run_id AND e.models->>0=a.id
+                  AND eval.workspace_id=a.workspace_id AND eval.finished_at IS NULL
+            )",
             &[&ws, &days],
         )
         .await?;
