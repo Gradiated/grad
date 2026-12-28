@@ -150,6 +150,9 @@ impl Store {
                 }
             }
         }
+        if !uploads.is_empty() {
+            guard.check(&tx, id, false).await?;
+        }
         // Protect each digest from cleanup through commit. Heartbeats and cancellation
         // can still update the job during uploads. Recheck ownership after the last PUT.
         use futures_util::{stream, TryStreamExt};

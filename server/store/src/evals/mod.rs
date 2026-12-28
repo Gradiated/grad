@@ -29,8 +29,24 @@ pub enum Guard<'a> {
 
 impl Guard<'_> {
     async fn lock(&self, tx: &Transaction<'_>, id: &str) -> Result<()> {
-        let row=tx.query_opt("SELECT workspace_id,status,attempt,worker_id,worker_key,COALESCE(lease_expires_at>statement_timestamp(),false)
-             FROM grad_jobs WHERE kind='eval' AND id=$1 FOR UPDATE",&[&id]).await?.ok_or(StoreError::NotFound)?;
+        self.check(tx, id, true).await
+    }
+
+    async fn check(&self, tx: &Transaction<'_>, id: &str, lock: bool) -> Result<()> {
+        const OWNER: &str = "SELECT workspace_id,status,attempt,worker_id,worker_key,
+            COALESCE(lease_expires_at>clock_timestamp(),false)
+            FROM grad_jobs WHERE kind='eval' AND id=$1";
+        let locked;
+        let sql = if lock {
+            locked = format!("{OWNER} FOR UPDATE");
+            locked.as_str()
+        } else {
+            OWNER
+        };
+        let row = tx
+            .query_opt(sql, &[&id])
+            .await?
+            .ok_or(StoreError::NotFound)?;
         let state: &str = row.try_get(1)?;
         let valid = match self {
             Self::Client { workspace, status } => {
