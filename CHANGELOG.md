@@ -7,6 +7,11 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
+## [0.12.1] - 2026-12-28
+
+- Recover interrupted local runs and show what private workers are training ([#324](https://github.com/Gradiated/grad/pull/324))
+- Keep tool calls when importing OpenTelemetry traces ([#309](https://github.com/Gradiated/grad/pull/309))
+
 ### Fixed
 
 - CUDA and ROCm training reuse Python 3.12 when its development headers are installed. Otherwise online training downloads a managed Python. Offline training and calibration keep using the installed interpreter. For offline setup, install Python 3.12 with headers or run `uv python install 3.12` and cache the training dependencies before disconnecting.
