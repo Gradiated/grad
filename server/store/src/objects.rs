@@ -177,37 +177,43 @@ impl Failure {
 
 /// object_store keeps its HTTP error type private. Only acknowledge a missing
 /// key when the 404 display ends in a complete S3 error document.
-fn s3_missing_key(e: &object_store::Error) -> bool {
+fn s3_missing_code(e: &object_store::Error) -> Option<String> {
     let object_store::Error::NotFound { source, .. } = e else {
-        return false;
+        return None;
     };
 
     let message = source.to_string();
-    let Some((_, body)) = message.split_once("404 Not Found: ") else {
-        return false;
-    };
-    let Ok(xml) = roxmltree::Document::parse(body.trim()) else {
-        return false;
+    let xml = message
+        .split_once("404 Not Found: ")
+        .and_then(|(_, body)| roxmltree::Document::parse(body.trim()).ok())
+        .filter(|xml| xml.root_element().has_tag_name("Error"));
+    let Some(xml) = xml else {
+        // Preserve the missing-bucket metric for wrapped errors. Never
+        // acknowledge a deletion from a substring match.
+        return message
+            .contains("<Code>NoSuchBucket</Code>")
+            .then(|| "NoSuchBucket".into());
     };
 
     let root = xml.root_element();
     let mut codes = root.children().filter(|n| n.has_tag_name("Code"));
-    let Some(code) = codes.next() else {
-        return false;
-    };
+    let code = codes.next()?;
+    if codes.next().is_some() || code.children().any(|n| n.is_element()) {
+        return None;
+    }
 
-    root.has_tag_name("Error")
-        && codes.next().is_none()
-        && code.children().count() == 1
-        && code.text() == Some("NoSuchKey")
+    // XML comments and processing instructions can split the code's text.
+    Some(
+        code.children()
+            .filter(|n| n.is_text())
+            .filter_map(|n| n.text())
+            .collect(),
+    )
 }
 
 /// The store's error in an observed call.
 fn failure(e: object_store::Error) -> Failure {
-    // Metrics can recognize a missing bucket even in a wrapped response.
-    if matches!(&e, object_store::Error::NotFound { source, .. }
-        if source.to_string().contains("<Code>NoSuchBucket</Code>"))
-    {
+    if s3_missing_code(&e).as_deref() == Some("NoSuchBucket") {
         Failure::NoBucket
     } else {
         Failure::Store(err(e))
@@ -669,7 +675,12 @@ impl Objects {
             match self.open()?.delete(&path).await {
                 // Some compatible stores report a missing key instead of 204.
                 // A missing bucket or ambiguous 404 must still be retried.
-                Err(e) if matches!(self, Self::S3(_)) && s3_missing_key(&e) => Ok(()),
+                Err(e)
+                    if matches!(self, Self::S3(_))
+                        && s3_missing_code(&e).as_deref() == Some("NoSuchKey") =>
+                {
+                    Ok(())
+                }
                 result => result.map_err(failure),
             }
         })
@@ -1299,16 +1310,15 @@ mod tests {
             path: "ws/a".into(),
             source: format!("404 Not Found: {body}").into(),
         };
-        assert!(matches!(
-            failure(gone("<Error><Code>NoSuchBucket</Code></Error>")),
-            Failure::NoBucket
-        ));
-        assert!(matches!(
-            failure(gone(
-                "<Error><Code>NoSuchBucket</Code></Error> (retry info)"
-            )),
-            Failure::NoBucket
-        ));
+        for body in [
+            "<Error><Code>NoSuchBucket</Code></Error>",
+            "<Error><Code>NoSuchBucket</Code></Error> (retry info)",
+            "<Envelope><Error><Code>NoSuchBucket</Code></Error></Envelope>",
+            "<Error><Code><![CDATA[NoSuchBucket]]></Code></Error>",
+            "<Error><Code>NoSuch<!-- comment -->Bucket</Code></Error>",
+        ] {
+            assert!(matches!(failure(gone(body)), Failure::NoBucket), "{body}");
+        }
         assert!(matches!(
             failure(gone("<Error><Code>NoSuchKey</Code></Error>")),
             Failure::Store(StoreError::NotFound)
@@ -1585,6 +1595,9 @@ mod tests {
             ("<Error><Code>NoSuchKey</Code></Error><Other/>", false),
             ("<Error><Code>NoSuchKey</Code></Error>", true),
             ("<Error><Code><![CDATA[NoSuchKey]]></Code></Error>", true),
+            ("<Error><Code><!-- missing -->NoSuchKey</Code></Error>", true),
+            ("<Error><Code>NoSuch<?note key?>Key</Code></Error>", true),
+            ("<Error><Code>NoSuchKey<!-- comment -->Extra</Code></Error>", false),
             ("<?xml version='1.0'?>\n<Error><Code>NoSuchKey</Code><Message>Gone</Message></Error>\n", true),
         ] {
             let reply = format!(
