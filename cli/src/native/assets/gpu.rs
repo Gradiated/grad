@@ -112,7 +112,7 @@ pub(in crate::native) struct Placement {
     pub devices: String,
     pub slots: u32,
     pub host: Option<memory::HostProjection>,
-    pub retry: Option<(tokio::process::Command, memory::HostProjection)>,
+    pub retry: bool,
 }
 
 // Query the exact build and masks used for the load. Runtime ordinals are
@@ -124,25 +124,38 @@ pub(in crate::native) async fn place(
     required: u64,
     available: u64,
     adapter: u64,
-) -> Option<Placement> {
+    retry: Option<(u32, &str)>,
+) -> CliResult<Option<Placement>> {
     if !accelerated(spec) || spec.execution != Execution::LlamaCpp {
-        return None;
+        return Ok(None);
     }
     let id = spec.base.as_ref().unwrap_or(&spec.model);
     if !memory::fits(memory::minimum_host(id), available) {
-        return None; // the full host estimate will fail too
+        return Ok(None); // the full host estimate will fail too
     }
     let mut probe = probe_command(cmd, &spec.binary);
     if engine_key(&spec.binary).is_some_and(|key| key.starts_with("vulkan-")) {
         // The pinned runtime reports unified memory per visible ordinal at debug level.
         probe.args(["-lv", "5"]);
     }
-    let output = probe_output(probe.arg("--list-devices")).await?;
+    let Some(output) = probe_output(probe.arg("--list-devices")).await else {
+        return Ok(None);
+    };
     let list = String::from_utf8_lossy(&output.stdout);
     let diagnostics = String::from_utf8_lossy(&output.stderr);
     let mut cards = visible_cards(&list);
+    if let Some((_, devices)) = retry {
+        // A retry must not take over a different worker's cards.
+        cards.retain(|(card, _)| devices.split(',').any(|device| *card == device));
+        if cards.is_empty() {
+            return Err(CliError::general(
+                memory::INSUFFICIENT,
+                "The selected GPUs no longer have available memory.",
+            ));
+        }
+    }
     if cards.is_empty() {
-        return None;
+        return Ok(None);
     }
     let mut count = minimum_cards(&cards, required).unwrap_or(cards.len());
     let mask = probe
@@ -165,6 +178,10 @@ pub(in crate::native) async fn place(
     } else {
         1
     };
+    if let Some((previous, _)) = retry {
+        slots = previous;
+        count = cards.len();
+    }
     let mut rejected: Option<Placement> = None;
     loop {
         let group = &cards[..count];
@@ -177,26 +194,27 @@ pub(in crate::native) async fn place(
         } else {
             (devices.as_str(), group)
         };
-        // Probe both extremes with the same model, slot count and context.
-        // Neither report includes the adapter or host-side snapshots.
-        let project = async |device: &str, cards: &[(&str, u64)]| {
+        let context = spec.context * slots;
+        let probe_fit = |device: &str, args: &[&str]| {
             let mut fit = probe_command(cmd, &spec.binary.with_file_name("llama-fit-params"));
             if let Some(card) = remap {
                 fit.env("CUDA_VISIBLE_DEVICES", card);
             }
-            let cpu_only = ["--fit", "off", "--n-gpu-layers", "0"];
-            fit.args(if cards.is_empty() {
-                cpu_only
-            } else {
-                full_offload
-            })
-            .args(["--device", device, "--fit-print", "on", "-m"])
-            .arg(&spec.path)
-            .arg("--ctx-size")
-            .arg((spec.context * slots).to_string())
-            .arg("--parallel")
-            .arg(slots.to_string());
-            let out = probe_output(&mut fit).await?;
+            fit.args(args)
+                .args(["--device", device, "-m"])
+                .arg(&spec.path)
+                .arg("--ctx-size")
+                .arg(context.to_string())
+                .arg("--parallel")
+                .arg(slots.to_string());
+            fit
+        };
+        // Always measure and launch with the same explicit split. The runtime
+        // does not include adapters or recurrent snapshots in its report.
+        let project = async |device: &str, cards: &[(&str, u64)], args: &[&str]| {
+            let mut flags = vec!["--fit-print", "on"];
+            flags.extend_from_slice(args);
+            let out = probe_output(&mut probe_fit(device, &flags)).await?;
             let mut report = fit_report(
                 std::str::from_utf8(&out.stdout).ok()?,
                 cards,
@@ -209,12 +227,16 @@ pub(in crate::native) async fn place(
                 .saturating_add(state * memory::CHECKPOINTS * u64::from(slots));
             Some(report)
         };
-        let host = match project(selected, expected).await {
+        let report = if retry.is_none() {
+            project(selected, expected, &full_offload).await
+        } else {
+            None
+        };
+        let host = match report {
             Some(Fit {
                 fits_devices: true,
                 host,
             }) => Some(host),
-            // Only a valid report showing a VRAM shortfall warrants more cards.
             Some(_) if slots == 1 && count < cards.len() => {
                 count += 1;
                 continue;
@@ -222,7 +244,7 @@ pub(in crate::native) async fn place(
             _ => None,
         };
         let fits_host = host.is_some_and(|h| memory::fits(h.bytes, available));
-        if slots > 1 && !fits_host {
+        if retry.is_none() && slots > 1 && !fits_host {
             slots = 1;
             continue;
         }
@@ -231,7 +253,7 @@ pub(in crate::native) async fn place(
         if let Some(original) = &rejected {
             if !fits_host {
                 cmd.args(["--device", &original.devices]).args(full_offload);
-                return rejected;
+                return Ok(rejected);
             }
         }
         // A shared heap can look like the largest GPU while drawing from
@@ -247,47 +269,100 @@ pub(in crate::native) async fn place(
                     devices,
                     slots,
                     host,
-                    retry: None,
+                    retry: false,
                 });
                 cards = dedicated;
                 count = 1;
                 continue;
             }
         }
-        // A model-specific KV cache can dwarf the generic GGUF estimate.
-        // Only allow the runtime to spill layers if even CPU-only fits.
-        let fallback = if rejected.is_none() && available > 0 && (fits_host || host.is_none()) {
-            project("none", &[]).await.map(|fit| fit.host)
-        } else {
-            None
-        };
+        if host.is_none() && available > 0 {
+            // Reserve the same VRAM margin as fits(), plus the adapter and
+            // rounding allowance. A proposal alone isn't proof of a fit.
+            let margins = expected
+                .iter()
+                .map(|(_, free)| {
+                    (free.div_ceil(10).saturating_add(adapter).div_ceil(1 << 20) + 3).to_string()
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            let mut propose = probe_fit(selected, &["--fit-target", &margins]);
+            let proposal = probe_output(&mut propose).await;
+            let split = async {
+                let args = split_args(&proposal.as_ref()?.stdout, context)?;
+                let fit = project(selected, expected, &args).await?;
+                (fit.fits_devices && memory::fits(fit.host.bytes, available))
+                    .then_some((args, fit.host))
+            }
+            .await;
+            if let Some((args, host)) = split {
+                if let Some(card) = remap {
+                    cmd.env("CUDA_VISIBLE_DEVICES", card);
+                }
+                cmd.args(["--device", selected]).args(args);
+                return Ok(Some(Placement {
+                    devices,
+                    slots,
+                    host: Some(host),
+                    retry: false,
+                }));
+            }
+            let cpu = ["--fit", "off", "--n-gpu-layers", "0"];
+            if let Some(report) = project("none", &[], &cpu).await {
+                cmd.args(["--device", "none"]).args(cpu);
+                return Ok(Some(Placement {
+                    devices: "cpu".into(),
+                    slots,
+                    host: Some(report.host),
+                    retry: false,
+                }));
+            }
+        }
+        if host.is_none() && (report.is_some() || retry.is_some()) {
+            return Err(CliError::general(memory::INSUFFICIENT,
+                "Insufficient GPU memory and no verified CPU split. Stop another model or reduce context or quantization."));
+        }
         if let Some(card) = remap {
             cmd.env("CUDA_VISIBLE_DEVICES", card);
         }
-        cmd.args(["--device", selected]);
-        // A verified GPU reservation is only valid for a pinned launch.
-        // If VRAM changes before startup, retry once with runtime fitting
-        // and keep the CPU reservation for the lifetime of that worker.
-        let retry = match (host, fallback) {
-            (Some(gpu), Some(mut cpu)) if memory::fits(cpu.bytes, available) => {
-                let mut automatic = probe_command(cmd, &spec.binary);
-                automatic.args(cmd.as_std().get_args());
-                cpu.bytes = cpu.bytes.max(gpu.bytes);
-                cpu.mapped = cpu.mapped.max(gpu.mapped);
-                Some((automatic, cpu))
-            }
-            _ => None,
-        };
-        if host.is_some() || !fallback.is_some_and(|cpu| memory::fits(cpu.bytes, available)) {
-            cmd.args(full_offload);
-        }
-        return Some(Placement {
+        cmd.args(["--device", selected]).args(full_offload);
+        return Ok(Some(Placement {
             devices,
             slots,
-            host: host.or(fallback),
-            retry,
-        });
+            host,
+            retry: fits_host && rejected.is_none() && available > 0,
+        }));
     }
+}
+
+// The pinned fitter prints -c N -ngl N, optionally followed by -ts and
+// quoted -ot overrides. Never evaluate its output as a shell command.
+#[cfg(unix)]
+fn split_args(output: &[u8], context: u32) -> Option<Vec<&str>> {
+    let mut fields = std::str::from_utf8(output).ok()?.split_whitespace();
+    if fields.next()? != "-c"
+        || fields.next()?.parse::<u32>().ok()? != context
+        || fields.next()? != "-ngl"
+    {
+        return None;
+    }
+    let layers = match fields.next()? {
+        "-1" => "all", // the default when no reduction is needed
+        n if n.parse::<u32>().ok()? > 0 => n,
+        _ => return None,
+    };
+    let mut args = vec!["--fit", "off", "--n-gpu-layers", layers];
+    while let Some(flag) = fields.next() {
+        let value = fields.next()?;
+        match flag {
+            "-ts" if value.split(',').all(|n| n.parse::<u32>().is_ok()) => {
+                args.extend([flag, value])
+            }
+            "-ot" => args.extend([flag, value.strip_prefix('"')?.strip_suffix('"')?]),
+            _ => return None,
+        }
+    }
+    Some(args)
 }
 
 #[cfg(unix)]
@@ -335,6 +410,7 @@ fn shares_ram(device: &str, log: &str) -> bool {
         .is_some_and(|index| !dedicated_vram(log, index))
 }
 
+#[derive(Clone, Copy)]
 struct Fit {
     host: memory::HostProjection,
     fits_devices: bool,
@@ -587,12 +663,15 @@ Vulkan1: GPU (12000 MiB, 10000 MiB free)' "#,
         (3 << 30, "Vulkan1"),
     ] {
         let mut cmd = tokio::process::Command::new(&spec.binary);
-        let plan = place(&mut cmd, &spec, 6 << 30, available, 0).await.unwrap();
+        let plan = place(&mut cmd, &spec, 6 << 30, available, 0, None)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(plan.devices, expected);
         assert!(memory::fits(plan.host.unwrap().bytes, available));
         assert_eq!(cmd.as_std().get_args().nth(1).unwrap(), expected);
         assert!(cmd.as_std().get_args().any(|arg| arg == "--fit"));
-        assert_eq!(plan.retry.is_some(), expected == "Vulkan0");
+        assert_eq!(plan.retry, expected == "Vulkan0");
     }
     // The generic estimate fits, but the verified shared allocation does not.
     let available = 7 << 30;
@@ -600,7 +679,10 @@ Vulkan1: GPU (12000 MiB, 10000 MiB free)' "#,
     for retry in ["vram", "ram", "invalid", "failed"] {
         let mut cmd = tokio::process::Command::new(&spec.binary);
         cmd.env("RETRY", retry);
-        let plan = place(&mut cmd, &spec, 6 << 30, available, 0).await.unwrap();
+        let plan = place(&mut cmd, &spec, 6 << 30, available, 0, None)
+            .await
+            .unwrap()
+            .unwrap();
         let budget = plan.host.map_or(6 << 30, |h| h.bytes);
         assert!(memory::check(budget, available).is_err(), "{retry}");
         assert_eq!(plan.devices, "Vulkan0");
@@ -608,7 +690,7 @@ Vulkan1: GPU (12000 MiB, 10000 MiB free)' "#,
             cmd.as_std().get_args().nth(1).unwrap(),
             plan.devices.as_str()
         );
-        assert!(plan.retry.is_none());
+        assert!(!plan.retry);
     }
 }
 
@@ -637,9 +719,15 @@ async fn fit_and_launch_share_the_device_and_fall_back_to_one_slot() {
     "#,
     );
     let mut cmd = tokio::process::Command::new(&spec.binary);
-    assert!(place(&mut cmd, &spec, 6 << 30, 1 << 30, 0).await.is_none());
+    assert!(place(&mut cmd, &spec, 6 << 30, 1 << 30, 0, None)
+        .await
+        .unwrap()
+        .is_none());
     cmd.env("CUDA_VISIBLE_DEVICES", "GPU-abc");
-    let plan = place(&mut cmd, &spec, 6 << 30, 30 << 30, 0).await.unwrap();
+    let plan = place(&mut cmd, &spec, 6 << 30, 30 << 30, 0, None)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(plan.slots, 1);
     assert_eq!(plan.devices, "CUDA1");
     assert_eq!(
@@ -648,26 +736,9 @@ async fn fit_and_launch_share_the_device_and_fall_back_to_one_slot() {
     );
     // Only the fallback may spill layers. Its reservation covers the CPU KV cache.
     assert!(cmd.as_std().get_args().any(|arg| arg == "--fit"));
-    let (retry, cpu) = plan.retry.unwrap();
-    assert_eq!(
-        retry.as_std().get_args().collect::<Vec<_>>(),
-        ["--device", "CUDA1"]
-    );
-    assert_eq!(cpu.bytes, (20403 + 512 + 8 * 144) << 20);
-    assert_eq!(cpu.mapped, 4203 << 20);
-    // 8 GiB admits the generic estimate but cannot absorb the real KV cache.
-    for available in [3 << 30, 8 << 30] {
-        let mut cmd = tokio::process::Command::new(&spec.binary);
-        cmd.env("CUDA_VISIBLE_DEVICES", "GPU-abc");
-        let plan = place(&mut cmd, &spec, 6 << 30, available, 0).await.unwrap();
-        assert!(plan.retry.is_none());
-        assert_eq!(
-            cmd.as_std().get_args().collect::<Vec<_>>(),
-            ["--device", "CUDA1", "--fit", "off", "--n-gpu-layers", "all"]
-        );
-    }
-    // With no room for full offload, admission uses the CPU projection
-    // even when the generic estimate already exceeds all available VRAM.
+    assert!(plan.retry);
+    // When the fitter has no valid mixed proposal, explicitly select CPU
+    // and charge the full projected cache, even on a small GPU.
     script(
         bin,
         "llama-server",
@@ -676,9 +747,15 @@ async fn fit_and_launch_share_the_device_and_fall_back_to_one_slot() {
     for (available, admitted) in [(8 << 30, false), (30 << 30, true)] {
         let mut cmd = tokio::process::Command::new(&spec.binary);
         cmd.env("CUDA_VISIBLE_DEVICES", "GPU-abc");
-        let plan = place(&mut cmd, &spec, 6 << 30, available, 0).await.unwrap();
-        assert_eq!(memory::fits(plan.host.unwrap().bytes, available), admitted);
-        assert_eq!(cmd.as_std().get_args().any(|arg| arg == "--fit"), !admitted);
+        let plan = place(&mut cmd, &spec, 6 << 30, available, 0, None)
+            .await
+            .unwrap()
+            .unwrap();
+        let cpu = plan.host.unwrap();
+        assert_eq!(cpu.bytes, (20403 + 512 + 8 * 144) << 20);
+        assert_eq!(cpu.mapped, 4203 << 20);
+        assert_eq!(memory::fits(cpu.bytes, available), admitted);
+        assert_eq!(cmd.as_std().get_args().nth(1).unwrap(), "none");
     }
     // A one-card estimate was too small. The second probe and final launch
     // must use the original mask, even after probing a remapped single card.
@@ -703,11 +780,101 @@ CUDA0 2000 16000 100" ;;
     );
     let mut cmd = tokio::process::Command::new(&spec.binary);
     cmd.env("CUDA_VISIBLE_DEVICES", "5,2");
-    let plan = place(&mut cmd, &spec, 6 << 30, 2 << 30, 0).await.unwrap();
+    let plan = place(&mut cmd, &spec, 6 << 30, 2 << 30, 0, None)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(plan.devices, "CUDA1,CUDA0");
     assert!(plan.host.is_some());
     assert_eq!(cmd.as_std().get_envs().next().unwrap().1.unwrap(), "5,2");
     assert_eq!(cmd.as_std().get_args().nth(1).unwrap(), "CUDA1,CUDA0");
+}
+
+#[cfg(unix)]
+#[test]
+fn fitted_arguments_keep_the_requested_context_and_only_placement_flags() {
+    let output = br#"-c 32768 -ngl 12 -ts 6,6 -ot "blk\.3\.ffn_down.*=CPU""#;
+    assert_eq!(
+        split_args(output, 32768).unwrap(),
+        [
+            "--fit",
+            "off",
+            "--n-gpu-layers",
+            "12",
+            "-ts",
+            "6,6",
+            "-ot",
+            r"blk\.3\.ffn_down.*=CPU"
+        ]
+    );
+    assert!(split_args(output, 8192).is_none());
+    for bad in [
+        "-ngl 0",
+        "-ngl 4 -m another",
+        "-ngl 4 -ts broken",
+        "-ngl 4 -ot",
+    ] {
+        assert!(split_args(format!("-c 32768 {bad}").as_bytes(), 32768).is_none());
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn mixed_placement_reserves_only_the_verified_host_share() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut spec = test_spec(
+        dir.path(),
+        "cuda-x64",
+        "echo 'CUDA1: GPU (16384 MiB, 16384 MiB free)'",
+    );
+    spec.model = "custom.gguf".into();
+    script(
+        spec.binary.parent().unwrap(),
+        "llama-fit-params",
+        r#"
+        case "$CUDA_VISIBLE_DEVICES $*" in
+            "2 "*"--n-gpu-layers all --device CUDA0 "*) echo "CUDA0 4096 16384 200"; echo "Host 200 0 0" ;;
+            "2 "*"--fit-target 1642 --device CUDA0 "*) echo "-c 32768 -ngl 20" ;;
+            "2 "*"--n-gpu-layers 20 --device CUDA0 "*) echo "$MIXED" ;;
+            *"--device none "*) echo "$CPU" ;;
+            *) exit 1 ;;
+        esac
+    "#,
+    );
+    // Neither memory pool alone can hold this 4 GiB model and 16 GiB cache.
+    for retry in [None, Some((1, "CUDA1"))] {
+        let mut cmd = tokio::process::Command::new(&spec.binary);
+        cmd.env("CUDA_VISIBLE_DEVICES", "5,2")
+            .env("MIXED", "CUDA0 2560 10240 200\nHost 1536 6144 300")
+            .env("CPU", "Host 4096 16384 300");
+        let plan = place(&mut cmd, &spec, 6 << 30, 12 << 30, 0, retry)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(plan.devices, "CUDA1");
+        assert!(!plan.retry);
+        let host = plan.host.unwrap();
+        assert_eq!(host.bytes, (1536 + 6144 + 300 + 3 + 512) << 20);
+        assert_eq!(host.mapped, 1539 << 20);
+        assert_eq!(
+            cmd.as_std().get_args().collect::<Vec<_>>(),
+            ["--device", "CUDA0", "--fit", "off", "--n-gpu-layers", "20"]
+        );
+    }
+    for mixed in [
+        "invalid",
+        "CUDA0 4096 16384 200\nHost 200 0 0",
+        "CUDA0 1000 2000 200\nHost 3000 14000 300",
+    ] {
+        let mut cmd = tokio::process::Command::new(&spec.binary);
+        cmd.env("CUDA_VISIBLE_DEVICES", "5,2").env("MIXED", mixed);
+        let error = place(&mut cmd, &spec, 6 << 30, 12 << 30, 0, None)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.code, memory::INSUFFICIENT);
+        assert_eq!(cmd.as_std().get_args().len(), 0);
+    }
 }
 
 #[cfg(unix)]
@@ -731,18 +898,21 @@ async fn fallback_requires_a_valid_projection_for_the_full_context() {
         esac
     "#,
     );
-    for (cpu, pinned) in [
-        ("Host 4200 32000 200", true),
-        ("Host 4200 16000 200", false),
-        ("Host 0 0 0", true),
-        ("unknown", true),
+    for (cpu, admitted) in [
+        ("Host 4200 32000 200", false),
+        ("Host 4200 16000 200", true),
+        ("Host 0 0 0", false),
+        ("unknown", false),
     ] {
         let mut cmd = tokio::process::Command::new(&spec.binary);
         cmd.env("CPU", cpu);
-        let plan = place(&mut cmd, &spec, 6 << 30, 30 << 30, 0).await.unwrap();
-        assert_eq!(plan.slots, 4);
-        assert!(cmd.as_std().get_args().any(|arg| arg == "--fit"));
-        assert_eq!(plan.retry.is_none(), pinned, "{cpu}");
+        let plan = place(&mut cmd, &spec, 6 << 30, 30 << 30, 0, Some((4, "CUDA0"))).await;
+        let fits = plan.is_ok_and(|plan| {
+            let plan = plan.unwrap();
+            assert_eq!(plan.slots, 4);
+            memory::fits(plan.host.unwrap().bytes, 30 << 30)
+        });
+        assert_eq!(fits, admitted, "{cpu}");
     }
 }
 
@@ -784,7 +954,10 @@ CUDA1: B (8000 MiB, 6000 MiB free)'",
             &format!("echo '{report}'"),
         );
         let mut cmd = tokio::process::Command::new(&spec.binary);
-        let plan = place(&mut cmd, &spec, 5 << 30, 8 << 30, 0).await.unwrap();
+        let plan = place(&mut cmd, &spec, 5 << 30, 8 << 30, 0, None)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(plan.devices, "CUDA0");
         assert!(plan.host.is_none());
     }

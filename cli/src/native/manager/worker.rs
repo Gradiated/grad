@@ -289,13 +289,13 @@ impl Worker {
         let required = spec.estimated_bytes(revision.bytes);
         // The GGUF revision already captured the adapter after the base file.
         let adapter = revision.files.get(1).map_or(0, |file| file.bytes);
-        let gpu = assets::gpu::place(&mut cmd, &spec, required, available, adapter).await;
+        let gpu = assets::gpu::place(&mut cmd, &spec, required, available, adapter, None).await?;
         let slots = gpu.as_ref().map_or(1, |p| p.slots);
         let mut projection = gpu.as_ref().and_then(|p| p.host);
         memory::check(projection.map_or(required, |host| host.bytes), available)?;
-        let (placement, mut retry) = match gpu {
+        let (mut placement, mut retry) = match gpu {
             Some(plan) => (Some(plan.devices), plan.retry),
-            None => (None, None),
+            None => (None, false),
         };
         let spawn = |mut cmd: tokio::process::Command| -> CliResult<Child> {
             if spec.execution != Execution::Mlx {
@@ -323,15 +323,30 @@ impl Worker {
         loop {
             if let Some(exit) = child.try_wait()? {
                 use std::os::unix::process::ExitStatusExt;
-                if exit.code().is_some_and(|code| code != 0) && Instant::now() < deadline {
-                    if let Some((automatic, host)) = retry.take() {
-                        // The failed process may have bound its private socket
-                        // before allocating weights. Reuse the same startup deadline.
+                if retry && exit.code().is_some_and(|code| code != 0) && Instant::now() < deadline {
+                    // VRAM may have changed since the full-offload probe.
+                    // Retry once with a fresh, measured split at the same context.
+                    let (mut fallback, _) = launch::worker(&spec, &path, &worker_env)?;
+                    let fitting = assets::gpu::place(
+                        &mut fallback,
+                        &spec,
+                        required,
+                        available,
+                        adapter,
+                        placement.as_deref().map(|devices| (slots, devices)),
+                    );
+                    let plan = tokio::time::timeout_at(deadline.into(), fitting)
+                        .await
+                        .map_err(|_| err("Timed out loading the model"))??;
+                    if let Some(plan) = plan {
+                        projection = plan.host;
+                        memory::check(projection.map_or(required, |host| host.bytes), available)?;
                         if path.try_exists()? {
                             fs::remove_file(&path)?;
                         }
-                        projection = Some(host);
-                        child = spawn(automatic)?;
+                        placement = Some(plan.devices);
+                        retry = false;
+                        child = spawn(fallback)?;
                         continue;
                     }
                 }
