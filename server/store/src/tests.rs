@@ -5745,10 +5745,7 @@ async fn retention_preserves_source_configuration_and_allows_explicit_pending_de
         .unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(3), async {
         s.expire_content("a", 7).await.unwrap();
-        assert!(matches!(
-            s.delete_dataset("a", "logs").await,
-            Err(StoreError::Conflict)
-        ));
+        assert!(s.dataset("a", "logs").await.unwrap().is_some());
     })
     .await
     .expect("cleanup must skip a source that is enqueueing a sync");
@@ -5773,7 +5770,21 @@ async fn retention_preserves_source_configuration_and_allows_explicit_pending_de
     )
     .await
     .unwrap();
-    assert!(s.delete_dataset("a", "logs").await.unwrap());
+    let edit = c.transaction().await.unwrap();
+    edit.query_one("SELECT id FROM grad_sources WHERE id='src' FOR UPDATE", &[])
+        .await
+        .unwrap();
+    {
+        let delete = s.delete_dataset("a", "logs");
+        tokio::pin!(delete);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), &mut delete)
+                .await
+                .is_err()
+        );
+        edit.commit().await.unwrap();
+        assert!(delete.await.unwrap());
+    }
     drop(c);
     db.cleanup().await;
 }

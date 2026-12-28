@@ -672,6 +672,13 @@ impl Store {
             return Ok(false);
         };
         let id: &str = row.try_get(0)?;
+        // Manual deletion waits for source edits. The cleanup worker skips them.
+        // Recheck consumers after the wait in case a sync just queued an import.
+        tx.query(
+            "SELECT id FROM grad_sources WHERE workspace_id=$1 AND dataset_id=$2 FOR UPDATE",
+            &[&ws, &id],
+        )
+        .await?;
         if !Self::remove_dataset(&tx, ws, id, None).await? {
             return Err(StoreError::Conflict);
         }
