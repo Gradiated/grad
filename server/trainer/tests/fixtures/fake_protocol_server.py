@@ -114,10 +114,11 @@ class FakeProtocolServer:
                     self.send_header(k, v)
                 self.end_headers()
                 path = self.path.split("?")[0]
-                if server.truncate.get(path):
-                    server.truncate[path] -= 1
-                    body = body[: len(body) // 2]
-                    self.close_connection = True
+                with server._lock:
+                    if len(body) > 1 and server.truncate.get(path):
+                        server.truncate[path] -= 1
+                        body = body[: len(body) // 2]
+                        self.close_connection = True
                 self.wfile.write(body)
 
             def _handle(self) -> None:

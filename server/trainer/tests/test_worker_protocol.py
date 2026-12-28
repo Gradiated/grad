@@ -493,19 +493,23 @@ class WorkerProtocolTests(unittest.TestCase):
                 self.assertEqual(complete["tokens_processed"], 200)
 
     def test_recipe_crash_after_cancellation_preserves_the_error(self) -> None:
-        srv = self.server(jobs=[train_job()], progress_reply=lambda n: {"should_stop": True})
-        runner = StubRunner()
+        # Cover both the synchronous first step and a later report still in flight.
+        for step in (1, 2):
+            with self.subTest(step=step):
+                srv = self.server(jobs=[train_job()], progress_reply=lambda n: {"should_stop": n == step})
+                runner = StubRunner()
 
-        def crash(*args, callbacks, **kwargs):
-            if callbacks.on_step({"step": 1, "tokens": 100, "loss": 1.0}):
-                raise ValueError("recipe cleanup failed")
-            raise AssertionError("missing stop")
+                def crash(*args, callbacks, **kwargs):
+                    for i in range(1, step + 1):
+                        callbacks.on_step({"step": i, "tokens": 100 * i, "loss": 1.0})
+                    raise ValueError("recipe cleanup failed")
 
-        with mock.patch.object(runner, "run", side_effect=crash):
-            self.worker(srv, runner).run_once()
-        complete, = srv.bodies("complete")
-        self.assertEqual(complete["status"], "failed")
-        self.assertIn("recipe cleanup failed", complete["error"])
+                with mock.patch.object(runner, "run", side_effect=crash):
+                    self.worker(srv, runner).run_once()
+                complete, = srv.bodies("complete")
+                self.assertEqual(complete["status"], "cancelled")
+                self.assertEqual(complete["tokens_processed"], 100 * step)
+                self.assertIn("recipe cleanup failed", complete["error"])
 
     def test_progress_before_oom_is_not_replayed_over_replacement_steps(self) -> None:
         srv = self.server(jobs=[train_job()], fail_next={"progress": [503, 503]})
@@ -1129,6 +1133,35 @@ sys.exit(worker.serve_forever())
         self.assertEqual(len(srv.bodies("complete")), 1)
         self.assertEqual(out["result"]["status"], "handed_back")
 
+    def test_shutdown_during_claim_returns_attempt_before_setup(self) -> None:
+        srv = self.server(jobs=[train_job()])
+        runner = StubRunner()
+        worker = self.worker(srv, runner)
+        claim = worker.claim
+
+        def interrupted():
+            job = claim()
+            worker.request_shutdown()
+            return job
+
+        with mock.patch.object(worker, "claim", side_effect=interrupted):
+            worker.run_once()
+        complete, = srv.bodies("complete")
+        self.assertEqual((complete["status"], complete["reason"]), ("abandoned", "compute_reclaimed"))
+        self.assertFalse(runner.calls)
+        self.assertFalse(srv.calls("dataset"))
+
+    def test_deadline_and_runner_hand_back_once(self) -> None:
+        srv = self.server()
+        worker = self.worker(srv)
+        worker._current = state = worker_module._JobState(job_id="run_1", attempt=1)
+        with mock.patch.object(threading, "Timer") as timer:
+            worker._arm_deadline(state, 1)
+        expire = timer.call_args.args[1]
+        expire()
+        worker._hand_back(state)
+        self.assertEqual(len(srv.bodies("complete")), 1)
+
     def test_reclaim_before_training_hands_back_and_crash_reports_worker_error(self) -> None:
         srv = self.server(jobs=[train_job()])
         worker = self.worker(srv)
@@ -1356,35 +1389,40 @@ sys.exit(worker.serve_forever())
                 self.assertEqual(state.lease_lost, not missing_version)
 
     def test_truncated_chunk_conflicts_do_not_block_the_final_result(self) -> None:
-        srv = self.server(truncate={"/v1/trainer-jobs/job/ops/op_1/chunks": 2})
+        srv = self.server(truncate={"/v1/trainer-jobs/job/ops/op_1/chunks": 1})
         worker = self.worker(srv)
         state = worker_module._JobState(job_id="job", attempt=1, kind="trainer")
         conflict = srv._problem(409, "invalid_chunk_seq")
         accepted = (200, {"accepted": True}, None, None)
-        with mock.patch.object(srv, "dispatch", side_effect=[conflict, conflict, accepted]) as send:
-            with self.assertRaises(ServerError):
+        with mock.patch.object(srv, "dispatch", side_effect=[conflict, accepted]) as send:
+            with self.assertRaises(worker_module.ServerUnreachable):
                 worker._post(state, "ops/op_1/chunks", {"start_seq": 3}, attempts=1)
             self.assertFalse(state.lease_lost)
             self.assertFalse(state.stop.is_set())
             result = worker._post(state, "samples/op_1/result", {"status": "done"})
         self.assertTrue(result["accepted"])
-        self.assertEqual(send.call_count, 3)
+        self.assertEqual(send.call_count, 2)
 
-    def test_persistent_truncation_stops_after_one_replay(self) -> None:
+    def test_persistent_truncation_respects_request_budget(self) -> None:
         srv = self.server()
         worker = self.worker(srv)
-        worker.give_up_s = 0
-        for suffix in ("complete", "ops/next", "source-records"):
+        for suffix, status, code in (
+            ("ops/next", 409, "lease_lost"),
+            ("ops/1/result", 409, "invalid_result"),
+            ("samples/claim", 409, "lease_lost"),
+            ("source-records", 404, "dataset_version_not_found"),
+            ("source-page", 409, "source_removed"),
+            ("complete", 409, "source_dataset_version_changed"),
+        ):
             with self.subTest(suffix=suffix):
                 state = worker_module._JobState(job_id="job", attempt=1)
                 srv.truncate[f"/v1/trainer-jobs/job/{suffix}"] = 10
-                with mock.patch.object(srv, "dispatch", return_value=srv._problem(409, "lease_lost")) as send:
-                    with self.assertRaises(worker_module.LeaseLost):
-                        if suffix == "complete":
-                            worker._complete(state, {"status": "completed"}, provider_sync=True)
-                        else:
-                            worker._post(state, suffix, {})
-                self.assertEqual(send.call_count, 2)
+                with mock.patch.object(srv, "dispatch", return_value=srv._problem(status, code)) as send:
+                    with self.assertRaises(worker_module.ServerUnreachable):
+                        worker._post(state, suffix, {}, attempts=3, provider_sync=suffix == "complete")
+                self.assertEqual(send.call_count, 3)
+                self.assertFalse(state.lease_lost)
+                self.assertFalse(state.stop.is_set())
 
     def test_truncated_conflict_fences_non_sync_completions_immediately(self) -> None:
         for job in (train_job(), import_job({"kind": "hf"})):
@@ -1400,15 +1438,18 @@ sys.exit(worker.serve_forever())
             with self.subTest(code=code):
                 srv = self.server(
                     jobs=[import_job({"kind": "provider", "provider": "langfuse"})],
-                    fail_next={"complete": [409, 409]},
+                    fail_next={"complete": [409, 409, 409]},
                 )
-                srv.truncate["/v1/trainer-jobs/imp_1/complete"] = 1
+                srv.truncate["/v1/trainer-jobs/imp_1/complete"] = 2
                 problem = srv._problem(409, code)
                 with mock.patch.object(srv, "_problem", return_value=problem):
-                    self.worker(srv, importer=StubImporter(batches=0)).run_once()
-                first, replay, recovery = srv.bodies("complete")
+                    worker = self.worker(srv, importer=StubImporter(batches=0))
+                    worker.complete_attempts = 2
+                    worker.run_once()
+                first, replay, retry, recovery = srv.bodies("complete")
                 self.assertEqual(first["status"], "completed")
                 self.assertEqual(replay, first)
+                self.assertEqual(retry, first)
                 self.assertEqual(recovery["status"], status)
 
     def test_source_sync_conflicts_are_not_a_lost_lease(self) -> None:
@@ -1416,7 +1457,7 @@ sys.exit(worker.serve_forever())
             def __init__(self, code: str) -> None:
                 self.code = code
 
-            def post_json(self, url: str, body: dict[str, Any], attempts: int = 3) -> dict[str, Any]:
+            def post_json(self, url: str, body: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
                 raise ServerError(409, self.code, "conflict", url)
 
         for code in ("source_dataset_version_changed", "source_removed"):
@@ -1447,7 +1488,7 @@ sys.exit(worker.serve_forever())
         self.assertTrue(state.lease_lost)
 
         class Missing:
-            def post_json(self, url: str, body: dict[str, Any], attempts: int = 3) -> dict[str, Any]:
+            def post_json(self, url: str, body: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
                 raise ServerError(404, "dataset_version_not_found", "not found", url)
 
         worker.client = Missing()  # type: ignore[assignment]

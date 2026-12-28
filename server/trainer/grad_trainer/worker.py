@@ -144,10 +144,6 @@ class ServerError(Exception):
         return self.status == 429 or self.status >= 500
 
 
-class _IncompleteProblem(ServerError):
-    """The server rejected the request but its problem code was lost in transit."""
-
-
 class PresignedUrlExpired(ServerError):
     """Storage refused a read plan's presigned URL (403): it outlived the credentials that
     signed it (EKS Pod Identity credentials last hours, the URLs up to 7 days). Another
@@ -346,6 +342,7 @@ class ProtocolClient:
         headers: dict[str, str] | None = None,
         timeout_s: float | None = None,
         deadline: float | None = None,
+        require_code_for: tuple[int, ...] = (),
     ) -> Any:
         full = self.resolve(url)
         same_origin = self._same_origin(full)
@@ -381,9 +378,9 @@ class ProtocolClient:
                     with exc:
                         body = _read_reply(exc.fp, deadline) if same_origin else b""
                 except (OSError, http.client.HTTPException) as error:
-                    if exc.code in (404, 409):
-                        raise _IncompleteProblem(exc.code, f"http_{exc.code}", "Incomplete response", shown) from error
-                    # A rejected token is definitive even without its detail.
+                    if exc.code in require_code_for:
+                        raise ServerUnreachable(f"{shown}: incomplete HTTP {exc.code} problem") from error
+                    # Other statuses are definitive even without their detail.
                     body = b""
                 # A token file rotated between the read and the request: one retry
                 # with the new token (a body stream cannot be re-sent).
@@ -400,6 +397,7 @@ class ProtocolClient:
     def post_json(
         self, path: str, payload: dict[str, Any], *, attempts: int = 1,
         timeout_s: float | None = None, deadline: float | None = None,
+        require_code_for: tuple[int, ...] = (),
     ) -> dict[str, Any]:
         """POST JSON; retries connection errors (also a response cut off after the
         server committed), 429 and 5xx. A monotonic deadline limits the socket
@@ -414,6 +412,7 @@ class ProtocolClient:
                     data=body,
                     timeout_s=timeout_s,
                     deadline=deadline,
+                    require_code_for=require_code_for,
                     headers={"Content-Type": "application/json"},
                 ) as resp:
                     try:
@@ -815,7 +814,7 @@ class TrainerWorker:
             state.mark_handed_back()
             state.request_stop("reclaimed")
         # Too little time to save: hand the attempt back now (off the signal handler).
-        threading.Thread(target=self._hand_back, args=(state,), daemon=True).start()
+        threading.Thread(target=self._send_hand_back, args=(state,), daemon=True).start()
 
     def _arm_deadline(self, state: _JobState, grace: float) -> None:
         """The grace is a promise to the platform: if the emergency save is still
@@ -830,7 +829,7 @@ class TrainerWorker:
                 _log(f"job {state.job_id}: the {grace:.0f}s grace ran out mid-{state.phase}; handing it back")
                 state.mark_handed_back()
                 state.request_stop("reclaimed")
-            self._hand_back(state)
+            self._send_hand_back(state)
 
         timer = threading.Timer(grace, expire)
         timer.daemon = True
@@ -848,7 +847,16 @@ class TrainerWorker:
         """Ends the attempt as ``abandoned`` so the job requeues now: one round of retries
         (``complete_attempts``) and a bounded wait for the step report in flight, so it never
         holds up a worker whose compute is going away or that must exit."""
-        state.mark_handed_back()
+        with self._lock:
+            if state.handed_back:
+                return {"job_id": state.job_id, "status": "handed_back"}
+            state.mark_handed_back()
+        return self._send_hand_back(state, reason, error)
+
+    def _send_hand_back(
+        self, state: _JobState, reason: str = "compute_reclaimed", error: str | None = None
+    ) -> dict[str, Any]:
+        """Only the caller that marked the attempt under the lock sends its completion."""
         payload: dict[str, Any] = {"status": "abandoned", "reason": reason, "tokens_processed": state.max_tokens}
         if error:
             payload["error"] = logs.redact_secrets(error)[:4000]
@@ -1279,8 +1287,6 @@ class TrainerWorker:
         self.telemetry.set_phase("importing" if kind == "import" else "starting")
         traceparent = job.get("traceparent")
         self.client.traceparent = traceparent if isinstance(traceparent, str) else None
-        if self._shutdown.is_set():
-            state.request_stop("shutdown")
         self._current = state
         self.workdir.mkdir(parents=True, exist_ok=True)
         job_dir = Path(tempfile.mkdtemp(prefix=f"{state.job_id}-", dir=self.workdir))
@@ -1293,6 +1299,8 @@ class TrainerWorker:
             state.setup_progress = setup_progress
             setup_progress.start()
         try:
+            if self._shutdown.is_set():
+                return self._hand_back(state)
             if job.get("artifact_import"):
                 return self._run_artifact_import(job, state, job_dir)
             if job.get("kind") == "import":
@@ -1494,42 +1502,37 @@ class TrainerWorker:
         provider_sync: bool = False,
     ) -> dict[str, Any]:
         needs_lease_code = suffix.startswith(("ops/", "samples/")) or suffix == "source-records"
-        for replay in (False, True):
-            if state.lease_lost or (state.handed_back and not force):
-                raise LeaseLost()
-            try:
-                return self.client.post_json(
-                    f"/v1/trainer-jobs/{state.job_id}/{suffix}",
-                    {**self._ref(state), **payload},
-                    attempts=attempts,
-                    **({"timeout_s": timeout_s} if timeout_s is not None else {}),
-                    **({"deadline": deadline} if deadline is not None else {}),
-                )
-            except ServerError as exc:
-                if exc.status not in (404, 409) or exc.code in _SOURCE_SYNC_CONFLICTS:
+        # Retry a cut-off problem within the normal request budget only when
+        # its status alone cannot distinguish a lost lease from a job error.
+        require_code_for = (404, 409) if needs_lease_code else ()
+        if provider_sync or suffix == "source-page":
+            require_code_for = (409,)
+        if state.lease_lost or (state.handed_back and not force):
+            raise LeaseLost()
+        try:
+            return self.client.post_json(
+                f"/v1/trainer-jobs/{state.job_id}/{suffix}",
+                {**self._ref(state), **payload},
+                attempts=attempts,
+                **({"timeout_s": timeout_s} if timeout_s is not None else {}),
+                **({"deadline": deadline} if deadline is not None else {}),
+                **({"require_code_for": require_code_for} if require_code_for else {}),
+            )
+        except ServerError as exc:
+            if exc.status not in (404, 409) or exc.code in _SOURCE_SYNC_CONFLICTS:
+                raise
+            if needs_lease_code:
+                if exc.code not in ("lease_lost", "trainer_job_not_found"):
                     raise
-                # Recover the problem code once where it can change the outcome.
-                incomplete = isinstance(exc, _IncompleteProblem)
-                sync_conflict = exc.status == 409 and (provider_sync or suffix == "source-page")
-                if not replay and incomplete and (needs_lease_code or sync_conflict):
-                    continue
-                # A missing stream batch also returns 409. Chunks are best
-                # effort, so let the final result confirm the lease if unsure.
-                if incomplete and suffix.startswith("ops/") and suffix.endswith("/chunks"):
-                    raise
-                if needs_lease_code:
-                    # A missing dataset version, for example, is the sync's error.
-                    if not incomplete and exc.code not in ("lease_lost", "trainer_job_not_found"):
-                        raise
-                elif suffix not in ("progress", "parts", "complete", "uploads", "source-page", "ready", "states", "park"):
-                    raise
-                # Cancellation also returns 409 on progress. Only /complete can
-                # distinguish it from a stale attempt and record final usage.
-                if suffix == "progress" and state.completing and exc.status == 409:
-                    raise
-                state.lease_lost = True
-                state.request_stop("lease_lost")
-                raise LeaseLost() from exc
+            elif suffix not in ("progress", "parts", "complete", "uploads", "source-page", "ready", "states", "park"):
+                raise
+            # Cancellation also returns 409 on progress. Only /complete can
+            # distinguish it from a stale attempt and record final usage.
+            if suffix == "progress" and state.completing and exc.status == 409:
+                raise
+            state.lease_lost = True
+            state.request_stop("lease_lost")
+            raise LeaseLost() from exc
 
     def _upload(
         self, state: _JobState, kind: str, path: Path, sha256: str, size: int
@@ -1912,19 +1915,21 @@ class TrainerWorker:
             config = {**config, "micro_batch_tokens": retry_tokens}
             retried = True
             self._phase(state, "loading_model")  # the retry reloads the model: not a hung step
-        if transient:
+        if failure is not None and not out_of_memory:
             # Honor a stop reply, but let completion authenticate with the current token.
             self._settle_progress(state, quiet=True)
         if state.lease_lost or state.handed_back:
             raise LeaseLost()
         if failure is not None:
-            # A stop acknowledged by the last step takes precedence over a
-            # recoverable failure. Permanent recipe errors keep their details.
+            # Cancellation is final even when the recipe crashes while unwinding.
+            if state.stop_reason == "cancelled":
+                payload = {"status": "cancelled", "tokens_processed": state.max_tokens}
+                if not (out_of_memory or transient):
+                    payload["error"] = failure[:4000]
+                return self._complete(state, payload)
             if out_of_memory or transient:
                 if state.stop_reason == "reclaimed":
                     return self._hand_back(state)
-                if state.stop_reason == "cancelled":
-                    return self._complete(state, {"status": "cancelled", "tokens_processed": state.max_tokens})
                 if state.stop_reason in ("budget", "insufficient_balance"):
                     return self._complete(state, {
                         "status": "stopped_budget",
