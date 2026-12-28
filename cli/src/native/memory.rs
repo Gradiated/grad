@@ -55,6 +55,42 @@ pub fn check(required: u64, available: u64) -> CliResult {
         Err(CliError::general(INSUFFICIENT, format!("Insufficient memory. Estimated {required} bytes with {available} available. Stop another model or reduce context or quantization.")))
     }
 }
+
+#[derive(Clone, Copy)]
+pub(super) struct HostProjection {
+    pub bytes: u64,
+    pub mapped: u64,
+}
+
+impl HostProjection {
+    // Linux already deducts resident anonymous pages from MemAvailable. Keep
+    // file-backed weights reserved even when the kernel could reclaim them.
+    pub(super) fn remaining(self, status: &str) -> u64 {
+        let resident = status
+            .lines()
+            .find_map(|line| line.strip_prefix("RssAnon:"))
+            .and_then(|value| value.trim().strip_suffix(" kB")?.trim().parse::<u64>().ok())
+            .and_then(|kb| kb.checked_mul(1024))
+            .unwrap_or_default();
+        self.bytes.saturating_sub(resident).max(self.mapped)
+    }
+}
+
+#[test]
+fn resident_buffers_reduce_the_reservation_but_never_release_mapped_weights() {
+    let host = HostProjection {
+        bytes: 10 << 20,
+        mapped: 3 << 20,
+    };
+    assert_eq!(
+        host.remaining("RssFile: 4096 kB\nRssAnon:\t2048 kB\n"),
+        8 << 20
+    );
+    assert_eq!(host.remaining("RssAnon: 16384 kB"), host.mapped);
+    assert_eq!(host.remaining("RssAnon: unknown"), host.bytes);
+    assert_eq!(host.remaining(""), host.bytes);
+}
+
 fn host_budget(host: u64, reserved: u64) -> u64 {
     if host == 0 {
         0

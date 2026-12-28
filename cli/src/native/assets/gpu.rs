@@ -111,7 +111,7 @@ pub(in crate::native) fn same_devices(
 pub(in crate::native) struct Placement {
     pub devices: String,
     pub slots: u32,
-    pub host: Option<u64>,
+    pub host: Option<memory::HostProjection>,
 }
 
 // Query the exact build and masks used for the load. Runtime ordinals are
@@ -131,8 +131,14 @@ pub(in crate::native) async fn place(
         return None; // the full host estimate will fail too
     }
     let mut probe = probe_command(cmd, &spec.binary);
+    if engine_key(&spec.binary).is_some_and(|key| key.starts_with("vulkan-")) {
+        // The pinned runtime reports unified memory per visible ordinal at debug level.
+        probe.args(["-lv", "5"]);
+    }
     let output = probe_output(probe.arg("--list-devices")).await?;
-    let cards = visible_cards(&output);
+    let list = String::from_utf8_lossy(&output.stdout);
+    let diagnostics = String::from_utf8_lossy(&output.stderr);
+    let cards = visible_cards(&list);
     let mut count = minimum_cards(&cards, required)?;
     let mask = probe
         .as_std()
@@ -183,10 +189,22 @@ pub(in crate::native) async fn place(
         // The fit report excludes the adapter and host-side snapshots.
         let report = probe_output(&mut fit).await;
         let host = report
-            .as_deref()
-            .and_then(|text| host_projection(text, expected, adapter))
-            .map(|bytes| bytes.saturating_add(state * memory::CHECKPOINTS * u64::from(slots)));
-        if slots > 1 && !host.is_some_and(|bytes| memory::fits(bytes, available)) {
+            .as_ref()
+            .and_then(|out| {
+                host_projection(
+                    std::str::from_utf8(&out.stdout).ok()?,
+                    expected,
+                    adapter,
+                    &diagnostics,
+                )
+            })
+            .map(|mut host| {
+                host.bytes = host
+                    .bytes
+                    .saturating_add(state * memory::CHECKPOINTS * u64::from(slots));
+                host
+            });
+        if slots > 1 && !host.is_some_and(|h| memory::fits(h.bytes, available)) {
             slots = 1;
             continue;
         }
@@ -226,65 +244,118 @@ fn probe_command(worker: &tokio::process::Command, binary: &Path) -> tokio::proc
 }
 
 #[cfg(unix)]
-async fn probe_output(cmd: &mut tokio::process::Command) -> Option<String> {
+async fn probe_output(cmd: &mut tokio::process::Command) -> Option<std::process::Output> {
     let output = tokio::time::timeout(Duration::from_secs(10), cmd.output())
         .await
         .ok()?
         .ok()?;
-    output
-        .status
-        .success()
-        .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+    output.status.success().then_some(output)
+}
+
+// The pinned backend emits a warning just after a software device, which
+// can also report uma: 0. Treat missing diagnostics as shared memory.
+fn dedicated_vram(log: &str, index: &str) -> bool {
+    let Some((_, device)) = log.split_once(&format!("ggml_vulkan: {index} = ")) else {
+        return false;
+    };
+    let mut lines = device.lines();
+    lines
+        .next()
+        .is_some_and(|line| line.contains(" | uma: 0 |"))
+        && !lines
+            .next()
+            .is_some_and(|line| line.contains("Device type is CPU"))
 }
 
 // --fit-print reports model, context and compute allocations in whole MiB.
-fn host_projection(report: &str, cards: &[(&str, u64)], adapter: u64) -> Option<u64> {
+fn host_projection(
+    report: &str,
+    cards: &[(&str, u64)],
+    adapter: u64,
+    diagnostics: &str,
+) -> Option<memory::HostProjection> {
     let mut rows = report.lines().filter(|line| !line.trim().is_empty());
     let mut read = |name: &str| {
         let mut fields = rows.next()?.split_whitespace();
         if fields.next()? != name {
             return None;
         }
-        let mut total = 0u64;
-        for _ in 0..3 {
-            total = total.checked_add(fields.next()?.parse::<u64>().ok()?)?;
-        }
-        fields.next().is_none().then_some(total)
+        let model = fields.next()?.parse::<u64>().ok()?;
+        let context = fields.next()?.parse().ok()?;
+        let compute = fields.next()?.parse().ok()?;
+        let total = model.checked_add(context)?.checked_add(compute)?;
+        fields.next().is_none().then_some((model, total))
     };
     let bytes = |mib: u64| {
         mib.checked_add(3)?
             .checked_mul(1 << 20)?
             .checked_add(adapter)
     };
+    let mut shared = 0u64;
     for &(device, free) in cards {
-        let total = read(device)?;
-        if total == 0 || !memory::fits(bytes(total)?, free) {
+        let (_, total) = read(device)?;
+        let allocation = bytes(total)?;
+        if total == 0 || !memory::fits(allocation, free) {
             return None;
         }
+        if let Some(index) = device.strip_prefix("Vulkan") {
+            if !dedicated_vram(diagnostics, index) {
+                shared = shared.checked_add(allocation)?;
+            }
+        }
     }
-    let host = bytes(read("Host")?)?;
+    let (model, total) = read("Host")?;
     if rows.next().is_some() {
         return None;
     }
-    host.checked_add(memory::HOST_OVERHEAD)
+    Some(memory::HostProjection {
+        bytes: bytes(total)?
+            .checked_add(shared)?
+            .checked_add(memory::HOST_OVERHEAD)?,
+        mapped: bytes(model)?,
+    })
 }
 
 #[test]
 fn offload_requires_the_selected_devices_and_room_for_host_buffers() {
     let report = "CUDA0 3800 2000 200 \nHost 700 20 80 \n";
     let cards = [("CUDA0", 8 << 30)];
-    let host = host_projection(report, &cards, 0).unwrap();
+    let host = host_projection(report, &cards, 0, "").unwrap().bytes;
     assert!(memory::check(host, 1 << 30).is_err());
     assert!(memory::check(host, 2 << 30).is_ok());
-    assert!(host_projection(report, &[("CUDA1", 8 << 30)], 0).is_none());
-    assert!(host_projection(report, &[("CUDA0", 6 << 30)], 0).is_none());
-    assert!(host_projection(report, &cards, 2 << 30).is_none());
-    assert!(host_projection("CUDA0 0 0 0\nHost 1 1 1", &cards, 0).is_none());
-    assert!(host_projection("CUDA0 1 2 3\nHost 1 2", &cards, 0).is_none());
-    let vulkan = report.replace("CUDA0", "Vulkan0");
+    assert!(host_projection(report, &[("CUDA1", 8 << 30)], 0, "").is_none());
+    assert!(host_projection(report, &[("CUDA0", 6 << 30)], 0, "").is_none());
+    assert!(host_projection(report, &cards, 2 << 30, "").is_none());
+    assert!(host_projection("CUDA0 0 0 0\nHost 1 1 1", &cards, 0, "").is_none());
+    assert!(host_projection("CUDA0 1 2 3\nHost 1 2", &cards, 0, "").is_none());
+}
+
+#[test]
+fn vulkan_charges_only_shared_or_unverified_devices_to_ram() {
+    let report = "Vulkan1 3800 2000 200\nVulkan0 2000 100 50\nHost 700 20 80";
+    let cards = [("Vulkan1", 8 << 30), ("Vulkan0", 4 << 30)];
+    let projected = |log: &str| host_projection(report, &cards, 0, log).unwrap().bytes;
+    let discrete = "D ggml_vulkan: 1 = GPU | uma: 0 | rebar: 1";
+    let mixed = format!("{discrete}\nD ggml_vulkan: 0 = APU | uma: 1 | rebar: 1");
+    assert_eq!(projected(&mixed), (803 + 512 + 2153) << 20);
+    assert_eq!(projected(discrete), projected(&mixed));
+    assert!(memory::check(projected(&mixed), 3 << 30).is_err());
+    assert!(memory::check(projected(&mixed), 4 << 30).is_ok());
+    assert_eq!(projected(""), projected(&mixed) + (6003 << 20));
     assert_eq!(
-        host_projection(&vulkan, &[("Vulkan0", 8 << 30)], 1 << 28),
-        Some(host + (1 << 28))
+        projected(&format!("{discrete}\nWarning: Device type is CPU.")),
+        projected("")
+    );
+    let dedicated = format!("{discrete}\nD ggml_vulkan: 0 = GPU | uma: 0 | rebar: 1");
+    assert_eq!(
+        projected(&format!("{dedicated}\nWarning: Device type is CPU.")),
+        projected(&mixed)
+    );
+    assert_eq!(
+        host_projection(report, &cards, 1 << 28, &dedicated)
+            .unwrap()
+            .bytes,
+        ((803 + 512) << 20) + (1 << 28)
     );
 }
 
@@ -402,7 +473,10 @@ async fn fit_and_launch_share_the_device_and_fall_back_to_one_slot() {
     let plan = place(&mut cmd, &spec, 6 << 30, 30 << 30).await.unwrap();
     assert_eq!(plan.slots, 1);
     assert_eq!(plan.devices, "CUDA1");
-    assert_eq!(plan.host, Some((203 + 512 + 8 * 144) << 20));
+    assert_eq!(
+        plan.host.map(|h| h.bytes),
+        Some((203 + 512 + 8 * 144) << 20)
+    );
     assert_eq!(
         cmd.as_std().get_args().collect::<Vec<_>>(),
         ["--device", "CUDA1", "--fit", "off", "--n-gpu-layers", "all"]

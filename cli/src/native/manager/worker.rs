@@ -54,7 +54,7 @@ impl Revision {
 }
 pub(in crate::native) struct Worker {
     revision: Revision,
-    host_reservation: u64,
+    projection: Option<memory::HostProjection>,
     pub(super) placement: Option<String>,
     pub(super) worker_env: BTreeMap<String, String>,
     _weights: Vec<fs::File>,
@@ -139,7 +139,8 @@ impl Worker {
             estimated_bytes: if self.pid().is_none() {
                 0
             } else if self.placement.is_some() {
-                self.host_reservation
+                self.projection
+                    .map_or_else(|| self.revision.reservation(&self.spec), |host| host.bytes)
             } else {
                 self.spec.estimated_bytes(self.revision.bytes)
             },
@@ -162,10 +163,18 @@ impl Worker {
         self.registration.receiver_count()
     }
     pub(super) fn reserved(&self) -> u64 {
-        if self.pid().is_none() {
+        let Some(pid) = self.pid() else {
             return 0;
+        };
+        let Some(host) = self.projection else {
+            return self.revision.reservation(&self.spec);
+        };
+        if cfg!(target_os = "linux") {
+            if let Ok(status) = fs::read_to_string(format!("/proc/{pid}/status")) {
+                return host.remaining(&status);
+            }
         }
-        self.host_reservation
+        host.bytes
     }
     pub(super) fn matches(
         &self,
@@ -275,9 +284,8 @@ impl Worker {
         let required = spec.estimated_bytes(revision.bytes);
         let gpu = assets::gpu::place(&mut cmd, &spec, required, available).await;
         let slots = gpu.as_ref().map_or(1, |p| p.slots);
-        let projected = gpu.as_ref().and_then(|p| p.host);
-        memory::check(projected.unwrap_or(required), available)?;
-        let host_reservation = projected.unwrap_or_else(|| revision.reservation(&spec));
+        let projection = gpu.as_ref().and_then(|p| p.host);
+        memory::check(projection.map_or(required, |host| host.bytes), available)?;
         if spec.execution != Execution::Mlx {
             cmd.arg("--ctx-size")
                 .arg((spec.context * slots).to_string())
@@ -332,7 +340,7 @@ impl Worker {
             registration: Default::default(),
             generation: Default::default(),
             worker_env,
-            host_reservation,
+            projection,
             placement,
             _weights: weights,
             _reservation: reservation,
