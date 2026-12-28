@@ -66,17 +66,19 @@ pub(super) async fn resume(
     if !job.owner.matches(account) {
         return Ok(None);
     }
-    if source == &old && job.report.dataset_sha256.is_empty() {
-        // A path alone cannot identify a remounted volume. Only explicit
-        // sync may read potentially large archives to recover that identity.
-        if !transfers {
+    let parked = source == &old;
+    let missing_snapshot = job.report.dataset_sha256.is_empty();
+    if missing_snapshot {
+        // Either journal can predate the first metric report. Only explicit
+        // sync may read large archives to recover the original fingerprint.
+        if !transfers && (parked || checkpoints::remaining(dir) != Some(0)) {
             return Ok(None);
         }
         let records = job.directory.join("records.sha256");
         let receipt = dir.join("bundle.sha256");
         let bundle = job.directory.join("artifact.grad.tar.gz");
         let has_receipt = receipt.try_exists()?;
-        if has_receipt {
+        if parked && has_receipt {
             if !bundle.try_exists()? {
                 return Ok(None);
             }
@@ -92,21 +94,22 @@ pub(super) async fn resume(
             {
                 return Err(job.unavailable());
             }
-        } else if !records.try_exists()? {
+        } else if parked && !records.try_exists()? {
             return Ok(None);
         }
-        // The adapter identifies the model, not the restored dataset. Always
-        // cross-check an available checkpoint before promoting the receipt.
-        let checkpoint =
-            if has_receipt || (!bundle.try_exists()? && job.report.status == Status::Running) {
-                checkpoints::snapshot(dir)?
-            } else {
-                None
-            };
-        if let Some(digest) = checkpoint {
+        let expects_model =
+            job.owner.models && job.report.config.adapter.merge_on_export != Some(true);
+        if parked && !has_receipt && expects_model && bundle.try_exists()? {
+            ctx.out.warn(format!(
+                "Skipped {}. Restore its missing model digest (bundle.sha256) in {} and retry grad runs sync.",
+                job.report.run_id, dir.display()
+            ));
+            return Ok(None);
+        }
+        if let Some(digest) = checkpoints::snapshot(dir)? {
             job.report.dataset_sha256 = digest;
             job.verify_snapshot()?;
-        } else if !has_receipt {
+        } else if parked && !has_receipt {
             ctx.out.warn(format!(
                 "Skipped {}. No saved model digest or checkpoint can verify this run. Its pending files remain in {}.",
                 job.report.run_id, dir.display()
@@ -118,7 +121,7 @@ pub(super) async fn resume(
     if interrupted && !recover(&mut job, dir)? {
         return Ok(None);
     }
-    if interrupted || source == &old {
+    if interrupted || parked || missing_snapshot {
         job.save(dir)?;
     }
     // A previous sync may have stopped between saving and removing the

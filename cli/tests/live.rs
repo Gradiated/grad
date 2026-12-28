@@ -1519,7 +1519,8 @@ if request['action'] == 'local_worker':
     assert os.environ["HF_HUB_DISABLE_IMPLICIT_TOKEN"] == "1"
     assert os.environ["HF_HOME"] == "/lab/hf"
     assert os.environ["HF_HUB_CACHE"] == "/lab/models"
-    assert os.environ["GRAD_MODELS_MIRROR"] == "/lab/mirror"
+    assert os.environ["GRAD_MODELS_MIRROR"] in ("/lab/mirror", "s3://fixture/models")
+    assert os.environ["GRAD_MIRROR_CACHE_ONLY"] == "1"
     assert "AWS_SECRET_ACCESS_KEY" not in os.environ
     assert os.environ["http_proxy"] == "http://proxy.invalid"
     assert not any(key.startswith('UV_') for key in os.environ)
@@ -1787,7 +1788,8 @@ else:
             .env_remove("HF_HUB_DISABLE_IMPLICIT_TOKEN")
             .env("HF_HOME", "/lab/hf")
             .env("HF_HUB_CACHE", "/lab/models")
-            .env("GRAD_MODELS_MIRROR", "/lab/mirror")
+            .env("GRAD_MODELS_MIRROR", "s3://fixture/models")
+            .env_remove("GRAD_MIRROR_CACHE_ONLY")
             .env("AWS_SECRET_ACCESS_KEY", "fixture")
             .env("http_proxy", "http://proxy.invalid")
             .env("no_proxy", "127.0.0.1,localhost")

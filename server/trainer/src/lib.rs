@@ -101,13 +101,15 @@ fn launcher(program: impl AsRef<std::ffi::OsStr>, runtime: Runtime) -> Command {
         "GRAD_MODEL_PATHS",
         "GRAD_MODELS_MIRROR",
         "GRAD_MODELS_CACHE",
-        "GRAD_MIRROR_CACHE_ONLY",
         "OMP_NUM_THREADS",
     ] {
         if let Some(v) = std::env::var_os(k) {
             cmd.env(k, v);
         }
     }
+    // A private worker inherits local model files, never AWS credentials.
+    // Use completed mirror copies and fall back to the Hub on cache misses.
+    cmd.env("GRAD_MIRROR_CACHE_ONLY", "1");
     let endpoint = std::env::var("HF_ENDPOINT").ok();
     let policy = std::env::var("HF_HUB_DISABLE_IMPLICIT_TOKEN").ok();
     if let Some(url) = &endpoint {

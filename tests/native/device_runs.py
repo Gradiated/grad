@@ -196,6 +196,7 @@ def exercise(home, args):
                     time.sleep(.1)
                 else:
                     raise RuntimeError("The worker did not drain")
+                wait_for_exit(Path(started["log"]).parent / "jobs/worker.lock")
                 # Simulate a cleared package cache without touching the user's cache.
                 base.update(UV_CACHE_DIR=str(home / "empty-cache"), UV_OFFLINE="1")
                 restarted = cli(*start_args, user="observer")
@@ -286,12 +287,21 @@ def exercise(home, args):
             # An older CLI parked missing snapshots under this name.
             saved["report"]["dataset_sha256"] = ""
             journal.write_text(json.dumps(saved))
+            # A current journal can also predate the first metric report.
+            # Neither automatic nor explicit replay may adopt the wrong data.
+            fingerprint = original / "records.sha256"
+            expected = fingerprint.read_text()
+            fingerprint.write_text("0" * 64)
+            cli("runs", "list")
+            assert json.loads(journal.read_text()) == saved
+            cli("runs", "sync", expect_error="run_unavailable")
+            assert json.loads(journal.read_text()) == saved
+            fingerprint.write_text(expected)
             parked = journal.rename(journal.with_name("unstarted.json"))
             receipt = parked.parent / "bundle.sha256"
             digest = receipt.read_text()
             # A saved adapter proves the run started. Explicit sync should
             # identify missing inputs and keep the receipt for a later retry.
-            fingerprint = original / "records.sha256"
             removed = fingerprint.rename(home / "missing-fingerprint")
             cli("runs", "list")
             cli("runs", "sync", expect_error="records.sha256")
@@ -299,7 +309,6 @@ def exercise(home, args):
             removed.rename(fingerprint)
             # A matching adapter does not prove that the restored dataset
             # belongs to this run. The checkpoint retains the original digest.
-            expected = fingerprint.read_text()
             fingerprint.write_text("0" * 64)
             cli("runs", "sync", expect_error="run_unavailable")
             assert parked.exists() and not journal.exists()
@@ -332,6 +341,21 @@ def exercise(home, args):
                 assert cli("runs", "sync")["delivered"] == 1
                 assert cli("runs", "get", failed_id)["status"] == "failed"
                 assert cli("runs", "checkpoints", failed_id)["data"]
+                # A checkpoint-only grant never writes an adapter receipt.
+                # A finished run still backs up its checkpoint and metrics.
+                finished_id = "run_" + secrets.token_hex(12)
+                queue = parked.parent.parent / finished_id
+                queue.mkdir()
+                (queue / archive.name).hardlink_to(archive)
+                finished = json.loads(parked.read_text())
+                finished["owner"].update(models=False, checkpoints=True)
+                finished["report"]["run_id"] = finished_id
+                (queue / "unstarted.json").write_text(json.dumps(finished))
+                assert cli("runs", "sync")["delivered"] == 1
+                state = cli("runs", "get", finished_id, user="observer")
+                assert state["status"] == "completed" and not state.get("artifact_id")
+                assert cli("runs", "checkpoints", finished_id)["data"]
+                assert not queue.exists()
             receipt.write_text("0" * 64)
             cli("runs", "sync", expect_error="run_unavailable")
             receipt.write_text(digest)
