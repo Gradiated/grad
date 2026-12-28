@@ -184,13 +184,23 @@ enum Missing {
 /// DTDs disabled. Some gateways append a parenthesized note after the XML.
 fn s3_missing(message: &str) -> Option<Missing> {
     let (_, body) = message.split_once("404 Not Found: ")?;
-    let (xml, note) = body.split_at(body.rfind('>')? + 1);
-    let doc = roxmltree::Document::parse(xml.trim()).ok()?;
+    let body = body.trim();
+    let (xml, note) = if body.ends_with('>') {
+        (body, "")
+    } else {
+        // Find the end of the last tag, since a diagnostic can contain arrows.
+        let tag = body.rfind('<')?;
+        body.split_at(tag + body[tag..].find('>')? + 1)
+    };
+    let doc = roxmltree::Document::parse(xml).ok()?;
     let root = doc.root_element();
     let mut codes = 0;
     let mut missing_key = false;
 
     for code in doc.descendants().filter(|n| n.has_tag_name("Code")) {
+        if code.ancestors().any(|n| n.has_tag_name("Message")) {
+            continue;
+        }
         codes += 1;
         if code.children().any(|n| n.is_element()) {
             continue;
@@ -203,9 +213,7 @@ fn s3_missing(message: &str) -> Option<Missing> {
             .filter_map(|n| n.text())
             .collect();
         match text.trim() {
-            "NoSuchBucket" if !code.ancestors().any(|n| n.has_tag_name("Message")) => {
-                return Some(Missing::Bucket);
-            }
+            "NoSuchBucket" => return Some(Missing::Bucket),
             "NoSuchKey" => missing_key = code.parent() == Some(root),
             _ => {}
         }
@@ -213,9 +221,8 @@ fn s3_missing(message: &str) -> Option<Missing> {
 
     // Only one direct Code can confirm deletion. Retry conflicting reports,
     // a second document or incomplete markup following the first.
-    let note = note.trim();
-    let complete =
-        note.is_empty() || (note.starts_with('(') && note.ends_with(')') && !note.contains('<'));
+    let note = note.trim_start();
+    let complete = note.is_empty() || (note.starts_with('(') && note.ends_with(')'));
     (complete && root.has_tag_name("Error") && codes == 1 && missing_key).then_some(Missing::Key)
 }
 
@@ -1326,6 +1333,7 @@ mod tests {
             "<Error><Code>\n  NoSuchBucket\n</Code></Error>",
             "<Error><Code>NoSuchKey</Code><Details><Error><Code>NoSuchBucket</Code></Error></Details></Error>",
             "<Error><Code>NoSuchBucket</Code></Error> (retry info)",
+            "<Error><Code>NoSuchBucket</Code></Error> (proxy -> storage)",
             "<Envelope><Error><Code>NoSuchBucket</Code></Error></Envelope>",
             "<Error><Details><Error><Code>NoSuchBucket</Code></Error></Details></Error>",
             "<Error><Code>NotFound</Code><Details><Error><Code>NoSuchBucket</Code></Error></Details></Error>",
@@ -1622,6 +1630,9 @@ mod tests {
             ("<Error><Code>NoSuchKey</Code>", false),
             ("<Error><Code>NoSuchKey</Code></Error><Other/>", false),
             ("<Error><Code>NoSuchKey</Code></Error>", true),
+            ("<Error><Code>NoSuchKey</Code><Message><Code>NoSuchBucket</Code></Message></Error>", true),
+            ("<Error><Code>NoSuchKey</Code></Error> (proxy -> storage)", true),
+            ("<Error><Code>NoSuchKey</Code></Error><!-- (proxy -> storage) -->", true),
             ("<Error><Code>\n  NoSuchKey\n</Code></Error>", true),
             ("<Error><Code>\tNoSuch<!-- split -->Key </Code></Error> (retry info)", true),
             ("<Error><Code><![CDATA[NoSuchKey]]></Code></Error>", true),
