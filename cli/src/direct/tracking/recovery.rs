@@ -162,7 +162,11 @@ fn recover(
             {
                 return Err(job.unavailable());
             }
-        } else if parked && !records.try_exists()? {
+        } else if !records.try_exists()? && (parked || checkpoints::is_empty(dir)) {
+            ctx.out.warn(format!(
+                "Skipped {}. Restore {} and retry grad runs sync. If the run never started, move {} to a private backup outside device-reports to stop retries.",
+                job.report.run_id, job.directory.display(), dir.display()
+            ));
             return Ok(false);
         }
         let expects_model =

@@ -542,6 +542,27 @@ class WorkerProtocolTests(unittest.TestCase):
             self.assertEqual(self.worker(srv, runner).run_once()["status"], "completed")
         self.assertEqual([p["metric"]["loss"] for p in srv.bodies("progress")], [99.0, 99.0, 1.0, 0.5])
 
+    def test_final_replay_applies_stop_before_completion(self) -> None:
+        for reason in ("budget", "insufficient_balance", "cancelled"):
+            with self.subTest(reason=reason):
+                srv = self.server(
+                    jobs=[train_job()],
+                    fail_next={"progress": [503, 503]},
+                    progress_reply=lambda _: {"should_stop": True, "stop_reason": reason},
+                )
+                worker = self.worker(srv, StubRunner(steps=1, checkpoint_at=None))
+                worker.run_once()
+                complete, = srv.bodies("complete")
+                self.assertEqual(complete["tokens_processed"], 100)
+                if reason == "cancelled":
+                    self.assertEqual(complete["status"], "cancelled")
+                    self.assertNotIn("upload_id", complete)
+                else:
+                    self.assertEqual(complete["status"], "stopped_budget")
+                    self.assertEqual(complete["stop_reason"], reason)
+                    self.assertIn("upload_id", complete)
+                self.assertNotIn("examples", complete)
+
     def test_final_progress_auth_failure_still_attempts_completion(self) -> None:
         # The token has not rotated yet when replay gets a 401. Completion
         # must authenticate independently, and its own rejection still wins.
@@ -1188,6 +1209,32 @@ sys.exit(worker.serve_forever())
         self.assertEqual((complete["status"], complete["reason"]), ("abandoned", "compute_reclaimed"))
         self.assertFalse(runner.calls)
         self.assertFalse(srv.calls("dataset"))
+
+    def test_shutdown_during_trainer_claim_keeps_original_deadline(self) -> None:
+        srv = self.server(jobs=[{"id": "session", "attempt": 1, "kind": "trainer"}])
+        worker = self.worker(srv, reclaim_grace_s=90)
+        claim = worker.claim
+        deadline = []
+
+        def interrupted():
+            job = claim()
+            worker.request_shutdown(grace_s=5)
+            deadline.append(time.monotonic() + 5)
+            return job
+
+        with (
+            mock.patch.object(worker, "claim", side_effect=interrupted),
+            mock.patch.object(worker, "_arm_deadline") as arm,
+            mock.patch("grad_trainer.session.serve", return_value={"status": "parked"}) as serve,
+        ):
+            self.assertEqual(worker.run_once()["status"], "parked")
+        state = serve.call_args.args[2]
+        self.assertEqual(state.stop_reason, "reclaimed")
+        arm.assert_called_once()
+        self.assertIs(arm.call_args.args[0], state)
+        self.assertLessEqual(state.reclaim_deadline, deadline[0])
+        self.assertLessEqual(arm.call_args.args[1], 5)
+        self.assertFalse(srv.calls("complete"))
 
     def test_shutdown_waits_for_the_single_hand_back_sender(self) -> None:
         srv = self.server(jobs=[train_job()], fail_next={"complete": [503]})

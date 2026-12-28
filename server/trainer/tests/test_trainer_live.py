@@ -215,6 +215,31 @@ class TrainerLiveTest(unittest.TestCase):
         self.assertEqual(status, 202, trainer)
         tid = trainer["id"]
         op = self.op(tid, "forward", {"data": [{"messages": CHATS[0]}]})
+        # First worker runs out of grace while still loading. Its deadline
+        # must release the untouched attempt without failing the queued op.
+        early = TrainerWorker(
+            server_url=self.base, api_key=self.server.trainer_key, worker_id="early",
+            workdir=self.server.dir / "early", kinds=["trainer"], gpu=None,
+        )
+        claim = early.claim
+
+        def expired():
+            job = claim()
+            early.request_shutdown(grace_s=0)
+            return job
+
+        def delayed_load(worker, job, state, job_dir):
+            if state.hand_back_done.wait(5):
+                return worker._post(state, "ready", {})
+            return {"status": "timed_out"}
+
+        with mock.patch.object(early, "claim", side_effect=expired), mock.patch(
+            "grad_trainer.session.serve", side_effect=delayed_load
+        ):
+            self.assertEqual(early.run_once()["status"], "handed_back")
+        _, saved = call(self.base, f"/v1/trainers/{tid}")
+        self.assertEqual((saved["status"], saved["pending_ops"]), ("queued", 1))
+
         worker = TrainerWorker(
             server_url=self.base, api_key=self.server.trainer_key, worker_id="draining",
             workdir=self.server.dir / "draining", kinds=["trainer"], gpu=None,
@@ -234,6 +259,24 @@ class TrainerLiveTest(unittest.TestCase):
         done = self.wait(tid, op)
         self.assertEqual(done["status"], "done", done)
         self.close(tid)
+
+    def test_uncheckpointed_hand_back_after_ready_still_fails_the_session(self) -> None:
+        status, trainer = call(self.base, "/v1/trainers", {"model": QWEN_ID, "max_cost_usd": 1})
+        self.assertEqual(status, 202, trainer)
+        tid = trainer["id"]
+        op = self.op(tid, "forward", {"data": [{"messages": CHATS[0]}]})
+        worker = TrainerWorker(
+            server_url=self.base, api_key=self.server.trainer_key, worker_id="ready",
+            workdir=self.server.dir / "ready", kinds=["trainer"], gpu=None,
+        )
+
+        def no_checkpoint(worker, job, state, job_dir):
+            worker._post(state, "ready", {"template_revision": "v1", "stop_token_ids": [0]})
+            return worker._hand_back(state)
+
+        with mock.patch("grad_trainer.session.serve", side_effect=no_checkpoint):
+            self.assertEqual(worker.run_once()["status"], "failed")
+        self.assertEqual(self.wait(tid, op)["status"], "failed")
 
     def test_a_drain_mid_op_requeues_it_and_loses_nothing(self) -> None:
         status, trainer = call(self.base, "/v1/trainers", {"model": QWEN_ID, "max_cost_usd": 1, "adapter": {"rank": 4, "alpha": 8}})

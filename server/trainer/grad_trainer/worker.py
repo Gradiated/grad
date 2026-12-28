@@ -762,6 +762,7 @@ class TrainerWorker:
         self.max_jobs: int | None = max_jobs if max_jobs else None
         self._exit: Callable[[int], None] = os._exit
         self._shutdown = threading.Event()
+        self._shutdown_deadline: float | None = None
         self._current: _JobState | None = None
         # Reentrant: the SIGTERM handler takes it on the training thread, which may hold it.
         self._lock = threading.RLock()
@@ -785,16 +786,18 @@ class TrainerWorker:
         job is reported ``abandoned`` (``compute_reclaimed``) and requeues immediately."""
         # Also runs in the main thread's signal handler. A signal can
         # interrupt the logger while its lock is held, so log in the job instead.
-        self._shutdown.set()
-        state = self._current
-        if state is None:
-            return
         with self._lock:
-            if state.reclaim_deadline is not None or state.handed_back:
-                return
-            grace = self.reclaim_grace_s if grace_s is None else grace_s
             now = time.monotonic()
-            state.reclaim_deadline = now + grace
+            # A claim may still be in flight. Its remaining grace starts at
+            # the original signal, even if the server replies much later.
+            if self._shutdown_deadline is None:
+                self._shutdown_deadline = now + (self.reclaim_grace_s if grace_s is None else grace_s)
+            self._shutdown.set()
+            state = self._current
+            if state is None or state.reclaim_deadline is not None or state.handed_back:
+                return
+            state.reclaim_deadline = self._shutdown_deadline
+            grace = max(0.0, state.reclaim_deadline - now)
             if state.kind == "trainer":
                 # The session stops its op between micro-batches (it changes nothing and runs
                 # again later), saves the state and parks; past the grace, a hand-back.
@@ -1314,9 +1317,9 @@ class TrainerWorker:
             if self._shutdown.is_set():
                 if kind != "trainer":
                     return self._hand_back(state)
-                # Abandoning a session fails its queued ops. Let the session
-                # driver checkpoint and park before taking any work.
-                state.request_stop("reclaimed")
+                # Apply the original shutdown deadline to this late claim.
+                # The driver can still checkpoint and park its queued ops.
+                self.request_shutdown()
             if job.get("artifact_import"):
                 return self._run_artifact_import(job, state, job_dir)
             if job.get("kind") == "import":
@@ -1601,7 +1604,6 @@ class TrainerWorker:
         self._settle_progress(state, quiet=True)
         if isinstance(payload.get("error"), str):
             payload = {**payload, "error": logs.redact_secrets(payload["error"])[:4000]}
-        state.final_status = str(payload.get("status") or "failed")
         with self._lock:
             state.completing = True
             setup_progress = state.setup_progress
@@ -1609,9 +1611,20 @@ class TrainerWorker:
             setup_progress.stop()
         self.telemetry.set_phase("completing")
         if state.progress is None and state.pending_metrics and not state.stop.is_set():
-            self._flush_progress(state, finishing=True)
+            reply = self._flush_progress(state, finishing=True)
+            if reply.get("should_stop"):
+                state.request_stop(str(reply.get("stop_reason") or "cancelled"))
             if state.pending_metrics:
                 _log(f"finishing without {len(state.pending_metrics)} undelivered progress reports", "warn")
+        # A buffered step can be the first report to reach the server after
+        # training. Keep the uploaded adapter for budget stops only.
+        if state.kind == "train" and payload.get("status") == "completed":
+            if state.stop_reason == "cancelled":
+                payload = {"status": "cancelled", "tokens_processed": payload["tokens_processed"]}
+            elif state.stop_reason in ("budget", "insufficient_balance"):
+                payload = {**payload, "status": "stopped_budget", "stop_reason": state.stop_reason}
+                payload.pop("examples", None)
+        state.final_status = str(payload.get("status") or "failed")
         return self._until_answered(
             "/complete",
             lambda: self._post(

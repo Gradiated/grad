@@ -163,21 +163,47 @@ impl Store {
         let tx = client.transaction().await?;
         let ws = leased(&tx, id, request).await?;
         let t = lock(&tx, &ws, id).await?;
-        let error = match request["status"].as_str() {
-            Some("completed") if !t["close_seq"].is_null() && !pending(&tx, id).await? => None,
-            Some("failed" | "abandoned") => Some(
-                request["error"]
-                    .as_str()
-                    .unwrap_or("The trainer worker stopped without saving state."),
-            ),
-            _ => return Err(StoreError::Conflict),
+        // A shutdown can overtake a claim. Before ready, with no operation
+        // taken on this attempt, the previous saved state is still current.
+        // Once work starts only a checkpointed park can safely requeue it.
+        let untouched = request["status"] == "abandoned"
+            && request["reason"] == "compute_reclaimed"
+            && t["ready_attempt"] != t["attempt"]
+            && tx
+                .execute(
+                    "UPDATE grad_jobs j SET status='queued',worker_id=NULL,worker_key=NULL,
+                    lease_expires_at=NULL,updated_at=now()
+                 WHERE j.id=$1 AND NOT EXISTS (SELECT FROM grad_trainer_ops o
+                    WHERE o.trainer_id=j.id AND o.attempt=j.attempt)",
+                    &[&id],
+                )
+                .await?
+                == 1;
+        let status = if untouched {
+            tx.commit().await?;
+            "queued"
+        } else {
+            let error = match request["status"].as_str() {
+                Some("completed") if !t["close_seq"].is_null() && !pending(&tx, id).await? => None,
+                Some("failed" | "abandoned") => Some(
+                    request["error"]
+                        .as_str()
+                        .unwrap_or("The trainer worker stopped without saving state."),
+                ),
+                _ => return Err(StoreError::Conflict),
+            };
+            let done = finish(&tx, id, error).await?;
+            outcomes::commit(tx, done).await?;
+            if error.is_none() {
+                "completed"
+            } else {
+                "failed"
+            }
         };
-        let done = finish(&tx, id, error).await?;
-        outcomes::commit(tx, done).await?;
         drop(client);
         let trainer = self.trainer(&ws, id).await?;
         Ok(
-            json!({"job_id":id,"kind":"trainer","status":if error.is_none(){"completed"}else{"failed"},"trainer":trainer,"run":null,"artifact":null,"import":null,"eval":null}),
+            json!({"job_id":id,"kind":"trainer","status":status,"trainer":trainer,"run":null,"artifact":null,"import":null,"eval":null}),
         )
     }
 

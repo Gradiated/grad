@@ -56,14 +56,22 @@ pub(super) fn is_empty(dir: &Path) -> bool {
 // A legacy receipt can predate the first metric report. Its checkpoint
 // carries the original dataset digest even if no adapter was produced.
 pub(super) fn snapshot(dir: &Path) -> CliResult<Option<String>> {
+    let mut failure = None;
+    for file in pending(dir)? {
+        match archive_snapshot(&file) {
+            Ok(digest) => return Ok(Some(digest)),
+            Err(err) => failure = Some(err),
+        }
+    }
+    failure.map_or(Ok(None), Err)
+}
+
+fn archive_snapshot(file: &Pending) -> CliResult<String> {
     use std::io::Read;
-    let Some(file) = pending(dir)?.into_iter().next() else {
-        return Ok(None);
-    };
     if grad_sdk::sha256_file(&file.path)? != file.sha {
         return Err(CliError::usage("The pending local checkpoint has changed."));
     }
-    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(File::open(file.path)?));
+    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(File::open(&file.path)?));
     for entry in archive.entries()? {
         let mut entry = entry?;
         if entry.path()? == Path::new("records.sha256")
@@ -72,7 +80,10 @@ pub(super) fn snapshot(dir: &Path) -> CliResult<Option<String>> {
         {
             let mut digest = String::new();
             entry.read_to_string(&mut digest)?;
-            return Ok(Some(digest));
+            if digest.bytes().all(|b| b.is_ascii_hexdigit()) && digest.len() == 64 {
+                return Ok(digest);
+            }
+            break;
         }
     }
     Err(CliError::usage(
@@ -147,7 +158,11 @@ pub(super) async fn upload(
                 continue;
             }
             Err(_) if !file.path.try_exists()? => continue,
-            Err(e) if matches!(e.status(), 400 | 404 | 409 | 413 | 422) => {
+            // Keep a damaged file pending, but let healthy checkpoints upload.
+            Err(e)
+                if matches!(e, grad_sdk::Error::InvalidInput(_))
+                    || matches!(e.status(), 400 | 404 | 409 | 413 | 422) =>
+            {
                 failure.get_or_insert(e);
                 continue;
             }

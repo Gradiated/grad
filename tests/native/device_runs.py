@@ -35,7 +35,7 @@ def exercise(home, args):
                GRAD_PUBLIC_URL=url, GRAD_DEV_MODELS="1" if args.tiny else "0", GRAD_LOCAL_WORKER="1", SHUTDOWN_DRAIN_SECONDS="0")
     subprocess.run([server, "migrate"], env=env, check=True)
 
-    def cli(*command, user="laptop", background=False, expect_error=None):
+    def cli(*command, user="laptop", background=False, expect_error=None, expect_warning=None):
         directory = home / user
         directory.mkdir(exist_ok=True)
         settings = dict(base, XDG_CONFIG_HOME=str(directory / "config"), XDG_DATA_HOME=str(directory / "data"))
@@ -53,6 +53,8 @@ def exercise(home, args):
                 raise RuntimeError("Login failed")
             raise RuntimeError(result.stderr[-500:])
         reply = json.loads(result.stdout)
+        if expect_warning:
+            assert any(expect_warning in w for w in reply.get("warnings", []))
         if command == ("runs", "list"):
             assert not any("Workspace delivery pending" in w for w in reply.get("warnings", []))
         return reply["data"]
@@ -358,14 +360,20 @@ def exercise(home, args):
                 partial["directory"] = str(interrupted)
                 partial["report"]["run_id"] = failed_id
                 (queue / "unstarted.json").write_text(json.dumps(partial))
-                assert cli("runs", "sync")["delivered"] == 0
+                assert cli("runs", "sync", expect_warning=str(interrupted))["delivered"] == 0
                 assert (queue / "delivery.lock").is_file()
                 snapshots.write_text("0" * 64)
                 cli("runs", "sync", expect_error="run_unavailable")
                 snapshots.write_text((original / "records.sha256").read_text())
                 cli("runs", "list")
                 assert (queue / "unstarted.json").exists()
-                assert cli("runs", "sync")["delivered"] == 1
+                # A damaged newer archive must not block a verified older one.
+                damaged = queue / ("999999-" + "0" * 64 + ".recovery")
+                damaged.write_bytes(b"truncated")
+                cli("runs", "sync", expect_error="Checkpoint changed before backup")
+                assert not (queue / archive.name).exists() and damaged.exists()
+                damaged.unlink()
+                assert cli("runs", "sync", expect_warning="not-started")["delivered"] == 1
                 assert cli("runs", "get", failed_id)["status"] == "failed"
                 assert cli("runs", "checkpoints", failed_id)["data"]
                 # A checkpoint-only grant never writes an adapter receipt.
