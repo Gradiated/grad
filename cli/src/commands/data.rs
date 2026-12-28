@@ -872,7 +872,11 @@ async fn import(ctx: &Ctx, a: ImportArgs) -> CliResult {
         .import_file(
             &a.dataset,
             &a.file,
-            &ImportFileOptions { format, connector },
+            &ImportFileOptions {
+                format,
+                connector,
+                ..Default::default()
+            },
         )
         .await?;
     // The server imports a file into a dataset once; a re-run gets that import back.
