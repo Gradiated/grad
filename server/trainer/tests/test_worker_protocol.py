@@ -542,6 +542,27 @@ class WorkerProtocolTests(unittest.TestCase):
             self.assertEqual(self.worker(srv, runner).run_once()["status"], "completed")
         self.assertEqual([p["metric"]["loss"] for p in srv.bodies("progress")], [99.0, 99.0, 1.0, 0.5])
 
+    def test_final_progress_auth_failure_still_attempts_completion(self) -> None:
+        # The token has not rotated yet when replay gets a 401. Completion
+        # must authenticate independently, and its own rejection still wins.
+        for refreshed in (True, False):
+            with self.subTest(refreshed=refreshed):
+                srv = self.server(jobs=[train_job()], fail_next={
+                    "progress": [503, 503, 401],
+                    "complete": [] if refreshed else [401],
+                })
+                path = Path(self.tmp.name) / "worker-token"
+                path.write_text(KEY)
+                worker = self.worker(srv, StubRunner(steps=1, checkpoint_at=None))
+                worker.client = ProtocolClient(srv.base_url, FileToken(path), retry_base_s=0.01)
+                if refreshed:
+                    self.assertEqual(worker.run_once()["status"], "completed")
+                else:
+                    with self.assertRaises(WorkerAuthError):
+                        worker.run_once()
+                self.assertEqual(len(srv.bodies("progress")), 3)
+                self.assertEqual(srv.bodies("complete")[0]["tokens_processed"], 100)
+
     def test_final_progress_conflict_still_fences_a_stale_completion(self) -> None:
         srv = self.server(jobs=[train_job()], fail_next={"progress": [503, 503, 409], "complete": [409]})
         worker = self.worker(srv, StubRunner(steps=1, checkpoint_at=None))

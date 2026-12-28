@@ -177,9 +177,11 @@ fn recover(
         if let Some(digest) = checkpoints::snapshot(dir)? {
             job.report.dataset_sha256 = digest;
             job.verify_snapshot()?;
-        } else if parked && !has_receipt {
+        } else if parked {
+            // The adapter digest only authenticates the model. After a
+            // volume restore, the dataset needs its own trusted digest.
             ctx.out.warn(format!(
-                "Skipped {}. No saved model digest or checkpoint can verify this run. Its pending files remain in {}.",
+                "Skipped {}. Restore the original recovery checkpoint in {} and retry grad runs sync to verify the dataset.",
                 job.report.run_id, dir.display()
             ));
             return Ok(false);
@@ -237,7 +239,7 @@ fn automatic_recovery_skips_a_checkpoint_published_after_the_first_scan() {
 }
 
 #[test]
-fn current_receipt_waits_for_the_saved_adapter_after_a_partial_restore() {
+fn partial_restore_requires_the_saved_adapter_and_a_verified_parked_snapshot() {
     let run = tempfile::tempdir().unwrap();
     let outbox = tempfile::tempdir().unwrap();
     let dir = outbox.path();
@@ -262,6 +264,15 @@ fn current_receipt_waits_for_the_saved_adapter_after_a_partial_restore() {
             assert_eq!(job.report.status, Status::Running);
         }
         fs::write(&adapter, b"adapter").unwrap();
+        if snapshot.is_empty() {
+            // A parked receipt outlived its original volume. The matching
+            // adapter cannot authenticate a different dataset's fingerprint.
+            fs::write(run.path().join("records.sha256"), "2".repeat(64)).unwrap();
+            assert!(!recover(&ctx, &mut job, dir, true, true).unwrap());
+            assert!(job.report.dataset_sha256.is_empty());
+            assert_eq!(job.report.status, Status::Running);
+            fs::write(run.path().join("records.sha256"), &records).unwrap();
+        }
         assert!(recover(&ctx, &mut job, dir, false, true).unwrap());
         assert_eq!(job.report.status, Status::Completed);
         assert_eq!(job.bundle_sha.as_ref(), Some(&digest));

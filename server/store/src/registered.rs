@@ -36,7 +36,7 @@ impl Store {
             "SELECT {VIEW} || jsonb_build_object('active_run_id', (
                 SELECT j.id FROM grad_jobs j
                 WHERE j.workspace_id=w.workspace_id AND j.worker_key='registered:' || w.id
-                  AND j.status='running' AND j.lease_expires_at > now()
+                  AND j.status='running' AND j.worker_id IS NOT NULL AND j.lease_expires_at > now()
                 LIMIT 1
             )) FROM grad_registered_workers w
             WHERE workspace_id=$1 AND owner=$2 AND revoked_at IS NULL ORDER BY name"

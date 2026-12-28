@@ -4876,10 +4876,14 @@ async fn registered_worker_assignments_are_fenced() {
         .await
         .unwrap()
         .is_none());
+    let idle = s.registered_workers("a", "owner").await.unwrap();
+    assert_eq!(idle[0]["active_run_id"], Value::Null);
     let request = poll(id);
     let registered = s.worker_claim(&request).unwrap();
     let job = s.claim_training(&registered).await.unwrap().unwrap();
     let run_id = run["id"].as_str().unwrap();
+    let active = s.registered_workers("a", "owner").await.unwrap();
+    assert_eq!(active[0]["active_run_id"], run_id);
     assert_eq!(job["id"], run_id);
     assert_eq!(
         job["dataset"]["download_url"],

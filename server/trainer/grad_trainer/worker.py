@@ -1154,7 +1154,11 @@ class TrainerWorker:
                     timeout_s=min(self.client.timeout_s, 5.0) if finishing else None,
                     deadline=deadline,
                 )
-            except (WorkerAuthError, LeaseLost):
+            except WorkerAuthError:
+                if finishing:
+                    break  # /complete reads the current token independently.
+                raise
+            except LeaseLost:
                 raise
             except Exception as exc:
                 if finishing and isinstance(exc, ServerError) and exc.status == 409:
