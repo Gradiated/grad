@@ -161,6 +161,7 @@ pub(in crate::native) async fn place(
     } else {
         1
     };
+    let mut rejected = None;
     loop {
         let group = &cards[..count];
         let devices = group.iter().map(|c| c.0).collect::<Vec<_>>().join(",");
@@ -209,19 +210,30 @@ pub(in crate::native) async fn place(
             }
             _ => None,
         };
-        if slots > 1 && !host.is_some_and(|h| memory::fits(h.bytes, available)) {
+        let fits_host = host.is_some_and(|h| memory::fits(h.bytes, available));
+        if slots > 1 && !fits_host {
             slots = 1;
             continue;
         }
+        // A failed retry cannot override a measured RAM shortfall with the
+        // generic estimate. Return the original projection for admission.
+        if rejected.is_some() && !fits_host {
+            return rejected;
+        }
         // A shared heap can look like the largest GPU while drawing from
         // scarce host RAM. Retry once with only dedicated devices.
-        if host.is_some_and(|h| h.shared > 0 && !memory::fits(h.bytes, available)) {
+        if !fits_host && host.is_some_and(|h| h.shared > 0) {
             let dedicated: Vec<_> = cards
                 .iter()
                 .copied()
                 .filter(|(id, _)| !shares_ram(id, &diagnostics))
                 .collect();
             if !dedicated.is_empty() {
+                rejected = Some(Placement {
+                    devices,
+                    slots,
+                    host,
+                });
                 cards = dedicated;
                 count = 1;
                 continue;
@@ -231,8 +243,8 @@ pub(in crate::native) async fn place(
             cmd.env("CUDA_VISIBLE_DEVICES", card);
         }
         cmd.args(["--device", selected]);
-        // Preserve runtime fitting if the host can absorb a VRAM shortfall.
-        if host.is_some() && !memory::fits(required, available) {
+        // Allow partial offload only when the host can absorb a VRAM shortfall.
+        if rejected.is_some() || (host.is_some() && !memory::fits(required, available)) {
             cmd.args(flags);
         }
         return Some(Placement {
@@ -520,18 +532,44 @@ Vulkan1: GPU (12000 MiB, 10000 MiB free)' "#,
         r#"
         case "$*" in
             *"--device Vulkan0 "*) echo "Vulkan0 4000 1000 200" ;;
-            *"--device Vulkan1 "*) echo "Vulkan1 4000 1000 200" ;;
+            *"--device Vulkan1 "*)
+                case "$RETRY" in
+                    vram) echo "Vulkan1 4000 6000 200" ;;
+                    ram) echo "Vulkan1 4000 1000 200"; echo "Host 8000 0 0"; exit 0 ;;
+                    invalid) echo invalid ;;
+                    failed) exit 1 ;;
+                    *) echo "Vulkan1 4000 1000 200" ;;
+                esac ;;
             *) exit 1 ;;
         esac
         echo "Host 200 0 0"
     "#,
     );
-    for (available, expected) in [(12 << 30, "Vulkan0"), (3 << 30, "Vulkan1")] {
+    for (available, expected) in [
+        (12 << 30, "Vulkan0"),
+        (7 << 30, "Vulkan1"),
+        (3 << 30, "Vulkan1"),
+    ] {
         let mut cmd = tokio::process::Command::new(&spec.binary);
         let plan = place(&mut cmd, &spec, 6 << 30, available, 0).await.unwrap();
         assert_eq!(plan.devices, expected);
         assert!(memory::fits(plan.host.unwrap().bytes, available));
         assert_eq!(cmd.as_std().get_args().nth(1).unwrap(), expected);
+        assert_eq!(
+            cmd.as_std().get_args().any(|arg| arg == "--fit"),
+            expected == "Vulkan1"
+        );
+    }
+    // The generic estimate fits, but the verified shared allocation does not.
+    let available = 7 << 30;
+    assert!(memory::fits(6 << 30, available));
+    for retry in ["vram", "ram", "invalid", "failed"] {
+        let mut cmd = tokio::process::Command::new(&spec.binary);
+        cmd.env("RETRY", retry);
+        let plan = place(&mut cmd, &spec, 6 << 30, available, 0).await.unwrap();
+        let budget = plan.host.map_or(6 << 30, |h| h.bytes);
+        assert!(memory::check(budget, available).is_err(), "{retry}");
+        assert_eq!(plan.devices, "Vulkan0");
     }
 }
 
