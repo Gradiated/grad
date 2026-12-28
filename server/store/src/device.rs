@@ -3,6 +3,17 @@
 use crate::{events::event, Store, StoreError};
 use serde_json::{json, Value};
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeviceCheckpoint {
+    pub execution_identity: String,
+    pub run_id: String,
+    pub upload_id: String,
+    pub step: i32,
+    #[serde(default)]
+    pub newer_pending: bool,
+}
+
 pub struct DeviceReport<'a> {
     pub id: &'a str,
     pub identity: &'a str,
@@ -181,12 +192,16 @@ impl Store {
     pub async fn save_device_checkpoint(
         &self,
         ws: &str,
-        owner: &str,
-        run: &str,
-        step: i32,
-        sha: &str,
+        checkpoint: DeviceCheckpoint,
         staged: &str,
     ) -> Result<Value, StoreError> {
+        let DeviceCheckpoint {
+            execution_identity: owner,
+            run_id: run,
+            upload_id: sha,
+            step,
+            newer_pending,
+        } = checkpoint;
         let row=self.db().await?.query_opt("SELECT r.resolved_config->>'model',r.resolved_config->>'checkpoint_ttl_days'
             FROM grad_jobs j JOIN grad_runs r USING(id) WHERE j.workspace_id=$1 AND j.id=$2
             AND j.payload->>'executor'='device' AND j.payload->>'owner'=$3 AND $4::int BETWEEN 1 AND r.total_steps",
@@ -196,11 +211,11 @@ impl Store {
             .try_get::<_, Option<&str>>(1)?
             .and_then(|v| v.parse().ok())
             .unwrap_or(30);
-        let digest: [u8; 32] = hex::decode(sha)
+        let digest: [u8; 32] = hex::decode(&sha)
             .map_err(|_| StoreError::InvalidRecord)?
             .try_into()
             .map_err(|_| StoreError::InvalidRecord)?;
-        let key = crate::queue::job_blob(ws, run, 1, sha);
+        let key = crate::queue::job_blob(ws, &run, 1, &sha);
         let objects = self.objects()?;
         let size = objects.head(staged).await?;
         objects.copy(staged, &key).await?;
@@ -229,10 +244,12 @@ impl Store {
             return Err(StoreError::CheckpointExists);
         }
         let id: &str = row.try_get(0)?;
-        if state.try_get::<_, &str>(0)? == "running" {
-            crate::checkpoints::trim(&tx, run).await?;
+        // A repaired upload can advance the final pin, but never undo a
+        // previous pin. Do not pin a fallback while a newer step is pending.
+        if newer_pending || state.try_get::<_, &str>(0)? == "running" {
+            crate::checkpoints::trim(&tx, &run).await?;
         } else {
-            crate::checkpoints::pin(&tx, run).await?;
+            crate::checkpoints::pin(&tx, &run).await?;
         }
         tx.commit().await?;
         drop(client);

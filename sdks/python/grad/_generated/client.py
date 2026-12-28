@@ -716,6 +716,7 @@ DeviceCheckpointRequest = TypedDict(
     {
         "execution_identity": "str",
         "step": "int",
+        "newer_pending": "NotRequired[bool]",
         "run_id": "str",
         "upload_id": "str",
     },
@@ -3506,7 +3507,7 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "DeployedModelVersion": frozenset({"id", "name"}),
     "DeploymentIdentity": frozenset({"organization_id", "organization_name", "organization_slug", "role", "user_id", "workspace_id", "workspace_name"}),
     "DeploymentPlaygroundCredential": frozenset({"expires_at", "secret"}),
-    "DeviceCheckpointRequest": frozenset({"execution_identity", "run_id", "step", "upload_id"}),
+    "DeviceCheckpointRequest": frozenset({"execution_identity", "newer_pending", "run_id", "step", "upload_id"}),
     "DeviceMetric": frozenset({"eval_loss", "loss", "lr", "step", "tokens", "tokens_per_sec"}),
     "DeviceModelRequest": frozenset({"execution_identity", "run_id", "upload_id"}),
     "DeviceRunAck": frozenset({"cancel_requested", "offset", "project_id"}),

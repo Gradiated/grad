@@ -156,7 +156,7 @@ export const CODEC: CodecTable = {
   "DeployedModel": { o: [["productionVersionId", "production_version_id", 0]] },
   "DeploymentIdentity": { o: [["userId", "user_id", 0], ["workspaceId", "workspace_id", 0], ["workspaceName", "workspace_name", 0], ["organizationId", "organization_id", 0], ["organizationName", "organization_name", 0], ["organizationSlug", "organization_slug", 0]] },
   "DeploymentPlaygroundCredential": { o: [["expiresAt", "expires_at", 0]] },
-  "DeviceCheckpointRequest": { o: [["executionIdentity", "execution_identity", 0], ["runId", "run_id", 0], ["uploadId", "upload_id", 0]] },
+  "DeviceCheckpointRequest": { o: [["executionIdentity", "execution_identity", 0], ["newerPending", "newer_pending", 0], ["runId", "run_id", 0], ["uploadId", "upload_id", 0]] },
   "DeviceMetric": { o: [["evalLoss", "eval_loss", 0], ["tokensPerSec", "tokens_per_sec", 0]] },
   "DeviceModelRequest": { o: [["executionIdentity", "execution_identity", 0], ["runId", "run_id", 0], ["uploadId", "upload_id", 0]] },
   "DeviceRunAck": { o: [["cancelRequested", "cancel_requested", 0], ["projectId", "project_id", 0]] },

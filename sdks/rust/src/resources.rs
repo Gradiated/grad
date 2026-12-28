@@ -1677,24 +1677,42 @@ impl Runs<'_> {
         path: &Path,
         expected: &str,
     ) -> Result<Checkpoint> {
+        self.upload_device_checkpoint(
+            &DeviceCheckpointRequest {
+                run_id: id.to_owned(),
+                execution_identity: identity.to_owned(),
+                upload_id: expected.to_owned(),
+                step,
+                newer_pending: None,
+            },
+            path,
+        )
+        .await
+    }
+
+    /// Upload a recovery file using its expected SHA-256 as the upload ID.
+    pub async fn upload_device_checkpoint(
+        &self,
+        input: &DeviceCheckpointRequest,
+        path: &Path,
+    ) -> Result<Checkpoint> {
         let ticket = self
             .c
-            .stage_file(path, "artifact_import", Some(identity), Some(expected))
+            .stage_file(
+                path,
+                "artifact_import",
+                Some(&input.execution_identity),
+                Some(&input.upload_id),
+            )
             .await?;
-        if ticket.upload_id != expected {
+        if ticket.upload_id != input.upload_id {
             return Err(Error::InvalidInput(
                 "Checkpoint changed during backup".into(),
             ));
         }
-        let input = DeviceCheckpointRequest {
-            run_id: id.to_owned(),
-            execution_identity: identity.to_owned(),
-            upload_id: ticket.upload_id,
-            step,
-        };
         get(
             self.c,
-            Req::post("/v1/device-runs/checkpoint").json(body(&input)?),
+            Req::post("/v1/device-runs/checkpoint").json(body(input)?),
         )
         .await
     }

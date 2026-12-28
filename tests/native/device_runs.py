@@ -354,7 +354,9 @@ def exercise(home, args):
                 queue = parked.parent.parent / failed_id
                 queue.mkdir()
                 # Also recover when a cleanup tool removed the lock file.
-                archive = next(parked.parent.glob("*.recovery"))
+                archives = sorted(parked.parent.glob("*.recovery"), key=lambda p: int(p.name.split("-")[0]))
+                archive, newest = archives[0], archives[-1]
+                assert archive.name.split("-")[0] != newest.name.split("-")[0]
                 (queue / archive.name).hardlink_to(archive)
                 partial = json.loads(parked.read_text())
                 partial["directory"] = str(interrupted)
@@ -368,14 +370,19 @@ def exercise(home, args):
                 cli("runs", "list")
                 assert (queue / "unstarted.json").exists()
                 # A damaged newer archive must not block a verified older one.
-                damaged = queue / ("999999-" + "0" * 64 + ".recovery")
+                damaged = queue / newest.name
                 damaged.write_bytes(b"truncated")
                 cli("runs", "sync", expect_error="Checkpoint changed before backup")
                 assert not (queue / archive.name).exists() and damaged.exists()
+                fallback, = cli("runs", "checkpoints", failed_id)["data"]
+                assert fallback["expires_at"] and not fallback["final"]
                 damaged.unlink()
+                damaged.hardlink_to(newest)
                 assert cli("runs", "sync", expect_warning="not-started")["delivered"] == 1
                 assert cli("runs", "get", failed_id)["status"] == "failed"
-                assert cli("runs", "checkpoints", failed_id)["data"]
+                older, repaired = sorted(cli("runs", "checkpoints", failed_id)["data"], key=lambda row: row["step"])
+                assert older["expires_at"] == fallback["expires_at"] and not older["final"]
+                assert repaired["final"] and not repaired.get("expires_at")
                 # A checkpoint-only grant never writes an adapter receipt.
                 # A finished run still backs up its checkpoint and metrics.
                 finished_id = "run_" + secrets.token_hex(12)

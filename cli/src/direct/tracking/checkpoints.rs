@@ -138,9 +138,20 @@ pub(super) async fn upload(
                 "Sign back into the original workspace for checkpoint backup.",
             ));
         }
+        // Upload order is descending. If a newer step failed, this is a
+        // fallback, even when the workspace already saw the terminal report.
+        let input = grad_sdk::DeviceCheckpointRequest {
+            run_id: id.to_owned(),
+            execution_identity: account.identity.clone(),
+            step: file.step,
+            upload_id: file.sha.clone(),
+            newer_pending: failure
+                .as_ref()
+                .and_then(|(step, _)| (*step > file.step).then_some(true)),
+        };
         let result = client
             .runs()
-            .save_device_checkpoint(id, &account.identity, file.step, &file.path, &file.sha)
+            .upload_device_checkpoint(&input, &file.path)
             .await;
         match result {
             Ok(ck)
@@ -163,7 +174,7 @@ pub(super) async fn upload(
                 if matches!(e, grad_sdk::Error::InvalidInput(_))
                     || matches!(e.status(), 400 | 404 | 409 | 413 | 422) =>
             {
-                failure.get_or_insert(e);
+                failure.get_or_insert((file.step, e));
                 continue;
             }
             Err(e) => return Err(e.into()),
@@ -175,7 +186,7 @@ pub(super) async fn upload(
             }
         }
     }
-    failure.map_or(Ok(()), |e| Err(e.into()))
+    failure.map_or(Ok(()), |(_, e)| Err(e.into()))
 }
 
 #[test]

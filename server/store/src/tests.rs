@@ -4706,7 +4706,14 @@ async fn device_reports_are_isolated_monotone_and_never_runnable() {
     let sha = blobs::hash(&bytes);
     let key = "staging/recovery";
     s.objects().unwrap().put(key, bytes).await.unwrap();
-    let backup = |owner| s.save_device_checkpoint("a", owner, id, 1, &sha, key);
+    let checkpoint = |owner: &str, digest: &str| crate::device::DeviceCheckpoint {
+        execution_identity: owner.into(),
+        run_id: id.into(),
+        step: 1,
+        upload_id: digest.into(),
+        newer_pending: false,
+    };
+    let backup = |owner| s.save_device_checkpoint("a", checkpoint(owner, &sha), key);
     assert!(backup("intruder").await.is_err());
     let saved = backup("owner").await.unwrap();
     assert_eq!(backup("owner").await.unwrap()["id"], saved["id"]);
@@ -4725,7 +4732,7 @@ async fn device_reports_are_isolated_monotone_and_never_runnable() {
         .put("staging/other", other)
         .await
         .unwrap();
-    let replay = || s.save_device_checkpoint("a", "owner", id, 1, &digest, "staging/other");
+    let replay = || s.save_device_checkpoint("a", checkpoint("owner", &digest), "staging/other");
     assert!(matches!(replay().await, Err(StoreError::CheckpointExists)));
     s.db()
         .await
