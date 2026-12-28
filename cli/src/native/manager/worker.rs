@@ -134,7 +134,15 @@ impl Worker {
             execution: self.spec.execution,
             context: self.spec.context,
             quant: self.spec.quant.clone(),
-            estimated_bytes: self.reserved(),
+            // The OS already charges live CPU buffers to available RAM. A
+            // replacement reclaims those too, but never GPU-resident weights.
+            estimated_bytes: if self.pid().is_none() {
+                0
+            } else if self.placement.is_some() {
+                self.host_reservation
+            } else {
+                self.spec.estimated_bytes(self.revision.bytes)
+            },
             in_use: self.pinned(),
         }
     }

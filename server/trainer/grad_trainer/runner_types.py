@@ -54,6 +54,8 @@ class RunCallbacks:
         None
     )
     on_phase: Callable[[str, int], None] | None = None
+    # Called between serialized saves, before writing the next snapshot.
+    before_checkpoint_write: Callable[[], None] | None = None
 
 
 @dataclass(frozen=True)

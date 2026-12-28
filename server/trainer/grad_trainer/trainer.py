@@ -260,6 +260,12 @@ class TrainingLoop:
         """
         self._phase("checkpointing")
         self._writer_check()
+        # Release a retained upload before writing any new files. If the
+        # previous save is still running, only the writer can safely do it.
+        prepare = self.callbacks.before_checkpoint_write
+        if prepare and not self._writer_busy():
+            prepare()
+            prepare = None
         self._checkpoint_seq += 1
         directory = self.workdir / "checkpoints" / f"step-{self.step:06d}-{self._checkpoint_seq}"
         shutil.rmtree(directory, ignore_errors=True)
@@ -301,6 +307,8 @@ class TrainingLoop:
             try:
                 if self._writer_error is not None:
                     return  # an earlier one failed (the run is ending): drop this one
+                if prepare:
+                    prepare()
                 if snapshot is not None:
                     self.task.write_snapshot(snapshot, directory, state_dir / "weights", state_dir / "task")  # type: ignore[attr-defined]
                 if self.callbacks.on_checkpoint:

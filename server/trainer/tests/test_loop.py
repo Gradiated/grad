@@ -127,6 +127,27 @@ class LoopTests(TempDirCase):
         self.assertEqual(default_eval_every(22), 20)
         self.assertEqual(default_eval_every(5), 5)
 
+    def test_new_snapshot_has_disk_priority_over_a_queued_backup(self) -> None:
+        workdir = self.tmpdir()
+        backup = workdir / "pending.tar"
+        writes = []
+
+        class SnapshotTask(FakeTask):
+            def snapshot(self):
+                return self.weights
+
+            def write_snapshot(self, snapshot, directory, weights_dir, state_dir):
+                if backup.exists():
+                    raise OSError("no space for snapshot")
+                writes.append(snapshot)
+
+        training = loop(SnapshotTask(), workdir, eval_every_steps=1)
+        training.callbacks.before_checkpoint_write = lambda: backup.unlink(missing_ok=True)
+        training.callbacks.on_checkpoint = lambda *_: backup.touch()
+        training.run()
+        self.assertEqual(writes, list(range(1, 9)))
+        self.assertTrue(backup.exists())  # final save can still be replayed
+
     def test_checkpoints_hand_over_in_the_background_and_never_hold_up_training(self) -> None:
         import threading
 

@@ -1974,7 +1974,10 @@ class TrainerWorker:
             cpu_warning = "Running on CPU since no GPU available, training will be slow."
             _log(cpu_warning, "warn", model=model_id)
             self._note(state, "warning", cpu_warning)
-        callbacks = RunCallbacks(on_step=on_step, on_checkpoint=on_checkpoint, on_phase=on_phase)
+        callbacks = RunCallbacks(
+            on_step=on_step, on_checkpoint=on_checkpoint, on_phase=on_phase,
+            before_checkpoint_write=clear_pending,
+        )
         budget = Budget(job.get("max_cost_usd"), float(job.get("price_per_million_tokens") or 0.0))
         work = job_dir / "work"
         self.telemetry.set_phase("loading_model")
