@@ -665,13 +665,13 @@ class WorkerProtocolTests(unittest.TestCase):
         from grad_trainer.loggers import KINDS
 
         logging = threading.Event()
-        cleanup_started = threading.Event()
+        cleanup_waiting = threading.Event()
         finished = threading.Event()
 
         class Tracker:
             def log(self, step, metrics):
                 logging.set()
-                cleanup_started.wait(5)
+                cleanup_waiting.wait(5)
 
             def finish(self, status):
                 finished.set()
@@ -684,12 +684,19 @@ class WorkerProtocolTests(unittest.TestCase):
         finish_trackers = worker._finish_trackers
 
         def cleanup(state, trackers):
-            self.assertTrue(state.lease_lost)
-            cleanup_started.set()
-            finish_trackers(state, trackers)
+            wait = state.tracker_logged.wait
+
+            def wait_for_log(timeout):
+                if state.lease_lost and not state.tracker_logged.is_set():
+                    cleanup_waiting.set()
+                return wait(timeout)
+
+            with mock.patch.object(state.tracker_logged, "wait", wait_for_log):
+                finish_trackers(state, trackers)
 
         with mock.patch.dict(KINDS, test=lambda *_: Tracker()), mock.patch.object(worker, "_finish_trackers", cleanup):
             self.assertEqual(worker._serve(), 0)
+        self.assertTrue(cleanup_waiting.is_set(), "cleanup never waited for logging after lease loss")
         self.assertTrue(finished.is_set(), "worker exited before its tracker finished")
         self.assertEqual(srv.bodies("progress"), [])
         self.assertEqual(srv.bodies("complete"), [])
