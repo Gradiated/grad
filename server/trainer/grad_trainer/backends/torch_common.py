@@ -366,9 +366,18 @@ def applied_lora_settings(model: Any, adapter: dict[str, Any]) -> dict[str, Any]
     return settings
 
 
-def _enable_gradient_checkpointing(model: Any) -> None:
+def _enable_gradient_checkpointing(model: Any, *, projector: bool) -> None:
+    # Qwen3.5 text blocks take a differentiable hidden state and return one
+    # tensor. Reentrant replay avoids recording their forward graphs on CUDA.
+    # Keep the more general path for quantized bases and trainable vision towers.
+    reentrant = (
+        model.config.model_type == "qwen3_5"
+        and nvidia(model.device)
+        and not getattr(model, "is_loaded_in_4bit", False)
+        and not projector
+    )
     if hasattr(model, "activation_checkpointing_enable"):
-        model.activation_checkpointing_enable(activation_checkpointing_kwargs={"use_reentrant": False})
+        model.activation_checkpointing_enable(activation_checkpointing_kwargs={"use_reentrant": reentrant})
     else:  # pragma: no cover - transformers before the rename
         model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
     model.enable_input_require_grads()
@@ -419,7 +428,7 @@ def apply_lora(model: Any, adapter: dict[str, Any], gradient_checkpointing: bool
         task_type="CAUSAL_LM",
     )
     if gradient_checkpointing:
-        _enable_gradient_checkpointing(model)
+        _enable_gradient_checkpointing(model, projector=settings["train_multimodal_projector"])
     peft_model = get_peft_model(model, config)
     if gradient_checkpointing:
         peft_model.train()
@@ -483,7 +492,7 @@ def load_lora(
 
     resolved_lora = validate_lora_adapter_dir(adapter_dir, adapter, resolved, model=model)
     if gradient_checkpointing:
-        _enable_gradient_checkpointing(model)
+        _enable_gradient_checkpointing(model, projector=resolved_lora["train_multimodal_projector"])
     peft_model = PeftModel.from_pretrained(model, str(adapter_dir), is_trainable=True)
     if gradient_checkpointing:
         peft_model.train()

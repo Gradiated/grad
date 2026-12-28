@@ -140,10 +140,6 @@ pub(super) fn worker(
         cmd.arg("-m").arg(&spec.path).arg("--host").arg(path).args([
             "--alias",
             &spec.model,
-            "--ctx-size",
-            &spec.context.to_string(),
-            "--parallel",
-            "1",
             "--no-webui",
             "--no-slots",
             "--no-mmproj",
@@ -156,6 +152,32 @@ pub(super) fn worker(
     }
 
     Ok((cmd, client))
+}
+
+// Each slot gets the requested context. Only batch on one roomy CUDA device.
+// Budget a whole model per slot on both sides, even though weights are shared,
+// so a larger batch never drives placement onto another card or the CPU.
+pub(super) fn slots(devices: &str, free: u64, host: u64, required: u64) -> u32 {
+    let capacity = host.min(free);
+    if capacity > 0
+        && devices.starts_with("CUDA")
+        && !devices.contains(',')
+        && memory::fits(required.saturating_mul(4), capacity)
+    {
+        4
+    } else {
+        1
+    }
+}
+
+#[test]
+fn batching_does_not_expand_the_device_set_or_exhaust_host_memory() {
+    assert_eq!(slots("CUDA2", 100, 100, 20), 4);
+    assert_eq!(slots("CUDA0", 70, 100, 20), 1);
+    assert_eq!(slots("CUDA0", 100, 70, 20), 1);
+    assert_eq!(slots("CUDA0", 100, 0, 20), 1);
+    assert_eq!(slots("CUDA0,CUDA1", 100, 100, 20), 1);
+    assert_eq!(slots("Vulkan0", 100, 100, 20), 1);
 }
 
 fn tune_worker(

@@ -164,6 +164,46 @@ class PackingTests(TorchCase):
 
 
 class LoraTests(TorchCase):
+    def test_reentrant_replay_is_limited_to_dense_cuda_text_lora(self) -> None:
+        from grad_trainer.backends import torch_common as tc
+
+        for family, cuda, nf4, projector, expected in (
+            ("qwen3_5", True, False, False, True),
+            ("qwen3_5", False, False, False, False),
+            ("qwen3_5", True, True, False, False),
+            ("qwen3_5", True, False, True, False),
+            ("qwen3_5_moe", True, False, False, False),
+        ):
+            model = mock.Mock(is_loaded_in_4bit=nf4)
+            model.config.model_type = family
+            with mock.patch.object(tc, "nvidia", return_value=cuda):
+                tc._enable_gradient_checkpointing(model, projector=projector)
+            model.activation_checkpointing_enable.assert_called_once_with(
+                activation_checkpointing_kwargs={"use_reentrant": expected}
+            )
+            model.enable_input_require_grads.assert_called_once()
+
+    def test_qwen_checkpoint_replay_matches_frozen_base_gradients(self) -> None:
+        import torch
+
+        from grad_trainer.backends import torch_common as tc
+
+        res = resolved("qwen3_5")
+        gradients = []
+        for reentrant in (False, True):
+            base = tc.load_causal_lm(res, torch.device("cpu"))
+            torch.manual_seed(7)
+            with mock.patch.object(tc, "nvidia", return_value=reentrant):
+                model = tc.apply_lora(base, {"rank": 4, "alpha": 8}, gradient_checkpointing=True)
+            ids = torch.tensor([[2, 5, 11, 3]])
+            model(input_ids=ids, labels=ids, use_cache=False).loss.backward()
+            self.assertTrue(all(p.grad is None for p in model.parameters() if not p.requires_grad))
+            grads = {k: p.grad for k, p in tc.trainable_named(model).items()}
+            self.assertTrue(grads and all(g is not None for g in grads.values()))
+            self.assertTrue(any(g.count_nonzero() for g in grads.values()))
+            gradients.append(grads)
+        torch.testing.assert_close(*gradients)
+
     def test_only_the_language_model_is_adapted_and_the_adapter_reloads(self) -> None:
         import torch
         from peft import PeftModel

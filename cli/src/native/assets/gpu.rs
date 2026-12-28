@@ -114,13 +114,13 @@ pub(in crate::native) async fn place(
     cmd: &mut tokio::process::Command,
     spec: &Spec,
     required: u64,
-) -> Option<String> {
+) -> Option<(String, u64)> {
     if !accelerated(spec) || spec.execution != Execution::LlamaCpp {
         return None;
     }
     let mut probe = probe_command(cmd, &spec.binary);
     let output = probe_output(probe.arg("--list-devices")).await?;
-    let devices = placement(&output, required)?;
+    let (devices, free) = placement(&output, required)?;
     // Even --device CUDA1 can leave a CUDA context on card zero. Expose
     // just the selected card, translating the caller's mask before launch.
     let mask = probe
@@ -133,7 +133,7 @@ pub(in crate::native) async fn place(
     } else {
         cmd.args(["--device", &devices]);
     }
-    Some(devices)
+    Some((devices, free))
 }
 
 #[cfg(unix)]
@@ -251,7 +251,7 @@ fn single_cuda<'a>(devices: &'a str, mask: Option<&'a str>) -> Option<&'a str> {
 
 // Prefer the most free card. Add cards only when needed. Leave partial
 // offload and unknown device formats to the runtime's own fitting logic.
-fn placement(list: &str, required: u64) -> Option<String> {
+fn placement(list: &str, required: u64) -> Option<(String, u64)> {
     let mut cards: Vec<_> = list
         .lines()
         .filter_map(|line| {
@@ -279,7 +279,7 @@ fn placement(list: &str, required: u64) -> Option<String> {
         ids.push(id);
         available = available.saturating_add(free);
         if memory::fits(required, available) {
-            return Some(ids.join(","));
+            return Some((ids.join(","), available));
         }
     }
     None
@@ -322,12 +322,18 @@ fn selects_a_minimal_visible_set_by_free_memory() {
   CUDA0: A (80000 MiB, 1000 MiB free)
   CUDA1: B (80000 MiB, 70000 MiB free)
   CUDA2: C (80000 MiB, 50000 MiB free)";
-    assert_eq!(placement(list, 50000 << 20).as_deref(), Some("CUDA1"));
-    assert_eq!(placement(list, 85000 << 20).as_deref(), Some("CUDA1,CUDA2"));
+    assert_eq!(
+        placement(list, 50000 << 20),
+        Some(("CUDA1".into(), 70000 << 20))
+    );
+    assert_eq!(
+        placement(list, 85000 << 20),
+        Some(("CUDA1,CUDA2".into(), 120000 << 20))
+    );
     assert_eq!(placement(list, 125000 << 20), None);
     assert_eq!(
-        placement("Vulkan0: AMD (9000 MiB, 6000 MiB free)", 3000 << 20).as_deref(),
-        Some("Vulkan0")
+        placement("Vulkan0: AMD (9000 MiB, 6000 MiB free)", 3000 << 20),
+        Some(("Vulkan0".into(), 6000 << 20))
     );
     assert_eq!(placement("CPU: skipped\nCUDA0: unknown", 42), None);
 }

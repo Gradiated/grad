@@ -266,6 +266,19 @@ impl Worker {
         let (mut cmd, client) = launch::worker(&spec, &path, &worker_env)?;
         let required = spec.estimated_bytes(revision.bytes);
         let placement = assets::gpu::place(&mut cmd, &spec, required).await;
+        let slots = match &placement {
+            Some((devices, free)) if spec.adapter.is_none() && spec.context <= 262144 => {
+                launch::slots(devices, *free, available, required)
+            }
+            _ => 1,
+        };
+        let placement = placement.map(|(devices, _)| devices);
+        if spec.execution != Execution::Mlx {
+            cmd.arg("--ctx-size")
+                .arg((spec.context * slots).to_string())
+                .arg("--parallel")
+                .arg(slots.to_string());
+        }
         // Device selection alone cannot tell us which layers will stay on the host.
         let mut host_reservation = revision.reservation(&spec);
         if !memory::fits(required, available) {
@@ -326,7 +339,7 @@ impl Worker {
             spec,
             handle: Arc::new(Handle {
                 client,
-                slot: Arc::new(tokio::sync::Semaphore::new(1)),
+                slot: Arc::new(tokio::sync::Semaphore::new(slots as usize)),
                 _directory: directory,
             }),
             owners: Default::default(),
