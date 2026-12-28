@@ -457,7 +457,7 @@ impl Delivery {
     fn report_error(&self, error: grad_sdk::Error) -> CliError {
         if error.status() == 409 {
             return CliError::from(error).hint(format!(
-                "Delivery for {} is still pending. Check grad runs get {} and the original workspace. If another machine started this import, finish syncing there.",
+                "Delivery for {} is still pending. Check grad runs get {} in the original workspace. Verify the run settings, dataset and status against the local run.",
                 self.report.run_id, self.report.run_id
             ));
         }
@@ -859,6 +859,22 @@ pub(crate) async fn sync(ctx: &Ctx, client: &Client, replay: Replay<'_>) -> CliR
         }
     }
     first_error.map_or(Ok(delivered), Err)
+}
+
+#[test]
+fn reloading_a_receipt_preserves_the_original_report() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut job: Delivery = serde_json::from_value(json!({
+        "owner":{"server":"local","workspace":"test","identity":"owner"},
+        "directory":dir.path(),"position":0,"report":{}
+    }))
+    .unwrap();
+    job.report.config.lr = 1.1302960285125326e-7;
+    job.report.config.warmup = 1.0 / 11.0;
+    job.save(dir.path()).unwrap();
+    let saved = fs::read(dir.path().join("state.json")).unwrap();
+    let restored: Delivery = serde_json::from_slice(&saved).unwrap();
+    assert_eq!(restored.report, job.report);
 }
 
 #[test]

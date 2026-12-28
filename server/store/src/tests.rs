@@ -4894,7 +4894,7 @@ async fn device_retry_accepts_a_pre_upgrade_observation() {
     let s = &db.store;
     s.migrate().await.unwrap();
     let config: Value = serde_json::from_str(
-        r#"{"name":"flowers","recipe_kind":"sft","model":"tiny","warmup":0.09090909090909091}"#,
+        r#"{"name":"flowers","recipe_kind":"sft","model":"tiny","warmup":0.09090909090909091,"split":{"seed":9007199254740992}}"#,
     )
     .unwrap();
     let id = "run_012345678901234567890123";
@@ -4920,6 +4920,26 @@ async fn device_retry_accepts_a_pre_upgrade_observation() {
         "UPDATE grad_job_events SET payload=jsonb_set(payload,'{loss}','0.09090909090909093') WHERE job_id=$1 AND type='metric'",
         &[&id],
     ).await.unwrap();
+    let mut restarted = config.clone();
+    restarted["warmup"] = json!(0.09090909090909088);
+    for (path, value) in [
+        ("/warmup", json!(0.09)),
+        ("/split/seed", json!(9007199254740993_i64)),
+    ] {
+        let mut changed = restarted.clone();
+        *changed.pointer_mut(path).unwrap() = value;
+        assert!(matches!(
+            s.report_device(
+                "a",
+                DeviceReport {
+                    config: &changed,
+                    ..report()
+                }
+            )
+            .await,
+            Err(StoreError::Conflict)
+        ));
+    }
     let retry = [
         metrics[0].clone(),
         json!({"step":2,"loss":0.05,"tokens":200}),
@@ -4928,6 +4948,7 @@ async fn device_retry_accepts_a_pre_upgrade_observation() {
         .report_device(
             "a",
             DeviceReport {
+                config: &restarted,
                 metrics: &retry,
                 status: "completed",
                 ..report()
@@ -4936,6 +4957,18 @@ async fn device_retry_accepts_a_pre_upgrade_observation() {
         .await
         .unwrap();
     assert_eq!(ack["offset"], 2);
+    let original: String = s
+        .client()
+        .await
+        .unwrap()
+        .query_one(
+            "SELECT resolved_config->>'warmup' FROM grad_runs WHERE id=$1",
+            &[&id],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(original, "0.09090909090909093");
     db.cleanup().await;
 }
 

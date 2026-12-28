@@ -660,6 +660,10 @@ def exercise(home, args):
                 retry = dict(partial, position=0)
                 retry["report"] = dict(partial["report"], status="failed", run_id=retry_id,
                                        dataset_sha256=expected, offset=0)
+                # The first POST and a fresh CLI loading state.json must agree,
+                # even for settings that need 17 decimal digits to round-trip.
+                retry["report"]["config"] = dict(retry["report"]["config"],
+                                                 lr=1.1302960285125326e-7, warmup=1 / 11)
                 # Exercise full precision through JSON, the receipt and PostgreSQL.
                 recovered_rows = [
                     (json.dumps(dict(json.loads(rows[0]), step=i, loss=1 / (i + 1),

@@ -24,6 +24,31 @@ pub struct DeviceReport<'a> {
     pub status: &'a str,
 }
 
+// Older clients and servers rounded some decimals on each JSON reload.
+// Compare only continuous settings with tolerance. Keep the original config
+// immutable and require exact identifiers, counts, seeds and field presence.
+fn same_config(mut stored: Value, incoming: &Value) -> bool {
+    for path in [
+        "/lr",
+        "/warmup",
+        "/split/eval_fraction",
+        "/optimizer/weight_decay",
+        "/optimizer/grad_clip",
+        "/optimizer/betas/0",
+        "/optimizer/betas/1",
+    ] {
+        if let (Some(a), Some(b)) = (stored.pointer_mut(path), incoming.pointer(path)) {
+            if a.is_number()
+                && b.is_number()
+                && grad_core::same_report_float(a.as_f64(), b.as_f64())
+            {
+                *a = b.clone();
+            }
+        }
+    }
+    &stored == incoming
+}
+
 // Both report and upload hold the job row lock. Whichever commits last
 // pins the newest usable recovery point, even when a later upload failed.
 async fn pin_device_checkpoint(
@@ -106,18 +131,27 @@ impl Store {
                 .await?;
             }
         }
-        let row=tx.query_opt("SELECT j.payload,j.status,j.project_id,to_jsonb(now()),r.current_step
+        let row = tx
+            .query_opt(
+                "SELECT j.payload,j.status,j.project_id,to_jsonb(now()),r.current_step,
+                      CASE WHEN r.resolved_config <> $4 THEN r.resolved_config END
                FROM grad_jobs j JOIN grad_runs r USING(id)
                WHERE j.id=$1 AND j.workspace_id=$2 AND j.payload->>'executor'='device'
-                 AND j.payload->>'owner'=$3 AND r.resolved_config=$4 AND r.total_steps>=$5 FOR UPDATE",
-               &[&id,&ws,&identity,&config,&steps]).await?.ok_or(StoreError::Conflict)?;
+                 AND j.payload->>'owner'=$3 AND r.total_steps>=$5 FOR UPDATE",
+                &[&id, &ws, &identity, &config, &steps],
+            )
+            .await?
+            .ok_or(StoreError::Conflict)?;
         let payload: Value = row.get(0);
         let current: &str = row.get(1);
         let project_id: &str = row.get(2);
         let timestamp: Value = row.get(3);
         let mut step: i32 = row.get(4);
         let mut cursor = payload["offset"].as_i64().ok_or(StoreError::Conflict)?;
-        if payload["input"] != digest
+        if row
+            .get::<_, Option<Value>>(5)
+            .is_some_and(|stored| !same_config(stored, config))
+            || payload["input"] != digest
             || payload["project"] != state["project"]
             || offset > cursor
             || (current != "running"
@@ -146,7 +180,7 @@ impl Store {
                     || ["loss", "lr", "eval_loss", "tokens_per_sec"]
                         .iter()
                         .any(|key| {
-                            !grad_core::same_metric_value(
+                            !grad_core::same_report_float(
                                 saved[key].as_f64(),
                                 incoming[key].as_f64(),
                             )
