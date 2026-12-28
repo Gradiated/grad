@@ -23,7 +23,6 @@ type Shared = Arc<Mutex<Manager>>;
 struct Pending {
     id: String,
     settings: plan::Settings,
-    reserved: u64,
     serving: bool,
 }
 
@@ -31,13 +30,12 @@ impl Pending {
     fn new(spec: &Spec, revision: &Revision, serving: bool) -> Arc<Self> {
         Arc::new(Self {
             id: spec.model.clone(),
-            reserved: revision.reservation(spec),
             serving,
             settings: plan::Settings {
                 execution: spec.execution,
                 context: spec.context,
                 quant: spec.quant.clone(),
-                estimated_bytes: spec.estimated_bytes(revision.bytes),
+                estimated_bytes: revision.reservation(spec),
                 in_use: true,
             },
         })
@@ -126,13 +124,17 @@ impl Manager {
         let rows: Vec<_> = self
             .visible(false)
             .map(|w| {
+                let profile = match w.spec.execution {
+                    Execution::CpuFallback => Execution::Cpu,
+                    other => other,
+                };
                 let endpoint = self
                     .public
                     .as_ref()
                     .filter(|_| w.public())
                     .map(|(port, _)| format!("http://127.0.0.1:{port}/v1"));
                 json!({
-                    "engine":w.spec.execution.engine(),"device":w.placement.as_deref().unwrap_or_else(||w.spec.execution.device()),"profile":w.spec.execution,"model":w.id(true), "quantization":w.spec.quant, "context":w.spec.context,
+                    "engine":w.spec.execution.engine(),"device":w.placement.as_deref().unwrap_or_else(||w.spec.execution.device()),"profile":profile,"model":w.id(true), "quantization":w.spec.quant, "context":w.spec.context,
                     "version":w.spec.version,"base_model":w.spec.base,"pid":w.pid(), "endpoint":endpoint, "busy":w.busy(),
                     "pending_loads":w.pending_loads()
                 })
@@ -253,14 +255,13 @@ impl Manager {
         let old = m.workers.get_mut(id).ok_or_else(stopped)?;
         let mut worker = match result {
             Ok(worker) => worker,
-            Err(error) if error.code == memory::INSUFFICIENT => return Err(error),
             Err(error) => {
                 if !replacing {
                     old.last_restart_failure = Some(Instant::now());
                 }
-                // A failed load cannot revoke another client's listener.
-                // A generation with no working model still triggers eviction.
-                if matches!(request, Recovery::Load { .. }) {
+                // Keep the listener for transient memory pressure or a failed
+                // load by another client. Queued requests still share the failure.
+                if error.code == memory::INSUFFICIENT || matches!(request, Recovery::Load { .. }) {
                     return Err(error);
                 }
                 m.evict(id);
@@ -313,7 +314,7 @@ impl Manager {
                     loaded.insert(p.id.clone(), p.settings.clone());
                 }
                 return Ok(json!(Snapshot {
-                    available: m.available(pending.map_or(0, |p| p.reserved)),
+                    available: m.available(pending.map_or(0, |p| p.settings.estimated_bytes)),
                     loaded
                 }));
             }
@@ -604,12 +605,13 @@ async fn plans_only_inherit_pending_settings_for_the_lifetime_of_a_load() {
             estimated_bytes: 4096,
             in_use: true,
         },
-        reserved: 1024,
         serving: false,
     });
     state.lock().await.pending = Arc::downgrade(&pending);
     let plan = || Manager::apply(state.clone(), Control::Plan);
-    assert_eq!(plan().await.unwrap()["loaded"]["reload"]["context"], 16384);
+    let snapshot = plan().await.unwrap();
+    assert_eq!(snapshot["loaded"]["reload"]["context"], 16384);
+    assert_eq!(snapshot["loaded"]["reload"]["estimated_bytes"], 4096);
     assert_eq!(
         Manager::apply(state.clone(), Control::List).await.unwrap(),
         json!([])

@@ -1194,6 +1194,17 @@ sys.exit(worker.serve_forever())
             self.assertEqual(srv.bodies("uploads")[-1]["kind"], "checkpoint")
             self.assertGreater(srv.bodies("complete")[0]["tokens_processed"], 0)
 
+    def test_explicit_lease_loss_stops_checkpoint_replay(self) -> None:
+        srv = self.server()
+        worker = self.worker(srv)
+        for status, code in ((404, "trainer_job_not_found"), (404, "job_not_found"), (409, "lease_lost")):
+            with self.subTest(code=code):
+                state = worker_module._JobState(job_id="job", attempt=1)
+                with mock.patch.object(srv, "dispatch", return_value=srv._problem(status, code)):
+                    with self.assertRaises(worker_module.LeaseLost):
+                        worker._post(state, "uploads", {"kind": "checkpoint"}, deadline=time.monotonic() + 10)
+                self.assertTrue(state.lease_lost)
+
     def test_replay_uses_one_bounded_storage_attempt(self) -> None:
         srv = self.server(jobs=[train_job()], fail_next={"uploads": [503] * 3})
         worker = self.worker(srv)

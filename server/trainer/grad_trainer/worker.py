@@ -1585,10 +1585,11 @@ class TrainerWorker:
                     raise
             elif suffix not in ("progress", "parts", "complete", "uploads", "source-page", "ready", "states", "park"):
                 raise
-            # Cancellation also returns 409 on progress. Only /complete can
-            # distinguish it from a stale attempt and record final usage.
+            # Leave ambiguous conflicts to /complete so cancellation still
+            # records final usage. Explicit lease loss ends checkpoint replay.
             if (exc.status == 409 and suffix == "progress" and state.completing) or (
                 suffix == "uploads" and payload.get("kind") == "checkpoint" and deadline is not None
+                and exc.code not in ("lease_lost", "trainer_job_not_found", "job_not_found")
             ):
                 raise
             state.lease_lost = True

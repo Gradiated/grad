@@ -513,6 +513,8 @@ fn offline_cpu_can_reuse_accelerated_builds_with_hidden_gpus() {
             ],
         );
         assert_eq!(response["ok"], true, "{response}");
+        let ps = result(&mut grad(&home), &["ps"]);
+        assert_eq!(ps["data"][0]["profile"], "cpu", "{ps}");
         let args = std::fs::read_to_string(model.with_extension("args")).unwrap();
         assert!(args.contains(r#""--device", "none""#), "{args}");
     }
