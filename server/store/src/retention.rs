@@ -99,7 +99,7 @@ impl Store {
           SELECT CASE WHEN position('/' in key)=0 THEN $2||'/'||key ELSE key END
           FROM grad_dataset_parts WHERE dataset_id=$1 AND key IS NOT NULL
           UNION SELECT key FROM grad_dataset_fold_files f JOIN grad_dataset_folds d ON d.id=f.fold_id WHERE d.dataset_id=$1
-          ON CONFLICT (key) DO UPDATE SET queued_at=now()", &[&id,&crate::blobs::hash(ws)]).await?;
+          ON CONFLICT (key) DO UPDATE SET queued_at=now(),missing_since=NULL", &[&id,&crate::blobs::hash(ws)]).await?;
         tx.execute("UPDATE grad_jobs SET input_expired=true WHERE id IN (SELECT id FROM grad_runs WHERE dataset_id=$1)",&[&id]).await?;
         tx.execute("UPDATE grad_runs SET deleted_dataset_id=dataset_id,dataset_id=NULL WHERE dataset_id=$1",&[&id]).await?;
         tx.execute(

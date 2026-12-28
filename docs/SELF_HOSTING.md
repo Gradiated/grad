@@ -568,17 +568,18 @@ excluded. Deleting a dataset detaches finished jobs and preserves run history.
 Cleanup of unreferenced objects is asynchronous. Versioned storage can retain
 noncurrent versions independently. Self-hosted servers do not poll Cloud.
 
-For primary local storage, Grad records a volume ID in PostgreSQL and creates
-a matching `.grad-volume-<id>` file in `GRAD_STORAGE_DIR` when it first sees a
-queued object on disk. Preserve that hidden file when moving or restoring the
-volume. An empty replacement directory cannot confirm deletion. Until Grad
-can verify the volume, missing objects stay queued for retry every five minutes.
+If a local file disappears, verify the original volume is mounted at
+`GRAD_STORAGE_DIR`. Grad retries each missing primary file every five minutes
+for `ORPHAN_BLOB_DAYS` (seven days by default). After that, the orphan scan
+takes over. It removes unreferenced files older than that threshold on the
+next pass that sees them, including after a remount. An unavailable storage
+root keeps retries pending. A missing file alone does not confirm physical
+deletion.
 
 After switching to S3, keep the original `GRAD_STORAGE_DIR` mounted and writable
-until legacy local dataset parts are gone. Missing legacy parts or files removed
-before volume registration can leave a retry pending indefinitely. Check the
-original mount before investigating individual keys. To match
-the hash in the log to a row in `grad_content_cleanup`, compare it with
+until legacy local dataset parts are gone. Their layout is outside the orphan
+scan, so missing legacy files stay queued for retry until removed by Grad.
+To match the hash in the log to a row in `grad_content_cleanup`, compare it with
 `encode(sha256(convert_to(key, 'UTF8')), 'hex')` in PostgreSQL.
 
 - **Run checkpoints:** active runs retain their last 3 checkpoints plus their best by eval score. Kept checkpoints expire after `checkpoint_ttl_days` (default 30), while every completed run's best and final checkpoints are retained permanently.

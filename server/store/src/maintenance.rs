@@ -128,7 +128,7 @@ impl Store {
                    -- One-slash keys are reserved for legacy local dataset parts.
                    SELECT DISTINCT storage_key FROM expired WHERE storage_key LIKE '%/%/%'
                    ORDER BY storage_key
-                   ON CONFLICT (key) DO UPDATE SET queued_at=grad_content_cleanup.queued_at
+                   ON CONFLICT (key) DO UPDATE SET missing_since=NULL
                    RETURNING key,queued_at
                  )
                  SELECT key FROM checkpoints WHERE queued_at<=now()
@@ -202,45 +202,6 @@ impl Store {
         Ok(())
     }
 
-    // Bind the primary volume only on seeing a real queued object. Commit
-    // this evidence before unlink so a lost cleanup commit can be retried.
-    async fn cleanup_marker(
-        client: &mut crate::db::Client,
-        objects: &Objects,
-        key: &str,
-    ) -> Result<Option<std::path::PathBuf>, StoreError> {
-        let Objects::Local(root) = objects else {
-            return Ok(None);
-        };
-        let marker = |id: String| root.join(format!(".grad-volume-{id}"));
-        let select = "SELECT id::text FROM grad_local_cleanup_volume";
-        if let Some(row) = client.query_opt(select, &[]).await? {
-            return Ok(Some(marker(row.try_get(0)?)));
-        }
-        match objects.head(key).await {
-            Err(StoreError::NotFound) => return Ok(None),
-            Err(e) => return Err(e),
-            Ok(_) => (),
-        }
-
-        let tx = client.transaction().await?;
-        if let Some(row) = tx
-            .query_opt(
-                "INSERT INTO grad_local_cleanup_volume DEFAULT VALUES
-                 ON CONFLICT DO NOTHING RETURNING id::text",
-                &[],
-            )
-            .await?
-        {
-            let path = marker(row.try_get(0)?);
-            tokio::fs::File::create_new(&path).await?.sync_all().await?;
-            objects.head(key).await?;
-            tx.commit().await?;
-            return Ok(Some(path));
-        }
-        Ok(Some(marker(tx.query_one(select, &[]).await?.try_get(0)?)))
-    }
-
     async fn collect_blob(
         &self,
         objects: &Objects,
@@ -248,11 +209,6 @@ impl Store {
         before: Option<i64>,
     ) -> Result<(), StoreError> {
         let mut client = self.db().await?;
-        let marker = if before.is_none() && owned_key(key) {
-            Self::cleanup_marker(&mut client, objects, key).await?
-        } else {
-            None
-        };
         let tx = client.transaction().await?;
         let locked: bool = tx
             .query_one(
@@ -264,15 +220,16 @@ impl Store {
         if !locked {
             return Ok(());
         }
-        // An orphan scan must not bypass a pending volume check or retry.
-        // Returning without committing restores the claimed queue entry.
-        let claimed = tx
-            .execute("DELETE FROM grad_content_cleanup WHERE key=$1", &[&key])
-            .await?;
-        if before.is_some() && claimed > 0 {
-            return Ok(());
-        }
-        if before.is_none() && claimed == 0 {
+        // A visible orphan may be a queued file on a remounted disk.
+        // Lock only an existing entry so a concurrent enqueue survives.
+        let queued = tx
+            .query_opt(
+                "SELECT FROM grad_content_cleanup WHERE key=$1 FOR UPDATE",
+                &[&key],
+            )
+            .await?
+            .is_some();
+        if !queued && before.is_none() {
             return Ok(());
         }
         let referenced: bool = tx
@@ -289,25 +246,37 @@ impl Store {
                     Err(e) => return Err(e),
                 }
             }
-            if let Some(path) = &marker {
-                if !tokio::fs::metadata(path).await?.is_file() {
-                    return Err(StoreError::Storage);
-                }
-            }
             match objects.delete(key).await {
                 Ok(()) => (),
-                Err(StoreError::NotFound) if matches!(objects, Objects::S3(_)) => (),
                 Err(StoreError::NotFound) if before.is_some() => return Ok(()),
-                Err(StoreError::NotFound) => {
-                    let marker = marker.ok_or(StoreError::Storage)?;
-                    if !tokio::fs::metadata(marker).await?.is_file()
-                        || !matches!(objects.head(key).await, Err(StoreError::NotFound))
-                    {
-                        return Err(StoreError::Storage);
+                Err(StoreError::NotFound)
+                    if owned_key(key)
+                        && matches!(objects, Objects::Local(root) if root.is_dir()) =>
+                {
+                    // A missing file can mean a lost commit or an unmounted disk.
+                    // Retry for a full orphan window. After that, the regular
+                    // scan covers this key even if the original disk returns later.
+                    let retry = tx.execute(
+                        "UPDATE grad_content_cleanup SET missing_since=coalesce(missing_since,now()),
+                            queued_at=now()+interval '5 minutes'
+                         WHERE key=$1 AND (missing_since IS NULL OR
+                            missing_since > now()-make_interval(days => $2))",
+                        &[&key, &self.policy.orphan_days],
+                    ).await?;
+                    if retry > 0 {
+                        tx.commit().await?;
+                        return Ok(());
                     }
+                    eprintln!("Missing local file left to orphan scan, check GRAD_STORAGE_DIR (key SHA-256 {})", crate::blobs::hash(key));
                 }
+                // Legacy parts have no orphan scan. A missing S3 bucket
+                // also needs a retry (S3 accepts deletes of absent keys).
                 Err(e) => return Err(e),
             }
+        }
+        if queued {
+            tx.execute("DELETE FROM grad_content_cleanup WHERE key=$1", &[&key])
+                .await?;
         }
         tx.commit().await?;
         Ok(())

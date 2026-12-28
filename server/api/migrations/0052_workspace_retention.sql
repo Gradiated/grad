@@ -8,6 +8,7 @@ ALTER TABLE grad_runs ADD COLUMN deleted_dataset_id text,
   ) NOT VALID;
 CREATE TABLE grad_content_cleanup (
   key text PRIMARY KEY,
-  queued_at timestamptz NOT NULL DEFAULT now()
+  queued_at timestamptz NOT NULL DEFAULT now(),
+  missing_since timestamptz
 );
 CREATE INDEX grad_content_cleanup_queue ON grad_content_cleanup(queued_at);

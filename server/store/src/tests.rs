@@ -3966,6 +3966,28 @@ async fn collection_reclaims_expired_and_orphaned_objects_but_preserves_shared_b
         .put(&current, vec![1])
         .await
         .unwrap();
+    client
+        .execute(
+            "INSERT INTO grad_content_cleanup(key) VALUES ($1)",
+            &[&current],
+        )
+        .await
+        .unwrap();
+    restarted
+        .sweep_objects(&mut Sweep::default())
+        .await
+        .unwrap();
+    assert!(matches!(
+        restarted.objects().unwrap().head(&current).await,
+        Err(StoreError::NotFound)
+    ));
+
+    // Cleaning a different object on the replacement disk proves nothing
+    // about the expired file on the original volume.
+    client
+        .execute("UPDATE grad_content_cleanup SET queued_at=now()", &[])
+        .await
+        .unwrap();
     restarted
         .sweep_objects(&mut Sweep::default())
         .await
@@ -3976,12 +3998,14 @@ async fn collection_reclaims_expired_and_orphaned_objects_but_preserves_shared_b
         .unwrap();
     assert_eq!(pending.get::<_, String>(0), expired);
     assert!(pending.get::<_, bool>(1));
-    client
-        .execute("UPDATE grad_content_cleanup SET queued_at=now()", &[])
-        .await
-        .unwrap();
 
+    // The orphan scan can reclaim the returned file even during retry backoff.
     s.sweep_objects(&mut Sweep::default()).await.unwrap();
+    assert!(client
+        .query("SELECT FROM grad_content_cleanup", &[])
+        .await
+        .unwrap()
+        .is_empty());
     for key in [&expired, &staged, &orphan, &unlisted, &wrong_workspace] {
         assert!(
             matches!(objects.head(key).await, Err(StoreError::NotFound)),
@@ -6030,9 +6054,24 @@ async fn local_cleanup_recovers_after_a_delete_loses_its_commit() {
         .unwrap();
     assert_eq!(pending.get::<_, String>(0), key);
     assert!(pending.get::<_, bool>(1));
-    c.execute("UPDATE grad_content_cleanup SET queued_at=now()", &[])
+    // A genuinely absent primary file leaves the retry queue only once
+    // old enough for the normal orphan scan to take over.
+    c.execute("UPDATE grad_content_cleanup SET queued_at=now(),missing_since=missing_since-interval '8 days'", &[])
         .await
         .unwrap();
+
+    // A missing root cannot run the orphan scan. Even an old retry stays queued.
+    replacement.close().unwrap();
+    restarted
+        .sweep_objects(&mut Sweep::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        c.execute("UPDATE grad_content_cleanup SET queued_at=now()", &[])
+            .await
+            .unwrap(),
+        1
+    );
 
     s.sweep_objects(&mut Sweep::default()).await.unwrap();
     assert!(c
