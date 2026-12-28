@@ -114,12 +114,27 @@ struct Delivery {
 fn outbox() -> CliResult<PathBuf> {
     Ok(crate::local::data_dir()?.join("device-reports"))
 }
-fn read_metrics(path: &Path, start: u64) -> io::Result<(Vec<DeviceMetric>, u64)> {
+
+fn read_metrics(path: &Path, start: u64, status: &Status) -> io::Result<(Vec<DeviceMetric>, u64)> {
+    // The trainer creates the log before publishing the adapter. A missing
+    // file can mean "no steps yet" only before successful completion.
+    let completed = *status == Status::Completed;
+    if completed && !path.symlink_metadata()?.is_file() {
+        return Err(io::Error::other("Expected a regular metrics file."));
+    }
     let file = match File::open(path) {
         Ok(f) => f,
-        Err(e) if e.kind() == io::ErrorKind::NotFound && start == 0 => return Ok((vec![], 0)),
+        Err(e) if !completed && start == 0 && e.kind() == io::ErrorKind::NotFound => {
+            return Ok((vec![], 0))
+        }
         Err(e) => return Err(e),
     };
+    if completed && file.metadata()?.len() < start {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "The log ends before the last synced step.",
+        ));
+    }
     let mut reader = BufReader::new(file);
     reader.seek(io::SeekFrom::Start(start))?;
     let mut position = start;
@@ -128,6 +143,12 @@ fn read_metrics(path: &Path, start: u64) -> io::Result<(Vec<DeviceMetric>, u64)>
         let mut line = String::new();
         let size = reader.read_line(&mut line)?;
         if !line.ends_with('\n') {
+            if completed && size != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "The last metric is incomplete.",
+                ));
+            }
             break;
         }
         // Project into the contract. No text, loggers, or arbitrary evaluation
@@ -206,9 +227,20 @@ impl Delivery {
         } else if self.report.status != Status::Running {
             self.verify_snapshot()?;
         }
+        let path = self.directory.join("metrics.jsonl");
         loop {
-            let (metrics, position) =
-                read_metrics(&self.directory.join("metrics.jsonl"), self.position)?;
+            let (metrics, position) = read_metrics(&path, self.position, &self.report.status)
+                .map_err(|e| {
+                    CliError::general(
+                        "run_unavailable",
+                        format!(
+                            "Cannot read {} for {}. {e}",
+                            path.display(),
+                            self.report.run_id
+                        ),
+                    )
+                    .hint("Restore the original metrics.jsonl and retry grad runs sync.")
+                })?;
             let count = metrics.len();
             let mut batch = self.report.clone();
             batch.metrics = metrics;
@@ -601,6 +633,25 @@ pub(crate) async fn sync(ctx: &Ctx, client: &Client, replay: Replay<'_>) -> CliR
 }
 
 #[test]
+fn completed_runs_wait_for_the_original_metrics_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("metrics.jsonl");
+    for status in [Status::Running, Status::Failed, Status::Cancelled] {
+        assert_eq!(read_metrics(&path, 0, &status).unwrap(), (vec![], 0));
+    }
+    assert!(read_metrics(&path, 0, &Status::Completed).is_err());
+    // An existing log can legitimately be empty after resuming at the final step.
+    fs::write(&path, "").unwrap();
+    assert_eq!(
+        read_metrics(&path, 0, &Status::Completed).unwrap(),
+        (vec![], 0)
+    );
+    assert!(read_metrics(&path, 100, &Status::Completed).is_err());
+    fs::write(&path, r#"{"step":1"#).unwrap();
+    assert!(read_metrics(&path, 0, &Status::Completed).is_err());
+}
+
+#[test]
 fn batches_resume_on_complete_lines_and_drop_unrelated_fields() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("metrics.jsonl");
@@ -610,15 +661,15 @@ fn batches_resume_on_complete_lines_and_drop_unrelated_fields() {
         writeln!(f,"{}",json!({"step":step,"loss":0.2,"tokens":90,"eval_metrics":{"eval_loss":0.1,"example":"private"},"prompt":"private"})).unwrap();
     }
     write!(f, "{{\"step\":130").unwrap();
-    let (a, next) = read_metrics(&path, 0).unwrap();
+    let (a, next) = read_metrics(&path, 0, &Status::Running).unwrap();
     assert_eq!(a.len(), 128);
     assert_eq!(a[0].eval_loss, Some(0.1));
     assert!(!json!(a).to_string().contains("private"));
-    let (b, end) = read_metrics(&path, next).unwrap();
+    let (b, end) = read_metrics(&path, next, &Status::Running).unwrap();
     assert_eq!(b.len(), 1);
     assert_eq!(b[0].step, 129);
     writeln!(f, ",\"tokens\":100,\"loss\":0.1}}").unwrap();
-    let (last, _) = read_metrics(&path, end).unwrap();
+    let (last, _) = read_metrics(&path, end, &Status::Completed).unwrap();
     assert_eq!(last[0].step, 130);
 }
 

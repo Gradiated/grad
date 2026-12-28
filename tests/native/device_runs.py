@@ -421,6 +421,15 @@ def exercise(home, args):
                 cli(*verify, "bad", expect_error="64-digit")
                 cli(*verify, "0" * 64, expect_error="does not match the saved run")
                 assert parked.read_bytes() == pending and not journal.exists()
+                # A partial restore can return the adapter and records before
+                # the step log. Never close the workspace run without its metrics.
+                metrics = original / "metrics.jsonl"
+                missing = metrics.rename(home / "pending-metrics")
+                cli(*verify, expected, expect_error="metrics.jsonl")
+                assert journal.exists() and receipt.read_text() == digest
+                cli("runs", "sync", run_id, expect_error="metrics.jsonl")
+                assert journal.exists()
+                missing.rename(metrics)
                 # Targeted sync must not process unrelated damaged receipts.
                 (stalled / "state.json").write_text("{")
                 assert cli(*verify, expected.upper())["delivered"] == 1
