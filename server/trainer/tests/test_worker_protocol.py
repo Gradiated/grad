@@ -307,12 +307,13 @@ class WorkerProtocolTests(unittest.TestCase):
             ]
         )
         srv.blobs["/blobs/objects"] = archive.read_bytes()
-        runner = StubRunner(checkpoint_at=None)
+        runner = StubRunner(checkpoint_at=12)
         self.worker(srv, runner).run_once()
         call = runner.calls[0]
         self.assertEqual(call["resume"].step, 10)
         self.assertEqual(call["resume_files"], ["manifest.json", "optimizer.pt"])
         self.assertEqual(srv.bodies("progress")[0]["metric"]["step"], 11)
+        self.assertEqual(srv.bodies("checkpoints")[0]["tokens_processed"], 200)
         self.assertEqual(srv.bodies("complete")[0]["attempt"], 2)
 
     def test_continued_training_loads_the_verified_starting_artifact(self) -> None:
@@ -771,6 +772,21 @@ class WorkerProtocolTests(unittest.TestCase):
                 # The server tells a cap stop from a balance stop by the reason we send.
                 self.assertEqual(complete["stop_reason"], reason)
                 self.assertIn("upload_id", complete)
+
+    def test_checkpoint_counts_the_step_completed_during_a_balance_stop(self) -> None:
+        srv = self.server(jobs=[train_job()])
+
+        class StoppingRunner(StubRunner):
+            def run(self, *args, **kwargs):
+                worker._current.request_stop("insufficient_balance")
+                return super().run(*args, **kwargs)
+
+        worker = self.worker(srv, StoppingRunner(checkpoint_at="on_stop"))
+        worker.run_once()
+
+        self.assertEqual(srv.bodies("progress"), [])
+        self.assertEqual(srv.bodies("checkpoints")[0]["tokens_processed"], 100)
+        self.assertEqual(srv.bodies("complete")[0]["tokens_processed"], 100)
 
     def test_heartbeat_should_stop_cancels(self) -> None:
         srv = self.server(

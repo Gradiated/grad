@@ -32,6 +32,29 @@ const LEASE: &str =
     "j.id=$1 AND j.worker_id=$2 AND j.worker_key=$3 AND j.attempt=$4 AND j.lease_expires_at>now()";
 const ACTIVE: &str = "j.status='running'";
 
+// The caller holds the job lock. Progress, checkpoints and final reports
+// all advance the same per-attempt high-water mark, even on a lost reply.
+async fn record_reported_usage(
+    tx: &Transaction<'_>,
+    id: &str,
+    request: &Value,
+) -> Result<(), StoreError> {
+    if let Some(tokens) = request.get("tokens_processed") {
+        let tokens = tokens
+            .as_i64()
+            .filter(|n| *n >= 0)
+            .ok_or(StoreError::InvalidRecord)?;
+        tx.execute(
+            "UPDATE grad_runs SET attempt_tokens=greatest(attempt_tokens,$2) WHERE id=$1",
+            &[&id, &tokens],
+        )
+        .await?;
+        tx.execute(include_str!("training_usage.sql"), &[&id, &tokens])
+            .await?;
+    }
+    Ok(())
+}
+
 async fn fence(tx: &Transaction<'_>, id: &str, request: &Value) -> Result<(), StoreError> {
     let sql = format!("SELECT 1 FROM grad_jobs j WHERE {LEASE} AND {ACTIVE} FOR UPDATE");
     tx.query_opt(
@@ -309,19 +332,7 @@ impl Store {
             .await?
             .ok_or(StoreError::Conflict)?
             .try_get(0)?;
-        if let Some(tokens) = request.get("tokens_processed") {
-            let tokens = tokens
-                .as_i64()
-                .filter(|n| *n >= 0)
-                .ok_or(StoreError::InvalidRecord)?;
-            tx.execute(
-                "UPDATE grad_runs SET attempt_tokens=greatest(attempt_tokens,$2) WHERE id=$1",
-                &[&id, &tokens],
-            )
-            .await?;
-            tx.execute(include_str!("training_usage.sql"), &[&id, &tokens])
-                .await?;
-        }
+        record_reported_usage(&tx, id, request).await?;
         tx.execute(
             "UPDATE grad_runs SET billed_tokens=billed_tokens+attempt_tokens,attempt_tokens=0 WHERE id=$1",
             &[&id],
@@ -427,6 +438,7 @@ impl Store {
         let tx = client.transaction().await?;
         fence(&tx, &claim.id, req).await?;
         let recipe = text(&claim.config, "recipe_kind")?;
+        record_reported_usage(&tx, &claim.id, req).await?;
         let row=tx.query_opt("INSERT INTO grad_artifacts (workspace_id,id,kind,run_id,attempt,step,eval_score,base_model,recipe_kind,format,
             storage_key,sha256,size_bytes,manifest,created_at,expires_at)
             VALUES($1,$2,'checkpoint',$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,now(),now()+make_interval(days => $14))

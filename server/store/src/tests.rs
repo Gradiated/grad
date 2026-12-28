@@ -2950,6 +2950,34 @@ async fn maintenance_recovers_a_crashed_trainer_without_a_peer_claim() {
     let req = json!({"worker_id":"host-abc","worker_key":key,"lease_seconds":120});
     let claim = s.worker_claim(&req).unwrap();
     assert_eq!(s.claim_training(&claim).await.unwrap().unwrap()["id"], id);
+    // The worker can die after saving a checkpoint with progress still in flight.
+    let mut checkpoint = req.clone();
+    checkpoint["attempt"] = json!(1);
+    checkpoint["step"] = json!(2);
+    checkpoint["upload_id"] = json!("d".repeat(64));
+    checkpoint["tokens_processed"] = json!(20);
+    let lease = s.training_lease(id, &checkpoint).await.unwrap();
+    for _ in 0..2 {
+        s.record_checkpoint(&lease, &checkpoint, "blob", 10)
+            .await
+            .unwrap();
+    }
+
+    // A conflicting save must roll back its usage along with the checkpoint.
+    checkpoint["upload_id"] = json!("e".repeat(64));
+    checkpoint["tokens_processed"] = json!(30);
+    assert!(matches!(
+        s.record_checkpoint(&lease, &checkpoint, "blob", 10).await,
+        Err(StoreError::Conflict)
+    ));
+
+    s.metric(&lease, &json!({"step":1,"tokens":10}))
+        .await
+        .unwrap();
+    assert_eq!(
+        s.run("a", id).await.unwrap().unwrap()["tokens_processed"],
+        20
+    );
     let retire = || s.retire_idle_trainer("orchestrator:pool", "host", "lease");
     client
         .execute(
@@ -2976,6 +3004,15 @@ async fn maintenance_recovers_a_crashed_trainer_without_a_peer_claim() {
         s.run("a", id).await.unwrap().unwrap()["last_interruption"]["reason"],
         "lease_lost"
     );
+    let billed: i64 = client
+        .query_one(
+            "SELECT sum(tokens)::bigint FROM grad_usage WHERE ref_id=$1",
+            &[&id],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(billed, 20);
     drop(client);
     db.cleanup().await;
 }

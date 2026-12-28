@@ -7067,6 +7067,10 @@ components:
         attempt:
           type: integer
           minimum: 1
+        tokens_processed:
+          type: integer
+          minimum: 0
+          description: Cumulative processed tokens for this attempt at registration, excluding work restored from an earlier attempt.
         step:
           type: integer
           minimum: 0
