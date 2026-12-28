@@ -365,7 +365,12 @@ pub(super) async fn supersede_covered(tx: &Transaction<'_>, dataset: &str) -> Re
            -- older keyed pushes whose only retry evidence is the digest.
            UPDATE grad_dataset_parts p SET push_sha256=NULL FROM changed c
            WHERE c.state='superseded' AND p.dataset_id=$1 AND p.version=c.version
-             AND p.push_sha256 IS NOT NULL AND (p.idempotency_key IS NULL OR p.request_hash IS NOT NULL)
+             AND p.push_sha256 IS NOT NULL
+             -- Older inline imports used the owning job ID as the append key.
+             AND (p.idempotency_key IS NULL OR p.request_hash IS NOT NULL OR EXISTS (
+                 SELECT FROM grad_jobs i WHERE i.id=p.idempotency_key AND i.kind='import'
+                   AND i.payload->'source'->>'kind'='upload' AND i.payload->>'dataset_id'=p.dataset_id
+                   AND i.payload->>'dataset_version'=p.version::text))
              AND EXISTS (SELECT FROM grad_dataset_parts r WHERE r.dataset_id=$1 AND r.resets
                          AND r.version>p.version AND r.version<=c.ready_version))
          UPDATE grad_jobs j SET status='failed',updated_at=now(),

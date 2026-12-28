@@ -1199,6 +1199,10 @@ async fn overlapping_imports(reset: bool) {
     let first = json!({"dataset":"overlap","dataset_id":ds["id"],
         "dataset_metadata":{"first":true,"rubric":file_rubric},
         "connector":"auto","source":{"kind":"upload","sha256":"a".repeat(64)}});
+    let legacy_rows = [json!({"prompt":"old inline import"})];
+    let legacy_upload =
+        json!({"dataset":"overlap","source":{"kind":"upload","sha256":"c".repeat(64)}});
+    let keyed_rows = [json!({"prompt":"old keyed push"})];
     let pushed = [json!({"prompt":"pending"})];
     let upload = json!({"dataset":"overlap","source":{"kind":"upload","sha256":"b".repeat(64)}});
     for n in 1..=2 {
@@ -1242,6 +1246,26 @@ async fn overlapping_imports(reset: bool) {
                 .unwrap();
             assert_eq!(waiting["status"], "running");
             ids.push(waiting["id"].as_str().unwrap().to_owned());
+
+            // Older inline imports used the job ID as a synthetic append key.
+            // A real push key can have the same prefix and no request hash.
+            s.append_records("a", "overlap", &keyed_rows, Some("imp_user"))
+                .await
+                .unwrap();
+            let part = s
+                .append_records("a", "overlap", &legacy_rows, Some("imp_old"))
+                .await
+                .unwrap();
+            let mut legacy = legacy_upload.clone();
+            legacy["id"] = json!("imp_old");
+            legacy["workspace_id"] = json!("a");
+            legacy["dataset_id"] = ds["id"].clone();
+            legacy["dataset_version"] = part["version"].clone();
+            s.client().await.unwrap().execute(
+                "INSERT INTO grad_jobs(id,workspace_id,kind,status,attempt,max_attempts,payload,created_at,updated_at,finished_at)
+                 VALUES ('imp_old','a','import','completed',1,1,$1,now(),now(),now())", &[&legacy]
+            ).await.unwrap();
+            ids.push("imp_old".into());
         }
     }
     if reset {
@@ -1249,7 +1273,7 @@ async fn overlapping_imports(reset: bool) {
             fold_as_worker(s, &rows[1..], 1).await["status"],
             "completed"
         );
-        for id in &ids[..2] {
+        for id in &ids[..ids.len() - 1] {
             let failed = s.import_record("a", id, false).await.unwrap().unwrap();
             assert_eq!(failed["status"], "failed");
             assert!(failed["dataset_version"].is_null());
@@ -1266,7 +1290,31 @@ async fn overlapping_imports(reset: bool) {
             .await
             .unwrap();
         assert_ne!(retry["id"], ids[1]);
-        assert_eq!(retry["dataset_version"], 4);
+        assert_eq!(retry["dataset_version"], 6);
+        let (restored, _) = s
+            .import_dataset("a", legacy_upload, Some("fresh"), Some(&legacy_rows))
+            .await
+            .unwrap();
+        assert_eq!(restored["dataset_version"], 7);
+        let snapshot = s
+            .dataset_records("a", "overlap", None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(snapshot
+            .records
+            .iter()
+            .any(|r| r["prompt"] == "old inline import"));
+        let replay = s
+            .append_records("a", "overlap", &keyed_rows, Some("imp_user"))
+            .await
+            .unwrap();
+        assert_eq!(replay["version"], 7);
+        assert!(matches!(
+            s.append_records("a", "overlap", &legacy_rows, Some("imp_user"))
+                .await,
+            Err(StoreError::Conflict)
+        ));
         assert!(s
             .replay_push("a", "overlap", "push", "digest")
             .await
