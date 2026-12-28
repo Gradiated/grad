@@ -2,21 +2,22 @@
 //! llama.cpp handles fitting layers to available VRAM and falls back to CPU.
 use super::*;
 
-fn cuda_hidden() -> bool {
-    matches!(
-        std::env::var("CUDA_VISIBLE_DEVICES")
-            .as_deref()
-            .map(str::trim),
-        Ok("" | "-1")
-    )
+// CUDA stops at the first invalid entry. Schedulers also use sentinel
+// strings such as NoDevFiles when a job has no GPU allocation.
+fn cuda_visible(mask: &str) -> bool {
+    let first = mask.split(',').next().unwrap_or_default().trim();
+    first.parse::<u32>().is_ok() || first.starts_with("GPU-") || first.starts_with("MIG-")
 }
 
-pub(super) fn masked_cuda() -> Option<&'static str> {
-    select(
-        std::env::consts::ARCH,
-        cfg!(target_os = "linux") && cuda_hidden(),
-        false,
-    )
+// Vulkan cannot enforce another backend's visibility mask on a mixed host.
+fn vulkan_allowed(masked: impl Fn(&str) -> bool) -> bool {
+    ![
+        "CUDA_VISIBLE_DEVICES",
+        "HIP_VISIBLE_DEVICES",
+        "ROCR_VISIBLE_DEVICES",
+    ]
+    .into_iter()
+    .any(masked)
 }
 
 pub(in crate::native) fn runtime() -> Option<&'static str> {
@@ -24,13 +25,11 @@ pub(in crate::native) fn runtime() -> Option<&'static str> {
         return None;
     }
     static GPU: LazyLock<Option<&str>> = LazyLock::new(|| {
-        let nvidia = Path::new("/dev/nvidiactl").exists() && !cuda_hidden();
-        // Vulkan does not honor ROCm device masks. Never silently use a card
-        // the user excluded, or assume HIP indices map to Vulkan indices.
+        let nvidia = Path::new("/dev/nvidiactl").exists()
+            && std::env::var_os("CUDA_VISIBLE_DEVICES")
+                .is_none_or(|mask| mask.to_str().is_some_and(cuda_visible));
         let amd = !nvidia
-            && ["HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES"]
-                .iter()
-                .all(|key| std::env::var_os(key).is_none())
+            && vulkan_allowed(|key| std::env::var_os(key).is_some())
             && fs::read_dir("/dev/dri")
                 .into_iter()
                 .flatten()
@@ -62,24 +61,50 @@ fn select(arch: &str, nvidia: bool, amd: bool) -> Option<&'static str> {
 // Publish them beside the server in the same atomic rename.
 pub(super) fn unpack_libraries(path: &Path, vendor: &Path) -> CliResult {
     let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(fs::File::open(path)?));
-    for entry in tar.entries()? {
-        let mut entry = entry?;
-        if entry.header().entry_type().is_file() {
-            let name = entry
-                .path()?
-                .file_name()
-                .ok_or_else(|| err("Invalid CUDA library"))?
-                .to_owned();
-            entry.unpack(vendor.join(name))?;
+    // Extract the release directory intact so soname links survive.
+    let staging = tempfile::tempdir_in(vendor)?;
+    tar.unpack(staging.path())?;
+    for root in fs::read_dir(staging.path())? {
+        let root = root?;
+        if !root.file_type()?.is_dir() {
+            return Err(err("Invalid CUDA library directory"));
+        }
+        for library in fs::read_dir(root.path())? {
+            let library = library?;
+            fs::rename(library.path(), vendor.join(library.file_name()))?;
         }
     }
     Ok(())
 }
 
 pub(in crate::native) fn accelerated(spec: &Spec) -> bool {
-    spec.managed
-        && engine_key(&spec.binary)
-            .is_some_and(|key| key.starts_with("cuda-") || key.starts_with("vulkan-"))
+    spec.managed && is_gpu_binary(&spec.binary)
+}
+
+pub(in crate::native) fn is_gpu_binary(binary: &Path) -> bool {
+    engine_key(binary).is_some_and(|key| key.starts_with("cuda-") || key.starts_with("vulkan-"))
+}
+
+pub(in crate::native) fn preferred(binary: &Path) -> bool {
+    engine_key(binary) == runtime()
+}
+
+// Loader paths matter at launch. Only device selection matters for reuse.
+pub(in crate::native) fn same_devices(
+    binary: &Path,
+    old: &BTreeMap<String, String>,
+    new: &BTreeMap<String, String>,
+) -> bool {
+    let keys: &[&str] = match engine_key(binary) {
+        Some(key) if key.starts_with("cuda-") => &["CUDA_VISIBLE_DEVICES", "CUDA_DEVICE_ORDER"],
+        Some(key) if key.starts_with("vulkan-") => &[
+            "GGML_VK_VISIBLE_DEVICES",
+            "VK_DRIVER_FILES",
+            "VK_ICD_FILENAMES",
+        ],
+        _ => &[],
+    };
+    keys.iter().all(|&key| old.get(key) == new.get(key))
 }
 
 // Query the exact build and masks used for the load. Runtime ordinals are
@@ -236,10 +261,57 @@ fn cuda_libraries_are_installed_next_to_the_binary() {
     archive
         .append_data(&mut header, "cuda/libcudart.so.12", &b"lib"[..])
         .unwrap();
+    #[cfg(unix)]
+    {
+        let mut link = tar::Header::new_gnu();
+        link.set_entry_type(tar::EntryType::Symlink);
+        link.set_size(0);
+        link.set_mode(0o777);
+        archive
+            .append_link(&mut link, "cuda/libcudart.so", "libcudart.so.12")
+            .unwrap();
+    }
     archive.into_inner().unwrap().finish().unwrap();
     unpack_libraries(&path, dir.path()).unwrap();
+    #[cfg(unix)]
+    assert_eq!(fs::read(dir.path().join("libcudart.so")).unwrap(), b"lib");
     assert_eq!(
         fs::read(dir.path().join("libcudart.so.12")).unwrap(),
         b"lib"
     );
+}
+
+#[test]
+fn vulkan_never_bypasses_a_device_mask() {
+    assert!(vulkan_allowed(|_| false));
+    for mask in [
+        "CUDA_VISIBLE_DEVICES",
+        "HIP_VISIBLE_DEVICES",
+        "ROCR_VISIBLE_DEVICES",
+    ] {
+        assert!(!vulkan_allowed(|key| key == mask));
+    }
+}
+
+#[test]
+fn reuse_compares_device_selection_for_the_active_backend() {
+    let bin = |key: &str| Path::new(&RELEASES.engines[key].sha256).join("llama-server");
+    let old = BTreeMap::new();
+    let mut new = BTreeMap::from([("LD_LIBRARY_PATH".into(), "/opt/lib".into())]);
+    assert!(same_devices(&bin("vulkan-x64"), &old, &new));
+    new.insert("VK_DRIVER_FILES".into(), "driver.json".into());
+    assert!(same_devices(&bin("cuda-x64"), &old, &new));
+    assert!(!same_devices(&bin("vulkan-x64"), &old, &new));
+    new.insert("CUDA_VISIBLE_DEVICES".into(), "1".into());
+    assert!(!same_devices(&bin("cuda-x64"), &old, &new));
+}
+
+#[test]
+fn scheduler_masks_skip_the_cuda_download() {
+    for mask in ["", "-1", "none", "NoDevFiles", "-1,0"] {
+        assert!(!cuda_visible(mask));
+    }
+    for mask in ["0", "2,1", "GPU-8932", "MIG-GPU-abcd/1/0"] {
+        assert!(cuda_visible(mask));
+    }
 }

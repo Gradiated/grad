@@ -41,25 +41,26 @@ fn engine(execution: Execution, offline: bool) -> CliResult<&'static Asset> {
         CliError::usage("No native runtime for this platform. Set GRAD_LLAMA_SERVER to an installed llama-server.")
     })?;
     let cpu = &RELEASES.engines[platform];
-    let preferred = gpu::runtime();
-    if !offline {
-        return Ok(match (execution, preferred) {
-            (Execution::LlamaCpp, Some(key)) => &RELEASES.engines[key],
-            _ => cpu,
-        });
-    }
-    // Both accelerated builds can also run on CPU. Keep a GPU-only pull
-    // usable offline, even if the caller has since hidden the CUDA cards.
     let cached = |asset: &Asset| -> CliResult<bool> {
         Ok(root()?.join(&asset.sha256).join("llama-server").is_file())
     };
-    if (execution != Execution::LlamaCpp || preferred.is_none()) && cached(cpu)? {
-        return Ok(cpu);
+    if execution == Execution::LlamaCpp {
+        if let Some(key) = gpu::runtime() {
+            let gpu = &RELEASES.engines[key];
+            if !offline || cached(gpu)? {
+                return Ok(gpu);
+            }
+        }
     }
-    if let Some(key) = preferred.or_else(gpu::masked_cuda) {
-        let gpu = &RELEASES.engines[key];
-        if cached(gpu)? {
-            return Ok(gpu);
+    // The planner forces CPU mode for an offline, non-preferred build.
+    if let Some(arch) = platform.strip_prefix("ubuntu-") {
+        if offline && !cached(cpu)? {
+            for backend in ["cuda", "vulkan"] {
+                let fallback = &RELEASES.engines[&format!("{backend}-{arch}")];
+                if cached(fallback)? {
+                    return Ok(fallback);
+                }
+            }
         }
     }
     Ok(cpu)

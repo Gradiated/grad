@@ -207,7 +207,9 @@ impl Snapshot {
                     || self.loaded.get(id).is_some_and(|s| s.context == context)
                     || memory::fits(high, available)
             }
-            Quantization::Auto if cached4 != cached8 => cached8 && memory::fits(high, available),
+            Quantization::Auto if cached4 != cached8 => {
+                cached8 && (opts.offline || memory::fits(high, available))
+            }
             Quantization::Auto => high <= available.saturating_mul(8) / 10,
         };
         let (quant, bytes) = if use_high {
@@ -266,6 +268,19 @@ pub async fn prepare(
             Execution::Mlx => (engine::mlx_binary()?, true),
             _ => assets::binary(execution, opts.offline)?,
         };
+        let gpu_build = managed && assets::gpu::is_gpu_binary(&binary);
+        let cpu_fallback = gpu_build && !assets::gpu::preferred(&binary);
+        if cpu_fallback && execution == Execution::LlamaCpp {
+            execution = Execution::Cpu;
+        }
+        // The manager probes the selected runtime after installation, under
+        // its startup lock. Only then can it account for GPU offload.
+        let check_host = |bytes| {
+            if gpu_build && execution == Execution::LlamaCpp {
+                return Ok(());
+            }
+            memory::check(bytes, state.capacity(id))
+        };
         let mut adapter = None;
         let mut base = None;
         let (path, quant, context) = match model {
@@ -275,7 +290,7 @@ pub async fn prepare(
                 if usage != Usage::Pull {
                     state.check_replacement(id, &plan)?;
                     if plan.fits == Some(false) {
-                        memory::check(plan.bytes, state.capacity(id))?;
+                        check_host(plan.bytes)?;
                     }
                 }
                 (
@@ -303,7 +318,7 @@ pub async fn prepare(
                     .get(id)
                     .is_some_and(|w| w.context == context && w.estimated_bytes == required)
                 {
-                    memory::check(required, state.capacity(id))?;
+                    check_host(required)?;
                 }
                 (path, "file", context)
             }
@@ -318,7 +333,10 @@ pub async fn prepare(
         if execution != Execution::Mlx {
             assets::install(&binary, mode, id, opts).await?;
         }
-        if matches!(model, ModelRef::Trained { .. }) && state.can_calibrate(id, usage, opts) {
+        if !cpu_fallback
+            && matches!(model, ModelRef::Trained { .. })
+            && state.can_calibrate(id, usage, opts)
+        {
             if let Some(profile) =
                 calibration::lookup(model.pinned(), quant, context).filter(|p| *p != Execution::Mlx)
             {

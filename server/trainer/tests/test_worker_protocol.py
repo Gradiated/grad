@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import fcntl
 from datetime import timedelta
 import io
@@ -1164,6 +1165,45 @@ sys.exit(worker.serve_forever())
         self.assertEqual([c["step"] for c in srv.bodies("checkpoints")], [3])
         self.assertEqual([b["kind"] for b in srv.bodies("uploads")][-2:], ["artifact", "checkpoint"])
 
+    def test_final_model_takes_disk_priority_over_pending_checkpoint(self) -> None:
+        srv = self.server(jobs=[train_job()], fail_next={"uploads": [503] * 3})
+        attempts = []
+
+        def pack(source, path, **kwargs):
+            if path.name == "artifact.grad.tar.gz":
+                attempts.append(any(path.parent.glob("checkpoint-*.grad.tar.gz")))
+                if attempts[-1]:
+                    path.write_bytes(b"partial")
+                    raise OSError(errno.ENOSPC, "disk full")
+            return bundle_directory(source, path, **kwargs)
+
+        with mock.patch.object(worker_module, "bundle_directory", side_effect=pack):
+            self.assertEqual(self.worker(srv).run_once()["status"], "completed")
+        self.assertEqual(attempts, [True, False])
+        self.assertEqual(srv.bodies("uploads")[-1]["kind"], "artifact")
+
+    def test_replay_ticket_conflict_still_reports_final_usage(self) -> None:
+        srv = self.server(jobs=[train_job()], fail_next={"uploads": [503] * 3 + [None, 409]})
+        self.worker(srv).run_once()
+        self.assertEqual(srv.bodies("uploads")[-1]["kind"], "checkpoint")
+        self.assertGreater(srv.bodies("complete")[0]["tokens_processed"], 0)
+
+    def test_replay_uses_one_bounded_storage_attempt(self) -> None:
+        srv = self.server(jobs=[train_job()], fail_next={"uploads": [503] * 3})
+        worker = self.worker(srv)
+        put = worker.client.put_file
+
+        def unavailable(url, path, headers, **options):
+            if path.name.startswith("checkpoint-"):
+                srv.put_status = 503
+            return put(url, path, headers, **options)
+
+        with mock.patch.object(worker.client, "put_file", side_effect=unavailable) as calls:
+            self.assertEqual(worker.run_once()["status"], "completed")
+        self.assertEqual(calls.call_args.kwargs["attempts"], 1)
+        self.assertLessEqual(calls.call_args.kwargs["deadline"], time.monotonic() + 10)
+        self.assertEqual(sum(r.method == "PUT" for r in srv.requests), 2)
+
     def test_failed_registration_retries_once_without_failing_the_run(self) -> None:
         srv = self.server(jobs=[train_job()], checkpoint_status=503)
         self.assertEqual(self.worker(srv).run_once()["status"], "completed")
@@ -1188,7 +1228,9 @@ sys.exit(worker.serve_forever())
             self.assertFalse(worker._prewarm_resume)
             entries.return_value = 10
             self.assertEqual(worker._poll()["status"], "completed")
-            start.assert_called_once_with("L40S", device="cuda:0")
+            start.assert_called_once_with("L40S", device="cuda:0", compute_fd=mock.ANY)
+            self.assertIsInstance(start.call_args.kwargs["compute_fd"], int)
+            self.assertIsNone(worker._compute_fd)
 
     def test_a_saved_checkpoint_whose_report_fails_is_not_counted_lost(self) -> None:
         # Steps 1 and 3 fail to upload; step 2 registers, then reporting it raises. Step 2
@@ -2535,7 +2577,7 @@ sys.exit(worker.serve_forever())
         prewarm.stop.side_effect = lambda: phases.append(worker._current.phase if worker._current else None)
         with mock.patch.object(worker_module.prewarm.Prewarm, "start", return_value=prewarm) as start:
             worker._start_prewarm()
-        start.assert_called_once_with("NVIDIA H100", device="cuda:0")
+        start.assert_called_once_with("NVIDIA H100", device="cuda:0", compute_fd=None)
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(worker.run_once()["status"], "completed")
         self.assertEqual(phases, ["loading_model"])  # stopped once, as the job left its load for its first step
@@ -2617,7 +2659,7 @@ sys.exit(worker.serve_forever())
             mock.patch.object(worker_module.prewarm.Prewarm, "start", return_value=None) as start,
         ):
             self.assertEqual(worker._serve(), 0)
-        start.assert_called_once_with("NVIDIA H100", device="cuda:0")  # once, at the second idle poll
+        start.assert_called_once_with("NVIDIA H100", device="cuda:0", compute_fd=None)  # once, at the second idle poll
         self.assertFalse(worker._prewarm_resume)
         self.assertIsNone(worker._prewarm_stuck)
 

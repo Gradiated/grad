@@ -471,27 +471,34 @@ fn kill_worker(pid: u64) {
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
-fn offline_cpu_can_reuse_a_cuda_only_pull_with_a_hidden_gpu() {
-    let home = TempDir::new().unwrap();
-    let _stop = StopWorkers(&home);
-    let release: Value = serde_json::from_str(include_str!("../src/native/releases.json")).unwrap();
-    let dir = home
-        .path()
-        .join(".local/share/gradiated/local/inference-v2")
-        .join(release["engines"]["cuda-x64"]["sha256"].as_str().unwrap());
-    use std::os::unix::fs::DirBuilderExt;
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&dir)
-        .unwrap();
-    let binary = dir.join("llama-server");
-    std::fs::rename(fake_worker(&home), &binary).unwrap();
-    let model = home.path().join("override.gguf");
-    std::fs::write(&model, "weights").unwrap();
-    for device in ["auto", "cpu"] {
+fn offline_cpu_can_reuse_accelerated_builds_with_hidden_gpus() {
+    for (backend, mask, device) in [
+        ("cuda-x64", "CUDA_VISIBLE_DEVICES", "auto"),
+        ("cuda-x64", "CUDA_VISIBLE_DEVICES", "cpu"),
+        ("vulkan-x64", "HIP_VISIBLE_DEVICES", "auto"),
+        ("vulkan-x64", "HIP_VISIBLE_DEVICES", "cpu"),
+        ("vulkan-x64", "ROCR_VISIBLE_DEVICES", "cpu"),
+    ] {
+        let home = TempDir::new().unwrap();
+        let _stop = StopWorkers(&home);
+        let release: Value =
+            serde_json::from_str(include_str!("../src/native/releases.json")).unwrap();
+        let dir = home
+            .path()
+            .join(".local/share/gradiated/local/inference-v2")
+            .join(release["engines"][backend]["sha256"].as_str().unwrap());
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)
+            .unwrap();
+        let binary = dir.join("llama-server");
+        std::fs::rename(fake_worker(&home), &binary).unwrap();
+        let model = home.path().join("override.gguf");
+        std::fs::write(&model, "weights").unwrap();
         let response = result(
-            grad(&home).env("CUDA_VISIBLE_DEVICES", "-1"),
+            grad(&home).env(mask, "-1"),
             &[
                 "infer",
                 model.to_str().unwrap(),
@@ -503,6 +510,8 @@ fn offline_cpu_can_reuse_a_cuda_only_pull_with_a_hidden_gpu() {
             ],
         );
         assert_eq!(response["ok"], true, "{response}");
+        let args = std::fs::read_to_string(model.with_extension("args")).unwrap();
+        assert!(args.contains(r#""--device", "none""#), "{args}");
     }
 }
 

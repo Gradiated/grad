@@ -155,7 +155,7 @@ impl Worker {
         self.registration.receiver_count()
     }
     pub(super) fn reserved(&self) -> u64 {
-        if self.pid().is_none() {
+        if self.pid().is_none() || self.placement.is_some() {
             return 0;
         }
         self.revision.reservation(&self.spec)
@@ -167,7 +167,8 @@ impl Worker {
         env: &BTreeMap<String, String>,
     ) -> bool {
         // The same executable can be selected automatically or by explicit path.
-        (!assets::gpu::accelerated(spec) || &self.worker_env == env)
+        (!assets::gpu::accelerated(spec)
+            || assets::gpu::same_devices(&spec.binary, &self.worker_env, env))
             && self.spec.execution == spec.execution
             && self.spec.binary == spec.binary
             && self.spec.model == spec.model
@@ -249,6 +250,7 @@ impl Worker {
         spec: Spec,
         revision: Revision,
         worker_env: BTreeMap<String, String>,
+        available: u64,
         reservation: Option<fs::File>,
     ) -> CliResult<Self> {
         let mut weights = Vec::new();
@@ -263,8 +265,12 @@ impl Worker {
             .tempdir_in(socket()?.parent().unwrap())?;
         let path = directory.path().join("model.sock");
         let (mut cmd, client) = launch::worker(&spec, &path, &worker_env)?;
-        let placement =
-            assets::gpu::place(&mut cmd, &spec, spec.estimated_bytes(revision.bytes)).await;
+        let required = spec.estimated_bytes(revision.bytes);
+        let placement = assets::gpu::place(&mut cmd, &spec, required).await;
+        memory::check(
+            memory::host_required(required, placement.is_some()),
+            available,
+        )?;
         cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())

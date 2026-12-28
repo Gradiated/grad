@@ -41,7 +41,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from queue import SimpleQueue
-from typing import Any, BinaryIO, Callable, Mapping, Sequence, TypeVar
+from typing import Any, BinaryIO, Callable, Iterator, Mapping, Sequence, TypeVar
 
 import duckdb
 import pyarrow as pa
@@ -338,7 +338,7 @@ class ProtocolClient:
         method: str,
         url: str,
         *,
-        data: bytes | BinaryIO | None = None,
+        data: bytes | BinaryIO | Iterator[bytes] | None = None,
         headers: dict[str, str] | None = None,
         timeout_s: float | None = None,
         deadline: float | None = None,
@@ -384,7 +384,7 @@ class ProtocolClient:
                     body = b""
                 # A token file rotated between the read and the request: one retry
                 # with the new token (a body stream cannot be re-sent).
-                if exc.code == 401 and retry_401 and self._rotating and not hasattr(data, "read"):
+                if exc.code == 401 and retry_401 and self._rotating and (data is None or isinstance(data, bytes)):
                     fresh = self._token()
                     if fresh and fresh != token:
                         token = fresh
@@ -474,22 +474,31 @@ class ProtocolClient:
                 self.sleep(next(delays))
 
     def put_file(
-        self, url: str, path: Path, headers: dict[str, str], *, attempts: int = 6
+        self, url: str, path: Path, headers: dict[str, str], *, attempts: int = 6, deadline: float | None = None
     ) -> None:
         """PUT a bundle; storage throttling (S3 503 SlowDown) and resets back off about 15 s
         in all before this gives up (a checkpoint is then skipped; a final bundle gets a new
         ticket and tries again, see ``TrainerWorker._until_answered``)."""
         delays = backoff_delays(self.retry_base_s, self.retry_cap_s)
         size = path.stat().st_size
+
+        def chunks(fh: BinaryIO) -> Iterator[bytes]:
+            while chunk := fh.read(256 * 1024):
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise TimeoutError("PUT deadline elapsed")
+                yield chunk
+
         for attempt in range(1, attempts + 1):
             hdrs = {"Content-Type": "application/octet-stream", **headers}
             hdrs["Content-Length"] = str(size)
             try:
                 with (
                     path.open("rb") as fh,
-                    self._open("PUT", url, data=fh, headers=hdrs) as resp,
+                    self._open(
+                        "PUT", url, data=fh if deadline is None else chunks(fh), headers=hdrs, deadline=deadline
+                    ) as resp,
                 ):
-                    resp.read()
+                    _read_reply(resp, deadline)
                 return
             except (ServerError, ServerUnreachable) as exc:
                 retryable = isinstance(exc, ServerUnreachable) or exc.transient
@@ -787,6 +796,7 @@ class TrainerWorker:
         # Compile GPU kernels in the background while idle (see prewarm.py).
         self.prewarm_kernels = prewarm_kernels
         self.prewarm_device: str | None = None  # the CUDA target configure_device selected
+        self._compute_fd: int | None = None
         self._prewarm: prewarm.Prewarm | None = None
         self._prewarm_lock = threading.Lock()
         self._prewarm_resume = False  # a job stopped it part way: start it again once idle
@@ -1423,9 +1433,11 @@ class TrainerWorker:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 return None
+            self._compute_fd = lock.fileno()
             try:
                 return self.run_once()
             finally:
+                self._compute_fd = None
                 self._stop_prewarm()
                 self._prewarm_resume = False  # never warm a shared GPU while idle
 
@@ -1506,7 +1518,9 @@ class TrainerWorker:
                 return
             self._prewarm_stuck = None
         try:
-            started = prewarm.Prewarm.start(str(gpu["name"]), device=self.prewarm_device)
+            started = prewarm.Prewarm.start(
+                str(gpu["name"]), device=self.prewarm_device, compute_fd=self._compute_fd
+            )
         except Exception as exc:  # never keeps the worker from taking jobs
             _log(f"GPU kernel prewarm did not start ({exc})", "warn")
             return
@@ -1573,14 +1587,17 @@ class TrainerWorker:
                 raise
             # Cancellation also returns 409 on progress. Only /complete can
             # distinguish it from a stale attempt and record final usage.
-            if suffix == "progress" and state.completing and exc.status == 409:
+            if exc.status == 409 and (
+                (suffix == "progress" and state.completing)
+                or (suffix == "uploads" and payload.get("kind") == "checkpoint" and deadline is not None)
+            ):
                 raise
             state.lease_lost = True
             state.request_stop("lease_lost")
             raise LeaseLost() from exc
 
     def _upload(
-        self, state: _JobState, kind: str, path: Path, sha256: str, size: int
+        self, state: _JobState, kind: str, path: Path, sha256: str, size: int, *, deadline: float | None = None
     ) -> str:
         if size > MAX_UPLOAD_BYTES:
             # grad-server refuses the ticket (400): no attempt could ever upload this bundle.
@@ -1589,13 +1606,16 @@ class TrainerWorker:
                 "an upload may be."
             )
         ticket = self._post(
-            state, "uploads", {"kind": kind, "sha256": sha256, "size_bytes": size}
+            state, "uploads", {"kind": kind, "sha256": sha256, "size_bytes": size},
+            deadline=deadline, attempts=1 if deadline is not None else 3,
         )
         if ticket.get("method", "PUT") != "PUT":
             raise RuntimeError(f"Unsupported upload method {ticket.get('method')!r}.")
         headers = {str(k): str(v) for k, v in (ticket.get("headers") or {}).items()}
         started = time.monotonic()
-        self.client.put_file(str(ticket["url"]), path, headers)
+        self.client.put_file(
+            str(ticket["url"]), path, headers, deadline=deadline, attempts=1 if deadline is not None else 6
+        )
         self.telemetry.observe_upload(kind, size, time.monotonic() - started)
         return str(ticket["upload_id"])
 
@@ -1690,7 +1710,7 @@ class TrainerWorker:
             state.setup = setup
             # A private GPU is reserved only between claim and hand-back.
             # Overlap cold compilation with the first weight download.
-            if os.environ.get("GRAD_COMPUTE_LOCK") and self.prewarm_device and _triton_entries() == 0:
+            if self._compute_fd is not None and self.prewarm_device and _triton_entries() == 0:
                 self._start_prewarm()
             return self._setup_and_train(job, state, job_dir)
 
@@ -1837,6 +1857,8 @@ class TrainerWorker:
             bundle = job_dir / f"checkpoint-{step}.grad.tar.gz"
             started = time.monotonic()
             info = None
+            # One short budget for the replay ticket, storage PUT and registration.
+            deadline = started + 10 if isinstance(checkpoint_dir, BundleInfo) else None
             if isinstance(checkpoint_dir, BundleInfo):
                 pending = None  # one retry, using the original packed file
             elif pending and pending[0] == step:
@@ -1869,7 +1891,7 @@ class TrainerWorker:
                 )
                 upload_started = time.monotonic()
                 upload_id = self._upload(
-                    state, "checkpoint", bundle, info.sha256, info.size_bytes
+                    state, "checkpoint", bundle, info.sha256, info.size_bytes, deadline=deadline
                 )
                 upload_seconds = round(time.monotonic() - upload_started, 3)
                 # A reclaim noticed during the upload can make this the save the run is
@@ -1886,6 +1908,7 @@ class TrainerWorker:
                         "format": fmt,
                         "metadata": {**metadata, "upload_seconds": upload_seconds, **marks},
                     },
+                    deadline=deadline, attempts=1 if deadline is not None else 3,
                 )
             # A save that failed before its registration is labelled as of now: the notice may
             # have landed during the upload. One that failed registering keeps its label.
@@ -2065,8 +2088,9 @@ class TrainerWorker:
         if artifact_dir.is_dir() and any(artifact_dir.iterdir()):
             self._phase(state, "uploading")
             bundle = job_dir / "artifact.grad.tar.gz"
-            try:
-                info = bundle_directory(
+
+            def pack_artifact() -> BundleInfo:
+                return bundle_directory(
                     artifact_dir,
                     bundle,
                     manifest={
@@ -2076,6 +2100,16 @@ class TrainerWorker:
                     },
                     eval_report=output.eval_report or None,
                 )
+
+            try:
+                try:
+                    info = pack_artifact()
+                except OSError as exc:
+                    if exc.errno != errno.ENOSPC or not pending:
+                        raise
+                    # Give the final model priority over a best-effort backup.
+                    clear_pending()
+                    info = pack_artifact()
             except ValueError as exc:
                 # A bundle that breaks its format spec won't pass on a retry either.
                 return self._complete(

@@ -298,7 +298,8 @@ class Prewarm:
 
     @classmethod
     def start(
-        cls, gpu_name: str, env: Mapping[str, str] | None = None, *, device: str | None = None
+        cls, gpu_name: str, env: Mapping[str, str] | None = None, *,
+        device: str | None = None, compute_fd: int | None = None,
     ) -> "Prewarm | None":
         """Starts the warm-up on ``device`` (the worker's CUDA target) if this worker needs one
         (see ``needed``)."""
@@ -318,6 +319,8 @@ class Prewarm:
             ],
             env=child_env,
             stdin=subprocess.DEVNULL,
+            # Keep the shared GPU reserved even if the driver delays exit after SIGKILL.
+            pass_fds=() if compute_fd is None else (compute_fd,),
             start_new_session=True,  # a terminal's Ctrl-C reaches the worker, which stops it
         )
         logs.log("info", "prewarming GPU kernels in the background", pid=process.pid)

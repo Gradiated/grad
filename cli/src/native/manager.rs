@@ -239,12 +239,12 @@ impl Manager {
         let pending = Pending::new(&spec, &revision, serving);
         // Memory pressure can clear before the next request. Keep the endpoint
         // and its owners registered while the exited worker reserves no RAM.
-        memory::check(pending.settings.estimated_bytes, m.available(0))?;
+        let available = m.available(0);
         m.pending = Arc::downgrade(&pending);
         drop(m);
         let result = tokio::select! {
             _ = lifetime.changed() => return Err(stopped()),
-            result = Worker::spawn(spec, revision, env, Some(reservation)) => result,
+            result = Worker::spawn(spec, revision, env, available, Some(reservation)) => result,
         };
         let mut m = state.lock().await;
         drop(lifetime);
@@ -379,7 +379,7 @@ impl Manager {
         let reservation = calibration::reserve_worker()?;
         let socket = m.reserve_port(access)?;
         let pending = Pending::new(&spec, &revision, matches!(access, Access::Serve { .. }));
-        let required = pending.settings.estimated_bytes;
+
         m.pending = Arc::downgrade(&pending);
         let previous = m.take_replaced(&spec);
         drop(m);
@@ -398,10 +398,10 @@ impl Manager {
             }
             error
         };
-        memory::check(required, state.lock().await.available(0)).map_err(reload_error)?;
+        let available = state.lock().await.available(0);
         let worker = tokio::select! {
             _ = cancellation.changed() => return Err(cancelled()),
-            result = Worker::spawn(spec, revision, worker_env, Some(reservation)) => result.map_err(reload_error)?,
+            result = Worker::spawn(spec, revision, worker_env, available, Some(reservation)) => result.map_err(reload_error)?,
         };
         let mut m = state.lock().await;
         if cancellation.has_changed().unwrap_or(true) {
@@ -646,10 +646,6 @@ async fn stop_all_invalidates_queued_loads() {
 // routing table. Dropping the future also tears down its child and socket.
 pub(super) async fn trial_worker(spec: Spec) -> CliResult<Worker> {
     let revision = Revision::read(&spec)?;
-    memory::check(
-        spec.estimated_bytes(revision.bytes),
-        memory::available_memory(0),
-    )?;
     let env = assets::worker_env(&spec)?;
-    Worker::spawn(spec, revision, env, None).await
+    Worker::spawn(spec, revision, env, memory::available_memory(0), None).await
 }

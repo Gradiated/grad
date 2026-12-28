@@ -1,6 +1,17 @@
 //! Byte budgets used by both planning and final worker admission.
 use super::{err, CliResult};
 pub(super) const CHECKPOINTS: u64 = 8;
+const HOST_OVERHEAD: u64 = 512 << 20;
+
+// A placement is returned only if the whole estimate fits in visible VRAM.
+// Keep the full host check for partial offload or an unavailable probe.
+pub(super) fn host_required(total: u64, placed: bool) -> u64 {
+    if placed {
+        HOST_OVERHEAD
+    } else {
+        total
+    }
+}
 
 // Qwen3.5 stores K and V in two-byte elements on full attention layers.
 // Budget fp32 recurrent state for the active sequence and eight checkpoints.
@@ -19,7 +30,7 @@ pub fn estimate(id: &str, bytes: u64, context: u32) -> u64 {
         let state_bytes = (blocks - attention) * heads * 128 * 128 * 4;
         (kv_bytes, state_bytes * (1 + CHECKPOINTS))
     });
-    bytes.saturating_add(512 * 1024 * 1024 + recurrent + u64::from(context) * per_token)
+    bytes.saturating_add(HOST_OVERHEAD + recurrent + u64::from(context) * per_token)
 }
 
 #[test]
@@ -187,4 +198,12 @@ file_writeback 20
         working_set(120, "inactive_file 100\nfile_dirty 120", 0),
         120
     );
+}
+
+#[test]
+fn offloaded_models_still_require_host_headroom() {
+    let model = 6 << 30;
+    assert!(check(host_required(model, true), 1 << 30).is_ok());
+    assert!(check(host_required(model, false), 1 << 30).is_err());
+    assert!(check(host_required(model, true), 256 << 20).is_err());
 }

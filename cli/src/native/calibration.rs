@@ -152,6 +152,11 @@ pub async fn optimize(
         ));
     }
     let base = prepare(ctx, &model, &opts, Usage::Text).await?;
+    if base.binary != assets::binary(Execution::LlamaCpp, false)?.0 {
+        return Err(err(format!(
+            "The preferred runtime is missing. Run grad models pull {id} --engine llama-cpp before calibrating."
+        )));
+    }
     let precision = base.quant.clone();
     let window = base.context;
     let mut candidates = vec![base.clone()];

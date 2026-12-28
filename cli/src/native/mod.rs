@@ -187,7 +187,12 @@ async fn start() -> CliResult {
 #[serde(tag = "op", rename_all = "snake_case")]
 enum Control {
     Plan,
-    #[serde(alias = "load_planned", alias = "load_adapter", alias = "load_named")]
+    #[serde(
+        alias = "load_gpu",
+        alias = "load_planned",
+        alias = "load_adapter",
+        alias = "load_named"
+    )]
     Load {
         worker_env: std::collections::BTreeMap<String, String>,
         spec: Spec,
@@ -208,7 +213,9 @@ async fn control(op: Control) -> CliResult<Value> {
     // Older managers ignore unknown spec fields. Fail closed instead of
     // starting an MLX executable with llama-server arguments.
     let mut payload = serde_json::to_value(&op).map_err(err)?;
-    if matches!(
+    if matches!(&op, Control::Load {spec,..} if assets::gpu::accelerated(spec)) {
+        payload["op"] = json!("load_gpu");
+    } else if matches!(
         &op,
         Control::Load {
             access: Access::Serve { named: true, .. },
@@ -244,7 +251,7 @@ async fn control(op: Control) -> CliResult<Value> {
     if response.status() == 422
         && matches!(
             payload["op"].as_str(),
-            Some("load_planned" | "load_adapter" | "load_named")
+            Some("load_gpu" | "load_planned" | "load_adapter" | "load_named")
         )
     {
         return Err(err("A previous Grad manager is active. Stop its models and let the manager exit, then retry."));
