@@ -112,6 +112,7 @@ pub(in crate::native) struct Placement {
     pub devices: String,
     pub slots: u32,
     pub host: Option<memory::HostProjection>,
+    pub retry: Option<(tokio::process::Command, memory::HostProjection)>,
 }
 
 // Query the exact build and masks used for the load. Runtime ordinals are
@@ -164,7 +165,7 @@ pub(in crate::native) async fn place(
     } else {
         1
     };
-    let mut rejected = None;
+    let mut rejected: Option<Placement> = None;
     loop {
         let group = &cards[..count];
         let devices = group.iter().map(|c| c.0).collect::<Vec<_>>().join(",");
@@ -227,8 +228,11 @@ pub(in crate::native) async fn place(
         }
         // A failed retry cannot override a measured RAM shortfall with the
         // generic estimate. Return the original projection for admission.
-        if rejected.is_some() && !fits_host {
-            return rejected;
+        if let Some(original) = &rejected {
+            if !fits_host {
+                cmd.args(["--device", &original.devices]).args(full_offload);
+                return rejected;
+            }
         }
         // A shared heap can look like the largest GPU while drawing from
         // scarce host RAM. Retry once with only dedicated devices.
@@ -243,6 +247,7 @@ pub(in crate::native) async fn place(
                     devices,
                     slots,
                     host,
+                    retry: None,
                 });
                 cards = dedicated;
                 count = 1;
@@ -260,13 +265,27 @@ pub(in crate::native) async fn place(
             cmd.env("CUDA_VISIBLE_DEVICES", card);
         }
         cmd.args(["--device", selected]);
-        if !fallback.is_some_and(|cpu| memory::fits(cpu.bytes, available)) {
+        // A verified GPU reservation is only valid for a pinned launch.
+        // If VRAM changes before startup, retry once with runtime fitting
+        // and keep the CPU reservation for the lifetime of that worker.
+        let retry = match (host, fallback) {
+            (Some(gpu), Some(mut cpu)) if memory::fits(cpu.bytes, available) => {
+                let mut automatic = probe_command(cmd, &spec.binary);
+                automatic.args(cmd.as_std().get_args());
+                cpu.bytes = cpu.bytes.max(gpu.bytes);
+                cpu.mapped = cpu.mapped.max(gpu.mapped);
+                Some((automatic, cpu))
+            }
+            _ => None,
+        };
+        if host.is_some() || !fallback.is_some_and(|cpu| memory::fits(cpu.bytes, available)) {
             cmd.args(full_offload);
         }
         return Some(Placement {
             devices,
             slots,
             host: host.or(fallback),
+            retry,
         });
     }
 }
@@ -572,10 +591,8 @@ Vulkan1: GPU (12000 MiB, 10000 MiB free)' "#,
         assert_eq!(plan.devices, expected);
         assert!(memory::fits(plan.host.unwrap().bytes, available));
         assert_eq!(cmd.as_std().get_args().nth(1).unwrap(), expected);
-        assert_eq!(
-            cmd.as_std().get_args().any(|arg| arg == "--fit"),
-            expected == "Vulkan1"
-        );
+        assert!(cmd.as_std().get_args().any(|arg| arg == "--fit"));
+        assert_eq!(plan.retry.is_some(), expected == "Vulkan0");
     }
     // The generic estimate fits, but the verified shared allocation does not.
     let available = 7 << 30;
@@ -587,6 +604,11 @@ Vulkan1: GPU (12000 MiB, 10000 MiB free)' "#,
         let budget = plan.host.map_or(6 << 30, |h| h.bytes);
         assert!(memory::check(budget, available).is_err(), "{retry}");
         assert_eq!(plan.devices, "Vulkan0");
+        assert_eq!(
+            cmd.as_std().get_args().nth(1).unwrap(),
+            plan.devices.as_str()
+        );
+        assert!(plan.retry.is_none());
     }
 }
 
@@ -624,16 +646,21 @@ async fn fit_and_launch_share_the_device_and_fall_back_to_one_slot() {
         plan.host.map(|h| h.bytes),
         Some((203 + 512 + 8 * 144) << 20)
     );
-    // If RAM permits partial offload, the runtime can adapt to VRAM changes.
+    // Only the fallback may spill layers. Its reservation covers the CPU KV cache.
+    assert!(cmd.as_std().get_args().any(|arg| arg == "--fit"));
+    let (retry, cpu) = plan.retry.unwrap();
     assert_eq!(
-        cmd.as_std().get_args().collect::<Vec<_>>(),
+        retry.as_std().get_args().collect::<Vec<_>>(),
         ["--device", "CUDA1"]
     );
+    assert_eq!(cpu.bytes, (20403 + 512 + 8 * 144) << 20);
+    assert_eq!(cpu.mapped, 4203 << 20);
     // 8 GiB admits the generic estimate but cannot absorb the real KV cache.
     for available in [3 << 30, 8 << 30] {
         let mut cmd = tokio::process::Command::new(&spec.binary);
         cmd.env("CUDA_VISIBLE_DEVICES", "GPU-abc");
-        place(&mut cmd, &spec, 6 << 30, available, 0).await.unwrap();
+        let plan = place(&mut cmd, &spec, 6 << 30, available, 0).await.unwrap();
+        assert!(plan.retry.is_none());
         assert_eq!(
             cmd.as_std().get_args().collect::<Vec<_>>(),
             ["--device", "CUDA1", "--fit", "off", "--n-gpu-layers", "all"]
@@ -714,11 +741,8 @@ async fn fallback_requires_a_valid_projection_for_the_full_context() {
         cmd.env("CPU", cpu);
         let plan = place(&mut cmd, &spec, 6 << 30, 30 << 30, 0).await.unwrap();
         assert_eq!(plan.slots, 4);
-        assert_eq!(
-            cmd.as_std().get_args().any(|arg| arg == "--fit"),
-            pinned,
-            "{cpu}"
-        );
+        assert!(cmd.as_std().get_args().any(|arg| arg == "--fit"));
+        assert_eq!(plan.retry.is_none(), pinned, "{cpu}");
     }
 }
 

@@ -291,32 +291,50 @@ impl Worker {
         let adapter = revision.files.get(1).map_or(0, |file| file.bytes);
         let gpu = assets::gpu::place(&mut cmd, &spec, required, available, adapter).await;
         let slots = gpu.as_ref().map_or(1, |p| p.slots);
-        let projection = gpu.as_ref().and_then(|p| p.host);
+        let mut projection = gpu.as_ref().and_then(|p| p.host);
         memory::check(projection.map_or(required, |host| host.bytes), available)?;
-        if spec.execution != Execution::Mlx {
-            cmd.arg("--ctx-size")
-                .arg((spec.context * slots).to_string())
-                .arg("--parallel")
-                .arg(slots.to_string());
-        }
-        let placement = gpu.map(|p| p.devices);
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
-        // Custom binaries may spawn long-lived helpers. Only Grad's own
-        // workers should inherit the shared reservation across exec.
-        let shared = reservation
-            .as_ref()
-            .filter(|_| spec.managed)
-            .map(fs::File::try_clone)
-            .transpose()?;
-        launch::bind_lifetime(&mut cmd, shared);
-        let mut child = cmd.spawn()?;
+        let (placement, mut retry) = match gpu {
+            Some(plan) => (Some(plan.devices), plan.retry),
+            None => (None, None),
+        };
+        let spawn = |mut cmd: tokio::process::Command| -> CliResult<Child> {
+            if spec.execution != Execution::Mlx {
+                cmd.arg("--ctx-size")
+                    .arg((spec.context * slots).to_string())
+                    .arg("--parallel")
+                    .arg(slots.to_string());
+            }
+            cmd.stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .kill_on_drop(true);
+            // Custom binaries may spawn long-lived helpers. Only Grad's own
+            // workers should inherit the shared reservation across exec.
+            let shared = reservation
+                .as_ref()
+                .filter(|_| spec.managed)
+                .map(fs::File::try_clone)
+                .transpose()?;
+            launch::bind_lifetime(&mut cmd, shared);
+            Ok(cmd.spawn()?)
+        };
+        let mut child = spawn(cmd)?;
         let deadline = Instant::now() + Duration::from_secs(180);
         loop {
             if let Some(exit) = child.try_wait()? {
                 use std::os::unix::process::ExitStatusExt;
+                if exit.code().is_some_and(|code| code != 0) && Instant::now() < deadline {
+                    if let Some((automatic, host)) = retry.take() {
+                        // The failed process may have bound its private socket
+                        // before allocating weights. Reuse the same startup deadline.
+                        if path.try_exists()? {
+                            fs::remove_file(&path)?;
+                        }
+                        projection = Some(host);
+                        child = spawn(automatic)?;
+                        continue;
+                    }
+                }
                 let hint = if exit.signal() == Some(libc::SIGBUS) {
                     "A model or runtime file may be incomplete. Verify file sizes and checksums, then re-download any damaged files."
                 } else {
