@@ -202,6 +202,45 @@ impl Store {
         Ok(())
     }
 
+    // Bind the primary volume only on seeing a real queued object. Commit
+    // this evidence before unlink so a lost cleanup commit can be retried.
+    async fn cleanup_marker(
+        client: &mut crate::db::Client,
+        objects: &Objects,
+        key: &str,
+    ) -> Result<Option<std::path::PathBuf>, StoreError> {
+        let Objects::Local(root) = objects else {
+            return Ok(None);
+        };
+        let marker = |id: String| root.join(format!(".grad-volume-{id}"));
+        let select = "SELECT id::text FROM grad_local_cleanup_volume";
+        if let Some(row) = client.query_opt(select, &[]).await? {
+            return Ok(Some(marker(row.try_get(0)?)));
+        }
+        match objects.head(key).await {
+            Err(StoreError::NotFound) => return Ok(None),
+            Err(e) => return Err(e),
+            Ok(_) => (),
+        }
+
+        let tx = client.transaction().await?;
+        if let Some(row) = tx
+            .query_opt(
+                "INSERT INTO grad_local_cleanup_volume DEFAULT VALUES
+                 ON CONFLICT DO NOTHING RETURNING id::text",
+                &[],
+            )
+            .await?
+        {
+            let path = marker(row.try_get(0)?);
+            tokio::fs::File::create_new(&path).await?.sync_all().await?;
+            objects.head(key).await?;
+            tx.commit().await?;
+            return Ok(Some(path));
+        }
+        Ok(Some(marker(tx.query_one(select, &[]).await?.try_get(0)?)))
+    }
+
     async fn collect_blob(
         &self,
         objects: &Objects,
@@ -209,6 +248,11 @@ impl Store {
         before: Option<i64>,
     ) -> Result<(), StoreError> {
         let mut client = self.db().await?;
+        let marker = if before.is_none() && owned_key(key) {
+            Self::cleanup_marker(&mut client, objects, key).await?
+        } else {
+            None
+        };
         let tx = client.transaction().await?;
         let locked: bool = tx
             .query_one(
@@ -220,12 +264,15 @@ impl Store {
         if !locked {
             return Ok(());
         }
-        // Claim only an existing entry. An error rolls this back, and an orphan
-        // scan cannot consume a new retry enqueued after its reference check.
+        // An orphan scan must not bypass a pending volume check or retry.
+        // Returning without committing restores the claimed queue entry.
         let claimed = tx
             .execute("DELETE FROM grad_content_cleanup WHERE key=$1", &[&key])
             .await?;
-        if claimed == 0 && before.is_none() {
+        if before.is_some() && claimed > 0 {
+            return Ok(());
+        }
+        if before.is_none() && claimed == 0 {
             return Ok(());
         }
         let referenced: bool = tx
@@ -242,15 +289,23 @@ impl Store {
                     Err(e) => return Err(e),
                 }
             }
+            if let Some(path) = &marker {
+                if !tokio::fs::metadata(path).await?.is_file() {
+                    return Err(StoreError::Storage);
+                }
+            }
             match objects.delete(key).await {
                 Ok(()) => (),
-                // The orphan scan revisits primary keys after a remount. Legacy
-                // parts have no such scan, so an absent file must stay queued.
-                Err(StoreError::NotFound) => match objects {
-                    Objects::S3(_) => (),
-                    Objects::Local(root) if owned_key(key) && root.is_dir() => (),
-                    Objects::Local(_) => return Err(StoreError::Storage),
-                },
+                Err(StoreError::NotFound) if matches!(objects, Objects::S3(_)) => (),
+                Err(StoreError::NotFound) if before.is_some() => return Ok(()),
+                Err(StoreError::NotFound) => {
+                    let marker = marker.ok_or(StoreError::Storage)?;
+                    if !tokio::fs::metadata(marker).await?.is_file()
+                        || !matches!(objects.head(key).await, Err(StoreError::NotFound))
+                    {
+                        return Err(StoreError::Storage);
+                    }
+                }
                 Err(e) => return Err(e),
             }
         }

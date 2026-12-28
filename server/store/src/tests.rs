@@ -3957,20 +3957,29 @@ async fn collection_reclaims_expired_and_orphaned_objects_but_preserves_shared_b
         .await
         .unwrap();
 
-    // A replacement directory can hide a primary object. Once the original
-    // volume returns the orphan scan must still recover it without the queue.
-    std::fs::create_dir(&offline).unwrap();
-    s.clone()
-        .with_blob_dir(&offline)
+    // A writer can recreate the mount point before storage comes back.
+    // Even after a restart the original queue entry must survive.
+    let restarted = s.clone().with_blob_dir(&offline);
+    restarted
+        .objects()
+        .unwrap()
+        .put(&current, vec![1])
+        .await
+        .unwrap();
+    restarted
         .sweep_objects(&mut Sweep::default())
         .await
         .unwrap();
-    assert!(client
-        .query("SELECT FROM grad_content_cleanup", &[])
+    let pending = client
+        .query_one("SELECT key,queued_at>now() FROM grad_content_cleanup", &[])
         .await
-        .unwrap()
-        .is_empty());
-    assert_eq!(objects.head(&expired).await.unwrap(), 1);
+        .unwrap();
+    assert_eq!(pending.get::<_, String>(0), expired);
+    assert!(pending.get::<_, bool>(1));
+    client
+        .execute("UPDATE grad_content_cleanup SET queued_at=now()", &[])
+        .await
+        .unwrap();
 
     s.sweep_objects(&mut Sweep::default()).await.unwrap();
     for key in [&expired, &staged, &orphan, &unlisted, &wrong_workspace] {
@@ -5999,8 +6008,32 @@ async fn local_cleanup_recovers_after_a_delete_loses_its_commit() {
         .await
         .unwrap();
 
-    // The unlink succeeded, but the queue entry survived the transaction.
-    objects.delete(&key).await.unwrap();
+    // Simulate the original queue entry surviving a successful unlink.
+    s.sweep_objects(&mut Sweep::default()).await.unwrap();
+    assert!(matches!(
+        objects.head(&key).await,
+        Err(StoreError::NotFound)
+    ));
+    c.execute("INSERT INTO grad_content_cleanup(key) VALUES ($1)", &[&key])
+        .await
+        .unwrap();
+
+    let replacement = tempdir().unwrap();
+    let restarted = s.clone().with_blob_dir(replacement.path());
+    restarted
+        .sweep_objects(&mut Sweep::default())
+        .await
+        .unwrap();
+    let pending = c
+        .query_one("SELECT key,queued_at>now() FROM grad_content_cleanup", &[])
+        .await
+        .unwrap();
+    assert_eq!(pending.get::<_, String>(0), key);
+    assert!(pending.get::<_, bool>(1));
+    c.execute("UPDATE grad_content_cleanup SET queued_at=now()", &[])
+        .await
+        .unwrap();
+
     s.sweep_objects(&mut Sweep::default()).await.unwrap();
     assert!(c
         .query("SELECT FROM grad_content_cleanup", &[])
