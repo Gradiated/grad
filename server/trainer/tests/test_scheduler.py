@@ -14,7 +14,7 @@ from fixtures.tiny_models import QWEN_ID, ensure_tiny_models, torch_available
 from helpers import TorchCase
 
 from grad_trainer.session import TokenizerRenderer, decode, encode, serve
-from grad_trainer.worker import ServerError
+from grad_trainer.worker import ServerError, _JobState
 
 CHATS = [
     [
@@ -28,15 +28,8 @@ CHATS = [
 ]
 
 
-class _FakeState:
-    def __init__(self, job_id: str = "trn_test", attempt: int = 1) -> None:
-        self.job_id = job_id
-        self.attempt = attempt
-        self.stop = threading.Event()
-        self.lease_lost = False
-        self.handed_back = False
-        self.final_status = ""
-        self.last_step_at = 0.0
+def _trainer_state() -> _JobState:
+    return _JobState(job_id="trn_sched", attempt=1, kind="trainer")
 
 
 class _FakeTrainerWorker:
@@ -225,7 +218,7 @@ class WorkerSchedulerTests(TorchCase):
             return orig_prepare(self_r, op_type, request)
 
         worker = _FakeTrainerWorker(handle)
-        state = _FakeState()
+        state = _trainer_state()
         with mock.patch.object(TokenizerRenderer, "prepare", spy_prepare):
             out = serve(worker, self._job(), state, self.tmpdir())
 
@@ -305,7 +298,7 @@ class WorkerSchedulerTests(TorchCase):
             raise AssertionError(f"unexpected call {suffix}")
 
         worker = _FakeTrainerWorker(handle)
-        out = serve(worker, self._job(), _FakeState(), self.tmpdir())
+        out = serve(worker, self._job(), _trainer_state(), self.tmpdir())
         self.assertEqual(out["status"], "completed")
         self.assertEqual(train_results[2]["status"], "failed")
         self.assertEqual(train_results[2]["error"]["code"], "result_too_large")
@@ -315,7 +308,7 @@ class WorkerSchedulerTests(TorchCase):
         self.assertEqual(sample_results["smp_ok"]["status"], "done")
 
     def test_ops_next_and_samples_claim_retry_transient_outages_via_until_answered(self) -> None:
-        from grad_trainer.worker import ServerError
+        from grad_trainer.worker import ServerError, _JobState
 
         ensure_tiny_models()
         next_calls = 0
@@ -345,7 +338,7 @@ class WorkerSchedulerTests(TorchCase):
                             raise
 
         worker = _RetryingWorker(handle)
-        out = serve(worker, self._job(), _FakeState(), self.tmpdir())
+        out = serve(worker, self._job(), _trainer_state(), self.tmpdir())
         self.assertEqual(out["status"], "completed")
         self.assertEqual(next_calls, 3)
         self.assertTrue(any(w.startswith("ops/next") for w in until_whats), until_whats)
@@ -411,7 +404,7 @@ class WorkerSchedulerTests(TorchCase):
         with mock.patch.object(HFSampler, "strict", True, create=True), mock.patch.object(
             HFSampler, "max_model_len", 256, create=True
         ), mock.patch.object(Session, "sample_batch", shrink_on_first_group):
-            out = serve(worker, self._job(), _FakeState(), self.tmpdir())
+            out = serve(worker, self._job(), _trainer_state(), self.tmpdir())
         self.assertEqual(out["status"], "completed")
         self.assertEqual(sample_results["smp_good_1"]["status"], "done", sample_results["smp_good_1"])
         self.assertEqual(sample_results["smp_good_2"]["status"], "done", sample_results["smp_good_2"])
@@ -537,7 +530,7 @@ class WorkerSchedulerTests(TorchCase):
         ):
             job = self._job()
             job["trainer"]["mode"] = "sample"
-            serve(_FakeTrainerWorker(handle), job, _FakeState(), self.tmpdir())
+            serve(_FakeTrainerWorker(handle), job, _trainer_state(), self.tmpdir())
         # Drain all scores while PyTorch is resident. The raw request
         # protects the cache for the first chat. The last chat can grow
         # even though a full continuation is still queued.
@@ -579,7 +572,7 @@ class WorkerSchedulerTests(TorchCase):
 
         worker = _FakeTrainerWorker(handle)
         with self.assertRaises(ServerError):
-            serve(worker, self._job(), _FakeState(), self.tmpdir())
+            serve(worker, self._job(), _trainer_state(), self.tmpdir())
         # Must abort quickly after seq 1's POST fails, never draining all 20 ops.
         self.assertLess(len(ops_taken), 10, f"worker kept burning ops after fatal result error: {ops_taken}")
 
@@ -618,7 +611,7 @@ class WorkerSchedulerTests(TorchCase):
             return orig_prepare(self_r, op_type, request)
 
         with mock.patch.object(Session, "__init__", spy_init), mock.patch.object(TokenizerRenderer, "prepare", spy_prepare):
-            out = serve(_FakeTrainerWorker(handle), self._job(), _FakeState(), self.tmpdir())
+            out = serve(_FakeTrainerWorker(handle), self._job(), _trainer_state(), self.tmpdir())
         self.assertEqual(out["status"], "completed")
         self.assertTrue(prefetch_tok_ids and engine_tok_ids)
         self.assertNotEqual(prefetch_tok_ids[0], engine_tok_ids[0])
@@ -664,7 +657,7 @@ class WorkerSchedulerTests(TorchCase):
                 return {"accepted": True}
             raise AssertionError(f"unexpected call {suffix}")
 
-        out = serve(_FakeTrainerWorker(handle), self._job(), _FakeState(), self.tmpdir())
+        out = serve(_FakeTrainerWorker(handle), self._job(), _trainer_state(), self.tmpdir())
         self.assertEqual(out["status"], "completed")
         self.assertEqual(order.count("T"), 5)
         self.assertEqual(order.count("S"), 5)

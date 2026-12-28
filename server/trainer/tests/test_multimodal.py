@@ -906,10 +906,9 @@ class VLLMMultimodalIPCTests(TempDirCase):
     def test_serve_prefetch_renderer_wires_multimodal_processor(self) -> None:
         """Regression test: session.serve() must pass processor to prefetch_renderer so live
         multimodal render/sample ops do not fail on the prefetch thread."""
-        import threading
-
         from grad_trainer.models import ResolvedModel
         from grad_trainer.session import serve
+        from grad_trainer.worker import _JobState
 
         model_dir = _build_tiny_vlm_dir(self.tmpdir(), "qwen3_5")
         img_uri = f"data:image/png;base64,{_make_img_b64(width=28, height=28)}"
@@ -943,13 +942,6 @@ class VLLMMultimodalIPCTests(TempDirCase):
             {"op": None, "close": True, "samples": 0, "snapshots": []},
         ]
         posted_results: list[tuple[str, dict[str, Any]]] = []
-
-        class FakeState:
-            def __init__(self) -> None:
-                self.job_id = "trn_mm_prefetch"
-                self.stop = threading.Event()
-                self.last_step_at = 0.0
-                self.final_status = ""
 
         class FakeWorker:
             def _phase(self, _s: Any, _p: str) -> None:
@@ -997,7 +989,8 @@ class VLLMMultimodalIPCTests(TempDirCase):
             }
         }
         with mock.patch("grad_trainer.engine.resolve_model", return_value=resolved):
-            out = serve(FakeWorker(), job, FakeState(), self.tmpdir() / "job")
+            state = _JobState(job_id="trn_mm_prefetch", attempt=1, kind="trainer")
+            out = serve(FakeWorker(), job, state, self.tmpdir() / "job")
         self.assertEqual(out["status"], "completed")
         op1 = [body for path, body in posted_results if path == "ops/1/result"]
         self.assertEqual(len(op1), 1)
