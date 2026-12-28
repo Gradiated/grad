@@ -340,7 +340,7 @@ async fn committed_uploads_replay_after_expiry_without_reparsing_the_file() {
         ),
         (
             "datasets/imported/imports",
-            json!({"source":{"kind":"upload","upload_id":digest,"format":"jsonl"},"metadata":{"origin":"example"}}),
+            json!({"source":{"kind":"upload","upload_id":digest,"format":"jsonl"},"metadata":{"origin":"example","nested":{"a":1,"b":2}}}),
         ),
     ];
     let api = Api::start(dir.path()).await;
@@ -371,7 +371,11 @@ async fn committed_uploads_replay_after_expiry_without_reparsing_the_file() {
                 .header("idempotency-key", *route)
                 .json(body)
         };
-        let replay = post(body).send().await.unwrap();
+        let mut reordered = body.clone();
+        if body.get("source").is_some() {
+            reordered["metadata"] = json!({"nested":{"b":2,"a":1},"origin":"example"});
+        }
+        let replay = post(&reordered).send().await.unwrap();
         assert_eq!(replay.headers()["idempotent-replayed"], "true");
         assert_eq!(replay.json::<Value>().await.unwrap(), original);
         let mut changed = body.clone();

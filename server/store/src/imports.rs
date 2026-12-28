@@ -87,12 +87,22 @@ fn digest(v: &Value, key: &str) -> Result<String> {
     Ok(s.into())
 }
 
-async fn merge_import_metadata(
+async fn save_import_metadata(
     tx: &crate::db::Transaction<'_>,
     ds: &str,
     payload: &Value,
+    pending: Option<i32>,
 ) -> Result<()> {
-    if let Some(metadata) = payload.get("dataset_metadata") {
+    let Some(metadata) = payload.get("dataset_metadata") else {
+        return Ok(());
+    };
+    if let Some(version) = pending {
+        tx.execute(
+            "UPDATE grad_dataset_versions SET import_metadata=coalesce(import_metadata,'{}') || $3::jsonb
+             WHERE dataset_id=$1 AND version=$2",
+            &[&ds, &version, metadata],
+        ).await?;
+    } else {
         tx.execute(
             "UPDATE grad_datasets SET metadata=metadata || $2::jsonb WHERE id=$1",
             &[&ds, metadata],
@@ -123,21 +133,47 @@ impl Store {
             .ok_or(StoreError::NotFound)
     }
 
-    /// Reserve the same key as a queued import, but commit the rows and job together.
-    pub async fn import_inline(
+    /// The implicit dataset, retry key, and job must commit together.
+    pub async fn import_dataset(
         &self,
         ws: &str,
         mut payload: Value,
         key: Option<&str>,
-        rows: &[Value],
-    ) -> Result<Value> {
+        rows: Option<&[Value]>,
+    ) -> Result<(Value, bool)> {
         let mut client = self.db().await?;
         let tx = client.transaction().await?;
+        let name = text(&payload, "dataset")?;
+        let ds: String = match tx
+            .query_opt(
+                "SELECT id FROM grad_datasets WHERE workspace_id=$1 AND (id=$2 OR name=$2)
+             ORDER BY (id=$2) DESC LIMIT 1",
+                &[&ws, &name],
+            )
+            .await?
+        {
+            Some(row) => row.try_get(0)?,
+            None => tx
+                .query_one(
+                    "INSERT INTO grad_datasets(id,workspace_id,name,created_at,updated_at)
+                 VALUES($1,$2,$3,now(),now()) ON CONFLICT(workspace_id,name)
+                 DO UPDATE SET name=EXCLUDED.name RETURNING id",
+                    &[&new_id("ds"), &ws, &name],
+                )
+                .await?
+                .try_get(0)?,
+        };
+        payload["dataset_id"] = json!(ds);
+        if let Some(metadata) = payload.get_mut("dataset_metadata") {
+            metadata.sort_all_objects();
+        }
         let (id, inserted) = self.insert_import(&tx, ws, &payload, key).await?;
-        let finished = if inserted {
-            let ds = text(&payload, "dataset_id")?;
-            let dataset = self.append_in(&tx, ws, ds, rows, Some(&id)).await?;
-            merge_import_metadata(&tx, ds, &payload).await?;
+        let finished = if let (true, Some(rows)) = (inserted, rows) {
+            let dataset = self.append_in(&tx, ws, &ds, rows, Some(&id)).await?;
+            let pending = (dataset["version"] != dataset["ready_version"])
+                .then(|| integer(&dataset, "version"))
+                .transpose()?;
+            save_import_metadata(&tx, &ds, &payload, pending).await?;
             let scores: std::collections::BTreeSet<_> = rows
                 .iter()
                 .filter_map(|row| row["scores"].as_object())
@@ -149,6 +185,9 @@ impl Store {
             let saved = tx.query(&format!("UPDATE grad_jobs SET status='completed',attempt=1,payload=$2,finished_at=now() WHERE id=$1{}", outcomes::returning()), &[&id,&payload]).await?;
             Some(Finished::read(&saved, Failure::JobError)?)
         } else {
+            if inserted {
+                self.check_admission(&tx, ws, "import").await?;
+            }
             None
         };
         tx.commit().await?;
@@ -158,6 +197,7 @@ impl Store {
         drop(client);
         self.import_record(ws, &id, false)
             .await?
+            .map(|job| (job, !inserted))
             .ok_or(StoreError::NotFound)
     }
 
@@ -169,6 +209,23 @@ impl Store {
         key: Option<&str>,
     ) -> Result<(String, bool)> {
         let fingerprint = hash(payload.to_string());
+        // A second key may resolve to an existing upload. Reserve it before
+        // deduplication so concurrent requests cannot bind it to another job.
+        let dataset_key = key.filter(|_| payload.get("dataset_id").is_some());
+        if let Some(key) = dataset_key {
+            let reserved = tx.execute(
+                "INSERT INTO grad_dataset_import_keys(workspace_id,idempotency_key,request_hash)
+                 VALUES($1,$2,$3) ON CONFLICT DO NOTHING", &[&ws,&key,&fingerprint]).await?;
+            if reserved == 0 {
+                let prior = tx.query_one(
+                    "SELECT job_id,request_hash FROM grad_dataset_import_keys WHERE workspace_id=$1 AND idempotency_key=$2",
+                    &[&ws,&key]).await?;
+                if prior.try_get::<_, &str>(1)? != fingerprint {
+                    return Err(StoreError::IdempotencyReused);
+                }
+                return Ok((prior.try_get(0)?, false));
+            }
+        }
         let row=tx.query_opt(
             "INSERT INTO grad_jobs(id,workspace_id,kind,status,max_attempts,payload,idempotency_key,request_hash,created_at,updated_at)
              VALUES($1,$2,'import','queued',$6,$3,$4,$5,now(),now()) ON CONFLICT DO NOTHING RETURNING id",
@@ -191,6 +248,10 @@ impl Store {
             }
             previous.try_get(0)?
         };
+        if let Some(key) = dataset_key {
+            tx.execute("UPDATE grad_dataset_import_keys SET job_id=$3 WHERE workspace_id=$1 AND idempotency_key=$2",
+                &[&ws,&key,&id]).await?;
+        }
         Ok((id, inserted))
     }
     pub async fn import_record(&self, ws: &str, id: &str, artifact: bool) -> Result<Option<Value>> {
@@ -644,7 +705,8 @@ impl Store {
                     )
                     .await?;
                 }
-                merge_import_metadata(&tx, &ds, &payload).await?;
+                save_import_metadata(&tx, &ds, &payload, (!parts.is_empty()).then_some(version))
+                    .await?;
                 payload["imported_count"] = json!(count);
                 payload["dataset_version"] = json!((!parts.is_empty()).then_some(version));
                 payload["detected_scores"] = json!(scores);

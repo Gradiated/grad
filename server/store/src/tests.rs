@@ -502,10 +502,11 @@ async fn successful_publication_and_workspace_scoping() {
     s.migrate().await.unwrap();
     let dataset = s.create_dataset("a", "test", &json!({})).await.unwrap();
     let payload = json!({"dataset":"test","dataset_id":dataset["id"],"source":{"kind":"upload","sha256":"a"}});
-    let import = s
-        .import_inline("a", payload, None, &[json!({"prompt":"abc"})])
+    let (import, replayed) = s
+        .import_dataset("a", payload, None, Some(&[json!({"prompt":"abc"})]))
         .await
         .unwrap();
+    assert!(!replayed);
     let id = import["id"].as_str().unwrap();
     assert_eq!(
         s.import_record("a", id, false).await.unwrap(),
@@ -1055,7 +1056,7 @@ async fn overlapping_imports(reset: bool) {
     let ds = s.create_dataset("a", "overlap", &json!({})).await.unwrap();
     let mut ids = Vec::new();
     let mut rows = Vec::new();
-    let first = json!({"dataset":"overlap","dataset_id":ds["id"],"connector":"auto","source":{"kind":"upload","sha256":"a".repeat(64)}});
+    let first = json!({"dataset":"overlap","dataset_id":ds["id"],"dataset_metadata":{"first":true},"connector":"auto","source":{"kind":"upload","sha256":"a".repeat(64)}});
     for n in 1..=2 {
         let payload = json!({"dataset":"overlap","dataset_id":ds["id"],"connector":"auto","source":{"kind":"hf","repo":"example/data"}});
         let job = s
@@ -1087,6 +1088,10 @@ async fn overlapping_imports(reset: bool) {
         let failed = s.import_record("a", &ids[0], false).await.unwrap().unwrap();
         assert_eq!(failed["status"], "failed");
         assert!(failed["dataset_version"].is_null());
+        assert_eq!(
+            s.dataset("a", "overlap").await.unwrap().unwrap()["metadata"],
+            json!({})
+        );
         assert_ne!(
             s.queue_import("a", &first, None).await.unwrap()["id"],
             ids[0]
@@ -1112,6 +1117,10 @@ async fn overlapping_imports(reset: bool) {
             .unwrap()
             .is_some());
     }
+    assert_eq!(
+        s.dataset("a", "overlap").await.unwrap().unwrap()["metadata"],
+        json!({"first":true})
+    );
     db.cleanup().await;
 }
 
@@ -1406,6 +1415,10 @@ async fn import_worker_can_only_publish_parts_from_its_own_lease() {
             .unwrap()
             .is_none(),
         "pending"
+    );
+    assert_eq!(
+        s.dataset("a", "remote").await.unwrap().unwrap()["metadata"],
+        json!({"keep":true})
     );
     assert_eq!(fold_as_worker(s, &rows, 1).await["status"], "completed");
     assert_eq!(

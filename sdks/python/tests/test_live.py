@@ -243,12 +243,12 @@ class SelfHostedLiveTests(_LiveCase):
         metadata = {"source_name": "demo"}
         job = dataset.import_file(path, metadata=metadata, idempotency_key="retry-file").wait(timeout=120)
         self.assertEqual(job.status, "completed")
-        dataset = client.datasets.push(dataset.name, path, metadata=metadata, idempotency_key="retry-file", timeout=120)
+        dataset = client.datasets.push(dataset.name, path, metadata=metadata, idempotency_key="second-key", timeout=120)
         self.assertEqual(dataset.metadata, {"keep": True, **metadata})
         with path.open("a") as out:
             out.write(json.dumps(SQL_RECORDS[0]) + "\n")
         with self.assertRaises(grad.ValidationError) as error:
-            dataset.push(path, metadata=metadata, idempotency_key="retry-file", timeout=120)
+            dataset.push(path, metadata=metadata, idempotency_key="second-key", timeout=120)
         self.assertEqual(error.exception.code, "idempotency_key_reused")
         self.assertEqual(dataset.count(), 6)
         self.assertEqual(len(list(client.datasets.records("support-prod", page_size=2))), 6, "records walk every page")

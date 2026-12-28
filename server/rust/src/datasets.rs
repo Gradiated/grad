@@ -399,7 +399,7 @@ pub(super) async fn import(
     Path(name): Path<String>,
     headers: HeaderMap,
     Json(body): Json<Import>,
-) -> Result<(StatusCode, Json<Value>)> {
+) -> Result<(StatusCode, HeaderMap, Json<Value>)> {
     let ws = user.require("datasets:write")?;
     check_slug(&name)?;
     let connector = body.connector.as_deref().unwrap_or("auto");
@@ -472,28 +472,20 @@ pub(super) async fn import(
         }
         _ => return Err(Problem::invalid("Invalid import source.")),
     };
-    let dataset = match state.store.dataset(ws, &name).await? {
-        Some(dataset) => dataset,
-        None => match state.store.create_dataset(ws, &name, &json!({})).await {
-            Ok(dataset) => dataset,
-            Err(StoreError::Conflict) => state
-                .store
-                .dataset(ws, &name)
-                .await?
-                .ok_or_else(|| missing(&name))?,
-            Err(e) => return Err(e.into()),
-        },
-    };
-    let mut payload = json!({"source":source,"upload_key":upload,"dataset":name,"dataset_id":dataset["id"],"connector":connector,
+    let mut payload = json!({"source":source,"upload_key":upload,"dataset":name,"dataset_id":null,"connector":connector,
         "imported_count":0,"dropped_count":0,"detected_scores":[],"drop_reasons":[],"dataset_version":null});
     if !body.metadata.is_empty() {
         payload["dataset_metadata"] = Value::Object(body.metadata);
     }
-    let job = match inline {
-        Some(rows) => state.store.import_inline(ws, payload, key, &rows).await?,
-        None => state.store.queue_import(ws, &payload, key).await?,
-    };
-    Ok((StatusCode::ACCEPTED, Json(job)))
+    let (job, replayed) = state
+        .store
+        .import_dataset(ws, payload, key, inline.as_deref())
+        .await?;
+    Ok((
+        StatusCode::ACCEPTED,
+        crate::common::replay_headers(replayed),
+        Json(job),
+    ))
 }
 
 #[derive(Deserialize)]

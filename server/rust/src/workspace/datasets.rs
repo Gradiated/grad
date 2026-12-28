@@ -369,9 +369,12 @@ async fn import(
     State(s): State<Workspace>,
     Path(name): Path<String>,
     headers: HeaderMap,
-    Json(body): Json<Value>,
+    Json(mut body): Json<Value>,
 ) -> Result<(StatusCode, HeaderMap, Json<Value>)> {
     common::check_slug(&name)?;
+    if let Some(metadata) = body.get_mut("metadata") {
+        metadata.sort_all_objects();
+    }
     let identity = Identity::new(&headers, &format!("import:{name}"), &body)?;
     if let Some(job) = s.db.replay(&identity).await? {
         return Ok((
