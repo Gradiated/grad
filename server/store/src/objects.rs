@@ -141,14 +141,13 @@ fn unexpected(op: &str, e: &StoreError) -> bool {
     !matches!(e, StoreError::NotFound) || op == PUT || op == LIST_OLDER
 }
 
-/// Why an observed call failed. A local file the call reads (`Local`) is not
-/// the store, so only `Store` failures count.
+/// Separate storage failures from errors reading a local input file.
 enum Failure {
     Store(StoreError),
     Local(StoreError),
-    /// A missing bucket answers 404 like a missing key. Callers still see
-    /// NotFound, with nothing about the bucket, but it counts.
-    NoBucket,
+    /// A missing bucket or unconfirmed S3 delete counts as a storage error.
+    /// Callers still see NotFound.
+    UnexpectedNotFound,
     /// The store couldn't be opened (a storage directory), so no request
     /// was made: it counts, without a duration sample.
     Unopened(StoreError),
@@ -170,7 +169,7 @@ impl Failure {
     fn into_error(self) -> StoreError {
         match self {
             Self::Store(e) | Self::Local(e) | Self::Unopened(e) | Self::Reached(e) => e,
-            Self::NoBucket => StoreError::NotFound,
+            Self::UnexpectedNotFound => StoreError::NotFound,
         }
     }
 }
@@ -180,19 +179,44 @@ enum Missing {
     Key,
 }
 
+/// Gateways can append a parenthesized note with arrows and links. Never
+/// discard a second XML error just because it appears in parentheses.
+fn without_gateway_note(body: &str) -> &str {
+    if !body.ends_with(')') {
+        return body;
+    }
+
+    let mut depth = 0;
+    for (i, ch) in body.rmatch_indices(['(', ')']) {
+        depth += if ch == ")" { 1 } else { -1 };
+        if depth == 0 {
+            let (xml, note) = body.split_at(i);
+            return if note
+                .split('<')
+                .skip(1)
+                .all(|s| s.starts_with("https://") || s.starts_with("http://"))
+            {
+                xml
+            } else {
+                body
+            };
+        }
+    }
+    body
+}
+
 /// object_store keeps its HTTP error type private. Parse the 404 body with
-/// DTDs disabled. Some gateways append a parenthesized note after the XML.
+/// DTDs disabled.
 fn s3_missing(message: &str) -> Option<Missing> {
     let (_, body) = message.split_once("404 Not Found: ")?;
-    let body = body.trim();
-    let (xml, note) = if body.ends_with('>') {
-        (body, "")
-    } else {
-        // Find the end of the last tag, since a diagnostic can contain arrows.
-        let tag = body.rfind('<')?;
-        body.split_at(tag + body[tag..].find('>')? + 1)
+    let xml = without_gateway_note(body.trim());
+    let Ok(doc) = roxmltree::Document::parse(xml) else {
+        // Preserve the bucket alarm on malformed responses. A text match
+        // must never confirm that an object is gone.
+        return body
+            .contains("<Code>NoSuchBucket</Code>")
+            .then_some(Missing::Bucket);
     };
-    let doc = roxmltree::Document::parse(xml).ok()?;
     let root = doc.root_element();
     let mut codes = 0;
     let mut missing_key = false;
@@ -221,16 +245,14 @@ fn s3_missing(message: &str) -> Option<Missing> {
 
     // Only one direct Code can confirm deletion. Retry conflicting reports,
     // a second document or incomplete markup following the first.
-    let note = note.trim_start();
-    let complete = note.is_empty() || (note.starts_with('(') && note.ends_with(')'));
-    (complete && root.has_tag_name("Error") && codes == 1 && missing_key).then_some(Missing::Key)
+    (root.has_tag_name("Error") && codes == 1 && missing_key).then_some(Missing::Key)
 }
 
 /// The store's error in an observed call.
 fn failure(e: object_store::Error) -> Failure {
     if let object_store::Error::NotFound { source, .. } = &e {
         if matches!(s3_missing(&source.to_string()), Some(Missing::Bucket)) {
-            return Failure::NoBucket;
+            return Failure::UnexpectedNotFound;
         }
     }
     Failure::Store(err(e))
@@ -302,7 +324,7 @@ async fn observe<T>(
     match &result {
         Ok(_) => (),
         Err(Failure::Store(e)) => timer.failed = unexpected(op, e),
-        Err(Failure::NoBucket) => timer.failed = true,
+        Err(Failure::UnexpectedNotFound) => timer.failed = true,
         Err(Failure::Local(_)) => timer.local = true,
         Err(Failure::Unopened(_)) => {
             timer.local = true;
@@ -357,7 +379,7 @@ impl Stream for Pages {
             .poll_next_unpin(cx)
             .map(|entry| entry.map(|e| e.map_err(failure)));
         let failed = match &poll {
-            Poll::Ready(Some(Err(Failure::NoBucket))) => true,
+            Poll::Ready(Some(Err(Failure::UnexpectedNotFound))) => true,
             Poll::Ready(Some(Err(Failure::Store(e)))) => unexpected(this.op, e),
             _ => false,
         };
@@ -695,8 +717,7 @@ impl Objects {
                 {
                     match s3_missing(&source.to_string()) {
                         Some(Missing::Key) => Ok(()),
-                        Some(Missing::Bucket) => Err(Failure::NoBucket),
-                        None => Err(Failure::Store(StoreError::NotFound)),
+                        Some(Missing::Bucket) | None => Err(Failure::UnexpectedNotFound),
                     }
                 }
                 result => result.map_err(failure),
@@ -1334,6 +1355,9 @@ mod tests {
             "<Error><Code>NoSuchKey</Code><Details><Error><Code>NoSuchBucket</Code></Error></Details></Error>",
             "<Error><Code>NoSuchBucket</Code></Error> (retry info)",
             "<Error><Code>NoSuchBucket</Code></Error> (proxy -> storage)",
+            "<Error><Code>NoSuchBucket</Code></Error> (see <https://docs/x>)",
+            "<!DOCTYPE Error><Error><Code>NoSuchBucket</Code></Error>",
+            "<Error><Code>NoSuchBucket</Code>",
             "<Envelope><Error><Code>NoSuchBucket</Code></Error></Envelope>",
             "<Error><Details><Error><Code>NoSuchBucket</Code></Error></Details></Error>",
             "<Error><Code>NotFound</Code><Details><Error><Code>NoSuchBucket</Code></Error></Details></Error>",
@@ -1341,7 +1365,7 @@ mod tests {
             "<Error><Code><![CDATA[NoSuchBucket]]></Code></Error>",
             "<Error><Code>NoSuch<!-- comment -->Bucket</Code></Error>",
         ] {
-            assert!(matches!(failure(gone(body)), Failure::NoBucket), "{body}");
+            assert!(matches!(failure(gone(body)), Failure::UnexpectedNotFound), "{body}");
         }
         for body in [
             "<Error><Code>NoSuchKey</Code></Error>",
@@ -1354,7 +1378,7 @@ mod tests {
         ] {
             assert!(matches!(failure(gone(body)), Failure::Store(StoreError::NotFound)), "{body}");
         }
-        let missing = observe::<()>("test-no-bucket", async { Err(Failure::NoBucket) });
+        let missing = observe::<()>("test-no-bucket", async { Err(Failure::UnexpectedNotFound) });
         assert!(matches!(missing.await, Err(StoreError::NotFound)));
         assert_eq!(count("test-no-bucket"), (1, 1));
         // A put or a listing gets a 404 only from a missing bucket.
@@ -1617,6 +1641,7 @@ mod tests {
             ("<Error><Code>NoSuchBucket</Code></Error>", false),
             ("<Error><Code>NoSuchKey</Code><Details><Error><Code>NoSuchBucket</Code></Error></Details></Error>", false),
             ("<Error><Code>NoSuchKey</Code></Error> <Error", false),
+            ("<Error><Code>NoSuchKey</Code></Error> (<Error><Code>NoSuchBucket</Code></Error>)", false),
             ("<!DOCTYPE Error><Error><Code>NoSuchKey</Code></Error>", false),
             ("", false),
             ("<html><!-- <Code>NoSuchKey</Code> --></html>", false),
@@ -1632,6 +1657,7 @@ mod tests {
             ("<Error><Code>NoSuchKey</Code></Error>", true),
             ("<Error><Code>NoSuchKey</Code><Message><Code>NoSuchBucket</Code></Message></Error>", true),
             ("<Error><Code>NoSuchKey</Code></Error> (proxy -> storage)", true),
+            ("<Error><Code>NoSuchKey</Code></Error> (see <https://docs/x> (retry))", true),
             ("<Error><Code>NoSuchKey</Code></Error><!-- (proxy -> storage) -->", true),
             ("<Error><Code>\n  NoSuchKey\n</Code></Error>", true),
             ("<Error><Code>\tNoSuch<!-- split -->Key </Code></Error> (retry info)", true),
@@ -1646,8 +1672,14 @@ mod tests {
                 body.len()
             );
             let objects = fake_store(vec![reply.leak()], |_| ()).await;
+            let errors = || crate::metrics::storage_ops().errors.get("delete").copied();
+            let before = errors();
             let result = objects.delete("ws/file").await;
             assert_eq!(result.is_ok(), deleted, "{body}: {result:?}");
+            if !deleted {
+                assert!(matches!(result, Err(StoreError::NotFound)), "{body}");
+                assert!(errors() > before, "{body}");
+            }
         }
     }
 
@@ -1883,7 +1915,7 @@ mod tests {
             Ok(()) => "ok",
             Err(Failure::Store(_)) => "store",
             Err(Failure::Local(_)) => "local",
-            Err(Failure::NoBucket) => "no bucket",
+            Err(Failure::UnexpectedNotFound) => "unexpected not found",
             Err(Failure::Unopened(_)) => "unopened",
             Err(Failure::Reached(_)) => "reached",
         }
