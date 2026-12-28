@@ -643,7 +643,17 @@ impl Objects {
     pub async fn delete(&self, key: &str) -> Result<(), StoreError> {
         let path = Self::path(key)?;
         observe("delete", async {
-            self.open()?.delete(&path).await.map_err(failure)
+            match self.open()?.delete(&path).await {
+                // Some compatible stores report a missing key instead of 204.
+                // A missing bucket or ambiguous 404 must still be retried.
+                Err(object_store::Error::NotFound { source, .. })
+                    if matches!(self, Self::S3(_))
+                        && source.to_string().contains("<Code>NoSuchKey</Code>") =>
+                {
+                    Ok(())
+                }
+                result => result.map_err(failure),
+            }
         })
         .await
     }
@@ -1528,6 +1538,20 @@ mod tests {
         assert_eq!(kind(&failed(5 << 20)), "local");
         assert_eq!(kind(&failed(MULTIPART_AFTER - 1)), "local");
         assert_eq!(kind(&failed(MULTIPART_AFTER)), "reached");
+    }
+
+    #[tokio::test]
+    async fn s3_delete_accepts_only_an_explicit_missing_key() {
+        for code in ["NoSuchBucket", "", "NoSuchKey"] {
+            let body = format!("<Error><Code>{code}</Code></Error>");
+            let reply = format!(
+                "HTTP/1.1 404 Not Found\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let objects = fake_store(vec![reply.leak()], |_| ()).await;
+            let result = objects.delete("ws/file").await;
+            assert_eq!(result.is_ok(), code == "NoSuchKey", "{code}: {result:?}");
+        }
     }
 
     #[tokio::test]
