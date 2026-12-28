@@ -213,14 +213,22 @@ async fn start(
             "Preparing the training environment. The first run may download Python and PyTorch.",
         );
     }
-    let mut cmd = crate::direct::trainer_command(
+    let prepare = crate::direct::trainer_command(
         ctx,
         device.as_deref(),
         grad_runtime::Runtime::Worker,
         false,
         !detach,
-    )
-    .await?;
+    );
+    tokio::pin!(prepare);
+    let mut cmd = loop {
+        match tokio::time::timeout(Duration::from_secs(30), &mut prepare).await {
+            Ok(result) => break result?,
+            Err(_) => ctx
+                .out
+                .note("Still preparing the training environment. Press Ctrl-C to cancel."),
+        }
+    };
     let token = if let Some(token) = existing {
         token
     } else {

@@ -78,6 +78,10 @@ fn installer_hint(stderr: &mut std::fs::File) -> &'static str {
         "Free disk space or move UV_CACHE_DIR and GRAD_WORKER_ENV_DIR to a larger disk."
     } else if text.contains("hash mismatch") || text.contains("hashes do not match") {
         "Package verification failed. Check your package mirror and uv cache."
+    } else if text.contains("401 unauthorized") || text.contains("403 forbidden") {
+        "Access denied. Check your package index or mirror credentials and permissions."
+    } else if text.contains("no matching distribution") || text.contains("no wheels") {
+        "No compatible package found. Check the Python version, platform and package mirror."
     } else if text.contains("certificate") {
         "Check the TLS certificate for your package mirror and your trusted CA settings."
     } else {
@@ -96,6 +100,9 @@ mod tests {
             ("Disk quota exceeded", "Free disk space"),
             ("Hash mismatch for package", "Package verification failed"),
             ("invalid peer certificate", "TLS certificate"),
+            ("HTTP 401 Unauthorized", "credentials"),
+            ("HTTP 403 Forbidden", "permissions"),
+            ("no wheels for this platform", "No compatible package"),
             ("unknown failure", "Check uv"),
         ] {
             let mut file = tempfile::tempfile().unwrap();

@@ -1326,7 +1326,11 @@ class TrainerWorker:
 
         def _handle(signum: int, _frame: Any) -> None:
             if self._shutdown.is_set():
-                _log("second signal received; exiting immediately", "warn", signal=signum)
+                # A terminal hangup and a supervisor shutdown can both deliver
+                # TERM. Only an explicit interrupt should cut short a save.
+                if signum == signal.SIGTERM:
+                    return
+                _log("interrupted during shutdown; exiting immediately", "warn", signal=signum)
                 raise SystemExit(128 + signum)
             _log("shutdown requested; checkpointing the current job if there is time", "warn", signal=signum)
             self.request_shutdown()

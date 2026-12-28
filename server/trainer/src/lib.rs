@@ -99,6 +99,9 @@ fn launcher(program: impl AsRef<std::ffi::OsStr>, runtime: Runtime) -> Command {
         "HF_HUB_OFFLINE",
         "TRANSFORMERS_OFFLINE",
         "GRAD_MODEL_PATHS",
+        "GRAD_MODELS_MIRROR",
+        "GRAD_MODELS_CACHE",
+        "GRAD_MIRROR_CACHE_ONLY",
         "OMP_NUM_THREADS",
     ] {
         if let Some(v) = std::env::var_os(k) {
@@ -143,6 +146,7 @@ fn uv_launcher(program: impl AsRef<std::ffi::OsStr>, runtime: Runtime) -> Comman
             "UV_DEFAULT_INDEX",
             "UV_INDEX_URL",
             "UV_EXTRA_INDEX_URL",
+            "UV_KEYRING_PROVIDER",
             "UV_NO_INDEX",
             "UV_FIND_LINKS",
             "UV_SYSTEM_CERTS",
@@ -154,7 +158,11 @@ fn uv_launcher(program: impl AsRef<std::ffi::OsStr>, runtime: Runtime) -> Comman
         }
         // Only forward credentials for named indexes in this invocation.
         let indexes = std::env::var("UV_INDEX").unwrap_or_default();
-        for index in indexes.split_whitespace() {
+        let default = std::env::var("UV_DEFAULT_INDEX").unwrap_or_default();
+        for index in indexes
+            .split_whitespace()
+            .chain(std::iter::once(default.trim()))
+        {
             let Some((name, _)) = index.split_once('=') else {
                 continue;
             };
@@ -209,6 +217,15 @@ enum Backend {
     Xpu,
 }
 
+fn hidden(mask: Option<&str>) -> bool {
+    mask.is_some_and(|v| matches!(v.trim(), "" | "-1"))
+}
+
+fn rocm_hidden(hip: Option<&str>, rocr: Option<&str>, cuda: Option<&str>) -> bool {
+    // PyTorch uses the CUDA mask on ROCm only in the absence of ROCm masks.
+    hidden(hip) || hidden(rocr) || (hip.is_none() && rocr.is_none() && hidden(cuda))
+}
+
 impl Backend {
     fn parse(selector: &str) -> io::Result<Self> {
         let (kind, index) = selector
@@ -254,13 +271,15 @@ impl Backend {
         let apple = os == "macos" && arch == "aarch64";
         // A runtime can remap ordinals. Only rule out an entire backend here,
         // before uv downloads several GiB. PyTorch verifies actual devices.
-        let hidden = |key| std::env::var(key).is_ok_and(|v| matches!(v.trim(), "" | "-1"));
+        let cuda_mask = std::env::var("CUDA_VISIBLE_DEVICES").ok();
         let present = |file: &str| Path::new(file).try_exists().unwrap_or(true);
-        let cuda = || self.cuda_visible(hidden("CUDA_VISIBLE_DEVICES"), present);
+        let cuda = || self.cuda_visible(hidden(cuda_mask.as_deref()), present);
         let rocm = || {
-            !hidden("HIP_VISIBLE_DEVICES")
-                && !hidden("ROCR_VISIBLE_DEVICES")
-                && (present("/dev/kfd") || (self == Self::Rocm && present("/dev/dxg")))
+            !rocm_hidden(
+                std::env::var("HIP_VISIBLE_DEVICES").ok().as_deref(),
+                std::env::var("ROCR_VISIBLE_DEVICES").ok().as_deref(),
+                cuda_mask.as_deref(),
+            ) && (present("/dev/kfd") || (self == Self::Rocm && present("/dev/dxg")))
         };
         let lock = match self {
             Self::Cuda | Self::Rocm if os != "linux" => {
@@ -282,7 +301,7 @@ impl Backend {
                 return Err("No NVIDIA GPU is visible. Check the driver, container GPU access and CUDA_VISIBLE_DEVICES, or use --device cpu.");
             }
             Self::Rocm if !rocm() => {
-                return Err("No AMD GPU is visible. Check the driver, container GPU access and HIP_VISIBLE_DEVICES or ROCR_VISIBLE_DEVICES, or use --device cpu.");
+                return Err("No AMD GPU is visible. Check the driver, container GPU access and HIP_VISIBLE_DEVICES, ROCR_VISIBLE_DEVICES or CUDA_VISIBLE_DEVICES, or use --device cpu.");
             }
             Self::Cuda => "gpu",
             Self::Rocm => "rocm",
@@ -690,6 +709,18 @@ mod tests {
             assert!(!backend.cuda_visible(true, |_| true));
             assert!(!backend.cuda_visible(false, |_| false));
         }
+    }
+
+    #[test]
+    fn rocm_respects_explicit_masks_before_the_cuda_fallback() {
+        for mask in [Some(""), Some("-1")] {
+            assert!(rocm_hidden(None, None, mask));
+            assert!(rocm_hidden(mask, None, Some("0")));
+            assert!(rocm_hidden(Some("0"), mask, None));
+            assert!(!rocm_hidden(Some("0"), None, mask));
+            assert!(!rocm_hidden(None, Some("0"), mask));
+        }
+        assert!(!rocm_hidden(None, None, None));
     }
 
     #[test]

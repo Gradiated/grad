@@ -1356,22 +1356,31 @@ sys.exit(worker.serve_forever())
             worker.run_once()
         self.assertGreaterEqual(len(srv.calls("heartbeat")), 3)
 
-    def test_sigterm_abandons_running_job(self) -> None:
+    def test_repeated_sigterm_preserves_the_emergency_checkpoint(self) -> None:
         srv = self.server(jobs=[train_job()])
-        worker = self.worker(
-            srv,
-            StubRunner(steps=500, checkpoint_at=None, step_sleep=0.01),
-            poll_interval_s=0.01,
-        )
-        previous = signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGINT)
-        self.addCleanup(signal.signal, signal.SIGTERM, previous[0])
-        self.addCleanup(signal.signal, signal.SIGINT, previous[1])
-        timer = threading.Timer(0.3, os.kill, (os.getpid(), signal.SIGTERM))
-        timer.start()
+        runner = StubRunner(checkpoint_at=None)
+        run = runner.run
+
+        def interrupted(*args, callbacks, **kwargs):
+            def on_phase(phase, step):
+                callbacks.on_phase(phase, step)
+                # The CLI translates a hangup to TERM. A supervisor may
+                # independently send TERM while the worker is saving.
+                if phase in ("training", "checkpointing"):
+                    signal.raise_signal(signal.SIGTERM)
+
+            return run(*args, callbacks=replace(callbacks, on_phase=on_phase), **kwargs)
+
+        runner.run = interrupted
+        worker = self.worker(srv, runner, max_jobs=1)
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            self.addCleanup(signal.signal, sig, signal.getsignal(sig))
         self.assertEqual(worker.serve_forever(), 0)
-        timer.cancel()
-        complete = srv.bodies("complete")[0]
-        self.assertEqual(complete["status"], "abandoned")
+        self.assert_reclaimed(srv, 1)
+        self.assertEqual(srv.bodies("complete")[0]["status"], "abandoned")
+        with self.assertRaises(SystemExit) as forced:
+            signal.raise_signal(signal.SIGINT)
+        self.assertEqual(forced.exception.code, 130)
         self.assertEqual(len(srv.calls("claim")), 1)
 
     def test_rejected_private_worker_never_announces_ready(self) -> None:

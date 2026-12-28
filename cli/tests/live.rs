@@ -1519,6 +1519,8 @@ if request['action'] == 'local_worker':
     assert os.environ["HF_HUB_DISABLE_IMPLICIT_TOKEN"] == "1"
     assert os.environ["HF_HOME"] == "/lab/hf"
     assert os.environ["HF_HUB_CACHE"] == "/lab/models"
+    assert os.environ["GRAD_MODELS_MIRROR"] == "/lab/mirror"
+    assert "AWS_SECRET_ACCESS_KEY" not in os.environ
     assert os.environ["http_proxy"] == "http://proxy.invalid"
     assert not any(key.startswith('UV_') for key in os.environ)
     if pathlib.Path("claim").exists():
@@ -1575,6 +1577,8 @@ print('{}')
                 ("HF_HUB_DISABLE_IMPLICIT_TOKEN", ""),
                 ("HF_HOME", "/lab/hf"),
                 ("HF_HUB_CACHE", "/lab/models"),
+                ("GRAD_MODELS_MIRROR", "/lab/mirror"),
+                ("AWS_SECRET_ACCESS_KEY", "fixture"),
                 ("http_proxy", "http://proxy.invalid"),
                 ("no_proxy", "127.0.0.1,localhost"),
                 ("UV_DEFAULT_INDEX", "https://mirror.invalid/simple"),
@@ -1730,7 +1734,10 @@ assert 'GRAD_WORKER_ID' not in os.environ
 assert os.environ["UV_PYTHON_INSTALL_MIRROR"] == "https://mirror.invalid/python"
 assert os.environ["UV_PYTHON_DOWNLOADS"] == "never"
 assert os.environ["UV_PYTHON_PREFERENCE"] == "only-system"
-assert os.environ["UV_DEFAULT_INDEX"] == "https://mirror.invalid/simple"
+assert os.environ["UV_DEFAULT_INDEX"] == "corp=https://mirror.invalid/simple"
+assert os.environ["UV_INDEX_CORP_USERNAME"] == "fixture"
+assert os.environ["UV_INDEX_CORP_PASSWORD"] == "fixture"
+assert os.environ["UV_KEYRING_PROVIDER"] == "subprocess"
 assert os.environ["UV_INDEX_LAB_GPU_USERNAME"] == "fixture"
 assert os.environ["UV_INDEX_LAB_GPU_PASSWORD"] == "fixture"
 assert "UV_INDEX_OTHER_PASSWORD" not in os.environ
@@ -1780,6 +1787,8 @@ else:
             .env_remove("HF_HUB_DISABLE_IMPLICIT_TOKEN")
             .env("HF_HOME", "/lab/hf")
             .env("HF_HUB_CACHE", "/lab/models")
+            .env("GRAD_MODELS_MIRROR", "/lab/mirror")
+            .env("AWS_SECRET_ACCESS_KEY", "fixture")
             .env("http_proxy", "http://proxy.invalid")
             .env("no_proxy", "127.0.0.1,localhost")
             .env("UV_PYTHON_INSTALL_MIRROR", "https://mirror.invalid/python")
@@ -1791,7 +1800,10 @@ else:
             .env("UV_INDEX_LAB_GPU_USERNAME", "fixture")
             .env("UV_INDEX_LAB_GPU_PASSWORD", "fixture")
             .env("UV_INDEX_OTHER_PASSWORD", "unrelated")
-            .env("UV_DEFAULT_INDEX", "https://mirror.invalid/simple");
+            .env("UV_DEFAULT_INDEX", "corp=https://mirror.invalid/simple")
+            .env("UV_INDEX_CORP_USERNAME", "fixture")
+            .env("UV_INDEX_CORP_PASSWORD", "fixture")
+            .env("UV_KEYRING_PROVIDER", "subprocess");
         // An interrupted venv creation leaves a nonempty directory that uv
         // refuses to overwrite. The next attempt must reach package install.
         fs::write(other.dir.join("partial"), "").unwrap();
