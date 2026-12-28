@@ -1753,6 +1753,7 @@ class TrainerWorker:
     def _discard_pending_checkpoint(self, state: _JobState) -> None:
         pending, state.pending_checkpoint = state.pending_checkpoint, None
         if pending:
+            _log(f"Checkpoint at step {pending.step} was not saved. Discarding the backup.", "warn", step=pending.step)
             try:
                 self.telemetry.observe_checkpoint(None, reason=pending.reason, ok=False)
             except Exception:
@@ -1872,8 +1873,8 @@ class TrainerWorker:
             if state.checkpoint_failures == 1:
                 if retained:
                     message = (
-                        f"Checkpoint upload at step {step} failed ({exc}). The worker will retry after "
-                        "the final model uploads if the backup is still available."
+                        f"Checkpoint at step {step} is unavailable ({exc}). The worker will retry only if "
+                        "the final model uploads and no newer save has replaced this backup."
                     )
                 else:
                     message = f"The checkpoint at step {step} was not saved ({exc})."
@@ -1968,16 +1969,19 @@ class TrainerWorker:
                 raise
             except Exception as exc:
                 reason = reason if registering else decide()[0]
-                if isinstance(exc, ServerError) and exc.status == 409:
+                if isinstance(exc, ServerError) and exc.status == 409 and isinstance(checkpoint_dir, Path):
                     _log(f"checkpoint step {step} ignored: {exc}", "warn", step=step, reason=reason)
                 else:
                     retained = (
                         isinstance(checkpoint_dir, Path) and info is not None
+                        and reason != "emergency" and not self._shutdown.is_set()
                         and isinstance(exc, (ServerError, ServerUnreachable)) and _transient(exc)
                     )
                     if retained:
                         clear_pending()
                         state.pending_checkpoint = _PendingCheckpoint(step, eval_score, info, metadata, reason)
+                    if isinstance(checkpoint_dir, BundleInfo):
+                        _log(f"Checkpoint at step {step} was not saved after retry.", "warn", step=step)
                     checkpoint_failed(step, reason, exc, retained=retained)
             else:
                 # Registered: nothing from here on can count it as a lost save.

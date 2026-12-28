@@ -260,9 +260,15 @@ class TrainingLoop:
         """
         self._phase("checkpointing")
         self._writer_check()
-        # Release a retained upload before writing any new files. If the
-        # previous save is still running, only the writer can safely do it.
+        snapshot_fn = getattr(self.task, "snapshot", None)
+        snapshot = snapshot_fn() if snapshot_fn is not None else None
         prepare = self.callbacks.before_checkpoint_write
+        # A direct export writes on this thread. Wait for the previous upload
+        # to release its files before clearing its backup. In-memory snapshots
+        # can leave cleanup to the writer while training continues.
+        if prepare and snapshot is None:
+            self._writer_queue.join()
+            self._writer_check()
         if prepare and not self._writer_busy():
             prepare()
             prepare = None
@@ -271,8 +277,6 @@ class TrainingLoop:
         shutil.rmtree(directory, ignore_errors=True)
         directory.mkdir(parents=True)
         state_dir = directory / STATE_DIR
-        snapshot_fn = getattr(self.task, "snapshot", None)
-        snapshot = snapshot_fn() if snapshot_fn is not None else None
         if snapshot is None:
             self.task.export(directory)
             state_dir.mkdir()

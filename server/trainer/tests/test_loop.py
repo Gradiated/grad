@@ -127,6 +127,34 @@ class LoopTests(TempDirCase):
         self.assertEqual(default_eval_every(22), 20)
         self.assertEqual(default_eval_every(5), 5)
 
+    def test_direct_write_waits_for_previous_upload_before_clearing_backup(self) -> None:
+        import threading
+
+        workdir = self.tmpdir()
+        backup = workdir / "pending.tar"
+        release = threading.Event()
+        task = FakeTask()
+        training = loop(task, workdir)
+        training.callbacks.before_checkpoint_write = lambda: backup.unlink(missing_ok=True)
+        training._writer_submit(lambda: release.wait(5))
+        backup.touch()
+        join = training._writer_queue.join
+
+        def wait_for_upload():
+            release.set()
+            join()
+
+        def export(directory):
+            self.assertTrue(release.is_set())
+            self.assertFalse(backup.exists())
+
+        try:
+            with mock.patch.object(training._writer_queue, "join", wait_for_upload), mock.patch.object(task, "export", export):
+                training._write_checkpoint()
+        finally:
+            release.set()
+            training._writer_drain()
+
     def test_new_snapshot_has_disk_priority_over_a_queued_backup(self) -> None:
         workdir = self.tmpdir()
         backup = workdir / "pending.tar"

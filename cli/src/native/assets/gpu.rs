@@ -122,6 +122,7 @@ pub(in crate::native) async fn place(
     spec: &Spec,
     required: u64,
     available: u64,
+    adapter: u64,
 ) -> Option<Placement> {
     if !accelerated(spec) || spec.execution != Execution::LlamaCpp {
         return None;
@@ -145,10 +146,6 @@ pub(in crate::native) async fn place(
         .get_envs()
         .find(|(k, _)| *k == "CUDA_VISIBLE_DEVICES")
         .and_then(|(_, v)| v?.to_str());
-    let adapter = match &spec.adapter {
-        Some(path) => path.metadata().ok()?.len(),
-        None => 0,
-    };
     let state = memory::recurrent_state(id).unwrap_or_default();
     let flags = ["--fit", "off", "--n-gpu-layers", "all"];
     // The GGUF estimate is a starting point. A large KV cache may require
@@ -187,23 +184,31 @@ pub(in crate::native) async fn place(
             .arg("--parallel")
             .arg(slots.to_string());
         // The fit report excludes the adapter and host-side snapshots.
-        let report = probe_output(&mut fit).await;
-        let host = report
-            .as_ref()
-            .and_then(|out| {
-                host_projection(
-                    std::str::from_utf8(&out.stdout).ok()?,
-                    expected,
-                    adapter,
-                    &diagnostics,
-                )
-            })
-            .map(|mut host| {
+        let report = probe_output(&mut fit).await.and_then(|out| {
+            fit_report(
+                std::str::from_utf8(&out.stdout).ok()?,
+                expected,
+                adapter,
+                &diagnostics,
+            )
+        });
+        let host = match report {
+            Some(Fit {
+                fits_devices: true,
+                mut host,
+            }) => {
                 host.bytes = host
                     .bytes
                     .saturating_add(state * memory::CHECKPOINTS * u64::from(slots));
-                host
-            });
+                Some(host)
+            }
+            // Only a valid report showing a VRAM shortfall warrants more cards.
+            Some(_) if slots == 1 && count < cards.len() => {
+                count += 1;
+                continue;
+            }
+            _ => None,
+        };
         if slots > 1 && !host.is_some_and(|h| memory::fits(h.bytes, available)) {
             slots = 1;
             continue;
@@ -222,16 +227,12 @@ pub(in crate::native) async fn place(
                 continue;
             }
         }
-        if host.is_none() && report.is_some() && count < cards.len() {
-            count += 1;
-            continue;
-        }
         if let Some(card) = remap {
             cmd.env("CUDA_VISIBLE_DEVICES", card);
         }
         cmd.args(["--device", selected]);
-        if host.is_some() {
-            // Pin only a verified offload. Otherwise require the CPU budget.
+        // Preserve runtime fitting if the host can absorb a VRAM shortfall.
+        if host.is_some() && !memory::fits(required, available) {
             cmd.args(flags);
         }
         return Some(Placement {
@@ -287,13 +288,13 @@ fn shares_ram(device: &str, log: &str) -> bool {
         .is_some_and(|index| !dedicated_vram(log, index))
 }
 
+struct Fit {
+    host: memory::HostProjection,
+    fits_devices: bool,
+}
+
 // --fit-print reports model, context and compute allocations in whole MiB.
-fn host_projection(
-    report: &str,
-    cards: &[(&str, u64)],
-    adapter: u64,
-    diagnostics: &str,
-) -> Option<memory::HostProjection> {
+fn fit_report(report: &str, cards: &[(&str, u64)], adapter: u64, diagnostics: &str) -> Option<Fit> {
     let mut rows = report.lines().filter(|line| !line.trim().is_empty());
     let mut read = |name: &str| {
         let mut fields = rows.next()?.split_whitespace();
@@ -312,12 +313,14 @@ fn host_projection(
             .checked_add(adapter)
     };
     let mut shared = 0u64;
+    let mut fits_devices = true;
     for &(device, free) in cards {
         let (_, total) = read(device)?;
         let allocation = bytes(total)?;
-        if total == 0 || !memory::fits(allocation, free) {
+        if total == 0 {
             return None;
         }
+        fits_devices &= memory::fits(allocation, free);
         if shares_ram(device, diagnostics) {
             shared = shared.checked_add(allocation)?;
         }
@@ -326,12 +329,15 @@ fn host_projection(
     if rows.next().is_some() {
         return None;
     }
-    Some(memory::HostProjection {
-        bytes: bytes(total)?
-            .checked_add(shared)?
-            .checked_add(memory::HOST_OVERHEAD)?,
-        mapped: bytes(model)?,
-        shared,
+    Some(Fit {
+        fits_devices,
+        host: memory::HostProjection {
+            bytes: bytes(total)?
+                .checked_add(shared)?
+                .checked_add(memory::HOST_OVERHEAD)?,
+            mapped: bytes(model)?,
+            shared,
+        },
     })
 }
 
@@ -339,21 +345,29 @@ fn host_projection(
 fn offload_requires_the_selected_devices_and_room_for_host_buffers() {
     let report = "CUDA0 3800 2000 200 \nHost 700 20 80 \n";
     let cards = [("CUDA0", 8 << 30)];
-    let host = host_projection(report, &cards, 0, "").unwrap().bytes;
+    let host = fit_report(report, &cards, 0, "").unwrap().host.bytes;
     assert!(memory::check(host, 1 << 30).is_err());
     assert!(memory::check(host, 2 << 30).is_ok());
-    assert!(host_projection(report, &[("CUDA1", 8 << 30)], 0, "").is_none());
-    assert!(host_projection(report, &[("CUDA0", 6 << 30)], 0, "").is_none());
-    assert!(host_projection(report, &cards, 2 << 30, "").is_none());
-    assert!(host_projection("CUDA0 0 0 0\nHost 1 1 1", &cards, 0, "").is_none());
-    assert!(host_projection("CUDA0 1 2 3\nHost 1 2", &cards, 0, "").is_none());
+    assert!(fit_report(report, &[("CUDA1", 8 << 30)], 0, "").is_none());
+    assert!(
+        !fit_report(report, &[("CUDA0", 6 << 30)], 0, "")
+            .unwrap()
+            .fits_devices
+    );
+    assert!(
+        !fit_report(report, &cards, 2 << 30, "")
+            .unwrap()
+            .fits_devices
+    );
+    assert!(fit_report("CUDA0 0 0 0\nHost 1 1 1", &cards, 0, "").is_none());
+    assert!(fit_report("CUDA0 1 2 3\nHost 1 2", &cards, 0, "").is_none());
 }
 
 #[test]
 fn vulkan_charges_only_shared_or_unverified_devices_to_ram() {
     let report = "Vulkan1 3800 2000 200\nVulkan0 2000 100 50\nHost 700 20 80";
     let cards = [("Vulkan1", 8 << 30), ("Vulkan0", 4 << 30)];
-    let projected = |log: &str| host_projection(report, &cards, 0, log).unwrap().bytes;
+    let projected = |log: &str| fit_report(report, &cards, 0, log).unwrap().host.bytes;
     let discrete = "D ggml_vulkan: 1 = GPU | uma: 0 | rebar: 1";
     let mixed = format!("{discrete}\nD ggml_vulkan: 0 = APU | uma: 1 | rebar: 1");
     assert_eq!(projected(&mixed), (803 + 512 + 2153) << 20);
@@ -371,8 +385,9 @@ fn vulkan_charges_only_shared_or_unverified_devices_to_ram() {
         projected(&mixed)
     );
     assert_eq!(
-        host_projection(report, &cards, 1 << 28, &dedicated)
+        fit_report(report, &cards, 1 << 28, &dedicated)
             .unwrap()
+            .host
             .bytes,
         ((803 + 512) << 20) + (1 << 28)
     );
@@ -451,7 +466,19 @@ fn pinned_linux_runtimes() {
 fn script(bin: &Path, name: &str, body: &str) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let path = bin.join(name);
-    fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+    // A concurrent fork can inherit an open writer and make exec fail with
+    // ETXTBSY. Open the script only in a dedicated child.
+    assert!(std::process::Command::new("/bin/sh")
+        .args([
+            "-c",
+            r#"printf '%s\n' '#!/bin/sh' "$1" > "$2""#,
+            "write-probe",
+            body
+        ])
+        .arg(&path)
+        .status()
+        .unwrap()
+        .success());
     fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
     path
 }
@@ -501,7 +528,7 @@ Vulkan1: GPU (12000 MiB, 10000 MiB free)' "#,
     );
     for (available, expected) in [(12 << 30, "Vulkan0"), (3 << 30, "Vulkan1")] {
         let mut cmd = tokio::process::Command::new(&spec.binary);
-        let plan = place(&mut cmd, &spec, 6 << 30, available).await.unwrap();
+        let plan = place(&mut cmd, &spec, 6 << 30, available, 0).await.unwrap();
         assert_eq!(plan.devices, expected);
         assert!(memory::fits(plan.host.unwrap().bytes, available));
         assert_eq!(cmd.as_std().get_args().nth(1).unwrap(), expected);
@@ -531,15 +558,23 @@ async fn fit_and_launch_share_the_device_and_fall_back_to_one_slot() {
     "#,
     );
     let mut cmd = tokio::process::Command::new(&spec.binary);
-    assert!(place(&mut cmd, &spec, 6 << 30, 1 << 30).await.is_none());
+    assert!(place(&mut cmd, &spec, 6 << 30, 1 << 30, 0).await.is_none());
     cmd.env("CUDA_VISIBLE_DEVICES", "GPU-abc");
-    let plan = place(&mut cmd, &spec, 6 << 30, 30 << 30).await.unwrap();
+    let plan = place(&mut cmd, &spec, 6 << 30, 30 << 30, 0).await.unwrap();
     assert_eq!(plan.slots, 1);
     assert_eq!(plan.devices, "CUDA1");
     assert_eq!(
         plan.host.map(|h| h.bytes),
         Some((203 + 512 + 8 * 144) << 20)
     );
+    // If RAM permits partial offload, the runtime can adapt to VRAM changes.
+    assert_eq!(
+        cmd.as_std().get_args().collect::<Vec<_>>(),
+        ["--device", "CUDA1"]
+    );
+    let mut cmd = tokio::process::Command::new(&spec.binary);
+    cmd.env("CUDA_VISIBLE_DEVICES", "GPU-abc");
+    place(&mut cmd, &spec, 6 << 30, 3 << 30, 0).await.unwrap();
     assert_eq!(
         cmd.as_std().get_args().collect::<Vec<_>>(),
         ["--device", "CUDA1", "--fit", "off", "--n-gpu-layers", "all"]
@@ -567,11 +602,38 @@ CUDA0 2000 16000 100" ;;
     );
     let mut cmd = tokio::process::Command::new(&spec.binary);
     cmd.env("CUDA_VISIBLE_DEVICES", "5,2");
-    let plan = place(&mut cmd, &spec, 6 << 30, 2 << 30).await.unwrap();
+    let plan = place(&mut cmd, &spec, 6 << 30, 2 << 30, 0).await.unwrap();
     assert_eq!(plan.devices, "CUDA1,CUDA0");
     assert!(plan.host.is_some());
     assert_eq!(cmd.as_std().get_envs().next().unwrap().1.unwrap(), "5,2");
     assert_eq!(cmd.as_std().get_args().nth(1).unwrap(), "CUDA1,CUDA0");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn malformed_fit_does_not_claim_more_devices() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = test_spec(
+        dir.path(),
+        "cuda-x64",
+        "echo 'CUDA0: A (8000 MiB, 7000 MiB free)
+CUDA1: B (8000 MiB, 6000 MiB free)'",
+    );
+    for report in [
+        "unknown",
+        "CUDA0 0 0 0\nHost 0 0 0",
+        "CUDA0 9000 0 0\nmissing",
+    ] {
+        script(
+            spec.binary.parent().unwrap(),
+            "llama-fit-params",
+            &format!("echo '{report}'"),
+        );
+        let mut cmd = tokio::process::Command::new(&spec.binary);
+        let plan = place(&mut cmd, &spec, 5 << 30, 8 << 30, 0).await.unwrap();
+        assert_eq!(plan.devices, "CUDA0");
+        assert!(plan.host.is_none());
+    }
 }
 
 #[test]

@@ -378,17 +378,18 @@ impl Manager {
         if m.reusable(&spec, &revision, &worker_env)? {
             return m.attach(state, &id, access, None);
         }
-        // A file can change at the same path after planning. Only the manager
-        // has the revision, so check the replacement before stopping the old one.
-        if !(assets::gpu::accelerated(&spec) && spec.execution == Execution::LlamaCpp) {
-            if let Some(old) = m.workers.get(&id) {
-                let available = m.available(0);
-                if available != 0 {
-                    memory::check(
-                        spec.estimated_bytes(revision.bytes),
-                        available.saturating_add(old.settings().estimated_bytes),
-                    )?;
-                }
+        // A file can change at the same path after planning. Check before
+        // stopping anything, crediting exactly the workers this load replaces.
+        let replaced = m.replacement_ids(&spec);
+        if !replaced.is_empty()
+            && !(assets::gpu::accelerated(&spec) && spec.execution == Execution::LlamaCpp)
+        {
+            let available = m.available(0);
+            if available != 0 {
+                let capacity = replaced.iter().fold(available, |bytes, key| {
+                    bytes.saturating_add(m.workers[key].settings().estimated_bytes)
+                });
+                memory::check(spec.estimated_bytes(revision.bytes), capacity)?;
             }
         }
         // Keep calibration excluded across replacement, including the gap
@@ -398,7 +399,10 @@ impl Manager {
         let pending = Pending::new(&spec, &revision, matches!(access, Access::Serve { .. }));
 
         m.pending = Arc::downgrade(&pending);
-        let previous = m.take_replaced(&spec);
+        let previous: Vec<_> = replaced
+            .iter()
+            .filter_map(|id| m.workers.remove(id))
+            .collect();
         drop(m);
         let replacing = !previous.is_empty();
         for mut old in previous {
@@ -435,15 +439,18 @@ impl Manager {
 
     // Keep at most one warm, unused version of a trained name on a cold load.
     // Public endpoints, active sessions and queued recovery keep their own weights.
-    fn take_replaced(&mut self, spec: &Spec) -> Vec<Worker> {
-        let mut previous: Vec<_> = self.workers.remove(&spec.model).into_iter().collect();
-        if let Some(name) = spec.version.as_deref().and_then(model::version_name) {
-            let idle = self.workers.extract_if(.., |_, w| {
-                w.spec.version.as_deref().and_then(model::version_name) == Some(name) && w.idle()
-            });
-            previous.extend(idle.map(|(_, w)| w));
-        }
-        previous
+    fn replacement_ids(&self, spec: &Spec) -> Vec<String> {
+        let name = spec.version.as_deref().and_then(model::version_name);
+        self.workers
+            .iter()
+            .filter(|(id, w)| {
+                **id == spec.model
+                    || (name.is_some()
+                        && w.spec.version.as_deref().and_then(model::version_name) == name
+                        && w.idle())
+            })
+            .map(|(id, _)| id.clone())
+            .collect()
     }
 
     fn reusable(

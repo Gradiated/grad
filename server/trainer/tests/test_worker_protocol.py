@@ -1219,7 +1219,9 @@ sys.exit(worker.serve_forever())
     def test_replay_ticket_conflict_still_reports_final_usage(self) -> None:
         for status in (404, 409):
             srv = self.server(jobs=[train_job()], fail_next={"uploads": [503] * 3 + [None, status]})
-            self.worker(srv).run_once()
+            labels = _CheckpointLabels()
+            self.worker(srv, telemetry=labels).run_once()
+            self.assertEqual((labels.reasons, labels.failed), ([], ["periodic"]))
             self.assertEqual(srv.bodies("uploads")[-1]["kind"], "checkpoint")
             self.assertGreater(srv.bodies("complete")[0]["tokens_processed"], 0)
 

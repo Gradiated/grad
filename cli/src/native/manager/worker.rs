@@ -287,7 +287,9 @@ impl Worker {
         let path = directory.path().join("model.sock");
         let (mut cmd, client) = launch::worker(&spec, &path, &worker_env)?;
         let required = spec.estimated_bytes(revision.bytes);
-        let gpu = assets::gpu::place(&mut cmd, &spec, required, available).await;
+        // The GGUF revision already captured the adapter after the base file.
+        let adapter = revision.files.get(1).map_or(0, |file| file.bytes);
+        let gpu = assets::gpu::place(&mut cmd, &spec, required, available, adapter).await;
         let slots = gpu.as_ref().map_or(1, |p| p.slots);
         let projection = gpu.as_ref().and_then(|p| p.host);
         memory::check(projection.map_or(required, |host| host.bytes), available)?;

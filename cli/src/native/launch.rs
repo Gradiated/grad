@@ -112,7 +112,8 @@ pub(super) fn worker(
             HARDWARE.logical_cpus,
             // The runtime projection excludes host-side snapshots. Avoid an
             // unbounded reservation for an unknown recurrent architecture.
-            if assets::gpu::accelerated(spec)
+            if spec.execution == Execution::LlamaCpp
+                && assets::gpu::accelerated(spec)
                 && memory::recurrent_state(spec.base.as_ref().unwrap_or(&spec.model)).is_none()
             {
                 0
