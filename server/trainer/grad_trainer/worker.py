@@ -1709,8 +1709,9 @@ class TrainerWorker:
             state.begin_setup()
             state.setup = setup
             # A private GPU is reserved only between claim and hand-back.
-            # Overlap cold compilation with the first weight download.
-            if self._compute_fd is not None and self.prewarm_device and _triton_entries() == 0:
+            # Prewarm.start checks the GPU's completion marker. A partially
+            # populated cache may belong to a previous interrupted download.
+            if self._compute_fd is not None:
                 self._start_prewarm()
             return self._setup_and_train(job, state, job_dir)
 

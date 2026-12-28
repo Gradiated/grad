@@ -183,6 +183,13 @@ class LoraTests(TorchCase):
             )
             model.enable_input_require_grads.assert_called_once()
 
+            del model.activation_checkpointing_enable
+            with mock.patch.object(tc, "nvidia", return_value=cuda):
+                tc._enable_gradient_checkpointing(model, projector=projector)
+            model.gradient_checkpointing_enable.assert_called_once_with(
+                gradient_checkpointing_kwargs={"use_reentrant": expected}
+            )
+
     def test_qwen_checkpoint_replay_matches_frozen_base_gradients(self) -> None:
         import torch
 

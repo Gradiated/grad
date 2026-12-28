@@ -1228,7 +1228,7 @@ sys.exit(worker.serve_forever())
         self.assertEqual([u["kind"] for u in uploads], ["checkpoint", "artifact", "checkpoint"])
         self.assertEqual(uploads[0]["sha256"], uploads[2]["sha256"])
 
-    def test_private_worker_warms_only_a_reserved_cold_gpu(self) -> None:
+    def test_private_worker_resumes_partial_prewarm_only_while_reserved(self) -> None:
         srv = self.server(jobs=[train_job(), train_job()])
         worker = self.worker(srv, gpu={"name": "L40S"}, prewarm_kernels=True)
         worker.prewarm_device = "cuda:0"
@@ -1237,17 +1237,18 @@ sys.exit(worker.serve_forever())
         warm.alive.return_value = False
         with (
             mock.patch.dict(os.environ, GRAD_COMPUTE_LOCK=str(Path(self.tmp.name) / "gpu.lock")),
-            mock.patch.object(worker_module, "_triton_entries", return_value=0) as entries,
-            mock.patch.object(worker_module.prewarm.Prewarm, "start", return_value=warm) as start,
+            mock.patch.object(worker_module, "_triton_entries", return_value=10),
+            mock.patch.object(worker_module.prewarm.Prewarm, "start", side_effect=[warm, None]) as start,
         ):
-            self.assertEqual(worker._poll()["status"], "completed")
+            for _ in range(2):
+                self.assertEqual(worker._poll()["status"], "completed")
+                self.assertFalse(worker._prewarm_resume)
+                self.assertIsNone(worker._compute_fd)
             warm.stop.assert_called_once()
-            self.assertFalse(worker._prewarm_resume)
-            entries.return_value = 10
-            self.assertEqual(worker._poll()["status"], "completed")
-            start.assert_called_once_with("L40S", device="cuda:0", compute_fd=mock.ANY)
-            self.assertIsInstance(start.call_args.kwargs["compute_fd"], int)
-            self.assertIsNone(worker._compute_fd)
+            self.assertEqual(start.call_count, 2)
+            for call in start.call_args_list:
+                self.assertEqual(call, mock.call("L40S", device="cuda:0", compute_fd=mock.ANY))
+                self.assertIsInstance(call.kwargs["compute_fd"], int)
 
     def test_a_saved_checkpoint_whose_report_fails_is_not_counted_lost(self) -> None:
         # Steps 1 and 3 fail to upload; step 2 registers, then reporting it raises. Step 2

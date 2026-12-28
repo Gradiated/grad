@@ -378,8 +378,8 @@ def _enable_gradient_checkpointing(model: Any, *, projector: bool) -> None:
     )
     if hasattr(model, "activation_checkpointing_enable"):
         model.activation_checkpointing_enable(activation_checkpointing_kwargs={"use_reentrant": reentrant})
-    else:  # pragma: no cover - transformers before the rename
-        model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+    else:  # transformers before the rename
+        model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": reentrant})
     model.enable_input_require_grads()
     # from_pretrained returns the model in eval mode, and transformers only checkpoints layers
     # while `module.training` is True; without this, checkpointing is silently a no-op.
