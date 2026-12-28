@@ -842,15 +842,20 @@ async fn reclaimed_imports_keep_their_failure_budget_and_fence_old_claims() {
     let Some(db) = Database::new().await else {
         return;
     };
-    let s = db.store.clone().with_job_policy(JobPolicy {
-        max_attempts: 1,
-        max_preemptions: 2,
-        ..JobPolicy::default()
-    });
+    let s = &db.store;
     s.migrate().await.unwrap();
     let payload =
         device::result_payload("run_test", "flowers", "tiny", &"f".repeat(64), "staged", 10);
-    for reason in ["worker_error", "compute_reclaimed"] {
+    for (reason, unstarted) in [
+        ("worker_error", false),
+        ("compute_reclaimed", false),
+        ("compute_reclaimed", true),
+    ] {
+        let s = s.clone().with_job_policy(JobPolicy {
+            max_attempts: 1,
+            max_preemptions: if unstarted { 1 } else { 2 },
+            ..JobPolicy::default()
+        });
         let import = s.queue_import("a", &payload, None).await.unwrap();
         let id = import["id"].as_str().unwrap();
         let mut req = json!({"worker_key":"key","worker_id":"importer","lease_seconds":120});
@@ -858,6 +863,7 @@ async fn reclaimed_imports_keep_their_failure_budget_and_fence_old_claims() {
         req["attempt"] = json!(1);
         req["status"] = json!("abandoned");
         req["reason"] = json!("compute_reclaimed");
+        req["unstarted"] = json!(unstarted);
         assert_eq!(
             s.import_complete(id, &req).await.unwrap()["status"],
             "queued"
@@ -870,13 +876,13 @@ async fn reclaimed_imports_keep_their_failure_budget_and_fence_old_claims() {
             Err(StoreError::Conflict)
         ));
         req["attempt"] = json!(2);
+        req["unstarted"] = json!(false);
         req["reason"] = json!(reason);
         assert_eq!(
             s.import_complete(id, &req).await.unwrap()["status"],
             "failed"
         );
     }
-    drop(s);
     db.cleanup().await;
 }
 

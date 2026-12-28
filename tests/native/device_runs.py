@@ -436,6 +436,15 @@ def exercise(home, args):
                 cli(*verify, "bad", expect_error="64-digit")
                 cli(*verify, "0" * 64, expect_error="does not match the saved run")
                 assert parked.read_bytes() == pending and not journal.exists()
+                # A current receipt can also predate the first metric report.
+                # A valid-looking but unrelated digest must not be adopted.
+                parked.rename(journal)
+                fingerprint.write_text("0" * 64)
+                cli("runs", "sync", run_id, expect_error="--dataset-sha256")
+                cli(*verify, expected, expect_error="does not match the saved run")
+                assert journal.read_bytes() == pending
+                fingerprint.write_text(expected)
+                journal.rename(parked)
                 # A partial restore can return the adapter and records before
                 # the step log. Never close the workspace run without its metrics.
                 metrics = original / "metrics.jsonl"
@@ -465,6 +474,12 @@ def exercise(home, args):
                     path.rename(parked.parent / path.name)
                 saved["report"]["dataset_sha256"] = (original / "records.sha256").read_text()
                 journal.write_text(json.dumps(saved))
+                # With a saved dataset digest but no saved completion, the
+                # current receipt must independently check the final step.
+                metrics.write_bytes(rows[0])
+                cli("runs", "sync", run_id, expect_error="metrics.jsonl")
+                assert json.loads(journal.read_text())["final_step"] == json.loads(rows[-1])["step"]
+                metrics.write_bytes(b"".join(rows))
             assert cli("runs", "sync")["delivered"] == 1
             assert not parked.exists()
             assert cli("runs", "sync")["delivered"] == 0

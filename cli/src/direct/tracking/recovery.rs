@@ -95,18 +95,24 @@ pub(super) async fn resume(
             "The supplied dataset SHA-256 does not match the saved run. Check the original backup and restore the matching run directory.",
         ));
     }
-    if parked && job.report.status == Status::Completed {
+    let needs_step = job.report.status == Status::Completed
+        && job.final_step.is_none()
+        && (recovering || (job.bundle_sha.is_some() && job.validation.is_none()));
+    if needs_step {
         // Only explicit recovery may scan an archive. A plan's estimated
         // steps can differ from the actual step at early stopping.
         if !transfers {
             return Ok(None);
         }
-        job.final_step = Some(
-            bundle_step(&job.directory.join("artifact.grad.tar.gz"))
-                .map_err(|_| job.unavailable())?,
-        );
+        let bundle = job.directory.join("artifact.grad.tar.gz");
+        if let Some(sha) = &job.bundle_sha {
+            if !bundle.symlink_metadata()?.is_file() || grad_sdk::sha256_file(&bundle)? != *sha {
+                return Err(job.unavailable());
+            }
+        }
+        job.final_step = Some(bundle_step(&bundle).map_err(|_| job.unavailable())?);
     }
-    if recovering {
+    if recovering || needs_step {
         job.save(dir)?;
     }
     // A previous sync may have stopped between saving and removing the
@@ -164,7 +170,16 @@ fn metrics_complete(directory: &Path, expected: u64) -> io::Result<bool> {
     let mut line = String::new();
     while reader.read_line(&mut line)? != 0 {
         if reader.fill_buf()?.is_empty() {
-            let row: Value = serde_json::from_str(&line)?;
+            // Python may emit non-finite floats. Only read the step here.
+            // read_metrics still skips the original unreportable row.
+            let row: Value = serde_json::from_str(&line).or_else(|_| {
+                serde_json::from_str(
+                    &line
+                        .replace("-Infinity", "null")
+                        .replace("Infinity", "null")
+                        .replace("NaN", "null"),
+                )
+            })?;
             return Ok(line.ends_with('\n') && row["step"].as_u64() == Some(expected));
         }
         line.clear();
@@ -222,7 +237,7 @@ fn recover(
     // The trainer may have published a checkpoint or bundle between the
     // outbox scan and this lock. Automatic replay never hashes archives.
     let receipt = dir.join("bundle.sha256");
-    let has_receipt = receipt.try_exists()?;
+    let has_receipt = job.bundle_sha.is_some() || receipt.try_exists()?;
     if missing_snapshot && !transfers && (has_receipt || !checkpoints::is_empty(dir)) {
         return Ok(false);
     }
@@ -252,11 +267,6 @@ fn recover(
                     .push_str(". The dataset fingerprint (records.sha256) is missing.");
                 return Err(error);
             }
-            if !bundle.symlink_metadata()?.is_file()
-                || grad_sdk::sha256_file(&bundle)? != fs::read_to_string(&receipt)?
-            {
-                return Err(job.unavailable());
-            }
         } else if !records.try_exists()? && (parked || checkpoints::is_empty(dir)) {
             return skip(format!(
                 "Skipped {}. Restore {} and retry grad runs sync. If the run never started, move {} to a private backup outside device-reports to stop retries.",
@@ -265,7 +275,7 @@ fn recover(
         }
         let expects_model =
             job.owner.models && job.report.config.adapter.merge_on_export != Some(true);
-        if parked && !has_receipt && expects_model && bundle.try_exists()? {
+        if !has_receipt && expects_model && bundle.try_exists()? {
             return skip(format!(
                 "Skipped {}. Restore its missing model digest (bundle.sha256) in {} and retry grad runs sync.",
                 job.report.run_id, dir.display()
@@ -274,7 +284,7 @@ fn recover(
         if let Some(digest) = checkpoints::snapshot(dir)? {
             job.report.dataset_sha256 = digest;
             job.verify_snapshot()?;
-        } else if parked {
+        } else if parked || has_receipt {
             // The adapter proves model identity only. A trusted external
             // fingerprint can fill a missing digest, never replace one.
             if has_receipt && matches!(replay, Replay::Run(_, Some(_))) {
@@ -294,6 +304,13 @@ fn recover(
             }
         }
     }
+    if has_receipt
+        && job.owner.models
+        && job.bundle_sha.is_none()
+        && matches!(job.report.status, Status::Running | Status::Completed)
+    {
+        job.bundle_sha = Some(fs::read_to_string(&receipt)?);
+    }
     if job.report.status != Status::Running {
         return Ok(true);
     }
@@ -308,9 +325,6 @@ fn recover(
     };
     job.verify_snapshot()?;
     job.report.status = if complete {
-        if job.owner.models && has_receipt {
-            job.bundle_sha = Some(fs::read_to_string(&receipt)?);
-        }
         Status::Completed
     } else {
         Status::Failed
@@ -331,6 +345,15 @@ fn restored_log_must_reach_the_actual_final_step() {
     fs::write(&path, "{\"step\":8}\n{\"step\":9}\n").unwrap();
     assert!(metrics_complete(dir, 9).unwrap());
     assert!(!metrics_complete(dir, 10).unwrap());
+    for value in ["NaN", "Infinity", "-Infinity"] {
+        fs::write(&path, format!("{{\"loss\":{value},\"step\":10}}\n")).unwrap();
+        assert!(metrics_complete(dir, 10).unwrap());
+        assert!(!metrics_complete(dir, 11).unwrap());
+        assert!(read_metrics(&path, 0, &Status::Completed)
+            .unwrap()
+            .0
+            .is_empty());
+    }
 }
 
 #[test]
@@ -361,7 +384,7 @@ fn automatic_recovery_skips_a_checkpoint_published_after_the_first_scan() {
 }
 
 #[test]
-fn partial_restore_requires_the_saved_adapter_and_a_verified_parked_snapshot() {
+fn partial_restore_requires_the_saved_adapter_and_an_independent_snapshot() {
     let run = tempfile::tempdir().unwrap();
     let outbox = tempfile::tempdir().unwrap();
     let dir = outbox.path();
@@ -387,15 +410,21 @@ fn partial_restore_requires_the_saved_adapter_and_a_verified_parked_snapshot() {
         }
         fs::write(&adapter, b"adapter").unwrap();
         if snapshot.is_empty() {
-            // A parked receipt outlived its original volume. The matching
-            // adapter cannot authenticate a different dataset's fingerprint.
+            // Neither receipt name makes a restored fingerprint trustworthy.
             fs::write(run.path().join("records.sha256"), "2".repeat(64)).unwrap();
-            assert!(!recover(&ctx, &mut job, dir, true, Replay::All).unwrap());
+            for parked in [false, true] {
+                assert!(!recover(&ctx, &mut job, dir, parked, Replay::All).unwrap());
+            }
             assert!(job.report.dataset_sha256.is_empty());
             assert_eq!(job.report.status, Status::Running);
             fs::write(run.path().join("records.sha256"), &records).unwrap();
         }
-        assert!(recover(&ctx, &mut job, dir, false, Replay::All).unwrap());
+        let replay = if snapshot.is_empty() {
+            Replay::Run("test", Some(&records))
+        } else {
+            Replay::All
+        };
+        assert!(recover(&ctx, &mut job, dir, false, replay).unwrap());
         assert_eq!(job.report.status, Status::Completed);
         assert_eq!(job.bundle_sha.as_ref(), Some(&digest));
         fs::remove_file(&adapter).unwrap();

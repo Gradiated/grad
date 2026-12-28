@@ -860,7 +860,7 @@ class TrainerWorker:
         payload: dict[str, Any] = {"status": "abandoned", "reason": reason, "tokens_processed": state.max_tokens}
         if reason == "compute_reclaimed":
             _log(f"job {state.job_id}: handing back reclaimed compute during {state.phase or 'setup'}")
-            if state.kind == "train" and state.unstarted:
+            if state.kind in ("train", "import") and state.unstarted:
                 payload["unstarted"] = True
         if error:
             payload["error"] = logs.redact_secrets(error)[:4000]

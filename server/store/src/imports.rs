@@ -438,6 +438,7 @@ impl Store {
         let mut status = text(req, "status")?;
         let mut error = req["error"].as_str();
         let reclaimed = status == "abandoned" && req["reason"] == "compute_reclaimed";
+        let preempted = reclaimed && req["unstarted"] != true;
         match status {
             "completed" if artifact => {
                 let sha = digest(req, "upload_id")?;
@@ -587,7 +588,9 @@ impl Store {
                 }
             }
             "abandoned" if reclaimed => {
-                if job.try_get::<_, i32>("preemptions")? + 1 >= self.policy.max_preemptions {
+                if preempted
+                    && job.try_get::<_, i32>("preemptions")? + 1 >= self.policy.max_preemptions
+                {
                     status = "failed";
                     error = Some("Import stopped after repeated compute interruptions.");
                 } else {
@@ -611,9 +614,9 @@ impl Store {
         // Attempt numbers fence stale workers and their staged uploads.
         // Extend the retry ceiling instead of reusing a reclaimed attempt.
         let finished = tx.query(&format!("UPDATE grad_jobs SET status=$2,payload=$3,last_error=$4,worker_id=NULL,worker_key=NULL,lease_expires_at=NULL,
-             preemptions=preemptions+$5::bool::int,max_attempts=max_attempts+($5 AND $2='queued')::int,
+             preemptions=preemptions+$5::bool::int,max_attempts=max_attempts+($6::bool AND $2='queued')::int,
              updated_at=now(),finished_at=CASE WHEN $2='queued' THEN NULL ELSE now() END WHERE id=$1{}", outcomes::returning()),
-             &[&id,&status,&payload,&error,&reclaimed]).await?;
+             &[&id,&status,&payload,&error,&preempted,&reclaimed]).await?;
         let cause = if reclaimed {
             Failure::PreemptionsExhausted
         } else if req["status"] == "abandoned" {
