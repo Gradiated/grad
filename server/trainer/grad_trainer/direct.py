@@ -119,7 +119,10 @@ def _train(args: dict, device: Device, stdout, locks: contextlib.ExitStack) -> d
         elif len(run_id) != 28 or not run_id.startswith("run_") or any(c not in "0123456789abcdef" for c in run_id[4:]):
             raise ValueError("Invalid local execution ID")
         directory = Path(".grad/runs") / run_id
-        local = LocalRun.create(directory, resolved, Path(args["records_path"]), args.get("resume"))
+        local = LocalRun.create(
+            directory, resolved, Path(args["records_path"]), args.get("resume"),
+            snapshot_receipt=Path(args["snapshot_receipt"]) if args.get("snapshot_receipt") else None,
+        )
         if args.get("checkpoint_outbox"):
             local.backup = Path(args["checkpoint_outbox"])
         locks.enter_context(run_lock(directory))

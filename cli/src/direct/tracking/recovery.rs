@@ -79,12 +79,8 @@ pub(super) async fn resume(
     };
     let parked = source == &old;
     let missing_snapshot = job.report.dataset_sha256.is_empty();
-    // Decide from the local outbox alone. Automatic replay must not touch
-    // a disconnected training volume for a run that needs explicit sync.
-    if !transfers
-        && missing_snapshot
-        && (parked || dir.join("bundle.sha256").try_exists()? || !checkpoints::is_empty(dir))
-    {
+    // Never touch a disconnected training volume for an unbound receipt.
+    if !transfers && missing_snapshot && !dir.join("records.sha256").try_exists()? {
         return Ok(None);
     }
     let recovering = job.report.status == Status::Running || parked || missing_snapshot;
@@ -267,13 +263,14 @@ fn recover(
         }
     }
     let missing_snapshot = job.report.dataset_sha256.is_empty();
-    // The trainer may have published a checkpoint or bundle between the
-    // outbox scan and this lock. Automatic replay never hashes archives.
-    let receipt = dir.join("bundle.sha256");
-    let has_receipt = job.bundle_sha.is_some() || receipt.try_exists()?;
-    if missing_snapshot && !transfers && (has_receipt || !checkpoints::is_empty(dir)) {
+    // Only the outbox or a trusted backup can identify a restored dataset.
+    // Read the trainer's receipt under its lock, before consulting archives.
+    let fingerprint = dir.join("records.sha256");
+    if missing_snapshot && !transfers && !fingerprint.try_exists()? {
         return Ok(false);
     }
+    let receipt = dir.join("bundle.sha256");
+    let has_receipt = job.bundle_sha.is_some() || receipt.try_exists()?;
     let bundle = job.directory.join("artifact.grad.tar.gz");
     // The trainer writes the digest before the CLI saves completion. A
     // partial restore can bring the dataset back before the adapter.
@@ -290,7 +287,7 @@ fn recover(
         }
         return Ok(false);
     }
-    if missing_snapshot && transfers {
+    if missing_snapshot {
         let records = job.directory.join("records.sha256");
         if has_receipt {
             if !records.try_exists()? {
@@ -314,28 +311,23 @@ fn recover(
                 job.report.run_id, dir.display()
             ));
         }
-        if let Some(digest) = checkpoints::snapshot(dir)? {
-            job.report.dataset_sha256 = digest;
-            job.verify_snapshot()?;
-        } else if parked || has_receipt {
-            // The adapter proves model identity only. A trusted external
-            // fingerprint can fill a missing digest, never replace one.
-            if has_receipt && matches!(replay, Replay::Run(_, Some(_))) {
-                // Compare with the caller's fingerprint before saving the
-                // recovered receipt, just as for a checkpoint-backed run.
-                job.verify_snapshot()?;
-            } else {
-                let mut hint = format!(
-                    "Skipped {}. Restore its original recovery checkpoint in {}.",
-                    job.report.run_id,
-                    dir.display()
-                );
-                if has_receipt {
-                    hint.push_str(&format!(" If no checkpoint exists, use grad runs sync {} --dataset-sha256 <SHA256> with the original records.sha256 from an independent backup.", job.report.run_id));
-                }
-                return skip(hint);
+        let digest = match fs::read_to_string(fingerprint) {
+            Ok(hash) if !hash.is_empty() => Some(hash),
+            Err(e) if e.kind() == io::ErrorKind::NotFound && transfers => {
+                checkpoints::snapshot(dir)?
             }
+            _ => return Err(job.unavailable()),
+        };
+        if let Some(digest) = digest {
+            job.report.dataset_sha256 = digest;
+        } else if !matches!(replay, Replay::Run(_, Some(_))) {
+            return skip(format!(
+                "Skipped {}. Restore its original recovery checkpoint in {}. If no checkpoint exists, use grad runs sync {} --dataset-sha256 <SHA256> with the original records.sha256 from an independent backup.",
+                job.report.run_id, dir.display(), job.report.run_id
+            ));
         }
+        // resume checks any caller-supplied digest before saving or reporting.
+        job.verify_snapshot()?;
     }
     if has_receipt
         && job.owner.models

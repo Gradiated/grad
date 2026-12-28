@@ -1280,6 +1280,34 @@ sys.exit(worker.serve_forever())
                 self.assertEqual(validate.call_count, int(started))
                 self.assertEqual(complete.get("unstarted", False), not started)
 
+    def test_shutdown_while_reading_setup_clock_preserves_import(self) -> None:
+        job = {"id": "imp_1", "attempt": 1, "kind": "import", "artifact_import": {"name": "flowers"}}
+        srv = self.server(jobs=[job])
+        worker = self.worker(srv)
+        handler = worker._run_artifact_import
+
+        def enter(*args):
+            # Interrupt the setup timestamp read on the dispatch thread, as
+            # Python's SIGTERM handler does. Other threads use the real clock.
+            with mock.patch.object(worker_module, "time", wraps=time) as clock:
+                def interrupt():
+                    if threading.current_thread() is threading.main_thread():
+                        clock.monotonic.side_effect = time.monotonic
+                        worker.request_shutdown()
+                    return time.monotonic()
+
+                clock.monotonic.side_effect = interrupt
+                return handler(*args)
+
+        with (
+            mock.patch.object(worker, "_run_artifact_import", side_effect=enter),
+            mock.patch.object(worker_module.artifact_import, "run") as validate,
+        ):
+            worker.run_once()
+        complete, = srv.bodies("complete")
+        self.assertIs(complete.get("unstarted"), True)
+        validate.assert_not_called()
+
     def test_shutdown_during_trainer_claim_returns_before_load(self) -> None:
         srv = self.server(jobs=[{"id": "session", "attempt": 1, "kind": "trainer"}])
         worker = self.worker(srv)

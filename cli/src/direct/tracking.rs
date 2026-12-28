@@ -188,6 +188,7 @@ impl Delivery {
     fn unstarted(&self, dir: &Path) -> io::Result<bool> {
         Ok(self.report.dataset_sha256.is_empty()
             && !self.directory.join("records.sha256").try_exists()?
+            && !dir.join("records.sha256").try_exists()?
             && !dir.join("bundle.sha256").try_exists()?
             && checkpoints::is_empty(dir))
     }
@@ -331,7 +332,7 @@ impl Delivery {
                     )
                     .await?;
                     fs::remove_file(dir.join("state.json"))?;
-                    for marker in ["bundle.sha256", "rejected"] {
+                    for marker in ["records.sha256", "bundle.sha256", "rejected"] {
                         let _ = fs::remove_file(dir.join(marker));
                     }
                     let _ = fs::remove_file(dir.join("delivery.lock"));
@@ -433,6 +434,7 @@ pub(super) async fn execute(
     if job.owner.checkpoints {
         args["checkpoint_outbox"] = json!(dir);
     }
+    args["snapshot_receipt"] = json!(dir.join("records.sha256"));
     args["run_id"] = json!(run_id);
     ctx.out.note(format!(
         "Follow from another machine with grad runs watch {run_id}"

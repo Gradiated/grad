@@ -567,7 +567,19 @@ class _JobState:
     # A /complete is being sent: the reclaim deadline no longer hands it back.
     completing: bool = False
 
+    # Single-use latch. A Python signal handler can reenter the worker's
+    # RLock, so setup and hand-back must compete in one nonblocking operation.
+    _setup_gate: threading.Lock = field(default_factory=threading.Lock, init=False)
+    returned_before_setup: bool = field(default=False, init=False)
+
+    def begin_setup(self) -> None:
+        started = time.monotonic()
+        if self.lease_lost or not self._setup_gate.acquire(blocking=False):
+            raise LeaseLost()
+        self.setup_started = started
+
     def mark_handed_back(self) -> None:
+        self.returned_before_setup = self._setup_gate.acquire(blocking=False)
         # The runner can unwind before the background /complete even starts.
         self.final_status = "abandoned"
         self.handed_back = True
@@ -859,11 +871,8 @@ class TrainerWorker:
         payload: dict[str, Any] = {"status": "abandoned", "reason": reason, "tokens_processed": state.max_tokens}
         if reason == "compute_reclaimed":
             _log(f"job {state.job_id}: handing back reclaimed compute during {state.phase or 'setup'}")
-            # SIGTERM can reenter _begin_setup on the dispatch thread. The
-            # sender takes the lock on its own thread to see the settled decision.
-            with self._lock:
-                if state.kind in ("train", "import") and state.setup_started is None:
-                    payload["unstarted"] = True
+            if state.kind in ("train", "import") and state.returned_before_setup:
+                payload["unstarted"] = True
         if error:
             payload["error"] = logs.redact_secrets(error)[:4000]
         self.telemetry.set_phase("completing")
@@ -1658,18 +1667,11 @@ class TrainerWorker:
 
     # -- train jobs -----------------------------------------------------------
 
-    def _begin_setup(self, state: _JobState) -> None:
-        # A returned claim never enters setup or consumes a retry.
-        with self._lock:
-            if state.handed_back or state.lease_lost:
-                raise LeaseLost()
-            state.setup_started = time.monotonic()
-
     def _run_train(
         self, job: dict[str, Any], state: _JobState, job_dir: Path
     ) -> dict[str, Any]:
         with recording_setup(self._prewarm_setup_hook) as setup:
-            self._begin_setup(state)
+            state.begin_setup()
             state.setup = setup
             return self._setup_and_train(job, state, job_dir)
 
@@ -2100,7 +2102,7 @@ class TrainerWorker:
         self, job: dict[str, Any], state: _JobState, job_dir: Path
     ) -> dict[str, Any]:
         """``grad artifacts upload`` / ``import``: validate, bundle, upload, complete."""
-        self._begin_setup(state)
+        state.begin_setup()
         spec = job["artifact_import"]
         token = (spec.get("source") or {}).get("token")
         try:
@@ -2165,7 +2167,7 @@ class TrainerWorker:
     def _run_import(
         self, job: dict[str, Any], state: _JobState, job_dir: Path
     ) -> dict[str, Any]:
-        self._begin_setup(state)
+        state.begin_setup()
         spec = job.get("import") or {}
         runner = self.import_runner
         source = dict(spec.get("source") or {})

@@ -255,6 +255,10 @@ def exercise(home, args):
             saved = json.loads(journal.read_text())
             process = start()
             original = device / ".grad/runs" / run_id
+            evidence = journal.parent / "records.sha256"
+            assert evidence.read_text() == (original / "records.sha256").read_text()
+            # Simulate the legacy receipt below without independent evidence.
+            evidence.unlink()
             if offline:
                 # The real terminal journal can finish status and metrics
                 # without reading the adapter or transferring checkpoints.
@@ -430,6 +434,33 @@ def exercise(home, args):
                 state = cli("runs", "get", finished_id, user="observer")
                 assert state["status"] == "completed" and not state.get("artifact_id")
                 assert cli("runs", "checkpoints", finished_id)["data"]
+                assert not queue.exists()
+                # Without an initial ACK, a metrics-only run must not adopt a
+                # restored directory's unverified dataset, even on explicit sync.
+                unbound_id = "run_" + secrets.token_hex(12)
+                queue = parked.parent.parent / unbound_id
+                queue.mkdir()
+                unbound = json.loads(parked.read_text())
+                unbound["owner"].update(models=False, checkpoints=False)
+                unbound["report"].update(run_id=unbound_id, dataset_sha256="", status="running", offset=0)
+                unbound["position"] = 0
+                state_file = queue / "state.json"
+                state_file.write_text(json.dumps(unbound))
+                fingerprint.write_text("0" * 64)
+                cli("runs", "list")
+                cli("runs", "sync", unbound_id, expect_error="--dataset-sha256")
+                cli("runs", "sync", unbound_id, "--dataset-sha256", expected, expect_error="does not match")
+                assert json.loads(state_file.read_text()) == unbound
+                cli("runs", "get", unbound_id, user="observer", expect_error="not_found")
+                # New trainers write an independent fingerprint before step 1.
+                (queue / "records.sha256").write_text(expected)
+                cli("runs", "list", expect_warning="Workspace delivery pending")
+                cli("runs", "sync", unbound_id, expect_error="run_unavailable")
+                cli("runs", "get", unbound_id, user="observer", expect_error="not_found")
+                fingerprint.write_text(expected)
+                cli("runs", "list", expect_warning=f"grad runs sync {unbound_id} to verify the final step")
+                assert cli("runs", "get", unbound_id, user="observer")["status"] == "running"
+                assert cli("runs", "sync", unbound_id)["delivered"] == 1
                 assert not queue.exists()
                 # Replay a completed metrics-only receipt after the first row
                 # was acknowledged. A restored prefix reaches the saved cursor.
