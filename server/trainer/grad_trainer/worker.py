@@ -1914,8 +1914,11 @@ class TrainerWorker:
                 _log_traceback(f"job {state.job_id} ran out of GPU memory")
                 if state.lease_lost or state.handed_back:
                     raise LeaseLost() from exc
-                self._settle_progress(state)
-                if not retried and exc.micro_batch_tokens and exc.micro_batch_tokens >= 2048 and not state.stop.is_set():
+                # A terminal OOM completes with the current token even if a
+                # background step used an old one. A retry still needs a live lease.
+                retryable = not retried and (exc.micro_batch_tokens or 0) >= 2048 and not state.stop.is_set()
+                self._settle_progress(state, quiet=not retryable)
+                if retryable and not state.stop.is_set():
                     # The retry repeats step numbers under the same lease.
                     state.pending_metrics.clear()
                     retry_tokens = exc.micro_batch_tokens // 2

@@ -838,6 +838,49 @@ async fn fold_as_worker(s: &Store, rows: &[Value], records: usize) -> Value {
 }
 
 #[tokio::test]
+async fn reclaimed_imports_keep_their_failure_budget_and_fence_old_claims() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = db.store.clone().with_job_policy(JobPolicy {
+        max_attempts: 1,
+        max_preemptions: 2,
+        ..JobPolicy::default()
+    });
+    s.migrate().await.unwrap();
+    let payload =
+        device::result_payload("run_test", "flowers", "tiny", &"f".repeat(64), "staged", 10);
+    for reason in ["worker_error", "compute_reclaimed"] {
+        let import = s.queue_import("a", &payload, None).await.unwrap();
+        let id = import["id"].as_str().unwrap();
+        let mut req = json!({"worker_key":"key","worker_id":"importer","lease_seconds":120});
+        assert_eq!(s.claim_import(&req).await.unwrap().unwrap()["attempt"], 1);
+        req["attempt"] = json!(1);
+        req["status"] = json!("abandoned");
+        req["reason"] = json!("compute_reclaimed");
+        assert_eq!(
+            s.import_complete(id, &req).await.unwrap()["status"],
+            "queued"
+        );
+        let replacement = s.claim_import(&req).await.unwrap().unwrap();
+        assert_eq!(replacement["id"], id);
+        assert_eq!(replacement["attempt"], 2);
+        assert!(matches!(
+            s.import_complete(id, &req).await,
+            Err(StoreError::Conflict)
+        ));
+        req["attempt"] = json!(2);
+        req["reason"] = json!(reason);
+        assert_eq!(
+            s.import_complete(id, &req).await.unwrap()["status"],
+            "failed"
+        );
+    }
+    drop(s);
+    db.cleanup().await;
+}
+
+#[tokio::test]
 async fn import_completion_leaves_a_pending_version_for_a_worker_fold() {
     let Some(db) = Database::new().await else {
         return;

@@ -103,6 +103,9 @@ struct Delivery {
     directory: PathBuf,
     report: DeviceRunReport,
     position: u64,
+    // Preserve the trainer's actual stopping point across interrupted restores.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    final_step: Option<u64>,
     #[serde(default)]
     bundle_sha: Option<String>,
     #[serde(default)]
@@ -343,6 +346,7 @@ fn prepare(args: &Value, owner: Owner, config: Value) -> CliResult<(Delivery, Pa
         directory: std::env::current_dir()?.join(".grad/runs").join(&run_id),
         report,
         position: 0,
+        final_step: None,
         bundle_sha: None,
         validation: None,
         backed_up_step: None,

@@ -95,6 +95,17 @@ pub(super) async fn resume(
             "The supplied dataset SHA-256 does not match the saved run. Check the original backup and restore the matching run directory.",
         ));
     }
+    if parked && job.report.status == Status::Completed {
+        // Only explicit recovery may scan an archive. A plan's estimated
+        // steps can differ from the actual step at early stopping.
+        if !transfers {
+            return Ok(None);
+        }
+        job.final_step = Some(
+            bundle_step(&job.directory.join("artifact.grad.tar.gz"))
+                .map_err(|_| job.unavailable())?,
+        );
+    }
     if recovering {
         job.save(dir)?;
     }
@@ -103,12 +114,72 @@ pub(super) async fn resume(
     if old.try_exists()? {
         fs::remove_file(old)?;
     }
+    if let Some(step) = job.final_step {
+        if !metrics_complete(&job.directory, step).unwrap_or(false) {
+            return Err(CliError::general(
+                "run_unavailable",
+                format!(
+                    "Cannot verify metrics.jsonl through step {step} for {}.",
+                    job.report.run_id
+                ),
+            )
+            .hint("Restore the complete original metrics.jsonl and retry grad runs sync."));
+        }
+    }
     let result = job.flush(client, dir, transfers).await;
     checkpoints::warn_expired(ctx, dir);
     result?;
     Ok(Some(
         json!({"run_id":job.report.run_id,"model_import_id":job.validation}),
     ))
+}
+
+fn bundle_step(path: &Path) -> io::Result<u64> {
+    if !path.symlink_metadata()?.is_file() {
+        return Err(io::Error::other("Expected a regular model bundle."));
+    }
+    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(File::open(path)?));
+    for entry in archive.entries()? {
+        let entry = entry?;
+        if entry.path()? == Path::new("manifest.json")
+            && entry.header().entry_type().is_file()
+            && entry.size() <= 16 * 1024 * 1024
+        {
+            let manifest: Value = serde_json::from_reader(entry)?;
+            if let Some(step) = manifest["steps_completed"].as_u64() {
+                return Ok(step);
+            }
+            break;
+        }
+    }
+    Err(io::Error::other("Missing final training step."))
+}
+
+fn metrics_complete(directory: &Path, expected: u64) -> io::Result<bool> {
+    let path = directory.join("metrics.jsonl");
+    if !path.symlink_metadata()?.is_file() {
+        return Ok(false);
+    }
+    let mut reader = BufReader::new(File::open(path)?);
+    let mut line = String::new();
+    while reader.read_line(&mut line)? != 0 {
+        if reader.fill_buf()?.is_empty() {
+            let row: Value = serde_json::from_str(&line)?;
+            return Ok(line.ends_with('\n') && row["step"].as_u64() == Some(expected));
+        }
+        line.clear();
+    }
+    // A resume at the final checkpoint can export without another step.
+    if expected == 0 {
+        return Ok(true);
+    }
+    let source = fs::read_to_string(directory.join("resumed_from"))?;
+    let resumed = Path::new(&source)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_prefix("checkpoint-"))
+        .and_then(|suffix| suffix.split('-').next()?.parse::<u64>().ok());
+    Ok(resumed == Some(expected))
 }
 
 fn available(result: Result<(), fs::TryLockError>) -> io::Result<bool> {
@@ -245,6 +316,21 @@ fn recover(
         Status::Failed
     };
     Ok(true)
+}
+
+#[test]
+fn restored_log_must_reach_the_actual_final_step() {
+    let run = tempfile::tempdir().unwrap();
+    let dir = run.path();
+    let path = dir.join("metrics.jsonl");
+    fs::write(&path, "").unwrap();
+    assert!(metrics_complete(dir, 0).unwrap());
+    fs::write(dir.join("resumed_from"), "/prior/checkpoint-7-2").unwrap();
+    assert!(metrics_complete(dir, 7).unwrap());
+    assert!(!metrics_complete(dir, 8).unwrap());
+    fs::write(&path, "{\"step\":8}\n{\"step\":9}\n").unwrap();
+    assert!(metrics_complete(dir, 9).unwrap());
+    assert!(!metrics_complete(dir, 10).unwrap());
 }
 
 #[test]

@@ -479,9 +479,9 @@ class WorkerProtocolTests(unittest.TestCase):
                 self.assertEqual(complete["tokens_processed"], 100 * step)
                 self.assertNotIn("reason", complete)
 
-    def test_transient_failure_rechecks_worker_credentials(self) -> None:
-        for refresh in (True, False):
-            with self.subTest(refresh=refresh):
+    def test_recipe_failures_recheck_worker_credentials(self) -> None:
+        for oom, refresh in ((False, True), (False, False), (True, True), (True, False)):
+            with self.subTest(oom=oom, refresh=refresh):
                 srv = self.server(jobs=[train_job()])
                 path = Path(self.tmp.name) / "worker-token"
                 path.write_text(KEY)
@@ -497,6 +497,8 @@ class WorkerProtocolTests(unittest.TestCase):
                     self.assertIsInstance(worker._current.progress.exception(timeout=5), WorkerAuthError)
                     if refresh:
                         path.write_text(srv.api_key)
+                    if oom:
+                        raise worker_module.GPUOutOfMemoryError("tiny", 1024, "FakeGPU")
                     raise worker_module.ServerUnreachable("evaluation upload interrupted")
 
                 with mock.patch.object(runner, "run", side_effect=interrupted):
@@ -504,9 +506,12 @@ class WorkerProtocolTests(unittest.TestCase):
                         with self.assertRaises(WorkerAuthError):
                             worker.run_once()
                         continue
-                    self.assertEqual(worker.run_once()["status"], "abandoned")
+                    self.assertEqual(worker.run_once()["status"], "failed" if oom else "abandoned")
                 complete, = srv.bodies("complete")
-                self.assertEqual(complete["reason"], "worker_error")
+                if oom:
+                    self.assertIn("Out of GPU memory", complete["error"])
+                else:
+                    self.assertEqual(complete["reason"], "worker_error")
                 self.assertEqual(complete["tokens_processed"], 200)
 
     def test_recipe_crash_after_cancellation_preserves_the_error(self) -> None:
@@ -1193,22 +1198,29 @@ sys.exit(worker.serve_forever())
         self.assertEqual(out["result"]["status"], "handed_back")
 
     def test_shutdown_during_claim_returns_attempt_before_setup(self) -> None:
-        srv = self.server(jobs=[train_job()])
-        runner = StubRunner()
-        worker = self.worker(srv, runner)
-        claim = worker.claim
+        artifact = {"id": "imp_1", "attempt": 1, "kind": "import", "artifact_import": {"name": "flowers"}}
+        for job in (train_job(), artifact):
+            with self.subTest(job=job["id"]):
+                srv = self.server(jobs=[job])
+                runner = StubRunner()
+                worker = self.worker(srv, runner)
+                claim = worker.claim
 
-        def interrupted():
-            job = claim()
-            worker.request_shutdown()
-            return job
+                def interrupted():
+                    claimed = claim()
+                    worker.request_shutdown()
+                    return claimed
 
-        with mock.patch.object(worker, "claim", side_effect=interrupted):
-            worker.run_once()
-        complete, = srv.bodies("complete")
-        self.assertEqual((complete["status"], complete["reason"]), ("abandoned", "compute_reclaimed"))
-        self.assertFalse(runner.calls)
-        self.assertFalse(srv.calls("dataset"))
+                with (
+                    mock.patch.object(worker, "claim", side_effect=interrupted),
+                    mock.patch.object(worker, "_run_artifact_import") as validate,
+                ):
+                    worker.run_once()
+                complete, = srv.bodies("complete")
+                self.assertEqual((complete["status"], complete["reason"]), ("abandoned", "compute_reclaimed"))
+                validate.assert_not_called()
+                self.assertFalse(runner.calls)
+                self.assertFalse(srv.calls("dataset"))
 
     def test_shutdown_during_trainer_claim_returns_before_load(self) -> None:
         srv = self.server(jobs=[{"id": "session", "attempt": 1, "kind": "trainer"}])

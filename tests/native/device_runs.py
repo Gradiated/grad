@@ -429,6 +429,12 @@ def exercise(home, args):
                 assert journal.exists() and receipt.read_text() == digest
                 cli("runs", "sync", run_id, expect_error="metrics.jsonl")
                 assert journal.exists()
+                # Even a newline-aligned prefix looks complete to a JSONL reader.
+                rows = missing.read_bytes().splitlines(keepends=True)
+                assert len(rows) > 1
+                metrics.write_bytes(rows[0])
+                cli("runs", "sync", run_id, expect_error="metrics.jsonl")
+                assert journal.exists() and receipt.read_text() == digest
                 missing.rename(metrics)
                 # Targeted sync must not process unrelated damaged receipts.
                 (stalled / "state.json").write_text("{")
@@ -455,6 +461,9 @@ def exercise(home, args):
             assert state["status"] == "cancelled"
             return
         assert state["status"] == "completed" and state["current_step"] == plan["estimated_steps"]
+        if args.drop and offline:
+            points = cli("runs", "metrics", run_id, user="observer")["data"]
+            assert [point["step"] for point in points] == [json.loads(row)["step"] for row in rows]
         recovery = cli("runs", "checkpoints", run_id, user="observer")["data"]
         assert recovery and max(row["step"] for row in recovery) == state["current_step"], recovery
         chosen = min(recovery, key=lambda row: row["step"])
