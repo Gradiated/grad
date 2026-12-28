@@ -569,9 +569,10 @@ Cleanup of unreferenced objects is asynchronous. Versioned storage can retain
 noncurrent versions independently. Self-hosted servers do not poll Cloud.
 
 After switching to S3, keep the original `GRAD_STORAGE_DIR` mounted and writable
-until legacy local dataset parts are gone. Cleanup treats a missing directory as
-empty and retries permission errors. A failure on one file does not prevent
-cleanup of other objects.
+until legacy local dataset parts are gone. Cleanup retries missing storage roots
+and permission errors every five minutes. Other objects can still be cleaned up.
+An empty directory at the mount path looks like an empty volume, so verify the
+mount before starting Grad.
 
 - **Run checkpoints:** active runs retain their last 3 checkpoints plus their best by eval score. Kept checkpoints expire after `checkpoint_ttl_days` (default 30), while every completed run's best and final checkpoints are retained permanently.
 - **Trainer checkpoints:** expire according to `ttl_s` / `checkpoint_ttl_s` (`PATCH /v1/checkpoints/{id}` updates TTL or makes them permanent).

@@ -3931,6 +3931,23 @@ async fn collection_reclaims_expired_and_orphaned_objects_but_preserves_shared_b
             VALUES ($1,'w','dataset','completed',2,3,$2,now(),now(),now())",
             &[&id,&payload]).await.unwrap();
     }
+    let offline = db.blobs.path().join("offline");
+    s.clone()
+        .with_blob_dir(&offline)
+        .sweep_objects(&mut Sweep::default())
+        .await
+        .unwrap();
+    assert!(!offline.exists());
+    let queued = client
+        .query_one("SELECT key FROM grad_content_cleanup", &[])
+        .await
+        .unwrap();
+    assert_eq!(queued.get::<_, String>(0), expired);
+    client
+        .execute("UPDATE grad_content_cleanup SET queued_at=now()", &[])
+        .await
+        .unwrap();
+
     s.sweep_objects(&mut Sweep::default()).await.unwrap();
     for key in [&expired, &staged, &orphan, &unlisted, &wrong_workspace] {
         assert!(
@@ -5969,13 +5986,32 @@ async fn unavailable_legacy_storage_does_not_block_other_cleanup() {
     assert_eq!(row.get::<_, String>(0), legacy);
     assert!(row.get::<_, bool>(1));
 
-    let missing = db.blobs.path().join("missing");
-    s.blob_dir = Some(missing.clone());
+    let root = db.blobs.path().join("legacy");
+    let offline = db.blobs.path().join("offline");
+    let file = root.join(&legacy);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, b"old").unwrap();
+    s.blob_dir = Some(root.clone());
+    std::fs::rename(&root, &offline).unwrap();
+    c.execute("UPDATE grad_content_cleanup SET queued_at=now()", &[])
+        .await
+        .unwrap();
+
+    s.sweep_objects(&mut Sweep::default()).await.unwrap();
+    assert!(!root.exists());
+    let row = c
+        .query_one("SELECT key,queued_at>now() FROM grad_content_cleanup", &[])
+        .await
+        .unwrap();
+    assert_eq!(row.get::<_, String>(0), legacy);
+    assert!(row.get::<_, bool>(1));
+
+    std::fs::rename(&offline, &root).unwrap();
     c.execute("UPDATE grad_content_cleanup SET queued_at=now()", &[])
         .await
         .unwrap();
     s.sweep_objects(&mut Sweep::default()).await.unwrap();
-    assert!(!missing.exists());
+    assert!(!file.exists());
     assert!(c
         .query("SELECT FROM grad_content_cleanup", &[])
         .await

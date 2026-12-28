@@ -69,6 +69,17 @@ pub struct Sweep {
     next_pass: Option<Instant>,
 }
 
+// Opening local storage creates its root, masking a missing volume.
+async fn missing_root(objects: &Objects) -> Result<bool, StoreError> {
+    let Objects::Local(root) = objects else {
+        return Ok(false);
+    };
+    let exists = tokio::fs::try_exists(root)
+        .await
+        .inspect_err(|e| eprintln!("Cannot check local storage root: {:?}", e.kind()))?;
+    Ok(!exists)
+}
+
 fn digest(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit())
 }
@@ -143,7 +154,10 @@ impl Store {
             };
             if let Err(error) = result {
                 self.db().await?.execute("UPDATE grad_content_cleanup SET queued_at=now()+interval '5 minutes' WHERE key=$1",&[&key]).await?;
-                eprintln!("Content cleanup will retry: {error}");
+                eprintln!(
+                    "Content cleanup will retry (key SHA-256 {}): {error}",
+                    crate::blobs::hash(key)
+                );
             }
         }
         Ok(())
@@ -151,25 +165,29 @@ impl Store {
 
     pub async fn sweep_objects(&self, sweep: &mut Sweep) -> Result<(), StoreError> {
         let objects = self.objects()?;
-        self.clean_content(objects).await?;
-        // A tombstone preserves trainer state history. Removing the bytes is
-        // retryable independently of the metadata change.
-        let expired = self
-            .db()
+        // A tombstone preserves trainer state history. Queue the bytes in the
+        // same statement so a storage outage cannot lose the deletion.
+        self.db()
             .await?
-            .query(
-                "UPDATE grad_artifacts a SET expired_at=now() WHERE (workspace_id,id) IN
-                (SELECT workspace_id,id FROM grad_artifacts WHERE kind='checkpoint'
-                 AND expired_at IS NULL AND expires_at<=now() ORDER BY expires_at
-                 LIMIT 64 FOR UPDATE SKIP LOCKED) RETURNING storage_key",
+            .execute(
+                "WITH expired AS (
+                   UPDATE grad_artifacts SET expired_at=now() WHERE (workspace_id,id) IN
+                   (SELECT workspace_id,id FROM grad_artifacts WHERE kind='checkpoint'
+                    AND expired_at IS NULL AND expires_at<=now() ORDER BY expires_at
+                    LIMIT 64 FOR UPDATE SKIP LOCKED) RETURNING storage_key
+                 )
+                 INSERT INTO grad_content_cleanup(key)
+                 -- One-slash keys are reserved for legacy local dataset parts.
+                 SELECT DISTINCT storage_key FROM expired WHERE storage_key LIKE '%/%/%'
+                 ORDER BY storage_key
+                 ON CONFLICT (key) DO UPDATE SET queued_at=now()",
                 &[],
             )
             .await?;
-        for row in expired {
-            let key: &str = row.try_get(0)?;
-            if owned_key(key) {
-                self.collect_blob(objects, key, None).await?;
-            }
+        self.clean_content(objects).await?;
+        if missing_root(objects).await? {
+            sweep.listing = None;
+            return Ok(());
         }
         if sweep.next_pass.is_some_and(|at| at > Instant::now()) {
             return Ok(());
@@ -229,6 +247,9 @@ impl Store {
             .await?
             .try_get(0)?;
         if !referenced {
+            if missing_root(objects).await? {
+                return Err(StoreError::Storage);
+            }
             // A new PUT may have reused the same digest while listing was in progress.
             if let Some(cutoff) = before {
                 match objects.head_meta(key).await {
@@ -238,13 +259,9 @@ impl Store {
                     Err(e) => return Err(e),
                 }
             }
-            // Opening a local store creates its root. A missing root has no files to remove.
-            let deletion = match objects {
-                Objects::Local(root) if !root.try_exists()? => Ok(()),
-                _ => objects.delete(key).await,
-            };
-            match deletion {
-                Ok(()) | Err(StoreError::NotFound) => (),
+            match objects.delete(key).await {
+                Ok(()) => (),
+                Err(StoreError::NotFound) if !missing_root(objects).await? => (),
                 Err(e) => return Err(e),
             }
         }
