@@ -74,30 +74,34 @@ pub(super) async fn resume(
         return Ok(None);
     }
     let parked = source == &old;
-    let expected = match replay {
-        Replay::Run(id, _) | Replay::DiscardMetrics(id)
-            if job.report.run_id != id.to_ascii_lowercase() =>
-        {
-            return Err(CliError::usage(
-                "The saved delivery belongs to a different run.",
-            ));
-        }
-        Replay::DiscardMetrics(_) if !job.directory.try_exists()? => {
-            if parked {
+    let (expected, discard) = match replay {
+        Replay::Run {
+            id,
+            digest,
+            discard,
+        } => {
+            if job.report.run_id != id.to_ascii_lowercase() {
                 return Err(CliError::usage(
-                    "Restore this interrupted run before syncing it.",
+                    "The saved delivery belongs to a different run.",
                 ));
             }
-            finish_deleted(client, dir, &mut job, &old).await?;
-            checkpoints::warn_expired(ctx, dir);
-            return Ok(Some(
-                json!({"run_id":job.report.run_id,"discarded_unsynced_metrics":true}),
-            ));
+            (digest, discard)
         }
-        Replay::Run(_, expected) => expected,
-        _ => None,
+        _ => (None, false),
     };
-    if !parked
+    let deleted = discard && !job.directory.try_exists()?;
+    if deleted && parked {
+        return Err(CliError::usage(
+            "Restore this interrupted run before syncing it.",
+        ));
+    }
+    if deleted && expected.is_some() {
+        return Err(CliError::usage(
+            "--dataset-sha256 cannot be used without the original run directory.",
+        ));
+    }
+    if !deleted
+        && !parked
         && matches!(job.report.status, Status::Failed | Status::Cancelled)
         && !job.directory.try_exists()?
     {
@@ -107,7 +111,7 @@ pub(super) async fn resume(
         )));
     }
     let recovering = job.report.status == Status::Running || parked || missing_snapshot;
-    if recovering && !recover(ctx, &mut job, dir, parked, replay)? {
+    if !deleted && recovering && !recover(ctx, &mut job, dir, parked, replay)? {
         return Ok(None);
     }
     if expected.is_some_and(|sha| !sha.eq_ignore_ascii_case(&job.report.dataset_sha256)) {
@@ -115,9 +119,12 @@ pub(super) async fn resume(
             "The supplied dataset SHA-256 does not match the saved run. Check the original backup and restore the matching run directory.",
         ));
     }
-    let discard = matches!(replay, Replay::DiscardMetrics(_));
-    if discard && !matches!(job.report.status, Status::Failed | Status::Cancelled) {
-        return Err(CliError::usage("Only a failed or cancelled run with a deleted directory or torn log can discard unsynced metrics."));
+    if discard {
+        finish_salvage(client, dir, &mut job, &old, deleted).await?;
+        checkpoints::warn_expired(ctx, dir);
+        return Ok(Some(
+            json!({"run_id":job.report.run_id,"discarded_unsynced_metrics":true}),
+        ));
     }
     let completed = job.report.status == Status::Completed && job.validation.is_none();
     let needs_step = job.needs_final_step();
@@ -153,13 +160,13 @@ pub(super) async fn resume(
     // A checkpoint is a lower bound, even if the trainer never exported a
     // model. Do not persist an inferred failure while a restore is incomplete.
     if matches!(job.report.status, Status::Failed | Status::Cancelled) {
-        verify_log_end(&mut job, discard)?;
+        verify_log_end(&job)?;
         if let Some(step) = checkpoints::latest_step(dir)?.max(job.backed_up_step) {
             // Only explicit sync may search past damaged rows for a valid step.
             require_metrics(&job, step as u64, transfers)?;
         }
     }
-    if recovering || needs_step || discard {
+    if recovering || needs_step {
         job.save(dir)?;
     }
     // A previous sync may have stopped between saving and removing the
@@ -176,40 +183,26 @@ pub(super) async fn resume(
     ))
 }
 
-fn verify_log_end(job: &mut Delivery, discard: bool) -> CliResult {
+fn verify_log_end(job: &Delivery) -> CliResult {
     let len = job.log_bytes()?;
     if let Some(expected) = job.final_bytes {
         if len != Some(expected) {
-            return Err(job
-                .unavailable()
-                .hint("Restore the full metrics.jsonl and retry grad runs sync."));
+            return Err(job.unavailable().hint(format!(
+                "Restore the full metrics.jsonl and retry grad runs sync. If the missing rows are permanently lost, use grad runs sync {} --discard-unsynced-metrics.", job.report.run_id
+            )));
         }
-        if !discard {
-            return Ok(());
-        }
-    }
-    let path = job.directory.join("metrics.jsonl");
-    let mut last = *b"\n";
-    if len.is_some_and(|n| n > 0) {
+    } else if len.is_some_and(|n| n > 0) {
+        let path = job.directory.join("metrics.jsonl");
         let mut file = File::open(&path)?;
         file.seek(io::SeekFrom::End(-1))?;
+        let mut last = [0];
         file.read_exact(&mut last)?;
+        if last[0] != b'\n' {
+            return Err(CliError::general("incomplete_metrics",
+                format!("The last row of {} is incomplete.", path.display()))
+                .hint(format!("Restore the full log and retry grad runs sync. If the last row was permanently lost, use grad runs sync {} --discard-unsynced-metrics to keep only complete rows.", job.report.run_id)));
+        }
     }
-    if last[0] == b'\n' {
-        return if discard {
-            Err(CliError::usage(
-                "This run has neither a deleted directory nor a torn final row. Use ordinary sync.",
-            ))
-        } else {
-            Ok(())
-        };
-    }
-    if !discard {
-        return Err(CliError::general("incomplete_metrics",
-            format!("The last row of {} is incomplete.", path.display()))
-            .hint(format!("Restore the full log and retry grad runs sync. If the last row was permanently lost, use grad runs sync {} --discard-unsynced-metrics to keep only complete rows.", job.report.run_id)));
-    }
-    job.final_bytes = len;
     Ok(())
 }
 
@@ -240,50 +233,46 @@ fn saved_digest(dir: &Path, replay: Replay<'_>) -> CliResult<Option<String>> {
     if matches!(replay, Replay::Automatic) {
         return Ok(None);
     }
-    checkpoints::snapshot(dir, matches!(replay, Replay::Run(_, Some(_))))
+    checkpoints::snapshot(dir, replay.has_trusted_digest())
 }
 
 // Only an explicit, single-run request can close the cursor without the log.
 // Never infer an outcome or discard a model when the training drive is absent.
-async fn finish_deleted(client: &Client, dir: &Path, job: &mut Delivery, old: &Path) -> CliResult {
+async fn finish_salvage(
+    client: &Client,
+    dir: &Path,
+    job: &mut Delivery,
+    old: &Path,
+    deleted: bool,
+) -> CliResult {
     if !matches!(job.report.status, Status::Failed | Status::Cancelled)
-        || job.directory.try_exists()?
         || job.bundle_sha.is_some()
         || dir.join("bundle.sha256").try_exists()?
     {
         return Err(CliError::usage(
-            "Only a failed or cancelled run with a deleted directory can discard unsynced metrics.",
+            "Only a failed or cancelled run without a pending model can discard unsynced metrics.",
         ));
     }
-    let needs_fingerprint = job.report.dataset_sha256.is_empty();
-    if needs_fingerprint {
-        job.report.dataset_sha256 =
-            saved_digest(dir, Replay::DiscardMetrics(&job.report.run_id))?.unwrap_or_default();
+    if deleted {
+        if job.report.dataset_sha256.is_empty() {
+            job.report.dataset_sha256 = saved_digest(dir, Replay::All)?.unwrap_or_default();
+        }
+        let digest = &job.report.dataset_sha256;
+        if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(job.unavailable().hint(format!(
+                "Restore the original records.sha256 or a recovery checkpoint in {} and retry.",
+                dir.display()
+            )));
+        }
+        job.final_bytes = None;
+    } else {
+        job.verify_snapshot()?;
+        job.final_bytes = job.log_bytes()?;
     }
-    let digest = &job.report.dataset_sha256;
-    if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(job.unavailable().hint(format!(
-            "Restore the original records.sha256 or a recovery checkpoint in {} and retry.",
-            dir.display()
-        )));
-    }
-    if needs_fingerprint {
-        // Upload can remove the only readable archive before a later retry.
-        job.save(dir)?;
-    }
+    // Preserve the verified fingerprint before upload removes any archives.
+    job.save(dir)?;
     remove_parked(old)?;
-    let report = &mut job.report;
-    report.metrics.clear();
-    let mut ack = client.runs().report_device(report).await?;
-    // A lost ACK can leave the local cursor behind. The server only applies
-    // an empty terminal report at the current cursor.
-    if ack.offset > report.offset {
-        report.offset = ack.offset;
-        ack = client.runs().report_device(report).await?;
-    }
-    if ack.offset != report.offset {
-        return Err(CliError::usage("Unexpected workspace metric cursor."));
-    }
+    job.report_metrics(client, dir, MetricMode::Salvage).await?;
     job.finish_checkpoints(client, dir).await
 }
 
@@ -388,7 +377,7 @@ fn last_metric_step(directory: &Path, scan_damaged_tail: bool) -> io::Result<Opt
     Ok(resumed)
 }
 
-fn metric_step(line: &[u8]) -> serde_json::Result<Option<u64>> {
+pub(super) fn metric_step(line: &[u8]) -> serde_json::Result<Option<u64>> {
     // Python may serialize non-finite floats. Only the step is needed here.
     let row: Value = serde_json::from_slice(line).or_else(|error| {
         let Ok(line) = std::str::from_utf8(line) else {
@@ -423,7 +412,7 @@ fn recover(
 ) -> CliResult<bool> {
     let transfers = !matches!(replay, Replay::Automatic);
     let skip = |message: String| {
-        if matches!(replay, Replay::Run(..) | Replay::DiscardMetrics(_)) {
+        if matches!(replay, Replay::Run { .. }) {
             return Err(CliError::usage(message));
         }
         ctx.out.warn(message);
@@ -493,7 +482,7 @@ fn recover(
             job.report.dataset_sha256 = digest;
         } else if !transfers {
             return Err(job.unavailable());
-        } else if !matches!(replay, Replay::Run(_, Some(_))) {
+        } else if !replay.has_trusted_digest() {
             return skip(format!(
                 "Skipped {}. Restore its original recovery checkpoint in {}. If no checkpoint exists, use grad runs sync {} --dataset-sha256 <SHA256> with the original records.sha256 from an independent backup.",
                 job.report.run_id, dir.display(), job.report.run_id
@@ -578,10 +567,12 @@ fn restored_log_must_reach_the_actual_final_step() {
     for value in ["NaN", "Infinity", "-Infinity"] {
         fs::write(&path, format!("{{\"loss\":{value},\"step\":10}}\n")).unwrap();
         assert_eq!(last_metric_step(dir, false).unwrap(), Some(10));
-        assert!(read_metrics(&path, 0, &Status::Completed)
-            .unwrap()
-            .0
-            .is_empty());
+        assert!(
+            read_metrics(&path, 0, &Status::Completed, MetricMode::Normal)
+                .unwrap()
+                .0
+                .is_empty()
+        );
     }
 }
 
@@ -599,12 +590,12 @@ fn interrupted_logs_ignore_only_the_unfinished_tail() {
     .unwrap();
     for status in [Status::Failed, Status::Cancelled] {
         assert_eq!(last_metric_step(dir, true).unwrap(), Some(10));
-        let (batch, cursor) = read_metrics(&path, 0, &status).unwrap();
+        let (batch, cursor) = read_metrics(&path, 0, &status, MetricMode::Normal).unwrap();
         assert_eq!(batch.len(), 1);
         assert_eq!(cursor, (row.len() + b"broken\n{}\n".len()) as u64);
     }
     assert_eq!(last_metric_step(dir, false).unwrap(), None);
-    assert!(read_metrics(&path, 0, &Status::Completed).is_err());
+    assert!(read_metrics(&path, 0, &Status::Completed, MetricMode::Normal).is_err());
     fs::write(&path, [row.as_slice(), b"broken\n"].concat()).unwrap();
     assert!(last_metric_step(dir, false).is_err());
     assert_eq!(last_metric_step(dir, true).unwrap(), Some(10));
@@ -682,7 +673,11 @@ fn partial_restore_requires_the_saved_adapter_and_an_independent_snapshot() {
             fs::write(run.path().join("records.sha256"), &records).unwrap();
         }
         let replay = if snapshot.is_empty() {
-            Replay::Run("test", Some(&records))
+            Replay::Run {
+                id: "test",
+                digest: Some(&records),
+                discard: false,
+            }
         } else {
             Replay::All
         };

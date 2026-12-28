@@ -343,18 +343,27 @@ def exercise(home, args):
                         cli("runs", "sync", terminal_id, expect_error="--discard-unsynced-metrics")
                     cli("runs", "list", expect_warning="Workspace delivery pending")
                     assert cli("runs", "get", terminal_id, user="observer")["status"] == "running"
+                    # Same byte length, but an interior row is corrupt. A retry
+                    # after repair must still be able to deliver every point.
+                    rows = full_log.splitlines(keepends=True)
+                    assert len(rows) >= 3
+                    log_path.write_bytes(rows[0] + b"\xff" + rows[1][1:] + b"".join(rows[2:]))
+                    cli("runs", "sync", terminal_id, expect_error="corrupt")
+                    assert json.loads(state_file.read_text()) == terminal
+                    assert cli("runs", "get", terminal_id, user="observer")["status"] == "running"
                     log_path.write_bytes(full_log)
-                    cli("runs", "sync", terminal_id, "--discard-unsynced-metrics", expect_error="deleted directory")
                     assert cli("runs", "sync", terminal_id.upper())["delivered"] == 1
                     remote = cli("runs", "get", terminal_id, user="observer")
                     assert remote["status"] == outcome and remote["current_step"] == actual_step > 1
+                    points = cli("runs", "metrics", terminal_id, user="observer")["data"]
+                    assert [p["step"] for p in points] == [json.loads(row)["step"] for row in rows]
                     assert not queue.exists()
                     original.rename(moved)
                 # A permanent deletion needs an explicit single-run decision.
                 # Preserve the first row despite its lost ACK and back up the checkpoint.
                 discard = "--discard-unsynced-metrics"
                 cli("runs", "sync", discard, expect_error="RUN_ID")
-                cli("runs", "sync", run_id, discard, expect_error="deleted directory")
+                cli("runs", "sync", run_id, discard, expect_error="Only a failed or cancelled run")
                 deleted_id = "run_" + secrets.token_hex(12)
                 queue = journal.parent.parent / deleted_id
                 queue.mkdir()
@@ -532,6 +541,32 @@ def exercise(home, args):
                 older, repaired = sorted(cli("runs", "checkpoints", failed_id)["data"], key=lambda row: row["step"])
                 assert older["expires_at"] and not older["final"]
                 assert repaired["final"] and not repaired.get("expires_at")
+                # Discard can rescue complete rows even below the saved checkpoint.
+                # A mismatched directory must never change the saved boundary.
+                for trusted in (False, True):
+                    salvage_id = "run_" + secrets.token_hex(12)
+                    queue = parked.parent.parent / salvage_id
+                    queue.mkdir()
+                    salvage = dict(partial, position=0, final_bytes=sum(map(len, rows)))
+                    salvage["report"] = dict(partial["report"], status="failed", run_id=salvage_id,
+                                             dataset_sha256="" if trusted else expected, offset=0)
+                    state_file = queue / "state.json"
+                    state_file.write_text(json.dumps(salvage))
+                    restored_log.write_bytes(rows[0] + b"\xff" + rows[1][1:] + rows[2][:3])
+                    flags = [discard]
+                    if trusted:
+                        flags.extend(["--dataset-sha256", expected])
+                    else:
+                        (queue / newest.name).hardlink_to(newest)
+                    snapshots.write_text("0" * 64)
+                    cli("runs", "sync", salvage_id, *flags, expect_error="does not match" if trusted else "run_unavailable")
+                    assert json.loads(state_file.read_text()) == salvage
+                    snapshots.write_text(expected)
+                    assert cli("runs", "sync", salvage_id, *flags)["delivered"] == 1
+                    assert cli("runs", "get", salvage_id, user="observer")["current_step"] == 1
+                    if not trusted:
+                        assert cli("runs", "checkpoints", salvage_id)["data"]
+                    assert not queue.exists()
                 # A checkpoint-only grant never writes an adapter receipt.
                 # A finished run still backs up its checkpoint and metrics.
                 finished_id = "run_" + secrets.token_hex(12)

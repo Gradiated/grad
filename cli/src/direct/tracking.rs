@@ -124,7 +124,19 @@ fn outbox() -> CliResult<PathBuf> {
 
 const METRIC_BATCH_SIZE: usize = 128;
 
-fn read_metrics(path: &Path, start: u64, status: &Status) -> io::Result<(Vec<DeviceMetric>, u64)> {
+#[derive(Clone, Copy, PartialEq)]
+enum MetricMode {
+    Normal,
+    ProgressOnly,
+    Salvage,
+}
+
+fn read_metrics(
+    path: &Path,
+    start: u64,
+    status: &Status,
+    mode: MetricMode,
+) -> io::Result<(Vec<DeviceMetric>, u64)> {
     // The trainer creates the log before publishing the adapter.
     let completed = *status == Status::Completed;
     if completed && !path.symlink_metadata()?.is_file() {
@@ -154,6 +166,7 @@ fn read_metrics(path: &Path, start: u64, status: &Status) -> io::Result<(Vec<Dev
     reader.seek(io::SeekFrom::Start(start))?;
     let mut position = start;
     let mut batch = vec![];
+    let mut damaged = false;
     while batch.len() < METRIC_BATCH_SIZE {
         let mut bytes = Vec::new();
         let size = reader.read_until(b'\n', &mut bytes)?;
@@ -169,30 +182,39 @@ fn read_metrics(path: &Path, start: u64, status: &Status) -> io::Result<(Vec<Dev
         // Project into the contract. No text, loggers, or arbitrary evaluation
         // fields from a future trainer may enter the outbound request.
         position += size as u64;
-        // Python can serialize a divergent sample as NaN or Infinity. A
-        // complete but unreportable row cannot strand subsequent events.
-        let line = match std::str::from_utf8(&bytes) {
-            Ok(line) => line,
-            Err(_) if matches!(status, Status::Failed | Status::Cancelled) => continue,
-            Err(e) => return Err(io::Error::new(io::ErrorKind::InvalidData, e)),
+        let row = match serde_json::from_slice::<Value>(&bytes) {
+            Ok(row) => row,
+            // Python emits NaN and Infinity for divergent samples. These are
+            // complete but unreportable metrics, not gaps in the log.
+            Err(_) if recovery::metric_step(&bytes).is_ok_and(|s| s.is_some()) => continue,
+            Err(_) => Value::Null,
         };
-        let Ok(row) = serde_json::from_str::<Value>(line) else {
+        // Missing numeric fields would otherwise default to zero in the SDK.
+        let point = serde_json::from_value::<DeviceMetric>(row.clone())
+            .ok()
+            .filter(|p| {
+                row["step"].is_u64() && p.tokens >= 0 && (0..=i64::from(i32::MAX)).contains(&p.step)
+            });
+        let Some(mut point) = point else {
+            damaged = true;
             continue;
         };
-        // The generated SDK defaults missing numeric fields to zero.
-        if row["step"].as_u64().is_none() {
-            continue;
-        }
-        let Ok(mut point) = serde_json::from_value::<DeviceMetric>(row.clone()) else {
-            continue;
-        };
-        if point.tokens < 0 || !(0..=i64::from(i32::MAX)).contains(&point.step) {
-            continue;
+        if damaged && mode != MetricMode::Salvage {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "A metric before the last readable row is corrupt.",
+            ));
         }
         point.eval_loss = point
             .eval_loss
             .or_else(|| row["eval_metrics"]["eval_loss"].as_f64());
         batch.push(point);
+    }
+    if damaged && !matches!(status, Status::Failed | Status::Cancelled) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "A metric row is corrupt.",
+        ));
     }
     Ok((batch, position))
 }
@@ -290,7 +312,12 @@ impl Delivery {
         // explicit sync can verify its final step from the model archive.
         // Keep the terminal status on disk as we save each acknowledged batch.
         let progress_only = !transfers && self.needs_final_step();
-        let cancelled = self.report_metrics(client, dir, progress_only).await?;
+        let mode = if progress_only {
+            MetricMode::ProgressOnly
+        } else {
+            MetricMode::Normal
+        };
+        let cancelled = self.report_metrics(client, dir, mode).await?;
         if progress_only || self.report.status == Status::Running {
             return Ok(cancelled);
         }
@@ -330,44 +357,57 @@ impl Delivery {
         Ok(())
     }
 
-    async fn report_metrics(
-        &mut self,
-        client: &Client,
-        dir: &Path,
-        progress_only: bool,
-    ) -> CliResult<bool> {
-        let path = self.directory.join("metrics.jsonl");
-        if progress_only && !path.symlink_metadata().is_ok_and(|meta| meta.is_file()) {
-            return Err(self.unavailable());
+    fn metric_batch(&self, mode: MetricMode) -> CliResult<(Vec<DeviceMetric>, u64)> {
+        if mode == MetricMode::Salvage && self.final_bytes.is_none_or(|n| n < self.position) {
+            // The remaining file cannot contain any new complete rows.
+            return Ok((vec![], self.position));
         }
-        let status = if progress_only {
+        let path = self.directory.join("metrics.jsonl");
+        let status = if mode == MetricMode::ProgressOnly {
+            if !path.symlink_metadata().is_ok_and(|meta| meta.is_file()) {
+                return Err(self.unavailable());
+            }
             &Status::Running
         } else {
             &self.report.status
         };
+        let interrupted = matches!(status, Status::Failed | Status::Cancelled);
+        let (metrics, position) = read_metrics(&path, self.position, status, mode).map_err(|e| {
+            let mut hint = "Restore the original metrics.jsonl and retry grad runs sync.".to_owned();
+            if interrupted {
+                hint.push_str(&format!(
+                    " If the metrics are permanently lost, use grad runs sync {} --discard-unsynced-metrics.",
+                    self.report.run_id
+                ));
+            }
+            CliError::general(
+                "run_unavailable",
+                format!("Cannot read {} for {}. {e}", path.display(), self.report.run_id),
+            ).hint(hint)
+        })?;
+        if interrupted && metrics.len() < METRIC_BATCH_SIZE {
+            // Recheck at EOF before permanently closing the workspace cursor.
+            let end = self.log_bytes()?;
+            match self.final_bytes {
+                Some(n) if end == Some(n) && position <= n => {}
+                None if end.unwrap_or(0) == position => {}
+                _ => return Err(self.unavailable()),
+            }
+        }
+        Ok((metrics, position))
+    }
+
+    async fn report_metrics(
+        &mut self,
+        client: &Client,
+        dir: &Path,
+        mode: MetricMode,
+    ) -> CliResult<bool> {
+        let progress_only = mode == MetricMode::ProgressOnly;
         loop {
-            let (metrics, position) = read_metrics(&path, self.position, status).map_err(|e| {
-                CliError::general(
-                    "run_unavailable",
-                    format!(
-                        "Cannot read {} for {}. {e}",
-                        path.display(),
-                        self.report.run_id
-                    ),
-                )
-                .hint("Restore the original metrics.jsonl and retry grad runs sync.")
-            })?;
+            let (metrics, position) = self.metric_batch(mode)?;
             let count = metrics.len();
             let at_end = count < METRIC_BATCH_SIZE;
-            if at_end && matches!(status, Status::Failed | Status::Cancelled) {
-                // Recheck at EOF before permanently closing the workspace cursor.
-                let end = self.log_bytes()?;
-                match self.final_bytes {
-                    Some(n) if end == Some(n) && position <= n => {}
-                    None if end.unwrap_or(0) == position => {}
-                    _ => return Err(self.unavailable()),
-                }
-            }
             if progress_only && count == 0 {
                 return Ok(false);
             }
@@ -391,6 +431,19 @@ impl Delivery {
             };
             // If a reply was lost, the next batch can overlap the committed
             // prefix. Advance only to the server's acknowledged boundary.
+            if mode == MetricMode::Salvage && at_end && ack.offset > batch.offset + count as i64 {
+                // A lost ACK can leave the journal behind the workspace.
+                // The server only applies a terminal report at its cursor.
+                batch.offset = ack.offset;
+                batch.metrics.clear();
+                if client.runs().report_device(&batch).await?.offset != batch.offset {
+                    return Err(CliError::usage("Unexpected workspace metric cursor."));
+                }
+                self.report.offset = batch.offset;
+                self.position = position;
+                self.save(dir)?;
+                return Ok(false);
+            }
             let delta = ack.offset - self.report.offset;
             // A fresh historical import can start behind an already
             // committed full batch. Verify the exact cursor at EOF.
@@ -667,15 +720,30 @@ pub(crate) async fn retry(ctx: &Ctx, client: &Client) {
 pub(crate) enum Replay<'a> {
     Automatic,
     All,
-    Run(&'a str, Option<&'a str>),
-    DiscardMetrics(&'a str),
+    Run {
+        id: &'a str,
+        digest: Option<&'a str>,
+        discard: bool,
+    },
+}
+
+impl Replay<'_> {
+    fn has_trusted_digest(self) -> bool {
+        matches!(
+            self,
+            Self::Run {
+                digest: Some(_),
+                ..
+            }
+        )
+    }
 }
 
 pub(crate) async fn sync(ctx: &Ctx, client: &Client, replay: Replay<'_>) -> CliResult<Vec<Value>> {
     let account = owner(client)
         .ok_or_else(|| CliError::usage("Sign in with grad login to sync local runs."))?;
     let root = outbox()?;
-    if let Replay::Run(id, _) | Replay::DiscardMetrics(id) = replay {
+    if let Replay::Run { id, digest, .. } = replay {
         let id = id.to_ascii_lowercase();
         if !id
             .strip_prefix("run_")
@@ -685,7 +753,7 @@ pub(crate) async fn sync(ctx: &Ctx, client: &Client, replay: Replay<'_>) -> CliR
                 "Use the full local run ID shown by grad runs sync.",
             ));
         }
-        if matches!(replay, Replay::Run(_, Some(sha)) if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()))
+        if digest.is_some_and(|sha| sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()))
         {
             return Err(CliError::usage(
                 "Expected a 64-digit hexadecimal dataset SHA-256.",
@@ -734,7 +802,7 @@ fn missing_volume_never_proves_the_end_of_a_metrics_log() {
     let path = dir.path().join("metrics.jsonl");
     fs::write(&path, "").unwrap();
     for status in [Status::Failed, Status::Cancelled] {
-        assert!(read_metrics(&path, 42, &status).is_err());
+        assert!(read_metrics(&path, 42, &status, MetricMode::Normal).is_err());
     }
     dir.close().unwrap();
     for status in [
@@ -744,7 +812,7 @@ fn missing_volume_never_proves_the_end_of_a_metrics_log() {
         Status::Completed,
     ] {
         for start in [0, 42] {
-            assert!(read_metrics(&path, start, &status).is_err());
+            assert!(read_metrics(&path, start, &status, MetricMode::Normal).is_err());
         }
     }
 }
@@ -754,18 +822,40 @@ fn completed_runs_wait_for_the_original_metrics_log() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("metrics.jsonl");
     for status in [Status::Running, Status::Failed, Status::Cancelled] {
-        assert_eq!(read_metrics(&path, 0, &status).unwrap(), (vec![], 0));
+        assert_eq!(
+            read_metrics(&path, 0, &status, MetricMode::Normal).unwrap(),
+            (vec![], 0)
+        );
     }
-    assert!(read_metrics(&path, 0, &Status::Completed).is_err());
+    assert!(read_metrics(&path, 0, &Status::Completed, MetricMode::Normal).is_err());
     // An existing log can legitimately be empty after resuming at the final step.
     fs::write(&path, "").unwrap();
     assert_eq!(
-        read_metrics(&path, 0, &Status::Completed).unwrap(),
+        read_metrics(&path, 0, &Status::Completed, MetricMode::Normal).unwrap(),
         (vec![], 0)
     );
-    assert!(read_metrics(&path, 100, &Status::Completed).is_err());
+    assert!(read_metrics(&path, 100, &Status::Completed, MetricMode::Normal).is_err());
     fs::write(&path, r#"{"step":1"#).unwrap();
-    assert!(read_metrics(&path, 0, &Status::Completed).is_err());
+    assert!(read_metrics(&path, 0, &Status::Completed, MetricMode::Normal).is_err());
+}
+
+#[test]
+fn interior_damage_requires_explicit_recovery_even_across_batch_boundaries() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("metrics.jsonl");
+    let row = b"{\"step\":1,\"tokens\":90,\"loss\":0.2}\n";
+    let prefix = row.repeat(METRIC_BATCH_SIZE);
+    for gap in [b"\xff\n".as_slice(), b"broken\n", b"{}\n"] {
+        fs::write(&path, [prefix.as_slice(), gap, row].concat()).unwrap();
+        let (_, start) = read_metrics(&path, 0, &Status::Failed, MetricMode::Normal).unwrap();
+        assert_eq!(start, prefix.len() as u64);
+        for status in [Status::Failed, Status::Cancelled] {
+            assert!(read_metrics(&path, start, &status, MetricMode::Normal).is_err());
+            let (batch, end) = read_metrics(&path, start, &status, MetricMode::Salvage).unwrap();
+            assert_eq!(batch.len(), 1);
+            assert_eq!(end, path.metadata().unwrap().len());
+        }
+    }
 }
 
 #[test]
@@ -778,15 +868,15 @@ fn batches_resume_on_complete_lines_and_drop_unrelated_fields() {
         writeln!(f,"{}",json!({"step":step,"loss":0.2,"tokens":90,"eval_metrics":{"eval_loss":0.1,"example":"private"},"prompt":"private"})).unwrap();
     }
     write!(f, "{{\"step\":130").unwrap();
-    let (a, next) = read_metrics(&path, 0, &Status::Running).unwrap();
+    let (a, next) = read_metrics(&path, 0, &Status::Running, MetricMode::Normal).unwrap();
     assert_eq!(a.len(), 128);
     assert_eq!(a[0].eval_loss, Some(0.1));
     assert!(!json!(a).to_string().contains("private"));
-    let (b, end) = read_metrics(&path, next, &Status::Running).unwrap();
+    let (b, end) = read_metrics(&path, next, &Status::Running, MetricMode::Normal).unwrap();
     assert_eq!(b.len(), 1);
     assert_eq!(b[0].step, 129);
     writeln!(f, ",\"tokens\":100,\"loss\":0.1}}").unwrap();
-    let (last, _) = read_metrics(&path, end, &Status::Completed).unwrap();
+    let (last, _) = read_metrics(&path, end, &Status::Completed, MetricMode::Normal).unwrap();
     assert_eq!(last[0].step, 130);
 }
 

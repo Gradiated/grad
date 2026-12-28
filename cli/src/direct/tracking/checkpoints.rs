@@ -64,7 +64,7 @@ pub(super) fn snapshot(dir: &Path, trusted_backup: bool) -> CliResult<Option<Str
     for file in pending(dir)? {
         match archive_snapshot(&file) {
             Ok(digest) => return Ok(Some(digest)),
-            Err(err) if !trusted_backup || err.code != "usage_error" => failure = Some(err),
+            Err(err) if !trusted_backup => failure = Some(err),
             Err(_) => continue,
         }
     }
@@ -77,8 +77,8 @@ fn archive_snapshot(file: &Pending) -> CliResult<String> {
     if grad_sdk::sha256_file(&file.path)? != file.sha {
         return Err(CliError::usage("The pending local checkpoint has changed."));
     }
-    // Filesystem failures must survive a trusted fallback. The decoders
-    // also use io::Error for malformed gzip, tar and UTF-8 data.
+    // Surface open errors separately from a malformed archive. Explicit
+    // recovery can verify the run independently and retry the upload later.
     match decode_snapshot(File::open(&file.path)?) {
         Ok(Some(digest)) => Ok(digest),
         Err(e) if e.raw_os_error().is_some() => Err(e.into()),
