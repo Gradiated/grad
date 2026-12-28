@@ -216,7 +216,10 @@ class Datasets(_Resource):
         """
         h.check_slug(name, "dataset name")
         if h.is_path_like(records):
-            job = self.import_file(name, records, connector=connector, format=format)  # type: ignore[arg-type]
+            job = self.import_file(
+                name, records, connector=connector, format=format,  # type: ignore[arg-type]
+                metadata=metadata, idempotency_key=idempotency_key,
+            )
             job.wait(timeout=timeout)
             return self.get(name)
         if isinstance(records, (str, bytes, Mapping)):
@@ -320,7 +323,13 @@ class Datasets(_Resource):
                     )
             return Dataset.from_api(last_resp, self._client)
 
-    def import_file(self, name: str, path: str | os.PathLike[str], *, connector: str = "auto", format: str = "auto") -> ImportJob:
+    def import_file(
+        self, name: str, path: str | os.PathLike[str], *,
+        connector: str = "auto",
+        format: str = "auto",
+        metadata: Mapping[str, Any] | None = None,
+        idempotency_key: str | None = None,
+    ) -> ImportJob:
         """Upload a local file and start a server-side import job (``.wait()`` on the result)."""
         file_path = Path(path).expanduser()
         h.check_slug(name, "dataset name")
@@ -337,7 +346,10 @@ class Datasets(_Resource):
                 timeout=max(self._client._transport.timeout, 300.0),
             )
         source = {"kind": "upload", "upload_id": ticket["upload_id"], "format": fmt}
-        return ImportJob.from_api(self._wire.create_dataset_import(name, {"source": source, "connector": connector}), self._client)
+        body: dict[str, Any] = {"source": source, "connector": connector}
+        if metadata is not None:
+            body["metadata"] = dict(metadata)
+        return ImportJob.from_api(self._wire.create_dataset_import(name, body, idempotency_key=idempotency_key), self._client)
 
     def from_hf(
         self,
@@ -1765,7 +1777,7 @@ class Evals(_Resource):
 
             body["baseline_eval"] = _baseline_eval(self._client, baseline_eval)
         if local is not None and local.local_scorers and dataset is not None:
-            sample = next(iter(self._client.datasets.records(dataset, limit=1)), None)
+            sample = next(iter(self._client.datasets.records(dataset, version=dataset_version, limit=1)), None)
             if sample is not None:
                 local.dry_run(sample)
         ev = Eval.from_api(self._wire.create_eval(body, idempotency_key=idempotency_key), self._client)

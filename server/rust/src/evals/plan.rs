@@ -60,7 +60,7 @@ pub(super) fn score_request(name: &str, mut body: Value) -> Result<Value> {
     Ok(body)
 }
 
-fn rubric(items: &mut [Value]) -> Result<()> {
+pub(crate) fn rubric(items: &mut [Value]) -> Result<()> {
     if !(1..=32).contains(&items.len()) {
         return Err(Problem::invalid("Provide 1 to 32 rubric items."));
     }

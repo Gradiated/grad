@@ -579,7 +579,7 @@ components:
         metadata:
           type: object
           additionalProperties: {}
-          description: Keys merged into the dataset's metadata.
+          description: Keys merged into the dataset's metadata. A custom rubric must be a nonempty list of valid evaluation rubric items.
       additionalProperties: false
     DatasetRecord:
       type: object
@@ -1847,6 +1847,10 @@ components:
     CreateImportRequest:
       type: object
       properties:
+        metadata:
+          type: object
+          additionalProperties: {}
+          description: Fields merged on success. A new key can update metadata on a completed upload without adding rows. Replaying the same key leaves metadata unchanged. Grad reserves view and benchmark. Custom rubrics must be valid evaluation rubrics.
         source:
           $ref: "#/components/schemas/ImportSource"
         connector:
@@ -14257,7 +14261,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/Problem"
         "410":
-          description: Local workspace returns dataset_deleted when the original dataset was deleted. Use a new key for a new write.
+          description: Replaying a dataset import after deleting its dataset returns dataset_deleted. Use a new key for a new write.
           content:
             application/problem+json:
               schema:

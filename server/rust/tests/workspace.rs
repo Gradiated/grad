@@ -77,6 +77,14 @@ async fn versions_and_idempotency_survive_restart() {
         api.request(Method::POST, "datasets/tiny/records")
             .json(&json!({"records":[{"prompt":text,"completion":"Hi!"}]}))
     };
+    let invalid = api
+        .request(Method::POST, "datasets/tiny/records")
+        .header("idempotency-key", "one")
+        .json(&json!({"records":[{"prompt":"one"}],"metadata":{"rubric":[]}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(invalid.status(), StatusCode::UNPROCESSABLE_ENTITY);
     let first = json_response(push(&api, "one").header("idempotency-key", "one")).await;
     assert_eq!(first["version"], 1);
     let next = json_response(push(&api, "two")).await;
@@ -340,7 +348,7 @@ async fn committed_uploads_replay_after_expiry_without_reparsing_the_file() {
         ),
         (
             "datasets/imported/imports",
-            json!({"source":{"kind":"upload","upload_id":digest,"format":"jsonl"}}),
+            json!({"source":{"kind":"upload","upload_id":digest,"format":"jsonl"},"metadata":{"origin":"example","nested":{"a":1,"b":2}}}),
         ),
     ];
     let api = Api::start(dir.path()).await;
@@ -352,6 +360,36 @@ async fn committed_uploads_replay_after_expiry_without_reparsing_the_file() {
             .json(body);
         replies.push(json_response(request).await);
     }
+    assert_eq!(
+        api.get("datasets/imported").await["metadata"]["origin"],
+        "example"
+    );
+    let (route, original) = &requests[1];
+    let mut changed = original.clone();
+    changed["metadata"]["view"] = json!({});
+    assert_eq!(
+        api.request(Method::POST, route)
+            .json(&changed)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    changed["metadata"] = json!({"origin":"updated"});
+    for (key, body) in [("fresh", &changed), (*route, original)] {
+        let response = json_response(
+            api.request(Method::POST, route)
+                .header("idempotency-key", key)
+                .json(body),
+        )
+        .await;
+        assert_eq!(response["id"], replies[1]["id"]);
+    }
+    let updated = api.get("datasets/imported").await;
+    assert_eq!(updated["metadata"]["origin"], "updated");
+    assert_eq!(updated["metadata"]["nested"]["a"], 1);
+    assert_eq!(updated["version"], 1);
     let records = api.get("datasets/imported/records").await;
     let messages = &records["data"][0]["messages"];
     assert_eq!(messages[0]["content"], "Hi");
@@ -359,15 +397,41 @@ async fn committed_uploads_replay_after_expiry_without_reparsing_the_file() {
     assert!(messages[1]["content"].is_null() && messages[2]["content"].is_null());
     assert_eq!(messages[3]["content"], "");
     api.stop().await;
+    // Older workspaces stored the digest in the caller's original key order.
+    let legacy = &requests[1].1;
+    let legacy_hash = Sha256::new()
+        .chain_update(b"import:imported\0")
+        .chain_update(legacy.to_string())
+        .finalize();
+    rusqlite::Connection::open(dir.path().join("workspace.sqlite3"))
+        .unwrap()
+        .execute(
+            "INSERT INTO requests SELECT 'legacy',?1,response FROM requests WHERE key=?2",
+            [hex::encode(legacy_hash), requests[1].0.to_owned()],
+        )
+        .unwrap();
     std::fs::remove_file(&path).unwrap();
     let api = Api::start(dir.path()).await;
+    let retry = api
+        .request(Method::POST, requests[1].0)
+        .header("idempotency-key", "legacy")
+        .json(legacy)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(retry.status(), StatusCode::ACCEPTED);
+    assert_eq!(retry.json::<Value>().await.unwrap(), replies[1]);
     for ((route, body), original) in requests.iter().zip(replies) {
         let post = |body: &Value| {
             api.request(Method::POST, route)
                 .header("idempotency-key", *route)
                 .json(body)
         };
-        let replay = post(body).send().await.unwrap();
+        let mut reordered = body.clone();
+        if body.get("source").is_some() {
+            reordered["metadata"] = json!({"nested":{"b":2,"a":1},"origin":"example"});
+        }
+        let replay = post(&reordered).send().await.unwrap();
         assert_eq!(replay.headers()["idempotent-replayed"], "true");
         assert_eq!(replay.json::<Value>().await.unwrap(), original);
         let mut changed = body.clone();

@@ -28,6 +28,7 @@ export const datasetName = (ref: DatasetRef): string => (typeof ref === "string"
 type Connector = NonNullable<ImportJobData["connector"]>;
 
 export interface ImportFileOptions extends RequestOptions {
+  metadata?: Record<string, unknown>;
   /** Trace format; `auto` detects OpenAI chat, OTel, Langfuse, PostHog, Braintrust, LangSmith and grad.trajectory/1. */
   connector?: Connector;
   format?: "auto" | "jsonl" | "json" | "parquet";
@@ -483,7 +484,7 @@ const pushFromIterator = async (
 
 const importFile = async (core: Core, name: string, path: string, options: ImportFileOptions): Promise<ImportJob> => {
   if (!isNodeRuntime()) throw new GradUsageError("importFile needs Node.js (it reads the file from disk).", "node_only");
-  const { connector, format, ...request } = options;
+  const { connector, format, metadata, idempotencyKey, ...request } = options;
   const { describeFile } = await import("../node/files.js");
   const file = await describeFile(path);
   const ticket = await core.api.createUpload(
@@ -497,8 +498,9 @@ const importFile = async (core: Core, name: string, path: string, options: Impor
     {
       source: { kind: "upload", uploadId: ticket.uploadId, ...(format !== undefined ? { format } : {}) },
       ...(connector !== undefined ? { connector } : {}),
+      ...(metadata !== undefined ? { metadata } : {}),
     },
-    request,
+    idempotencyKey === undefined ? request : { ...request, idempotencyKey },
   );
   return new ImportJob(core, job);
 };

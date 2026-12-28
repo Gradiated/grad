@@ -342,6 +342,8 @@ export interface CreateEnvironmentRequest {
 }
 
 export interface CreateImportRequest {
+  /** Fields merged on success. A new key can update metadata on a completed upload without adding rows. Replaying the same key leaves metadata unchanged. Grad reserves view and benchmark. Custom rubrics must be valid evaluation rubrics. */
+  metadata?: Record<string, unknown> | undefined;
   source: ImportSource;
   connector?: "auto" | "grad_trajectories" | "openai_chat" | "gradiated" | "otel" | "langfuse" | "posthog" | "braintrust" | "langsmith" | undefined;
 }
@@ -1812,7 +1814,7 @@ export interface PushDatasetRequest {
   /** Staged JSONL or gzipped JSONL uploaded via `POST /v1/uploads` (`purpose: "dataset_import"`). Commits all records atomically as one dataset version; mutually exclusive with `records`. */
   uploadId?: string | undefined;
   format?: PushDatasetFormat | undefined;
-  /** Keys merged into the dataset's metadata. */
+  /** Keys merged into the dataset's metadata. A custom rubric must be a nonempty list of valid evaluation rubric items. */
   metadata?: Record<string, unknown> | undefined;
 }
 

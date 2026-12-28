@@ -494,21 +494,154 @@ fn bundle(id: &str) -> Vec<u8> {
 }
 
 #[tokio::test]
+async fn import_retry_keys_are_shared_with_artifacts_even_after_deduplication() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    let upload = json!({"dataset":"tiny","source":{"kind":"upload","sha256":"a".repeat(64)}});
+    let artifact =
+        json!({"artifact":{"name":"model","source":{"kind":"hf","repo":"example/model"}}});
+    let (job, _) = s
+        .import_dataset("a", upload.clone(), Some("original"), None)
+        .await
+        .unwrap();
+    let (alias, replayed) = s
+        .import_dataset("a", upload.clone(), Some("alias"), None)
+        .await
+        .unwrap();
+    assert!(!replayed);
+    assert_eq!(job["id"], alias["id"]);
+    let mut changed = upload.clone();
+    changed["dataset_metadata"] = json!({"origin":"other"});
+    assert!(matches!(
+        s.import_dataset("a", changed, Some("new"), None).await,
+        Err(StoreError::DatasetBusy)
+    ));
+    let (_, replayed) = s
+        .import_dataset("a", upload.clone(), Some("new"), None)
+        .await
+        .unwrap();
+    assert!(!replayed);
+    for key in ["original", "alias"] {
+        assert!(matches!(
+            s.queue_import("a", &artifact, Some(key)).await,
+            Err(StoreError::IdempotencyReused)
+        ));
+    }
+    let other = s.queue_import("b", &artifact, Some("alias")).await.unwrap();
+    assert_eq!(
+        s.queue_import("b", &artifact, Some("alias")).await.unwrap()["id"],
+        other["id"]
+    );
+    assert!(matches!(
+        s.import_dataset("b", upload, Some("alias"), None).await,
+        Err(StoreError::IdempotencyReused)
+    ));
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn duplicate_inline_rows_wait_only_for_the_matching_version() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    let rows = [
+        json!({"id":"one","prompt":"existing"}),
+        json!({"id":"two","prompt":"pending"}),
+    ];
+    for row in &rows {
+        s.push_records("a", "tiny", std::slice::from_ref(row), json!({}), None)
+            .await
+            .unwrap();
+    }
+    // Version 1 is readable, version 2 is awaiting publication, and a
+    // different import takes the head while the inline import is in flight.
+    s.client().await.unwrap().batch_execute(
+        "UPDATE grad_dataset_versions SET state='pending',ready_at=NULL,record_count=NULL WHERE version=2;
+         UPDATE grad_datasets SET ready_version=1,record_count=1 WHERE name='tiny';"
+    ).await.unwrap();
+    let later = json!({"id":"three","prompt":"later"});
+    let head = json!({"dataset":"tiny","source":{"kind":"upload","sha256":"c".repeat(64)},
+        "dataset_metadata":{"pending_only":false,"third_only":true}});
+    s.import_dataset("a", head, None, Some(std::slice::from_ref(&later)))
+        .await
+        .unwrap();
+    let mut payload = json!({"dataset":"tiny","source":{"kind":"upload","sha256":"a".repeat(64)},"dataset_metadata":{"origin":"local"}});
+    let (job, _) = s
+        .import_dataset("a", payload.clone(), Some("retry"), Some(&rows[..1]))
+        .await
+        .unwrap();
+    assert_eq!(job["status"], "completed");
+    assert!(job["dataset_version"].is_null());
+    let pending = json!({"dataset":"tiny","source":{"kind":"upload","sha256":"b".repeat(64)},"dataset_metadata":{"origin":"second","pending_only":true,"tag":"pending"}});
+    let (job, _) = s
+        .import_dataset("a", pending.clone(), Some("second"), Some(&rows[1..]))
+        .await
+        .unwrap();
+    assert_eq!(job["status"], "running");
+    assert_eq!(
+        s.dataset("a", "tiny").await.unwrap().unwrap()["metadata"]["origin"],
+        "local"
+    );
+    // A newer edit to the published upload wins over the staged fields.
+    payload["dataset_metadata"]["origin"] = json!("latest");
+    s.import_dataset("a", payload, Some("edit"), Some(&rows[..1]))
+        .await
+        .unwrap();
+    let pushed = s
+        .push_records("a", "tiny", &rows[..1], json!({"tag":"push"}), None)
+        .await
+        .unwrap();
+    assert_eq!(pushed["metadata"], json!({"origin":"latest","tag":"push"}));
+    assert_eq!(fold_as_worker(s, &rows, 2).await["status"], "completed");
+    let (done, replayed) = s
+        .import_dataset("a", pending, Some("second"), Some(&rows[1..]))
+        .await
+        .unwrap();
+    assert!(replayed);
+    assert_eq!(done["id"], job["id"]);
+    assert_eq!(done["status"], "completed");
+    assert_eq!(done["dataset_version"], 2);
+    assert_eq!(
+        s.dataset("a", "tiny").await.unwrap().unwrap()["metadata"],
+        json!({"origin":"latest","tag":"push","pending_only":true})
+    );
+    // The edit to version 2 arrived after version 3 was staged. Only the
+    // unrelated fields from version 3 should be added when it publishes.
+    let all = [rows[0].clone(), rows[1].clone(), later];
+    assert_eq!(fold_as_worker(s, &all, 3).await["status"], "completed");
+    assert_eq!(
+        s.dataset("a", "tiny").await.unwrap().unwrap()["metadata"],
+        json!({"origin":"latest","tag":"push","pending_only":true,"third_only":true})
+    );
+    db.cleanup().await;
+}
+
+#[tokio::test]
 async fn successful_publication_and_workspace_scoping() {
     let Some(db) = Database::new().await else {
         return;
     };
     let s = &db.store;
     s.migrate().await.unwrap();
-    s.create_dataset("a", "test", &json!({})).await.unwrap();
-    s.append_records("a", "test", &[json!({"prompt":"abc"})], None)
+    let dataset = s.create_dataset("a", "test", &json!({})).await.unwrap();
+    let payload = json!({"dataset":"test","dataset_id":dataset["id"],"source":{"kind":"upload","sha256":"a"}});
+    let (import, replayed) = s
+        .import_dataset("a", payload, None, Some(&[json!({"prompt":"abc"})]))
         .await
         .unwrap();
+    assert!(!replayed);
+    let id = import["id"].as_str().unwrap();
+    assert_eq!(
+        s.import_record("a", id, false).await.unwrap(),
+        Some(import.clone())
+    );
+    assert!(s.import_record("b", id, false).await.unwrap().is_none());
     let ds = s.dataset_records("a", "test", None).await.unwrap().unwrap();
-    let import = json!({"id":"imp_test","workspace_id":"a","dataset":"test","source":{"kind":"upload","sha256":"a"},"status":"completed"});
-    s.save_import("a", &import).await.unwrap();
-    assert_eq!(s.import("a", "imp_test").await.unwrap(), Some(import));
-    assert!(s.import("b", "imp_test").await.unwrap().is_none());
     let mut run_ids = Vec::new();
     for _ in 0..3 {
         let run = s
@@ -888,6 +1021,15 @@ async fn reclaimed_imports_keep_their_failure_budget_and_fence_old_claims() {
 
 #[tokio::test]
 async fn import_completion_leaves_a_pending_version_for_a_worker_fold() {
+    benchmark_publication(false).await;
+}
+
+#[tokio::test]
+async fn a_later_rubric_edit_wins_over_pending_benchmark_defaults() {
+    benchmark_publication(true).await;
+}
+
+async fn benchmark_publication(edit: bool) {
     let Some(db) = Database::new().await else {
         return;
     };
@@ -899,7 +1041,8 @@ async fn import_completion_leaves_a_pending_version_for_a_worker_fold() {
         json!({"id":"two","prompt":"b"}),
     ];
     s.append_records("a", "big", &existing, None).await.unwrap();
-    let payload = json!({"dataset":"big","dataset_id":ds["id"],"connector":"auto","source":{"kind":"hf","benchmark":"gsm8k","repo":"example/data"}});
+    let rubric = json!([{"name":"custom","kind":"validator","weight":1,"validator":"non_empty"}]);
+    let payload = json!({"dataset":"big","dataset_id":ds["id"],"connector":"auto","source":{"kind":"hf","benchmark":"gsm8k","repo":"example/data"},"dataset_metadata":{"rubric":rubric}});
     let job = s.queue_import("a", &payload, None).await.unwrap();
     let id = job["id"].as_str().unwrap();
     let mut request = json!({"worker_key":"key","worker_id":"importer","lease_seconds":120});
@@ -998,6 +1141,16 @@ async fn import_completion_leaves_a_pending_version_for_a_worker_fold() {
         .await
         .unwrap();
     assert_eq!((row.get::<_, i32>(0), row.get::<_, i32>(1)), (1, 2));
+    let rubric = if edit {
+        let custom =
+            json!([{"name":"newer","kind":"validator","weight":1,"validator":"non_empty"}]);
+        s.push_records("a", "big", &existing, json!({"rubric":custom}), None)
+            .await
+            .unwrap();
+        custom
+    } else {
+        rubric
+    };
     let merged = [existing[0].clone(), rows[0].clone(), rows[1].clone()];
     assert_eq!(fold_as_worker(s, &merged, 3).await["status"], "completed");
     let dataset = s.dataset("a", "big").await.unwrap().unwrap();
@@ -1009,6 +1162,7 @@ async fn import_completion_leaves_a_pending_version_for_a_worker_fold() {
         (Some(2), Some(3))
     );
     assert_eq!(dataset["metadata"]["benchmark"]["name"], "gsm8k");
+    assert_eq!(dataset["metadata"]["rubric"], rubric);
     let plan = s
         .folded_plan("a", ds["id"].as_str().unwrap(), 2)
         .await
@@ -1051,9 +1205,21 @@ async fn overlapping_imports(reset: bool) {
     let ds = s.create_dataset("a", "overlap", &json!({})).await.unwrap();
     let mut ids = Vec::new();
     let mut rows = Vec::new();
-    let first = json!({"dataset":"overlap","dataset_id":ds["id"],"connector":"auto","source":{"kind":"upload","sha256":"a".repeat(64)}});
+    let file_rubric =
+        json!([{"name":"file","kind":"validator","validator":"non_empty","weight":1}]);
+    let first = json!({"dataset":"overlap","dataset_id":ds["id"],
+        "dataset_metadata":{"first":true,"rubric":file_rubric},
+        "connector":"auto","source":{"kind":"upload","sha256":"a".repeat(64)}});
+    let legacy_rows = [json!({"prompt":"old inline import"})];
+    let legacy_upload =
+        json!({"dataset":"overlap","source":{"kind":"upload","sha256":"c".repeat(64)}});
+    let keyed_rows = [json!({"prompt":"old keyed push"})];
+    let pushed = [json!({"prompt":"pending"})];
+    let upload = json!({"dataset":"overlap","source":{"kind":"upload","sha256":"b".repeat(64)}});
     for n in 1..=2 {
-        let payload = json!({"dataset":"overlap","dataset_id":ds["id"],"connector":"auto","source":{"kind":"hf","repo":"example/data"}});
+        let payload = json!({"dataset":"overlap","dataset_id":ds["id"],"connector":"auto",
+            "source":{"kind":"hf","repo":"example/data","benchmark":"gsm8k"},
+            "dataset_metadata":{"rubric":[{"name":"old"}],"second":true}});
         let job = s
             .queue_import("a", if n == 1 { &first } else { &payload }, None)
             .await
@@ -1074,22 +1240,124 @@ async fn overlapping_imports(reset: bool) {
         s.import_part(id, &part).await.unwrap();
         req["status"] = json!("completed");
         s.import_complete(id, &req).await.unwrap();
+        if reset && n == 1 {
+            // An inline import can be waiting on a push that has no job_id.
+            s.push_batch(
+                "a",
+                "overlap",
+                &pushed,
+                json!({}),
+                (Some("push"), Some("digest")),
+            )
+            .await
+            .unwrap();
+            let (waiting, _) = s
+                .import_dataset("a", upload.clone(), None, Some(&pushed))
+                .await
+                .unwrap();
+            assert_eq!(waiting["status"], "running");
+            ids.push(waiting["id"].as_str().unwrap().to_owned());
+
+            // Older inline imports used the job ID as a synthetic append key.
+            // A real push key can have the same prefix and no request hash.
+            s.append_records("a", "overlap", &keyed_rows, Some("imp_user"))
+                .await
+                .unwrap();
+            let part = s
+                .append_records("a", "overlap", &legacy_rows, Some("imp_old"))
+                .await
+                .unwrap();
+            let mut legacy = legacy_upload.clone();
+            legacy["id"] = json!("imp_old");
+            legacy["workspace_id"] = json!("a");
+            legacy["dataset_id"] = ds["id"].clone();
+            legacy["dataset_version"] = part["version"].clone();
+            s.client().await.unwrap().execute(
+                "INSERT INTO grad_jobs(id,workspace_id,kind,status,attempt,max_attempts,payload,created_at,updated_at,finished_at)
+                 VALUES ('imp_old','a','import','completed',1,1,$1,now(),now(),now())", &[&legacy]
+            ).await.unwrap();
+            ids.push("imp_old".into());
+        }
     }
     if reset {
+        // A fresh upload matching the old push cannot edit its replacement.
+        let stale = json!({"dataset":"overlap","source":{"kind":"upload","sha256":"d".repeat(64)},
+            "dataset_metadata":{"second":false}});
+        assert!(matches!(
+            s.import_dataset("a", stale, None, Some(&pushed)).await,
+            Err(StoreError::DatasetBusy)
+        ));
         assert_eq!(
             fold_as_worker(s, &rows[1..], 1).await["status"],
             "completed"
         );
-        let failed = s.import_record("a", &ids[0], false).await.unwrap().unwrap();
-        assert_eq!(failed["status"], "failed");
-        assert!(failed["dataset_version"].is_null());
+        for id in &ids[..ids.len() - 1] {
+            let failed = s.import_record("a", id, false).await.unwrap().unwrap();
+            assert_eq!(failed["status"], "failed");
+            assert!(failed["dataset_version"].is_null());
+        }
+        let metadata = &s.dataset("a", "overlap").await.unwrap().unwrap()["metadata"];
+        assert!(metadata.get("first").is_none());
+        assert_eq!(metadata["second"], true);
         assert_ne!(
             s.queue_import("a", &first, None).await.unwrap()["id"],
             ids[0]
         );
+        let (retry, _) = s
+            .import_dataset("a", upload, None, Some(&pushed))
+            .await
+            .unwrap();
+        assert_ne!(retry["id"], ids[1]);
+        assert_eq!(retry["dataset_version"], 6);
+        let (restored, _) = s
+            .import_dataset("a", legacy_upload, Some("fresh"), Some(&legacy_rows))
+            .await
+            .unwrap();
+        assert_eq!(restored["dataset_version"], 7);
+        let snapshot = s
+            .dataset_records("a", "overlap", None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(snapshot
+            .records
+            .iter()
+            .any(|r| r["prompt"] == "old inline import"));
+        let replay = s
+            .append_records("a", "overlap", &keyed_rows, Some("imp_user"))
+            .await
+            .unwrap();
+        assert_eq!(replay["version"], 7);
+        assert!(matches!(
+            s.append_records("a", "overlap", &legacy_rows, Some("imp_user"))
+                .await,
+            Err(StoreError::Conflict)
+        ));
+        assert!(s
+            .replay_push("a", "overlap", "push", "digest")
+            .await
+            .unwrap()
+            .is_some());
         db.cleanup().await;
         return;
     }
+    // A newer benchmark without rows takes effect before either fold.
+    let empty = json!({"dataset":"overlap","dataset_id":ds["id"],"connector":"auto",
+        "source":{"kind":"hf","repo":"example/data","benchmark":"mmlu"}});
+    let job = s.queue_import("a", &empty, None).await.unwrap();
+    let req = json!({"worker_key":"key","worker_id":"importer","attempt":1,"status":"completed"});
+    s.claim_import(&req).await.unwrap().unwrap();
+    s.import_complete(job["id"].as_str().unwrap(), &req)
+        .await
+        .unwrap();
+    let mut expected = s.dataset("a", "overlap").await.unwrap().unwrap()["metadata"].clone();
+    assert_eq!(expected["benchmark"]["name"], "mmlu");
+    // Only the older benchmark's rubric is superseded. The file import
+    // publishes its own rubric, which the older benchmark must not replace.
+    assert_ne!(expected["rubric"], file_rubric);
+    expected["rubric"] = file_rubric;
+    expected["first"] = json!(true);
+    expected["second"] = json!(true);
     for n in 1..=2 {
         assert_eq!(
             fold_as_worker(s, &rows[..n], n).await["status"],
@@ -1108,6 +1376,10 @@ async fn overlapping_imports(reset: bool) {
             .unwrap()
             .is_some());
     }
+    assert_eq!(
+        s.dataset("a", "overlap").await.unwrap().unwrap()["metadata"],
+        expected
+    );
     db.cleanup().await;
 }
 
@@ -1294,8 +1566,11 @@ async fn import_worker_can_only_publish_parts_from_its_own_lease() {
     };
     let s = &db.store;
     s.migrate().await.unwrap();
-    let ds = s.create_dataset("a", "remote", &json!({})).await.unwrap();
-    let payload = json!({"dataset":"remote","dataset_id":ds["id"],"connector":"auto","source":{"kind":"hf","repo":"example/data"}});
+    let ds = s
+        .create_dataset("a", "remote", &json!({"keep":true}))
+        .await
+        .unwrap();
+    let payload = json!({"dataset":"remote","dataset_id":ds["id"],"connector":"auto","source":{"kind":"hf","repo":"example/data"},"dataset_metadata":{"origin":"example"}});
     let job = s
         .queue_import("a", &payload, Some("push_remote"))
         .await
@@ -1400,7 +1675,15 @@ async fn import_worker_can_only_publish_parts_from_its_own_lease() {
             .is_none(),
         "pending"
     );
+    assert_eq!(
+        s.dataset("a", "remote").await.unwrap().unwrap()["metadata"],
+        json!({"keep":true})
+    );
     assert_eq!(fold_as_worker(s, &rows, 1).await["status"], "completed");
+    assert_eq!(
+        s.dataset("a", "remote").await.unwrap().unwrap()["metadata"],
+        json!({"keep":true,"origin":"example"})
+    );
     let published = s.import_record("a", id, false).await.unwrap().unwrap();
     assert_eq!(published["status"], "completed");
     assert_eq!(published["dataset_version"], 1);

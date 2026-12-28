@@ -7,6 +7,11 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
+### Fixed
+
+- Python evals now dry-run local scorers on the pinned dataset version.
+- File imports honor retry keys and support dataset metadata in all four SDKs. Upgrade the server first. Rust callers can add `..Default::default()` to existing `ImportFileOptions` and `CreateImportRequest` literals.
+
 ## [0.12.1] - 2026-12-28
 
 - Recover interrupted local runs and show what private workers are training ([#324](https://github.com/Gradiated/grad/pull/324))

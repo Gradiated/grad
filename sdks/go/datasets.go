@@ -651,12 +651,24 @@ func (d *Dataset) Render(ctx context.Context, o RenderOptions) (*RenderResult, e
 }
 
 type importConfig struct {
-	format    string
-	connector string
+	metadata       map[string]any
+	idempotencyKey string
+	format         string
+	connector      string
 }
 
 // ImportOption configures ImportFile.
 type ImportOption func(*importConfig)
+
+// WithImportMetadata merges these keys into the dataset when the import succeeds.
+func WithImportMetadata(metadata map[string]any) ImportOption {
+	return func(c *importConfig) { c.metadata = metadata }
+}
+
+// WithImportIdempotencyKey lets callers retry the same import across processes.
+func WithImportIdempotencyKey(key string) ImportOption {
+	return func(c *importConfig) { c.idempotencyKey = key }
+}
 
 // WithFormat forces the file format: jsonl, json or parquet (default auto).
 func WithFormat(format string) ImportOption { return func(c *importConfig) { c.format = format } }
@@ -758,11 +770,11 @@ func (c *Client) importFile(ctx context.Context, dataset, path string, opts []Im
 	if cfg.format != "" {
 		src.Format = ptr(generated.ImportSourceFormat(cfg.format))
 	}
-	req := &generated.CreateImportRequest{Source: src}
+	req := &generated.CreateImportRequest{Source: src, Metadata: cfg.metadata}
 	if cfg.connector != "" {
 		req.Connector = ptr(generated.CreateImportRequestConnector(cfg.connector))
 	}
-	return api.CreateDatasetImport(ctx, dataset, req)
+	return api.CreateDatasetImport(ctx, dataset, req, idempotency(cfg.idempotencyKey)...)
 }
 
 // upload PUTs a file to an upload ticket URL with the client's retry policy. Only the
