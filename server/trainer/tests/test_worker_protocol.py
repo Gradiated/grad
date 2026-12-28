@@ -1151,6 +1151,35 @@ sys.exit(worker.serve_forever())
         self.assertFalse(runner.calls)
         self.assertFalse(srv.calls("dataset"))
 
+    def test_shutdown_waits_for_the_single_hand_back_sender(self) -> None:
+        srv = self.server(jobs=[train_job()], fail_next={"complete": [503]})
+        worker = self.worker(srv, heartbeat_interval_s=60)
+        retrying, release = threading.Event(), threading.Event()
+
+        def backoff(delay):
+            retrying.set()
+            release.wait(5)
+
+        def interrupted(job, state, job_dir):
+            worker.request_shutdown(grace_s=0)
+            return worker._hand_back(state)
+
+        worker.client.sleep = backoff
+        with mock.patch.object(worker, "_run_train", side_effect=interrupted):
+            thread = threading.Thread(target=worker.run_once)
+            thread.start()
+            try:
+                self.assertTrue(retrying.wait(5))
+                thread.join(0.2)
+                self.assertTrue(thread.is_alive(), "worker exited during the hand-back retry")
+            finally:
+                release.set()
+                thread.join(5)
+        self.assertFalse(thread.is_alive())
+        first, retry = srv.bodies("complete")
+        self.assertEqual(first["reason"], "compute_reclaimed")
+        self.assertEqual(first, retry)
+
     def test_deadline_and_runner_hand_back_once(self) -> None:
         srv = self.server()
         worker = self.worker(srv)

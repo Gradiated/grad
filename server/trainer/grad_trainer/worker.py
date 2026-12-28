@@ -563,6 +563,7 @@ class _JobState:
     reclaim_deadline: float | None = None
     emergency: bool = False
     handed_back: bool = False
+    hand_back_done: threading.Event = field(default_factory=threading.Event)
     # A /complete is being sent: the reclaim deadline no longer hands it back.
     completing: bool = False
 
@@ -872,6 +873,8 @@ class TrainerWorker:
         except Exception:  # the lease expiry requeues it anyway
             _log_traceback(f"hand-back of job {state.job_id} failed; its lease expiry requeues it", "warn")
             return {"job_id": state.job_id, "status": "handed_back"}
+        finally:
+            state.hand_back_done.set()
 
     def _stalled(self, state: _JobState) -> float | None:
         """Seconds since training last moved, when that is far past its pace (a hung step: a
@@ -1300,7 +1303,11 @@ class TrainerWorker:
             setup_progress.start()
         try:
             if self._shutdown.is_set():
-                return self._hand_back(state)
+                if kind != "trainer":
+                    return self._hand_back(state)
+                # Abandoning a session fails its queued ops. Let the session
+                # driver checkpoint and park before taking any work.
+                state.request_stop("reclaimed")
             if job.get("artifact_import"):
                 return self._run_artifact_import(job, state, job_dir)
             if job.get("kind") == "import":
@@ -1333,6 +1340,10 @@ class TrainerWorker:
                 setup_progress.join(timeout=2)
             heartbeat.done.set()
             heartbeat.join(timeout=5)
+            # A reclaim timer or signal handler can own the only /complete.
+            # Give its daemon thread a short exit window even after grace expires.
+            if state.handed_back:
+                state.hand_back_done.wait(timeout=2)
             self.telemetry.observe_job(kind, state.final_status)
             self.telemetry.set_phase("idle")
             self.client.traceparent = None

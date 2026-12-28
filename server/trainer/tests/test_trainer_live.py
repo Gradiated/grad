@@ -16,6 +16,7 @@ import time
 import unittest
 import urllib.error
 from typing import Any
+from unittest import mock
 
 from fixtures.live_server import LiveServer, http as _http
 from fixtures.tiny_models import QWEN_ID, ensure_tiny_models, torch_available
@@ -208,6 +209,31 @@ class TrainerLiveTest(unittest.TestCase):
         again = self.wait(resumed["id"], self.op(resumed["id"], "forward", {"data": [probe]}))
         self.assertEqual(again["status"], "done", again)
         self.close(resumed["id"])
+
+    def test_shutdown_during_claim_parks_and_preserves_queued_work(self) -> None:
+        status, trainer = call(self.base, "/v1/trainers", {"model": QWEN_ID, "max_cost_usd": 1})
+        self.assertEqual(status, 202, trainer)
+        tid = trainer["id"]
+        op = self.op(tid, "forward", {"data": [{"messages": CHATS[0]}]})
+        worker = TrainerWorker(
+            server_url=self.base, api_key=self.server.trainer_key, worker_id="draining",
+            workdir=self.server.dir / "draining", kinds=["trainer"], gpu=None,
+        )
+        claim = worker.claim
+
+        def interrupted():
+            job = claim()
+            worker.request_shutdown()
+            return job
+
+        with mock.patch.object(worker, "claim", side_effect=interrupted):
+            self.assertEqual(worker.run_once()["status"], "parked")
+        _, saved = call(self.base, f"/v1/trainers/{tid}")
+        self.assertEqual((saved["status"], saved["usage"]["tokens"]), ("queued", 0))
+        self.worker("replacement")
+        done = self.wait(tid, op)
+        self.assertEqual(done["status"], "done", done)
+        self.close(tid)
 
     def test_a_drain_mid_op_requeues_it_and_loses_nothing(self) -> None:
         status, trainer = call(self.base, "/v1/trainers", {"model": QWEN_ID, "max_cost_usd": 1, "adapter": {"rank": 4, "alpha": 8}})
