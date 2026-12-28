@@ -97,12 +97,12 @@ fn owner(client: &Client) -> Option<Owner> {
     (owner.server == r.base_url).then_some(owner)
 }
 
-// Once recovery may have changed the workspace's row order, the ordinary
-// byte cursor is no longer safe. Only a terminal ACK permits file-only retries.
-#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
+// Explicit recovery freezes the numeric rows starting at report.offset.
+// Only a terminal ACK permits file-only retries.
+#[derive(PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Recovery {
-    Reconciling,
+    Reconciling(Vec<DeviceMetric>),
     Salvaged,
     Confirmed,
 }
@@ -256,6 +256,7 @@ impl Delivery {
             "rejected",
             "step-notice",
             "metrics-notice",
+            "recovery-notice",
             "delivery.lock",
         ] {
             let _ = fs::remove_file(dir.join(marker));
@@ -326,8 +327,8 @@ impl Delivery {
                 "Sign back into the original workspace to deliver local results.",
             ));
         }
-        if let Some(state) = self.recovery {
-            if state == Recovery::Reconciling {
+        if let Some(state) = &self.recovery {
+            if matches!(state, Recovery::Reconciling(_)) {
                 return Err(CliError::usage(format!(
                     "Recovery is in progress. Run grad runs sync {} to finish it.",
                     self.report.run_id

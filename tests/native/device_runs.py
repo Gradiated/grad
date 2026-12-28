@@ -60,14 +60,15 @@ def exercise(home, args):
                            for w in reply.get("warnings", []))
         return reply["data"]
 
+    def metric(row):
+        point = json.loads(row)
+        result = {k: point[k] for k in ("step", "tokens", "loss", "lr", "eval_loss", "tokens_per_sec")
+                  if point.get(k) is not None}
+        if (value := (point.get("eval_metrics") or {}).get("eval_loss")) is not None:
+            result.setdefault("eval_loss", value)
+        return result
+
     def report_steps(report, *rows):
-        def metric(row):
-            point = json.loads(row)
-            result = {k: point[k] for k in ("step", "tokens", "loss", "lr", "eval_loss", "tokens_per_sec")
-                      if point.get(k) is not None}
-            if (value := (point.get("eval_metrics") or {}).get("eval_loss")) is not None:
-                result.setdefault("eval_loss", value)
-            return result
         batch = dict(report, metrics=list(map(metric, rows)))
         request = urllib.request.Request(url + "/v1/device-runs", json.dumps(batch).encode(),
                                          {"Content-Type": "application/json", "Authorization": f"Bearer {key}"})
@@ -130,7 +131,7 @@ def exercise(home, args):
                 # model transfer. A retry cannot name a different project.
                 journal = device / "data/gradiated/local/device-reports" / run_id / "state.json"
                 pending = journal.read_bytes()
-                journal.write_text(json.dumps(dict(json.loads(pending), recovery="reconciling")))
+                journal.write_text(json.dumps(dict(json.loads(pending), recovery={"reconciling": []})))
                 cli(*command, "--yes", expect_error=f"grad runs sync {run_id}")
                 journal.write_text(json.dumps(dict(json.loads(pending), recovery="salvaged")))
                 cli(*command, "--yes", "--project", "elsewhere", expect_error="already pending")
@@ -392,8 +393,10 @@ def exercise(home, args):
                         cli("runs", "list")
                         (home / "pending").rename(journal)
                     else:
-                        # No server acknowledgement means no discard decision.
+                        # An unavailable workspace must not look like a missing
+                        # run or turn a status check into a discard prompt.
                         stop()
+                        cli("runs", "sync", terminal_id, expect_error="connection_error")
                         cli("runs", "sync", terminal_id, "--discard-unsynced-metrics", expect_error="connection_error")
                         assert json.loads(state_file.read_text()) == terminal
                         process = start()
@@ -635,6 +638,9 @@ def exercise(home, args):
                     cli("runs", "sync", retry_id, discard, expect_error="trainer")
                     assert cli("runs", "get", retry_id, user="observer")["current_step"] == 2
                     if legacy:
+                        extra = (json.dumps(dict(json.loads(rows[0]), step=0)) + "\n").encode()
+                        log.write_bytes(rows[0] + extra + b"".join(rows[1:]))
+                        cli("runs", "sync", retry_id, discard, expect_error="conflict")
                         changed = dict(json.loads(rows[0]), loss=42.0)
                         log.write_bytes((json.dumps(changed) + "\n").encode() + b"".join(rows[1:]))
                         cli("runs", "sync", retry_id, discard, expect_error="conflict")
@@ -645,24 +651,32 @@ def exercise(home, args):
                     assert [p["step"] for p in points] == [json.loads(row)["step"] for row in rows]
                     log.write_bytes(b"".join(rows))
                     assert not queue.exists()
-                # Recovery saved steps 2..129 before interruption. Restoring
-                # step 1 shifts every byte offset and the order on the server.
+                # Recovery selected steps 2..130 and lost the ACK for 2..129.
+                # Neither losing the log nor restoring step 1 can change that
+                # selection. Appending 1 late would truncate the run chart.
                 retry_id = "run_" + secrets.token_hex(12)
                 queue = parked.parent.parent / retry_id
                 queue.mkdir()
-                retry = dict(partial, position=0, recovery="reconciling")
+                retry = dict(partial, position=0)
                 retry["report"] = dict(partial["report"], status="failed", run_id=retry_id,
                                        dataset_sha256=expected, offset=0)
                 recovered_rows = [(json.dumps(dict(json.loads(rows[0]), step=i)) + "\n").encode()
                                   for i in range(1, 131)]
+                retry["recovery"] = {"reconciling": list(map(metric, recovered_rows[1:]))}
                 report_steps(dict(retry["report"], status="running"), *recovered_rows[1:129])
                 (queue / "state.json").write_text(json.dumps(retry))
+                (queue / "metrics-notice").touch()
                 restored_log.write_bytes(b"".join(recovered_rows))
                 cli("runs", "list", expect_warning="finish interrupted metric recovery")
                 assert cli("runs", "get", retry_id, user="observer")["status"] == "running"
+                restored_log.unlink()
                 assert cli("runs", "sync", retry_id)["delivered"] == 1
                 points = cli("runs", "metrics", retry_id, user="observer")["data"]
-                assert sorted(p["step"] for p in points) == list(range(1, 131))
+                assert [p["step"] for p in points] == list(range(2, 131))
+                chart = urllib.request.Request(f"{url}/v1/runs/{retry_id}/metrics?max_points=150",
+                                               headers={"Authorization": f"Bearer {key}"})
+                with urllib.request.urlopen(chart, timeout=5) as response:
+                    assert [p["step"] for p in json.load(response)["data"]] == list(range(2, 131))
                 assert not queue.exists()
                 # A lost ACK leaves the receipt up to a batch behind. Losing a
                 # committed row locally must not shift step 3 into its slot.
@@ -680,6 +694,10 @@ def exercise(home, args):
                         # The workspace already closed at the shorter log. An
                         # ordinary sync must still transfer the pending backup.
                         report_steps(retry["report"], rows[0])
+                        conflicting = dict(retry, report=dict(retry["report"], status="cancelled"))
+                        (queue / "state.json").write_text(json.dumps(conflicting))
+                        cli("runs", "sync", retry_id, expect_error="local receipt says cancelled")
+                        (queue / "state.json").write_text(json.dumps(retry))
                         restored_log.write_bytes(b"".join(rows))
                         result = cli("runs", "sync", retry_id)
                         assert result["delivered"] == 1 and not result["runs"][0]["discarded_unsynced_metrics"]

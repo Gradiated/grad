@@ -94,29 +94,32 @@ pub(super) async fn resume(
         }
         _ => (None, false),
     };
-    let reconciling = job.recovery == Some(Recovery::Reconciling);
-    if reconciling && !transfers {
-        ctx.out.warn_once(
-            source,
-            dir.join("metrics-notice"),
-            format!(
-                "Run grad runs sync {} to finish interrupted metric recovery.",
-                job.report.run_id
-            ),
-        );
-        return Ok(None);
-    }
-    if let Some(state @ (Recovery::Salvaged | Recovery::Confirmed)) = job.recovery {
+    if job.recovery.is_some() {
         if expected.is_some_and(|sha| !sha.eq_ignore_ascii_case(&job.report.dataset_sha256)) {
             return Err(CliError::usage(
                 "The supplied dataset SHA-256 does not match the saved run.",
             ));
         }
+        if matches!(job.recovery, Some(Recovery::Reconciling(_))) {
+            if !transfers {
+                ctx.out.warn_once(
+                    source,
+                    dir.join("recovery-notice"),
+                    format!(
+                        "Run grad runs sync {} to finish interrupted metric recovery.",
+                        job.report.run_id
+                    ),
+                );
+                return Ok(None);
+            }
+            let closed = workspace_closed(client, &job.report).await?;
+            salvage(client, dir, &mut job, None, closed, Recovery::Salvaged).await?;
+        }
         remove_parked(&old)?;
         job.finish_transfers(client, dir, transfer_mode).await?;
         checkpoints::warn_expired(ctx, dir);
         return Ok(Some(
-            json!({"run_id":job.report.run_id,"discarded_unsynced_metrics":state == Recovery::Salvaged,"model_import_id":job.validation}),
+            json!({"run_id":job.report.run_id,"discarded_unsynced_metrics":job.recovery == Some(Recovery::Salvaged),"model_import_id":job.validation}),
         ));
     }
     let deleted = discard && !job.directory.try_exists()?;
@@ -207,15 +210,8 @@ pub(super) async fn resume(
     }
     // A terminal ACK can be lost. In that case the server will verify
     // the original execution on an empty replay. No log is needed.
-    let closed = if discard || reconciling || (transfers && interrupted_without_model) {
-        match client.runs().get(&job.report.run_id).await {
-            Ok(run) => run.status.as_str() == job.report.status.as_str(),
-            Err(e) if e.status() == 404 || (!discard && !reconciling) => false,
-            Err(e) => return Err(e.into()),
-        }
-    } else {
-        false
-    };
+    let closed = (discard || (transfers && interrupted_without_model))
+        && workspace_closed(client, &job.report).await?;
     let verify_log = !discard && !closed;
     // A checkpoint is a lower bound, even if the trainer never exported a
     // model. Do not persist an inferred failure while a restore is incomplete.
@@ -243,19 +239,14 @@ pub(super) async fn resume(
             require_metrics(&job, step, false)?;
         }
     }
-    if discard || reconciling || closed {
+    if discard || closed {
         let boundary = salvage_boundary(&mut job, dir, deleted, closed)?;
-        let mode = if discard {
-            boundary.map(MetricMode::Salvage)
-        } else {
-            boundary.map(|_| MetricMode::Normal)
-        };
-        let outcome = if discard || reconciling {
+        let outcome = if discard {
             Recovery::Salvaged
         } else {
             Recovery::Confirmed
         };
-        salvage(client, dir, &mut job, mode, closed, outcome).await?;
+        salvage(client, dir, &mut job, boundary, closed, outcome).await?;
     }
     // Never leave an older receipt behind when flush removes the lock.
     remove_parked(&old)?;
@@ -364,22 +355,28 @@ fn salvage_boundary(
     }
 }
 
+async fn workspace_closed(client: &Client, report: &DeviceRunReport) -> CliResult<bool> {
+    match client.runs().get(&report.run_id).await {
+        Ok(run) if run.status == grad_sdk::RunStatus::Running => Ok(false),
+        Ok(run) if run.status.as_str() == report.status.as_str() => Ok(true),
+        Ok(run) => Err(CliError::usage(format!(
+            "Workspace run {} is {}, but the local receipt says {}. Check the original run before syncing.",
+            report.run_id, run.status.as_str(), report.status.as_str()
+        ))),
+        Err(e) if e.status() == 404 => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
 // A restored log can shift or lose any row, even before the saved byte
 // position. Only explicit recovery rescans it and compares the complete
 // wire payload, including repeated optimizer steps after an OOM retry.
-async fn salvage(
-    client: &Client,
-    dir: &Path,
-    job: &mut Delivery,
-    mode: Option<MetricMode>,
-    closed: bool,
-    outcome: Recovery,
-) -> CliResult {
+fn recovered_metrics(job: &mut Delivery, boundary: Option<u64>) -> CliResult<Vec<DeviceMetric>> {
     let mut pending = Vec::new();
-    if let Some(mode) = mode {
+    if let Some(limit) = boundary {
         job.position = 0;
         loop {
-            let (points, end) = job.metric_batch(mode)?;
+            let (points, end) = job.metric_batch(MetricMode::Salvage(limit))?;
             if let Some(step) = job.final_step {
                 if points.iter().any(|point| point.step as u64 > step) {
                     return Err(job.unavailable().hint(format!(
@@ -395,23 +392,57 @@ async fn salvage(
             }
         }
     }
+    Ok(pending)
+}
 
+async fn salvage(
+    client: &Client,
+    dir: &Path,
+    job: &mut Delivery,
+    boundary: Option<u64>,
+    closed: bool,
+    outcome: Recovery,
+) -> CliResult {
     // Only the server knows which rows survived a lost ACK. A running
     // probe verifies the execution identity and cannot close the cursor.
     let mut batch = job.report.clone();
     batch.metrics.clear();
     if !closed {
+        let mut pending = recovered_metrics(job, boundary)?;
         batch.status = Status::Running;
         batch.offset = client.runs().report_device(&batch).await?.offset;
-        if batch.offset > 0 && !pending.is_empty() {
-            remove_committed(client, job, batch.offset, &mut pending).await?;
+        if job.recovery.is_none() {
+            if batch.offset > 0 && !pending.is_empty() {
+                remove_committed(client, job, batch.offset, &mut pending).await?;
+            }
+            // Freeze the selection before any append. Re-reading a changed
+            // log on retry could silently drop rows or create a false rewind.
+            job.report.offset = batch.offset;
+            job.recovery = Some(Recovery::Reconciling(pending));
+            job.save(dir)?;
         }
-        // Persist before the first append, including a one-batch terminal
-        // request whose reply may be lost. A probe cannot append any rows.
-        job.recovery = Some(Recovery::Reconciling);
-        job.save(dir)?;
     }
-    let mut rows = pending.into_iter();
+    // The server counts rows even after pruning old metric events.
+    // A lost ACK can advance the cursor anywhere within our selection.
+    let selection: &[DeviceMetric] = match &job.recovery {
+        Some(Recovery::Reconciling(rows)) => rows,
+        _ => &[],
+    };
+    if closed {
+        // Confirm the execution identity and the final offset with an empty report.
+        batch.offset = job
+            .report
+            .offset
+            .checked_add(selection.len() as i64)
+            .ok_or_else(|| CliError::usage("Invalid metric recovery offset."))?;
+    }
+    let accepted = (batch.offset - job.report.offset) as usize;
+    let Some(remaining) = selection.get(accepted..) else {
+        return Err(CliError::usage(
+            "Workspace metrics changed during recovery. Check the original run before syncing.",
+        ));
+    };
+    let mut rows = remaining.iter().cloned();
     loop {
         batch.metrics = rows.by_ref().take(METRIC_BATCH_SIZE).collect();
         if rows.len() == 0 {
@@ -466,17 +497,15 @@ async fn remove_committed(
     let count = cursor as usize;
     if history.len() < count {
         // Retention can prune events, but the run keeps its latest point.
-        // Only trust the old row count if there was no lost ACK or previous
-        // salvage and the restored prefix still ends at that exact point.
+        // The server cursor also accounts for a lost ACK. Verify the
+        // end of that prefix against every retained observation.
         let latest = client
             .runs()
             .get(&job.report.run_id)
             .await?
             .latest_metric
             .map(device_metric);
-        if job.recovery.is_none()
-            && job.report.offset == cursor
-            && latest.is_some()
+        if latest.is_some()
             && pending.get(..count).is_some_and(|prefix| {
                 prefix.last() == latest.as_ref() && prefix.ends_with(&history)
             })
@@ -491,18 +520,10 @@ async fn remove_committed(
             "Workspace metrics changed. Retry grad runs sync.",
         ));
     }
-    reconcile_rows(
-        history,
-        pending,
-        job.recovery == Some(Recovery::Reconciling),
-    )
+    reconcile_rows(history, pending)
 }
 
-fn reconcile_rows(
-    history: Vec<DeviceMetric>,
-    pending: &mut Vec<DeviceMetric>,
-    resuming: bool,
-) -> CliResult {
+fn reconcile_rows(history: Vec<DeviceMetric>, pending: &mut Vec<DeviceMetric>) -> CliResult {
     let mut committed = std::collections::HashMap::new();
     for (index, point) in history.into_iter().enumerate() {
         committed
@@ -511,22 +532,22 @@ fn reconcile_rows(
             .push((index, point));
     }
     let mut previous = None;
-    let mut conflict = false;
+    let mut gap = false;
     let mut ambiguous = false;
     pending.retain(|local| {
-        let Some(matches) = committed.get_mut(&(local.step, local.tokens)) else {
+        let matched = committed
+            .get_mut(&(local.step, local.tokens))
+            .and_then(|matches| {
+                let i = matches.iter().position(|(_, p)| p == local)?;
+                Some(matches.remove(i).0)
+            });
+        let Some(index) = matched else {
+            gap = true;
             return true;
         };
-        let Some(i) = matches.iter().position(|(_, p)| p == local) else {
-            // Different observations can be genuine retries. A conflicting
-            // row inside an otherwise committed prefix needs a fresh restore.
-            conflict |= !matches.is_empty();
-            return true;
-        };
-        let (index, _) = matches.remove(i);
-        // During a resumed salvage, restored gaps can legitimately precede
-        // rows appended in a previous pass.
-        ambiguous |= conflict || (!resuming && previous.is_some_and(|last| last > index));
+        // An unmatched observation before a committed one cannot be
+        // appended without turning it into an apparent optimizer rewind.
+        ambiguous |= gap || previous.is_some_and(|last| last > index);
         previous = Some(index);
         false
     });
