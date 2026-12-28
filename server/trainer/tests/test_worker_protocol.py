@@ -1249,6 +1249,33 @@ sys.exit(worker.serve_forever())
         result = self.worker(srv, StubRunner(checkpoint_at=None), complete_attempts=1).run_once()
         self.assertEqual(result["status"], "lease_lost")
 
+    def test_import_recovers_after_a_truncated_conflict(self) -> None:
+        for code, status in (("source_dataset_version_changed", "abandoned"), ("source_removed", "failed")):
+            with self.subTest(code=code):
+                srv = self.server(
+                    jobs=[import_job({"kind": "provider", "provider": "langfuse"})],
+                    fail_next={"complete": [409, 409]},
+                )
+                read = worker_module._read_reply
+                problem = srv._problem(409, code)
+                truncated = False
+
+                def read_reply(response, deadline):
+                    nonlocal truncated
+                    if response.status == 409 and not truncated:
+                        truncated = True
+                        raise ConnectionResetError()
+                    return read(response, deadline)
+
+                with mock.patch.object(srv, "_problem", return_value=problem), mock.patch.object(
+                    worker_module, "_read_reply", side_effect=read_reply
+                ):
+                    self.worker(srv, importer=StubImporter(batches=0)).run_once()
+                first, replay, recovery = srv.bodies("complete")
+                self.assertEqual(first["status"], "completed")
+                self.assertEqual(replay, first)
+                self.assertEqual(recovery["status"], status)
+
     def test_source_sync_conflicts_are_not_a_lost_lease(self) -> None:
         class Client:
             def __init__(self, code: str) -> None:
@@ -1388,7 +1415,11 @@ sys.exit(worker.serve_forever())
                 # The CLI translates a hangup to TERM. A supervisor may
                 # independently send TERM while the worker is saving.
                 if phase in ("training", "checkpointing"):
-                    signal.raise_signal(signal.SIGTERM)
+                    # The signal can interrupt logs.log while it holds its
+                    # lock. Detect re-entry without hanging the test process.
+                    with mock.patch.object(worker_module.logs, "log") as log:
+                        signal.raise_signal(signal.SIGTERM)
+                        log.assert_not_called()
 
             return run(*args, callbacks=replace(callbacks, on_phase=on_phase), **kwargs)
 

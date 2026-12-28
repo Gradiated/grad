@@ -376,9 +376,13 @@ class ProtocolClient:
                 try:
                     with exc:
                         body = _read_reply(exc.fp, deadline) if same_origin else b""
-                except (OSError, http.client.HTTPException):
-                    # Losing the problem detail does not erase the HTTP status.
-                    # In particular, never retry a rejected token as a network error.
+                except (OSError, http.client.HTTPException) as error:
+                    # Only the problem code distinguishes a sync conflict from
+                    # lease loss. Replay these idempotent requests to recover it.
+                    if exc.code == 409 and url.endswith(("/complete", "/source-page", "/source-records")):
+                        raise ServerUnreachable(f"{shown}: incomplete conflict response") from error
+                    # A rejected token or a progress conflict is definitive even
+                    # without its detail. Do not retry it as a network error.
                     body = b""
                 # A token file rotated between the read and the request: one retry
                 # with the new token (a body stream cannot be re-sent).
@@ -778,6 +782,8 @@ class TrainerWorker:
         claiming and save the running job if a checkpoint fits ``grace_s`` (default
         GRAD_RECLAIM_GRACE_SECONDS); otherwise hand it back at once. Either way the
         job is reported ``abandoned`` (``compute_reclaimed``) and requeues immediately."""
+        # Also runs in the main thread's signal handler. A signal can
+        # interrupt the logger while its lock is held, so log in the job instead.
         self._shutdown.set()
         state = self._current
         if state is None:
@@ -791,7 +797,6 @@ class TrainerWorker:
             if state.kind == "trainer":
                 # The session stops its op between micro-batches (it changes nothing and runs
                 # again later), saves the state and parks; past the grace, a hand-back.
-                _log(f"trainer {state.job_id}: compute reclaimed; parking (grace {grace:.0f}s)", "warn", grace_s=round(grace))
                 state.request_stop("reclaimed")
                 self._arm_deadline(state, grace)
                 return
@@ -803,11 +808,9 @@ class TrainerWorker:
                 <= grace
             )
             if fits:
-                _log(f"job {state.job_id}: compute reclaimed; checkpointing after the current step (grace {grace:.0f}s)", "warn", phase=state.phase, grace_s=round(grace))
                 state.request_stop("reclaimed")
                 self._arm_deadline(state, grace)
                 return
-            _log(f"job {state.job_id}: compute reclaimed; no time to checkpoint in phase {state.phase}; handing it back now", "warn", phase=state.phase, grace_s=round(grace))
             state.mark_handed_back()
             state.request_stop("reclaimed")
         # Too little time to save: hand the attempt back now (off the signal handler).
@@ -1264,6 +1267,7 @@ class TrainerWorker:
                 f"{kind} job {state.job_id} attempt {state.attempt} finished: {outcome or state.final_status}",
                 "info" if clean else "warn",
                 status=state.final_status,
+                stop_reason=state.stop_reason,
                 outcome=outcome,
                 tokens=state.max_tokens or None,
                 duration_s=round(time.monotonic() - started, 1),
@@ -1339,11 +1343,8 @@ class TrainerWorker:
                 # A terminal hangup and a supervisor shutdown can both deliver
                 # TERM. Only an explicit interrupt should cut short a save.
                 if signum == signal.SIGTERM:
-                    _log("shutdown in progress. Send SIGINT to force exit and interrupt checkpointing.", "warn")
                     return
-                _log("interrupted during shutdown; exiting immediately", "warn", signal=signum)
                 raise SystemExit(128 + signum)
-            _log("shutdown requested; checkpointing the current job if there is time", "warn", signal=signum)
             self.request_shutdown()
 
         signal.signal(signal.SIGTERM, _handle)
@@ -1700,6 +1701,11 @@ class TrainerWorker:
             # Compute is being reclaimed: keep this step (billed), then save it if there's time.
             if time.monotonic() + (state.checkpoint_seconds or 0.0) <= state.reclaim_deadline:
                 state.emergency = True
+                _log(
+                    "Saving a checkpoint before shutdown. Send SIGINT to force exit and interrupt the save.",
+                    "warn",
+                    step=state.step,
+                )
                 self._note(
                     state,
                     "log",
