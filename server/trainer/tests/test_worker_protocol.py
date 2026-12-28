@@ -440,6 +440,28 @@ class WorkerProtocolTests(unittest.TestCase):
                 self.assertNotIn("error", complete)
                 self.assertFalse(srv.calls("uploads"))
 
+    def test_stop_during_transient_error_prevents_retry(self) -> None:
+        # The first step waits for progress. A fast second step leaves it in flight.
+        for step, reason, status in ((1, "cancelled", "cancelled"), (2, "budget", "stopped_budget")):
+            with self.subTest(reason=reason):
+                srv = self.server(
+                    jobs=[train_job()],
+                    progress_reply=lambda n: {"should_stop": n == step, "stop_reason": reason},
+                )
+                runner = StubRunner()
+
+                def interrupted(*args, callbacks, **kwargs):
+                    for i in range(1, step + 1):
+                        callbacks.on_step({"step": i, "tokens": 100 * i, "loss": 1.0})
+                    raise worker_module.ServerUnreachable("evaluation upload interrupted")
+
+                with mock.patch.object(runner, "run", side_effect=interrupted):
+                    self.worker(srv, runner).run_once()
+                complete, = srv.bodies("complete")
+                self.assertEqual(complete["status"], status)
+                self.assertEqual(complete["tokens_processed"], 100 * step)
+                self.assertNotIn("reason", complete)
+
     def test_recipe_crash_after_cancellation_preserves_the_error(self) -> None:
         srv = self.server(jobs=[train_job()], progress_reply=lambda n: {"should_stop": True})
         runner = StubRunner()

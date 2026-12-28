@@ -1861,6 +1861,7 @@ class TrainerWorker:
         self.telemetry.set_phase("loading_model")
         failure: str | None = None
         out_of_memory = False
+        transient = False
         retried = False
         while True:
             shutil.rmtree(work, ignore_errors=True)
@@ -1893,8 +1894,7 @@ class TrainerWorker:
                 _log_traceback(f"job {state.job_id} failed")
                 if state.lease_lost or state.handed_back:
                     raise LeaseLost() from exc
-                if _transient(exc):
-                    return self._retry_later(state, str(exc))
+                transient = _transient(exc)
                 failure = str(exc) or type(exc).__name__
             if retry_tokens is None:
                 break
@@ -1909,12 +1909,14 @@ class TrainerWorker:
             config = {**config, "micro_batch_tokens": retry_tokens}
             retried = True
             self._phase(state, "loading_model")  # the retry reloads the model: not a hung step
+        if transient:
+            self._settle_progress(state)
         if state.lease_lost or state.handed_back:
             raise LeaseLost()
         if failure is not None:
-            # An OOM can race a stop acknowledged by the last step. No
-            # artifact was produced. Other recipe failures keep their error.
-            if out_of_memory:
+            # A stop acknowledged by the last step takes precedence over a
+            # recoverable failure. Permanent recipe errors keep their details.
+            if out_of_memory or transient:
                 if state.stop_reason == "reclaimed":
                     return self._hand_back(state)
                 if state.stop_reason == "cancelled":
@@ -1925,6 +1927,8 @@ class TrainerWorker:
                         "stop_reason": state.stop_reason,
                         "tokens_processed": state.max_tokens,
                     })
+            if transient:
+                return self._retry_later(state, failure)
             return self._complete(
                 state,
                 {"status": "failed", "error": failure[:4000], "tokens_processed": state.max_tokens},
