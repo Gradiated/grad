@@ -166,29 +166,45 @@ def message(item: dict[str, Any], default_role: str) -> dict[str, Any]:
     return msg
 
 
+def _result_content(content: Any) -> Any:
+    """A ``tool_result`` block's content: text or content blocks as they are, other data as JSON."""
+    if content is None or content == []:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list) and any(isinstance(b, str) or (isinstance(b, dict) and ("type" in b or "text" in b)) for b in content):
+        return content
+    return json.dumps(content, ensure_ascii=False)
+
+
 def turn_messages(item: dict[str, Any], default_role: str) -> list[dict[str, Any]]:
     """One provider turn as chat messages. Anthropic puts the results of parallel tool calls, and any
     text the user adds, in one user turn: each ``tool_result`` block becomes its own ``tool`` message
-    with its call's id, and the blocks around them keep the turn's role."""
+    with its call's id, and the blocks around them keep the turn's role and order."""
     content = item.get("content")
     if not isinstance(content, list) or not any(isinstance(b, dict) and b.get("type") == "tool_result" for b in content):
         return [message(item, default_role)]
-    base = {k: v for k, v in item.items() if k != "tool_calls"}
+    # The turn's own calls and reasoning belong to its first message, ahead of the results.
+    once = {k: item[k] for k in ("tool_calls", "reasoning_content", "reasoning") if item.get(k)}
+    base = {k: v for k, v in item.items() if k not in ("tool_calls", "reasoning_content", "reasoning")}
+    if "tool_calls" in once:  # as in ``message``, these replace the calls in the content
+        content = [b for b in content if not (isinstance(b, dict) and b.get("type") == "tool_use")]
     out: list[dict[str, Any]] = []
     rest: list[Any] = []
 
     def flush() -> None:
-        if rest:
-            turn = message({**base, "content": list(rest)}, default_role)
-            if turn["content"]:
+        if rest or once:
+            turn = message({**base, **once, "content": list(rest)}, default_role)
+            if turn["content"] or turn.get("tool_calls") or once:
                 out.append(turn)
             rest.clear()
+            once.clear()
 
     for block in content:
         if isinstance(block, dict) and block.get("type") == "tool_result":
             flush()
             call_id = block.get("tool_use_id") or item.get("tool_call_id")
-            out.append(message({**base, "role": "tool", "content": block.get("content") or "", "tool_call_id": call_id}, "tool"))
+            out.append(message({"content": _result_content(block.get("content")), "tool_call_id": call_id}, "tool"))
         else:
             rest.append(block)
     flush()

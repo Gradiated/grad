@@ -1405,6 +1405,46 @@ class ConnectorEdgeCaseTests(unittest.TestCase):
         self.assertIn("response:weather", text)
         self.assertIn("response:population", text)
 
+    def test_anthropic_results_inside_an_assistant_turn_follow_their_call(self) -> None:
+        use = {"type": "tool_use", "id": "t1", "name": "weather", "input": {"city": "Paris"}}
+        result = {"type": "tool_result", "tool_use_id": "t1", "content": "18C"}
+        text = {"type": "text", "text": "It is 18C."}
+        call = {"id": "t1", "type": "function", "function": {"name": "weather", "arguments": {"city": "Paris"}}}
+        for name, fields in {
+            "in content": {"content": [use, result, text]},
+            "in tool_calls": {"tool_calls": [call], "content": [result, text]},
+            "in both": {"tool_calls": [call], "content": [use, result, text]},
+        }.items():
+            with self.subTest(name):
+                turn = {"role": "assistant", "train": True, "reasoning_content": "Look it up.", **fields}
+                messages = coerce_messages([{"role": "user", "content": "Weather?"}, turn])
+                self.assertEqual(
+                    messages[1:],
+                    [
+                        {"role": "assistant", "content": "", "tool_calls": [call], "train": True, "reasoning_content": "Look it up."},
+                        {"role": "tool", "content": "18C", "tool_call_id": "t1"},
+                        {"role": "assistant", "content": "It is 18C.", "train": True},
+                    ],
+                )
+                # The turn's train flag stays off the result: only assistant turns can be trained.
+                trained = render_chat(messages).trained_text
+                self.assertIn("weather", trained)
+                self.assertIn("It is 18C.", trained)
+                self.assertNotIn("<tool_response>", trained)
+
+    def test_anthropic_result_data_is_kept_as_json(self) -> None:
+        for content, expected in (
+            (0, "0"),
+            (False, "false"),
+            ({"city": "Zürich", "temp": 18}, '{"city": "Zürich", "temp": 18}'),
+            ([{"temp": 18}], '[{"temp": 18}]'),
+            ([], ""),
+            (None, ""),
+        ):
+            with self.subTest(content=content):
+                turn = {"role": "user", "name": "alice", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": content}]}
+                self.assertEqual(coerce_messages([turn]), [{"role": "tool", "content": expected, "tool_call_id": "t1"}])
+
     def test_native_records_pass_through(self) -> None:
         rows = [
             {"prompt": "p", "chosen": "c", "rejected": "r", "group_id": 7},
