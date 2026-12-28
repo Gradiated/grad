@@ -51,7 +51,7 @@ from . import bulk_import
 from . import dataset_jobs
 from . import limits, logs, prewarm
 from . import import_runner as connector_import_runner
-from .bundles import MAX_UPLOAD_BYTES, bundle_directory, extract_bundle
+from .bundles import MAX_UPLOAD_BYTES, BundleInfo, bundle_directory, extract_bundle
 from .errors import GPUOutOfMemoryError, InvalidManifestError, SourceUnavailableError
 from .gpu import ALLOC_CONF, release_gpu_memory
 from .loggers import Loggers
@@ -1403,7 +1403,8 @@ class TrainerWorker:
         signal.signal(signal.SIGTERM, _handle)
         signal.signal(signal.SIGINT, _handle)
         sweep_stale_job_dirs(self.workdir)
-        self._start_prewarm()
+        if not os.environ.get("GRAD_COMPUTE_LOCK"):
+            self._start_prewarm()
         try:
             return self._serve()
         finally:
@@ -1422,7 +1423,11 @@ class TrainerWorker:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 return None
-            return self.run_once()
+            try:
+                return self.run_once()
+            finally:
+                self._stop_prewarm()
+                self._prewarm_resume = False  # never warm a shared GPU while idle
 
     def _serve(self) -> int:
         if self.termination_notice == "aws":
@@ -1683,6 +1688,10 @@ class TrainerWorker:
         with recording_setup(self._prewarm_setup_hook) as setup:
             state.begin_setup()
             state.setup = setup
+            # A private GPU is reserved only between claim and hand-back.
+            # Overlap cold compilation with the first weight download.
+            if os.environ.get("GRAD_COMPUTE_LOCK") and self.prewarm_device and _triton_entries() == 0:
+                self._start_prewarm()
             return self._setup_and_train(job, state, job_dir)
 
     def _setup_and_train(
@@ -1804,18 +1813,34 @@ class TrainerWorker:
                     "until a checkpoint saves, an interruption restarts from the last saved one.",
                 )
 
+        # The writer serializes saves and joins before the recipe returns.
+        # Keep at most one packed backup through a transient outage.
+        pending: tuple[int, float | None, BundleInfo, dict[str, Any]] | None = None
+
+        def clear_pending() -> None:
+            nonlocal pending
+            if pending:
+                pending[2].path.unlink(missing_ok=True)
+                pending = None
+
         def on_checkpoint(
             step: int,
             eval_score: float | None,
-            checkpoint_dir: Path,
+            checkpoint_dir: Path | BundleInfo,
             metadata: dict[str, Any],
         ) -> None:
+            nonlocal pending
             # The training loop calls this from its checkpoint thread, one checkpoint at a
             # time and in order, while training continues.
             if state.stop_reason == "lease_lost" or state.handed_back:
                 return
             bundle = job_dir / f"checkpoint-{step}.grad.tar.gz"
             started = time.monotonic()
+            info = None
+            if isinstance(checkpoint_dir, BundleInfo):
+                pending = None  # one retry, using the original packed file
+            elif pending and pending[0] == step:
+                clear_pending()  # a fresh save will reuse this path
 
             def decide() -> tuple[str, dict[str, Any]]:
                 # The save the worker hands the run back on (below) is the one a reclaim asked
@@ -1837,7 +1862,7 @@ class TrainerWorker:
             try:
                 inner = dict(metadata.get("manifest") or {})
                 fmt = metadata.get("artifact_format") or inner.get("format")
-                info = bundle_directory(
+                info = checkpoint_dir if isinstance(checkpoint_dir, BundleInfo) else bundle_directory(
                     checkpoint_dir,
                     bundle,
                     manifest={**inner, "kind": "checkpoint", "step": step, "format": fmt},
@@ -1868,17 +1893,21 @@ class TrainerWorker:
                 reason = reason if registering else decide()[0]
                 self.telemetry.observe_checkpoint(None, reason=reason, ok=False)
                 raise
-            except ServerError as exc:
-                reason = reason if registering else decide()[0]
-                if exc.status == 409:
-                    _log(f"checkpoint step {step} ignored: {exc}", "warn", step=step, reason=reason)
-                else:
-                    checkpoint_failed(step, reason, exc)
             except Exception as exc:
                 reason = reason if registering else decide()[0]
-                checkpoint_failed(step, reason, exc)
+                if isinstance(exc, ServerError) and exc.status == 409:
+                    _log(f"checkpoint step {step} ignored: {exc}", "warn", step=step, reason=reason)
+                else:
+                    if (
+                        isinstance(checkpoint_dir, Path) and info is not None
+                        and isinstance(exc, (ServerError, ServerUnreachable)) and _transient(exc)
+                    ):
+                        clear_pending()
+                        pending = (step, eval_score, info, metadata)
+                    checkpoint_failed(step, reason, exc)
             else:
                 # Registered: nothing from here on can count it as a lost save.
+                clear_pending()
                 state.checkpoint_failures = 0
                 took = time.monotonic() - started
                 try:
@@ -1894,7 +1923,8 @@ class TrainerWorker:
                 except Exception:
                     _log_traceback(f"checkpoint step {step} saved, but reporting it failed", step=step)
             finally:
-                bundle.unlink(missing_ok=True)
+                if not pending or pending[2].path != bundle:
+                    bundle.unlink(missing_ok=True)
                 if state.checkpoint_started is not None:
                     state.checkpoint_seconds = time.monotonic() - state.checkpoint_started
             # As decided before the post, unless the notice landed during the post itself.
@@ -1966,6 +1996,7 @@ class TrainerWorker:
                 "warn",
                 micro_batch_tokens=retry_tokens,
             )
+            clear_pending()
             config = {**config, "micro_batch_tokens": retry_tokens}
             retried = True
             self._phase(state, "loading_model")  # the retry reloads the model: not a hung step
@@ -2060,6 +2091,9 @@ class TrainerWorker:
                 return self._complete(state, {"status": "failed", "error": str(exc), "tokens_processed": tokens})
             # The server stores the bundle's own manifest: files, format_version, created_by.
             payload["manifest"] = info.manifest
+            if pending and not self._shutdown.is_set() and state.stop_reason != "cancelled":
+                _log(f"Retrying checkpoint step {pending[0]} after reconnecting")
+                on_checkpoint(*pending)
         self._phase(state, "completing")
         return self._complete(state, payload)
 

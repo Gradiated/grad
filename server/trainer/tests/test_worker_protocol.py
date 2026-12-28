@@ -1155,9 +1155,44 @@ sys.exit(worker.serve_forever())
                 saved, lost = ([], [reason]) if failing else ([reason], [])
                 self.assertEqual((labels.reasons, labels.failed), (saved, lost))
 
+    def test_reconnect_retries_only_the_newest_packed_checkpoint(self) -> None:
+        srv = self.server(jobs=[train_job()], fail_next={"uploads": [503] * 6})
+        worker = self.worker(srv, StubRunner(checkpoint_at=(1, 3)))
+        with mock.patch.object(worker_module, "bundle_directory", wraps=bundle_directory) as pack:
+            self.assertEqual(worker.run_once()["status"], "completed")
+        self.assertEqual(pack.call_count, 3)  # two checkpoints and the final model
+        self.assertEqual([c["step"] for c in srv.bodies("checkpoints")], [3])
+        self.assertEqual([b["kind"] for b in srv.bodies("uploads")][-2:], ["artifact", "checkpoint"])
+
+    def test_failed_registration_retries_once_without_failing_the_run(self) -> None:
+        srv = self.server(jobs=[train_job()], checkpoint_status=503)
+        self.assertEqual(self.worker(srv).run_once()["status"], "completed")
+        uploads = srv.bodies("uploads")
+        self.assertEqual([u["kind"] for u in uploads], ["checkpoint", "artifact", "checkpoint"])
+        self.assertEqual(uploads[0]["sha256"], uploads[2]["sha256"])
+
+    def test_private_worker_warms_only_a_reserved_cold_gpu(self) -> None:
+        srv = self.server(jobs=[train_job(), train_job()])
+        worker = self.worker(srv, gpu={"name": "L40S"}, prewarm_kernels=True)
+        worker.prewarm_device = "cuda:0"
+        warm = mock.Mock()
+        warm.stop.return_value = True
+        warm.alive.return_value = False
+        with (
+            mock.patch.dict(os.environ, GRAD_COMPUTE_LOCK=str(Path(self.tmp.name) / "gpu.lock")),
+            mock.patch.object(worker_module, "_triton_entries", return_value=0) as entries,
+            mock.patch.object(worker_module.prewarm.Prewarm, "start", return_value=warm) as start,
+        ):
+            self.assertEqual(worker._poll()["status"], "completed")
+            warm.stop.assert_called_once()
+            self.assertFalse(worker._prewarm_resume)
+            entries.return_value = 10
+            self.assertEqual(worker._poll()["status"], "completed")
+            start.assert_called_once_with("L40S", device="cuda:0")
+
     def test_a_saved_checkpoint_whose_report_fails_is_not_counted_lost(self) -> None:
         # Steps 1 and 3 fail to upload; step 2 registers, then reporting it raises. Step 2
-        # is saved, not lost, and ends the streak, so step 3's failure warns again.
+        # ends the streak, so step 3 warns again before its retry succeeds.
         for error in (RuntimeError("telemetry is down"), ServerError(503, "down", "push failed", "push")):
             with self.subTest(error=type(error).__name__):
                 srv = self.server(jobs=[train_job()], fail_next={"uploads": [500, 500, 500, None, 500, 500, 500]})
@@ -1165,8 +1200,8 @@ sys.exit(worker.serve_forever())
                 worker = self.worker(srv, StubRunner(checkpoint_at=(1, 2, 3)), telemetry=labels)
                 with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                     self.assertEqual(worker.run_once()["status"], "completed")
-                self.assertEqual([c["step"] for c in srv.bodies("checkpoints")], [2])
-                self.assertEqual((labels.reasons, labels.failed), (["periodic"], ["periodic", "periodic"]))
+                self.assertEqual([c["step"] for c in srv.bodies("checkpoints")], [2, 3])
+                self.assertEqual((labels.reasons, labels.failed), (["periodic"] * 2, ["periodic"] * 2))
                 warnings = [e["message"] for e in srv.bodies("events") if e["type"] == "warning"]
                 lost = [w for w in warnings if "was not saved" in w]
                 self.assertEqual(len(lost), 2, warnings)

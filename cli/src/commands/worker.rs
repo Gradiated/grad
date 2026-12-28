@@ -185,9 +185,7 @@ async fn start(
     let (url, dir) = worker_location(c, &name).await?;
     crate::local::private_dir(&dir)?;
     let setup = fs::File::create(dir.join("register.lock"))?;
-    setup
-        .try_lock()
-        .map_err(|_| CliError::usage("Worker registration already in progress."))?;
+    let registration = setup.try_lock();
     // Fail fast before starting another Python runtime. The trainer still
     // takes the exclusive lock itself to arbitrate concurrent starts.
     if let Ok(lock) = fs::File::options()
@@ -200,6 +198,11 @@ async fn start(
             )));
         }
     }
+    registration.map_err(|_| {
+        CliError::usage(format!(
+            "{name} is already starting on this machine. Check `grad worker list` for readiness."
+        ))
+    })?;
     let key = dir.join("credential");
     let existing = if c.workers().await?.data.iter().any(|w| w.name == name) {
         Some(fs::read_to_string(&key).map_err(|_| {
@@ -246,7 +249,6 @@ async fn start(
         .await.map_err(|e| if e.status()==409 {
             CliError::usage("Worker name already registered. Choose a different name or revoke the old registration with grad worker revoke NAME.")
         } else {e.into()})?;
-    drop(setup);
     cmd.env("GRAD_COMPUTE_LOCK", crate::native::reservation_path()?)
         .env("GRAD_DRAIN_PATH", dir.join("drain"))
         .env("GRAD_WORKER_ID", &w.id)
@@ -323,6 +325,8 @@ async fn start(
             log.display()
         )));
     }
+    // Keep the registration lock until the worker has acquired its own
+    // lock. A foreground start owns the registration until it exits.
     #[cfg(unix)]
     let mut shutdown = ctx.shutdown.subscribe();
     #[cfg(unix)]

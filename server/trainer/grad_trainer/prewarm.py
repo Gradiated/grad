@@ -320,7 +320,7 @@ class Prewarm:
             stdin=subprocess.DEVNULL,
             start_new_session=True,  # a terminal's Ctrl-C reaches the worker, which stops it
         )
-        logs.log("info", "prewarming GPU kernels in the background while waiting for a job", pid=process.pid)
+        logs.log("info", "prewarming GPU kernels in the background", pid=process.pid)
         return cls(process)
 
     def alive(self) -> bool:
