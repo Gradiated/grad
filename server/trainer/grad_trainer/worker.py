@@ -232,6 +232,30 @@ def worker_token_from_env(env: Mapping[str, str]) -> str | TokenSource | None:
     return env.get("TRAINER_API_KEY") or env.get("GRAD_API_KEY") or env.get("GRADIATED_API_KEY")
 
 
+def _read_reply(response: Any, deadline: float | None) -> bytes:
+    if deadline is None or not isinstance(response, http.client.HTTPResponse):
+        return response.read()
+
+    # urllib's timeout is per socket operation. Recalculate it after the
+    # headers and before each body read, including for a trickling response.
+    # CPython exposes the connection through the buffered SocketIO reader.
+    sock = getattr(getattr(response.fp, "raw", None), "_sock", None)
+    body = bytearray()
+    while not response.isclosed():
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("POST deadline elapsed")
+        if sock is not None:
+            sock.settimeout(min(sock.gettimeout() or remaining, remaining))
+        chunk = response.read1(65536)
+        if not chunk:
+            if response.length:
+                raise http.client.IncompleteRead(bytes(body), response.length)
+            break
+        body.extend(chunk)
+    return bytes(body)
+
+
 class ProtocolClient:
     """Stdlib HTTP client that never follows redirects and only sends the worker
     token to the grad-server origin."""
@@ -286,6 +310,7 @@ class ProtocolClient:
         data: bytes | BinaryIO | None = None,
         headers: dict[str, str] | None = None,
         timeout_s: float | None = None,
+        deadline: float | None = None,
     ) -> Any:
         full = self.resolve(url)
         same_origin = self._same_origin(full)
@@ -310,9 +335,18 @@ class ProtocolClient:
                 destination = full.replace("http://seaweedfs:8333/", f"http://127.0.0.1:{int(port)}/", 1)
             req = urllib.request.Request(destination, data=data, headers=hdrs, method=method)
             try:
-                return self._opener.open(req, timeout=timeout_s or self.timeout_s)
+                timeout = timeout_s or self.timeout_s
+                if deadline is not None:
+                    timeout = min(timeout, deadline - time.monotonic())
+                    if timeout <= 0:
+                        raise ServerUnreachable("POST deadline elapsed")
+                return self._opener.open(req, timeout=timeout)
             except urllib.error.HTTPError as exc:
-                body = exc.read() if same_origin else b""
+                try:
+                    with exc:
+                        body = _read_reply(exc.fp, deadline) if same_origin else b""
+                except (OSError, http.client.HTTPException) as error:
+                    raise ServerUnreachable(f"{shown}: response lost ({error!r})") from error
                 # A token file rotated between the read and the request: one retry
                 # with the new token (a body stream cannot be re-sent).
                 if exc.code == 401 and retry_401 and self._rotating and not hasattr(data, "read"):
@@ -335,20 +369,17 @@ class ProtocolClient:
         body = json.dumps(payload).encode("utf-8")
         delays = backoff_delays(self.retry_base_s, self.retry_cap_s)
         for attempt in range(1, attempts + 1):
-            if deadline is not None:
-                timeout_s = min(timeout_s or self.timeout_s, deadline - time.monotonic())
-                if timeout_s <= 0:
-                    raise ServerUnreachable("POST deadline elapsed")
             try:
                 with self._open(
                     "POST",
                     path,
                     data=body,
                     timeout_s=timeout_s,
+                    deadline=deadline,
                     headers={"Content-Type": "application/json"},
                 ) as resp:
                     try:
-                        raw = resp.read()
+                        raw = _read_reply(resp, deadline)
                     except (http.client.HTTPException, OSError) as exc:
                         raise ServerUnreachable(f"{path}: response lost ({exc!r})") from exc
                 return json.loads(raw) if raw else {}
@@ -1588,12 +1619,11 @@ class TrainerWorker:
             limit = time.monotonic() + 2.0
             deadline = limit if deadline is None else min(limit, deadline)
         if state.progress is not None:
-            # A revoked attempt cannot send another POST. If log() is still
-            # running, the reporter can finish its trackers as it unwinds.
-            if state.lease_lost and not self._shutdown.is_set() and not state.tracker_logged.is_set():
-                state.progress.add_done_callback(lambda _: trackers.finish(state.final_status))
-                return
+            # Give a recycling worker time to finish. If logging outlives that
+            # window on a revoked attempt, a continuing worker can finish later.
             if deadline is None or not state.tracker_logged.wait(max(0.0, deadline - time.monotonic())):
+                if state.lease_lost and not self._shutdown.is_set():
+                    state.progress.add_done_callback(lambda _: trackers.finish(state.final_status))
                 return
         trackers.finish(state.final_status, deadline=deadline)
 

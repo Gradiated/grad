@@ -453,18 +453,43 @@ class WorkerProtocolTests(unittest.TestCase):
                 self.assertEqual(len(srv.bodies("progress")), steps)  # every report is in before /complete
                 self.assertEqual(srv.bodies("uploads"), [])
 
+    def test_progress_deadline_includes_response_body(self) -> None:
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        class SlowProxy(BaseHTTPRequestHandler):
+            def log_message(self, *_args: Any) -> None:
+                pass
+
+            def do_POST(self) -> None:
+                self.rfile.read(int(self.headers["Content-Length"]))
+                time.sleep(0.35)
+                self.send_response(200)
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"{")
+                time.sleep(0.4)
+                self.wfile.write(b"}")
+
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), SlowProxy)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        client = ProtocolClient(f"http://127.0.0.1:{httpd.server_port}", KEY)
+        with self.assertRaises(worker_module.ServerUnreachable):
+            client.post_json("/progress", {}, deadline=time.monotonic() + 0.55)
+
     def test_slow_progress_can_still_cancel_training(self) -> None:
         srv = self.server(jobs=[train_job()], progress_reply=lambda _: {"should_stop": True})
         worker = self.worker(srv, StubRunner(checkpoint_at=None))
         worker.background_report_max_step_s = 0
-        open_request = worker.client._open
+        open_request = worker.client._opener.open
 
-        def slow(method, path, **kwargs):
-            if path.endswith("/progress") and (kwargs.get("timeout_s") or worker.client.timeout_s) < 14:
-                raise worker_module.ServerUnreachable("response timed out")
-            return open_request(method, path, **kwargs)
+        def slow(request, timeout):
+            if request.full_url.endswith("/progress") and timeout < 14:
+                raise TimeoutError("response timed out")
+            return open_request(request, timeout=timeout)
 
-        with mock.patch.object(worker.client, "_open", side_effect=slow):
+        with mock.patch.object(worker.client._opener, "open", side_effect=slow):
             worker.run_once()
         complete, = srv.bodies("complete")
         self.assertEqual((complete["status"], complete["tokens_processed"]), ("cancelled", 100))
@@ -488,18 +513,18 @@ class WorkerProtocolTests(unittest.TestCase):
                 nonlocal now
                 now += delay
 
-            def respond(*args, timeout_s, **kwargs):
+            def respond(request, timeout):
                 nonlocal now
-                timeouts.append(timeout_s)
+                timeouts.append(timeout)
                 if len(timeouts) == 1:
-                    now += min(timeout_s, first_delay)
-                    if lost_reply or timeout_s <= first_delay:
-                        raise worker_module.ServerUnreachable("response lost")
+                    now += min(timeout, first_delay)
+                    if lost_reply or timeout <= first_delay:
+                        raise TimeoutError("response lost")
                 return contextlib.nullcontext(io.BytesIO(b"{}"))
 
             worker.client.sleep = backoff
             with (
-                mock.patch.object(worker.client, "_open", side_effect=respond),
+                mock.patch.object(worker.client._opener, "open", side_effect=respond),
                 mock.patch.object(worker_module, "backoff_delays", return_value=iter([1.0])),
                 mock.patch.object(worker_module, "time") as clock,
             ):
@@ -619,6 +644,31 @@ class WorkerProtocolTests(unittest.TestCase):
         self.assertIn(f"saving a checkpoint at step {progress[-1]}", logs[1])
         self.assertNotIn("spot", json.dumps(events).lower())
         self.assertNotIn("preempt", json.dumps(events).lower())
+
+    def test_worker_recycle_allows_tracker_to_finish_after_lease_loss(self) -> None:
+        from grad_trainer.loggers import KINDS
+
+        logging = threading.Event()
+        finished = threading.Event()
+
+        class Tracker:
+            def log(self, step, metrics):
+                logging.set()
+                time.sleep(0.6)
+
+            def finish(self, status):
+                finished.set()
+
+        srv = self.server(
+            jobs=[{**train_job(), "loggers": [{"kind": "test"}]}],
+            heartbeat_reply=lambda _: (409, {}) if logging.is_set() else (200, {}),
+        )
+        worker = self.worker(srv, max_jobs=1)
+        with mock.patch.dict(KINDS, test=lambda *_: Tracker()):
+            self.assertEqual(worker._serve(), 0)
+        self.assertTrue(finished.is_set(), "worker exited before its tracker finished")
+        self.assertEqual(srv.bodies("progress"), [])
+        self.assertEqual(srv.bodies("complete"), [])
 
     def test_lease_loss_finishes_a_slow_tracker_after_logging_returns(self) -> None:
         worker = self.worker(self.server())
