@@ -14261,7 +14261,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/Problem"
         "410":
-          description: Local workspace returns dataset_deleted when the original dataset was deleted. Use a new key for a new write.
+          description: Replaying an upload import after deleting its dataset returns dataset_deleted. Use a new key for a new write.
           content:
             application/problem+json:
               schema:

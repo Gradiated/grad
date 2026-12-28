@@ -16,6 +16,57 @@ pub(crate) enum WriteOutcome {
     Replay,
 }
 
+/// Serialize with fold publication. A later fold must not restore older
+/// values for fields that have already been edited on the live dataset.
+pub(crate) async fn merge_metadata(
+    tx: &Transaction<'_>,
+    id: &str,
+    fields: &Value,
+) -> Result<(Value, Value), StoreError> {
+    let row = tx
+        .query_opt(
+            "UPDATE grad_datasets SET metadata=metadata || $2::jsonb, updated_at=now() WHERE id=$1
+             RETURNING metadata,to_jsonb(updated_at),version>ready_version",
+            &[&id, fields],
+        )
+        .await?
+        .ok_or(StoreError::NotFound)?;
+    if row.try_get::<_, bool>(2)? {
+        tx.execute(
+            "UPDATE grad_dataset_versions SET import_metadata=import_metadata - edits.keys
+             FROM (SELECT ARRAY(SELECT jsonb_object_keys($2::jsonb)) AS keys) edits
+             WHERE dataset_id=$1 AND state='pending' AND import_metadata ?| edits.keys",
+            &[&id, fields],
+        )
+        .await?;
+        if let Some(rubric) = fields.get("rubric") {
+            pending_benchmark_rubric(tx, id, Some(rubric)).await?;
+        }
+    }
+    Ok((row.try_get(0)?, row.try_get(1)?))
+}
+
+// A benchmark generates its default rubric at publication. Carry forward
+// a newer edit, or clear its staged override when a later benchmark wins.
+// Ordinary file imports keep their own rubrics.
+pub(crate) async fn pending_benchmark_rubric(
+    tx: &Transaction<'_>,
+    id: &str,
+    rubric: Option<&Value>,
+) -> Result<(), StoreError> {
+    let patch = rubric.map_or_else(|| json!({}), |r| json!({"rubric":r}));
+    tx.execute(
+        "UPDATE grad_dataset_versions v SET import_metadata=(coalesce(import_metadata,'{}') - 'benchmark' - 'rubric') || $2::jsonb
+         WHERE v.dataset_id=$1 AND v.state='pending' AND EXISTS (
+            SELECT FROM grad_dataset_parts p JOIN grad_jobs j ON j.id=p.job_id
+            WHERE p.dataset_id=v.dataset_id AND p.version=v.version
+              AND j.kind='import' AND j.payload->'source'->>'benchmark' IS NOT NULL
+         )",
+        &[&id,&patch],
+    ).await?;
+    Ok(())
+}
+
 pub struct DatasetRecords {
     pub id: String,
     pub name: String,
@@ -914,7 +965,9 @@ impl Store {
             .await?;
         let replayed = outcome == WriteOutcome::Replay;
         if !replayed && metadata.as_object().is_some_and(|m| !m.is_empty()) {
-            result["metadata"]=tx.query_one("UPDATE grad_datasets SET metadata=metadata || $2 WHERE id=$1 RETURNING metadata", &[&id,&metadata]).await?.try_get(0)?;
+            let (fields, updated) = merge_metadata(&tx, &id, &metadata).await?;
+            result["metadata"] = fields;
+            result["updated_at"] = updated;
         }
         tx.commit().await?;
         Ok((result, replayed))

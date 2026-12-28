@@ -119,11 +119,7 @@ async fn save_import_metadata(
             &[&ds, &version, metadata],
         ).await?;
     } else {
-        tx.execute(
-            "UPDATE grad_datasets SET metadata=metadata || $2::jsonb,updated_at=now() WHERE id=$1",
-            &[&ds, metadata],
-        )
-        .await?;
+        crate::datasets::merge_metadata(tx, ds, metadata).await?;
     }
     Ok(())
 }
@@ -176,7 +172,7 @@ impl Store {
             return Err(StoreError::IdempotencyReused);
         }
         if !row.try_get::<_, bool>(2)? {
-            return Err(StoreError::NotFound);
+            return Err(StoreError::DatasetDeleted);
         }
         self.import_record(ws, row.try_get(0)?, false).await
     }
@@ -778,18 +774,7 @@ impl Store {
                 {
                     // A later fold of this head must not overwrite this no-op import.
                     payload["benchmark_override_version"] = json!(version);
-                    // Supersede only earlier benchmarks. A pending file import
-                    // still owns its custom rubric when its rows become readable.
-                    tx.execute(
-                        "UPDATE grad_dataset_versions v SET import_metadata=import_metadata - 'benchmark' - 'rubric'
-                         WHERE v.dataset_id=$1 AND v.state='pending' AND v.import_metadata IS NOT NULL
-                         AND EXISTS (
-                            SELECT FROM grad_dataset_parts p JOIN grad_jobs j ON j.id=p.job_id
-                            WHERE p.dataset_id=v.dataset_id AND p.version=v.version
-                              AND j.kind='import' AND j.payload->'source'->>'benchmark' IS NOT NULL
-                         )",
-                        &[&ds],
-                    ).await?;
+                    crate::datasets::pending_benchmark_rubric(&tx, &ds, None).await?;
                     tx.execute(
                         "UPDATE grad_datasets SET metadata=metadata||$2::jsonb,updated_at=now() WHERE id=$1",
                         &[&ds, &metadata],

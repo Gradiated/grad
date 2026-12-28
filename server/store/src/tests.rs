@@ -567,14 +567,14 @@ async fn duplicate_inline_rows_wait_only_for_the_matching_version() {
     s.push_records("a", "tiny", &[json!({"prompt":"later"})], json!({}), None)
         .await
         .unwrap();
-    let payload = json!({"dataset":"tiny","source":{"kind":"upload","sha256":"a".repeat(64)},"dataset_metadata":{"origin":"local"}});
+    let mut payload = json!({"dataset":"tiny","source":{"kind":"upload","sha256":"a".repeat(64)},"dataset_metadata":{"origin":"local"}});
     let (job, _) = s
-        .import_dataset("a", payload, Some("retry"), Some(&rows[..1]))
+        .import_dataset("a", payload.clone(), Some("retry"), Some(&rows[..1]))
         .await
         .unwrap();
     assert_eq!(job["status"], "completed");
     assert!(job["dataset_version"].is_null());
-    let pending = json!({"dataset":"tiny","source":{"kind":"upload","sha256":"b".repeat(64)},"dataset_metadata":{"origin":"second"}});
+    let pending = json!({"dataset":"tiny","source":{"kind":"upload","sha256":"b".repeat(64)},"dataset_metadata":{"origin":"second","pending_only":true,"tag":"pending"}});
     let (job, _) = s
         .import_dataset("a", pending.clone(), Some("second"), Some(&rows[1..]))
         .await
@@ -584,6 +584,16 @@ async fn duplicate_inline_rows_wait_only_for_the_matching_version() {
         s.dataset("a", "tiny").await.unwrap().unwrap()["metadata"]["origin"],
         "local"
     );
+    // A newer edit to the published upload wins over the staged fields.
+    payload["dataset_metadata"]["origin"] = json!("latest");
+    s.import_dataset("a", payload, Some("edit"), Some(&rows[..1]))
+        .await
+        .unwrap();
+    let pushed = s
+        .push_records("a", "tiny", &rows[..1], json!({"tag":"push"}), None)
+        .await
+        .unwrap();
+    assert_eq!(pushed["metadata"], json!({"origin":"latest","tag":"push"}));
     assert_eq!(fold_as_worker(s, &rows, 2).await["status"], "completed");
     let (done, replayed) = s
         .import_dataset("a", pending, Some("second"), Some(&rows[1..]))
@@ -594,8 +604,8 @@ async fn duplicate_inline_rows_wait_only_for_the_matching_version() {
     assert_eq!(done["status"], "completed");
     assert_eq!(done["dataset_version"], 2);
     assert_eq!(
-        s.dataset("a", "tiny").await.unwrap().unwrap()["metadata"]["origin"],
-        "second"
+        s.dataset("a", "tiny").await.unwrap().unwrap()["metadata"],
+        json!({"origin":"latest","tag":"push","pending_only":true})
     );
     db.cleanup().await;
 }
@@ -1000,6 +1010,15 @@ async fn reclaimed_imports_keep_their_failure_budget_and_fence_old_claims() {
 
 #[tokio::test]
 async fn import_completion_leaves_a_pending_version_for_a_worker_fold() {
+    benchmark_publication(false).await;
+}
+
+#[tokio::test]
+async fn a_later_rubric_edit_wins_over_pending_benchmark_defaults() {
+    benchmark_publication(true).await;
+}
+
+async fn benchmark_publication(edit: bool) {
     let Some(db) = Database::new().await else {
         return;
     };
@@ -1111,6 +1130,16 @@ async fn import_completion_leaves_a_pending_version_for_a_worker_fold() {
         .await
         .unwrap();
     assert_eq!((row.get::<_, i32>(0), row.get::<_, i32>(1)), (1, 2));
+    let rubric = if edit {
+        let custom =
+            json!([{"name":"newer","kind":"validator","weight":1,"validator":"non_empty"}]);
+        s.push_records("a", "big", &existing, json!({"rubric":custom}), None)
+            .await
+            .unwrap();
+        custom
+    } else {
+        rubric
+    };
     let merged = [existing[0].clone(), rows[0].clone(), rows[1].clone()];
     assert_eq!(fold_as_worker(s, &merged, 3).await["status"], "completed");
     let dataset = s.dataset("a", "big").await.unwrap().unwrap();

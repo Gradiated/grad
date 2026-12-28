@@ -292,6 +292,21 @@ async fn exercise(url: String) {
     });
     legacy_filter_retries(&api, &store, &client).await;
     run_retries(&api, &client).await;
+    data(submit("temporary", "deleted", &source), 202).await;
+    assert_eq!(
+        api.request(Method::DELETE, "/v1/datasets/temporary")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        204
+    );
+    let gone = data(submit("temporary", "deleted", &source), 410).await;
+    assert_eq!(gone["code"], "dataset_deleted");
+    assert!(gone["detail"]
+        .as_str()
+        .unwrap()
+        .contains("new idempotency key"));
     dataset_push_retries(&api, tmp.path(), &sha).await;
     // The push test removed the shared staged upload. Both the original
     // import and a later key bound by content deduplication still replay.
