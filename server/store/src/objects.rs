@@ -204,10 +204,12 @@ fn s3_error_code(message: &str) -> Option<String> {
 fn failure(e: object_store::Error) -> Failure {
     if let object_store::Error::NotFound { source, .. } = &e {
         let message = source.to_string();
-        // Keep counting wrapped bucket errors. This fallback is for metrics only.
-        if message.contains("<Code>NoSuchBucket</Code>")
-            || s3_error_code(&message).as_deref() == Some("NoSuchBucket")
-        {
+        let missing_bucket = match s3_error_code(&message) {
+            Some(code) => code == "NoSuchBucket",
+            // Wrapped errors have no top-level code. This fallback is for metrics only.
+            None => message.contains("<Code>NoSuchBucket</Code>"),
+        };
+        if missing_bucket {
             return Failure::NoBucket;
         }
     }
@@ -1314,10 +1316,13 @@ mod tests {
         ] {
             assert!(matches!(failure(gone(body)), Failure::NoBucket), "{body}");
         }
-        assert!(matches!(
-            failure(gone("<Error><Code>NoSuchKey</Code></Error>")),
-            Failure::Store(StoreError::NotFound)
-        ));
+        for body in [
+            "<Error><Code>NoSuchKey</Code></Error>",
+            "<Error><Code>NoSuchKey</Code><!-- <Code>NoSuchBucket</Code> --></Error>",
+            "<Error><Code>NoSuchKey</Code><Message><![CDATA[<Code>NoSuchBucket</Code>]]></Message></Error>",
+        ] {
+            assert!(matches!(failure(gone(body)), Failure::Store(StoreError::NotFound)), "{body}");
+        }
         let missing = observe::<()>("test-no-bucket", async { Err(Failure::NoBucket) });
         assert!(matches!(missing.await, Err(StoreError::NotFound)));
         assert_eq!(count("test-no-bucket"), (1, 1));
