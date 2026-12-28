@@ -70,11 +70,11 @@ pub(super) async fn resume(
     let missing_snapshot = job.report.dataset_sha256.is_empty();
     // Decide from the local outbox alone. Automatic replay must not touch
     // a disconnected training volume for a run that needs explicit sync.
-    if !transfers && missing_snapshot && (parked || checkpoints::remaining(dir) != Some(0)) {
+    if !transfers && missing_snapshot && (parked || !checkpoints::is_empty(dir)) {
         return Ok(None);
     }
     if job.report.status == Status::Running || parked || missing_snapshot {
-        if !recover(ctx, &mut job, dir, parked)? {
+        if !recover(ctx, &mut job, dir, parked, transfers)? {
             return Ok(None);
         }
         job.save(dir)?;
@@ -102,7 +102,13 @@ fn available(result: Result<(), fs::TryLockError>) -> io::Result<bool> {
 
 // Keep the trainer idle throughout local validation, but release the
 // shared lock before any network transfers.
-fn recover(ctx: &Ctx, job: &mut Delivery, dir: &Path, parked: bool) -> CliResult<bool> {
+fn recover(
+    ctx: &Ctx,
+    job: &mut Delivery,
+    dir: &Path,
+    parked: bool,
+    transfers: bool,
+) -> CliResult<bool> {
     let guard = match File::open(job.directory.join(".run.lock")) {
         Ok(file) => Some(file),
         // Older runs predate the lock. New trainers create it before the snapshot.
@@ -114,7 +120,13 @@ fn recover(ctx: &Ctx, job: &mut Delivery, dir: &Path, parked: bool) -> CliResult
             return Ok(false);
         }
     }
-    if job.report.dataset_sha256.is_empty() {
+    let missing_snapshot = job.report.dataset_sha256.is_empty();
+    // The trainer may have published its first checkpoint between the
+    // outbox scan and this lock. Automatic replay never hashes archives.
+    if missing_snapshot && !transfers && !checkpoints::is_empty(dir) {
+        return Ok(false);
+    }
+    if missing_snapshot && transfers {
         let records = job.directory.join("records.sha256");
         let receipt = dir.join("bundle.sha256");
         let bundle = job.directory.join("artifact.grad.tar.gz");
@@ -182,4 +194,31 @@ fn recover(ctx: &Ctx, job: &mut Delivery, dir: &Path, parked: bool) -> CliResult
         Status::Failed
     };
     Ok(true)
+}
+
+#[test]
+fn automatic_recovery_skips_a_checkpoint_published_after_the_first_scan() {
+    let run = tempfile::tempdir().unwrap();
+    let outbox = tempfile::tempdir().unwrap();
+    let dir = outbox.path();
+    let ctx = Ctx::new(Default::default(), crate::output::Out::new(true));
+    let mut job: Delivery = serde_json::from_value(json!({
+        "directory": run.path(), "position": 0, "report": {"status":"running"},
+        "owner": {"server":"test", "workspace":"test", "identity":"test"}
+    }))
+    .unwrap();
+
+    let trainer = File::create(run.path().join(".run.lock")).unwrap();
+    trainer.lock().unwrap();
+    assert!(checkpoints::is_empty(dir));
+    // Publish before the reader acquires the trainer lock. A bad digest
+    // makes any accidental archive read fail deterministically.
+    let archive = dir.join(format!("1-{}.recovery", "0".repeat(64)));
+    fs::write(&archive, b"checkpoint").unwrap();
+    drop(trainer);
+    assert!(!recover(&ctx, &mut job, dir, false, false).unwrap());
+    assert!(job.report.dataset_sha256.is_empty());
+    assert!(archive.exists());
+    let error = recover(&ctx, &mut job, dir, false, true).unwrap_err();
+    assert!(error.message.contains("checkpoint has changed"));
 }

@@ -165,7 +165,7 @@ impl Delivery {
         Ok(self.report.dataset_sha256.is_empty()
             && !self.directory.join("records.sha256").try_exists()?
             && !dir.join("bundle.sha256").try_exists()?
-            && checkpoints::remaining(dir) == Some(0))
+            && checkpoints::is_empty(dir))
     }
 
     fn unavailable(&self) -> CliError {
@@ -246,9 +246,7 @@ impl Delivery {
             }
             if count < 128 {
                 if self.report.status != Status::Running {
-                    if !transfers
-                        && (self.bundle_sha.is_some() || checkpoints::remaining(dir) != Some(0))
-                    {
+                    if !transfers && (self.bundle_sha.is_some() || !checkpoints::is_empty(dir)) {
                         return Err(CliError::usage(
                             "Use grad runs sync to finish pending uploads.",
                         ));

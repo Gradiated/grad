@@ -48,6 +48,11 @@ fn pending(dir: &Path) -> CliResult<Vec<Pending>> {
     Ok(files)
 }
 
+// Even an empty or unreadable archive needs explicit sync to diagnose it.
+pub(super) fn is_empty(dir: &Path) -> bool {
+    pending(dir).is_ok_and(|files| files.is_empty())
+}
+
 // A legacy receipt can predate the first metric report. Its checkpoint
 // carries the original dataset digest even if no adapter was produced.
 pub(super) fn snapshot(dir: &Path) -> CliResult<Option<String>> {
@@ -156,6 +161,15 @@ pub(super) async fn upload(
         }
     }
     failure.map_or(Ok(()), |e| Err(e.into()))
+}
+
+#[test]
+fn zero_byte_checkpoint_still_needs_explicit_sync() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(format!("1-{}.recovery", "a".repeat(64)));
+    File::create(path).unwrap();
+    assert_eq!(remaining(dir.path()), Some(0));
+    assert!(!is_empty(dir.path()));
 }
 
 #[test]
