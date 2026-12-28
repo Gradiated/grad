@@ -500,15 +500,19 @@ async fn successful_publication_and_workspace_scoping() {
     };
     let s = &db.store;
     s.migrate().await.unwrap();
-    s.create_dataset("a", "test", &json!({})).await.unwrap();
-    s.append_records("a", "test", &[json!({"prompt":"abc"})], None)
+    let dataset = s.create_dataset("a", "test", &json!({})).await.unwrap();
+    let payload = json!({"dataset":"test","dataset_id":dataset["id"],"source":{"kind":"upload","sha256":"a"}});
+    let import = s
+        .import_inline("a", payload, None, &[json!({"prompt":"abc"})])
         .await
         .unwrap();
+    let id = import["id"].as_str().unwrap();
+    assert_eq!(
+        s.import_record("a", id, false).await.unwrap(),
+        Some(import.clone())
+    );
+    assert!(s.import_record("b", id, false).await.unwrap().is_none());
     let ds = s.dataset_records("a", "test", None).await.unwrap().unwrap();
-    let import = json!({"id":"imp_test","workspace_id":"a","dataset":"test","source":{"kind":"upload","sha256":"a"},"status":"completed"});
-    s.save_import("a", &import).await.unwrap();
-    assert_eq!(s.import("a", "imp_test").await.unwrap(), Some(import));
-    assert!(s.import("b", "imp_test").await.unwrap().is_none());
     let mut run_ids = Vec::new();
     for _ in 0..3 {
         let run = s
@@ -1294,8 +1298,11 @@ async fn import_worker_can_only_publish_parts_from_its_own_lease() {
     };
     let s = &db.store;
     s.migrate().await.unwrap();
-    let ds = s.create_dataset("a", "remote", &json!({})).await.unwrap();
-    let payload = json!({"dataset":"remote","dataset_id":ds["id"],"connector":"auto","source":{"kind":"hf","repo":"example/data"}});
+    let ds = s
+        .create_dataset("a", "remote", &json!({"keep":true}))
+        .await
+        .unwrap();
+    let payload = json!({"dataset":"remote","dataset_id":ds["id"],"connector":"auto","source":{"kind":"hf","repo":"example/data"},"dataset_metadata":{"origin":"example"}});
     let job = s
         .queue_import("a", &payload, Some("push_remote"))
         .await
@@ -1401,6 +1408,10 @@ async fn import_worker_can_only_publish_parts_from_its_own_lease() {
         "pending"
     );
     assert_eq!(fold_as_worker(s, &rows, 1).await["status"], "completed");
+    assert_eq!(
+        s.dataset("a", "remote").await.unwrap().unwrap()["metadata"],
+        json!({"keep":true,"origin":"example"})
+    );
     let published = s.import_record("a", id, false).await.unwrap().unwrap();
     assert_eq!(published["status"], "completed");
     assert_eq!(published["dataset_version"], 1);

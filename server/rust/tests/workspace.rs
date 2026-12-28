@@ -340,7 +340,7 @@ async fn committed_uploads_replay_after_expiry_without_reparsing_the_file() {
         ),
         (
             "datasets/imported/imports",
-            json!({"source":{"kind":"upload","upload_id":digest,"format":"jsonl"}}),
+            json!({"source":{"kind":"upload","upload_id":digest,"format":"jsonl"},"metadata":{"origin":"example"}}),
         ),
     ];
     let api = Api::start(dir.path()).await;
@@ -352,6 +352,10 @@ async fn committed_uploads_replay_after_expiry_without_reparsing_the_file() {
             .json(body);
         replies.push(json_response(request).await);
     }
+    assert_eq!(
+        api.get("datasets/imported").await["metadata"]["origin"],
+        "example"
+    );
     let records = api.get("datasets/imported/records").await;
     let messages = &records["data"][0]["messages"];
     assert_eq!(messages[0]["content"], "Hi");

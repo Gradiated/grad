@@ -380,6 +380,12 @@ async fn import(
             Json(job),
         ));
     }
+    let metadata = body.get("metadata").cloned().unwrap_or_else(|| json!({}));
+    if !metadata.is_object() {
+        return Err(Problem::invalid(
+            "Expected dataset metadata to be an object.",
+        ));
+    }
     let source = &body["source"];
     if source["kind"] != "upload" || !matches!(body["connector"].as_str(), None | Some("auto")) {
         return Err(Problem::unsupported(
@@ -413,7 +419,7 @@ async fn import(
             let id = store::id("imp");
             let now = store::now();
             let count = rows.len();
-            let data = append(db, &name, json!({}), rows, Some(&id))?;
+            let data = append(db, &name, metadata, rows, Some(&id))?;
             let job = json!({
                 "id":id,"workspace_id":"local","dataset":name,"dataset_id":data["id"],
                 "status":"completed","source":body["source"],"connector":"auto",

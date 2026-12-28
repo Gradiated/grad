@@ -387,9 +387,17 @@ class Dataset(APIObject):
         self._update_from(self._need_client().datasets.push(self.name, records, **kwargs))
         return self
 
-    def import_file(self, path: str | Path, *, connector: str = "auto", format: str = "auto") -> ImportJob:
+    def import_file(
+        self, path: str | Path, *,
+        connector: str = "auto",
+        format: str = "auto",
+        metadata: Mapping[str, Any] | None = None,
+        idempotency_key: str | None = None,
+    ) -> ImportJob:
         """Upload a JSONL/JSON/Parquet file and start an import job; call ``.wait()`` on it."""
-        job: ImportJob = self._need_client().datasets.import_file(self.name, path, connector=connector, format=format)
+        job: ImportJob = self._need_client().datasets.import_file(
+            self.name, path, connector=connector, format=format, metadata=metadata, idempotency_key=idempotency_key,
+        )
         return job
 
     def render(self, **kwargs: Any) -> RenderPreview:

@@ -583,6 +583,8 @@ type CreateEnvironmentRequest struct {
 
 // CreateImportRequest is generated from the OpenAPI schema.
 type CreateImportRequest struct {
+	// Metadata Keys merged into dataset metadata when a new import succeeds. Replaying an import leaves metadata unchanged.
+	Metadata  map[string]any                `json:"metadata,omitempty"`
 	Source    ImportSource                  `json:"source"`
 	Connector *CreateImportRequestConnector `json:"connector,omitempty"`
 }

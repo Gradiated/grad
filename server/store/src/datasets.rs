@@ -479,32 +479,6 @@ impl Store {
             records,
         }))
     }
-
-    pub async fn save_import(&self, workspace: &str, import: &Value) -> Result<(), StoreError> {
-        let dataset = self
-            .dataset(workspace, text(import, "dataset")?)
-            .await?
-            .ok_or(StoreError::NotFound)?;
-        let mut payload = import.clone();
-        payload["dataset_id"] = dataset["id"].clone();
-        // The server imported it inline: it is finished as it is created.
-        let saved = self.db().await?.query(
-            &format!("INSERT INTO grad_jobs (id,workspace_id,kind,status,attempt,max_attempts,payload,created_at,updated_at,finished_at)
-             VALUES ($1,$2,'import',$3,1,1,$4,now(),now(),now()) ON CONFLICT (id) DO NOTHING{}", crate::outcomes::returning()),
-            &[&text(import,"id")?, &workspace,&text(import,"status")?,&payload]
-        ).await?;
-        crate::outcomes::Finished::read(&saved, crate::outcomes::Failure::JobError)?.record();
-        Ok(())
-    }
-
-    pub async fn import(&self, workspace: &str, id: &str) -> Result<Option<Value>, StoreError> {
-        // Only serve the public projection of this store's own synchronous imports.
-        let row = self.db().await?.query_opt(
-            "SELECT payload - 'dataset_id' FROM grad_jobs WHERE workspace_id=$1 AND id=$2 AND kind='import'
-             AND payload->>'id'=id AND payload->>'workspace_id'=workspace_id", &[&workspace,&id]
-        ).await?;
-        Ok(row.map(|row| row.try_get(0)).transpose()?)
-    }
 }
 
 fn records_sha(rows: &[Value]) -> String {

@@ -385,7 +385,9 @@ describe("datasets and imports", () => {
     const file = path.join(dir, "traces.jsonl");
     writeFileSync(file, '{"messages":[]}\n');
 
-    const job = await ds.importFile(file, { connector: "openai_chat", format: "jsonl" }).wait();
+    const job = await ds.importFile(file, {
+      connector: "openai_chat", format: "jsonl", metadata: { source_name: "demo" }, idempotencyKey: "retry-42",
+    }).wait();
     expect(job.status).toBe("completed");
     expect(job.importedCount).toBe(3);
     expect(job.detectedScores).toEqual(["resolved"]);
@@ -401,7 +403,10 @@ describe("datasets and imports", () => {
     // A caller's own fetch gets the file's bytes as a stream with its Content-Length, not a FileBody it can't send.
     expect(put.headers.get("content-length")).toBe("16");
     expect(put.bytes?.toString()).toBe('{"messages":[]}\n');
+    expect(server.callsTo("POST", "/v1/uploads")[0]!.headers.get("idempotency-key")).not.toBe("retry-42");
+    expect(server.callsTo("POST", "/v1/datasets/support-prod/imports")[0]!.headers.get("idempotency-key")).toBe("retry-42");
     expect(server.lastBody("POST", "/v1/datasets/support-prod/imports")).toEqual({
+      metadata: { source_name: "demo" },
       source: { kind: "upload", upload_id: ticket["upload_id" as keyof typeof ticket], format: "jsonl" },
       connector: "openai_chat",
     });

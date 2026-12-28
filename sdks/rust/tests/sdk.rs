@@ -837,6 +837,8 @@ async fn import_file_uploads_without_the_bearer_token() {
             "support-prod",
             &file,
             &ImportFileOptions {
+                metadata: Some([("source_name".into(), json!("demo"))].into()),
+                idempotency_key: Some("retry-42".into()),
                 format: Some("jsonl".into()),
                 connector: Some("openai_chat".into()),
             },
@@ -855,13 +857,20 @@ async fn import_file_uploads_without_the_bearer_token() {
     );
     assert_eq!(put.body, content);
     assert!(put.query().contains("sig=abc"));
-    let imp = srv
+    let commit = srv
         .last("POST", "/v1/datasets/support-prod/imports")
-        .unwrap()
-        .json();
+        .unwrap();
+    assert_eq!(commit.header("idempotency-key"), Some("retry-42"));
+    assert_ne!(
+        srv.last("POST", "/v1/uploads")
+            .unwrap()
+            .header("idempotency-key"),
+        Some("retry-42")
+    );
+    let imp = commit.json();
     assert_eq!(
         imp,
-        json!({"source": {"kind": "upload", "upload_id": "up_1", "format": "jsonl"}, "connector": "openai_chat"})
+        json!({"source": {"kind": "upload", "upload_id": "up_1", "format": "jsonl"}, "connector": "openai_chat", "metadata":{"source_name":"demo"}})
     );
     let done = c.imports().wait("imp_1", &fast_wait()).await.unwrap();
     assert_eq!(done.imported_count, 3);

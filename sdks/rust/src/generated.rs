@@ -489,6 +489,9 @@ pub struct CreateEnvironmentRequest {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CreateImportRequest {
+    /// Keys merged into dataset metadata when a new import succeeds. Replaying an import leaves metadata unchanged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<BTreeMap<String, Value>>,
     pub source: ImportSource,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub connector: Option<CreateImportRequestConnector>,

@@ -36,6 +36,19 @@ All four SDKs and the CLI follow identical rules so switching between them has z
 
 Use [typed decision models](../docs/MODEL_CONTRACTS.md#use-a-trained-decision-model) for trained questions and [provider-native router inputs](../docs/ROUTER_PROVIDER_INPUTS.md) to select a generation model.
 
+## Retrying file imports
+
+Reuse one key for retries of the same import. A fresh upload ticket lets you retry after an upload URL expires. Changing the file or metadata under the same key fails. A new import merges metadata into the dataset on success. Replaying a completed import leaves the current metadata alone.
+
+| SDK | File import options |
+| --- | --- |
+| Python | `import_file(path, metadata=fields, idempotency_key=key)` or `push(path, metadata=fields, idempotency_key=key)` |
+| TypeScript | `importFile(path, { metadata: fields, idempotencyKey: key })` |
+| Go | `ImportFile(ctx, path, grad.WithImportMetadata(fields), grad.WithImportIdempotencyKey(key))` |
+| Rust | `ImportFileOptions { metadata: Some(fields), idempotency_key: Some(key), ..Default::default() }` |
+
+Upgrade the server before sending import metadata. In Rust, add `..Default::default()` to existing `ImportFileOptions` and `CreateImportRequest` literals that omit the new fields.
+
 ## Cross-language quick reference
 
 | Operation | Python | TypeScript | Go | Rust | CLI |

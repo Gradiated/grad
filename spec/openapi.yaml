@@ -1847,6 +1847,10 @@ components:
     CreateImportRequest:
       type: object
       properties:
+        metadata:
+          type: object
+          additionalProperties: {}
+          description: Keys merged into dataset metadata when a new import succeeds. Replaying an import leaves metadata unchanged.
         source:
           $ref: "#/components/schemas/ImportSource"
         connector:

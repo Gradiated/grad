@@ -146,8 +146,25 @@ async fn exercise(url: String) {
             .unwrap();
         assert_eq!(response.status(), 200);
     }
-    let source = json!({"source":{"kind":"upload","upload_id":sha}});
-    let import = api.post("/v1/datasets/demo/imports", &source, 202).await;
+    let source =
+        json!({"source":{"kind":"upload","upload_id":sha},"metadata":{"origin":"example"}});
+    let submit = |body: &Value| {
+        api.request(Method::POST, "/v1/datasets/demo/imports")
+            .header("Idempotency-Key", "retry-42")
+            .json(body)
+    };
+    let import = data(submit(&source), 202).await;
+    assert_eq!(data(submit(&source), 202).await["id"], import["id"]);
+    let mut changed = source.clone();
+    changed["metadata"]["origin"] = json!("changed");
+    assert_eq!(
+        data(submit(&changed), 422).await["code"],
+        "idempotency_key_reused"
+    );
+    assert_eq!(
+        api.get("/v1/datasets/demo").await["metadata"]["origin"],
+        "example"
+    );
     assert_eq!(import["imported_count"], 1);
     assert_eq!(
         api.post("/v1/datasets/demo/imports", &source, 202).await["id"],

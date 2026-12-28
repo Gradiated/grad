@@ -342,6 +342,8 @@ export interface CreateEnvironmentRequest {
 }
 
 export interface CreateImportRequest {
+  /** Keys merged into dataset metadata when a new import succeeds. Replaying an import leaves metadata unchanged. */
+  metadata?: Record<string, unknown> | undefined;
   source: ImportSource;
   connector?: "auto" | "grad_trajectories" | "openai_chat" | "gradiated" | "otel" | "langfuse" | "posthog" | "braintrust" | "langsmith" | undefined;
 }
