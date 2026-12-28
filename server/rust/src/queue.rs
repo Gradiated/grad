@@ -264,12 +264,17 @@ async fn event(
     Ok(StatusCode::NO_CONTENT)
 }
 
+fn invalid_tokens() -> Problem {
+    Problem::invalid("Expected a non-negative integer for tokens_processed.")
+}
+
 fn reported_tokens(req: &Value) -> Result<Option<i64>> {
     req.get("tokens_processed")
         .map(|value| {
-            value.as_i64().filter(|n| *n >= 0).ok_or_else(|| {
-                Problem::invalid("Expected a non-negative integer for tokens_processed.")
-            })
+            value
+                .as_i64()
+                .filter(|n| *n >= 0)
+                .ok_or_else(invalid_tokens)
         })
         .transpose()
 }
@@ -396,9 +401,9 @@ async fn checkpoint(
     Json(mut req): Json<Value>,
 ) -> Result<Json<Value>> {
     validate(&w, &mut req, Some(&id))?;
-    // Validate before reading the upload. The store commits usage with the checkpoint.
-    reported_tokens(&req)?;
     let lease = s.store.training_lease(&id, &req).await?;
+    // Fence stale attempts first, then validate before reading the upload.
+    reported_tokens(&req)?;
     let (key, bytes) = verified(&s, &lease, &req, None).await?;
     // A private checkpoint can resume only on its assigned machine. It
     // cannot bypass validation by being promoted into a serving release.
@@ -444,11 +449,17 @@ async fn complete(
         }
         _ => (),
     }
-    let tokens = reported_tokens(&req)?;
     let lease = match s.store.training_lease(&id, &req).await {
         Ok(lease) => lease,
         Err(grad_store::StoreError::Conflict) => {
-            let run = s.store.acknowledge_cancel(&id, &req).await?;
+            let run = s
+                .store
+                .acknowledge_cancel(&id, &req)
+                .await
+                .map_err(|e| match e {
+                    grad_store::StoreError::InvalidRecord => invalid_tokens(),
+                    other => other.into(),
+                })?;
             return Ok(Json(
                 json!({"job_id":id,"kind":"train","status":"cancelled",
                 "run":run,"artifact":null,"import":null,"eval":null,"trainer":null}),
@@ -456,6 +467,7 @@ async fn complete(
         }
         Err(error) => return Err(error.into()),
     };
+    let tokens = reported_tokens(&req)?;
     let status = req["status"]
         .as_str()
         .ok_or_else(|| Problem::invalid("Expected a completion status."))?;
