@@ -110,7 +110,7 @@ struct Delivery {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     final_bytes: Option<u64>,
     // Once the workspace has accepted an explicit recovery, only the
-    // checkpoint transfers remain. A later restore cannot reopen the cursor.
+    // model and checkpoint transfers remain. A restore cannot reopen the cursor.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     salvage_acked: bool,
     #[serde(default)]
@@ -128,6 +128,13 @@ fn outbox() -> CliResult<PathBuf> {
 const METRIC_BATCH_SIZE: usize = 128;
 
 #[derive(Clone, Copy, PartialEq)]
+enum Transfers {
+    Deferred,
+    Live,
+    Recovered,
+}
+
+#[derive(Clone, Copy, PartialEq)]
 enum MetricMode {
     Normal,
     ProgressOnly,
@@ -141,7 +148,8 @@ fn read_metrics(
     mode: MetricMode,
 ) -> io::Result<(Vec<DeviceMetric>, u64)> {
     // The trainer creates the log before publishing the adapter.
-    let completed = *status == Status::Completed;
+    let salvage = matches!(mode, MetricMode::Salvage(_));
+    let completed = *status == Status::Completed && !salvage;
     let file = match path.symlink_metadata() {
         Ok(meta) if meta.is_file() => File::open(path)?,
         Ok(_) => return Err(io::Error::other("Expected a regular metrics file.")),
@@ -200,7 +208,7 @@ fn read_metrics(
             damaged = true;
             continue;
         };
-        if damaged && !matches!(mode, MetricMode::Salvage(_)) {
+        if damaged && !salvage {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "A metric before the last readable row is corrupt.",
@@ -211,7 +219,7 @@ fn read_metrics(
             .or_else(|| row["eval_metrics"]["eval_loss"].as_f64());
         batch.push(point);
     }
-    if damaged && !matches!(status, Status::Failed | Status::Cancelled) {
+    if damaged && !salvage && !matches!(status, Status::Failed | Status::Cancelled) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "A metric row is corrupt.",
@@ -299,11 +307,20 @@ impl Delivery {
             && self.final_step.is_none()
     }
 
-    async fn flush(&mut self, client: &Client, dir: &Path, transfers: bool) -> CliResult<bool> {
+    async fn flush(
+        &mut self,
+        client: &Client,
+        dir: &Path,
+        transfers: Transfers,
+    ) -> CliResult<bool> {
         if !owner(client).is_some_and(|o| self.owner.matches(&o)) {
             return Err(CliError::usage(
                 "Sign back into the original workspace to deliver local results.",
             ));
+        }
+        if self.salvage_acked {
+            self.finish_transfers(client, dir, transfers).await?;
+            return Ok(false);
         }
         if self.report.dataset_sha256.is_empty() {
             self.verify_snapshot()?;
@@ -316,7 +333,7 @@ impl Delivery {
         // An older receipt can advance the workspace cursor, but only
         // explicit sync can verify its final step from the model archive.
         // Keep the terminal status on disk as we save each acknowledged batch.
-        let progress_only = !transfers && self.needs_final_step();
+        let progress_only = transfers == Transfers::Deferred && self.needs_final_step();
         let mode = if progress_only {
             MetricMode::ProgressOnly
         } else {
@@ -327,8 +344,24 @@ impl Delivery {
             return Ok(cancelled);
         }
 
-        // Retire the receipt only after every requested transfer has succeeded.
-        if !transfers && (self.bundle_sha.is_some() || !checkpoints::is_empty(dir)) {
+        self.finish_transfers(client, dir, transfers).await?;
+        Ok(cancelled)
+    }
+
+    // Retire the receipt only after every requested transfer has succeeded.
+    async fn finish_transfers(
+        &mut self,
+        client: &Client,
+        dir: &Path,
+        transfers: Transfers,
+    ) -> CliResult {
+        if transfers == Transfers::Deferred {
+            if (self.bundle_sha.is_none() || self.validation.is_some())
+                && checkpoints::is_empty(dir)
+            {
+                Self::remove_receipt(dir)?;
+                return Ok(());
+            }
             return Err(CliError::usage(
                 "Use grad runs sync to finish pending uploads.",
             ));
@@ -345,17 +378,12 @@ impl Delivery {
             self.validation = Some(import);
             self.save(dir)?;
         }
-        self.finish_checkpoints(client, dir).await?;
-        Ok(cancelled)
-    }
-
-    async fn finish_checkpoints(&mut self, client: &Client, dir: &Path) -> CliResult {
         checkpoints::upload(
             client,
             dir,
             &self.report.run_id,
             &self.owner,
-            Some(&self.report.dataset_sha256),
+            (transfers == Transfers::Recovered).then_some(self.report.dataset_sha256.as_str()),
             &mut self.backed_up_step,
         )
         .await?;
@@ -383,7 +411,7 @@ impl Delivery {
         let interrupted = matches!(status, Status::Failed | Status::Cancelled);
         let (metrics, position) = read_metrics(&path, self.position, status, mode).map_err(|e| {
             let mut hint = "Restore the original metrics.jsonl and retry grad runs sync.".to_owned();
-            if interrupted {
+            if mode == MetricMode::Normal && *status != Status::Running {
                 hint.push_str(&format!(
                     " If the metrics are permanently lost, use grad runs sync {} --discard-unsynced-metrics.",
                     self.report.run_id
@@ -394,7 +422,14 @@ impl Delivery {
                 format!("Cannot read {} for {}. {e}", path.display(), self.report.run_id),
             ).hint(hint)
         })?;
-        if interrupted && metrics.len() < METRIC_BATCH_SIZE {
+        if let MetricMode::Salvage(Some(limit)) = mode {
+            if position > limit {
+                return Err(self.unavailable());
+            }
+        }
+        if (interrupted || matches!(mode, MetricMode::Salvage(_)))
+            && metrics.len() < METRIC_BATCH_SIZE
+        {
             // Recheck at EOF before permanently closing the workspace cursor.
             let end = self.log_bytes()?;
             match boundary {
@@ -415,7 +450,16 @@ impl Delivery {
         let progress_only = mode == MetricMode::ProgressOnly;
         let mut reconcile = matches!(mode, MetricMode::Salvage(_));
         loop {
-            let (mut metrics, position) = self.metric_batch(mode)?;
+            let (mut metrics, position) = match self.metric_batch(mode) {
+                // A broken log must not prevent live cancellation. Poll with
+                // no metrics and keep the last acknowledged byte position.
+                Err(_) if self.report.status == Status::Running => {
+                    let mut probe = self.report.clone();
+                    probe.metrics.clear();
+                    return Ok(client.runs().report_device(&probe).await?.cancel_requested);
+                }
+                result => result?,
+            };
             // Determine EOF before removing any already committed points.
             let at_end = metrics.len() < METRIC_BATCH_SIZE;
             if reconcile && !metrics.is_empty() {
@@ -607,7 +651,7 @@ pub(super) async fn execute(
                 _=&mut backups=>unreachable!(),
                 cancel=async{
                     tokio::time::sleep(Duration::from_secs(2)).await;
-                    job.flush(&client,&dir,false).await.unwrap_or(false)
+                    job.flush(&client,&dir,Transfers::Deferred).await.unwrap_or(false)
                 }=>if cancel && !cancelled {
                     cancelled=true;
                     #[cfg(unix)]
@@ -649,7 +693,7 @@ pub(super) async fn execute(
             && matches!(
                 tokio::time::timeout(
                     Duration::from_secs(if cancelled || result.is_err() { 4 } else { 900 }),
-                    job.flush(&client, &dir, true)
+                    job.flush(&client, &dir, Transfers::Live)
                 )
                 .await,
                 Ok(Ok(_))

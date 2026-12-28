@@ -169,9 +169,15 @@ pub(super) async fn upload(
                 if !file.path.try_exists()? {
                     continue;
                 }
-                failure.get_or_insert_with(|| CliError::usage(format!(
-                    "Checkpoint changed before backup or has no matching readable dataset digest. Restore {} and retry grad runs sync.", file.path.display()
-                )));
+                failure.get_or_insert_with(|| match decoded {
+                    Err(e) if e.raw_os_error().is_some() => CliError::general(
+                        "checkpoint_unavailable",
+                        format!("Cannot read {}. {e}", file.path.display()),
+                    ).hint("Check drive access and permissions, then retry grad runs sync."),
+                    _ => CliError::usage(format!(
+                        "Checkpoint changed before backup or has no matching readable dataset digest. Restore {} and retry grad runs sync.", file.path.display()
+                    )),
+                });
                 continue;
             }
         }

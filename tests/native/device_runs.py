@@ -112,8 +112,30 @@ def exercise(home, args):
             assert not preview["submitted"] and not preview["dataset"]
             assert "Private flower" not in json.dumps(preview)
             assert not cli("runs", "list", user="observer")["data"]
-            sent = cli(*command, "--yes")
-            assert sent["run_id"] == preview["run_id"] and sent["model_import_id"]
+            if args.tiny:
+                # A damaged metric must not strand a valid model. Keep the
+                # normal import strict, then explicitly salvage the same run.
+                log = original / "metrics.jsonl"
+                rows = log.read_bytes().splitlines(keepends=True)
+                log.write_bytes(rows[0] + b"bad\n" + b"".join(rows[2:]) + b'{"step":')
+                cli(*command, "--yes", expect_error="--discard-unsynced-metrics")
+                run_id = preview["run_id"]
+                sync = ("runs", "sync", run_id, "--discard-unsynced-metrics")
+                bundle = original / "artifact.grad.tar.gz"
+                held = bundle.rename(home / "model-backup")
+                bundle.write_bytes(b"unrelated")
+                cli(*sync, expect_error="run_unavailable")
+                cli("runs", "get", run_id, user="observer", expect_error="not_found")
+                held.rename(bundle)
+                assert cli(*sync)["delivered"] == 1
+                points = cli("runs", "metrics", run_id, user="observer")["data"]
+                assert [p["step"] for p in points] == [json.loads(row)["step"] for row in rows[:1] + rows[2:]]
+                log.write_bytes(b"".join(rows))
+                sent = cli(*command, "--yes")
+            else:
+                sent = cli(*command, "--yes")
+                assert sent["model_import_id"]
+            assert sent["run_id"] == preview["run_id"]
             assert cli(*command, "--yes")["run_id"] == sent["run_id"]
             for _ in range(90):
                 run = cli("runs", "get", sent["run_id"], user="observer")
@@ -336,6 +358,10 @@ def exercise(home, args):
                     if outcome == "cancelled":
                         terminal["final_bytes"] = len(full_log)
                         state_file.write_text(json.dumps(terminal))
+                        log_path.write_bytes(full_log + first_row)
+                        cli("runs", "sync", terminal_id, "--discard-unsynced-metrics",
+                            expect_error="exceeds the trainer")
+                        assert json.loads(state_file.read_text()) == terminal
                         log_path.write_bytes(first_row)
                         cli("runs", "sync", terminal_id, expect_error="metrics.jsonl")
                     else:
@@ -572,7 +598,7 @@ def exercise(home, args):
                 older, repaired = sorted(cli("runs", "checkpoints", failed_id)["data"], key=lambda row: row["step"])
                 assert older["expires_at"] and not older["final"]
                 assert repaired["final"] and not repaired.get("expires_at")
-                # A lost ACK leaves the receipt two points behind. Losing a
+                # A lost ACK leaves the receipt up to a batch behind. Losing a
                 # committed row locally must not shift step 3 into its slot.
                 for case in ("short", "full", "closed"):
                     closed = case == "closed"
@@ -598,8 +624,9 @@ def exercise(home, args):
                             # look like EOF. Leave one more row for batch two.
                             wanted.extend((json.dumps(dict(json.loads(rows[-1]), step=i)) + "\n").encode()
                                           for i in range(len(rows) + 1, 131))
-                        report_steps(dict(retry["report"], status="running"), *wanted[:2])
-                        restored_log.write_bytes(wanted[0] + b"bad\n" + b"".join(wanted[2:]))
+                        count, gap = (128, 5) if case == "full" else (2, 1)
+                        report_steps(dict(retry["report"], status="running"), *wanted[:count])
+                        restored_log.write_bytes(b"".join(wanted[:gap] + [b"bad\n"] + wanted[gap + 1:]))
                         assert cli("runs", "sync", retry_id, discard)["delivered"] == 1
                     points = cli("runs", "metrics", retry_id, user="observer")["data"]
                     assert [p["step"] for p in points] == [json.loads(row)["step"] for row in wanted]

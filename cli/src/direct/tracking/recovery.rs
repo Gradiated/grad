@@ -20,6 +20,11 @@ pub(super) async fn resume(
     replay: Replay<'_>,
 ) -> CliResult<Option<Value>> {
     let transfers = !matches!(replay, Replay::Automatic);
+    let transfer_mode = if transfers {
+        Transfers::Recovered
+    } else {
+        Transfers::Deferred
+    };
     let path = dir.join("state.json");
     // Older CLIs parked receipts here when the training volume was missing.
     let old = dir.join("unstarted.json");
@@ -95,16 +100,11 @@ pub(super) async fn resume(
                 "The supplied dataset SHA-256 does not match the saved run.",
             ));
         }
-        if !transfers {
-            return Err(CliError::usage(
-                "Use grad runs sync to finish pending uploads.",
-            ));
-        }
         remove_parked(&old)?;
-        job.finish_checkpoints(client, dir).await?;
+        job.finish_transfers(client, dir, transfer_mode).await?;
         checkpoints::warn_expired(ctx, dir);
         return Ok(Some(
-            json!({"run_id":job.report.run_id,"discarded_unsynced_metrics":true}),
+            json!({"run_id":job.report.run_id,"discarded_unsynced_metrics":true,"model_import_id":job.validation}),
         ));
     }
     let deleted = discard && !job.directory.try_exists()?;
@@ -149,38 +149,12 @@ pub(super) async fn resume(
         ));
     }
     let interrupted = matches!(job.report.status, Status::Failed | Status::Cancelled);
-    if transfers
-        && interrupted
-        && job.bundle_sha.is_none()
-        && !dir.join("bundle.sha256").try_exists()?
+    let interrupted_without_model =
+        interrupted && job.bundle_sha.is_none() && !dir.join("bundle.sha256").try_exists()?;
+    if discard && !interrupted_without_model && (job.report.status != Status::Completed || deleted)
     {
-        let boundary = if discard {
-            salvage_boundary(&mut job, dir, deleted)?
-        } else {
-            job.verify_snapshot()?;
-            None
-        };
-        // If a terminal ACK was lost, the workspace cannot accept more
-        // metrics. Confirm ownership and outcome with an empty replay before
-        // continuing checkpoint delivery, even if a longer log was restored.
-        let closed = match client.runs().get(&job.report.run_id).await {
-            Ok(run) => run.status.as_str() == job.report.status.as_str(),
-            Err(e) if e.status() == 404 => false,
-            Err(e) => return Err(e.into()),
-        };
-        if discard || closed {
-            let mode = MetricMode::Salvage(if closed { None } else { boundary });
-            job.report_metrics(client, dir, mode).await?;
-            remove_parked(&old)?;
-            job.finish_checkpoints(client, dir).await?;
-            checkpoints::warn_expired(ctx, dir);
-            return Ok(Some(
-                json!({"run_id":job.report.run_id,"discarded_unsynced_metrics":discard}),
-            ));
-        }
-    } else if discard {
         return Err(CliError::usage(
-            "Only a failed or cancelled run without a pending model can discard unsynced metrics.",
+            "Restore the original run directory and verify the training outcome before discarding metrics.",
         ));
     }
     let completed = job.report.status == Status::Completed && job.validation.is_none();
@@ -197,18 +171,44 @@ pub(super) async fn resume(
                 job.report.run_id
             ),
         );
-        job.flush(client, dir, false).await?;
+        job.flush(client, dir, Transfers::Deferred).await?;
         return Ok(None);
     }
     let bundle = job.directory.join("artifact.grad.tar.gz");
     if completed && transfers {
         if let Some(sha) = &job.bundle_sha {
             if !bundle.symlink_metadata().is_ok_and(|m| m.is_file())
-                || (needs_step
+                || ((needs_step || discard)
                     && grad_sdk::sha256_file(&bundle).map_err(|_| job.unavailable())? != *sha)
             {
                 return Err(job.unavailable());
             }
+        }
+    }
+    if discard || (transfers && interrupted_without_model) {
+        let boundary = if discard {
+            salvage_boundary(&mut job, dir, deleted)?
+        } else {
+            job.verify_snapshot()?;
+            None
+        };
+        // If a terminal ACK was lost, the workspace cannot accept more
+        // metrics. Confirm ownership and outcome with an empty replay before
+        // continuing file delivery, even if a longer log was restored.
+        let closed = match client.runs().get(&job.report.run_id).await {
+            Ok(run) => run.status.as_str() == job.report.status.as_str(),
+            Err(e) if e.status() == 404 => false,
+            Err(e) => return Err(e.into()),
+        };
+        if discard || closed {
+            let mode = MetricMode::Salvage(if closed { None } else { boundary });
+            job.report_metrics(client, dir, mode).await?;
+            remove_parked(&old)?;
+            job.finish_transfers(client, dir, transfer_mode).await?;
+            checkpoints::warn_expired(ctx, dir);
+            return Ok(Some(
+                json!({"run_id":job.report.run_id,"discarded_unsynced_metrics":discard,"model_import_id":job.validation}),
+            ));
         }
     }
     if needs_step {
@@ -241,7 +241,7 @@ pub(super) async fn resume(
     if let Some(step) = job.final_step {
         require_metrics(&job, step, false)?;
     }
-    let result = job.flush(client, dir, transfers).await;
+    let result = job.flush(client, dir, transfer_mode).await;
     checkpoints::warn_expired(ctx, dir);
     result?;
     Ok(Some(
@@ -324,7 +324,15 @@ fn salvage_boundary(job: &mut Delivery, dir: &Path, deleted: bool) -> CliResult<
         Ok(None)
     } else {
         job.verify_snapshot()?;
-        job.log_bytes()
+        let length = job.log_bytes()?;
+        if let (Some(actual), Some(limit)) = (length, job.final_bytes) {
+            if actual > limit {
+                return Err(job.unavailable().hint(format!(
+                    "metrics.jsonl exceeds the trainer's recorded length of {limit} bytes. Restore the original log and retry grad runs sync."
+                )));
+            }
+        }
+        Ok(length)
     }
 }
 
@@ -427,7 +435,7 @@ fn require_metrics(job: &Delivery, step: u64, scan_damaged_tail: bool) -> CliRes
             job.report.run_id
         ),
     )
-    .hint("Check access to the original metrics.jsonl and retry grad runs sync."))
+    .hint(format!("Restore the original metrics.jsonl and retry grad runs sync. If the missing metrics are permanently lost, use grad runs sync {} --discard-unsynced-metrics.", job.report.run_id)))
 }
 
 // Find a row boundary without decoding earlier rows.

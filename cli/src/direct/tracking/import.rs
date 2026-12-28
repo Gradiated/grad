@@ -163,7 +163,7 @@ pub(crate) async fn historical(
     if !pending {
         job.save(&dir)?;
     }
-    job.flush(client, &dir, true).await?;
+    job.flush(client, &dir, Transfers::Recovered).await?;
     result["submitted"] = json!(true);
     result["model_import_id"] = json!(job.validation);
     ctx.out.line(format!("Submitted · grad runs get {run_id}"));
