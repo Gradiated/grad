@@ -264,7 +264,7 @@ pub async fn prepare(
     let result = async {
         let (binary, managed) = match execution {
             Execution::Mlx => (engine::mlx_binary()?, true),
-            _ => assets::binary()?,
+            _ => assets::binary(execution, opts.offline)?,
         };
         let mut adapter = None;
         let mut base = None;

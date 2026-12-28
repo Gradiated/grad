@@ -132,7 +132,7 @@ impl Manager {
                     .filter(|_| w.public())
                     .map(|(port, _)| format!("http://127.0.0.1:{port}/v1"));
                 json!({
-                    "engine":w.spec.execution.engine(),"device":w.spec.execution.device(),"profile":w.spec.execution,"model":w.id(true), "quantization":w.spec.quant, "context":w.spec.context,
+                    "engine":w.spec.execution.engine(),"device":w.placement.as_deref().unwrap_or_else(||w.spec.execution.device()),"profile":w.spec.execution,"model":w.id(true), "quantization":w.spec.quant, "context":w.spec.context,
                     "version":w.spec.version,"base_model":w.spec.base,"pid":w.pid(), "endpoint":endpoint, "busy":w.busy(),
                     "pending_loads":w.pending_loads()
                 })
@@ -210,7 +210,7 @@ impl Manager {
                 return Err(err("Model weights are unavailable. Serve the model again."));
             }
         };
-        let model_changed = !old.matches(spec, &revision);
+        let model_changed = !old.matches(spec, &revision, env);
         if !allow_change && model_changed {
             if !matches!(request, Recovery::Generate { .. }) {
                 return Err(err("Model is in use with different weights or settings. Close attached sessions and foreground servers or stop the model before reloading."));
@@ -355,7 +355,7 @@ impl Manager {
             && m.pending.upgrade().is_some_and(|p| p.serving);
         if !waiting_for_port
             && m.workers.contains_key(&id)
-            && m.reusable(&spec, &Revision::read(&spec)?)?
+            && m.reusable(&spec, &Revision::read(&spec)?, &worker_env)?
         {
             return m.attach(state, &id, access, None);
         }
@@ -371,7 +371,7 @@ impl Manager {
         // Another request may have satisfied this load while we queued.
         m.check_alias(&id, access)?;
         let revision = Revision::read(&spec)?;
-        if m.reusable(&spec, &revision)? {
+        if m.reusable(&spec, &revision, &worker_env)? {
             return m.attach(state, &id, access, None);
         }
         // Keep calibration excluded across replacement, including the gap
@@ -429,7 +429,12 @@ impl Manager {
         previous
     }
 
-    fn reusable(&mut self, spec: &Spec, revision: &Revision) -> CliResult<bool> {
+    fn reusable(
+        &mut self,
+        spec: &Spec,
+        revision: &Revision,
+        env: &BTreeMap<String, String>,
+    ) -> CliResult<bool> {
         let Some(w) = self.workers.get_mut(&spec.model) else {
             return Ok(false);
         };
@@ -441,7 +446,7 @@ impl Manager {
             }
             return Err(err("Model exited during loading. Retry the request."));
         }
-        if w.matches(spec, revision) {
+        if w.matches(spec, revision, env) {
             // Retuning an idle worker must not cancel queued work.
             return Ok(!w.idle() || w.spec.managed == spec.managed);
         }
@@ -645,5 +650,6 @@ pub(super) async fn trial_worker(spec: Spec) -> CliResult<Worker> {
         spec.estimated_bytes(revision.bytes),
         memory::available_memory(0),
     )?;
-    Worker::spawn(spec, revision, Default::default(), None).await
+    let env = assets::worker_env(&spec)?;
+    Worker::spawn(spec, revision, env, None).await
 }

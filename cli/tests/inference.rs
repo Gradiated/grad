@@ -471,6 +471,43 @@ fn kill_worker(pid: u64) {
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
+fn offline_cpu_can_reuse_a_cuda_only_pull_with_a_hidden_gpu() {
+    let home = TempDir::new().unwrap();
+    let _stop = StopWorkers(&home);
+    let release: Value = serde_json::from_str(include_str!("../src/native/releases.json")).unwrap();
+    let dir = home
+        .path()
+        .join(".local/share/gradiated/local/inference-v2")
+        .join(release["engines"]["cuda-x64"]["sha256"].as_str().unwrap());
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)
+        .unwrap();
+    let binary = dir.join("llama-server");
+    std::fs::rename(fake_worker(&home), &binary).unwrap();
+    let model = home.path().join("override.gguf");
+    std::fs::write(&model, "weights").unwrap();
+    for device in ["auto", "cpu"] {
+        let response = result(
+            grad(&home).env("CUDA_VISIBLE_DEVICES", "-1"),
+            &[
+                "infer",
+                model.to_str().unwrap(),
+                "hello",
+                "--local",
+                "--offline",
+                "--device",
+                device,
+            ],
+        );
+        assert_eq!(response["ok"], true, "{response}");
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
 fn explicit_override_of_cached_engine_shares_served_worker_and_retunes_idle_worker() {
     let home = TempDir::new().unwrap();
     let _stop = StopWorkers(&home);

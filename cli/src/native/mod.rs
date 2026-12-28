@@ -287,9 +287,9 @@ pub async fn with_worker<T>(
     start().await?;
     let model = spec.model.clone();
     control(Control::Load {
+        worker_env: assets::worker_env(&spec)?,
         spec,
         access,
-        worker_env: assets::worker_env()?,
     })
     .await?;
     #[cfg(unix)]

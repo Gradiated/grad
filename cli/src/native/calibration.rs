@@ -16,6 +16,7 @@ fn fingerprint() -> &'static str {
         hash.update(include_bytes!("launch.rs"));
         hash.update(include_bytes!("engine.rs"));
         hash.update(b"short-prefill-v1");
+        hash.update(assets::gpu::runtime().unwrap_or("cpu"));
         hash.update(serde_json::to_vec(&*HARDWARE).expect("hardware descriptor"));
         hex::encode(hash.finalize())
     });

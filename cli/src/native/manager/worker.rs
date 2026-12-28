@@ -54,6 +54,7 @@ impl Revision {
 }
 pub(in crate::native) struct Worker {
     revision: Revision,
+    pub(super) placement: Option<String>,
     pub(super) worker_env: BTreeMap<String, String>,
     _weights: Vec<fs::File>,
     _reservation: Option<fs::File>,
@@ -159,9 +160,15 @@ impl Worker {
         }
         self.revision.reservation(&self.spec)
     }
-    pub(super) fn matches(&self, spec: &Spec, revision: &Revision) -> bool {
+    pub(super) fn matches(
+        &self,
+        spec: &Spec,
+        revision: &Revision,
+        env: &BTreeMap<String, String>,
+    ) -> bool {
         // The same executable can be selected automatically or by explicit path.
-        self.spec.execution == spec.execution
+        (!assets::gpu::accelerated(spec) || &self.worker_env == env)
+            && self.spec.execution == spec.execution
             && self.spec.binary == spec.binary
             && self.spec.model == spec.model
             && self.spec.path == spec.path
@@ -213,7 +220,7 @@ impl Worker {
         std::mem::swap(&mut self.registration, &mut old.registration);
         // Queued requests follow the same model through launch-only changes.
         // Never forward one to different weights, context or executable.
-        if self.matches(&old.spec, &old.revision) {
+        if self.matches(&old.spec, &old.revision, &old.worker_env) {
             std::mem::swap(&mut self.generation, &mut old.generation);
         }
     }
@@ -256,6 +263,8 @@ impl Worker {
             .tempdir_in(socket()?.parent().unwrap())?;
         let path = directory.path().join("model.sock");
         let (mut cmd, client) = launch::worker(&spec, &path, &worker_env)?;
+        let placement =
+            assets::gpu::place(&mut cmd, &spec, spec.estimated_bytes(revision.bytes)).await;
         cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -297,6 +306,7 @@ impl Worker {
             registration: Default::default(),
             generation: Default::default(),
             worker_env,
+            placement,
             _weights: weights,
             _reservation: reservation,
             revision,

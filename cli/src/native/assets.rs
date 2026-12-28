@@ -2,6 +2,7 @@
 use super::*;
 use crate::{cli::DownloadArgs, download::Mode};
 mod cache;
+pub(super) mod gpu;
 pub(super) mod mlx;
 use cache::fetch;
 pub(super) use cache::{acquire, event, signature};
@@ -35,9 +36,33 @@ pub fn supported() -> bool {
         && (std::env::var_os("GRAD_LLAMA_SERVER").is_some()
             || platform(std::env::consts::OS, std::env::consts::ARCH).is_some())
 }
-fn engine() -> CliResult<&'static Asset> {
-    let key=platform(std::env::consts::OS,std::env::consts::ARCH).ok_or_else(||CliError::usage("No native runtime for this platform. Set GRAD_LLAMA_SERVER to an installed llama-server."))?;
-    Ok(&RELEASES.engines[key])
+fn engine(execution: Execution, offline: bool) -> CliResult<&'static Asset> {
+    let platform = platform(std::env::consts::OS, std::env::consts::ARCH).ok_or_else(|| {
+        CliError::usage("No native runtime for this platform. Set GRAD_LLAMA_SERVER to an installed llama-server.")
+    })?;
+    let cpu = &RELEASES.engines[platform];
+    let preferred = gpu::runtime();
+    if !offline {
+        return Ok(match (execution, preferred) {
+            (Execution::LlamaCpp, Some(key)) => &RELEASES.engines[key],
+            _ => cpu,
+        });
+    }
+    // Both accelerated builds can also run on CPU. Keep a GPU-only pull
+    // usable offline, even if the caller has since hidden the CUDA cards.
+    let cached = |asset: &Asset| -> CliResult<bool> {
+        Ok(root()?.join(&asset.sha256).join("llama-server").is_file())
+    };
+    if (execution != Execution::LlamaCpp || preferred.is_none()) && cached(cpu)? {
+        return Ok(cpu);
+    }
+    if let Some(key) = preferred.or_else(gpu::masked_cuda) {
+        let gpu = &RELEASES.engines[key];
+        if cached(gpu)? {
+            return Ok(gpu);
+        }
+    }
+    Ok(cpu)
 }
 fn weights() -> CliResult<PathBuf> {
     Ok(root()?.join("weights"))
@@ -81,17 +106,33 @@ pub fn variants(id: &str) -> Value {
     }
     result
 }
-pub(super) fn binary() -> CliResult<(PathBuf, bool)> {
+pub(super) fn binary(execution: Execution, offline: bool) -> CliResult<(PathBuf, bool)> {
     if let Some(path) = std::env::var_os("GRAD_LLAMA_SERVER") {
         return Ok((fs::canonicalize(path)?, false));
     }
-    Ok((root()?.join(&engine()?.sha256).join("llama-server"), true))
+    Ok((
+        root()?
+            .join(&engine(execution, offline)?.sha256)
+            .join("llama-server"),
+        true,
+    ))
+}
+fn engine_key(bin: &Path) -> Option<&'static str> {
+    let dir = bin.parent()?;
+    RELEASES
+        .engines
+        .iter()
+        .find(|(_, a)| dir.ends_with(&a.sha256))
+        .map(|(key, _)| key.as_str())
 }
 pub(super) async fn install(bin: &Path, mode: Mode, id: &str, opts: &DownloadArgs) -> CliResult {
     if bin.is_file() {
         return Ok(());
     }
-    let a = engine()?;
+    let dest = bin.parent().ok_or_else(|| err("Invalid runtime path"))?;
+    let key = engine_key(bin)
+        .ok_or_else(|| err("Missing custom llama-server. Check GRAD_LLAMA_SERVER."))?;
+    let a = &RELEASES.engines[key];
     let archive = root()?.join(format!("{}.tgz", a.sha256));
     let _guard = acquire(&archive, mode, id).await?;
     if bin.is_file() {
@@ -106,16 +147,23 @@ pub(super) async fn install(bin: &Path, mode: Mode, id: &str, opts: &DownloadArg
         .map(|d| d.path())
         .find(|d| d.join("llama-server").is_file())
         .ok_or_else(|| err("Invalid runtime archive"))?;
-    fs::rename(vendor, bin.parent().unwrap())?;
+    if let Some(arch) = key.strip_prefix("cuda-") {
+        let libs = &RELEASES.engines[&format!("cudart-{arch}")];
+        let path = root()?.join(format!("{}.tgz", libs.sha256));
+        fetch(libs, &path, mode, id, "CUDA libraries", opts).await?;
+        gpu::unpack_libraries(&path, &vendor)?;
+        let _ = fs::remove_file(path);
+    }
+    fs::rename(vendor, dest)?;
     let _ = fs::remove_file(archive);
     Ok(())
 }
 
 // Capture settings per worker so a long-lived manager never inherits the
 // caller's entire environment or freezes device selection at daemon startup.
-pub(super) fn worker_env() -> CliResult<BTreeMap<String, String>> {
+pub(super) fn worker_env(spec: &Spec) -> CliResult<BTreeMap<String, String>> {
     let mut vars = BTreeMap::new();
-    if std::env::var_os("GRAD_LLAMA_SERVER").is_none() {
+    if spec.managed && !gpu::accelerated(spec) {
         return Ok(vars);
     }
     for (name, value) in std::env::vars_os() {
@@ -125,16 +173,23 @@ pub(super) fn worker_env() -> CliResult<BTreeMap<String, String>> {
         if matches!(
             name.as_str(),
             "CUDA_VISIBLE_DEVICES"
-                | "HIP_VISIBLE_DEVICES"
-                | "ROCR_VISIBLE_DEVICES"
+                | "CUDA_DEVICE_ORDER"
                 | "LD_LIBRARY_PATH"
-                | "DYLD_LIBRARY_PATH"
-                | "HSA_OVERRIDE_GFX_VERSION"
-        ) || name.starts_with("GGML_")
+                | "GGML_VK_VISIBLE_DEVICES"
+                | "VK_DRIVER_FILES"
+                | "VK_ICD_FILENAMES"
+        ) || (!spec.managed
+            && (matches!(
+                name.as_str(),
+                "HIP_VISIBLE_DEVICES"
+                    | "ROCR_VISIBLE_DEVICES"
+                    | "DYLD_LIBRARY_PATH"
+                    | "HSA_OVERRIDE_GFX_VERSION"
+            ) || name.starts_with("GGML_")))
         {
-            let value = value.into_string().map_err(|_| {
-                CliError::usage(format!("{name} must be UTF-8 for a custom llama-server"))
-            })?;
+            let value = value
+                .into_string()
+                .map_err(|_| CliError::usage(format!("{name} must be UTF-8 for llama-server")))?;
             vars.insert(name, value);
         }
     }
