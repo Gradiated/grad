@@ -660,8 +660,12 @@ def exercise(home, args):
                 retry = dict(partial, position=0)
                 retry["report"] = dict(partial["report"], status="failed", run_id=retry_id,
                                        dataset_sha256=expected, offset=0)
-                recovered_rows = [(json.dumps(dict(json.loads(rows[0]), step=i)) + "\n").encode()
-                                  for i in range(1, 131)]
+                # Exercise full precision through JSON, the receipt and PostgreSQL.
+                recovered_rows = [
+                    (json.dumps(dict(json.loads(rows[0]), step=i, loss=1 / (i + 1),
+                                     tokens_per_sec=i * 8.112321131, lr=i * 1.7134897e-08)) + "\n").encode()
+                    for i in range(1, 131)
+                ]
                 retry["recovery"] = {"reconciling": list(map(metric, recovered_rows[1:]))}
                 report_steps(dict(retry["report"], status="running"), *recovered_rows[1:129])
                 (queue / "state.json").write_text(json.dumps(retry))
@@ -678,6 +682,27 @@ def exercise(home, args):
                 with urllib.request.urlopen(chart, timeout=5) as response:
                     assert [p["step"] for p in json.load(response)["data"]] == list(range(2, 131))
                 assert not queue.exists()
+                # A second machine can advance the same import to the same
+                # cursor with a different selection. Even matching the last
+                # point is insufficient when earlier observations differ.
+                for same_end in (False, True):
+                    other_id = "run_" + secrets.token_hex(12)
+                    queue = parked.parent.parent / other_id
+                    queue.mkdir()
+                    report = dict(retry["report"], run_id=other_id, status="completed")
+                    other_receipt = dict(retry, report=report)
+                    state = queue / "state.json"
+                    state.write_text(json.dumps(other_receipt))
+                    other_rows = recovered_rows[:128]
+                    if same_end:
+                        other_rows[-1] = recovered_rows[128]
+                    report_steps(dict(report, status="running"), *other_rows)
+                    cli("runs", "sync", other_id, expect_error="Workspace metrics conflict")
+                    assert json.loads(state.read_text()) == other_receipt
+                    assert cli("runs", "get", other_id, user="observer")["status"] == "running"
+                    points = cli("runs", "metrics", other_id, user="observer")["data"]
+                    assert [p["step"] for p in points] == [json.loads(row)["step"] for row in other_rows]
+                    queue.rename(home / other_id)
                 # A lost ACK leaves the receipt up to a batch behind. Losing a
                 # committed row locally must not shift step 3 into its slot.
                 for case in ("short", "full", "retry", "closed"):

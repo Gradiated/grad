@@ -437,11 +437,18 @@ async fn salvage(
             .ok_or_else(|| CliError::usage("Invalid metric recovery offset."))?;
     }
     let accepted = (batch.offset - job.report.offset) as usize;
-    let Some(remaining) = selection.get(accepted..) else {
-        return Err(CliError::usage(
-            "Workspace metrics changed during recovery. Check the original run before syncing.",
-        ));
+    let Some((sent, remaining)) = selection.split_at_checked(accepted) else {
+        return Err(recovery_conflict(job));
     };
+    if !sent.is_empty() {
+        // The same historical import on a second machine has the same ID
+        // but a different local lock. A count alone cannot identify its rows.
+        let history = committed_history(client, job, batch.offset).await?;
+        let overlap = sent.len().min(history.len());
+        if !sent.ends_with(&history[history.len() - overlap..]) {
+            return Err(recovery_conflict(job));
+        }
+    }
     let mut rows = remaining.iter().cloned();
     loop {
         batch.metrics = rows.by_ref().take(METRIC_BATCH_SIZE).collect();
@@ -449,10 +456,10 @@ async fn salvage(
             batch.status = job.report.status.clone();
         }
         let ack = client.runs().report_device(&batch).await?;
-        if !closed && ack.offset != batch.offset + batch.metrics.len() as i64 {
-            return Err(CliError::usage(
-                "Workspace metrics changed. Retry grad runs sync.",
-            ));
+        if (!closed || job.recovery.is_some())
+            && ack.offset != batch.offset + batch.metrics.len() as i64
+        {
+            return Err(recovery_conflict(job));
         }
         batch.offset = ack.offset;
         if rows.len() == 0 {
@@ -475,12 +482,18 @@ fn device_metric(p: grad_sdk::MetricPoint) -> DeviceMetric {
     }
 }
 
-async fn remove_committed(
+fn recovery_conflict(job: &Delivery) -> CliError {
+    CliError::usage(format!(
+        "Workspace metrics conflict with the saved recovery for {}. Finish syncing on the machine that uploaded those metrics. This local recovery is still pending.",
+        job.report.run_id
+    ))
+}
+
+async fn committed_history(
     client: &Client,
     job: &Delivery,
     cursor: i64,
-    pending: &mut Vec<DeviceMetric>,
-) -> CliResult {
+) -> CliResult<Vec<DeviceMetric>> {
     let mut history = Vec::new();
     let mut query = grad_sdk::MetricsQuery {
         limit: Some(5000),
@@ -494,31 +507,44 @@ async fn remove_committed(
             break;
         }
     }
-    let count = cursor as usize;
-    if history.len() < count {
+    if history.len() > cursor as usize {
+        return Err(recovery_conflict(job));
+    }
+    if history.len() < cursor as usize {
         // Retention can prune events, but the run keeps its latest point.
-        // The server cursor also accounts for a lost ACK. Verify the
-        // end of that prefix against every retained observation.
         let latest = client
             .runs()
             .get(&job.report.run_id)
             .await?
             .latest_metric
-            .map(device_metric);
-        if latest.is_some()
-            && pending.get(..count).is_some_and(|prefix| {
-                prefix.last() == latest.as_ref() && prefix.ends_with(&history)
-            })
+            .map(device_metric)
+            .ok_or_else(|| recovery_conflict(job))?;
+        if history.is_empty() {
+            history.push(latest);
+        } else if history.last() != Some(&latest) {
+            return Err(recovery_conflict(job));
+        }
+    }
+    Ok(history)
+}
+
+async fn remove_committed(
+    client: &Client,
+    job: &Delivery,
+    cursor: i64,
+    pending: &mut Vec<DeviceMetric>,
+) -> CliResult {
+    let history = committed_history(client, job, cursor).await?;
+    let count = cursor as usize;
+    if history.len() < count {
+        if pending
+            .get(..count)
+            .is_some_and(|prefix| prefix.ends_with(&history))
         {
             pending.drain(..count);
             return Ok(());
         }
         return Err(CliError::usage("Workspace metric history is incomplete. Restore the original log to verify the last synced row."));
-    }
-    if history.len() != count {
-        return Err(CliError::usage(
-            "Workspace metrics changed. Retry grad runs sync.",
-        ));
     }
     reconcile_rows(history, pending)
 }

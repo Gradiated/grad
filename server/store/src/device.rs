@@ -125,6 +125,24 @@ impl Store {
         {
             return Err(StoreError::Conflict);
         }
+        // A second machine can import the same run between a cursor probe
+        // and this write. Check overlapping observations under the job lock
+        // before accepting any new suffix or closing the run.
+        if offset < cursor && !metrics.is_empty() {
+            let overlap = metrics.len().min((cursor - offset) as usize);
+            let conflict = tx
+                .query_opt(
+                    "SELECT 1 FROM jsonb_array_elements($2::jsonb) WITH ORDINALITY AS m(point, n)
+                 JOIN grad_job_events e ON e.job_id=$1 AND e.attempt=1 AND e.type='metric'
+                    AND e.key=($3::bigint + m.n)::text
+                 WHERE e.payload - 'timestamp' - 'cost_usd' <> m.point LIMIT 1",
+                    &[&id, &json!(&metrics[..overlap]), &offset],
+                )
+                .await?;
+            if conflict.is_some() {
+                return Err(StoreError::Conflict);
+            }
+        }
         // A lost response can leave the journal behind the server. Apply
         // only the missing suffix, even if the retry also closes the run.
         if current == "running" && offset + metrics.len() as i64 >= cursor {

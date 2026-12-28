@@ -4910,6 +4910,25 @@ async fn device_reports_are_isolated_monotone_and_never_runnable() {
     let first = s.report_device("a", report()).await.unwrap();
     assert_eq!(first["offset"], 1);
     assert_eq!(s.report_device("a", report()).await.unwrap(), first);
+    // Two imports can report different observations at the same offset.
+    // The losing writer must neither append its suffix nor close the run.
+    let other = [
+        json!({"step":1,"loss":1.2,"tokens":100}),
+        json!({"step":2,"loss":0.8,"tokens":200}),
+    ];
+    assert!(matches!(
+        s.report_device(
+            "a",
+            DeviceReport {
+                metrics: &other,
+                status: "completed",
+                ..report()
+            }
+        )
+        .await,
+        Err(StoreError::Conflict)
+    ));
+    assert_eq!(s.report_device("a", report()).await.unwrap(), first);
     assert!(s.report_device("b", report()).await.is_err());
     assert!(s
         .report_device(
