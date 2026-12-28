@@ -18,6 +18,7 @@ import fcntl
 import hashlib
 import http.client
 import importlib.util
+import ipaddress
 import json
 import math
 import os
@@ -163,6 +164,23 @@ class ServerUnreachable(Exception):
     transient = True
 
 
+class _WorkerProxyHandler(urllib.request.ProxyHandler):
+    def proxy_open(self, req, proxy, type):
+        # urllib does not understand CIDRs in NO_PROXY. Check each destination,
+        # including local storage rewrites, before attaching proxy credentials.
+        host = (urllib.parse.urlsplit(req.full_url).hostname or "").rstrip(".")
+        if host == "localhost" or host.endswith(".localhost"):
+            return None
+        try:
+            address = ipaddress.ip_address(host)
+        except ValueError:
+            pass
+        else:
+            if address.is_loopback:
+                return None
+        return super().proxy_open(req, proxy, type)
+
+
 class _RefuseRedirects(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[no-untyped-def]
         return None
@@ -285,7 +303,7 @@ class ProtocolClient:
         self.sleep = sleep
         # The current job's W3C traceparent: its requests join the trace that created it.
         self.traceparent: str | None = None
-        self._opener = urllib.request.build_opener(_RefuseRedirects)
+        self._opener = urllib.request.build_opener(_WorkerProxyHandler(), _RefuseRedirects)
 
     def resolve(self, url: str) -> str:
         """Absolute URLs pass through; server paths are joined to the base URL."""
@@ -2248,7 +2266,7 @@ IMDS = "http://169.254.169.254"
 
 def aws_termination_notice(timeout_s: float = 2.0) -> float | None:
     """Seconds until AWS reclaims this instance (IMDSv2 ``spot/instance-action``), or None."""
-    opener = urllib.request.build_opener(_RefuseRedirects)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _RefuseRedirects)
     try:
         token_req = urllib.request.Request(
             f"{IMDS}/latest/api/token",

@@ -1416,6 +1416,21 @@ sys.exit(worker.serve_forever())
             "grad-server unreachable at http://127.0.0.1:9", stderr.getvalue()
         )
 
+    def test_loopback_claim_bypasses_proxy_even_with_cidr_no_proxy(self) -> None:
+        srv, proxy = self.server(), self.server()
+        env = {"http_proxy": proxy.base_url, "NO_PROXY": "127.0.0.0/8"}
+        with mock.patch.dict(os.environ, env, clear=True):
+            client = ProtocolClient(srv.base_url, KEY)
+            client.post_json("/v1/trainer-jobs/claim", {})
+            self.assertEqual(len(srv.calls("claim")), 1)
+            self.assertFalse(proxy.requests)
+
+            # A remote object store can still require the proxy.
+            with self.assertRaises(ServerError):
+                client.get_json("http://storage.invalid/object")
+            self.assertEqual(len(proxy.requests), 1)
+            self.assertNotIn("authorization", proxy.requests[0].headers)
+
     def test_redirects_are_refused(self) -> None:
         other = self.server()
         srv = self.server(redirect_claim_to=f"{other.base_url}/v1/trainer-jobs/claim")

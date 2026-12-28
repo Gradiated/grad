@@ -1515,6 +1515,8 @@ if request['action'] == 'local_worker':
     assert pathlib.Path(os.environ['XDG_DATA_HOME']) == pathlib.Path.home() / 'custom-data'
     assert 'PERSONAL_TOKEN' not in os.environ
     assert 'HF_TOKEN' not in os.environ
+    assert os.environ["HF_ENDPOINT"] == "https://mirror.invalid"
+    assert os.environ["HF_HUB_DISABLE_IMPLICIT_TOKEN"] == "1"
     assert os.environ["HF_HOME"] == "/lab/hf"
     assert os.environ["HF_HUB_CACHE"] == "/lab/models"
     assert os.environ["http_proxy"] == "http://proxy.invalid"
@@ -1561,6 +1563,8 @@ print('{}')
                 ("XDG_DATA_HOME", data.to_str().unwrap()),
                 ("PERSONAL_TOKEN", "must-stay-with-cli"),
                 ("HF_TOKEN", "must-stay-with-cli"),
+                ("HF_ENDPOINT", "https://mirror.invalid"),
+                ("HF_HUB_DISABLE_IMPLICIT_TOKEN", ""),
                 ("HF_HOME", "/lab/hf"),
                 ("HF_HUB_CACHE", "/lab/models"),
                 ("http_proxy", "http://proxy.invalid"),
@@ -1764,6 +1768,8 @@ else:
             .env("PATH", path)
             .env("PERSONAL_TOKEN", "must-stay-with-cli")
             .env("HF_TOKEN", "must-stay-with-cli")
+            .env("HF_ENDPOINT", "https://mirror.invalid")
+            .env_remove("HF_HUB_DISABLE_IMPLICIT_TOKEN")
             .env("HF_HOME", "/lab/hf")
             .env("HF_HUB_CACHE", "/lab/models")
             .env("http_proxy", "http://proxy.invalid")

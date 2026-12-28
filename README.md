@@ -338,7 +338,7 @@ grad worker start --name lab-gpu --detach
 
 Grad keeps the worker’s Python environment in its data directory. To use a larger disk, set `UV_CACHE_DIR=/mnt/fast/uv` and `GRAD_WORKER_ENV_DIR=/mnt/fast/grad-workers` before starting the worker. Separate directories on the same filesystem let uv link packages while keeping the worker usable after `uv cache clean`.
 
-Set `HF_HUB_CACHE` to choose where the worker caches model weights. Workers respect `HF_HOME`, `HF_ENDPOINT` and the host’s proxy and CA settings. The CLI leaves `HF_TOKEN` out of the worker environment. Hugging Face can still use a saved login under `HF_HOME`. Set `HF_HUB_DISABLE_IMPLICIT_TOKEN=1` to disable implicit use of that login.
+Set `HF_HUB_CACHE` to choose where the worker caches model weights. Workers respect `HF_HOME`, `HF_ENDPOINT` and the host’s proxy and CA settings. The CLI leaves `HF_TOKEN` out of the worker environment. Hugging Face can still use a saved login under `HF_HOME` on `https://huggingface.co`. Set `HF_HUB_DISABLE_IMPLICIT_TOKEN=1` to disable that behavior. Workers default to anonymous access on custom mirrors. Only set `HF_HUB_DISABLE_IMPLICIT_TOKEN=0` for a trusted HTTPS mirror that needs your saved login.
 
 Upgrades can leave older Python environments on disk because running workers may still use them. To reclaim space, drain all workers sharing the directory and wait for them to exit. You can then remove Grad’s generated environment directories under `GRAD_WORKER_ENV_DIR` (by default `~/.local/share/gradiated/local/runtime/workers`, or under `$XDG_DATA_HOME/gradiated/local/runtime/workers`). The next start recreates missing environments and may need network access.
 

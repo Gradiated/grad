@@ -95,8 +95,6 @@ fn launcher(program: impl AsRef<std::ffi::OsStr>, runtime: Runtime) -> Command {
         "no_proxy",
         "HF_HOME",
         "HF_HUB_CACHE",
-        "HF_ENDPOINT",
-        "HF_HUB_DISABLE_IMPLICIT_TOKEN",
         "GRAD_OFFLINE",
         "HF_HUB_OFFLINE",
         "TRANSFORMERS_OFFLINE",
@@ -107,7 +105,26 @@ fn launcher(program: impl AsRef<std::ffi::OsStr>, runtime: Runtime) -> Command {
             cmd.env(k, v);
         }
     }
+    let endpoint = std::env::var("HF_ENDPOINT").ok();
+    let policy = std::env::var("HF_HUB_DISABLE_IMPLICIT_TOKEN").ok();
+    if let Some(url) = &endpoint {
+        cmd.env("HF_ENDPOINT", url);
+    }
+    if let Some(value) = worker_hub_policy(endpoint.as_deref(), policy.as_deref()) {
+        cmd.env("HF_HUB_DISABLE_IMPLICIT_TOKEN", value);
+    }
     cmd
+}
+
+// The Hub reads saved credentials from HF_HOME even without HF_TOKEN.
+// Set its policy before Python imports huggingface_hub.
+fn worker_hub_policy<'a>(endpoint: Option<&str>, policy: Option<&'a str>) -> Option<&'a str> {
+    match endpoint {
+        None => policy,
+        Some(url) if url.trim_end_matches('/') == "https://huggingface.co" => policy,
+        Some(url) if url.starts_with("https://") && policy == Some("0") => policy,
+        Some(_) => Some("1"),
+    }
 }
 
 fn uv_launcher(program: impl AsRef<std::ffi::OsStr>, runtime: Runtime) -> Command {
@@ -560,6 +577,23 @@ impl Setup {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn workers_require_opt_in_to_share_a_saved_login_with_https_mirrors() {
+        for hub in [None, Some("https://huggingface.co/")] {
+            assert_eq!(worker_hub_policy(hub, None), None);
+            assert_eq!(worker_hub_policy(hub, Some("1")), Some("1"));
+        }
+        let mirror = Some("https://huggingface.co.example.org");
+        for policy in [None, Some(""), Some("1"), Some("invalid")] {
+            assert_eq!(worker_hub_policy(mirror, policy), Some("1"));
+        }
+        assert_eq!(worker_hub_policy(mirror, Some("0")), Some("0"));
+        assert_eq!(
+            worker_hub_policy(Some("http://mirror"), Some("0")),
+            Some("1")
+        );
+    }
+
     #[test]
     fn blank_device_selectors_use_the_next_default() {
         assert_eq!(device_selector(Some(""), None), "auto");
