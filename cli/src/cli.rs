@@ -1913,7 +1913,7 @@ pub enum RunsCmd {
         /// Verify a restored run against its original records.sha256 from a trusted copy
         #[arg(long, requires = "run_id", value_name = "SHA256")]
         dataset_sha256: Option<String>,
-        /// After deleting a failed or cancelled run, permanently close it with only the metrics already synced
+        /// Permanently finish a failed or cancelled run with a deleted directory or torn last row, keeping available complete metrics
         #[arg(long, requires = "run_id", conflicts_with = "dataset_sha256")]
         discard_unsynced_metrics: bool,
     },

@@ -76,7 +76,7 @@ pub(super) async fn resume(
                 "The saved delivery belongs to a different run.",
             ));
         }
-        Replay::DiscardMetrics(_) => {
+        Replay::DiscardMetrics(_) if !job.directory.try_exists()? => {
             if old.try_exists()? {
                 return Err(CliError::usage(
                     "Restore this interrupted run before syncing it.",
@@ -115,6 +115,10 @@ pub(super) async fn resume(
             "The supplied dataset SHA-256 does not match the saved run. Check the original backup and restore the matching run directory.",
         ));
     }
+    let discard = matches!(replay, Replay::DiscardMetrics(_));
+    if discard && !matches!(job.report.status, Status::Failed | Status::Cancelled) {
+        return Err(CliError::usage("Only a failed or cancelled run with a deleted directory or torn log can discard unsynced metrics."));
+    }
     let completed = job.report.status == Status::Completed && job.validation.is_none();
     let needs_step = job.needs_final_step();
     // Only explicit recovery may scan an archive. Current trainers save
@@ -149,11 +153,12 @@ pub(super) async fn resume(
     // A checkpoint is a lower bound, even if the trainer never exported a
     // model. Do not persist an inferred failure while a restore is incomplete.
     if matches!(job.report.status, Status::Failed | Status::Cancelled) {
+        verify_log_end(&mut job, discard)?;
         if let Some(step) = checkpoints::latest_step(dir)?.max(job.backed_up_step) {
             require_metrics(&job, step as u64)?;
         }
     }
-    if recovering || needs_step {
+    if recovering || needs_step || discard {
         job.save(dir)?;
     }
     // A previous sync may have stopped between saving and removing the
@@ -170,6 +175,43 @@ pub(super) async fn resume(
     Ok(Some(
         json!({"run_id":job.report.run_id,"model_import_id":job.validation}),
     ))
+}
+
+fn verify_log_end(job: &mut Delivery, discard: bool) -> CliResult {
+    let len = job.log_bytes()?;
+    if let Some(expected) = job.final_bytes {
+        if len != Some(expected) {
+            return Err(job
+                .unavailable()
+                .hint("Restore the full metrics.jsonl and retry grad runs sync."));
+        }
+        if !discard {
+            return Ok(());
+        }
+    }
+    let path = job.directory.join("metrics.jsonl");
+    let mut last = *b"\n";
+    if len.is_some_and(|n| n > 0) {
+        let mut file = File::open(&path)?;
+        file.seek(io::SeekFrom::End(-1))?;
+        file.read_exact(&mut last)?;
+    }
+    if last[0] == b'\n' {
+        return if discard {
+            Err(CliError::usage(
+                "This run has neither a deleted directory nor a torn final row. Use ordinary sync.",
+            ))
+        } else {
+            Ok(())
+        };
+    }
+    if !discard {
+        return Err(CliError::general("incomplete_metrics",
+            format!("The last row of {} is incomplete.", path.display()))
+            .hint(format!("Restore the full log and retry grad runs sync. If the last row was permanently lost, use grad runs sync {} --discard-unsynced-metrics to keep only complete rows.", job.report.run_id)));
+    }
+    job.final_bytes = len;
+    Ok(())
 }
 
 // Only an explicit, single-run request can close the cursor without the log.
@@ -351,7 +393,7 @@ fn recover(
 ) -> CliResult<bool> {
     let transfers = !matches!(replay, Replay::Automatic);
     let skip = |message: String| {
-        if matches!(replay, Replay::Run(..)) {
+        if matches!(replay, Replay::Run(..) | Replay::DiscardMetrics(_)) {
             return Err(CliError::usage(message));
         }
         ctx.out.warn(message);

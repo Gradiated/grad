@@ -106,6 +106,10 @@ struct Delivery {
     // Preserve the trainer's actual stopping point across interrupted restores.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     final_step: Option<u64>,
+    // A checkpoint is a lower bound. Only the stopped trainer or an explicit
+    // user decision can establish that a torn last row is really the end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    final_bytes: Option<u64>,
     #[serde(default)]
     bundle_sha: Option<String>,
     #[serde(default)]
@@ -240,6 +244,14 @@ impl Delivery {
         .hint("Restore the original run directory and retry grad runs sync.")
     }
 
+    fn log_bytes(&self) -> CliResult<Option<u64>> {
+        match self.directory.join("metrics.jsonl").symlink_metadata() {
+            Ok(meta) if meta.is_file() => Ok(Some(meta.len())),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            _ => Err(self.unavailable()),
+        }
+    }
+
     fn verify_snapshot(&mut self) -> CliResult {
         let hash = fs::read_to_string(self.directory.join("records.sha256"))
             .map_err(|_| self.unavailable())?;
@@ -347,6 +359,15 @@ impl Delivery {
             })?;
             let count = metrics.len();
             let at_end = count < METRIC_BATCH_SIZE;
+            if at_end && matches!(status, Status::Failed | Status::Cancelled) {
+                // Recheck at EOF before permanently closing the workspace cursor.
+                let end = self.log_bytes()?;
+                match self.final_bytes {
+                    Some(n) if end == Some(n) && position <= n => {}
+                    None if end.unwrap_or(0) == position => {}
+                    _ => return Err(self.unavailable()),
+                }
+            }
             if progress_only && count == 0 {
                 return Ok(false);
             }
@@ -419,6 +440,7 @@ fn prepare(args: &Value, owner: Owner, config: Value) -> CliResult<(Delivery, Pa
         report,
         position: 0,
         final_step: None,
+        final_bytes: None,
         bundle_sha: None,
         validation: None,
         backed_up_step: None,
@@ -528,6 +550,9 @@ pub(super) async fn execute(
         Err(e) if cancelled || matches!(e.exit, 130 | 143) => Status::Cancelled,
         _ => Status::Failed,
     };
+    if matches!(job.report.status, Status::Failed | Status::Cancelled) {
+        job.final_bytes = job.log_bytes().ok().flatten();
+    }
     if let Ok(Some(data)) = &result {
         job.final_step = data["steps_completed"].as_u64();
         if save_model && data["format"] == "peft_lora" {

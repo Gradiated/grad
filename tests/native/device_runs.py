@@ -331,6 +331,19 @@ def exercise(home, args):
                     remote = cli("runs", "get", terminal_id, user="observer")
                     assert remote["status"] == "running" and remote["current_step"] == 1
                     moved.rename(original)
+                    log_path = original / "metrics.jsonl"
+                    full_log = log_path.read_bytes()
+                    if outcome == "cancelled":
+                        terminal["final_bytes"] = len(full_log)
+                        state_file.write_text(json.dumps(terminal))
+                        log_path.write_bytes(first_row)
+                        cli("runs", "sync", terminal_id, expect_error="metrics.jsonl")
+                    else:
+                        log_path.write_bytes(first_row + b'{"step":')
+                        cli("runs", "sync", terminal_id, expect_error="--discard-unsynced-metrics")
+                    cli("runs", "list", expect_warning="Workspace delivery pending")
+                    assert cli("runs", "get", terminal_id, user="observer")["status"] == "running"
+                    log_path.write_bytes(full_log)
                     cli("runs", "sync", terminal_id, "--discard-unsynced-metrics", expect_error="deleted directory")
                     assert cli("runs", "sync", terminal_id.upper())["delivered"] == 1
                     remote = cli("runs", "get", terminal_id, user="observer")
@@ -480,6 +493,13 @@ def exercise(home, args):
                     cli("runs", "sync", failed_id, expect_error="metrics.jsonl")
                     assert json.loads((queue / "unstarted.json").read_text()) == partial
                     cli("runs", "get", failed_id, user="observer", expect_error="not_found")
+                # A restore stopped just past a valid checkpoint must stay pending.
+                rows = (original / "metrics.jsonl").read_bytes().splitlines(keepends=True)
+                first_step = int(archive.name.split("-")[0])
+                restored_log.write_bytes(b"".join(rows[:first_step]) + rows[first_step][:5])
+                cli("runs", "sync", failed_id, expect_error="--discard-unsynced-metrics")
+                assert json.loads((queue / "unstarted.json").read_text()) == partial
+                cli("runs", "get", failed_id, user="observer", expect_error="not_found")
                 # A crash can tear the next row after the last complete checkpoint.
                 restored_log.write_bytes((original / "metrics.jsonl").read_bytes() + b'broken\n{"step":')
                 # A damaged newer archive must not block a verified older one.
@@ -488,7 +508,8 @@ def exercise(home, args):
                 (queue / "records.sha256").write_text(expected[:7])
                 damaged = queue / newest.name
                 damaged.write_bytes(b"truncated")
-                cli("runs", "sync", expect_error="Checkpoint changed before backup")
+                cli("runs", "sync", failed_id, "--discard-unsynced-metrics", expect_error="Checkpoint changed before backup")
+                assert json.loads((queue / "state.json").read_text())["final_bytes"] == restored_log.stat().st_size
                 assert not (queue / archive.name).exists() and damaged.exists()
                 fallback, = cli("runs", "checkpoints", failed_id)["data"]
                 assert fallback["final"] and not fallback.get("expires_at")
