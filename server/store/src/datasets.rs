@@ -16,6 +16,22 @@ pub(crate) enum WriteOutcome {
     Replay,
 }
 
+/// Pin a new consumer's input until commit. If deletion won the race, the
+/// locking read sees the missing row before we publish a job or check its FK.
+pub(crate) async fn lock_input(
+    tx: &Transaction<'_>,
+    workspace: &str,
+    dataset: &str,
+) -> Result<(), StoreError> {
+    tx.query_opt(
+        "SELECT id FROM grad_datasets WHERE workspace_id=$1 AND id=$2 FOR KEY SHARE",
+        &[&workspace, &dataset],
+    )
+    .await?
+    .ok_or(StoreError::NotFound)?;
+    Ok(())
+}
+
 /// Serialize with fold publication. A later fold must not restore older
 /// values for fields that have already been edited on the live dataset.
 pub(crate) async fn merge_metadata(

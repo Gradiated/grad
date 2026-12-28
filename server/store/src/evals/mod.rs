@@ -29,10 +29,16 @@ pub enum Guard<'a> {
 
 impl Guard<'_> {
     async fn lock(&self, tx: &Transaction<'_>, id: &str) -> Result<()> {
-        self.check(tx, id, true).await
+        self.check(tx, id, None, true).await
     }
 
-    async fn check(&self, tx: &Transaction<'_>, id: &str, lock: bool) -> Result<()> {
+    async fn check(
+        &self,
+        tx: &Transaction<'_>,
+        id: &str,
+        expected_workspace: Option<&str>,
+        lock: bool,
+    ) -> Result<()> {
         const OWNER: &str = "SELECT workspace_id,status,attempt,worker_id,worker_key,
             COALESCE(lease_expires_at>clock_timestamp(),false)
             FROM grad_jobs WHERE kind='eval' AND id=$1";
@@ -47,11 +53,10 @@ impl Guard<'_> {
             .query_opt(sql, &[&id])
             .await?
             .ok_or(StoreError::NotFound)?;
+        let owner: &str = row.try_get(0)?;
         let state: &str = row.try_get(1)?;
         let valid = match self {
-            Self::Client { workspace, status } => {
-                row.try_get::<_, &str>(0)? == *workspace && *status == state
-            }
+            Self::Client { workspace, status } => owner == *workspace && *status == state,
             Self::Worker(lease) => {
                 state == "running"
                     && row.try_get::<_, i32>(2)? == lease.attempt
@@ -60,7 +65,7 @@ impl Guard<'_> {
                     && row.try_get::<_, bool>(5)?
             }
         };
-        if !valid {
+        if !valid || expected_workspace.is_some_and(|ws| ws != owner) {
             return Err(StoreError::Conflict);
         }
         Ok(())
@@ -148,12 +153,14 @@ impl Store {
                 &[&workspace,&key,&digest]).await?.ok_or(StoreError::Conflict)?;
             return Ok((row.try_get(0)?, true));
         }
+        let dataset = config["dataset_id"].as_str().ok_or(StoreError::NotFound)?;
+        crate::datasets::lock_input(tx, workspace, dataset).await?;
         if let Some(base) = config["baseline_eval"]["id"].as_str() {
             tx.query_opt(
                 "SELECT e.id FROM grad_evals e JOIN grad_jobs j USING(id)
               WHERE e.id=$1 AND j.workspace_id=$2 AND e.dataset_id=$3
                 AND NOT e.outputs_expired FOR SHARE OF e",
-                &[&base, &workspace, &config["dataset_id"].as_str()],
+                &[&base, &workspace, &dataset],
             )
             .await?
             .ok_or(StoreError::Conflict)?;

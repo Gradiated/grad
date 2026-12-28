@@ -246,6 +246,7 @@ impl Store {
             return Ok((run, true));
         }
         {
+            crate::datasets::lock_input(&tx, workspace, &dataset.id).await?;
             let mut config = config.clone();
             if let Some(spec) = labels {
                 let (label_id, _) = self

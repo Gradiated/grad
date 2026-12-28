@@ -151,7 +151,7 @@ impl Store {
             }
         }
         if !uploads.is_empty() {
-            guard.check(&tx, id, false).await?;
+            guard.check(&tx, id, Some(ws), false).await?;
         }
         // Protect each digest from cleanup through commit. Heartbeats and cancellation
         // can still update the job during uploads. Recheck ownership after the last PUT.
@@ -165,12 +165,12 @@ impl Store {
                 }
             })
             .await?;
-        guard.lock(&tx, id).await?;
+        guard.check(&tx, id, Some(ws), true).await?;
         let batch=tx.query_one("WITH inserted AS (INSERT INTO grad_eval_outputs
             (id,eval_id,attempt,task_index,task_id,model,sample_index,record,input,output,expected_output,scores,error,
             prompt_tokens,completion_tokens,cost_usd,trajectory,trajectory_key,created_at)
             SELECT id,$1,$2,task_index,task_id,model,sample_index,record,input,output,expected_output,coalesce(scores,'{}'),
-                error,coalesce(prompt_tokens,0),coalesce(completion_tokens,0),coalesce(cost_usd,0),trajectory,trajectory_key,now()
+                error,coalesce(prompt_tokens,0),coalesce(completion_tokens,0),coalesce(cost_usd,0),trajectory,trajectory_key,statement_timestamp()
             FROM jsonb_to_recordset($3) x(id text,task_index int,task_id text,model text,sample_index int,record jsonb,input jsonb,
                  output text,expected_output jsonb,scores jsonb,error text,prompt_tokens int,completion_tokens int,cost_usd float8,trajectory jsonb,trajectory_key text)
             ON CONFLICT (eval_id,model,task_index,sample_index) DO NOTHING
@@ -178,10 +178,13 @@ impl Store {
             SELECT count(*),coalesce(sum(prompt_tokens::int8+completion_tokens),0)::int8,coalesce(sum(cost_usd),0) FROM inserted",
             &[&id,&attempt,&Value::Array(rows)]).await?;
         let accepted = batch.try_get::<_, i64>(0)? as u64;
-        let generated=tx.query_one("UPDATE grad_evals SET generated=generated+$2,last_output_at=now() WHERE id=$1 RETURNING generated",
+        let generated=tx.query_one("UPDATE grad_evals SET generated=generated+$2,last_output_at=statement_timestamp() WHERE id=$1 RETURNING generated",
             &[&id,&(accepted as i32)]).await?.try_get(0)?;
-        tx.execute("UPDATE grad_jobs SET updated_at=now() WHERE id=$1", &[&id])
-            .await?;
+        tx.execute(
+            "UPDATE grad_jobs SET updated_at=statement_timestamp() WHERE id=$1",
+            &[&id],
+        )
+        .await?;
         if accepted > 0 && attempt > 0 {
             bill(&tx, id, batch.try_get(1)?, batch.try_get(2)?).await?;
         }

@@ -5640,6 +5640,65 @@ async fn registered_worker_assignments_are_fenced() {
 }
 
 #[tokio::test]
+async fn submissions_racing_dataset_expiry_return_not_found() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    s.push_records(
+        "a",
+        "train",
+        &[json!({"id":"one","prompt":"abc"})],
+        json!({}),
+        None,
+    )
+    .await
+    .unwrap();
+    let ds = s
+        .dataset_records("a", "train", None)
+        .await
+        .unwrap()
+        .unwrap();
+    let config = json!({"name":"eval","models":["m"],"model_targets":{},"dataset_id":ds.id,
+        "dataset_name":"train","dataset_version":ds.version,"rubric":[],"mode":"eval","samples":1,
+        "temperature":0,"max_tokens":10,"pass_threshold":0.5,"judge_models":[],"judge_targets":{},
+        "local_scorers":[],"total_outputs":1});
+    let mut c = s.db().await.unwrap();
+    let tx = c.transaction().await.unwrap();
+    tx.execute("DELETE FROM grad_datasets WHERE id=$1", &[&ds.id])
+        .await
+        .unwrap();
+    let release = async {
+        const WAITERS: &str = "SELECT count(DISTINCT pid) FROM pg_locks
+            WHERE relation='grad_datasets'::regclass AND cardinality(pg_blocking_pids(pid))>0";
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while tx.query_one(WAITERS, &[]).await.unwrap().get::<_, i64>(0) < 2 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("run and eval must both wait for deletion");
+        tx.commit().await.unwrap();
+    };
+    let run_plan = plan("race");
+    let (run, eval, ()) = tokio::join!(
+        s.create_run("a", &ds, &run_plan, None, None),
+        s.create_eval("a", &config, None, "test"),
+        release
+    );
+    assert!(matches!(run, Err(StoreError::NotFound)), "{run:?}");
+    assert!(matches!(eval, Err(StoreError::NotFound)), "{eval:?}");
+    assert!(c
+        .query_opt("SELECT id FROM grad_jobs LIMIT 1", &[])
+        .await
+        .unwrap()
+        .is_none());
+    drop(c);
+    db.cleanup().await;
+}
+
+#[tokio::test]
 async fn workspace_retention_protects_active_runs_and_preserves_history() {
     let Some(db) = Database::new().await else {
         return;
@@ -5685,7 +5744,7 @@ async fn workspace_retention_protects_active_runs_and_preserves_history() {
     s.expire_content("a", 7).await.unwrap();
     assert!(s.dataset("a", "train").await.unwrap().is_some());
     c.execute(
-        "UPDATE grad_jobs SET status='failed',finished_at=now() WHERE id=$1",
+        "UPDATE grad_jobs SET status='stopped_budget',finished_at=now() WHERE id=$1",
         &[&id],
     )
     .await
@@ -5702,7 +5761,10 @@ async fn workspace_retention_protects_active_runs_and_preserves_history() {
     assert!(s.dataset("a", "train").await.unwrap().is_none());
     assert!(s.dataset("b", "train").await.unwrap().is_some());
     assert_eq!(s.run("a", id).await.unwrap().unwrap()["dataset_id"], ds.id);
-    assert!(s.resume_training("a", id, None).await.is_err());
+    assert!(matches!(
+        s.resume_training("a", id, Some(10.0)).await,
+        Err(StoreError::Conflict)
+    ));
     s.sweep_objects(&mut Sweep::default()).await.unwrap();
     assert!(matches!(
         s.objects().unwrap().head(&key).await,
@@ -5813,6 +5875,10 @@ async fn retention_only_shortens_checkpoint_lifetimes_for_completed_runs() {
         .unwrap()
         .get(0);
     assert_eq!(shortened, "completed");
+    assert!(matches!(
+        s.trainer_checkpoint("a", "ck_completed").await,
+        Err(StoreError::NotFound)
+    ));
     drop(c);
     db.cleanup().await;
 }
@@ -5826,7 +5892,12 @@ async fn retention_keeps_in_use_eval_outputs_then_removes_the_trajectory() {
     queued_eval(s).await;
     let c = s.db().await.unwrap();
     let lease = claim_eval_attempt(s, 1).await;
-    let outputs = (0..2).map(|i| json!({"task_index":i,"task_id":"task","model":"m","sample_index":0,"record":{},"input":[],"trajectory":{"messages":["x".repeat(17000)]}})).collect();
+    let outputs: Vec<_> = (0..2).map(|i| json!({"task_index":i,"task_id":"task","model":"m","sample_index":0,"record":{},"input":[],"trajectory":{"messages":["x".repeat(17000)]}})).collect();
+    assert!(matches!(
+        s.insert_eval_outputs("b", "eval", &evals::Guard::Worker(&lease), outputs.clone())
+            .await,
+        Err(StoreError::Conflict)
+    ));
     s.insert_eval_outputs("a", "eval", &evals::Guard::Worker(&lease), outputs)
         .await
         .unwrap();
