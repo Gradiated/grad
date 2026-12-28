@@ -1565,10 +1565,8 @@ func (m *DeploymentPlaygroundCredential) UnmarshalJSON(data []byte) error {
 type DeviceCheckpointRequest struct {
 	ExecutionIdentity string `json:"execution_identity"`
 	Step              int    `json:"step"`
-	// NewerPending A newer step still needs backup. Keep this checkpoint on normal retention even if the run has finished.
-	NewerPending *bool  `json:"newer_pending,omitempty"`
-	RunID        string `json:"run_id"`
-	UploadID     string `json:"upload_id"`
+	RunID             string `json:"run_id"`
+	UploadID          string `json:"upload_id"`
 }
 
 // DeviceMetric is generated from the OpenAPI schema.

@@ -10,8 +10,6 @@ pub struct DeviceCheckpoint {
     pub run_id: String,
     pub upload_id: String,
     pub step: i32,
-    #[serde(default)]
-    pub newer_pending: bool,
 }
 
 pub struct DeviceReport<'a> {
@@ -24,6 +22,30 @@ pub struct DeviceReport<'a> {
     pub offset: i64,
     pub metrics: &'a [Value],
     pub status: &'a str,
+}
+
+// Both report and upload hold the job row lock. Whichever commits last
+// pins the newest usable recovery point, even when a later upload failed.
+async fn pin_device_checkpoint(
+    tx: &crate::db::Transaction<'_>,
+    run: &str,
+) -> Result<(), StoreError> {
+    tx.execute(
+        "WITH latest AS (
+            SELECT id FROM grad_artifacts
+            WHERE run_id=$1 AND kind='checkpoint' AND expired_at IS NULL
+              AND (expires_at IS NULL OR expires_at>now())
+            ORDER BY step DESC LIMIT 1
+        )
+        UPDATE grad_artifacts a
+        SET final = a.id=latest.id,
+            device_pin_expires_at = CASE WHEN a.id=latest.id THEN a.expires_at END,
+            expires_at = CASE WHEN a.id<>latest.id THEN coalesce(a.device_pin_expires_at,a.expires_at) END
+        FROM latest
+        WHERE a.run_id=$1 AND a.kind='checkpoint' AND a.final<>(a.id=latest.id)",
+        &[&run],
+    ).await?;
+    Ok(())
 }
 
 impl Store {
@@ -133,6 +155,9 @@ impl Store {
             }
             tx.execute("UPDATE grad_jobs SET status=$2,payload=jsonb_set(payload,'{offset}',to_jsonb($3::bigint)),
                 updated_at=now(),finished_at=CASE WHEN $2='running' THEN NULL ELSE now() END WHERE id=$1",&[&id,&status,&cursor]).await?;
+            if status != "running" {
+                pin_device_checkpoint(&tx, id).await?;
+            }
         }
         tx.commit().await?;
         Ok(json!({"offset":cursor,"cancel_requested":payload["cancel"],"project_id":project_id}))
@@ -200,7 +225,6 @@ impl Store {
             run_id: run,
             upload_id: sha,
             step,
-            newer_pending,
         } = checkpoint;
         let row=self.db().await?.query_opt("SELECT r.resolved_config->>'model',r.resolved_config->>'checkpoint_ttl_days'
             FROM grad_jobs j JOIN grad_runs r USING(id) WHERE j.workspace_id=$1 AND j.id=$2
@@ -244,12 +268,10 @@ impl Store {
             return Err(StoreError::CheckpointExists);
         }
         let id: &str = row.try_get(0)?;
-        // A repaired upload can advance the final pin, but never undo a
-        // previous pin. Do not pin a fallback while a newer step is pending.
-        if newer_pending || state.try_get::<_, &str>(0)? == "running" {
+        if state.try_get::<_, &str>(0)? == "running" {
             crate::checkpoints::trim(&tx, &run).await?;
         } else {
-            crate::checkpoints::pin(&tx, &run).await?;
+            pin_device_checkpoint(&tx, &run).await?;
         }
         tx.commit().await?;
         drop(client);

@@ -4786,6 +4786,78 @@ async fn projects_backfill_both_run_kinds_and_preserve_model_origins() {
 }
 
 #[tokio::test]
+async fn device_retention_follows_the_latest_verified_step_and_preserves_user_pins() {
+    use crate::device::{DeviceCheckpoint, DeviceReport};
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    let id = "run_012345678901234567890123";
+    let config =
+        json!({"name":"flowers","recipe_kind":"sft","model":"tiny","checkpoint_ttl_days":7});
+    let report = |status| DeviceReport {
+        id,
+        identity: "owner",
+        config: &config,
+        digest: "abc",
+        project: None,
+        steps: 4,
+        offset: 0,
+        metrics: &[],
+        status,
+    };
+    let key = "staging/recovery";
+    let bytes = b"checkpoint".to_vec();
+    let sha = blobs::hash(&bytes);
+    s.objects().unwrap().put(key, bytes).await.unwrap();
+    let upload = |step| {
+        s.save_device_checkpoint(
+            "a",
+            DeviceCheckpoint {
+                execution_identity: "owner".into(),
+                run_id: id.into(),
+                step,
+                upload_id: sha.clone(),
+            },
+            key,
+        )
+    };
+    s.report_device("a", report("running")).await.unwrap();
+    let first = upload(1).await.unwrap();
+    let first_id = first["id"].as_str().unwrap();
+    assert!(first["expires_at"].is_string());
+    s.report_device("a", report("completed")).await.unwrap();
+    let kept = s.checkpoint("a", first_id, None).await.unwrap();
+    assert_eq!(kept["final"], true);
+    assert!(kept["expires_at"].is_null());
+    let second = upload(2).await.unwrap();
+    assert_eq!(second["final"], true);
+    let restored = upload(1).await.unwrap();
+    assert_eq!(restored["final"], false);
+    assert_eq!(restored["expires_at"], first["expires_at"]);
+    let second_id = second["id"].as_str().unwrap();
+    s.checkpoint("a", second_id, Some(&json!({"ttl_s":null})))
+        .await
+        .unwrap();
+    let third = upload(3).await.unwrap();
+    let manual = s.checkpoint("a", second_id, None).await.unwrap();
+    assert_eq!(manual["final"], false);
+    assert!(manual["expires_at"].is_null());
+    let third_id = third["id"].as_str().unwrap();
+    let custom = s
+        .checkpoint("a", third_id, Some(&json!({"ttl_s":3600})))
+        .await
+        .unwrap();
+    assert_eq!(upload(4).await.unwrap()["final"], true);
+    assert_eq!(
+        s.checkpoint("a", third_id, None).await.unwrap()["expires_at"],
+        custom["expires_at"]
+    );
+    db.cleanup().await;
+}
+
+#[tokio::test]
 async fn device_reports_are_isolated_monotone_and_never_runnable() {
     use crate::device::DeviceReport;
     let Some(db) = Database::new().await else {
@@ -4840,7 +4912,6 @@ async fn device_reports_are_isolated_monotone_and_never_runnable() {
         run_id: id.into(),
         step: 1,
         upload_id: digest.into(),
-        newer_pending: false,
     };
     let backup = |owner| s.save_device_checkpoint("a", checkpoint(owner, &sha), key);
     assert!(backup("intruder").await.is_err());

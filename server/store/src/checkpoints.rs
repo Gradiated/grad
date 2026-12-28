@@ -38,6 +38,7 @@ impl Store {
             let ttl = patch["ttl_s"].as_i64();
             tx.execute("UPDATE grad_artifacts SET
                 expires_at=CASE WHEN $3 THEN now()+$4::bigint*interval '1 second' ELSE expires_at END,
+                device_pin_expires_at=CASE WHEN $3 THEN NULL ELSE device_pin_expires_at END,
                 manifest=CASE WHEN $5::jsonb IS NULL THEN manifest
                     WHEN trainer_id IS NOT NULL THEN jsonb_set(manifest,'{user_metadata}',$5)
                     ELSE $5 || jsonb_strip_nulls(jsonb_build_object('metric_name',manifest->'metric_name',

@@ -744,8 +744,6 @@ export interface DeploymentPlaygroundCredential {
 export interface DeviceCheckpointRequest {
   executionIdentity: string;
   step: number;
-  /** A newer step still needs backup. Keep this checkpoint on normal retention even if the run has finished. */
-  newerPending?: boolean | undefined;
   runId: string;
   uploadId: string;
 }

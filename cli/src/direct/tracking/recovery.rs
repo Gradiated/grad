@@ -96,21 +96,29 @@ pub(super) async fn resume(
             "The supplied dataset SHA-256 does not match the saved run. Check the original backup and restore the matching run directory.",
         ));
     }
-    let needs_step = job.report.status == Status::Completed
-        && job.final_step.is_none()
-        && job.validation.is_none();
-    if needs_step {
-        // Only explicit recovery may scan an archive. A plan's estimated
-        // steps can differ from the actual step at early stopping.
-        if !transfers {
-            return Ok(None);
-        }
-        let bundle = job.directory.join("artifact.grad.tar.gz");
+    let completed = job.report.status == Status::Completed && job.validation.is_none();
+    let needs_step = completed && job.final_step.is_none();
+    // Only explicit recovery may scan an archive. Current trainers save
+    // the actual step separately so background replay needs only metrics.
+    if needs_step && !transfers {
+        ctx.out.warn(format!(
+            "Run grad runs sync {} to verify the final step from the local model bundle.",
+            job.report.run_id
+        ));
+        return Ok(None);
+    }
+    let bundle = job.directory.join("artifact.grad.tar.gz");
+    if completed && transfers {
         if let Some(sha) = &job.bundle_sha {
-            if !bundle.symlink_metadata()?.is_file() || grad_sdk::sha256_file(&bundle)? != *sha {
+            if !bundle.symlink_metadata().is_ok_and(|m| m.is_file())
+                || (needs_step
+                    && grad_sdk::sha256_file(&bundle).map_err(|_| job.unavailable())? != *sha)
+            {
                 return Err(job.unavailable());
             }
         }
+    }
+    if needs_step {
         job.final_step = Some(bundle_step(&bundle).map_err(|_| job.unavailable())?);
     }
     if recovering || needs_step {
@@ -333,7 +341,7 @@ fn recover(
         && job.bundle_sha.is_none()
         && matches!(job.report.status, Status::Running | Status::Completed)
     {
-        job.bundle_sha = Some(fs::read_to_string(&receipt)?);
+        job.bundle_sha = Some(fs::read_to_string(&receipt).map_err(|_| job.unavailable())?);
     }
     if job.report.status != Status::Running {
         return Ok(true);

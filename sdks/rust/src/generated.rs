@@ -1022,9 +1022,6 @@ string_enum! {
 pub struct DeviceCheckpointRequest {
     pub execution_identity: String,
     pub step: i64,
-    /// A newer step still needs backup. Keep this checkpoint on normal retention even if the run has finished.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub newer_pending: Option<bool>,
     pub run_id: String,
     pub upload_id: String,
 }

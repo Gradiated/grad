@@ -55,7 +55,7 @@ def exercise(home, args):
         reply = json.loads(result.stdout)
         if expect_warning:
             assert any(expect_warning in w for w in reply.get("warnings", []))
-        if command == ("runs", "list"):
+        if command == ("runs", "list") and not expect_warning:
             assert not any("Workspace delivery pending" in w for w in reply.get("warnings", []))
         return reply["data"]
 
@@ -253,6 +253,25 @@ def exercise(home, args):
             # grants. The current login must still authorize the upload.
             journal = device / "data/gradiated/local/device-reports" / run_id / "state.json"
             saved = json.loads(journal.read_text())
+            process = start()
+            original = device / ".grad/runs" / run_id
+            if offline:
+                # The real terminal journal can finish status and metrics
+                # without reading the adapter or transferring checkpoints.
+                adapter = original / "artifact.grad.tar.gz"
+                held = adapter.rename(home / "pending-model")
+                cli("runs", "list", expect_warning="Workspace delivery pending")
+                remote = cli("runs", "get", run_id, user="observer")
+                assert remote["status"] == "completed" and remote["current_step"] == saved["final_step"]
+                assert not remote.get("artifact_id") and journal.exists()
+                assert not cli("runs", "checkpoints", run_id, user="observer")["data"]
+                cli("runs", "sync", run_id, expect_error="run_unavailable")
+                legacy = json.loads(journal.read_text())
+                del legacy["final_step"]
+                journal.write_text(json.dumps(legacy))
+                cli("runs", "list", expect_warning=f"grad runs sync {run_id} to verify the final step")
+                cli("runs", "sync", run_id, expect_error="Restore the original run directory")
+                held.rename(adapter)
             assert saved["owner"].pop("checkpoints") and saved["owner"]["models"]
             assert list(journal.parent.glob("*.recovery"))
             # Simulate the CLI disappearing before it saves the terminal
@@ -261,8 +280,6 @@ def exercise(home, args):
             saved["report"]["status"] = "running"
             saved["bundle_sha"] = None
             journal.write_text(json.dumps(saved))
-            process = start()
-            original = device / ".grad/runs" / run_id
             moved = original.rename(home / "unmounted")
             cli("runs", "sync", expect_error="run_unavailable")
             assert json.loads(journal.read_text()) == saved
@@ -391,13 +408,13 @@ def exercise(home, args):
                 cli("runs", "sync", expect_error="Checkpoint changed before backup")
                 assert not (queue / archive.name).exists() and damaged.exists()
                 fallback, = cli("runs", "checkpoints", failed_id)["data"]
-                assert fallback["expires_at"] and not fallback["final"]
+                assert fallback["final"] and not fallback.get("expires_at")
                 damaged.unlink()
                 damaged.hardlink_to(newest)
                 assert cli("runs", "sync", expect_warning="not-started")["delivered"] == 1
                 assert cli("runs", "get", failed_id)["status"] == "failed"
                 older, repaired = sorted(cli("runs", "checkpoints", failed_id)["data"], key=lambda row: row["step"])
-                assert older["expires_at"] == fallback["expires_at"] and not older["final"]
+                assert older["expires_at"] and not older["final"]
                 assert repaired["final"] and not repaired.get("expires_at")
                 # A checkpoint-only grant never writes an adapter receipt.
                 # A finished run still backs up its checkpoint and metrics.

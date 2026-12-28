@@ -3535,9 +3535,6 @@ components:
         step:
           type: integer
           minimum: 1
-        newer_pending:
-          type: boolean
-          description: A newer step still needs backup. Keep this checkpoint on normal retention even if the run has finished.
         run_id:
           type: string
           pattern: ^run_[0-9a-f]{24}$
