@@ -329,7 +329,7 @@ async fn start(
     let status = loop {
         tokio::select! {
             result = child.wait() => break result?,
-            Ok(signal) = shutdown.recv() => {
+            Some(signal) = crate::direct::next_signal(&mut shutdown) => {
                 if let Some(pid) = child.id().and_then(|id| rustix::process::Pid::from_raw(id as i32)) {
                     // Once training, a lost terminal should trigger the same
                     // checkpoint and hand-back as a supervisor shutdown.

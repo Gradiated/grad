@@ -227,7 +227,11 @@ impl Delivery {
         if self.report.dataset_sha256.is_empty() {
             self.verify_snapshot()?;
             self.save(dir)?;
-        } else if self.report.status != Status::Running {
+        } else if self.report.status != Status::Running
+            && (self.report.status == Status::Completed || self.directory.try_exists()?)
+        {
+            // A failed or cancelled run can outlive its local directory.
+            // Still verify the fingerprint before reading any restored data.
             self.verify_snapshot()?;
         }
         let path = self.directory.join("metrics.jsonl");
@@ -578,6 +582,7 @@ pub(crate) async fn sync(ctx: &Ctx, client: &Client, replay: Replay<'_>) -> CliR
         .ok_or_else(|| CliError::usage("Sign in with grad login to sync local runs."))?;
     let root = outbox()?;
     if let Replay::Run(id, expected) = replay {
+        let id = id.to_ascii_lowercase();
         if !id
             .strip_prefix("run_")
             .is_some_and(|s| s.len() == 24 && s.bytes().all(|b| b.is_ascii_hexdigit()))
@@ -593,7 +598,8 @@ pub(crate) async fn sync(ctx: &Ctx, client: &Client, replay: Replay<'_>) -> CliR
                 "Expected a 64-digit hexadecimal dataset SHA-256.",
             ));
         }
-        let dir = root.join(id);
+        let dir = root.join(&id);
+        let replay = Replay::Run(&id, expected);
         if dir.try_exists()? && dir.symlink_metadata()?.is_dir() {
             if let Some(run) = recovery::resume(ctx, client, &account, &dir, replay).await? {
                 return Ok(vec![run]);

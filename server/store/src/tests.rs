@@ -2497,6 +2497,86 @@ async fn local_cpu_defers_only_to_compatible_accelerators() {
 }
 
 #[tokio::test]
+async fn untouched_claims_preserve_idle_sessions_and_training_budgets() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = db.store.clone().with_job_policy(JobPolicy {
+        max_preemptions: 2,
+        ..JobPolicy::default()
+    });
+    s.migrate().await.unwrap();
+    let pg = s.client().await.unwrap();
+    // A parked session woke up, but its last pending request expired.
+    pg.batch_execute("INSERT INTO grad_jobs(id,workspace_id,kind,status,max_attempts,payload,created_at,updated_at)
+        VALUES ('trainer','a','trainer','queued',3,'{}',now(),now());
+        INSERT INTO grad_trainers(id,name,model,adapter,max_cost_usd,idle_timeout_s,max_seq_len,price_per_million_tokens,parked_at)
+        VALUES ('trainer','trainer','test/tiny-qwen3','{}',1,60,128,0,now());").await.unwrap();
+    let mut req = json!({"worker_id":"w","worker_key":"key","status":"abandoned","reason":"compute_reclaimed"});
+    let claim = s
+        .claim_trainer(&s.worker_claim(&req).unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    req["attempt"] = claim["attempt"].clone();
+    let returned = s.trainer_complete("trainer", &req).await.unwrap();
+    assert_eq!(returned["trainer"]["status"], "parked");
+    assert!(s
+        .claim_trainer(&s.worker_claim(&req).unwrap())
+        .await
+        .unwrap()
+        .is_none());
+
+    s.create_dataset("a", "train", &json!({})).await.unwrap();
+    s.append_records("a", "train", &[json!({"prompt":"one"})], None)
+        .await
+        .unwrap();
+    let ds = s
+        .dataset_records("a", "train", None)
+        .await
+        .unwrap()
+        .unwrap();
+    let run = s
+        .create_run("a", &ds, &plan("drain"), None, None)
+        .await
+        .unwrap();
+    let id = run["id"].as_str().unwrap();
+    // Untouched returns neither use nor reset the rolling preemption budget.
+    for (unstarted, tokens, expected) in [(false, 0, 1), (true, 0, 1), (true, 0, 1), (true, 12, 2)]
+    {
+        let job = s
+            .claim_training(&s.worker_claim(&req).unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        req["attempt"] = job["attempt"].clone();
+        req["unstarted"] = json!(unstarted);
+        if tokens > 0 {
+            // Actual usage overrides a stale or incorrect worker flag.
+            let lease = s.training_lease(id, &req).await.unwrap();
+            s.flush_training_usage(&lease, tokens).await.unwrap();
+        }
+        s.interrupt_training(id, &req).await.unwrap();
+        let row = pg
+            .query_one(
+                "SELECT status,preemptions,failed_attempts FROM grad_jobs WHERE id=$1",
+                &[&id],
+            )
+            .await
+            .unwrap();
+        assert_eq!(row.get::<_, i32>(1), expected);
+        assert_eq!(row.get::<_, i32>(2), 0);
+        assert_eq!(
+            row.get::<_, &str>(0),
+            if expected == 2 { "failed" } else { "queued" }
+        );
+    }
+    drop(pg);
+    drop(s);
+    db.cleanup().await;
+}
+
+#[tokio::test]
 async fn maintenance_recovers_a_crashed_trainer_without_a_peer_claim() {
     let Some(db) = Database::new().await else {
         return;

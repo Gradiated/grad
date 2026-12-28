@@ -526,6 +526,7 @@ class _JobState:
     job_id: str
     attempt: int
     kind: str = "train"
+    unstarted: bool = False
     stop: threading.Event = field(default_factory=threading.Event)
     stop_reason: str | None = None
     lease_lost: bool = False
@@ -857,6 +858,10 @@ class TrainerWorker:
     ) -> dict[str, Any]:
         """Only the caller that marked the attempt under the lock sends its completion."""
         payload: dict[str, Any] = {"status": "abandoned", "reason": reason, "tokens_processed": state.max_tokens}
+        if reason == "compute_reclaimed":
+            _log(f"job {state.job_id}: handing back reclaimed compute during {state.phase or 'setup'}")
+            if state.kind == "train" and state.unstarted:
+                payload["unstarted"] = True
         if error:
             payload["error"] = logs.redact_secrets(error)[:4000]
         self.telemetry.set_phase("completing")
@@ -1260,7 +1265,7 @@ class TrainerWorker:
             # dataset folds run on the CPU; a trainer session sizes its sampler by free GPU memory,
             # so it starts on a GPU of its own.
             self._stop_prewarm()
-        state = _JobState(job_id=str(job["id"]), attempt=int(job["attempt"]), kind=kind)
+        state = _JobState(job_id=str(job["id"]), attempt=int(job["attempt"]), kind=kind, unstarted=True)
         owner = job.get("run") or job.get("import") or job.get("artifact_import") or {}
         run = job.get("run") or {}
         with logs.job_context(
@@ -1313,6 +1318,7 @@ class TrainerWorker:
                 # No work has started. Return even interactive claims before
                 # loading a model or marking the session ready.
                 return self._hand_back(state)
+            state.unstarted = False
             if job.get("artifact_import"):
                 return self._run_artifact_import(job, state, job_dir)
             if job.get("kind") == "import":
@@ -1607,8 +1613,8 @@ class TrainerWorker:
             reply = self._flush_progress(state, finishing=True)
             if reply.get("should_stop"):
                 state.request_stop(str(reply.get("stop_reason") or "cancelled"))
-            if state.pending_metrics:
-                _log(f"finishing without {len(state.pending_metrics)} undelivered progress reports", "warn")
+        if state.progress is None and state.pending_metrics:
+            _log(f"finishing without {len(state.pending_metrics)} undelivered progress reports", "warn")
         # A buffered step can be the first report to reach the server after
         # training. Keep the uploaded adapter for budget stops only.
         if state.kind == "train" and payload.get("status") == "completed":
@@ -1918,7 +1924,7 @@ class TrainerWorker:
                 # background step used an old one. A retry still needs a live lease.
                 retryable = not retried and (exc.micro_batch_tokens or 0) >= 2048 and not state.stop.is_set()
                 self._settle_progress(state, quiet=not retryable)
-                if retryable and not state.stop.is_set():
+                if retryable and state.progress is None and not state.stop.is_set():
                     # The retry repeats step numbers under the same lease.
                     state.pending_metrics.clear()
                     retry_tokens = exc.micro_batch_tokens // 2

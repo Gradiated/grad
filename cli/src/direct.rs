@@ -27,6 +27,21 @@ pub(crate) async fn export_for_inference(
 }
 
 #[cfg(unix)]
+pub(crate) async fn next_signal(
+    shutdown: &mut tokio::sync::broadcast::Receiver<rustix::process::Signal>,
+) -> Option<rustix::process::Signal> {
+    use tokio::sync::broadcast::error::RecvError;
+    loop {
+        match shutdown.recv().await {
+            Ok(signal) => return Some(signal),
+            // Lagged advances the receiver to the oldest retained signal.
+            Err(RecvError::Lagged(_)) => continue,
+            Err(RecvError::Closed) => return None,
+        }
+    }
+}
+
+#[cfg(unix)]
 fn signal_error(signal: rustix::process::Signal, silent: bool) -> CliError {
     use rustix::process::Signal;
     let exit = 128 + signal.as_raw();
@@ -60,7 +75,7 @@ pub(crate) async fn trainer_command(
         tokio::pin!(prepare);
         tokio::select! {
             biased;
-            Ok(signal) = shutdown.recv() => {
+            Some(signal) = next_signal(&mut shutdown) => {
                 setup.cancel();
                 let _ = prepare.await;
                 return Err(signal_error(signal, foreground && !ctx.out.json));
@@ -166,7 +181,7 @@ pub(crate) async fn invoke_runtime(
         let result = loop {
             tokio::select! {
                 result = &mut runtime => break result?,
-                Ok(signal) = shutdown.recv() => {
+                Some(signal) = next_signal(&mut shutdown) => {
                     // uv forwards signals itself. Signalling its entire group sends
                     // two interrupts, which the worker treats as a forced exit.
                     if std::env::var_os("GRAD_TRAINER_PYTHON").is_none() {
@@ -296,4 +311,16 @@ fn print_result(ctx: &Ctx, data: &Value) -> CliResult {
         }
     }
     out.done(data)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn setup_receives_shutdown_after_a_signal_burst() {
+    use rustix::process::Signal;
+    let (tx, mut rx) = tokio::sync::broadcast::channel(1);
+    tx.send(Signal::INT).unwrap();
+    tx.send(Signal::TERM).unwrap();
+    assert_eq!(next_signal(&mut rx).await, Some(Signal::TERM));
+    drop(tx);
+    assert_eq!(next_signal(&mut rx).await, None);
 }

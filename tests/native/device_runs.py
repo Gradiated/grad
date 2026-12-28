@@ -265,6 +265,21 @@ def exercise(home, args):
             moved = original.rename(home / "unmounted")
             cli("runs", "sync", expect_error="run_unavailable")
             assert json.loads(journal.read_text()) == saved
+            if offline:
+                # The outbox alone is sufficient for a failed or cancelled
+                # launch with a confirmed dataset and no metric cursor.
+                for outcome in ("failed", "cancelled"):
+                    terminal = json.loads(journal.read_text())
+                    terminal_id = "run_" + secrets.token_hex(12)
+                    terminal["report"].update(run_id=terminal_id, status=outcome, offset=0)
+                    terminal["report"]["dataset_sha256"] = (moved / "records.sha256").read_text()
+                    terminal["position"] = 0
+                    queue = journal.parent.parent / terminal_id
+                    queue.mkdir()
+                    (queue / "state.json").write_text(json.dumps(terminal))
+                    assert cli("runs", "sync", terminal_id.upper())["delivered"] == 1
+                    assert cli("runs", "get", terminal_id, user="observer")["status"] == outcome
+                    assert not queue.exists()
             moved.rename(original)
             # A killed launch without a snapshot must not poison future syncs.
             stalled = journal.parent.parent / "unstarted"

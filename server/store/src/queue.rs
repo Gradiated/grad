@@ -495,6 +495,11 @@ impl Store {
             Finished::read(&cancelled, Failure::JobError)?
         } else {
             let reason = match request["reason"].as_str() {
+                Some("compute_reclaimed")
+                    if request["status"] == "abandoned" && request["unstarted"] == true =>
+                {
+                    Interruption::Unstarted
+                }
                 Some("compute_reclaimed") => Interruption::Reclaimed,
                 Some("oom") => Interruption::OutOfMemory,
                 Some("worker_error") | None => Interruption::WorkerError,
@@ -518,6 +523,7 @@ impl Store {
 
 #[derive(Clone, Copy)]
 enum Interruption {
+    Unstarted,
     Reclaimed,
     WorkerError,
     Preparation,
@@ -533,7 +539,9 @@ async fn interrupt(
     id: &str,
     reason: Interruption,
 ) -> Result<Finished, StoreError> {
+    let unstarted = matches!(reason, Interruption::Unstarted);
     let (reason, description) = match reason {
+        Interruption::Unstarted => ("compute_reclaimed", "Worker shut down before setup"),
         Interruption::Reclaimed => ("compute_reclaimed", "Compute was reclaimed"),
         Interruption::WorkerError => ("worker_error", "The worker stopped unexpectedly"),
         Interruption::Preparation => ("worker_error", "Unable to prepare the job for the worker"),
@@ -545,7 +553,7 @@ async fn interrupt(
           (SELECT max(step) FROM grad_artifacts WHERE kind='checkpoint' AND run_id=j.id
             AND expired_at IS NULL AND (expires_at IS NULL OR expires_at>now())),
           EXISTS(SELECT FROM grad_artifacts WHERE kind='checkpoint' AND run_id=j.id AND attempt=j.attempt
-            AND expired_at IS NULL AND (expires_at IS NULL OR expires_at>now()))
+            AND expired_at IS NULL AND (expires_at IS NULL OR expires_at>now())), r.attempt_tokens
          FROM grad_jobs j JOIN grad_runs r USING(id) WHERE j.id=$1", &[&id]).await?;
     let attempt: i32 = row.try_get(0)?;
     let max_attempts: i32 = row.try_get(1)?;
@@ -554,7 +562,13 @@ async fn interrupt(
     let step: i32 = row.try_get(4)?;
     let resume: Option<i32> = row.try_get(5)?;
     if reason == "compute_reclaimed" {
-        reclaims = if row.try_get(6)? { 0 } else { reclaims + 1 };
+        // Preserve the rolling limit across untouched claims. Older workers
+        // and attempts with actual usage still count, even before step one.
+        if row.try_get(6)? {
+            reclaims = 0;
+        } else if !unstarted || row.try_get::<_, i64>(7)? > 0 {
+            reclaims += 1;
+        }
     } else {
         failures += 1;
     }
