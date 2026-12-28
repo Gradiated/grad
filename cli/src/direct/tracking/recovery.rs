@@ -360,9 +360,9 @@ async fn workspace_closed(client: &Client, report: &DeviceRunReport) -> CliResul
         Ok(run) if run.status == grad_sdk::RunStatus::Running => Ok(false),
         Ok(run) if run.status.as_str() == report.status.as_str() => Ok(true),
         Ok(run) => Err(CliError::usage(format!(
-            "Workspace run {} is {}, but the local receipt says {}. Check the original run before syncing.",
+            "Workspace run {} is {}, but the local receipt says {}.",
             report.run_id, run.status.as_str(), report.status.as_str()
-        ))),
+        )).hint(format!("Check grad runs get {} and restore the matching local run and receipt before retrying grad runs sync.", report.run_id))),
         Err(e) if e.status() == 404 => Ok(false),
         Err(e) => Err(e.into()),
     }
@@ -413,7 +413,8 @@ async fn salvage(
         batch.offset = client.runs().report_device(&batch).await?.offset;
         if job.recovery.is_none() {
             if batch.offset > 0 && !pending.is_empty() {
-                remove_committed(client, job, batch.offset, &mut pending).await?;
+                let history = committed_history(client, job, batch.offset).await?;
+                reconcile_rows(history, batch.offset, job.report.offset, &mut pending)?;
             }
             // Freeze the selection before any append. Re-reading a changed
             // log on retry could silently drop rows or create a false rewind.
@@ -528,28 +529,26 @@ async fn committed_history(
     Ok(history)
 }
 
-async fn remove_committed(
-    client: &Client,
-    job: &Delivery,
+fn reconcile_rows(
+    history: Vec<DeviceMetric>,
     cursor: i64,
+    acknowledged: i64,
     pending: &mut Vec<DeviceMetric>,
 ) -> CliResult {
-    let history = committed_history(client, job, cursor).await?;
     let count = cursor as usize;
     if history.len() < count {
-        if pending
-            .get(..count)
-            .is_some_and(|prefix| prefix.ends_with(&history))
+        // A restored log can shift inside the pruned prefix. Repeated steps
+        // can still match its end, so a lost ACK makes the count ambiguous.
+        if acknowledged != cursor
+            || !pending
+                .get(..count)
+                .is_some_and(|prefix| prefix.ends_with(&history))
         {
-            pending.drain(..count);
-            return Ok(());
+            return Err(CliError::usage("Workspace metric history is incomplete. Restore the original metrics.jsonl and run grad runs sync without --discard-unsynced-metrics."));
         }
-        return Err(CliError::usage("Workspace metric history is incomplete. Restore the original log to verify the last synced row."));
+        pending.drain(..count);
+        return Ok(());
     }
-    reconcile_rows(history, pending)
-}
-
-fn reconcile_rows(history: Vec<DeviceMetric>, pending: &mut Vec<DeviceMetric>) -> CliResult {
     let mut committed = std::collections::HashMap::new();
     for (index, point) in history.into_iter().enumerate() {
         committed
@@ -838,6 +837,27 @@ fn interrupted_outcome(directory: &Path, has_receipt: bool) -> io::Result<Status
     } else {
         Status::Failed
     })
+}
+
+#[test]
+fn a_repeated_step_cannot_prove_a_lost_ack_after_retention() {
+    let point = |step| DeviceMetric {
+        step,
+        ..Default::default()
+    };
+    let shifted = vec![point(2), point(2), point(3)];
+    let mut pending = shifted.clone();
+    assert!(reconcile_rows(vec![point(2)], 2, 0, &mut pending).is_err());
+    assert_eq!(pending, shifted);
+
+    // With full history the first 2 is already committed and the second is new.
+    reconcile_rows(vec![point(1), point(2)], 2, 0, &mut pending).unwrap();
+    assert_eq!(pending, [point(2), point(3)]);
+
+    // A confirmed cursor and matching retained suffix still allow recovery.
+    let mut pending = vec![point(1), point(2), point(2), point(3)];
+    reconcile_rows(vec![point(2)], 2, 2, &mut pending).unwrap();
+    assert_eq!(pending, [point(2), point(3)]);
 }
 
 #[test]
