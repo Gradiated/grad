@@ -440,6 +440,16 @@ def exercise(home, args):
                 snapshots.write_text((original / "records.sha256").read_text())
                 cli("runs", "list")
                 assert (queue / "unstarted.json").exists()
+                # A checkpoint proves the trainer reached at least its saved step.
+                # A restored fingerprint alone must not close the workspace cursor.
+                restored_log = interrupted / "metrics.jsonl"
+                for log in (None, b""):
+                    if log is not None:
+                        restored_log.write_bytes(log)
+                    cli("runs", "sync", failed_id, expect_error="metrics.jsonl")
+                    assert json.loads((queue / "unstarted.json").read_text()) == partial
+                    cli("runs", "get", failed_id, user="observer", expect_error="not_found")
+                restored_log.write_bytes((original / "metrics.jsonl").read_bytes())
                 # A damaged newer archive must not block a verified older one.
                 # Even a torn outbox fingerprint can be recovered from the
                 # intact checkpoint. The run directory alone is never trusted.
@@ -453,7 +463,8 @@ def exercise(home, args):
                 damaged.unlink()
                 damaged.hardlink_to(newest)
                 assert cli("runs", "sync", expect_warning="not-started")["delivered"] == 1
-                assert cli("runs", "get", failed_id)["status"] == "failed"
+                restored = cli("runs", "get", failed_id)
+                assert restored["status"] == "failed" and restored["current_step"] == actual_step
                 older, repaired = sorted(cli("runs", "checkpoints", failed_id)["data"], key=lambda row: row["step"])
                 assert older["expires_at"] and not older["final"]
                 assert repaired["final"] and not repaired.get("expires_at")

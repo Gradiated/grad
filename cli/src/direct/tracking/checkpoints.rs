@@ -53,15 +53,24 @@ pub(super) fn is_empty(dir: &Path) -> bool {
     pending(dir).is_ok_and(|files| files.is_empty())
 }
 
+pub(super) fn latest_step(dir: &Path) -> CliResult<Option<i64>> {
+    Ok(pending(dir)?.first().map(|file| file.step))
+}
+
 // A legacy receipt can predate the first metric report. Its checkpoint
 // carries the original dataset digest even if no adapter was produced.
-pub(super) fn snapshot(dir: &Path) -> CliResult<Option<String>> {
+pub(super) fn snapshot(dir: &Path, trusted_backup: bool) -> CliResult<Option<String>> {
     let mut failure = None;
     for file in pending(dir)? {
         match archive_snapshot(&file) {
             Ok(digest) => return Ok(Some(digest)),
             Err(err) => failure = Some(err),
         }
+    }
+    // A caller-supplied fingerprint is checked against the restored run by
+    // resume. Keep damaged archives pending for the normal upload diagnostics.
+    if trusted_backup {
+        return Ok(None);
     }
     failure.map_or(Ok(None), Err)
 }
