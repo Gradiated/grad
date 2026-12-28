@@ -128,23 +128,19 @@ fn read_metrics(path: &Path, start: u64, status: &Status) -> io::Result<(Vec<Dev
     }
     let file = match File::open(path) {
         Ok(f) => f,
-        Err(e) if !completed && start == 0 && e.kind() == io::ErrorKind::NotFound => {
-            return Ok((vec![], 0))
-        }
-        // Keep the acknowledged cursor when the entire run was removed.
-        // A missing log alone may be a partial restore.
+        // A launch can fail before creating its log. An absent run directory
+        // is ambiguous even at offset zero, as the volume may be offline.
         Err(e)
-            if e.kind() == io::ErrorKind::NotFound
-                && matches!(status, Status::Failed | Status::Cancelled)
-                && path
-                    .parent()
-                    .is_some_and(|dir| matches!(dir.try_exists(), Ok(false))) =>
+            if !completed
+                && start == 0
+                && e.kind() == io::ErrorKind::NotFound
+                && path.parent().is_some_and(Path::is_dir) =>
         {
-            return Ok((vec![], start))
+            return Ok((vec![], 0))
         }
         Err(e) => return Err(e),
     };
-    if completed && file.metadata()?.len() < start {
+    if file.metadata()?.len() < start {
         return Err(io::Error::new(
             io::ErrorKind::UnexpectedEof,
             "The log ends before the last synced step.",
@@ -264,11 +260,9 @@ impl Delivery {
         if self.report.dataset_sha256.is_empty() {
             self.verify_snapshot()?;
             self.save(dir)?;
-        } else if self.report.status != Status::Running
-            && (self.report.status == Status::Completed || self.directory.try_exists()?)
-        {
-            // A failed or cancelled run can outlive its local directory.
-            // Still verify the fingerprint before reading any restored data.
+        } else if self.report.status != Status::Running {
+            // Terminal reports close the server cursor permanently. Wait for
+            // the training volume even on cancellation or failure.
             self.verify_snapshot()?;
         }
         // An older receipt can advance the workspace cursor, but only
@@ -703,18 +697,23 @@ pub(crate) async fn sync(ctx: &Ctx, client: &Client, replay: Replay<'_>) -> CliR
 }
 
 #[test]
-fn only_confirmed_failures_and_cancellations_can_finish_without_the_synced_log() {
+fn missing_volume_never_proves_the_end_of_a_metrics_log() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("metrics.jsonl");
+    fs::write(&path, "").unwrap();
     for status in [Status::Failed, Status::Cancelled] {
         assert!(read_metrics(&path, 42, &status).is_err());
     }
     dir.close().unwrap();
-    for status in [Status::Failed, Status::Cancelled] {
-        assert_eq!(read_metrics(&path, 42, &status).unwrap(), (vec![], 42));
-    }
-    for status in [Status::Running, Status::Completed] {
-        assert!(read_metrics(&path, 42, &status).is_err());
+    for status in [
+        Status::Failed,
+        Status::Cancelled,
+        Status::Running,
+        Status::Completed,
+    ] {
+        for start in [0, 42] {
+            assert!(read_metrics(&path, start, &status).is_err());
+        }
     }
 }
 

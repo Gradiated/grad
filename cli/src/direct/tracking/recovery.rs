@@ -351,19 +351,52 @@ fn recover(
         job.bundle_sha = Some(fs::read_to_string(&receipt).map_err(|_| job.unavailable())?);
     }
     if job.report.status == Status::Running {
-        let outcome = match bundle.symlink_metadata() {
-            Ok(meta) if meta.is_file() => Status::Completed,
-            Err(e) if e.kind() == io::ErrorKind::NotFound && !has_receipt => Status::Failed,
-            _ => return Err(job.unavailable()),
-        };
-        // A missing bundle can also mean the volume disconnected. Confirm
-        // the dataset is still there before committing the inferred outcome.
+        let outcome =
+            interrupted_outcome(&job.directory, has_receipt).map_err(|_| job.unavailable())?;
         job.verify_snapshot()?;
         job.report.status = outcome;
     } else if missing_snapshot {
         job.verify_snapshot()?;
     }
     Ok(true)
+}
+
+// Observe the snapshot and bundle in one open directory. A missing path
+// alone cannot distinguish an interrupted trainer from a disconnected drive.
+fn interrupted_outcome(directory: &Path, has_receipt: bool) -> io::Result<Status> {
+    let mut snapshot = false;
+    let mut bundle = false;
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        if entry.file_name() == "records.sha256" {
+            snapshot = true;
+        } else if entry.file_name() == "artifact.grad.tar.gz" {
+            if !entry.file_type()?.is_file() {
+                return Err(io::Error::other("Expected a regular model bundle."));
+            }
+            bundle = true;
+        }
+    }
+    if !snapshot || (has_receipt && !bundle) {
+        return Err(io::Error::other("Incomplete run directory."));
+    }
+    Ok(if bundle {
+        Status::Completed
+    } else {
+        Status::Failed
+    })
+}
+
+#[test]
+fn an_empty_mount_point_is_not_a_failed_run() {
+    let run = tempfile::tempdir().unwrap();
+    let dir = run.path();
+    assert!(interrupted_outcome(dir, false).is_err());
+    fs::write(dir.join("records.sha256"), "1".repeat(64)).unwrap();
+    assert_eq!(interrupted_outcome(dir, false).unwrap(), Status::Failed);
+    assert!(interrupted_outcome(dir, true).is_err());
+    fs::write(dir.join("artifact.grad.tar.gz"), b"adapter").unwrap();
+    assert_eq!(interrupted_outcome(dir, false).unwrap(), Status::Completed);
 }
 
 #[test]
@@ -417,7 +450,8 @@ fn automatic_recovery_skips_a_checkpoint_published_after_the_first_scan() {
     // makes any accidental archive read fail deterministically.
     let archive = dir.join(format!("1-{}.recovery", "0".repeat(64)));
     fs::write(&archive, b"checkpoint").unwrap();
-    drop(trainer);
+    // A concurrent test can briefly inherit the file descriptor during fork.
+    trainer.unlock().unwrap();
     assert!(!recover(&ctx, &mut job, dir, false, Replay::Automatic).unwrap());
     assert!(job.report.dataset_sha256.is_empty());
     assert!(archive.exists());

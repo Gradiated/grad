@@ -307,36 +307,35 @@ def exercise(home, args):
             cli("runs", "sync", expect_error="run_unavailable")
             assert json.loads(journal.read_text()) == saved
             if offline:
-                # The outbox can finish a known failure or cancellation with
-                # or without prior progress after the run directory is gone.
+                # A disconnected volume can still contain unsent metrics. Cover
+                # a lost first ACK and a cancellation with a saved cursor.
+                with (moved / "metrics.jsonl").open("rb") as log:
+                    first_row = log.readline()
                 for outcome in ("failed", "cancelled"):
                     terminal = json.loads(journal.read_text())
                     terminal_id = "run_" + secrets.token_hex(12)
-                    terminal["report"].update(run_id=terminal_id, status=outcome, offset=0)
-                    terminal["report"]["dataset_sha256"] = (moved / "records.sha256").read_text()
-                    terminal["position"] = 0
-                    if outcome == "cancelled":
-                        with (moved / "metrics.jsonl").open("rb") as log:
-                            first_row = log.readline()
-                        report_first_step(dict(terminal["report"], status="running"), first_row)
-                        terminal["report"]["offset"] = 1
-                        terminal["position"] = len(first_row)
+                    report = terminal["report"]
+                    report.update(run_id=terminal_id, status="running", offset=0,
+                                  dataset_sha256=(moved / "records.sha256").read_text())
+                    report_first_step(report, first_row)
+                    report["status"] = outcome
+                    report["offset"] = 1 if outcome == "cancelled" else 0
+                    terminal["position"] = len(first_row) if report["offset"] else 0
                     queue = journal.parent.parent / terminal_id
                     queue.mkdir()
                     state_file = queue / "state.json"
-                    if outcome == "cancelled":
-                        # Without a known outcome, an absent volume is inconclusive.
-                        running = dict(terminal, report=dict(terminal["report"], status="running"))
-                        state_file.write_text(json.dumps(running))
-                        cli("runs", "sync", terminal_id, expect_error="run_unavailable")
-                        assert json.loads(state_file.read_text()) == running
                     state_file.write_text(json.dumps(terminal))
+                    cli("runs", "list", expect_warning="Workspace delivery pending")
+                    cli("runs", "sync", terminal_id, expect_error="run_unavailable")
+                    assert json.loads(state_file.read_text()) == terminal
+                    remote = cli("runs", "get", terminal_id, user="observer")
+                    assert remote["status"] == "running" and remote["current_step"] == 1
+                    moved.rename(original)
                     assert cli("runs", "sync", terminal_id.upper())["delivered"] == 1
                     remote = cli("runs", "get", terminal_id, user="observer")
-                    assert remote["status"] == outcome
-                    if outcome == "cancelled":
-                        assert remote["current_step"] == 1
+                    assert remote["status"] == outcome and remote["current_step"] == actual_step > 1
                     assert not queue.exists()
+                    original.rename(moved)
             moved.rename(original)
             # A killed launch without a snapshot must not poison future syncs.
             stalled = journal.parent.parent / "unstarted"
