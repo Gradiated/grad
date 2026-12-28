@@ -1,5 +1,6 @@
-//! Evaluation jobs share the existing job queue and dataset versions. All
-//! output and status mutations take the job lock before checking ownership.
+//! Evaluation jobs share the existing job queue and dataset versions.
+//! Check ownership before uploading trajectories, then verify it under the
+//! job lock before publishing outputs or changing status.
 mod labels;
 mod outputs;
 pub use outputs::Page;

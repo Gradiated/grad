@@ -952,6 +952,35 @@ async fn snapshots_merge_score_patches_and_export_the_pinned_version() {
     db.cleanup().await;
 }
 
+#[tokio::test]
+async fn deleted_snapshot_cannot_publish_an_export_after_name_reuse() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    let rows = [json!({"id":"r","prompt":"one"})];
+    s.push_records("a", "train", &rows, json!({}), None)
+        .await
+        .unwrap();
+    let snapshot = s
+        .dataset_records("a", "train", None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(s.delete_dataset("a", "train").await.unwrap());
+    s.create_dataset("a", "train", &json!({})).await.unwrap();
+    assert!(matches!(
+        s.create_export("a", snapshot, "parquet", false).await,
+        Err(StoreError::NotFound)
+    ));
+    assert!(!db.blobs.path().join("ws/a/jobs").exists());
+    let exports = "SELECT id FROM grad_jobs WHERE payload->>'op'='export'";
+    let jobs = s.db().await.unwrap().query(exports, &[]).await.unwrap();
+    assert!(jobs.is_empty());
+    db.cleanup().await;
+}
+
 /// Runs the queued fold as a worker would, reporting `records` visible records.
 async fn fold_as_worker(s: &Store, rows: &[Value], records: usize) -> Value {
     let claim = json!({"worker_id":"folder","worker_key":"key","lease_seconds":60});

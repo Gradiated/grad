@@ -1,4 +1,5 @@
--- Each table alteration commits separately so a live job can still insert its run or evaluation.
+-- Keep the ALTERs for grad_runs, grad_jobs and grad_evals in separate migrations
+-- (0052–0054) so a concurrent job submission can finish inserting its run or evaluation.
 ALTER TABLE grad_runs ADD COLUMN deleted_dataset_id text,
   DROP CONSTRAINT grad_device_input,
   ADD CONSTRAINT grad_device_input CHECK (

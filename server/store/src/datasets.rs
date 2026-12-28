@@ -1017,10 +1017,16 @@ impl Store {
         let payload = json!({"op":"export","dataset_id":ds.id,"params":{"source_dataset_id":ds.id,
             "version":ds.version,"format":format,"include_raw":include_raw},
             "result":{"files":[{"key":key,"rows":rows,"bytes":data.len()}]}});
+        let mut client = self.db().await?;
+        let tx = client.transaction().await?;
+        lock_input(&tx, ws, &ds.id).await?;
         self.objects()?.put(&key, data).await?;
-        let saved = self.db().await?.query(&format!("INSERT INTO grad_jobs(id,workspace_id,kind,status,attempt,max_attempts,payload,created_at,updated_at,finished_at)
+        let saved = tx.query(&format!("INSERT INTO grad_jobs(id,workspace_id,kind,status,attempt,max_attempts,payload,created_at,updated_at,finished_at)
             VALUES($1,$2,'dataset','completed',1,1,$3,now(),now(),now()){}", crate::outcomes::returning()),&[&id,&ws,&payload]).await?;
-        crate::outcomes::Finished::read(&saved, crate::outcomes::Failure::JobError)?.record();
+        let finished = crate::outcomes::Finished::read(&saved, crate::outcomes::Failure::JobError)?;
+        tx.commit().await?;
+        drop(client);
+        finished.record();
         self.export(ws, &ds.name, &id)
             .await?
             .ok_or(StoreError::NotFound)
