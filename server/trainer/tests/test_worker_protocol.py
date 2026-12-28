@@ -106,9 +106,10 @@ class _CheckpointLabels(WorkerTelemetry):
         super().__init__(gpus=lambda: [])
         self.reasons: list[str] = []
         self.failed: list[str] = []  # the reasons of checkpoints it failed to save
+        self.conflicts: list[str] = []
 
-    def observe_checkpoint(self, seconds: float | None, *, reason: str = "periodic", ok: bool = True) -> None:
-        (self.reasons if ok else self.failed).append(reason)
+    def observe_checkpoint(self, seconds: float | None, *, reason: str = "periodic", ok: bool | None = True) -> None:
+        (self.conflicts if ok is None else self.reasons if ok else self.failed).append(reason)
         super().observe_checkpoint(seconds, reason=reason, ok=ok)
 
 
@@ -119,7 +120,7 @@ class _ReportFails(_CheckpointLabels):
         super().__init__()
         self.error = error
 
-    def observe_checkpoint(self, seconds: float | None, *, reason: str = "periodic", ok: bool = True) -> None:
+    def observe_checkpoint(self, seconds: float | None, *, reason: str = "periodic", ok: bool | None = True) -> None:
         super().observe_checkpoint(seconds, reason=reason, ok=ok)
         if ok:
             raise self.error
@@ -677,6 +678,28 @@ class WorkerProtocolTests(unittest.TestCase):
             client.put_file("/blobs/uploads/backup", path, {}, attempts=1, deadline=110)
         self.assertEqual(srv.uploads["backup"], b"backup")
 
+    def test_replay_put_subtracts_elapsed_time_before_each_chunk(self) -> None:
+        from http.client import HTTPConnection
+
+        srv = self.server()
+        client = ProtocolClient(srv.base_url, KEY)
+        path = Path(self.tmp.name) / "checkpoint"
+        path.write_bytes(b"x" * (256 * 1024 + 1))
+        send = HTTPConnection.send
+        clock = mock.Mock()
+        clock.monotonic.return_value = 100
+        timeouts = []
+
+        def send_chunk(conn, data):
+            if data.startswith(b"x"):
+                timeouts.append(conn.sock.gettimeout())
+                clock.monotonic.return_value = 109
+            return send(conn, data)
+
+        with mock.patch.object(worker_module, "time", clock), mock.patch.object(HTTPConnection, "send", send_chunk):
+            client.put_file("/blobs/uploads/backup", path, {}, attempts=1, deadline=110)
+        self.assertEqual(timeouts, [10, 1])
+
     def test_progress_deadline_includes_response_body(self) -> None:
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -1231,6 +1254,7 @@ sys.exit(worker.serve_forever())
         with mock.patch.object(worker_module, "_log") as log:
             self.assertEqual(self.worker(srv, telemetry=labels).run_once()["status"], "completed")
         self.assertEqual(len(srv.calls("checkpoints")), 4)
+        self.assertEqual(labels.conflicts, ["periodic"])
         self.assertEqual((labels.reasons, labels.failed), ([], []))
         self.assertFalse(any("was not saved" in call.args[0] for call in log.call_args_list))
         self.assertGreater(srv.bodies("complete")[0]["tokens_processed"], 0)

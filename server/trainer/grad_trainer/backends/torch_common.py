@@ -10,7 +10,7 @@ import random
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterable, Iterator, Sequence
+from typing import Any, Callable, Iterable, Iterator, Sequence
 
 import torch
 import torch.nn.functional as F
@@ -677,16 +677,8 @@ def check_merged_export_fits(base_lm: Any) -> None:
         )
 
 
-def export_merged(
-    model: Any,
-    tokenizer: Any,
-    directory: Path,
-    resolved: ResolvedModel,
-    *,
-    processor: Any = None,
-) -> None:
-    """Merge LoRA into the base weights and save standalone safetensors (destroys the adapter)."""
-    directory.mkdir(parents=True, exist_ok=True)
+def prepare_merged_export(model: Any, tokenizer: Any, *, processor: Any = None) -> Callable[[Path], None]:
+    """Merge LoRA once. Only the disk write can be repeated after the adapter is consumed."""
     merged = model.merge_and_unload()
     declared = getattr(merged.config, "dtype", None) or getattr(merged.config, "torch_dtype", None)
     if declared in (torch.bfloat16, torch.float16, "bfloat16", "float16"):
@@ -695,10 +687,15 @@ def export_merged(
             merged = merged.cpu()
         merged = merged.to(getattr(torch, str(declared).replace("torch.", "")))
     merged.config.use_cache = True
-    merged.save_pretrained(str(directory), safe_serialization=True, max_shard_size="5GB")
-    tokenizer.save_pretrained(str(directory))
-    if processor is not None:
-        processor.save_pretrained(str(directory))
+
+    def save(directory: Path) -> None:
+        directory.mkdir(parents=True, exist_ok=True)
+        merged.save_pretrained(str(directory), safe_serialization=True, max_shard_size="5GB")
+        tokenizer.save_pretrained(str(directory))
+        if processor is not None:
+            processor.save_pretrained(str(directory))
+
+    return save
 
 
 # -- packing --------------------------------------------------------------------------------

@@ -48,11 +48,12 @@ def merged_hf(files, manifest, dest):
             (files / name).unlink(missing_ok=True)
         files.rename(dest)
         return
-    from .backends.torch_common import export_merged
+    from .backends.torch_common import prepare_merged_export
     from .multimodal import load_processor
 
     model, tokenizer, resolved = load_adapter(manifest, files)
-    export_merged(model, tokenizer, dest, resolved, processor=load_processor(resolved, tokenizer))
+    save = prepare_merged_export(model, tokenizer, processor=load_processor(resolved, tokenizer))
+    save(dest)
 
 
 def _convert(command, *, managed, env=None):

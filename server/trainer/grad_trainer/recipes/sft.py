@@ -13,7 +13,7 @@ the same gradient as one big batch.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
 
@@ -121,12 +121,11 @@ class SFTTask(SFTExamples, TorchTask):
     def export(self, directory: Path, params: dict[str, Any] | None = None) -> None:
         tc.export_peft_adapter(self.model, directory, self.resolved, state_dict=params)
 
-    def export_final(self, directory: Path) -> None:
-        if self.merge:
-            tc.export_merged(self.model, self.tokenizer, directory, self.resolved, processor=self.engine.processor)
-            self.artifact_format = "merged_safetensors"
-        else:
-            self.export(directory)
+    def prepare_final_export(self) -> Callable[[Path], None]:
+        if not self.merge:
+            return self.export
+        self.artifact_format = "merged_safetensors"
+        return tc.prepare_merged_export(self.model, self.tokenizer, processor=self.engine.processor)
 
     def manifest(self) -> dict[str, Any]:
         return {

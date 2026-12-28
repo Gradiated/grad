@@ -203,11 +203,19 @@ class _UploadHandler(urllib.request.HTTPHandler, urllib.request.HTTPSHandler):
             return super().do_open(http_class, req, **kwargs)
 
         class UploadConnection(http_class):
-            def getresponse(self):
+            def _update_timeout(self):
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise TimeoutError("PUT deadline elapsed")
-                self.sock.settimeout(min(self.timeout, remaining))
+                if self.sock is not None:
+                    self.sock.settimeout(min(self.timeout, remaining))
+
+            def send(self, data):
+                self._update_timeout()
+                return super().send(data)
+
+            def getresponse(self):
+                self._update_timeout()
                 return super().getresponse()
 
         return super().do_open(UploadConnection, req, **kwargs)
@@ -1748,12 +1756,15 @@ class TrainerWorker:
                 return self._setup_and_train(job, state, job_dir)
             finally:
                 # A cancelled or reclaimed job may finish without a replay.
-                self._discard_pending_checkpoint(state)
+                self._discard_pending_checkpoint(state, job_ended=True)
 
-    def _discard_pending_checkpoint(self, state: _JobState) -> None:
+    def _discard_pending_checkpoint(self, state: _JobState, *, job_ended: bool = False) -> None:
         pending, state.pending_checkpoint = state.pending_checkpoint, None
         if pending:
-            _log(f"Discarding the local checkpoint backup for step {pending.step}.", step=pending.step)
+            if job_ended:
+                _log(f"Job ended without confirming the checkpoint at step {pending.step}.", "warn", step=pending.step)
+            else:
+                _log(f"Discarding the local checkpoint backup for step {pending.step}.", step=pending.step)
             try:
                 self.telemetry.observe_checkpoint(None, reason=pending.reason, ok=False)
             except Exception:
@@ -1972,6 +1983,8 @@ class TrainerWorker:
                 # A registration conflict can follow a lost acknowledgement.
                 # A rejected upload ticket, however, never reached registration.
                 if registering and isinstance(exc, ServerError) and exc.status == 409:
+                    state.checkpoint_failures = 0
+                    self.telemetry.observe_checkpoint(None, reason=reason, ok=None)
                     _log(f"checkpoint step {step} ignored: {exc}", "warn", step=step, reason=reason)
                 else:
                     retained = (

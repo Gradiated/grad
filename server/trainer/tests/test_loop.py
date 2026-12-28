@@ -5,6 +5,7 @@ Uses a scripted fake task for exact control, plus the stdlib reference backend e
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 from pathlib import Path
@@ -16,7 +17,8 @@ from grad_trainer.bundles import bundle_directory
 from grad_trainer.config import parse_train_spec
 from grad_trainer.errors import BackendUnavailableError, RecipeDataError, ResumeMismatchError
 from grad_trainer.recipes import backend_name, get_recipe_runner
-from grad_trainer.runner_types import Budget, ResumeState
+from grad_trainer.recipes.base import _export_artifact
+from grad_trainer.runner_types import Budget, ResumeState, RunCallbacks
 from grad_trainer.trainer import EvalResult, TrainingLoop, default_checkpoint_every, default_eval_every, epoch_order
 
 
@@ -180,6 +182,66 @@ class LoopTests(TempDirCase):
             release.set()
             training._writer_drain()
         self.assertFalse(backup.exists())
+
+    def test_direct_export_retries_after_reclaiming_the_previous_upload(self) -> None:
+        import threading
+
+        task = FakeTask()
+        training = loop(task, self.tmpdir())
+        backup = training.workdir / "pending.tar"
+        training.callbacks.has_pending_checkpoint = backup.exists
+        training.callbacks.before_checkpoint_write = lambda: backup.unlink(missing_ok=True)
+        release = threading.Event()
+        attempts = []
+
+        def upload():
+            release.wait(5)
+            backup.touch()
+
+        def export(directory):
+            self.assertFalse(backup.exists())
+            self.assertFalse((directory / "partial").exists())
+            attempts.append(directory)
+            if len(attempts) == 1:
+                (directory / "partial").touch()
+                release.set()
+                raise OSError(errno.ENOSPC, "disk full")
+
+        training._writer_submit(upload)
+        try:
+            with mock.patch.object(task, "export", export):
+                training._write_checkpoint("emergency")
+        finally:
+            release.set()
+            training._writer_drain()
+        self.assertEqual(len(attempts), 2)
+        self.assertFalse(backup.exists())
+
+    def test_final_export_can_reclaim_a_backup_without_repeating_a_merge(self) -> None:
+        for merge in (False, True):
+            root = self.tmpdir()
+            backup = root / "pending.tar"
+            backup.touch()
+            task = FakeTask()
+            callbacks = RunCallbacks(before_checkpoint_write=backup.unlink, has_pending_checkpoint=backup.exists)
+
+            def export(directory):
+                self.assertFalse((directory / "partial").exists())
+                if backup.exists():
+                    (directory / "partial").touch()
+                    if merge:
+                        raise RuntimeError("serialization failed: No space left on device")
+                    raise OSError(errno.ENOSPC, "disk full")
+                (directory / "model").touch()
+
+            with mock.patch.object(task, "export", side_effect=export) as calls:
+                if merge:
+                    task.prepare_final_export = mock.Mock(return_value=calls)
+                _export_artifact(task, root / "artifact", callbacks)
+                if merge:
+                    task.prepare_final_export.assert_called_once_with()
+            self.assertEqual(calls.call_count, 2)
+            self.assertTrue((root / "artifact" / "model").is_file())
 
     def test_new_snapshot_has_disk_priority_over_a_queued_backup(self) -> None:
         workdir = self.tmpdir()

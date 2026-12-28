@@ -30,6 +30,7 @@ must behave the same for every recipe:
 from __future__ import annotations
 
 import array
+import errno
 import json
 import math
 import os
@@ -138,6 +139,11 @@ def _better(score: float | None, best: float | None, mode: str) -> bool:
         return True
     # Ties go to the later checkpoint (it has seen more data).
     return score <= best if mode == "min" else score >= best
+
+
+def disk_full(exc: Exception) -> bool:
+    # Native serializers can wrap ENOSPC in their own exception type.
+    return (isinstance(exc, OSError) and exc.errno == errno.ENOSPC) or "No space left on device" in str(exc)
 
 
 class TrainingLoop:
@@ -274,20 +280,36 @@ class TrainingLoop:
             prepare = None
         self._checkpoint_seq += 1
         directory = self.workdir / "checkpoints" / f"step-{self.step:06d}-{self._checkpoint_seq}"
-        shutil.rmtree(directory, ignore_errors=True)
-        directory.mkdir(parents=True)
         state_dir = directory / STATE_DIR
-        if snapshot is None:
-            self.task.export(directory)
-            state_dir.mkdir()
-            self.task.save_weights(state_dir / "weights")
-            self.task.save_state(state_dir / "task")
-        else:
-            state_dir.mkdir()
-        if self.best_dir.is_dir():
-            # Hard links: a later eval replaces best/ with new files, these keep the old ones.
-            shutil.copytree(self.best_dir, state_dir / "best", copy_function=os.link)
-        (state_dir / LOOP_STATE_FILE).write_text(json.dumps(self._loop_state(), sort_keys=True))
+
+        def write() -> None:
+            shutil.rmtree(directory, ignore_errors=True)
+            directory.mkdir(parents=True)
+            if snapshot is None:
+                self.task.export(directory)
+                state_dir.mkdir()
+                self.task.save_weights(state_dir / "weights")
+                self.task.save_state(state_dir / "task")
+            else:
+                state_dir.mkdir()
+            if self.best_dir.is_dir():
+                # Hard links: a later eval replaces best/ with new files, these keep the old ones.
+                shutil.copytree(self.best_dir, state_dir / "best", copy_function=os.link)
+            (state_dir / LOOP_STATE_FILE).write_text(json.dumps(self._loop_state(), sort_keys=True))
+
+        try:
+            write()
+        except Exception as exc:
+            if prepare is None or snapshot is not None or not disk_full(exc):
+                raise
+            # A direct export overlapped the previous upload. Reclaim both
+            # its archive and our partial files before one clean retry.
+            shutil.rmtree(directory, ignore_errors=True)
+            self._writer_queue.join()
+            self._writer_check()
+            prepare()
+            prepare = None
+            write()
 
         step = self.step
         eval_score = self.last_eval_score if self.last_eval_step == step else None
