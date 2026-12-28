@@ -3,6 +3,15 @@
 use crate::{events::event, Store, StoreError};
 use serde_json::{json, Value};
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeviceCheckpoint {
+    pub execution_identity: String,
+    pub run_id: String,
+    pub upload_id: String,
+    pub step: i32,
+}
+
 pub struct DeviceReport<'a> {
     pub id: &'a str,
     pub identity: &'a str,
@@ -13,6 +22,55 @@ pub struct DeviceReport<'a> {
     pub offset: i64,
     pub metrics: &'a [Value],
     pub status: &'a str,
+}
+
+// Older clients and servers rounded some decimals on each JSON reload.
+// Compare only continuous settings with tolerance. Keep the original config
+// immutable and require exact identifiers, counts, seeds and field presence.
+fn same_config(mut stored: Value, incoming: &Value) -> bool {
+    for path in [
+        "/lr",
+        "/warmup",
+        "/split/eval_fraction",
+        "/optimizer/weight_decay",
+        "/optimizer/grad_clip",
+        "/optimizer/betas/0",
+        "/optimizer/betas/1",
+    ] {
+        if let (Some(a), Some(b)) = (stored.pointer_mut(path), incoming.pointer(path)) {
+            if a.is_number()
+                && b.is_number()
+                && grad_core::same_report_float(a.as_f64(), b.as_f64())
+            {
+                *a = b.clone();
+            }
+        }
+    }
+    &stored == incoming
+}
+
+// Both report and upload hold the job row lock. Whichever commits last
+// pins the newest usable recovery point, even when a later upload failed.
+async fn pin_device_checkpoint(
+    tx: &crate::db::Transaction<'_>,
+    run: &str,
+) -> Result<(), StoreError> {
+    tx.execute(
+        "WITH latest AS (
+            SELECT id FROM grad_artifacts
+            WHERE run_id=$1 AND kind='checkpoint' AND expired_at IS NULL
+              AND (expires_at IS NULL OR expires_at>now())
+            ORDER BY step DESC LIMIT 1
+        )
+        UPDATE grad_artifacts a
+        SET final = a.id=latest.id,
+            device_pin_expires_at = CASE WHEN a.id=latest.id THEN a.expires_at END,
+            expires_at = CASE WHEN a.id<>latest.id THEN coalesce(a.device_pin_expires_at,a.expires_at) END
+        FROM latest
+        WHERE a.run_id=$1 AND a.kind='checkpoint' AND a.final<>(a.id=latest.id)",
+        &[&run],
+    ).await?;
+    Ok(())
 }
 
 impl Store {
@@ -73,24 +131,64 @@ impl Store {
                 .await?;
             }
         }
-        let row=tx.query_opt("SELECT j.payload,j.status,j.project_id,to_jsonb(now()),r.current_step
+        let row = tx
+            .query_opt(
+                "SELECT j.payload,j.status,j.project_id,to_jsonb(now()),r.current_step,
+                      CASE WHEN r.resolved_config <> $4 THEN r.resolved_config END
                FROM grad_jobs j JOIN grad_runs r USING(id)
                WHERE j.id=$1 AND j.workspace_id=$2 AND j.payload->>'executor'='device'
-                 AND j.payload->>'owner'=$3 AND r.resolved_config=$4 AND r.total_steps>=$5 FOR UPDATE",
-               &[&id,&ws,&identity,&config,&steps]).await?.ok_or(StoreError::Conflict)?;
+                 AND j.payload->>'owner'=$3 AND r.total_steps>=$5 FOR UPDATE",
+                &[&id, &ws, &identity, &config, &steps],
+            )
+            .await?
+            .ok_or(StoreError::Conflict)?;
         let payload: Value = row.get(0);
         let current: &str = row.get(1);
         let project_id: &str = row.get(2);
         let timestamp: Value = row.get(3);
         let mut step: i32 = row.get(4);
         let mut cursor = payload["offset"].as_i64().ok_or(StoreError::Conflict)?;
-        if payload["input"] != digest
+        if row
+            .get::<_, Option<Value>>(5)
+            .is_some_and(|stored| !same_config(stored, config))
+            || payload["input"] != digest
             || payload["project"] != state["project"]
             || offset > cursor
             || (current != "running"
                 && (current != status || offset + metrics.len() as i64 > cursor))
         {
             return Err(StoreError::Conflict);
+        }
+        // A second machine can import the same run between a cursor probe
+        // and this write. Check overlapping observations under the job lock
+        // before accepting any new suffix or closing the run.
+        if offset < cursor && !metrics.is_empty() {
+            let overlap = (cursor - offset).min(metrics.len() as i64);
+            let rows = tx
+                .query(
+                    "SELECT n - 1, e.payload FROM generate_series(1::bigint, $2) AS n
+                 JOIN grad_job_events e ON e.job_id=$1 AND e.attempt=1 AND e.type='metric'
+                    AND e.key=($3::bigint + n)::text",
+                    &[&id, &overlap, &offset],
+                )
+                .await?;
+            for row in rows {
+                let saved: Value = row.get(1);
+                let incoming = &metrics[row.get::<_, i64>(0) as usize];
+                if saved["step"] != incoming["step"]
+                    || saved["tokens"] != incoming["tokens"]
+                    || ["loss", "lr", "eval_loss", "tokens_per_sec"]
+                        .iter()
+                        .any(|key| {
+                            !grad_core::same_report_float(
+                                saved[key].as_f64(),
+                                incoming[key].as_f64(),
+                            )
+                        })
+                {
+                    return Err(StoreError::Conflict);
+                }
+            }
         }
         // A lost response can leave the journal behind the server. Apply
         // only the missing suffix, even if the retry also closes the run.
@@ -122,6 +220,9 @@ impl Store {
             }
             tx.execute("UPDATE grad_jobs SET status=$2,payload=jsonb_set(payload,'{offset}',to_jsonb($3::bigint)),
                 updated_at=now(),finished_at=CASE WHEN $2='running' THEN NULL ELSE now() END WHERE id=$1",&[&id,&status,&cursor]).await?;
+            if status != "running" {
+                pin_device_checkpoint(&tx, id).await?;
+            }
         }
         tx.commit().await?;
         Ok(json!({"offset":cursor,"cancel_requested":payload["cancel"],"project_id":project_id}))
@@ -181,12 +282,15 @@ impl Store {
     pub async fn save_device_checkpoint(
         &self,
         ws: &str,
-        owner: &str,
-        run: &str,
-        step: i32,
-        sha: &str,
+        checkpoint: DeviceCheckpoint,
         staged: &str,
     ) -> Result<Value, StoreError> {
+        let DeviceCheckpoint {
+            execution_identity: owner,
+            run_id: run,
+            upload_id: sha,
+            step,
+        } = checkpoint;
         let row=self.db().await?.query_opt("SELECT r.resolved_config->>'model',r.resolved_config->>'checkpoint_ttl_days'
             FROM grad_jobs j JOIN grad_runs r USING(id) WHERE j.workspace_id=$1 AND j.id=$2
             AND j.payload->>'executor'='device' AND j.payload->>'owner'=$3 AND $4::int BETWEEN 1 AND r.total_steps",
@@ -196,11 +300,11 @@ impl Store {
             .try_get::<_, Option<&str>>(1)?
             .and_then(|v| v.parse().ok())
             .unwrap_or(30);
-        let digest: [u8; 32] = hex::decode(sha)
+        let digest: [u8; 32] = hex::decode(&sha)
             .map_err(|_| StoreError::InvalidRecord)?
             .try_into()
             .map_err(|_| StoreError::InvalidRecord)?;
-        let key = crate::queue::job_blob(ws, run, 1, sha);
+        let key = crate::queue::job_blob(ws, &run, 1, &sha);
         let objects = self.objects()?;
         let size = objects.head(staged).await?;
         objects.copy(staged, &key).await?;
@@ -230,9 +334,9 @@ impl Store {
         }
         let id: &str = row.try_get(0)?;
         if state.try_get::<_, &str>(0)? == "running" {
-            crate::checkpoints::trim(&tx, run).await?;
+            crate::checkpoints::trim(&tx, &run).await?;
         } else {
-            crate::checkpoints::pin(&tx, run).await?;
+            pin_device_checkpoint(&tx, &run).await?;
         }
         tx.commit().await?;
         drop(client);

@@ -79,6 +79,26 @@ pub fn device_config(config: &Value) -> Option<Value> {
     Some(result)
 }
 
+/// A device report may cross several JSON boundaries (log, receipt, API and
+/// database). Allow a few representable values of rounding drift, without
+/// imposing an absolute tolerance on very small learning rates.
+pub fn same_report_float(a: Option<f64>, b: Option<f64>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => a == b || a.to_bits().abs_diff(b.to_bits()) <= 8,
+        _ => a == b,
+    }
+}
+
+#[test]
+fn metric_rounding_is_relative_and_preserves_absence() {
+    assert!(same_report_float(
+        Some(0.09090909090909091),
+        Some(0.09090909090909093)
+    ));
+    assert!(!same_report_float(Some(1e-12), Some(2e-12)));
+    assert!(!same_report_float(None, Some(0.0)));
+}
+
 #[test]
 fn report_omits_raw_inputs_paths_integrations_and_unknown_fields() {
     let config = json!({"recipe_kind":"sft","model":"tiny","name":"support","dataset":"private",

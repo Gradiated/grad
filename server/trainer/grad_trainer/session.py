@@ -1498,7 +1498,11 @@ def _drive(
     sample_only = spec.get("mode") == "sample"
     sampling = session.sampling
     ref = worker._ref(state)
-    worker._post(state, "ready", session.ready())
+    ready = session.ready()
+    # A drain during model loading still leaves the previous state intact.
+    if state.stop_reason == "reclaimed":
+        return worker._hand_back(state)
+    worker._post(state, "ready", ready)
     worker._phase(state, "waiting")
 
     results = ThreadPoolExecutor(max_workers=1, thread_name_prefix="grad-op-result")

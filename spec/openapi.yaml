@@ -3617,8 +3617,10 @@ components:
         created_at:
           type: string
         last_seen_at:
-          type: string
-          nullable: true
+          type: [string, "null"]
+        active_run_id:
+          type: [string, "null"]
+          description: The training run with an unexpired lease on this registration, when listed.
     WorkerList:
       type: object
       required: [data]
@@ -6958,6 +6960,10 @@ components:
         attempt:
           type: integer
           minimum: 1
+        tokens_processed:
+          type: integer
+          minimum: 0
+          description: Cumulative tokens for this attempt when replaying an earlier metric. The metric retains its original token count.
         metric:
           $ref: "#/components/schemas/MetricPointInput"
       required:
@@ -7970,6 +7976,9 @@ components:
             - oom
           description: "Abandoned attempts: compute_reclaimed (SIGTERM or a cloud termination notice; counts toward the server's
             separate MAX_PREEMPTIONS cap), worker_error (default) or oom (both count toward max_attempts)."
+        unstarted:
+          type: boolean
+          description: A training, import or dataset fold claim returned with compute_reclaimed before setup began. No retry or preemption is charged.
         upload_id:
           type: string
           minLength: 1

@@ -351,6 +351,19 @@ async fn run_command(cli: Cli, ctx: &Ctx) -> CliResult {
     }
 }
 
+#[cfg(unix)]
+fn hangup_ignored() -> std::io::Result<bool> {
+    let mut action = std::mem::MaybeUninit::<libc::sigaction>::uninit();
+    // SAFETY: a null new action only queries the disposition. The OS writes
+    // the previous action to our buffer on success.
+    unsafe {
+        if libc::sigaction(libc::SIGHUP, std::ptr::null(), action.as_mut_ptr()) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(action.assume_init().sa_sigaction == libc::SIG_IGN)
+    }
+}
+
 // Register before dispatch, including before the first child can start. Most
 // commands can be cancelled immediately. Native runtimes must drain first.
 #[cfg(unix)]
@@ -360,6 +373,14 @@ async fn run_command(cli: Cli, ctx: &Ctx) -> CliResult {
 
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut terminate = signal(SignalKind::terminate())?;
+    // Worker installers run in their own process group and cannot see
+    // the terminal's hangup. Respect nohup before Tokio replaces SIG_IGN.
+    let mut hangup = match &cli.command {
+        Command::Worker {
+            action: cli::WorkerCmd::Start { .. },
+        } if !hangup_ignored()? => Some(signal(SignalKind::hangup())?),
+        _ => None,
+    };
     let command = dispatch(cli, ctx);
     tokio::pin!(command);
     loop {
@@ -367,13 +388,20 @@ async fn run_command(cli: Cli, ctx: &Ctx) -> CliResult {
             result = &mut command => return result,
             _ = interrupt.recv() => Signal::INT,
             _ = terminate.recv() => Signal::TERM,
+            _ = async {
+                if let Some(hangup) = &mut hangup {
+                    hangup.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => Signal::HUP,
         };
         if signal == Signal::INT && ctx.child_handles_interrupt() {
             continue;
         }
         if ctx.shutdown.send(signal).is_err() {
-            if signal == Signal::TERM {
-                return Err(CliError::silent_exit(143));
+            if signal != Signal::INT {
+                return Err(CliError::silent_exit(128 + signal.as_raw()));
             }
             let msg = commands::interrupt_message().unwrap_or_else(|| "interrupted".into());
             return Err(CliError::interrupted(msg));

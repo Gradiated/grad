@@ -3989,6 +3989,8 @@ type RegisteredWorker struct {
 	WorkspaceID string  `json:"workspace_id"`
 	CreatedAt   string  `json:"created_at"`
 	LastSeenAt  *string `json:"last_seen_at,omitempty"`
+	// ActiveRunID The training run with an unexpired lease on this registration, when listed.
+	ActiveRunID *string `json:"active_run_id,omitempty"`
 }
 
 // RenderDatasetRequest is generated from the OpenAPI schema.

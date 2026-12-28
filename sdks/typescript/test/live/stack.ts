@@ -1,7 +1,7 @@
 /**
  * Starts grad-test-stack (the shared live stack) for the live tests.
  * They skip cleanly when the binary is missing (run
- * `cargo build --bin grad-test-stack --bin grad-server`) or GRAD_SKIP_LIVE=1.
+ * `cargo build --locked -p grad-server -p grad-test-stack --bin grad-server --bin grad-test-stack`) or GRAD_SKIP_LIVE=1.
  */
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";

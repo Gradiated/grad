@@ -21,9 +21,8 @@ pub const JOB_ERROR_CODES: [&str; 5] = [
 ];
 
 /// (kind, terminal statuses, error codes) for every series a kind can reach,
-/// exported at 0 before its first job finishes. Only train and eval jobs are
-/// cancelled or preempted, only artifact imports carry an artifact's code,
-/// and trainers never count failed attempts.
+/// exported at 0 before its first job finishes. Only train and eval jobs can
+/// be cancelled. Imports and syncs also have a preemption budget.
 pub const REACHABLE_OUTCOMES: [(&str, &[&str], &[&str]); 6] = [
     (
         "train",
@@ -46,6 +45,7 @@ pub const REACHABLE_OUTCOMES: [(&str, &[&str], &[&str]); 6] = [
         &["completed", "failed"],
         &[
             "attempts_exhausted",
+            "preemptions_exhausted",
             "invalid_artifact",
             "source_unavailable",
             "job_error",
@@ -54,7 +54,7 @@ pub const REACHABLE_OUTCOMES: [(&str, &[&str], &[&str]); 6] = [
     (
         "sync",
         &["completed", "failed"],
-        &["attempts_exhausted", "job_error"],
+        &["attempts_exhausted", "preemptions_exhausted", "job_error"],
     ),
     (
         "dataset",

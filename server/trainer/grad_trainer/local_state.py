@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 import fcntl
 import hashlib
@@ -95,7 +95,9 @@ class LocalRun:
     backup_failed: bool = False
 
     @classmethod
-    def create(cls, directory: Path, plan: dict, records: Path, previous: str | None) -> LocalRun:
+    def create(
+        cls, directory: Path, plan: dict, records: Path, previous: str | None, *, snapshot_receipt: Path | None = None
+    ) -> LocalRun:
         # Hash the actual ordered input. Equal row counts and a matching recipe
         # are insufficient when a dataset has been edited in place.
         digest = snapshot_digest(records)
@@ -142,6 +144,19 @@ class LocalRun:
         (directory / ".run.lock").touch()
         (directory / "plan.json").write_text(json.dumps(plan, indent=2))
         (directory / "records.sha256").write_text(digest)
+        if snapshot_receipt is not None:
+            # Delivery may outlive the launcher and the training volume.
+            # Only the digest belongs in the outbox, never training data.
+            try:
+                # A fixed name lets the CLI clean up after a hard stop.
+                staged = snapshot_receipt.with_name(snapshot_receipt.name + ".tmp")
+                with ExitStack() as cleanup:
+                    with staged.open("x") as stream:
+                        cleanup.callback(staged.unlink, missing_ok=True)
+                        stream.write(digest)
+                    staged.replace(snapshot_receipt)
+            except OSError as exc:
+                print(f"Could not journal dataset fingerprint: {exc}", file=sys.stderr)
         if resume:
             (directory / "resumed_from").write_text(str(resume.checkpoint_dir.resolve()))
         return cls(directory, resume)

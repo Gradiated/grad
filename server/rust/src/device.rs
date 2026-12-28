@@ -6,7 +6,7 @@ use crate::{
     AppState, Principal,
 };
 use axum::{extract::State, Extension, Json};
-use grad_store::device::DeviceReport;
+use grad_store::device::{DeviceCheckpoint, DeviceReport};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -78,7 +78,13 @@ pub(super) async fn report(
         return Err(Problem::invalid("Invalid SFT settings."));
     }
     check_slug(config["name"].as_str().unwrap_or_default())?;
-    if grad_core::model_size(config["model"].as_str().unwrap_or_default()).is_none() {
+    if !state
+        .catalog
+        .recognizes_device_model(config["model"].as_str().unwrap_or_default())
+        // An existing run keeps its immutable settings even if an operator
+        // removes the model while the device is offline.
+        && state.store.run(ws, &body.run_id).await?.is_none()
+    {
         return Err(Problem::invalid("Expected a catalog model."));
     }
     Ok(Json(
@@ -197,19 +203,10 @@ pub(super) async fn save_model(
     Ok((axum::http::StatusCode::ACCEPTED, Json(result)))
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Backup {
-    execution_identity: String,
-    run_id: String,
-    upload_id: String,
-    step: i32,
-}
-
 pub(super) async fn backup(
     State(state): State<AppState>,
     Extension(user): Extension<Principal>,
-    Json(input): Json<Backup>,
+    Json(input): Json<DeviceCheckpoint>,
 ) -> Result<Json<Value>> {
     let ws = user.require("artifacts:write")?;
     user.require("runs:write")?;
@@ -222,14 +219,7 @@ pub(super) async fn backup(
     Ok(Json(
         state
             .store
-            .save_device_checkpoint(
-                ws,
-                &input.execution_identity,
-                &input.run_id,
-                input.step,
-                &input.upload_id,
-                &staged,
-            )
+            .save_device_checkpoint(ws, input, &staged)
             .await?,
     ))
 }

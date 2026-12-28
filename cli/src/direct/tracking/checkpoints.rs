@@ -48,6 +48,68 @@ fn pending(dir: &Path) -> CliResult<Vec<Pending>> {
     Ok(files)
 }
 
+// Even an empty or unreadable archive needs explicit sync to diagnose it.
+pub(super) fn is_empty(dir: &Path) -> bool {
+    pending(dir).is_ok_and(|files| files.is_empty())
+}
+
+pub(super) fn latest_step(dir: &Path) -> CliResult<Option<i64>> {
+    Ok(pending(dir)?.first().map(|file| file.step))
+}
+
+// A legacy receipt can predate the first metric report. Its checkpoint
+// carries the original dataset digest even if no adapter was produced.
+pub(super) fn snapshot(dir: &Path, trusted_backup: bool) -> CliResult<Option<String>> {
+    let mut failure = None;
+    for file in pending(dir)? {
+        match archive_snapshot(&file) {
+            Ok(digest) => return Ok(Some(digest)),
+            Err(err) if !trusted_backup => failure = Some(err),
+            Err(_) => continue,
+        }
+    }
+    // A caller-supplied fingerprint is checked against the restored run by
+    // resume. Keep damaged archives pending for the normal upload diagnostics.
+    failure.map_or(Ok(None), Err)
+}
+
+fn archive_snapshot(file: &Pending) -> CliResult<String> {
+    if grad_sdk::sha256_file(&file.path)? != file.sha {
+        return Err(CliError::usage("The pending local checkpoint has changed."));
+    }
+    // Surface open errors separately from a malformed archive. Explicit
+    // recovery can verify the run independently and retry the upload later.
+    match decode_snapshot(File::open(&file.path)?) {
+        Ok(Some(digest)) => Ok(digest),
+        Err(e) if e.raw_os_error().is_some() => Err(e.into()),
+        _ => Err(CliError::usage(
+            "The pending checkpoint has no readable dataset digest.",
+        )),
+    }
+}
+
+fn decode_snapshot(file: File) -> io::Result<Option<String>> {
+    use std::io::Read;
+    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(file));
+    let mut snapshot = None;
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        if entry.path()? == Path::new("records.sha256")
+            && entry.header().entry_type().is_file()
+            && entry.size() == 64
+        {
+            let mut digest = String::new();
+            entry.read_to_string(&mut digest)?;
+            if digest.bytes().all(|b| b.is_ascii_hexdigit()) && digest.len() == 64 {
+                snapshot = Some(digest);
+            }
+        }
+    }
+    // Read through the gzip trailer, including the checksum.
+    io::copy(&mut archive.into_inner(), &mut io::sink())?;
+    Ok(snapshot)
+}
+
 // Retention is final on the server. Keep local recovery bytes outside
 // the upload queue without counting this step as a successful backup.
 fn retain_expired(file: &Pending) -> CliResult {
@@ -82,6 +144,7 @@ pub(super) async fn upload(
     dir: &Path,
     id: &str,
     account: &Owner,
+    dataset: Option<&str>,
     last: &mut Option<i64>,
 ) -> CliResult {
     let mut failure = None;
@@ -94,6 +157,29 @@ pub(super) async fn upload(
             return Err(CliError::usage(
                 "Sign back into the original workspace for checkpoint backup.",
             ));
+        }
+        // The live trainer atomically publishes its own archives. Recovered
+        // files may come from a partial restore, even with a matching hash.
+        if let Some(expected) = dataset {
+            let path = file.path.clone();
+            let decoded = tokio::task::spawn_blocking(move || decode_snapshot(File::open(path)?))
+                .await
+                .map_err(io::Error::other)?;
+            if !matches!(decoded, Ok(Some(ref digest)) if digest.eq_ignore_ascii_case(expected)) {
+                if !file.path.try_exists()? {
+                    continue;
+                }
+                failure.get_or_insert_with(|| match decoded {
+                    Err(e) if e.raw_os_error().is_some() => CliError::general(
+                        "checkpoint_unavailable",
+                        format!("Cannot read {}. {e}", file.path.display()),
+                    ).hint("Check drive access and permissions, then retry grad runs sync."),
+                    _ => CliError::usage(format!(
+                        "Checkpoint changed before backup or has no matching readable dataset digest. Restore {} and retry grad runs sync.", file.path.display()
+                    )),
+                });
+                continue;
+            }
         }
         let result = client
             .runs()
@@ -115,8 +201,12 @@ pub(super) async fn upload(
                 continue;
             }
             Err(_) if !file.path.try_exists()? => continue,
-            Err(e) if matches!(e.status(), 400 | 404 | 409 | 413 | 422) => {
-                failure.get_or_insert(e);
+            // Keep a damaged file pending, but let healthy checkpoints upload.
+            Err(e)
+                if matches!(e, grad_sdk::Error::InvalidInput(_))
+                    || matches!(e.status(), 400 | 404 | 409 | 413 | 422) =>
+            {
+                failure.get_or_insert_with(|| e.into());
                 continue;
             }
             Err(e) => return Err(e.into()),
@@ -128,7 +218,16 @@ pub(super) async fn upload(
             }
         }
     }
-    failure.map_or(Ok(()), |e| Err(e.into()))
+    failure.map_or(Ok(()), Err)
+}
+
+#[test]
+fn zero_byte_checkpoint_still_needs_explicit_sync() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(format!("1-{}.recovery", "a".repeat(64)));
+    File::create(path).unwrap();
+    assert_eq!(remaining(dir.path()), Some(0));
+    assert!(!is_empty(dir.path()));
 }
 
 #[test]

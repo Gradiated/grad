@@ -119,7 +119,10 @@ def _train(args: dict, device: Device, stdout, locks: contextlib.ExitStack) -> d
         elif len(run_id) != 28 or not run_id.startswith("run_") or any(c not in "0123456789abcdef" for c in run_id[4:]):
             raise ValueError("Invalid local execution ID")
         directory = Path(".grad/runs") / run_id
-        local = LocalRun.create(directory, resolved, Path(args["records_path"]), args.get("resume"))
+        local = LocalRun.create(
+            directory, resolved, Path(args["records_path"]), args.get("resume"),
+            snapshot_receipt=Path(args["snapshot_receipt"]) if args.get("snapshot_receipt") else None,
+        )
         if args.get("checkpoint_outbox"):
             local.backup = Path(args["checkpoint_outbox"])
         locks.enter_context(run_lock(directory))
@@ -207,6 +210,8 @@ def _train(args: dict, device: Device, stdout, locks: contextlib.ExitStack) -> d
         config = {**config, "micro_batch_tokens": retry_tokens}
         retried = True
     result = {"artifact": str(bundle), "sha256": info.sha256, "format": output.artifact_format}
+    if not queued:
+        result["steps_completed"] = info.manifest.get("steps_completed")
     if not queued and samples:
         result["local_plan"] = resolved["local_plan"]
         result["actual_micro_batch_tokens"] = config.get("micro_batch_tokens")
@@ -320,10 +325,16 @@ def _run(stdout):
                     root = Path(os.environ["GRAD_WORKDIR"])
                     root.mkdir(parents=True, exist_ok=True)
                     with (root / "worker.lock").open("ab") as lock:
-                        try:
-                            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                        except BlockingIOError:
-                            raise ValueError("This worker is already running.") from None
+                        # Another CLI may briefly hold this lock while checking
+                        # for an existing worker. Retry once after its probe.
+                        for attempt in range(2):
+                            try:
+                                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                                break
+                            except BlockingIOError:
+                                if attempt:
+                                    raise ValueError("This worker is already running.") from None
+                                time.sleep(0.05)
                         Path(os.environ["GRAD_DRAIN_PATH"]).unlink(missing_ok=True)
                         return worker.main()
                 if embedded:

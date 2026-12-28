@@ -1907,7 +1907,16 @@ pub enum RunsCmd {
         yes: bool,
     },
     /// Finish sending pending local run reports and models to the original workspace
-    Sync,
+    Sync {
+        /// Only sync this pending local run
+        run_id: Option<String>,
+        /// Verify a restored run against its original records.sha256 from a trusted copy
+        #[arg(long, requires = "run_id", value_name = "SHA256")]
+        dataset_sha256: Option<String>,
+        /// Finish a stopped run, keeping its model and readable metrics. Permanently discard missing or corrupt metrics
+        #[arg(long, requires = "run_id")]
+        discard_unsynced_metrics: bool,
+    },
     /// Plan a training run: resolve defaults and estimate cost ($0)
     #[command(after_help = "\
 Examples:
@@ -2093,9 +2102,9 @@ interactive trainers emit updated snapshots. The watch ends with a result or err
     #[command(after_help = "Example (a run that stopped at its cap):
   grad runs resume support-sft --max-cost-usd 40 --wait")]
     Resume {
-        /// Run id or run name (a name must match one resumable run)
+        /// Run id or name of a stopped, failed or cancelled run
         run: String,
-        /// When several resumable runs share the name, resume the newest
+        /// Select the newest stopped, failed or cancelled run, including local and private runs
         #[arg(long)]
         latest: bool,
         /// New cost cap (needed to resume a stopped_budget run)

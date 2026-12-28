@@ -1,7 +1,10 @@
 //! Version-matched Python runtime shared by the CLI and the local job executor.
 //! A system Python override is optional. uv installs only the selected backend's lock.
+mod setup;
 mod uv;
+mod worker;
 use flate2::read::GzDecoder;
+pub use setup::Setup;
 use sha2::{Digest, Sha256};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -34,6 +37,9 @@ pub enum Runtime {
     Preview,
     Probe,
     Standard,
+    Training,
+    /// A registered machine runs with an allowlisted environment.
+    Worker,
     Nf4,
     Mlx,
 }
@@ -57,12 +63,20 @@ fn isolate(cmd: &mut Command) -> &mut Command {
     cmd.env("PYTHONDONTWRITEBYTECODE", "1")
 }
 
+fn uv_launcher(program: impl AsRef<std::ffi::OsStr>, runtime: Runtime) -> Command {
+    if runtime == Runtime::Worker {
+        worker::installer(program)
+    } else {
+        Command::new(program)
+    }
+}
+
 /// Resolve just the standard library for lightweight evaluation helpers.
 pub fn python(cache: &Path) -> io::Result<Command> {
     let mut cmd = if let Some(python) = std::env::var_os("GRAD_TRAINER_PYTHON") {
         Command::new(python)
     } else {
-        let mut uv = Command::new(uv::resolve(cache, false)?);
+        let mut uv = Command::new(uv::resolve(cache, false, &Setup::default())?);
         uv.args([
             "run",
             "--no-project",
@@ -89,6 +103,15 @@ enum Backend {
     Xpu,
 }
 
+fn hidden(mask: Option<&str>) -> bool {
+    mask.is_some_and(|v| matches!(v.trim(), "" | "-1"))
+}
+
+fn rocm_hidden(hip: Option<&str>, rocr: Option<&str>, cuda: Option<&str>) -> bool {
+    // PyTorch uses the CUDA mask on ROCm only in the absence of ROCm masks.
+    hidden(hip) || hidden(rocr) || (hip.is_none() && rocr.is_none() && hidden(cuda))
+}
+
 impl Backend {
     fn parse(selector: &str) -> io::Result<Self> {
         let (kind, index) = selector
@@ -112,6 +135,19 @@ impl Backend {
         }
     }
 
+    fn cuda_visible(self, hidden: bool, present: impl Fn(&str) -> bool) -> bool {
+        // On headless Linux the first CUDA call may create the device nodes.
+        // Driver files alone can also be visible in CPU-only containers, so
+        // accept them for explicit CUDA requests only. PyTorch checks access.
+        !hidden
+            && (present("/dev/nvidiactl")
+                || present("/dev/nvidia0")
+                || (self == Self::Cuda
+                    && (present("/dev/dxg")
+                        || present("/proc/driver/nvidia/version")
+                        || present("/sys/module/nvidia"))))
+    }
+
     fn managed_lock(
         self,
         os: &str,
@@ -119,6 +155,18 @@ impl Backend {
         runtime: Runtime,
     ) -> Result<&'static str, &'static str> {
         let apple = os == "macos" && arch == "aarch64";
+        // A runtime can remap ordinals. Only rule out an entire backend here,
+        // before uv downloads several GiB. PyTorch verifies actual devices.
+        let cuda_mask = std::env::var("CUDA_VISIBLE_DEVICES").ok();
+        let present = |file: &str| Path::new(file).try_exists().unwrap_or(true);
+        let cuda = || self.cuda_visible(hidden(cuda_mask.as_deref()), present);
+        let rocm = || {
+            !rocm_hidden(
+                std::env::var("HIP_VISIBLE_DEVICES").ok().as_deref(),
+                std::env::var("ROCR_VISIBLE_DEVICES").ok().as_deref(),
+                cuda_mask.as_deref(),
+            ) && (present("/dev/kfd") || (self == Self::Rocm && present("/dev/dxg")))
+        };
         let lock = match self {
             Self::Cuda | Self::Rocm if os != "linux" => {
                 return Err("Managed CUDA and ROCm training require Linux. Use --device auto or --device cpu.");
@@ -135,17 +183,17 @@ impl Backend {
             Self::Cpu if apple && !matches!(runtime, Runtime::Preview | Runtime::Probe) => "mps",
             Self::Cpu => "cpu",
             Self::Mps => "mps",
+            Self::Cuda if !cuda() => {
+                return Err("No NVIDIA GPU is visible. Check the driver, container GPU access and CUDA_VISIBLE_DEVICES, or use --device cpu.");
+            }
+            Self::Rocm if !rocm() => {
+                return Err("No AMD GPU is visible. Check the driver, container GPU access and HIP_VISIBLE_DEVICES, ROCR_VISIBLE_DEVICES or CUDA_VISIBLE_DEVICES, or use --device cpu.");
+            }
             Self::Cuda => "gpu",
             Self::Rocm => "rocm",
             Self::Auto if apple => "mps",
-            Self::Auto
-                if os == "linux"
-                    && (Path::new("/dev/nvidiactl").exists()
-                        || Path::new("/dev/nvidia0").exists()) =>
-            {
-                "gpu"
-            }
-            Self::Auto if os == "linux" && Path::new("/dev/kfd").exists() => "rocm",
+            Self::Auto if os == "linux" && cuda() => "gpu",
+            Self::Auto if os == "linux" && rocm() => "rocm",
             Self::Auto => "cpu",
         };
         if runtime == Runtime::Mlx && apple && !matches!(self, Self::Mps | Self::Auto) {
@@ -161,6 +209,45 @@ impl Backend {
             return Err("Managed training requires Apple silicon on macOS. Use Cloud training or set GRAD_TRAINER_PYTHON to a compatible environment.");
         }
         Ok(lock)
+    }
+}
+
+fn keep_installed_python(get: impl Fn(&str) -> Option<String>) -> bool {
+    // Hub offline mode controls model downloads independently of Python.
+    get("UV_PYTHON_PREFERENCE").is_some()
+        || matches!(
+            get("UV_PYTHON_DOWNLOADS").as_deref(),
+            Some("never" | "manual")
+        )
+        || ["UV_OFFLINE", "GRAD_OFFLINE"].iter().any(|key| {
+            get(key).is_some_and(|value| {
+                matches!(
+                    value.trim().to_ascii_lowercase().as_str(),
+                    "true" | "1" | "yes" | "on"
+                )
+            })
+        })
+}
+
+// Triton compiles extensions on the first training step. A distro Python
+// can import torch and pass device discovery yet ship without Python.h.
+fn configure_python(setup: &Setup, uv: &mut Command, lock: &str, runtime: Runtime, offline: bool) {
+    let gpu = matches!(lock, "gpu" | "rocm");
+    uv.args(["--python", if gpu { "3.12" } else { "3.13" }]);
+    // Offline training and calibration must use what's already installed.
+    if !gpu || offline || !matches!(runtime, Runtime::Training | Runtime::Worker | Runtime::Nf4) {
+        return;
+    }
+    let ready = setup.output(isolate(&mut uv_launcher(uv.get_program(), runtime))
+        .args([
+            "run", "--offline", "--no-project", "--no-config", "--python", "3.12",
+            "python", "-I", "-S", "-c",
+            "import sysconfig, pathlib; raise SystemExit(not (pathlib.Path(sysconfig.get_path('include')) / 'Python.h').is_file())",
+        ]))
+        .is_ok();
+    if !ready {
+        // Older uv releases don't recognize the --managed-python flag.
+        uv.env("UV_PYTHON_PREFERENCE", "only-managed");
     }
 }
 
@@ -183,84 +270,108 @@ pub fn command_with_offline(
     runtime: Runtime,
     offline: bool,
 ) -> io::Result<Command> {
-    let inherited = std::env::var("GRAD_TRAINER_DEVICE").ok();
-    let mut device = if runtime == Runtime::Cache {
-        "cpu"
-    } else {
-        device_selector(device, inherited.as_deref())
-    };
-    let backend = Backend::parse(device)?;
-    // A caller-supplied PyTorch build owns accelerator discovery. Only managed
-    // environments need a dependency lock for this host.
-    let mut metal_preview = false;
-    let (mut cmd, trainer) = if let Some(python) = std::env::var_os("GRAD_TRAINER_PYTHON") {
-        (Command::new(python), install(cache)?)
-    } else if runtime == Runtime::Cache {
-        // Cache operations need no torch, device discovery or platform-specific lock.
-        let mut uv = Command::new(uv::resolve(cache, offline)?);
-        uv.args([
-            "run",
-            "--no-project",
-            "--no-config",
-            "--python",
-            ">=3.12,<3.14",
-            "python",
-        ]);
-        (uv, install(cache)?)
-    } else {
-        let lock = backend
-            .managed_lock(std::env::consts::OS, std::env::consts::ARCH, runtime)
-            .map_err(|why| {
-                io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    format!("Cannot use training device '{device}'. {why}"),
-                )
-            })?;
-        let trainer = install(cache)?;
-        if backend == Backend::Auto && lock == "cpu" {
-            device = "cpu";
-        }
-        let python = if matches!(lock, "gpu" | "rocm") {
-            "3.12"
+    Setup::default().command(cache, device, runtime, offline)
+}
+
+impl Setup {
+    pub fn command(
+        &self,
+        cache: &Path,
+        device: Option<&str>,
+        runtime: Runtime,
+        offline: bool,
+    ) -> io::Result<Command> {
+        let inherited = std::env::var("GRAD_TRAINER_DEVICE").ok();
+        let mut device = if runtime == Runtime::Cache {
+            "cpu"
         } else {
-            "3.13"
+            device_selector(device, inherited.as_deref())
         };
-        let mut uv = Command::new(uv::resolve(cache, offline)?);
-        uv.args(["run", "--no-project", "--no-config", "--python", python]);
-        // Preview can ask Metal directly. A worker probe still needs to
-        // exercise PyTorch and its optimizer before advertising GPU support.
-        metal_preview = runtime == Runtime::Preview && lock == "mps";
-        let cpu_probe = matches!(runtime, Runtime::Preview | Runtime::Probe) && device == "cpu";
-        if !metal_preview && !cpu_probe {
-            uv.arg("--with-requirements")
-                .arg(trainer.join(format!("requirements-{lock}.lock")));
-        }
-        if runtime == Runtime::Mlx {
-            uv.arg("--with-requirements")
-                .arg(trainer.join("requirements-mlx.lock"));
-        }
-        if runtime == Runtime::Nf4 {
-            uv.arg("--with-requirements")
-                .arg(trainer.join("requirements-nf4.lock"));
-        }
-        uv.arg("python");
-        (uv, trainer)
-    };
-    const ENTRY_POINT: &str =
+        let backend = Backend::parse(device)?;
+        // A caller-supplied PyTorch build owns accelerator discovery. Only managed
+        // environments need a dependency lock for this host.
+        let mut metal_preview = false;
+        let (mut cmd, trainer) = if let Some(python) = std::env::var_os("GRAD_TRAINER_PYTHON") {
+            let cmd = if runtime == Runtime::Worker {
+                worker::command(python)
+            } else {
+                Command::new(python)
+            };
+            (cmd, install(cache)?)
+        } else if runtime == Runtime::Cache {
+            // Cache operations need no torch, device discovery or platform-specific lock.
+            let mut uv = Command::new(uv::resolve(cache, offline, self)?);
+            uv.args([
+                "run",
+                "--no-project",
+                "--no-config",
+                "--python",
+                ">=3.12,<3.14",
+                "python",
+            ]);
+            (uv, install(cache)?)
+        } else {
+            let lock = backend
+                .managed_lock(std::env::consts::OS, std::env::consts::ARCH, runtime)
+                .map_err(|why| {
+                    io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        format!("Cannot use training device '{device}'. {why}"),
+                    )
+                })?;
+            let trainer = install(cache)?;
+            if backend == Backend::Auto && lock == "cpu" {
+                device = "cpu";
+            }
+            let mut uv = uv_launcher(uv::resolve(cache, offline, self)?, runtime);
+            uv.args(["run", "--no-project", "--no-config"]);
+            configure_python(
+                self,
+                &mut uv,
+                lock,
+                runtime,
+                offline || keep_installed_python(|k| std::env::var(k).ok()),
+            );
+            // Preview can ask Metal directly. A worker probe still needs to
+            // exercise PyTorch and its optimizer before advertising GPU support.
+            metal_preview = runtime == Runtime::Preview && lock == "mps";
+            let cpu_probe = matches!(runtime, Runtime::Preview | Runtime::Probe) && device == "cpu";
+            let requirements = trainer.join(format!("requirements-{lock}.lock"));
+            let cmd = if runtime == Runtime::Worker {
+                worker::provision(self, uv, cache, &requirements, offline)?
+            } else {
+                if !metal_preview && !cpu_probe {
+                    uv.arg("--with-requirements").arg(requirements);
+                }
+                if runtime == Runtime::Mlx {
+                    uv.arg("--with-requirements")
+                        .arg(trainer.join("requirements-mlx.lock"));
+                }
+                if runtime == Runtime::Nf4 {
+                    uv.arg("--with-requirements")
+                        .arg(trainer.join("requirements-nf4.lock"));
+                }
+                uv.arg("python");
+                uv
+            };
+            (cmd, trainer)
+        };
+        const ENTRY_POINT: &str =
         "import sys; sys.path.insert(0, sys.argv[1]); from grad_trainer.direct import main; main()";
-    isolate(&mut cmd)
-        .env("GRAD_TRAINER_DEVICE", device)
-        .args(["-I", "-B", "-c", ENTRY_POINT])
-        .arg(trainer);
-    if offline {
-        cmd.env("UV_OFFLINE", "1")
-            .env("HF_HUB_OFFLINE", "1")
-            .env("GRAD_OFFLINE", "1");
+        isolate(&mut cmd)
+            .env("GRAD_TRAINER_DEVICE", device)
+            .args(["-I", "-B", "-c", ENTRY_POINT])
+            .arg(trainer);
+        if offline {
+            cmd.env("UV_OFFLINE", "1")
+                .env("HF_HUB_OFFLINE", "1")
+                .env("GRAD_OFFLINE", "1");
+        }
+        if metal_preview {
+            cmd.arg("--metal-preview");
+        }
+        Ok(cmd)
     }
-    if metal_preview {
-        cmd.arg("--metal-preview");
-    }
-    Ok(cmd)
 }
 
 #[cfg(test)]
@@ -300,6 +411,80 @@ mod tests {
         ] {
             assert!(Backend::parse(selector).is_ok(), "{selector}");
         }
+    }
+
+    #[test]
+    fn only_installer_policy_or_grad_offline_prevents_python_provisioning() {
+        let keep = |key: &str, value: &str| {
+            keep_installed_python(|k| (k == key).then(|| value.to_owned()))
+        };
+        for key in ["HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE"] {
+            assert!(!keep(key, "1"));
+        }
+        for key in ["GRAD_OFFLINE", "UV_OFFLINE"] {
+            assert!(keep(key, "true"));
+            assert!(!keep(key, "0"));
+        }
+        assert!(keep("UV_PYTHON_DOWNLOADS", "never"));
+        assert!(keep("UV_PYTHON_PREFERENCE", "only-system"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn triton_requires_an_interpreter_with_headers() {
+        let managed = |lock, runtime, offline, probe: &str| {
+            let mut uv = Command::new(probe);
+            configure_python(&Setup::default(), &mut uv, lock, runtime, offline);
+            assert!(!uv.get_args().any(|arg| arg == "--managed-python"));
+            let forced = uv.get_envs().any(|(key, value)| {
+                key == "UV_PYTHON_PREFERENCE" && value == Some("only-managed".as_ref())
+            });
+            forced
+        };
+        for lock in ["gpu", "rocm"] {
+            for runtime in [Runtime::Training, Runtime::Worker, Runtime::Nf4] {
+                assert!(managed(lock, runtime, false, "false"));
+                assert!(!managed(lock, runtime, false, "true"));
+                assert!(!managed(lock, runtime, true, "false"));
+            }
+            for runtime in [Runtime::Standard, Runtime::Probe, Runtime::Preview] {
+                assert!(!managed(lock, runtime, false, "false"));
+            }
+        }
+        for lock in ["cpu", "mps"] {
+            assert!(!managed(lock, Runtime::Training, false, "false"));
+        }
+    }
+
+    #[test]
+    fn explicit_cuda_allows_driver_initialization_before_device_nodes_exist() {
+        for path in [
+            "/proc/driver/nvidia/version",
+            "/sys/module/nvidia",
+            "/dev/dxg",
+        ] {
+            let present = |file: &str| file == path;
+            assert!(Backend::Cuda.cuda_visible(false, present));
+            assert!(!Backend::Auto.cuda_visible(false, present));
+            assert!(!Backend::Cuda.cuda_visible(true, present));
+        }
+        for backend in [Backend::Cuda, Backend::Auto] {
+            assert!(backend.cuda_visible(false, |file| file == "/dev/nvidiactl"));
+            assert!(!backend.cuda_visible(true, |_| true));
+            assert!(!backend.cuda_visible(false, |_| false));
+        }
+    }
+
+    #[test]
+    fn rocm_respects_explicit_masks_before_the_cuda_fallback() {
+        for mask in [Some(""), Some("-1")] {
+            assert!(rocm_hidden(None, None, mask));
+            assert!(rocm_hidden(mask, None, Some("0")));
+            assert!(rocm_hidden(Some("0"), mask, None));
+            assert!(!rocm_hidden(Some("0"), None, mask));
+            assert!(!rocm_hidden(None, Some("0"), mask));
+        }
+        assert!(!rocm_hidden(None, None, None));
     }
 
     #[test]

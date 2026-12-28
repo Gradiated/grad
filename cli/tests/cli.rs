@@ -1130,8 +1130,11 @@ fn direct_plan_shows_the_selected_gpu() {
         r#"{"messages":[{"role":"user","content":"hey"},{"role":"assistant","content":"hello"}]}"#,
     )
     .unwrap();
+    // A fake Python supplies the GPU independently of host device nodes.
+    let mut cmd = native_command(&sb, None);
+    cmd.env("GRAD_TRAINER_PYTHON", sb.path("uv"));
     let r = run(
-        native_command(&sb, None),
+        cmd,
         &[
             "train",
             "--direct",
@@ -2054,6 +2057,10 @@ fn cancel_and_resume_by_name_never_pick_one_of_several_runs() {
                 run_obj("run_old", "dup", "running"),
                 run_obj("run_done", "dup", "completed"),
                 run_obj("run_solo", "solo", "running"),
+                {"id":"run_private","name":"private","status":"failed","compute":"lab"},
+                run_obj("run_cloud1", "private", "stopped_budget"),
+                {"id":"run_local","name":"mixed","status":"failed","compute":"local"},
+                run_obj("run_cloud2", "mixed", "failed"),
                 run_obj("run_s1", "stopped", "stopped_budget"),
                 run_obj("run_s2", "stopped", "cancelled"),
             ], "next_cursor": null}),
@@ -2103,6 +2110,32 @@ fn cancel_and_resume_by_name_never_pick_one_of_several_runs() {
         "{}",
         r.stderr
     );
+    expect(
+        &run(sb.grad(u), &["runs", "resume", "stopped", "--latest"]),
+        0,
+    );
+    assert!(srv.last("POST", "/v1/runs/run_s1/resume").is_some());
+    for (name, newest, older, hint) in [
+        ("private", "run_private", "run_cloud1", "--compute lab"),
+        ("mixed", "run_local", "run_cloud2", "--resume RUN_DIR"),
+    ] {
+        let ambiguous = run(sb.grad(u), &["runs", "resume", name]);
+        expect(&ambiguous, 5);
+        assert!(ambiguous.stderr.contains(newest) && ambiguous.stderr.contains(older));
+        let latest = run(
+            sb.grad(u),
+            &["runs", "resume", name, "--latest", "--max-cost-usd", "5"],
+        );
+        expect(&latest, 2);
+        assert!(
+            latest.stderr.contains(newest) && latest.stderr.contains(hint),
+            "{}",
+            latest.stderr
+        );
+        for id in [newest, older] {
+            assert!(srv.last("POST", &format!("/v1/runs/{id}/resume")).is_none());
+        }
+    }
     let r = run(sb.grad(u), &["runs", "resume", "run_s2"]);
     expect(&r, 0);
     assert!(r.stdout.contains("next attempt"), "{}", r.stdout);
@@ -6438,6 +6471,7 @@ fn checkpoints_update_and_console_url_and_sampled_usage() {
 
 #[test]
 fn doctor_checks_health_models_permissions_and_failures() {
+    use std::fs;
     let sb = Sandbox::new("doctor");
     let srv = MockServer::start(|req: &Recorded| match (req.method.as_str(), req.path()) {
         ("GET", "/health/ready") => {
@@ -6514,6 +6548,50 @@ fn doctor_checks_health_models_permissions_and_failures() {
         "{}",
         srv_check
     );
+
+    let db = sb
+        .dir
+        .join("data/gradiated/local/workspace/workspace.sqlite3");
+    assert!(!db.exists(), "doctor should not create a workspace");
+    fs::create_dir_all(db.parent().unwrap()).unwrap();
+    fs::write(&db, b"not a database").unwrap();
+    let broken = run(sb.grad(None), &["doctor", "--json"]);
+    expect(&broken, 1);
+    let diagnostics = broken.err_json();
+    let local = diagnostics["error"]["details"]["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "local")
+        .unwrap();
+    assert_eq!(local["status"], "fail");
+    assert!(local["detail"]
+        .as_str()
+        .unwrap()
+        .contains("workspace.sqlite3"));
+    assert!(local["hint"].as_str().unwrap().contains("back up"));
+    assert_eq!(fs::read(&db).unwrap(), b"not a database");
+    fs::remove_file(&db).unwrap();
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch("CREATE TABLE sample(id INTEGER)")
+        .unwrap();
+
+    let lock = rusqlite::Connection::open(&db).unwrap();
+    lock.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    let busy = run(sb.grad(None), &["doctor", "--json"]);
+    expect(&busy, 0);
+    let diagnostics = busy.json();
+    let local = diagnostics["data"]["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "local")
+        .unwrap();
+    assert_eq!(local["status"], "warn");
+    assert!(local["detail"].as_str().unwrap().contains("busy"));
+    assert!(!local["hint"].as_str().unwrap().contains("restor"));
+    drop(lock);
 
     // 2. Permissive 0644 config file triggers a warning in both `grad doctor` and `grad config show`.
     #[cfg(unix)]

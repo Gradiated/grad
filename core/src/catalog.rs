@@ -86,6 +86,15 @@ impl Catalog {
         Ok(Self(entries))
     }
 
+    /// Devices can report built-in models even when the server does not
+    /// offer them for managed training, plus the server's custom models.
+    pub fn recognizes_device_model(&self, id: &str) -> bool {
+        self.0
+            .iter()
+            .chain(&CATALOG.0)
+            .any(|model| model["id"] == id)
+    }
+
     pub fn public(&self) -> Vec<Value> {
         self.0
             .iter()
@@ -123,6 +132,10 @@ mod tests {
         let extra = json!([{"id":"CUSTOM","family":"llm","adapters":["lora"],"calibrated_lrs":{"sft":0.001},"price_per_million_tokens_usd":1}]);
         let catalog = Catalog::configured(false, Some(&extra.to_string())).unwrap();
         let public = catalog.public();
+        assert!(catalog.recognizes_device_model("custom"));
+        assert!(catalog.recognizes_device_model("test/tiny-qwen3"));
+        assert!(!public.iter().any(|m| m["id"] == "test/tiny-qwen3"));
+        assert!(!catalog.recognizes_device_model("unknown"));
         let m = public.iter().find(|m| m["id"] == "custom").unwrap();
         assert_eq!(m["recipes"], json!(["sft"]));
         assert!(m.get("profile").is_none());

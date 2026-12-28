@@ -45,6 +45,40 @@ fn root() -> CliResult<PathBuf> {
     Ok(data_dir()?.join("workspace"))
 }
 
+/// Read just the schema of a stopped workspace. Never initialize or migrate it.
+pub(crate) fn check_database() -> CliResult {
+    let path = root()?.join("workspace.sqlite3");
+    if !path.try_exists()? {
+        return Ok(());
+    }
+    if !path.is_file() {
+        return Err(CliError::usage(format!(
+            "Expected a SQLite file at {}.",
+            path.display()
+        )));
+    }
+    let check = || -> rusqlite::Result<()> {
+        let db = rusqlite::Connection::open_with_flags(
+            &path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        db.busy_timeout(std::time::Duration::from_millis(250))?;
+        db.query_row("SELECT count(*) FROM sqlite_schema", [], |_| Ok(()))
+    };
+    check().map_err(|e| match e.sqlite_error_code() {
+        Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked) => {
+            CliError::general(
+                "workspace_busy",
+                format!(
+                    "The local database at {} is busy. Retry shortly.",
+                    path.display()
+                ),
+            )
+        }
+        _ => CliError::usage(format!("Cannot read {} ({e}).", path.display())),
+    })
+}
+
 fn available_port(previous: Option<&Profile>) -> CliResult<u16> {
     let pinned = std::env::var("GRAD_PORT")
         .ok()

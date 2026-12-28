@@ -39,7 +39,7 @@ impl Store {
             .execute(
                 "DELETE FROM grad_job_events WHERE seq IN (
                 SELECT seq FROM grad_job_events WHERE created_at < now() - make_interval(days => $1)
-                ORDER BY created_at LIMIT 5000 FOR UPDATE SKIP LOCKED
+                ORDER BY created_at,seq LIMIT 5000 FOR UPDATE SKIP LOCKED
             )",
                 &[&self.policy.event_days],
             )

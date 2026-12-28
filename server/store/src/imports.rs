@@ -437,6 +437,8 @@ impl Store {
         let attempt = integer(req, "attempt")?;
         let mut status = text(req, "status")?;
         let mut error = req["error"].as_str();
+        let reclaimed = status == "abandoned" && req["reason"] == "compute_reclaimed";
+        let preempted = reclaimed && req["unstarted"] != true;
         match status {
             "completed" if artifact => {
                 let sha = digest(req, "upload_id")?;
@@ -585,6 +587,16 @@ impl Store {
                     }
                 }
             }
+            "abandoned" if reclaimed => {
+                if preempted
+                    && job.try_get::<_, i32>("preemptions")? + 1 >= self.policy.max_preemptions
+                {
+                    status = "failed";
+                    error = Some("Import stopped after repeated compute interruptions.");
+                } else {
+                    status = "queued";
+                }
+            }
             "abandoned" => {
                 status = if attempt < job.try_get::<_, i32>("max_attempts")? {
                     "queued"
@@ -599,10 +611,15 @@ impl Store {
             }
             _ => return Err(StoreError::InvalidRecord),
         }
+        // Attempt numbers fence stale workers and their staged uploads.
+        // Extend the retry ceiling instead of reusing a reclaimed attempt.
         let finished = tx.query(&format!("UPDATE grad_jobs SET status=$2,payload=$3,last_error=$4,worker_id=NULL,worker_key=NULL,lease_expires_at=NULL,
+             preemptions=preemptions+$5::bool::int,max_attempts=max_attempts+($6::bool AND $2='queued')::int,
              updated_at=now(),finished_at=CASE WHEN $2='queued' THEN NULL ELSE now() END WHERE id=$1{}", outcomes::returning()),
-             &[&id,&status,&payload,&error]).await?;
-        let cause = if req["status"] == "abandoned" {
+             &[&id,&status,&payload,&error,&preempted,&reclaimed]).await?;
+        let cause = if reclaimed {
+            Failure::PreemptionsExhausted
+        } else if req["status"] == "abandoned" {
             Failure::AttemptsExhausted
         } else {
             Failure::JobError
@@ -646,7 +663,7 @@ async fn lock(
     id: &str,
     req: &Value,
 ) -> Result<deadpool_postgres::tokio_postgres::Row> {
-    tx.query_opt("SELECT workspace_id,payload,max_attempts FROM grad_jobs WHERE id=$1 AND kind='import' AND status='running'
+    tx.query_opt("SELECT workspace_id,payload,max_attempts,preemptions FROM grad_jobs WHERE id=$1 AND kind='import' AND status='running'
           AND attempt=$2 AND worker_id=$3 AND worker_key=$4 AND lease_expires_at>now() FOR UPDATE",
           &[&id,&integer(req,"attempt")?,&text(req,"worker_id")?,&text(req,"worker_key")?]).await?.ok_or(StoreError::Conflict)
 }

@@ -415,7 +415,10 @@ def resolve_config(model_id: str) -> tuple[ResolvedModel, dict[str, Any]]:
                 weights, configs = cache / name, cache / ".configs" / name
                 if _synced(weights):
                     resolved = _resolved(key, weights, repo or key, "mirror")
-                elif (configs / "config.json").is_file() or _s3_config(f"{mirror.rstrip('/')}/{name}", configs):
+                elif (configs / "config.json").is_file() or (
+                    os.environ.get("GRAD_MIRROR_CACHE_ONLY") != "1"
+                    and _s3_config(f"{mirror.rstrip('/')}/{name}", configs)
+                ):
                     resolved = _resolved(key, configs, repo or key, "mirror")
                 if resolved:
                     break

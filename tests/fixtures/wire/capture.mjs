@@ -3,7 +3,7 @@
  * Re-captures the shared wire fixtures from a live stack (grad-test-stack
  * with the reference worker), so SDK unit tests replay real server shapes.
  *
- *   node tests/fixtures/wire/capture.mjs        # needs `cargo build --bin grad-server --bin grad-test-stack`
+ *   node tests/fixtures/wire/capture.mjs        # needs `cargo build --locked -p grad-server -p grad-test-stack --bin grad-server --bin grad-test-stack`
  */
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";

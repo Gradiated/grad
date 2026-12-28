@@ -469,14 +469,21 @@ impl Store {
         let mut client = self.db().await?;
         let tx = client.transaction().await?;
         claim.lock(&tx).await?;
-        event(
-            &tx,
-            &claim.id,
-            claim.attempt,
-            "phase",
-            "training",
-            step,
-            &json!({"phase":"training"}),
+        // A first metric implies training unless it arrived late, after export began.
+        tx.execute(
+            "INSERT INTO grad_job_events(job_id,attempt,type,key,step,payload,created_at)
+             SELECT $1,$2,'phase','training',$3,$4,now()
+             WHERE COALESCE((
+                 SELECT payload->>'phase' FROM grad_job_events
+                 WHERE job_id=$1 AND attempt=$2 AND type='phase' ORDER BY seq DESC LIMIT 1
+             ), '') NOT IN ('uploading','completing')
+             ON CONFLICT (job_id,attempt,type,key) DO NOTHING",
+            &[
+                &claim.id,
+                &claim.attempt,
+                &step,
+                &json!({"phase":"training"}),
+            ],
         )
         .await?;
         let seq = event(

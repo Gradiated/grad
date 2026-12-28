@@ -31,6 +31,16 @@ pub(super) async fn lookup(c: &Client, name: &str) -> CliResult<RegisteredWorker
         .ok_or_else(||CliError::usage("Unknown training machine. Check grad worker list or run grad worker start --name NAME on that machine."))
 }
 
+fn activity(worker: &RegisteredWorker) -> String {
+    if let Some(run) = &worker.active_run_id {
+        return format!("training · grad runs watch {run}");
+    }
+    match &worker.last_seen_at {
+        Some(time) => format!("last poll {time}"),
+        None => "waiting for first poll".into(),
+    }
+}
+
 pub async fn compute(ctx: &Ctx) -> CliResult {
     let mut resources = vec![json!({"name":"local","kind":"local"})];
     ctx.out.line("local   this machine");
@@ -41,14 +51,12 @@ pub async fn compute(ctx: &Ctx) -> CliResult {
             ctx.out.line("cloud   managed training");
         }
         for w in c.workers().await?.data {
-            ctx.out.line(format!(
-                "{}   private · last poll {}",
-                w.name,
-                w.last_seen_at.as_deref().unwrap_or("never")
-            ));
-            resources.push(
-                json!({"name":w.name,"kind":"registered","id":w.id,"last_seen_at":w.last_seen_at}),
-            );
+            ctx.out
+                .line(format!("{}   private · {}", w.name, activity(&w)));
+            resources.push(json!({
+                "name":w.name, "kind":"registered", "id":w.id,
+                "last_seen_at":w.last_seen_at, "active_run_id":w.active_run_id
+            }));
         }
     }
     ctx.out.done(&resources)
@@ -86,7 +94,7 @@ pub async fn run(ctx: &Ctx, action: WorkerCmd) -> CliResult {
     match action {
         WorkerCmd::Drain { name } => {
             validate_name(&name)?;
-            let dir = worker_dir(&c, &name).await?;
+            let (_, dir) = worker_location(&c, &name).await?;
             if !dir.join("credential").is_file() {
                 return Err(CliError::usage(
                     "Run drain on the machine that started this worker.",
@@ -99,11 +107,7 @@ pub async fn run(ctx: &Ctx, action: WorkerCmd) -> CliResult {
         WorkerCmd::List => {
             let list = c.workers().await?;
             for w in &list.data {
-                ctx.out.line(format!(
-                    "{}   last poll {}",
-                    w.name,
-                    w.last_seen_at.as_deref().unwrap_or("never")
-                ));
+                ctx.out.line(format!("{}   {}", w.name, activity(w)));
             }
             if list.data.is_empty() {
                 ctx.out.line(
@@ -128,9 +132,13 @@ pub async fn run(ctx: &Ctx, action: WorkerCmd) -> CliResult {
     }
 }
 
-fn endpoint(base: &str) -> CliResult<&str> {
-    let base = base.trim_end_matches('/').trim_end_matches("/v1");
-    let url = url::Url::parse(base).map_err(|_| CliError::usage("Invalid workspace URL."))?;
+fn workspace_key(base: &str) -> &str {
+    base.trim_end_matches('/').trim_end_matches("/v1")
+}
+
+fn endpoint(base: &str) -> CliResult<String> {
+    let url = url::Url::parse(workspace_key(base))
+        .map_err(|_| CliError::usage("Invalid workspace URL."))?;
     if !(url.scheme() == "https"
         || url.scheme() == "http"
             && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")))
@@ -143,11 +151,14 @@ fn endpoint(base: &str) -> CliResult<&str> {
             "Private training requires an HTTPS workspace URL or loopback for development.",
         ));
     }
-    Ok(base)
+    // Give Python the exact host we validated, including normalized IPv4 literals.
+    Ok(url.as_str().trim_end_matches('/').to_owned())
 }
 
-async fn worker_dir(c: &Client, name: &str) -> CliResult<std::path::PathBuf> {
+async fn worker_location(c: &Client, name: &str) -> CliResult<(String, std::path::PathBuf)> {
     let url = endpoint(c.base_url())?;
+    // Keep existing credential directories keyed by the saved workspace spelling.
+    let key = workspace_key(c.base_url());
     let owner = c
         .whoami()
         .await?
@@ -158,9 +169,9 @@ async fn worker_dir(c: &Client, name: &str) -> CliResult<std::path::PathBuf> {
     let dir = home
         .join("workers")
         .join(hex::encode(Sha256::digest(format!(
-            "{url}\n{owner}\n{name}"
+            "{key}\n{owner}\n{name}"
         ))));
-    Ok(dir)
+    Ok((url, dir))
 }
 
 async fn start(
@@ -171,23 +182,55 @@ async fn start(
     detach: bool,
 ) -> CliResult {
     validate_name(&name)?;
-    let url = endpoint(c.base_url())?;
-    let home = crate::local::data_dir()?;
-    let dir = worker_dir(c, &name).await?;
+    let (url, dir) = worker_location(c, &name).await?;
     crate::local::private_dir(&dir)?;
     let setup = fs::File::create(dir.join("register.lock"))?;
     setup
         .try_lock()
         .map_err(|_| CliError::usage("Worker registration already in progress."))?;
-    let existing = c.workers().await?.data.into_iter().find(|w| w.name == name);
+    // Fail fast before starting another Python runtime. The trainer still
+    // takes the exclusive lock itself to arbitrate concurrent starts.
+    if let Ok(lock) = fs::File::options()
+        .write(true)
+        .open(dir.join("jobs/worker.lock"))
+    {
+        if matches!(lock.try_lock(), Err(fs::TryLockError::WouldBlock)) {
+            return Err(CliError::usage(format!(
+                "{name} is already running on this machine. Check `grad worker list` or run `grad worker drain {name}` to stop it after the current job."
+            )));
+        }
+    }
     let key = dir.join("credential");
-    let mut cmd = grad_runtime::command(
-        &home.join("runtime"),
+    let existing = if c.workers().await?.data.iter().any(|w| w.name == name) {
+        Some(fs::read_to_string(&key).map_err(|_| {
+            CliError::usage("This name is registered on another machine. Choose a different name or revoke the old registration.")
+        })?)
+    } else {
+        None
+    };
+    if std::env::var_os("GRAD_TRAINER_PYTHON").is_none() {
+        ctx.out.note(
+            "Preparing the training environment. The first run may download Python and PyTorch.",
+        );
+    }
+    let prepare = crate::direct::trainer_command(
+        ctx,
         device.as_deref(),
-        grad_runtime::Runtime::Standard,
-    )?;
-    let token = if existing.is_some() {
-        fs::read_to_string(&key).map_err(|_|CliError::usage("This name is registered on another machine. Choose a different name or revoke the old registration."))?
+        grad_runtime::Runtime::Worker,
+        false,
+        !detach,
+    );
+    tokio::pin!(prepare);
+    let mut cmd = loop {
+        match tokio::time::timeout(Duration::from_secs(30), &mut prepare).await {
+            Ok(result) => break result?,
+            Err(_) => ctx
+                .out
+                .note("Still preparing the training environment. Press Ctrl-C to cancel."),
+        }
+    };
+    let token = if let Some(token) = existing {
+        token
     } else {
         let token = format!("gradwr_{}", crate::oauth::random_base64url(32));
         let mut file = tempfile::NamedTempFile::new_in(&dir)?;
@@ -204,39 +247,7 @@ async fn start(
             CliError::usage("Worker name already registered. Choose a different name or revoke the old registration with grad worker revoke NAME.")
         } else {e.into()})?;
     drop(setup);
-    // Inherit only the runtime's explicit settings and host essentials.
-    let settings: Vec<_> = cmd
-        .get_envs()
-        .filter_map(|(k, v)| v.map(|v| (k.to_owned(), v.to_owned())))
-        .collect();
-    cmd.env_clear();
-    for k in [
-        "PATH",
-        "HOME",
-        "TMPDIR",
-        "LANG",
-        "LC_ALL",
-        "XDG_CACHE_HOME",
-        "CUDA_VISIBLE_DEVICES",
-        "HIP_VISIBLE_DEVICES",
-        "LD_LIBRARY_PATH",
-        "DYLD_LIBRARY_PATH",
-        "SSL_CERT_FILE",
-        "REQUESTS_CA_BUNDLE",
-        "HTTPS_PROXY",
-        "NO_PROXY",
-        "https_proxy",
-        "no_proxy",
-        "UV_CACHE_DIR",
-        "GRAD_MODEL_PATHS",
-        "OMP_NUM_THREADS",
-    ] {
-        if let Some(v) = std::env::var_os(k) {
-            cmd.env(k, v);
-        }
-    }
-    cmd.envs(settings)
-        .env("GRAD_COMPUTE_LOCK", crate::native::reservation_path()?)
+    cmd.env("GRAD_COMPUTE_LOCK", crate::native::reservation_path()?)
         .env("GRAD_DRAIN_PATH", dir.join("drain"))
         .env("GRAD_WORKER_ID", &w.id)
         .env("GRAD_WORKER_KINDS", "train")
@@ -265,8 +276,7 @@ async fn start(
                 .open(&log)?,
         );
     }
-    // The launcher may be uv. Let Python observe this CLI's lifetime
-    // directly even on an abrupt SSH disconnect or SIGKILL.
+    // Let Python detect an abrupt SSH disconnect or SIGKILL of the CLI.
     let mut input =
         json!({"action":"local_worker","url":url,"key":token,"device":device,"registered":true});
     let _lifetime = if detach {
@@ -319,9 +329,13 @@ async fn start(
     let status = loop {
         tokio::select! {
             result = child.wait() => break result?,
-            Ok(signal) = shutdown.recv() => {
+            Some(signal) = crate::direct::next_signal(&mut shutdown) => {
                 if let Some(pid) = child.id().and_then(|id| rustix::process::Pid::from_raw(id as i32)) {
-                    let _ = rustix::process::kill_process(pid, signal);
+                    // Once training, a lost terminal should trigger the same
+                    // checkpoint and hand-back as a supervisor shutdown.
+                    use rustix::process::Signal;
+                    let forwarded = if signal == Signal::HUP { Signal::TERM } else { signal };
+                    let _ = rustix::process::kill_process(pid, forwarded);
                 }
             }
         }
@@ -345,7 +359,18 @@ mod tests {
             endpoint("https://lab.example/api/v1/").unwrap(),
             "https://lab.example/api"
         );
-        assert!(endpoint("http://127.0.0.1:8080").is_ok());
+        for host in [
+            "127.0.0.1",
+            "127.1",
+            "2130706433",
+            "0x7f000001",
+            "0177.0.0.1",
+        ] {
+            assert_eq!(
+                endpoint(&format!("http://{host}:8080/v1")).unwrap(),
+                "http://127.0.0.1:8080"
+            );
+        }
         for url in [
             "http://lab.example",
             "http://localhost.example",

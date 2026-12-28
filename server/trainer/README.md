@@ -68,6 +68,9 @@ summary = import_runner.run(source, connector, emit_batch=post_records, workdir=
   stopped on, counts as the emergency one. A checkpoint whose registration the worker had
   already started when the notice landed keeps its periodic label, and the run is still
   handed back on it.
+  If a progress request stalls during shutdown, the worker prioritizes saving the
+  checkpoint and returning the job to the queue. The last step can be missing from
+  Grad or tracker charts even though the checkpoint and token count include it.
 - The final artifact is `bundles.bundle_directory(out.artifact_dir, path, manifest=out.manifest, eval_report=out.eval_report)`.
   `bundle_directory` stamps `format_version` and `created_by`, and raises `ValueError` when the
   manifest or the format's config file breaks its schema; the worker then fails the job.

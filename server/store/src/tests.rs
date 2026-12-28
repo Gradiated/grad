@@ -838,6 +838,55 @@ async fn fold_as_worker(s: &Store, rows: &[Value], records: usize) -> Value {
 }
 
 #[tokio::test]
+async fn reclaimed_imports_keep_their_failure_budget_and_fence_old_claims() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    let payload =
+        device::result_payload("run_test", "flowers", "tiny", &"f".repeat(64), "staged", 10);
+    for (reason, unstarted) in [
+        ("worker_error", false),
+        ("compute_reclaimed", false),
+        ("compute_reclaimed", true),
+    ] {
+        let s = s.clone().with_job_policy(JobPolicy {
+            max_attempts: 1,
+            max_preemptions: if unstarted { 1 } else { 2 },
+            ..JobPolicy::default()
+        });
+        let import = s.queue_import("a", &payload, None).await.unwrap();
+        let id = import["id"].as_str().unwrap();
+        let mut req = json!({"worker_key":"key","worker_id":"importer","lease_seconds":120});
+        assert_eq!(s.claim_import(&req).await.unwrap().unwrap()["attempt"], 1);
+        req["attempt"] = json!(1);
+        req["status"] = json!("abandoned");
+        req["reason"] = json!("compute_reclaimed");
+        req["unstarted"] = json!(unstarted);
+        assert_eq!(
+            s.import_complete(id, &req).await.unwrap()["status"],
+            "queued"
+        );
+        let replacement = s.claim_import(&req).await.unwrap().unwrap();
+        assert_eq!(replacement["id"], id);
+        assert_eq!(replacement["attempt"], 2);
+        assert!(matches!(
+            s.import_complete(id, &req).await,
+            Err(StoreError::Conflict)
+        ));
+        req["attempt"] = json!(2);
+        req["unstarted"] = json!(false);
+        req["reason"] = json!(reason);
+        assert_eq!(
+            s.import_complete(id, &req).await.unwrap()["status"],
+            "failed"
+        );
+    }
+    db.cleanup().await;
+}
+
+#[tokio::test]
 async fn import_completion_leaves_a_pending_version_for_a_worker_fold() {
     let Some(db) = Database::new().await else {
         return;
@@ -921,6 +970,34 @@ async fn import_completion_leaves_a_pending_version_for_a_worker_fold() {
     assert_eq!(timeout["status"], "running");
     assert!(timeout["error"].as_str().unwrap().contains("still pending"));
     assert!(timeout["dataset_version"].is_null());
+    // Shutdown wins the last available claim. A repeated hand-back refunds
+    // it once, and a replacement worker can still publish the import.
+    client
+        .execute(
+            "UPDATE grad_jobs SET max_attempts=1 WHERE kind='dataset'",
+            &[],
+        )
+        .await
+        .unwrap();
+    let worker = json!({"worker_id":"departing","worker_key":"old","lease_seconds":60});
+    let claim = s.claim_fold(&worker).await.unwrap().unwrap();
+    let fold = claim["id"].as_str().unwrap();
+    let returned = json!({"worker_id":"departing","worker_key":"old","attempt":1,
+        "status":"abandoned","reason":"compute_reclaimed","unstarted":true});
+    for _ in 0..2 {
+        assert_eq!(
+            s.fold_complete(fold, &returned).await.unwrap()["status"],
+            "queued"
+        );
+    }
+    let row = client
+        .query_one(
+            "SELECT attempt,max_attempts FROM grad_jobs WHERE id=$1",
+            &[&fold],
+        )
+        .await
+        .unwrap();
+    assert_eq!((row.get::<_, i32>(0), row.get::<_, i32>(1)), (1, 2));
     let merged = [existing[0].clone(), rows[0].clone(), rows[1].clone()];
     assert_eq!(fold_as_worker(s, &merged, 3).await["status"], "completed");
     let dataset = s.dataset("a", "big").await.unwrap().unwrap();
@@ -2450,6 +2527,86 @@ async fn local_cpu_defers_only_to_compatible_accelerators() {
     db.store.migrate().await.unwrap();
     let s = db.store.clone().with_legacy_models("tiny");
     check_worker_presence(&s, &s).await;
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn untouched_claims_preserve_idle_sessions_and_training_budgets() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = db.store.clone().with_job_policy(JobPolicy {
+        max_preemptions: 2,
+        ..JobPolicy::default()
+    });
+    s.migrate().await.unwrap();
+    let pg = s.client().await.unwrap();
+    // A parked session woke up, but its last pending request expired.
+    pg.batch_execute("INSERT INTO grad_jobs(id,workspace_id,kind,status,max_attempts,payload,created_at,updated_at)
+        VALUES ('trainer','a','trainer','queued',3,'{}',now(),now());
+        INSERT INTO grad_trainers(id,name,model,adapter,max_cost_usd,idle_timeout_s,max_seq_len,price_per_million_tokens,parked_at)
+        VALUES ('trainer','trainer','test/tiny-qwen3','{}',1,60,128,0,now());").await.unwrap();
+    let mut req = json!({"worker_id":"w","worker_key":"key","status":"abandoned","reason":"compute_reclaimed"});
+    let claim = s
+        .claim_trainer(&s.worker_claim(&req).unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    req["attempt"] = claim["attempt"].clone();
+    let returned = s.trainer_complete("trainer", &req).await.unwrap();
+    assert_eq!(returned["trainer"]["status"], "parked");
+    assert!(s
+        .claim_trainer(&s.worker_claim(&req).unwrap())
+        .await
+        .unwrap()
+        .is_none());
+
+    s.create_dataset("a", "train", &json!({})).await.unwrap();
+    s.append_records("a", "train", &[json!({"prompt":"one"})], None)
+        .await
+        .unwrap();
+    let ds = s
+        .dataset_records("a", "train", None)
+        .await
+        .unwrap()
+        .unwrap();
+    let run = s
+        .create_run("a", &ds, &plan("drain"), None, None)
+        .await
+        .unwrap();
+    let id = run["id"].as_str().unwrap();
+    // Untouched returns neither use nor reset the rolling preemption budget.
+    for (unstarted, tokens, expected) in [(false, 0, 1), (true, 0, 1), (true, 0, 1), (true, 12, 2)]
+    {
+        let job = s
+            .claim_training(&s.worker_claim(&req).unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        req["attempt"] = job["attempt"].clone();
+        req["unstarted"] = json!(unstarted);
+        if tokens > 0 {
+            // Actual usage overrides a stale or incorrect worker flag.
+            let lease = s.training_lease(id, &req).await.unwrap();
+            s.flush_training_usage(&lease, tokens).await.unwrap();
+        }
+        s.interrupt_training(id, &req).await.unwrap();
+        let row = pg
+            .query_one(
+                "SELECT status,preemptions,failed_attempts FROM grad_jobs WHERE id=$1",
+                &[&id],
+            )
+            .await
+            .unwrap();
+        assert_eq!(row.get::<_, i32>(1), expected);
+        assert_eq!(row.get::<_, i32>(2), 0);
+        assert_eq!(
+            row.get::<_, &str>(0),
+            if expected == 2 { "failed" } else { "queued" }
+        );
+    }
+    drop(pg);
+    drop(s);
     db.cleanup().await;
 }
 
@@ -4657,6 +4814,165 @@ async fn projects_backfill_both_run_kinds_and_preserve_model_origins() {
 }
 
 #[tokio::test]
+async fn device_retention_follows_the_latest_verified_step_and_preserves_user_pins() {
+    use crate::device::{DeviceCheckpoint, DeviceReport};
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    let id = "run_012345678901234567890123";
+    let config =
+        json!({"name":"flowers","recipe_kind":"sft","model":"tiny","checkpoint_ttl_days":7});
+    let report = |status| DeviceReport {
+        id,
+        identity: "owner",
+        config: &config,
+        digest: "abc",
+        project: None,
+        steps: 4,
+        offset: 0,
+        metrics: &[],
+        status,
+    };
+    let key = "staging/recovery";
+    let bytes = b"checkpoint".to_vec();
+    let sha = blobs::hash(&bytes);
+    s.objects().unwrap().put(key, bytes).await.unwrap();
+    let upload = |step| {
+        s.save_device_checkpoint(
+            "a",
+            DeviceCheckpoint {
+                execution_identity: "owner".into(),
+                run_id: id.into(),
+                step,
+                upload_id: sha.clone(),
+            },
+            key,
+        )
+    };
+    s.report_device("a", report("running")).await.unwrap();
+    let first = upload(1).await.unwrap();
+    let first_id = first["id"].as_str().unwrap();
+    assert!(first["expires_at"].is_string());
+    s.report_device("a", report("completed")).await.unwrap();
+    let kept = s.checkpoint("a", first_id, None).await.unwrap();
+    assert_eq!(kept["final"], true);
+    assert!(kept["expires_at"].is_null());
+    let second = upload(2).await.unwrap();
+    assert_eq!(second["final"], true);
+    let restored = upload(1).await.unwrap();
+    assert_eq!(restored["final"], false);
+    assert_eq!(restored["expires_at"], first["expires_at"]);
+    let second_id = second["id"].as_str().unwrap();
+    s.checkpoint("a", second_id, Some(&json!({"ttl_s":null})))
+        .await
+        .unwrap();
+    let third = upload(3).await.unwrap();
+    let manual = s.checkpoint("a", second_id, None).await.unwrap();
+    assert_eq!(manual["final"], false);
+    assert!(manual["expires_at"].is_null());
+    let third_id = third["id"].as_str().unwrap();
+    let custom = s
+        .checkpoint("a", third_id, Some(&json!({"ttl_s":3600})))
+        .await
+        .unwrap();
+    assert_eq!(upload(4).await.unwrap()["final"], true);
+    assert_eq!(
+        s.checkpoint("a", third_id, None).await.unwrap()["expires_at"],
+        custom["expires_at"]
+    );
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn device_retry_accepts_a_pre_upgrade_observation() {
+    use crate::device::DeviceReport;
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    let config: Value = serde_json::from_str(
+        r#"{"name":"flowers","recipe_kind":"sft","model":"tiny","warmup":0.09090909090909091,"split":{"seed":9007199254740992}}"#,
+    )
+    .unwrap();
+    let id = "run_012345678901234567890123";
+    let metrics = [json!({"step":1,"loss":0.09090909090909091,"tokens":100})];
+    let report = || DeviceReport {
+        id,
+        identity: "owner",
+        config: &config,
+        digest: "abc",
+        project: None,
+        steps: 2,
+        offset: 0,
+        metrics: &metrics,
+        status: "running",
+    };
+    s.report_device("a", report()).await.unwrap();
+    // Values persisted by 0.12.0 after parsing the original JSON.
+    s.client().await.unwrap().execute(
+        "UPDATE grad_runs SET resolved_config=jsonb_set(resolved_config,'{warmup}','0.09090909090909093') WHERE id=$1",
+        &[&id],
+    ).await.unwrap();
+    s.client().await.unwrap().execute(
+        "UPDATE grad_job_events SET payload=jsonb_set(payload,'{loss}','0.09090909090909093') WHERE job_id=$1 AND type='metric'",
+        &[&id],
+    ).await.unwrap();
+    let mut restarted = config.clone();
+    restarted["warmup"] = json!(0.09090909090909088);
+    for (path, value) in [
+        ("/warmup", json!(0.09)),
+        ("/split/seed", json!(9007199254740993_i64)),
+    ] {
+        let mut changed = restarted.clone();
+        *changed.pointer_mut(path).unwrap() = value;
+        assert!(matches!(
+            s.report_device(
+                "a",
+                DeviceReport {
+                    config: &changed,
+                    ..report()
+                }
+            )
+            .await,
+            Err(StoreError::Conflict)
+        ));
+    }
+    let retry = [
+        metrics[0].clone(),
+        json!({"step":2,"loss":0.05,"tokens":200}),
+    ];
+    let ack = s
+        .report_device(
+            "a",
+            DeviceReport {
+                config: &restarted,
+                metrics: &retry,
+                status: "completed",
+                ..report()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(ack["offset"], 2);
+    let original: String = s
+        .client()
+        .await
+        .unwrap()
+        .query_one(
+            "SELECT resolved_config->>'warmup' FROM grad_runs WHERE id=$1",
+            &[&id],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(original, "0.09090909090909093");
+    db.cleanup().await;
+}
+
+#[tokio::test]
 async fn device_reports_are_isolated_monotone_and_never_runnable() {
     use crate::device::DeviceReport;
     let Some(db) = Database::new().await else {
@@ -4680,6 +4996,25 @@ async fn device_reports_are_isolated_monotone_and_never_runnable() {
     };
     let first = s.report_device("a", report()).await.unwrap();
     assert_eq!(first["offset"], 1);
+    assert_eq!(s.report_device("a", report()).await.unwrap(), first);
+    // Two imports can report different observations at the same offset.
+    // The losing writer must neither append its suffix nor close the run.
+    let other = [
+        json!({"step":1,"loss":1.2,"tokens":100}),
+        json!({"step":2,"loss":0.8,"tokens":200}),
+    ];
+    assert!(matches!(
+        s.report_device(
+            "a",
+            DeviceReport {
+                metrics: &other,
+                status: "completed",
+                ..report()
+            }
+        )
+        .await,
+        Err(StoreError::Conflict)
+    ));
     assert_eq!(s.report_device("a", report()).await.unwrap(), first);
     assert!(s.report_device("b", report()).await.is_err());
     assert!(s
@@ -4706,7 +5041,13 @@ async fn device_reports_are_isolated_monotone_and_never_runnable() {
     let sha = blobs::hash(&bytes);
     let key = "staging/recovery";
     s.objects().unwrap().put(key, bytes).await.unwrap();
-    let backup = |owner| s.save_device_checkpoint("a", owner, id, 1, &sha, key);
+    let checkpoint = |owner: &str, digest: &str| crate::device::DeviceCheckpoint {
+        execution_identity: owner.into(),
+        run_id: id.into(),
+        step: 1,
+        upload_id: digest.into(),
+    };
+    let backup = |owner| s.save_device_checkpoint("a", checkpoint(owner, &sha), key);
     assert!(backup("intruder").await.is_err());
     let saved = backup("owner").await.unwrap();
     assert_eq!(backup("owner").await.unwrap()["id"], saved["id"]);
@@ -4725,7 +5066,7 @@ async fn device_reports_are_isolated_monotone_and_never_runnable() {
         .put("staging/other", other)
         .await
         .unwrap();
-    let replay = || s.save_device_checkpoint("a", "owner", id, 1, &digest, "staging/other");
+    let replay = || s.save_device_checkpoint("a", checkpoint("owner", &digest), "staging/other");
     assert!(matches!(replay().await, Err(StoreError::CheckpointExists)));
     s.db()
         .await
@@ -4876,10 +5217,14 @@ async fn registered_worker_assignments_are_fenced() {
         .await
         .unwrap()
         .is_none());
+    let idle = s.registered_workers("a", "owner").await.unwrap();
+    assert_eq!(idle[0]["active_run_id"], Value::Null);
     let request = poll(id);
     let registered = s.worker_claim(&request).unwrap();
     let job = s.claim_training(&registered).await.unwrap().unwrap();
     let run_id = run["id"].as_str().unwrap();
+    let active = s.registered_workers("a", "owner").await.unwrap();
+    assert_eq!(active[0]["active_run_id"], run_id);
     assert_eq!(job["id"], run_id);
     assert_eq!(
         job["dataset"]["download_url"],

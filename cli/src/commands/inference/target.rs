@@ -122,11 +122,8 @@ fn resolve(ctx: &Ctx, args: &ComputeArgs, file: &ConfigFile) -> CliResult<Select
     }
     let default = file.default_profile.as_deref().unwrap_or(DEFAULT_PROFILE);
     if default != "local" {
-        if let Some(p) = file.profiles.get(default) {
-            let t = endpoint(p.base_url.as_deref().unwrap_or(DEFAULT_BASE_URL));
-            if t == Target::Server || inference_access(p) {
-                return selected(t, "login");
-            }
+        if let Some(target) = login_target(file, default) {
+            return selected(target, "login");
         }
     }
     if key_present(ctx) {
@@ -151,16 +148,17 @@ fn inference_access(profile: &grad_sdk::config::Profile) -> bool {
         || (profile.has_credentials() && crate::oauth::has_inference_grant(profile))
 }
 
-pub(crate) fn login(file: &mut ConfigFile, name: &str, url: &str) -> bool {
-    if name != DEFAULT_PROFILE
-        || endpoint(url) != Target::Cloud
-        || file.extra.contains_key(SETTING)
-        || !file.profiles.get(name).is_some_and(inference_access)
-    {
-        return false;
-    }
-    save(file, Target::Cloud);
-    true
+fn login_target(file: &ConfigFile, name: &str) -> Option<Target> {
+    let p = file.profiles.get(name)?;
+    let target = endpoint(p.base_url.as_deref().unwrap_or(DEFAULT_BASE_URL));
+    (target == Target::Server || inference_access(p)).then_some(target)
+}
+
+pub(crate) fn defaults_to_cloud(file: &ConfigFile, name: &str) -> bool {
+    name != "local"
+        && name == file.default_profile.as_deref().unwrap_or(DEFAULT_PROFILE)
+        && !file.extra.contains_key(SETTING)
+        && login_target(file, name) == Some(Target::Cloud)
 }
 
 pub(crate) fn logout(file: &mut ConfigFile, name: &str) {
@@ -195,4 +193,21 @@ pub fn command(ctx: &Ctx, selected: Option<Compute>) -> CliResult {
         selection.source
     ));
     ctx.out.done(&serde_json::json!({"target":selection.target,"source":selection.source,"saved":file.extra.get(SETTING)}))
+}
+
+#[test]
+fn cloud_login_notice_follows_the_selected_default_profile() {
+    let mut file = ConfigFile::default();
+    for name in ["work", "local", DEFAULT_PROFILE] {
+        file.profiles.entry(name.into()).or_default().api_key = Some("test".into());
+    }
+    assert!(defaults_to_cloud(&file, DEFAULT_PROFILE));
+    file.default_profile = Some("work".into());
+    assert!(defaults_to_cloud(&file, "work"));
+    assert!(!defaults_to_cloud(&file, DEFAULT_PROFILE));
+    file.default_profile = Some("local".into());
+    assert!(!defaults_to_cloud(&file, "local"));
+    file.default_profile = Some("work".into());
+    save(&mut file, Target::Local);
+    assert!(!defaults_to_cloud(&file, "work"));
 }

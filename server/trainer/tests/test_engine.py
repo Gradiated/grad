@@ -862,10 +862,10 @@ class SamplingDistributionTests(TorchCase):
     def test_sample_only_serve_resumes_from_park_with_applied_seq_and_live_snapshot(self) -> None:
         """Resuming a parked sample-only trainer (even started from_checkpoint) must honor
         the server's applied_seq and restore live snapshot keys without failing."""
-        import threading
         from types import SimpleNamespace
 
         from grad_trainer.session import encode, serve
+        from grad_trainer.worker import _JobState
 
         trained, _ = trained_engine()
         state_dir = self.tmpdir() / "other-trainer-state"
@@ -893,13 +893,6 @@ class SamplingDistributionTests(TorchCase):
             },
             {"op": None, "close": True, "samples": 0, "snapshots": [1]},
         ]
-
-        class FakeState:
-            def __init__(self) -> None:
-                self.job_id = "trn_sample_resume"
-                self.stop = threading.Event()
-                self.last_step_at = 0.0
-                self.final_status = ""
 
         class FakeWorker:
             def _phase(self, _s: Any, _p: str) -> None:
@@ -937,7 +930,8 @@ class SamplingDistributionTests(TorchCase):
                 "applied_seq": 2,
             }
         }
-        out = serve(FakeWorker(), job, FakeState(), self.tmpdir() / "resume-job")
+        state = _JobState(job_id="trn_sample_resume", attempt=1, kind="trainer")
+        out = serve(FakeWorker(), job, state, self.tmpdir() / "resume-job")
         self.assertEqual(out["status"], "completed")
         self.assertEqual(seen_after_seqs[0], 2)
         op3 = [b for p, b in posted if p == "ops/3/result"]

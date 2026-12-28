@@ -298,7 +298,17 @@ fn check_local() -> Check {
                 server.pid
             ),
         ),
-        Ok(None) => Check::pass("local", "SQLite workspace starts on demand"),
+        Ok(None) => match crate::local::check_database() {
+            Ok(()) => Check::pass("local", "SQLite workspace starts on demand"),
+            Err(e) if e.code == "workspace_busy" => Check::warn(
+                "local", e.message, "Wait for the other workspace operation to finish.",
+            ),
+            Err(e) => Check::fail(
+                "local",
+                e.message,
+                "Check file permissions. If damaged, back up the workspace directory before restoring from a known good copy.",
+            ),
+        },
         Err(e) => Check::warn(
             "local",
             e.message,

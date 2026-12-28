@@ -62,6 +62,9 @@ fn login_logout_and_one_off_targets() {
         )["ok"],
         true
     );
+    let selection = result(&mut grad(&h), &["target"]);
+    assert_eq!(selection["data"]["source"], "login");
+    assert!(selection["data"]["saved"].is_null());
     let info = result(
         &mut grad(&h),
         &["capabilities", "--model", "Qwen/Qwen3.5-0.8B", "--local"],

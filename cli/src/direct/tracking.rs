@@ -2,6 +2,7 @@
 //! The trainer never handles workspace credentials or waits on HTTP.
 mod checkpoints;
 mod import;
+mod recovery;
 use super::{invoke, json, CliError, CliResult, Ctx, Runtime, Value};
 use grad_sdk::{
     config::{self, ConfigFile, Profile, Source},
@@ -96,12 +97,30 @@ fn owner(client: &Client) -> Option<Owner> {
     (owner.server == r.base_url).then_some(owner)
 }
 
+// Explicit recovery freezes the numeric rows starting at report.offset.
+// Only a terminal ACK permits file-only retries.
+#[derive(PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Recovery {
+    Reconciling(Vec<DeviceMetric>),
+    Salvaged,
+    Confirmed,
+}
+
 #[derive(Serialize, Deserialize)]
 struct Delivery {
     owner: Owner,
     directory: PathBuf,
     report: DeviceRunReport,
     position: u64,
+    // Preserve the trainer's actual stopping point across interrupted restores.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    final_step: Option<u64>,
+    // Recorded only when the trainer stops, never inferred from a restore.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    final_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    recovery: Option<Recovery>,
     #[serde(default)]
     bundle_sha: Option<String>,
     #[serde(default)]
@@ -113,40 +132,106 @@ struct Delivery {
 fn outbox() -> CliResult<PathBuf> {
     Ok(crate::local::data_dir()?.join("device-reports"))
 }
-fn read_metrics(path: &Path, start: u64) -> io::Result<(Vec<DeviceMetric>, u64)> {
-    let file = match File::open(path) {
-        Ok(f) => f,
-        Err(e) if e.kind() == io::ErrorKind::NotFound && start == 0 => return Ok((vec![], 0)),
+
+const METRIC_BATCH_SIZE: usize = 128;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Transfers {
+    Deferred,
+    Live,
+    Recovered,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum MetricMode {
+    Normal,
+    ProgressOnly,
+    Salvage(u64),
+}
+
+fn read_metrics(
+    path: &Path,
+    start: u64,
+    status: &Status,
+    mode: MetricMode,
+) -> io::Result<(Vec<DeviceMetric>, u64)> {
+    // The trainer creates the log before publishing the adapter.
+    let salvage = matches!(mode, MetricMode::Salvage(_));
+    let completed = *status == Status::Completed && !salvage;
+    let file = match path.symlink_metadata() {
+        Ok(meta) if meta.is_file() => File::open(path)?,
+        Ok(_) => return Err(io::Error::other("Expected a regular metrics file.")),
+        // A launch can fail before creating its log. An absent run directory
+        // is ambiguous even at offset zero, as the volume may be offline.
+        Err(e)
+            if !completed
+                && start == 0
+                && e.kind() == io::ErrorKind::NotFound
+                && path.parent().is_some_and(Path::is_dir) =>
+        {
+            return Ok((vec![], 0))
+        }
         Err(e) => return Err(e),
     };
+    if file.metadata()?.len() < start {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "The log ends before the last synced step.",
+        ));
+    }
     let mut reader = BufReader::new(file);
     reader.seek(io::SeekFrom::Start(start))?;
     let mut position = start;
     let mut batch = vec![];
-    while batch.len() < 128 {
-        let mut line = String::new();
-        let size = reader.read_line(&mut line)?;
-        if !line.ends_with('\n') {
+    let mut damaged = false;
+    while batch.len() < METRIC_BATCH_SIZE {
+        let mut bytes = Vec::new();
+        let size = reader.read_until(b'\n', &mut bytes)?;
+        if !bytes.ends_with(b"\n") {
+            if completed && size != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "The last metric is incomplete.",
+                ));
+            }
             break;
         }
         // Project into the contract. No text, loggers, or arbitrary evaluation
         // fields from a future trainer may enter the outbound request.
         position += size as u64;
-        // Python can serialize a divergent sample as NaN or Infinity. A
-        // complete but unreportable row cannot strand subsequent events.
-        let Ok(row) = serde_json::from_str::<Value>(&line) else {
+        let row = match serde_json::from_slice::<Value>(&bytes) {
+            Ok(row) => row,
+            // Python emits NaN and Infinity for divergent samples. These are
+            // complete but unreportable metrics, not gaps in the log.
+            Err(_) if recovery::metric_step(&bytes).is_ok_and(|s| s.is_some()) => continue,
+            Err(_) => Value::Null,
+        };
+        // Missing numeric fields would otherwise default to zero in the SDK.
+        let point = serde_json::from_value::<DeviceMetric>(row.clone())
+            .ok()
+            .filter(|p| {
+                row["step"].is_u64() && p.tokens >= 0 && (0..=i64::from(i32::MAX)).contains(&p.step)
+            });
+        let Some(mut point) = point else {
+            damaged = true;
             continue;
         };
-        let Ok(mut point) = serde_json::from_value::<DeviceMetric>(row.clone()) else {
-            continue;
-        };
-        if point.tokens < 0 || !(0..=i64::from(i32::MAX)).contains(&point.step) {
-            continue;
+        if damaged && !salvage {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "A metric before the last readable row is corrupt.",
+            ));
         }
         point.eval_loss = point
             .eval_loss
             .or_else(|| row["eval_metrics"]["eval_loss"].as_f64());
         batch.push(point);
+    }
+    if damaged && !salvage && !matches!(status, Status::Failed | Status::Cancelled) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "A metric row is corrupt.",
+        ));
     }
     Ok((batch, position))
 }
@@ -160,27 +245,256 @@ impl Delivery {
         Ok(())
     }
 
-    async fn flush(&mut self, client: &Client, dir: &Path, transfers: bool) -> CliResult<bool> {
+    // Called with the delivery lock after the trainer has exited. Only
+    // remove known files, including a fingerprint left mid-publication.
+    fn remove_receipt(dir: &Path) -> io::Result<()> {
+        let _ = fs::remove_file(dir.join("records.sha256.tmp"));
+        fs::remove_file(dir.join("state.json"))?;
+        for marker in [
+            "records.sha256",
+            "bundle.sha256",
+            "rejected",
+            "step-notice",
+            "metrics-notice",
+            "recovery-notice",
+            "delivery.lock",
+        ] {
+            let _ = fs::remove_file(dir.join(marker));
+        }
+        let _ = fs::remove_dir(dir);
+        Ok(())
+    }
+
+    fn unstarted(&self, dir: &Path) -> io::Result<bool> {
+        Ok(self.report.dataset_sha256.is_empty()
+            && !self.directory.join("records.sha256").try_exists()?
+            && !dir.join("records.sha256").try_exists()?
+            && !dir.join("bundle.sha256").try_exists()?
+            && checkpoints::is_empty(dir))
+    }
+
+    fn unavailable(&self) -> CliError {
+        CliError::general(
+            "run_unavailable",
+            format!(
+                "Cannot verify {} at {}",
+                self.report.run_id,
+                self.directory.display()
+            ),
+        )
+        .hint("Restore the original run directory and retry grad runs sync.")
+    }
+
+    fn log_bytes(&self) -> CliResult<Option<u64>> {
+        match self.directory.join("metrics.jsonl").symlink_metadata() {
+            Ok(meta) if meta.is_file() => Ok(Some(meta.len())),
+            Ok(_) => Err(self
+                .unavailable()
+                .hint("Restore metrics.jsonl as a regular file, then retry grad runs sync.")),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            _ => Err(self.unavailable()),
+        }
+    }
+
+    fn verify_snapshot(&mut self) -> CliResult {
+        let hash = fs::read_to_string(self.directory.join("records.sha256"))
+            .map_err(|_| self.unavailable())?;
+        let expected = &self.report.dataset_sha256;
+        if hash.len() != 64
+            || !hash.bytes().all(|b| b.is_ascii_hexdigit())
+            || (!expected.is_empty() && &hash != expected)
+        {
+            return Err(self.unavailable());
+        }
+        self.report.dataset_sha256 = hash;
+        Ok(())
+    }
+
+    fn needs_final_step(&self) -> bool {
+        self.report.status == Status::Completed
+            && self.validation.is_none()
+            && self.final_step.is_none()
+    }
+
+    async fn flush(
+        &mut self,
+        client: &Client,
+        dir: &Path,
+        transfers: Transfers,
+    ) -> CliResult<bool> {
         if !owner(client).is_some_and(|o| self.owner.matches(&o)) {
             return Err(CliError::usage(
                 "Sign back into the original workspace to deliver local results.",
             ));
         }
-        if self.report.dataset_sha256.is_empty() {
-            let hash = fs::read_to_string(self.directory.join("records.sha256"))?;
-            if hash.len() != 64 {
-                return Err(CliError::usage("Waiting for the local snapshot."));
+        if let Some(state) = &self.recovery {
+            if matches!(state, Recovery::Reconciling(_)) {
+                return Err(CliError::usage(format!(
+                    "Recovery is in progress. Run grad runs sync {} to finish it.",
+                    self.report.run_id
+                )));
             }
-            self.report.dataset_sha256 = hash;
+            self.finish_transfers(client, dir, transfers).await?;
+            return Ok(false);
+        }
+        if self.report.dataset_sha256.is_empty() {
+            self.verify_snapshot()?;
+            self.save(dir)?;
+        } else if self.report.status != Status::Running {
+            // Terminal reports close the server cursor permanently. Wait for
+            // the training volume even on cancellation or failure.
+            self.verify_snapshot()?;
+        }
+        // An older receipt can advance the workspace cursor, but only
+        // explicit sync can verify its final step from the model archive.
+        // Keep the terminal status on disk as we save each acknowledged batch.
+        let progress_only = transfers == Transfers::Deferred && self.needs_final_step();
+        let mode = if progress_only {
+            MetricMode::ProgressOnly
+        } else {
+            MetricMode::Normal
+        };
+        let cancelled = self.report_metrics(client, dir, mode).await?;
+        if progress_only || self.report.status == Status::Running {
+            return Ok(cancelled);
+        }
+
+        self.finish_transfers(client, dir, transfers).await?;
+        Ok(cancelled)
+    }
+
+    // Retire the receipt only after every requested transfer has succeeded.
+    async fn finish_transfers(
+        &mut self,
+        client: &Client,
+        dir: &Path,
+        transfers: Transfers,
+    ) -> CliResult {
+        if transfers == Transfers::Deferred {
+            if (self.bundle_sha.is_none() || self.validation.is_some())
+                && checkpoints::is_empty(dir)
+            {
+                Self::remove_receipt(dir)?;
+                return Ok(());
+            }
+            return Err(CliError::usage(
+                "Use grad runs sync to finish pending uploads.",
+            ));
+        }
+        if let (Some(expected), None) = (&self.bundle_sha, &self.validation) {
+            let import = upload_model(
+                client,
+                &self.owner,
+                &self.report.run_id,
+                &self.directory,
+                expected,
+            )
+            .await?;
+            self.validation = Some(import);
             self.save(dir)?;
         }
+        checkpoints::upload(
+            client,
+            dir,
+            &self.report.run_id,
+            &self.owner,
+            (transfers == Transfers::Recovered).then_some(self.report.dataset_sha256.as_str()),
+            &mut self.backed_up_step,
+        )
+        .await?;
+        Self::remove_receipt(dir)?;
+        Ok(())
+    }
+
+    fn metric_batch(&self, mode: MetricMode) -> CliResult<(Vec<DeviceMetric>, u64)> {
+        let boundary = match mode {
+            MetricMode::Salvage(len) => Some(len),
+            _ => self.final_bytes,
+        };
+        let path = self.directory.join("metrics.jsonl");
+        let status = if mode == MetricMode::ProgressOnly {
+            if !path.symlink_metadata().is_ok_and(|meta| meta.is_file()) {
+                return Err(self.unavailable());
+            }
+            &Status::Running
+        } else {
+            &self.report.status
+        };
+        let interrupted = matches!(status, Status::Failed | Status::Cancelled);
+        let (metrics, position) = read_metrics(&path, self.position, status, mode).map_err(|e| {
+            let mut hint = "Restore the original metrics.jsonl and retry grad runs sync.".to_owned();
+            if mode == MetricMode::Normal && *status != Status::Running
+                && (*status != Status::Completed || self.directory.is_dir()) {
+                hint.push_str(&format!(
+                    " If the metrics are permanently lost, use grad runs sync {} --discard-unsynced-metrics.",
+                    self.report.run_id
+                ));
+            }
+            CliError::general(
+                "run_unavailable",
+                format!("Cannot read {} for {}. {e}", path.display(), self.report.run_id),
+            ).hint(hint)
+        })?;
+        if let MetricMode::Salvage(limit) = mode {
+            if position > limit {
+                return Err(self.unavailable());
+            }
+        }
+        if (interrupted || matches!(mode, MetricMode::Salvage(_)))
+            && metrics.len() < METRIC_BATCH_SIZE
+        {
+            // Recheck at EOF before permanently closing the workspace cursor.
+            let end = self.log_bytes()?;
+            match boundary {
+                Some(n) if end == Some(n) && position <= n => {}
+                None if end.unwrap_or(0) == position => {}
+                _ => return Err(self.unavailable()),
+            }
+        }
+        Ok((metrics, position))
+    }
+
+    fn report_error(&self, error: grad_sdk::Error) -> CliError {
+        if error.status() == 409 {
+            return CliError::from(error).hint(format!(
+                "Delivery for {} is still pending. Check grad runs get {} in the original workspace. Verify the run settings, dataset and status against the local run.",
+                self.report.run_id, self.report.run_id
+            ));
+        }
+        error.into()
+    }
+
+    async fn report_metrics(
+        &mut self,
+        client: &Client,
+        dir: &Path,
+        mode: MetricMode,
+    ) -> CliResult<bool> {
+        let progress_only = mode == MetricMode::ProgressOnly;
         loop {
-            let (metrics, position) =
-                read_metrics(&self.directory.join("metrics.jsonl"), self.position)?;
+            let (metrics, position) = match self.metric_batch(mode) {
+                // A broken log must not prevent live cancellation. Poll with
+                // no metrics and keep the last acknowledged byte position.
+                Err(_) if self.report.status == Status::Running => {
+                    let mut probe = self.report.clone();
+                    probe.metrics.clear();
+                    return Ok(client
+                        .runs()
+                        .report_device(&probe)
+                        .await
+                        .map_err(|e| self.report_error(e))?
+                        .cancel_requested);
+                }
+                result => result?,
+            };
             let count = metrics.len();
+            let at_end = count < METRIC_BATCH_SIZE;
+            if progress_only && count == 0 {
+                return Ok(false);
+            }
             let mut batch = self.report.clone();
             batch.metrics = metrics;
-            if count == 128 {
+            if progress_only || !at_end {
                 batch.status = Status::Running
             }
             let ack = match client.runs().report_device(&batch).await {
@@ -194,14 +508,12 @@ impl Delivery {
                         batch.project.as_deref().unwrap_or("(default)")
                     )));
                 }
-                result => result?,
+                result => result.map_err(|e| self.report_error(e))?,
             };
-            // If a reply was lost, the next batch can overlap the committed
-            // prefix. Advance only to the server's acknowledged boundary.
             let delta = ack.offset - self.report.offset;
             // A fresh historical import can start behind an already
             // committed full batch. Verify the exact cursor at EOF.
-            if delta < count as i64 || (count < 128 && delta != count as i64) {
+            if delta < count as i64 || (at_end && delta != count as i64) {
                 return Err(CliError::usage("Unexpected workspace metric cursor."));
             }
             // The first ACK also commits the project of a historical
@@ -212,42 +524,7 @@ impl Delivery {
                 self.report.offset += count as i64;
                 self.save(dir)?;
             }
-            if count < 128 {
-                if self.report.status != Status::Running {
-                    if !transfers
-                        && (self.bundle_sha.is_some() || checkpoints::remaining(dir) != Some(0))
-                    {
-                        return Err(CliError::usage(
-                            "Use grad runs sync to finish pending uploads.",
-                        ));
-                    }
-                    if let (Some(expected), None) = (&self.bundle_sha, &self.validation) {
-                        let import = upload_model(
-                            client,
-                            &self.owner,
-                            &self.report.run_id,
-                            &self.directory,
-                            expected,
-                        )
-                        .await?;
-                        self.validation = Some(import);
-                        self.save(dir)?;
-                    }
-                    checkpoints::upload(
-                        client,
-                        dir,
-                        &self.report.run_id,
-                        &self.owner,
-                        &mut self.backed_up_step,
-                    )
-                    .await?;
-                    fs::remove_file(dir.join("state.json"))?;
-                    for marker in ["bundle.sha256", "rejected"] {
-                        let _ = fs::remove_file(dir.join(marker));
-                    }
-                    let _ = fs::remove_file(dir.join("delivery.lock"));
-                    let _ = fs::remove_dir(dir);
-                }
+            if at_end {
                 return Ok(ack.cancel_requested);
             }
         }
@@ -281,6 +558,9 @@ fn prepare(args: &Value, owner: Owner, config: Value) -> CliResult<(Delivery, Pa
         directory: std::env::current_dir()?.join(".grad/runs").join(&run_id),
         report,
         position: 0,
+        final_step: None,
+        final_bytes: None,
+        recovery: None,
         bundle_sha: None,
         validation: None,
         backed_up_step: None,
@@ -343,6 +623,7 @@ pub(super) async fn execute(
     if job.owner.checkpoints {
         args["checkpoint_outbox"] = json!(dir);
     }
+    args["snapshot_receipt"] = json!(dir.join("records.sha256"));
     args["run_id"] = json!(run_id);
     ctx.out.note(format!(
         "Follow from another machine with grad runs watch {run_id}"
@@ -359,7 +640,7 @@ pub(super) async fn execute(
             let account = &backup_owner;
             loop {
                 tokio::time::sleep(Duration::from_secs(5)).await;
-                if checkpoints::upload(&client, &dir, &run_id, account, &mut last_step)
+                if checkpoints::upload(&client, &dir, &run_id, account, None, &mut last_step)
                     .await
                     .is_err()
                 {
@@ -374,7 +655,7 @@ pub(super) async fn execute(
                 _=&mut backups=>unreachable!(),
                 cancel=async{
                     tokio::time::sleep(Duration::from_secs(2)).await;
-                    job.flush(&client,&dir,false).await.unwrap_or(false)
+                    job.flush(&client,&dir,Transfers::Deferred).await.unwrap_or(false)
                 }=>if cancel && !cancelled {
                     cancelled=true;
                     #[cfg(unix)]
@@ -389,7 +670,9 @@ pub(super) async fn execute(
         Err(e) if cancelled || matches!(e.exit, 130 | 143) => Status::Cancelled,
         _ => Status::Failed,
     };
+    job.final_bytes = job.log_bytes().ok().flatten();
     if let Ok(Some(data)) = &result {
+        job.final_step = data["steps_completed"].as_u64();
         if save_model && data["format"] == "peft_lora" {
             job.bundle_sha = data["sha256"].as_str().map(str::to_owned);
             ctx.out.note(format!(
@@ -402,17 +685,17 @@ pub(super) async fn execute(
             ));
         }
     }
-    let delivered = if !job.directory.join("records.sha256").is_file() {
-        let _ = fs::remove_file(dir.join("state.json"));
-        let _ = fs::remove_file(dir.join("delivery.lock"));
-        let _ = fs::remove_dir(&dir);
+    // Only discard a launch that never produced a run. A completed run
+    // or a known snapshot must survive a temporarily disconnected volume.
+    let delivered = if result.is_err() && job.unstarted(&dir).unwrap_or(false) {
+        let _ = Delivery::remove_receipt(&dir);
         false
     } else {
         job.save(&dir).is_ok()
             && matches!(
                 tokio::time::timeout(
                     Duration::from_secs(if cancelled || result.is_err() { 4 } else { 900 }),
-                    job.flush(&client, &dir, true)
+                    job.flush(&client, &dir, Transfers::Live)
                 )
                 .await,
                 Ok(Ok(_))
@@ -440,8 +723,10 @@ pub(super) async fn execute(
                     if artifact.run_id.as_deref() == Some(&run_id)
                         && artifact.workspace_id == job.owner.workspace =>
                 {
-                    ctx.out
-                        .note(format!("Workspace model ready · grad chat {}", artifact.id));
+                    ctx.out.note(format!(
+                        "Model saved to workspace · grad chat {}",
+                        artifact.id
+                    ));
                     data["sharing"]["model_status"] = json!("ready");
                     data["sharing"]["model_version"] = json!(artifact.id);
                     data["sharing"]["model_sha256"] = json!(artifact.sha256);
@@ -486,7 +771,8 @@ async fn model_snapshot(path: PathBuf, digest: String) -> CliResult<tempfile::Te
 pub(crate) async fn retry(ctx: &Ctx, client: &Client) {
     if owner(client).is_some()
         && !matches!(
-            tokio::time::timeout(Duration::from_secs(4), sync(ctx, client, false)).await,
+            tokio::time::timeout(Duration::from_secs(4), sync(ctx, client, Replay::Automatic))
+                .await,
             Ok(Ok(_))
         )
     {
@@ -495,75 +781,168 @@ pub(crate) async fn retry(ctx: &Ctx, client: &Client) {
     }
 }
 
-pub(crate) async fn sync(ctx: &Ctx, client: &Client, transfers: bool) -> CliResult<Vec<Value>> {
+#[derive(Clone, Copy)]
+pub(crate) enum Replay<'a> {
+    Automatic,
+    All,
+    Run {
+        id: &'a str,
+        digest: Option<&'a str>,
+        discard: bool,
+    },
+}
+
+impl Replay<'_> {
+    fn has_trusted_digest(self) -> bool {
+        matches!(
+            self,
+            Self::Run {
+                digest: Some(_),
+                ..
+            }
+        )
+    }
+}
+
+pub(crate) async fn sync(ctx: &Ctx, client: &Client, replay: Replay<'_>) -> CliResult<Vec<Value>> {
     let account = owner(client)
         .ok_or_else(|| CliError::usage("Sign in with grad login to sync local runs."))?;
     let root = outbox()?;
+    if let Replay::Run { id, digest, .. } = replay {
+        let id = id.to_ascii_lowercase();
+        if !id
+            .strip_prefix("run_")
+            .is_some_and(|s| s.len() == 24 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            return Err(CliError::usage(
+                "Use the full local run ID shown by grad runs sync.",
+            ));
+        }
+        if digest.is_some_and(|sha| sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            return Err(CliError::usage(
+                "Expected a 64-digit hexadecimal dataset SHA-256.",
+            ));
+        }
+        let dir = root.join(&id);
+        if dir.try_exists()? && dir.symlink_metadata()?.is_dir() {
+            if let Some(run) = recovery::resume(ctx, client, &account, &dir, replay).await? {
+                return Ok(vec![run]);
+            }
+        }
+        return Err(CliError::usage(format!(
+            "No delivery ready for {id}. Check the original account and run directory, or retry after training or another sync finishes."
+        )));
+    }
     if !root.try_exists()? {
         return Ok(Vec::new());
     }
-    let entries = fs::read_dir(root)?;
     let mut delivered = Vec::new();
     let mut first_error = None;
-    for entry in entries.flatten() {
-        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
-            continue;
-        }
-        let dir = entry.path();
-        let Ok(lock) = File::options().write(true).open(dir.join("delivery.lock")) else {
-            continue;
-        };
-        if lock.try_lock().is_err() {
-            continue;
-        }
-        let Ok(state) = fs::read(dir.join("state.json")) else {
-            continue;
-        };
-        let Ok(mut job) = serde_json::from_slice::<Delivery>(&state) else {
-            continue;
-        };
-        if !job.owner.matches(&account) || (!transfers && dir.join("rejected").exists()) {
-            continue;
-        }
-        if job.report.status == Status::Running {
-            // A killed CLI leaves its journal behind. The trainer may
-            // still be unwinding. Wait for its own lock before recovery.
-            if let Ok(f) = File::open(job.directory.join(".run.lock")) {
-                if f.try_lock_shared().is_err() {
-                    continue;
-                }
-            }
-            if job.report.dataset_sha256.is_empty()
-                && !job.directory.join("records.sha256").try_exists()?
-            {
-                // Preserve the receipt in case the run directory is temporarily unmounted.
-                fs::rename(dir.join("state.json"), dir.join("unstarted.json"))?;
+    for entry in fs::read_dir(root)? {
+        let dir = match entry.and_then(|e| Ok((e.path(), e.file_type()?))) {
+            Ok((path, kind)) if kind.is_dir() => path,
+            Ok(_) => continue,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                first_error.get_or_insert(e.into());
                 continue;
             }
-            job.report.status = if job.directory.join("artifact.grad.tar.gz").is_file() {
-                if job.owner.models && dir.join("bundle.sha256").try_exists()? {
-                    job.bundle_sha = Some(fs::read_to_string(dir.join("bundle.sha256"))?);
-                }
-                Status::Completed
-            } else {
-                Status::Failed
-            };
-            if job.save(&dir).is_err() {
-                continue;
-            }
-        }
-        let result = job.flush(client, &dir, transfers).await;
-        checkpoints::warn_expired(ctx, &dir);
-        match result {
-            Ok(_) => {
-                delivered.push(json!({"run_id":job.report.run_id,"model_import_id":job.validation}))
-            }
+        };
+        match recovery::resume(ctx, client, &account, &dir, replay).await {
+            Ok(Some(run)) => delivered.push(run),
+            Ok(None) => {}
             Err(err) => {
+                // A broken or unavailable run must not block other deliveries.
                 first_error.get_or_insert(err);
             }
         }
     }
     first_error.map_or(Ok(delivered), Err)
+}
+
+#[test]
+fn reloading_a_receipt_preserves_the_original_report() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut job: Delivery = serde_json::from_value(json!({
+        "owner":{"server":"local","workspace":"test","identity":"owner"},
+        "directory":dir.path(),"position":0,"report":{}
+    }))
+    .unwrap();
+    job.report.config.lr = 1.1302960285125326e-7;
+    job.report.config.warmup = 1.0 / 11.0;
+    job.save(dir.path()).unwrap();
+    let saved = fs::read(dir.path().join("state.json")).unwrap();
+    let restored: Delivery = serde_json::from_slice(&saved).unwrap();
+    assert_eq!(restored.report, job.report);
+}
+
+#[test]
+fn missing_volume_never_proves_the_end_of_a_metrics_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("metrics.jsonl");
+    fs::write(&path, "").unwrap();
+    for status in [Status::Failed, Status::Cancelled] {
+        assert!(read_metrics(&path, 42, &status, MetricMode::Normal).is_err());
+    }
+    dir.close().unwrap();
+    for status in [
+        Status::Failed,
+        Status::Cancelled,
+        Status::Running,
+        Status::Completed,
+    ] {
+        for start in [0, 42] {
+            assert!(read_metrics(&path, start, &status, MetricMode::Normal).is_err());
+        }
+    }
+}
+
+#[test]
+fn completed_runs_wait_for_the_original_metrics_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("metrics.jsonl");
+    for status in [Status::Running, Status::Failed, Status::Cancelled] {
+        assert_eq!(
+            read_metrics(&path, 0, &status, MetricMode::Normal).unwrap(),
+            (vec![], 0)
+        );
+    }
+    assert!(read_metrics(&path, 0, &Status::Completed, MetricMode::Normal).is_err());
+    // An existing log can legitimately be empty after resuming at the final step.
+    fs::write(&path, "").unwrap();
+    assert_eq!(
+        read_metrics(&path, 0, &Status::Completed, MetricMode::Normal).unwrap(),
+        (vec![], 0)
+    );
+    assert!(read_metrics(&path, 100, &Status::Completed, MetricMode::Normal).is_err());
+    fs::write(&path, r#"{"step":1"#).unwrap();
+    assert!(read_metrics(&path, 0, &Status::Completed, MetricMode::Normal).is_err());
+}
+
+#[test]
+fn interior_damage_requires_explicit_recovery_even_across_batch_boundaries() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("metrics.jsonl");
+    let row = b"{\"step\":1,\"tokens\":90,\"loss\":0.2}\n";
+    let prefix = row.repeat(METRIC_BATCH_SIZE);
+    for gap in [b"\xff\n".as_slice(), b"broken\n", b"{}\n"] {
+        fs::write(&path, [prefix.as_slice(), gap, row].concat()).unwrap();
+        let (_, start) = read_metrics(&path, 0, &Status::Failed, MetricMode::Normal).unwrap();
+        assert_eq!(start, prefix.len() as u64);
+        for status in [Status::Failed, Status::Cancelled] {
+            assert!(read_metrics(&path, start, &status, MetricMode::Normal).is_err());
+            let (batch, end) = read_metrics(
+                &path,
+                start,
+                &status,
+                MetricMode::Salvage(path.metadata().unwrap().len()),
+            )
+            .unwrap();
+            assert_eq!(batch.len(), 1);
+            assert_eq!(end, path.metadata().unwrap().len());
+        }
+    }
 }
 
 #[test]
@@ -576,15 +955,15 @@ fn batches_resume_on_complete_lines_and_drop_unrelated_fields() {
         writeln!(f,"{}",json!({"step":step,"loss":0.2,"tokens":90,"eval_metrics":{"eval_loss":0.1,"example":"private"},"prompt":"private"})).unwrap();
     }
     write!(f, "{{\"step\":130").unwrap();
-    let (a, next) = read_metrics(&path, 0).unwrap();
+    let (a, next) = read_metrics(&path, 0, &Status::Running, MetricMode::Normal).unwrap();
     assert_eq!(a.len(), 128);
     assert_eq!(a[0].eval_loss, Some(0.1));
     assert!(!json!(a).to_string().contains("private"));
-    let (b, end) = read_metrics(&path, next).unwrap();
+    let (b, end) = read_metrics(&path, next, &Status::Running, MetricMode::Normal).unwrap();
     assert_eq!(b.len(), 1);
     assert_eq!(b[0].step, 129);
     writeln!(f, ",\"tokens\":100,\"loss\":0.1}}").unwrap();
-    let (last, _) = read_metrics(&path, end).unwrap();
+    let (last, _) = read_metrics(&path, end, &Status::Completed, MetricMode::Normal).unwrap();
     assert_eq!(last[0].step, 130);
 }
 

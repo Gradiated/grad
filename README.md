@@ -325,7 +325,7 @@ A fresh install runs locally. The first local call downloads a pinned llama.cpp 
 
 `cached_locally` indicates that the pinned files are present at the expected sizes. Pull and inference verify changed files before use. Concurrent pulls and inference for the same model wait for the active operation. Set `GRAD_MODEL_LOCK_TIMEOUT_SECONDS` to bound the wait, or use `0` to fail immediately if busy.
 
-`grad target` shows where inference runs. Signing in with `grad login` selects Cloud only when the login grants inference access and no target is saved. Training-only logins leave the target unchanged. A saved local target survives login and logout. A Cloud API key also selects Cloud when no target is saved. Cloud requests send the prompt to Gradiated and can incur charges. Use `grad target local` or `grad target cloud` to switch persistently, or pass `--local` or `--cloud` to override once. These settings apply to inference. Unflagged `grad models list` and `grad models get` query the training server. Use `--local` or `--cloud` for the inference catalog, or `grad capabilities` for the active inference target.
+`grad target` shows where inference runs. With no saved preference, Grad uses Cloud when your login grants inference access. Signing in does not save a target. Training-only logins leave the target unchanged. A saved local target survives login and logout. A Cloud API key also selects Cloud when no target is saved. Cloud requests send the prompt to Gradiated and can incur charges. Use `grad target local` or `grad target cloud` to switch persistently, or pass `--local` or `--cloud` to override once. These settings apply to inference. Unflagged `grad models list` and `grad models get` query the training server. Use `--local` or `--cloud` for the inference catalog, or `grad capabilities` for the active inference target.
 
 ### Train on a private machine
 
@@ -336,6 +336,12 @@ grad login --device
 grad worker start --name lab-gpu --detach
 ```
 
+Grad keeps the worker’s Python environment in its data directory. To use a larger disk, set `UV_CACHE_DIR=/mnt/fast/uv` and `GRAD_WORKER_ENV_DIR=/mnt/fast/grad-workers` before starting the worker. Separate directories on the same filesystem let uv link packages while keeping the worker usable after `uv cache clean`.
+
+Set `HF_HUB_CACHE` to choose where the worker caches model weights. Workers respect `HF_HOME`, `HF_ENDPOINT` and the host’s proxy and CA settings. The CLI leaves `HF_TOKEN` out of the worker environment. Hugging Face can still use a saved login under `HF_HOME` on `https://huggingface.co`. Set `HF_HUB_DISABLE_IMPLICIT_TOKEN=1` to disable that behavior. Workers default to anonymous access on custom mirrors. Only set `HF_HUB_DISABLE_IMPLICIT_TOKEN=0` for a trusted HTTPS mirror that needs your saved login.
+
+Upgrades can leave older Python environments on disk because running workers may still use them. To reclaim space, drain all workers sharing the directory and wait for them to exit. You can then remove Grad’s generated environment directories under `GRAD_WORKER_ENV_DIR` (by default `~/.local/share/gradiated/local/runtime/workers`, or under `$XDG_DATA_HOME/gradiated/local/runtime/workers`). The next start recreates missing environments and may need network access.
+
 From another machine signed into the same account and workspace, submit text LoRA training. The name binds to a specific registration. If the machine goes offline the run waits for it. Grad never moves it to paid compute. Your hosting provider may charge for the machine.
 
 ```sh
@@ -343,6 +349,8 @@ grad compute list
 grad train --compute lab-gpu --name support --recipe sft --model qwen/qwen3.5-0.8b --dataset ./support.jsonl --wait
 grad worker list
 ```
+
+While a worker is training, `grad compute list` and `grad worker list` show its active run and the command to watch it. Otherwise they show the last poll.
 
 Choosing a registered machine authorizes saving the input file to the workspace. Check the destination and file size with `--plan`. A worker needs outbound HTTPS access to the API, signed storage URLs, and the sources of any uncached dependencies and base weights. No inbound port or connection between the two machines is required. Loopback HTTP is supported for development. The worker polls with a separate revocable training credential. Run it under a dedicated OS account on a machine you trust with the training data.
 
@@ -364,7 +372,17 @@ To add a completed standalone text SFT adapter to a workspace, run `grad runs im
 
 After signing in, `grad models list` includes saved workspace versions alongside the base catalog. A cached version is available on this machine. Use `grad models get NAME@VERSION` to inspect it or `grad models list --local` for this machine's library.
 
-Use `grad runs watch RUN_ID` on a second machine signed into the same workspace. The owner can request cancellation with `grad runs cancel RUN_ID`. If disconnected, training continues locally and cancellation stays pending. Grad retries progress on reconnect during training or when you run `grad runs list` on the training machine. Run `grad runs sync` on the training machine to wait for pending transfers. Keep the original `.grad/runs` folder until delivery completes. The workspace validates the uploaded model before assigning its version. Check `grad runs get RUN_ID` for the resulting `artifact_id`. Signing into a different workspace never redirects a pending report.
+Use `grad runs watch RUN_ID` on a second machine signed into the same workspace. The owner can request cancellation with `grad runs cancel RUN_ID`. If disconnected, training continues locally and cancellation stays pending. Grad retries progress on reconnect during training or when you run `grad runs list` on the training machine. Run `grad runs sync` on the training machine to wait for pending transfers. Keep the original `.grad/runs` folder until delivery completes. If the drive disconnects, reconnect it at the same path and run `grad runs sync` again. The workspace validates the uploaded model before assigning its version. Check `grad runs get RUN_ID` for the resulting `artifact_id`. Signing into a different workspace never redirects a pending report.
+
+To retry just one pending run, use `grad runs sync RUN_ID`. If an interrupted run has no checkpoint or saved dataset fingerprint, use `grad runs sync RUN_ID --dataset-sha256 SHA256`. Supply the original 64-character fingerprint from an independent backup of `records.sha256`. The hash of the raw input file can differ. Grad compares the fingerprint with the restored run before uploading. If you cannot verify it, leave the run pending.
+
+If the last row of `metrics.jsonl` is incomplete, restore the original log and retry sync. Older runs may lack the original log length. In that case Grad asks you to verify the log because an interrupted restore can look like a crash during training. If the machine lost power while the run still showed as running, restore the run directory before syncing so Grad can verify the outcome.
+
+For a completed, failed or cancelled run with permanently damaged metrics, use `grad runs sync RUN_ID --discard-unsynced-metrics`. Keep the original run directory and model bundle in place for a completed run or pending historical import. You can combine this with `--dataset-sha256 SHA256` when you have the run directory and an independent fingerprint. Grad preserves workspace metrics, recovers readable rows and retries pending model and checkpoint uploads.
+
+If Grad reports `Workspace metric history is incomplete`, it cannot identify which rows were already synced. At this point Grad has yet to save a recovery selection. Restore the complete original `metrics.jsonl` and run plain `grad runs sync` to keep those rows. Only for this error, if the log is permanently damaged, move it to a private backup and repeat the discard command. **This skips every remaining local metric, including readable rows.**
+
+Before sending recovered metrics, Grad saves a private copy of the selected numeric rows. If interrupted, run `grad runs sync` to finish that selection. Moving or editing `metrics.jsonl` has no effect on a saved selection. If Grad can no longer verify that selection against workspace history, keep the recovery receipt and finish on the machine that synced the run if possible. If a checkpoint upload fails, repair the archive and run `grad runs sync` to retry the upload.
 
 Cloud training requires a positive `--max-cost-usd` or `max_cost_usd` in the run file. Update unattended scripts before upgrading. Preview a run with `--plan`. For a text SFT file the preview validates the rows on device and shows transfer bytes, a fingerprint and a catalog estimate. The server enforces the spending limit. An explicit `--compute cloud` authorizes saving the input as a workspace dataset. An implicit remote file submission asks first. To keep the examples here, use `--compute local`.
 
@@ -410,7 +428,7 @@ grad infer qwen/qwen3.5-0.8b "What is two plus two?" --local --engine mlx --offl
 grad serve qwen/qwen3.5-0.8b --engine mlx --detach
 ```
 
-From a source checkout with Xcode 26 and the Metal toolchain, build the CLI with `cargo build --locked --bin grad`, run `bash cli/mlx/build.sh`, then copy `target/grad-mlx/{grad-mlx,mlx.metallib}` beside `target/debug/grad`. Run `python3 tests/native/inference.py --mlx` for the isolated end-to-end test. Manually triggering CI also exercises MLX on the macOS runner.
+From a source checkout with Xcode 26 and the Metal toolchain, build the CLI with `cargo build --locked -p grad-cli --bin grad`, run `bash cli/mlx/build.sh`, then copy `target/grad-mlx/{grad-mlx,mlx.metallib}` beside `target/debug/grad`. Run `python3 tests/native/inference.py --mlx` for the isolated end-to-end test. Manually triggering CI also exercises MLX on the macOS runner.
 
 For text SFT, add `--engine mlx` to `grad train --local` on Apple Silicon with macOS 15 or newer. This uses the managed Python training environment with MLX, a Qwen3.5 base (0.8B, 2B, 4B or 9B) and PEFT LoRA export. The base keeps its original precision by default. Add `--mlx-bits 4` or `--mlx-bits 8` to quantize the frozen weights during loading. This still requires the source model. Resume with the same engine and precision. The default trainer remains PyTorch. Use it for media, other recipes, merged exports or continuing from an existing adapter.
 
@@ -494,7 +512,7 @@ grad train --local --dataset demo.jsonl --recipe sft --name demo --model test/ti
 grad train --local --dataset demo.jsonl --recipe sft --name demo --model test/tiny-qwen3 --export peft_dir
 ```
 
-Signed-in local text SFT also saves recovery checkpoints when your account has artifact upload access. If you signed in before checkpoint backup was added, run `grad login` once to refresh permissions. While offline, Grad keeps up to three pending recovery steps per run. Leave space for those snapshots and the next save. Use `grad runs sync` to finish transfers. If a previously uploaded step has expired, Grad skips that step and prints the directory containing the retained local recovery files. On another machine signed into the same account, run `grad runs checkpoints RUN_ID`, then `grad checkpoints restore CHECKPOINT_ID --output ./resume`. Repeat the original local training command with `--resume ./resume`, the same input records, settings and engine. This starts a new run. Only the original account can restore the optimizer state. Other members can use the validated final model.
+Signed-in local text SFT also saves recovery checkpoints when your account has artifact upload access. If you signed in before checkpoint backup was added, run `grad login` once to refresh permissions. While offline, Grad keeps up to three pending recovery steps per run. Once the run ends, Grad keeps the newest verified workspace checkpoint. If you repair a newer backup, the previous checkpoint returns to its original expiry unless you changed its retention. Leave space for those snapshots and the next save. Use `grad runs sync` to finish transfers. If a previously uploaded step has expired, Grad skips that step and prints the directory containing the retained local recovery files. On another machine signed into the same account, run `grad runs checkpoints RUN_ID`, then `grad checkpoints restore CHECKPOINT_ID --output ./resume`. Repeat the original local training command with `--resume ./resume`, the same input records, settings and engine. This starts a new run. Only the original account can restore the optimizer state. Other members can use the validated final model.
 
 Pass a JSONL file of Grad records or `hf://owner/dataset@revision` for the default configuration's train split. Records must fit in memory. Server-side labeling, checkpoint eval jobs and Cloud budgets require a queued run. The plan reports Cloud estimates for comparison. Direct training incurs no Grad charges.
 
@@ -533,7 +551,16 @@ Existing PostgreSQL workspaces stay in their original directory. See the [upgrad
 
 Save a run with `grad runs get NAME --yaml > replay.yaml`. New exports pin the dataset ID and version so `grad train -f replay.yaml` uses the original rows after an append. Use `--dataset NAME` to explicitly choose the latest version. Older files without a snapshot still resolve by name. A dataset referenced by any run, including a failed or completed run, is protected from deletion. Local workspaces currently retain that history indefinitely. Export a copy with `grad datasets download NAME --output backup.jsonl` before moving to another workspace.
 
-For a source build, build the dashboard with `pnpm -C server/ui install --frozen-lockfile` and `pnpm -C server/ui exec vite build`, then run `cargo build --bin grad --bin grad-server`. A CLI-only installation needs a matching `grad-server` beside it or `GRAD_SERVER_BIN` set to its path for the workspace API.
+To build from source, build the dashboard first. Compile the CLI and server separately so each uses the same JSON parsing settings as its release binary.
+
+```bash
+pnpm -C server/ui install --frozen-lockfile
+pnpm -C server/ui exec vite build
+cargo build --locked -p grad-cli --bin grad
+cargo build --locked -p grad-server --bin grad-server
+```
+
+A CLI-only installation needs a matching `grad-server` beside it or `GRAD_SERVER_BIN` set to its path for the workspace API.
 
 ## Self-hosting
 

@@ -1364,7 +1364,7 @@ pub fn extract_command_meta(cmd: &Command, global: &Global) -> CommandMeta {
                 command_group: "train",
                 ..Default::default()
             },
-            RunsCmd::Sync => CommandMeta {
+            RunsCmd::Sync { .. } => CommandMeta {
                 command: "runs sync",
                 command_group: "train",
                 ..Default::default()

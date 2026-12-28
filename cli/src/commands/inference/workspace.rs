@@ -189,7 +189,10 @@ async fn private_address(api: Deployments<'_>, artifact: &Artifact) -> CliResult
         )),
         Some("pending") => Err(CliError::general(
             "model_pending",
-            "Cloud is still checking this version. Retry shortly or use --local.",
+            format!(
+                "{} is saved. Cloud validation is still pending. Retry shortly or use --local.",
+                artifact.id
+            ),
         )),
         _ => Err(CliError::general(
             "model_unavailable",

@@ -1940,6 +1940,8 @@ export interface RegisteredWorker {
   workspaceId: string;
   createdAt: string;
   lastSeenAt?: string | null | undefined;
+  /** The training run with an unexpired lease on this registration, when listed. */
+  activeRunId?: string | null | undefined;
 }
 
 export interface RenderDatasetRequest {

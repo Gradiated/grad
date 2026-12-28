@@ -80,7 +80,8 @@ pub(crate) async fn historical(
             serde_json::from_slice(&fs::read(dir.join("state.json"))?).map_err(io::Error::other)?;
         if !saved.owner.matches(&account)
             || saved.bundle_sha.as_ref() != Some(&sha)
-            || (saved.report.offset != 0 && saved.report.project != project)
+            || ((saved.report.offset != 0 || saved.recovery.is_some())
+                && saved.report.project != project)
             || saved.report.dataset_sha256 != digest
         {
             return Err(CliError::usage(
@@ -152,6 +153,9 @@ pub(crate) async fn historical(
             directory,
             report,
             position: 0,
+            final_step: None,
+            final_bytes: None,
+            recovery: None,
             bundle_sha: Some(sha),
             validation: None,
             backed_up_step: None,
@@ -160,7 +164,7 @@ pub(crate) async fn historical(
     if !pending {
         job.save(&dir)?;
     }
-    job.flush(client, &dir, true).await?;
+    job.flush(client, &dir, Transfers::Recovered).await?;
     result["submitted"] = json!(true);
     result["model_import_id"] = json!(job.validation);
     ctx.out.line(format!("Submitted · grad runs get {run_id}"));

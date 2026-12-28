@@ -810,7 +810,15 @@ pub async fn train(ctx: &Ctx, a: TrainArgs) -> CliResult {
         ));
     }
     let worker = match worker {
-        Some(name) => Some(super::worker::lookup(&c, &name).await?),
+        Some(name) => {
+            let machine = super::worker::lookup(&c, &name).await?;
+            if machine.last_seen_at.is_none() {
+                ctx.out.warn(format!(
+                    "{name} has not polled for work yet. The run will queue until the worker is ready. Check `grad worker list` for updates."
+                ));
+            }
+            Some(machine)
+        }
         None => None,
     };
     if cloud
@@ -1125,6 +1133,43 @@ impl Live {
     }
 }
 
+// Only workspace queue runs support the resume endpoint.
+fn resume_guidance(run: &Run) -> Option<String> {
+    match run.compute.as_deref()? {
+        "cloud" => None,
+        "local" => Some("On the training machine, repeat the original command and add --resume RUN_DIR. Keep --compute local or --local if already present, otherwise add --local.".into()),
+        name => Some(format!(
+            "Private runs cannot be resumed manually. Check `grad worker list` and start a new run with `grad train --compute {name}` and the original training options."
+        )),
+    }
+}
+
+fn failure_hint(run: &Run) -> String {
+    let id = &run.id;
+    let (detail, action) = match run.status {
+        RunStatus::StoppedBudget => (
+            format!("The run hit its cost cap ({} spent).", usd(run.cost_usd)),
+            format!("Raise it and continue: grad runs resume {id} --max-cost-usd <USD>"),
+        ),
+        RunStatus::StoppedBalance => (
+            format!(
+                "The workspace ran out of balance ({} spent).",
+                usd(run.cost_usd)
+            ),
+            format!("Top up, then continue: grad runs resume {id}"),
+        ),
+        RunStatus::Cancelled => {
+            return resume_guidance(run)
+                .unwrap_or_else(|| format!("Resume it with: grad runs resume {id}"))
+        }
+        _ => (
+            format!("Inspect it with `grad runs get {id}`."),
+            format!("Resume from the last checkpoint with `grad runs resume {id}`."),
+        ),
+    };
+    format!("{detail} {}", resume_guidance(run).unwrap_or(action))
+}
+
 /// Follow a run until it finishes: the full-screen view on a terminal, metric
 /// lines otherwise. Returns the terminal run and earliest observed held-out eval loss.
 async fn follow_run(
@@ -1170,23 +1215,7 @@ async fn follow_run(
         Ok(r) => Ok(r),
         Err(SdkError::RunFailed(r)) => {
             let mut err = CliError::from(SdkError::RunFailed(r.clone()));
-            err.hint = Some(match r.status {
-                RunStatus::StoppedBudget => format!(
-                    "The run hit its cost cap ({} spent). Raise it and continue: grad runs resume {} --max-cost-usd <USD>",
-                    usd(r.cost_usd),
-                    r.id
-                ),
-                RunStatus::StoppedBalance => format!(
-                    "The workspace ran out of balance ({} spent). Top up, then continue: grad runs resume {}",
-                    usd(r.cost_usd),
-                    r.id
-                ),
-                RunStatus::Cancelled => format!("Resume it with: grad runs resume {}", r.id),
-                _ => format!(
-                    "Inspect it with `grad runs get {}`; resume from the last checkpoint with `grad runs resume {}`",
-                    r.id, r.id
-                ),
-            });
+            err.hint = Some(failure_hint(&r));
             Err(err)
         }
         Err(e) => Err(e.into()),
@@ -2173,8 +2202,21 @@ pub async fn runs(ctx: &Ctx, action: RunsCmd) -> CliResult {
             project,
             yes,
         } => crate::direct::tracking::historical(ctx, &c, &directory, project, yes).await,
-        RunsCmd::Sync => {
-            let results = crate::direct::tracking::sync(ctx, &c, true).await?;
+        RunsCmd::Sync {
+            run_id,
+            dataset_sha256,
+            discard_unsynced_metrics,
+        } => {
+            use crate::direct::tracking::{sync, Replay};
+            let replay = match run_id.as_deref() {
+                Some(id) => Replay::Run {
+                    id,
+                    digest: dataset_sha256.as_deref(),
+                    discard: discard_unsynced_metrics,
+                },
+                None => Replay::All,
+            };
+            let results = sync(ctx, &c, replay).await?;
             let count = results.len();
             for run in &results {
                 if let Some(id) = run["model_import_id"].as_str() {
@@ -2538,9 +2580,18 @@ pub async fn runs(ctx: &Ctx, action: RunsCmd) -> CliResult {
         } => {
             let cap = positive(max_cost_usd, "--max-cost-usd")?;
             let r = resolve_run_to_change(&c, &run, latest, "resume", |r| {
+                // Resolve by status before checking the executor. Skipping a
+                // local or private match could resume an older paid run.
                 r.status.is_terminal() && r.status != RunStatus::Completed
             })
             .await?;
+            if let Some(hint) = resume_guidance(&r) {
+                return Err(CliError::usage(format!(
+                    "Run {} cannot be resumed with `grad runs resume`.",
+                    r.id
+                ))
+                .hint(hint));
+            }
             let r = c.runs().resume(&r.id, cap).await?;
             // The next claim starts a new attempt; `attempt` is still the last one.
             if !progress_jsonl {
@@ -2833,6 +2884,26 @@ mod tests {
             .collect(),
         );
         assert_eq!(eval_metrics_cell(&m), format!("eval_loss={}", num(0.5)));
+    }
+
+    #[test]
+    fn resume_guidance_matches_the_executor() {
+        let mut run = Run::default();
+        assert_eq!(resume_guidance(&run), None);
+        run.compute = Some("cloud".into());
+        assert_eq!(resume_guidance(&run), None);
+        run.compute = Some("local".into());
+        let hint = resume_guidance(&run).unwrap();
+        assert!(hint.contains("add --resume RUN_DIR"));
+        assert!(hint.contains("Keep --compute local or --local"));
+        run.compute = Some("lab".into());
+        assert!(resume_guidance(&run).unwrap().contains("--compute lab"));
+        run.status = RunStatus::StoppedBudget;
+        let hint = failure_hint(&run);
+        assert!(hint.contains("cost cap") && hint.contains("--compute lab"));
+        assert!(!hint.contains("grad runs resume"));
+        run.status = RunStatus::Failed;
+        assert!(failure_hint(&run).contains("grad runs get"));
     }
 
     #[test]
