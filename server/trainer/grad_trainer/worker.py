@@ -346,7 +346,11 @@ class ProtocolClient:
                     with exc:
                         body = _read_reply(exc.fp, deadline) if same_origin else b""
                 except (OSError, http.client.HTTPException) as error:
-                    raise ServerUnreachable(f"{shown}: response lost ({error!r})") from error
+                    if deadline is None:
+                        raise ServerUnreachable(f"{shown}: response lost ({error!r})") from error
+                    # A progress deadline can cut off the problem detail, but
+                    # the status alone still signals lease or credential loss.
+                    body = b""
                 # A token file rotated between the read and the request: one retry
                 # with the new token (a body stream cannot be re-sent).
                 if exc.code == 401 and retry_401 and self._rotating and not hasattr(data, "read"):

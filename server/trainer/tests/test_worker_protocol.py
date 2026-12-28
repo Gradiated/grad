@@ -478,6 +478,22 @@ class WorkerProtocolTests(unittest.TestCase):
         with self.assertRaises(worker_module.ServerUnreachable):
             client.post_json("/progress", {}, deadline=time.monotonic() + 0.55)
 
+    def test_progress_preserves_error_status_when_problem_body_times_out(self) -> None:
+        from urllib.error import HTTPError
+
+        worker = self.worker(self.server())
+        for status, expected in ((409, worker_module.LeaseLost), (401, WorkerAuthError), (403, WorkerAuthError)):
+            with self.subTest(status=status):
+                state = worker_module._JobState(job_id="run_1", attempt=1)
+                body = mock.Mock(closed=False)
+                body.read.side_effect = TimeoutError()
+                error = HTTPError(worker.client.base_url, status, "error", {}, body)
+                with mock.patch.object(worker.client._opener, "open", side_effect=error) as send:
+                    with self.assertRaises(expected):
+                        worker._post(state, "progress", {}, deadline=time.monotonic() + 1)
+                    send.assert_called_once()
+                self.assertEqual(state.lease_lost, status == 409)
+
     def test_slow_progress_can_still_cancel_training(self) -> None:
         srv = self.server(jobs=[train_job()], progress_reply=lambda _: {"should_stop": True})
         worker = self.worker(srv, StubRunner(checkpoint_at=None))
@@ -649,12 +665,13 @@ class WorkerProtocolTests(unittest.TestCase):
         from grad_trainer.loggers import KINDS
 
         logging = threading.Event()
+        cleanup_started = threading.Event()
         finished = threading.Event()
 
         class Tracker:
             def log(self, step, metrics):
                 logging.set()
-                time.sleep(0.6)
+                cleanup_started.wait(5)
 
             def finish(self, status):
                 finished.set()
@@ -664,7 +681,14 @@ class WorkerProtocolTests(unittest.TestCase):
             heartbeat_reply=lambda _: (409, {}) if logging.is_set() else (200, {}),
         )
         worker = self.worker(srv, max_jobs=1)
-        with mock.patch.dict(KINDS, test=lambda *_: Tracker()):
+        finish_trackers = worker._finish_trackers
+
+        def cleanup(state, trackers):
+            self.assertTrue(state.lease_lost)
+            cleanup_started.set()
+            finish_trackers(state, trackers)
+
+        with mock.patch.dict(KINDS, test=lambda *_: Tracker()), mock.patch.object(worker, "_finish_trackers", cleanup):
             self.assertEqual(worker._serve(), 0)
         self.assertTrue(finished.is_set(), "worker exited before its tracker finished")
         self.assertEqual(srv.bodies("progress"), [])
