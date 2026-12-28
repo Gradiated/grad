@@ -181,24 +181,30 @@ fn s3_error_document(message: &str) -> Option<roxmltree::Document<'_>> {
     roxmltree::Document::parse(body.trim()).ok()
 }
 
-fn s3_error_code(error: roxmltree::Node<'_, '_>) -> Option<String> {
-    if !error.has_tag_name("Error") {
-        return None;
-    }
-
-    let mut codes = error.children().filter(|n| n.has_tag_name("Code"));
-    let code = codes.next()?;
-    if codes.next().is_some() || code.children().any(|n| n.is_element()) {
-        return None;
-    }
-
+fn s3_code_is(code: roxmltree::Node<'_, '_>, expected: &str) -> bool {
     // XML comments and processing instructions can split the code's text.
-    Some(
-        code.children()
+    code.has_tag_name("Code")
+        && !code.children().any(|n| n.is_element())
+        && code
+            .children()
             .filter(|n| n.is_text())
             .filter_map(|n| n.text())
-            .collect(),
-    )
+            .flat_map(str::chars)
+            .eq(expected.chars())
+}
+
+/// Delete confirmation requires exactly one direct Code on the root Error.
+fn s3_missing_key(message: &str) -> bool {
+    let Some(xml) = s3_error_document(message) else {
+        return false;
+    };
+    let root = xml.root_element();
+    let mut codes = root.children().filter(|n| n.has_tag_name("Code"));
+    root.has_tag_name("Error")
+        && codes
+            .next()
+            .is_some_and(|code| s3_code_is(code, "NoSuchKey"))
+        && codes.next().is_none()
 }
 
 /// The store's error in an observed call.
@@ -209,7 +215,7 @@ fn failure(e: object_store::Error) -> Failure {
         let missing_bucket = match s3_error_document(&message) {
             Some(xml) => xml
                 .descendants()
-                .any(|node| s3_error_code(node).as_deref() == Some("NoSuchBucket")),
+                .any(|node| s3_code_is(node, "NoSuchBucket")),
             // Some stores append diagnostic text after the XML.
             None => message.contains("<Code>NoSuchBucket</Code>"),
         };
@@ -674,13 +680,8 @@ impl Objects {
         observe("delete", async {
             match self.open()?.delete(&path).await {
                 // Some compatible stores report a missing key instead of 204.
-                // Only a complete document with a top-level NoSuchKey confirms deletion.
                 Err(object_store::Error::NotFound { ref source, .. })
-                    if matches!(self, Self::S3(_))
-                        && s3_error_document(&source.to_string())
-                            .and_then(|xml| s3_error_code(xml.root_element()))
-                            .as_deref()
-                            == Some("NoSuchKey") =>
+                    if matches!(self, Self::S3(_)) && s3_missing_key(&source.to_string()) =>
                 {
                     Ok(())
                 }
@@ -1319,6 +1320,7 @@ mod tests {
             "<Envelope><Error><Code>NoSuchBucket</Code></Error></Envelope>",
             "<Error><Details><Error><Code>NoSuchBucket</Code></Error></Details></Error>",
             "<Error><Code>NotFound</Code><Details><Error><Code>NoSuchBucket</Code></Error></Details></Error>",
+            "<Error><Details><Code>NoSuchBucket</Code></Details></Error>",
             "<Error><Code><![CDATA[NoSuchBucket]]></Code></Error>",
             "<Error><Code>NoSuch<!-- comment -->Bucket</Code></Error>",
         ] {
@@ -1598,6 +1600,7 @@ mod tests {
             ("<html><!-- <Code>NoSuchKey</Code> --></html>", false),
             ("<Other><Code>NoSuchKey</Code></Other>", false),
             ("<Error><Details><Error><Code>NoSuchKey</Code></Error></Details></Error>", false),
+            ("<Error><Details><Code>NoSuchKey</Code></Details></Error>", false),
             ("<Error><Code invalid=>NoSuchKey</Code></Error>", false),
             ("<Error><Code>NoSuchKey</Code><Message invalid=>Gone</Message></Error>", false),
             ("<Error><Code>NoSuchKey<Other/></Code></Error>", false),
