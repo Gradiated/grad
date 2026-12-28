@@ -731,6 +731,10 @@ def exercise(home, args):
                     input="DELETE FROM grad_job_events WHERE job_id=:'run' AND type='metric';", text=True)
                 assert expired.returncode == 0
                 assert not cli("runs", "metrics", terminal_id, user="observer")["data"]
+                # The remaining point matches the shorter selection too.
+                # Only the terminal ACK can detect the missing first row.
+                cli("runs", "sync", terminal_id, expect_error="Workspace metrics conflict")
+                assert not cli("runs", "checkpoints", terminal_id, user="observer")["data"]
                 terminal["recovery"]["reconciling"] = list(map(metric, rows))
                 terminal["recovery"]["reconciling"][-1]["loss"] = 42.0
                 state.write_text(json.dumps(terminal))

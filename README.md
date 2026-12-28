@@ -551,7 +551,16 @@ Existing PostgreSQL workspaces stay in their original directory. See the [upgrad
 
 Save a run with `grad runs get NAME --yaml > replay.yaml`. New exports pin the dataset ID and version so `grad train -f replay.yaml` uses the original rows after an append. Use `--dataset NAME` to explicitly choose the latest version. Older files without a snapshot still resolve by name. A dataset referenced by any run, including a failed or completed run, is protected from deletion. Local workspaces currently retain that history indefinitely. Export a copy with `grad datasets download NAME --output backup.jsonl` before moving to another workspace.
 
-For a source build, build the dashboard with `pnpm -C server/ui install --frozen-lockfile` and `pnpm -C server/ui exec vite build`, then run `cargo build --bin grad --bin grad-server`. A CLI-only installation needs a matching `grad-server` beside it or `GRAD_SERVER_BIN` set to its path for the workspace API.
+To build from source, build the dashboard first. Compile the CLI and server separately so each uses the same JSON parsing settings as its release binary.
+
+```bash
+pnpm -C server/ui install --frozen-lockfile
+pnpm -C server/ui exec vite build
+cargo build --locked -p grad-cli --bin grad
+cargo build --locked -p grad-server --bin grad-server
+```
+
+A CLI-only installation needs a matching `grad-server` beside it or `GRAD_SERVER_BIN` set to its path for the workspace API.
 
 ## Self-hosting
 
