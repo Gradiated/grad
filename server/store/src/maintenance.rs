@@ -111,7 +111,7 @@ pub(crate) async fn protect_blob(tx: &Transaction<'_>, key: &str) -> Result<(), 
 }
 
 impl Store {
-    async fn clean_content(&self) -> Result<(), StoreError> {
+    async fn clean_content(&self, objects: &Objects) -> Result<(), StoreError> {
         let pending = self
             .db()
             .await?
@@ -123,14 +123,17 @@ impl Store {
         let legacy = self.blob_dir.clone().map(Objects::local);
         for row in pending {
             let key: &str = row.get(0);
-            let objects = if owned_key(key) {
-                self.objects()?
+            let result = if owned_key(key) {
+                self.collect_blob(objects, key, None).await
             } else if key
                 .split_once('/')
                 .is_some_and(|(ws, file)| digest(ws) && dataset_file(file))
             {
                 // Local dataset parts still live under blob_dir after switching to S3.
-                legacy.as_ref().ok_or(StoreError::Storage)?
+                match &legacy {
+                    Some(local) => self.collect_blob(local, key, None).await,
+                    None => Err(StoreError::Storage),
+                }
             } else {
                 self.db()
                     .await?
@@ -138,7 +141,7 @@ impl Store {
                     .await?;
                 continue;
             };
-            if let Err(error) = self.collect_blob(objects, key, None).await {
+            if let Err(error) = result {
                 self.db().await?.execute("UPDATE grad_content_cleanup SET queued_at=now()+interval '5 minutes' WHERE key=$1",&[&key]).await?;
                 eprintln!("Content cleanup will retry: {error}");
             }
@@ -148,7 +151,7 @@ impl Store {
 
     pub async fn sweep_objects(&self, sweep: &mut Sweep) -> Result<(), StoreError> {
         let objects = self.objects()?;
-        self.clean_content().await?;
+        self.clean_content(objects).await?;
         // A tombstone preserves trainer state history. Removing the bytes is
         // retryable independently of the metadata change.
         let expired = self
@@ -235,7 +238,12 @@ impl Store {
                     Err(e) => return Err(e),
                 }
             }
-            match objects.delete(key).await {
+            // Opening a local store creates its root. A missing root has no files to remove.
+            let deletion = match objects {
+                Objects::Local(root) if !root.try_exists()? => Ok(()),
+                _ => objects.delete(key).await,
+            };
+            match deletion {
                 Ok(()) | Err(StoreError::NotFound) => (),
                 Err(e) => return Err(e),
             }

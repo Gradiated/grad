@@ -5944,6 +5944,49 @@ async fn retention_removes_legacy_parts_from_the_original_blob_directory() {
 }
 
 #[tokio::test]
+async fn unavailable_legacy_storage_does_not_block_other_cleanup() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let mut s = db.store.clone();
+    s.migrate().await.unwrap();
+    let c = s.client().await.unwrap();
+    let legacy = format!("{}/{}.jsonl.gz", blobs::hash("a"), blobs::hash("old"));
+    let upload = format!("uploads/a/{}", blobs::hash("new"));
+    s.objects().unwrap().put(&upload, vec![1]).await.unwrap();
+    c.execute("INSERT INTO grad_content_cleanup(key,queued_at) VALUES ($1,now()-interval '1 minute'),($2,now())", &[&legacy,&upload]).await.unwrap();
+
+    s.blob_dir = None;
+    s.sweep_objects(&mut Sweep::default()).await.unwrap();
+    assert!(matches!(
+        s.objects().unwrap().head(&upload).await,
+        Err(StoreError::NotFound)
+    ));
+    let row = c
+        .query_one("SELECT key,queued_at>now() FROM grad_content_cleanup", &[])
+        .await
+        .unwrap();
+    assert_eq!(row.get::<_, String>(0), legacy);
+    assert!(row.get::<_, bool>(1));
+
+    let missing = db.blobs.path().join("missing");
+    s.blob_dir = Some(missing.clone());
+    c.execute("UPDATE grad_content_cleanup SET queued_at=now()", &[])
+        .await
+        .unwrap();
+    s.sweep_objects(&mut Sweep::default()).await.unwrap();
+    assert!(!missing.exists());
+    assert!(c
+        .query("SELECT FROM grad_content_cleanup", &[])
+        .await
+        .unwrap()
+        .is_empty());
+    drop(c);
+    drop(s);
+    db.cleanup().await;
+}
+
+#[tokio::test]
 async fn retention_only_shortens_checkpoint_lifetimes_for_completed_runs() {
     let Some(db) = Database::new().await else {
         return;
