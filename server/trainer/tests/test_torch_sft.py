@@ -306,17 +306,16 @@ class GradientCheckpointingTests(TorchCase):
 class MemoryTests(TorchCase):
     """r6 GPU run: chunked CE, varlen packing, micro-batch sizing and OOM classification."""
 
-    def test_local_logit_budget(self) -> None:
+    def test_logit_budget_scales_with_vocabulary(self) -> None:
         import torch
         from grad_trainer.backends import torch_common as tc
 
-        # No model allocation needed to check the device policies.
         head = torch.nn.Linear(8, 248320, device="meta")
-        h = torch.zeros(1, 8)
-        self.assertEqual(tc._ce_rows(head, h, None), 256)
-        self.assertEqual(tc._ce_rows(head, h, 512), 512)
-        self.assertEqual(tc._ce_rows(head, head.weight, None), tc.CE_CHUNK_POSITIONS)
-        self.assertEqual(tc._ce_rows(torch.nn.Identity(), h, None), tc.CE_CHUNK_POSITIONS)
+        small = torch.nn.Linear(8, 32000, device="meta")
+        self.assertEqual(tc._ce_rows(head, None), 256)
+        self.assertEqual(tc._ce_rows(head, 512), 512)
+        self.assertEqual(tc._ce_rows(small, None), tc.CE_CHUNK_POSITIONS)
+        self.assertEqual(tc._ce_rows(torch.nn.Identity(), None), tc.CE_CHUNK_POSITIONS)
 
     def test_frozen_projection_preserves_weighted_token_gradients(self) -> None:
         import torch

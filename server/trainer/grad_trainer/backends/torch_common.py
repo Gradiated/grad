@@ -113,12 +113,15 @@ def load_causal_lm(
         "quantization_config": quantization_config,
         "device_map": {"": device},
     }
+    # Use installed kernels (e.g. FLA). Transformers otherwise fetches extra
+    # Hub kernels on train(), even for an already cached, offline model.
     model = (cls or AutoModelForCausalLM).from_pretrained(
         str(resolved.path),
         dtype=pick_dtype(device),
         attn_implementation={"text_config": impl} if cls is not None else impl,
         use_safetensors=True if safetensors_only else None,
         trust_remote_code=False,
+        use_kernels=False,
         **placement,
     )
     model.config.use_cache = False
@@ -153,6 +156,7 @@ def load_text_prefix(resolved: ResolvedModel, device: torch.device, layers: int)
         dtype=pick_dtype(device),
         attn_implementation={"text_config": "sdpa"} if cls is not None else "sdpa",
         trust_remote_code=False,
+        use_kernels=False,
     )
     inner = model.model
     decoder = inner.language_model if cls is not None else inner
@@ -818,16 +822,16 @@ def collate_packed(
 
 CE_CHUNK_POSITIONS = 1024
 # Cross entropy keeps several vocabulary-sized fp32 buffers alive at once.
-_LOCAL_LOGIT_BYTES = 256 * 1024**2
+_LOGIT_BYTES = 256 * 1024**2
 
 
-def _ce_rows(head: Any, h: torch.Tensor, chunk: int | None) -> int:
+def _ce_rows(head: Any, chunk: int | None) -> int:
     if chunk is not None:
         return chunk
     vocab = getattr(head, "out_features", None)
-    if h.device.type not in ("cpu", "mps") or not vocab:
+    if not vocab:
         return CE_CHUNK_POSITIONS
-    rows = _LOCAL_LOGIT_BYTES // (4 * vocab)
+    rows = _LOGIT_BYTES // (4 * vocab)
     return min(CE_CHUNK_POSITIONS, max(1, rows // 16 * 16))
 
 
@@ -963,7 +967,7 @@ def chunked_cross_entropy(
     Bound vocabulary buffers by chunk. Local frozen linear projections save only the
     per-row hidden gradient. Other training heads checkpoint and recompute logits.
     """
-    chunk = _ce_rows(lm_head, h, chunk)
+    chunk = _ce_rows(lm_head, chunk)
     frozen = torch.is_grad_enabled() and h.requires_grad and _frozen_linear(lm_head, h)
     losses: list[torch.Tensor] = []
     correct: list[torch.Tensor] = []
@@ -994,7 +998,7 @@ def chunked_cross_entropy_with_entropy(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Like :func:`chunked_cross_entropy`, also returning exact per-token Shannon entropy
     ``-sum(p * log p)`` over the chunked logits without holding full-sequence logits in memory."""
-    chunk = _ce_rows(lm_head, h, chunk)
+    chunk = _ce_rows(lm_head, chunk)
     losses: list[torch.Tensor] = []
     correct: list[torch.Tensor] = []
     entropies: list[torch.Tensor] = []
@@ -1062,6 +1066,7 @@ def packed_token_logprobs(
             input_ids=batch.input_ids,
             attention_mask=batch.attention_mask,
             position_ids=None if batch.mm_inputs else batch.position_ids,
+            use_cache=False,  # Nested text decoders can default to caching even when the parent doesn't.
             **varlen,
             **batch.mm_inputs,
         ).last_hidden_state

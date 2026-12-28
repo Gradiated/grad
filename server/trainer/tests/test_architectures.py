@@ -79,6 +79,27 @@ def resolved(name: str):
 
 
 class PackingTests(TorchCase):
+    def test_local_training_skips_hub_kernels_and_decoder_cache(self) -> None:
+        import torch
+        import transformers
+
+        from grad_trainer.backends import torch_common as tc
+
+        model = resolved("qwen3_5")
+        cpu = torch.device("cpu")
+        cls = transformers.Qwen3_5ForConditionalGeneration
+        with mock.patch.object(cls, "from_pretrained", wraps=cls.from_pretrained) as load:
+            lm = tc.load_causal_lm(model, cpu).train()
+            tc.load_text_prefix(model, cpu, layers=1)
+        self.assertEqual([call.kwargs.get("use_kernels") for call in load.call_args_list], [False, False])
+
+        lm.config.get_text_config().use_cache = True
+        batch = tc.collate_packed([[0]], [([1, 2, 3], [False, True, True])], 0, cpu)
+        caches = []
+        with lm.model.register_forward_hook(lambda _, args, out: caches.append(out.cache)):
+            tc.packed_token_losses(lm, batch)
+        self.assertEqual(caches, [None])
+
     def test_inkling_context_limit(self):
         from grad_trainer.backends.torch_common import text_max_len
 
