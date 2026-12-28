@@ -140,14 +140,17 @@ pub(in crate::native) async fn place(
     let list = String::from_utf8_lossy(&output.stdout);
     let diagnostics = String::from_utf8_lossy(&output.stderr);
     let mut cards = visible_cards(&list);
-    let mut count = minimum_cards(&cards, required)?;
+    if cards.is_empty() {
+        return None;
+    }
+    let mut count = minimum_cards(&cards, required).unwrap_or(cards.len());
     let mask = probe
         .as_std()
         .get_envs()
         .find(|(k, _)| *k == "CUDA_VISIBLE_DEVICES")
         .and_then(|(_, v)| v?.to_str());
     let state = memory::recurrent_state(id).unwrap_or_default();
-    let flags = ["--fit", "off", "--n-gpu-layers", "all"];
+    let full_offload = ["--fit", "off", "--n-gpu-layers", "all"];
     // The GGUF estimate is a starting point. A large KV cache may require
     // more cards. Keep the caller's full mask until a fit is confirmed.
     let mut slots = if count == 1
@@ -173,36 +176,43 @@ pub(in crate::native) async fn place(
         } else {
             (devices.as_str(), group)
         };
-        let mut fit = probe_command(cmd, &spec.binary.with_file_name("llama-fit-params"));
-        if let Some(card) = remap {
-            fit.env("CUDA_VISIBLE_DEVICES", card);
-        }
-        fit.args(flags)
-            .args(["--device", selected, "--fit-print", "on", "-m"])
+        // Probe both extremes with the same model, slot count and context.
+        // Neither report includes the adapter or host-side snapshots.
+        let project = async |device: &str, cards: &[(&str, u64)]| {
+            let mut fit = probe_command(cmd, &spec.binary.with_file_name("llama-fit-params"));
+            if let Some(card) = remap {
+                fit.env("CUDA_VISIBLE_DEVICES", card);
+            }
+            let cpu_only = ["--fit", "off", "--n-gpu-layers", "0"];
+            fit.args(if cards.is_empty() {
+                cpu_only
+            } else {
+                full_offload
+            })
+            .args(["--device", device, "--fit-print", "on", "-m"])
             .arg(&spec.path)
             .arg("--ctx-size")
             .arg((spec.context * slots).to_string())
             .arg("--parallel")
             .arg(slots.to_string());
-        // The fit report excludes the adapter and host-side snapshots.
-        let report = probe_output(&mut fit).await.and_then(|out| {
-            fit_report(
+            let out = probe_output(&mut fit).await?;
+            let mut report = fit_report(
                 std::str::from_utf8(&out.stdout).ok()?,
-                expected,
+                cards,
                 adapter,
                 &diagnostics,
-            )
-        });
-        let host = match report {
+            )?;
+            report.host.bytes = report
+                .host
+                .bytes
+                .saturating_add(state * memory::CHECKPOINTS * u64::from(slots));
+            Some(report)
+        };
+        let host = match project(selected, expected).await {
             Some(Fit {
                 fits_devices: true,
-                mut host,
-            }) => {
-                host.bytes = host
-                    .bytes
-                    .saturating_add(state * memory::CHECKPOINTS * u64::from(slots));
-                Some(host)
-            }
+                host,
+            }) => Some(host),
             // Only a valid report showing a VRAM shortfall warrants more cards.
             Some(_) if slots == 1 && count < cards.len() => {
                 count += 1;
@@ -239,18 +249,24 @@ pub(in crate::native) async fn place(
                 continue;
             }
         }
+        // A model-specific KV cache can dwarf the generic GGUF estimate.
+        // Only allow the runtime to spill layers if even CPU-only fits.
+        let fallback = if rejected.is_none() && available > 0 && (fits_host || host.is_none()) {
+            project("none", &[]).await.map(|fit| fit.host)
+        } else {
+            None
+        };
         if let Some(card) = remap {
             cmd.env("CUDA_VISIBLE_DEVICES", card);
         }
         cmd.args(["--device", selected]);
-        // Allow partial offload only when the host can absorb a VRAM shortfall.
-        if rejected.is_some() || (host.is_some() && !memory::fits(required, available)) {
-            cmd.args(flags);
+        if !fallback.is_some_and(|cpu| memory::fits(cpu.bytes, available)) {
+            cmd.args(full_offload);
         }
         return Some(Placement {
             devices,
             slots,
-            host,
+            host: host.or(fallback),
         });
     }
 }
@@ -338,7 +354,7 @@ fn fit_report(report: &str, cards: &[(&str, u64)], adapter: u64, diagnostics: &s
         }
     }
     let (model, total) = read("Host")?;
-    if rows.next().is_some() {
+    if (cards.is_empty() && model == 0) || rows.next().is_some() {
         return None;
     }
     Some(Fit {
@@ -418,8 +434,8 @@ fn single_cuda<'a>(devices: &'a str, mask: Option<&'a str>) -> Option<&'a str> {
     }
 }
 
-// Prefer the most free card. Add cards only when needed. Leave partial
-// offload and unknown device formats to the runtime's own fitting logic.
+// Prefer the most free card. Add cards only when needed. Leave unknown
+// device formats to the runtime's own fitting logic.
 fn visible_cards(list: &str) -> Vec<(&str, u64)> {
     let mut cards: Vec<_> = list
         .lines()
@@ -531,6 +547,7 @@ Vulkan1: GPU (12000 MiB, 10000 MiB free)' "#,
         "llama-fit-params",
         r#"
         case "$*" in
+            *"--n-gpu-layers 0 --device none "*) echo "Host 4200 1000 200"; exit 0 ;;
             *"--device Vulkan0 "*) echo "Vulkan0 4000 1000 200" ;;
             *"--device Vulkan1 "*)
                 case "$RETRY" in
@@ -588,6 +605,8 @@ async fn fit_and_launch_share_the_device_and_fall_back_to_one_slot() {
         "llama-fit-params",
         r#"
         case "$*" in
+            *"--n-gpu-layers 0 --device none "*"--ctx-size 32768 --parallel 1")
+                echo "Host 4200 16000 200"; exit 0 ;;
             *"--device CUDA1 "*"--ctx-size 131072 --parallel 4") echo "CUDA1 4000 64000 200" ;;
             *"--device CUDA1 "*"--ctx-size 32768 --parallel 1") echo "CUDA1 4000 16000 200" ;;
             *) exit 1 ;;
@@ -610,13 +629,30 @@ async fn fit_and_launch_share_the_device_and_fall_back_to_one_slot() {
         cmd.as_std().get_args().collect::<Vec<_>>(),
         ["--device", "CUDA1"]
     );
-    let mut cmd = tokio::process::Command::new(&spec.binary);
-    cmd.env("CUDA_VISIBLE_DEVICES", "GPU-abc");
-    place(&mut cmd, &spec, 6 << 30, 3 << 30, 0).await.unwrap();
-    assert_eq!(
-        cmd.as_std().get_args().collect::<Vec<_>>(),
-        ["--device", "CUDA1", "--fit", "off", "--n-gpu-layers", "all"]
+    // 8 GiB admits the generic estimate but cannot absorb the real KV cache.
+    for available in [3 << 30, 8 << 30] {
+        let mut cmd = tokio::process::Command::new(&spec.binary);
+        cmd.env("CUDA_VISIBLE_DEVICES", "GPU-abc");
+        place(&mut cmd, &spec, 6 << 30, available, 0).await.unwrap();
+        assert_eq!(
+            cmd.as_std().get_args().collect::<Vec<_>>(),
+            ["--device", "CUDA1", "--fit", "off", "--n-gpu-layers", "all"]
+        );
+    }
+    // With no room for full offload, admission uses the CPU projection
+    // even when the generic estimate already exceeds all available VRAM.
+    script(
+        bin,
+        "llama-server",
+        "echo 'CUDA1: GPU (8000 MiB, 5000 MiB free)'",
     );
+    for (available, admitted) in [(8 << 30, false), (30 << 30, true)] {
+        let mut cmd = tokio::process::Command::new(&spec.binary);
+        cmd.env("CUDA_VISIBLE_DEVICES", "GPU-abc");
+        let plan = place(&mut cmd, &spec, 6 << 30, available, 0).await.unwrap();
+        assert_eq!(memory::fits(plan.host.unwrap().bytes, available), admitted);
+        assert_eq!(cmd.as_std().get_args().any(|arg| arg == "--fit"), !admitted);
+    }
     // A one-card estimate was too small. The second probe and final launch
     // must use the original mask, even after probing a remapped single card.
     script(
@@ -645,6 +681,62 @@ CUDA0 2000 16000 100" ;;
     assert!(plan.host.is_some());
     assert_eq!(cmd.as_std().get_envs().next().unwrap().1.unwrap(), "5,2");
     assert_eq!(cmd.as_std().get_args().nth(1).unwrap(), "CUDA1,CUDA0");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn fallback_requires_a_valid_projection_for_the_full_context() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut spec = test_spec(
+        dir.path(),
+        "cuda-x64",
+        "echo 'CUDA0: GPU (80000 MiB, 70000 MiB free)'",
+    );
+    spec.model = "custom.gguf".into();
+    script(
+        spec.binary.parent().unwrap(),
+        "llama-fit-params",
+        r#"
+        case "$*" in
+            *"--device CUDA0 "*) echo "CUDA0 4000 32000 200"; echo "Host 200 0 0" ;;
+            *"--device none "*"--ctx-size 131072 --parallel 4") echo "$CPU" ;;
+            *) exit 1 ;;
+        esac
+    "#,
+    );
+    for (cpu, pinned) in [
+        ("Host 4200 32000 200", true),
+        ("Host 4200 16000 200", false),
+        ("Host 0 0 0", true),
+        ("unknown", true),
+    ] {
+        let mut cmd = tokio::process::Command::new(&spec.binary);
+        cmd.env("CPU", cpu);
+        let plan = place(&mut cmd, &spec, 6 << 30, 30 << 30, 0).await.unwrap();
+        assert_eq!(plan.slots, 4);
+        assert_eq!(
+            cmd.as_std().get_args().any(|arg| arg == "--fit"),
+            pinned,
+            "{cpu}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cached_gpu_build_only_takes_budgeted_cpu_checkpoints() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut spec = test_spec(dir.path(), "vulkan-x64", "");
+    spec.execution = Execution::CpuFallback;
+    for (model, count) in [("custom.gguf", "0"), ("qwen/qwen3.8-27b", "8")] {
+        spec.model = model.into();
+        let (cmd, _) = launch::worker(&spec, &dir.path().join("socket"), &BTreeMap::new()).unwrap();
+        let args = cmd.as_std().get_args().collect::<Vec<_>>();
+        assert!(args.windows(2).any(|pair| pair == ["--device", "none"]));
+        assert!(args
+            .windows(2)
+            .any(|pair| pair == ["--ctx-checkpoints", count]));
+    }
 }
 
 #[cfg(unix)]
