@@ -5,7 +5,7 @@ use grad_sdk::{Error as SdkError, TrainerStatus};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::io::{IsTerminal, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub const EXIT_ERROR: i32 = 1;
 pub const EXIT_USAGE: i32 = 2;
@@ -472,22 +472,28 @@ impl From<std::io::Error> for CliError {
 
 pub type CliResult<T = ()> = Result<T, CliError>;
 
+struct Notice {
+    source: PathBuf,
+    marker: PathBuf,
+}
+
 struct Warning {
     message: String,
-    marker: Option<PathBuf>,
+    notice: Option<Notice>,
 }
 
 impl Warning {
     fn pending(&self) -> bool {
-        // A successful explicit sync removes the whole receipt directory.
-        self.marker
+        self.notice
             .as_ref()
-            .is_none_or(|path| !path.exists() && path.parent().is_some_and(|dir| dir.is_dir()))
+            .is_none_or(|n| n.source.is_file() && !n.marker.exists())
     }
 
     fn mark_shown(self) {
-        if let Some(path) = self.marker {
-            let _ = std::fs::File::create_new(path);
+        if let Some(n) = self.notice {
+            if n.source.is_file() {
+                let _ = std::fs::File::create_new(n.marker);
+            }
         }
     }
 }
@@ -546,12 +552,18 @@ impl Out {
 
     /// JSON warnings are only visible if the command succeeds. Defer
     /// the marker until the envelope has been written.
-    pub fn warn_once(&self, marker: PathBuf, message: String) {
-        self.warning(message, Some(marker));
+    pub fn warn_once(&self, source: &Path, marker: PathBuf, message: String) {
+        self.warning(
+            message,
+            Some(Notice {
+                source: source.to_owned(),
+                marker,
+            }),
+        );
     }
 
-    fn warning(&self, message: String, marker: Option<PathBuf>) {
-        let warning = Warning { message, marker };
+    fn warning(&self, message: String, notice: Option<Notice>) {
+        let warning = Warning { message, notice };
         if self.json {
             if let Ok(mut w) = self.warnings.lock() {
                 w.push(warning);
@@ -898,23 +910,30 @@ mod tests {
     #[test]
     fn overlapping_json_listings_skip_only_notices_already_printed() {
         let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("unstarted.json");
+        std::fs::write(&source, "{}").unwrap();
         let marker = dir.path().join("step-notice");
         let first = Out::new(true);
         let second = Out::new(true);
         let failed = Out::new(true);
-        failed.warn_once(marker.clone(), "sync run A".into());
+        failed.warn_once(&source, marker.clone(), "sync run A".into());
         failed.write_envelope(&(), &mut [][..]); // Broken output must not consume the notice.
         assert!(!marker.exists());
-        first.warn_once(marker.clone(), "sync run A".into());
-        second.warn_once(marker.clone(), "sync run A".into());
+        first.warn_once(&source, marker.clone(), "sync run A".into());
+        second.warn_once(&source, marker.clone(), "sync run A".into());
         let completed = tempfile::tempdir().unwrap();
+        let receipt = completed.path().join("state.json");
+        std::fs::write(&receipt, "{}").unwrap();
         second.warn_once(
+            &receipt,
             completed.path().join("step-notice"),
             "already synced".into(),
         );
-        completed.close().unwrap();
+        // Sync removes the receipt but keeps expired checkpoint data.
+        std::fs::create_dir(completed.path().join("expired")).unwrap();
+        std::fs::remove_file(receipt).unwrap();
         second.warn("ordinary warning");
-        second.warn_once(dir.path().join("other"), "sync run B".into());
+        second.warn_once(&source, dir.path().join("other"), "sync run B".into());
         let render = |out: &Out| {
             let mut bytes = Vec::new();
             out.write_envelope(&(), &mut bytes);

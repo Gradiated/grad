@@ -97,7 +97,9 @@ pub(super) async fn resume(
     // Only explicit recovery may scan an archive. Current trainers save
     // the actual step separately so background replay needs only metrics.
     if needs_step && !transfers {
+        // Expired checkpoints can outlive the receipt in this directory.
         ctx.out.warn_once(
+            source,
             dir.join("step-notice"),
             format!(
                 "Run grad runs sync {} to verify the final step from the local model bundle.",
