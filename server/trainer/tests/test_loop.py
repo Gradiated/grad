@@ -136,6 +136,7 @@ class LoopTests(TempDirCase):
         task = FakeTask()
         training = loop(task, workdir)
         training.callbacks.before_checkpoint_write = lambda: backup.unlink(missing_ok=True)
+        training.callbacks.has_pending_checkpoint = backup.exists
         training._writer_submit(lambda: release.wait(5))
         backup.touch()
         join = training._writer_queue.join
@@ -154,6 +155,31 @@ class LoopTests(TempDirCase):
         finally:
             release.set()
             training._writer_drain()
+
+    def test_emergency_export_starts_during_an_upload_without_a_retained_backup(self) -> None:
+        import threading
+
+        task = FakeTask()
+        training = loop(task, self.tmpdir())
+        backup = training.workdir / "pending.tar"
+        training.callbacks.has_pending_checkpoint = backup.exists
+        training.callbacks.before_checkpoint_write = lambda: backup.unlink(missing_ok=True)
+        release = threading.Event()
+
+        def upload():
+            release.wait(5)
+            backup.touch()  # failed while the next checkpoint was being exported
+
+        training._writer_submit(upload)
+        try:
+            with mock.patch.object(training._writer_queue, "join", side_effect=AssertionError("waited for upload")), \
+                    mock.patch.object(task, "export", side_effect=lambda _: release.set()):
+                training._write_checkpoint("emergency")
+                self.assertTrue(release.is_set())
+        finally:
+            release.set()
+            training._writer_drain()
+        self.assertFalse(backup.exists())
 
     def test_new_snapshot_has_disk_priority_over_a_queued_backup(self) -> None:
         workdir = self.tmpdir()

@@ -263,10 +263,10 @@ class TrainingLoop:
         snapshot_fn = getattr(self.task, "snapshot", None)
         snapshot = snapshot_fn() if snapshot_fn is not None else None
         prepare = self.callbacks.before_checkpoint_write
-        # A direct export writes on this thread. Wait for the previous upload
-        # to release its files before clearing its backup. In-memory snapshots
-        # can leave cleanup to the writer while training continues.
-        if prepare and snapshot is None:
+        # Don't delay a direct (possibly emergency) export for an in-flight
+        # upload. Only serialize cleanup if the writer has retained a backup.
+        pending = self.callbacks.has_pending_checkpoint
+        if prepare and snapshot is None and (pending is None or pending()):
             self._writer_queue.join()
             self._writer_check()
         if prepare and not self._writer_busy():

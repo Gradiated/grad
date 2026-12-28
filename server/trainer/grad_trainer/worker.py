@@ -1753,7 +1753,7 @@ class TrainerWorker:
     def _discard_pending_checkpoint(self, state: _JobState) -> None:
         pending, state.pending_checkpoint = state.pending_checkpoint, None
         if pending:
-            _log(f"Checkpoint at step {pending.step} was not saved. Discarding the backup.", "warn", step=pending.step)
+            _log(f"Discarding the local checkpoint backup for step {pending.step}.", step=pending.step)
             try:
                 self.telemetry.observe_checkpoint(None, reason=pending.reason, ok=False)
             except Exception:
@@ -1969,7 +1969,9 @@ class TrainerWorker:
                 raise
             except Exception as exc:
                 reason = reason if registering else decide()[0]
-                if isinstance(exc, ServerError) and exc.status == 409 and isinstance(checkpoint_dir, Path):
+                # A registration conflict can follow a lost acknowledgement.
+                # A rejected upload ticket, however, never reached registration.
+                if registering and isinstance(exc, ServerError) and exc.status == 409:
                     _log(f"checkpoint step {step} ignored: {exc}", "warn", step=step, reason=reason)
                 else:
                     retained = (
@@ -2023,6 +2025,7 @@ class TrainerWorker:
         callbacks = RunCallbacks(
             on_step=on_step, on_checkpoint=on_checkpoint, on_phase=on_phase,
             before_checkpoint_write=clear_pending,
+            has_pending_checkpoint=lambda: state.pending_checkpoint is not None,
         )
         budget = Budget(job.get("max_cost_usd"), float(job.get("price_per_million_tokens") or 0.0))
         work = job_dir / "work"

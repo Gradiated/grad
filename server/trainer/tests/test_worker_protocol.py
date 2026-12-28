@@ -1225,6 +1225,16 @@ sys.exit(worker.serve_forever())
             self.assertEqual(srv.bodies("uploads")[-1]["kind"], "checkpoint")
             self.assertGreater(srv.bodies("complete")[0]["tokens_processed"], 0)
 
+    def test_replay_registration_conflict_does_not_report_a_lost_save(self) -> None:
+        srv = self.server(jobs=[train_job()], fail_next={"checkpoints": [0, 0, 0, 409]})
+        labels = _CheckpointLabels()
+        with mock.patch.object(worker_module, "_log") as log:
+            self.assertEqual(self.worker(srv, telemetry=labels).run_once()["status"], "completed")
+        self.assertEqual(len(srv.calls("checkpoints")), 4)
+        self.assertEqual((labels.reasons, labels.failed), ([], []))
+        self.assertFalse(any("was not saved" in call.args[0] for call in log.call_args_list))
+        self.assertGreater(srv.bodies("complete")[0]["tokens_processed"], 0)
+
     def test_explicit_lease_loss_stops_checkpoint_replay(self) -> None:
         srv = self.server()
         worker = self.worker(srv)
