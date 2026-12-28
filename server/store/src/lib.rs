@@ -89,6 +89,8 @@ pub enum StoreError {
     SourceDatasetChanged,
     #[error("the source no longer owns this sync")]
     SourceRemoved,
+    #[error("the original dataset was deleted")]
+    DatasetDeleted,
     #[error("dataset publication is pending")]
     DatasetBusy,
     #[error("dataset exceeds preview limits")]

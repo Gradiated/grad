@@ -489,6 +489,9 @@ pub struct CreateEnvironmentRequest {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CreateImportRequest {
+    /// Fields merged on success. A new key can update metadata on a completed upload without adding rows. Replaying the same key leaves metadata unchanged. Grad reserves view and benchmark. Custom rubrics must be valid evaluation rubrics.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<BTreeMap<String, Value>>,
     pub source: ImportSource,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub connector: Option<CreateImportRequestConnector>,

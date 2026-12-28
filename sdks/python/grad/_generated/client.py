@@ -377,6 +377,7 @@ CreateEnvironmentRequest = TypedDict(
 CreateImportRequest = TypedDict(
     "CreateImportRequest",
     {
+        "metadata": "NotRequired[dict[str, Any]]",
         "source": "ImportSource",
         "connector": "NotRequired[Literal['auto', 'grad_trajectories', 'openai_chat', 'gradiated', 'otel', 'langfuse', 'posthog', 'braintrust', 'langsmith']]",
     },
@@ -3480,7 +3481,7 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "CreateDatasetExportRequest": frozenset({"format", "include_raw", "version"}),
     "CreateDatasetRequest": frozenset({"metadata", "name"}),
     "CreateEnvironmentRequest": frozenset({"bundle_tar_gz_b64", "default_spec", "format", "name", "upload_id", "version"}),
-    "CreateImportRequest": frozenset({"connector", "source"}),
+    "CreateImportRequest": frozenset({"connector", "metadata", "source"}),
     "CreateIntegrationRequest": frozenset({"credentials", "host", "name", "provider"}),
     "CreateProjectRequest": frozenset({"name"}),
     "CreateSourceRequest": frozenset({"max_records_per_day", "max_records_per_sync", "provider", "sample_rate", "schedule", "version_interval"}),

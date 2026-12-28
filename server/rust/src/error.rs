@@ -180,6 +180,12 @@ impl From<StoreError> for Problem {
                 StatusCode::UNPROCESSABLE_ENTITY, "dataset_preview_too_large", "Dataset preview unavailable",
                 "This version exceeds the preview limit of 100,000 input rows or 32 MiB of stored parts.",
             ),
+            StoreError::DatasetDeleted => Self::new(
+                StatusCode::GONE,
+                "dataset_deleted",
+                "Dataset deleted",
+                "The original dataset was deleted. Use a new idempotency key for a new write.",
+            ),
             StoreError::DatasetBusy => Self::new(
                 StatusCode::CONFLICT,
                 "dataset_busy",

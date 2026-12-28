@@ -271,7 +271,8 @@ func TestImportFileUploadsWithoutCredentialsAndWaits(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	job, err := dataset.ImportFile(ctx, path, grad.WithFormat("jsonl"), grad.WithConnector("grad_trajectories")).Wait(ctx)
+	job, err := dataset.ImportFile(ctx, path, grad.WithFormat("jsonl"), grad.WithConnector("grad_trajectories"),
+		grad.WithImportIdempotencyKey("retry-42"), grad.WithImportMetadata(map[string]any{"source_name": "demo"})).Wait(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -288,7 +289,11 @@ func TestImportFileUploadsWithoutCredentialsAndWaits(t *testing.T) {
 	if putHeader.Get("Content-Type") != "application/octet-stream" || string(putBody) != string(content) {
 		t.Fatalf("upload PUT headers %v body %q", putHeader, putBody)
 	}
-	imp := f.last("POST", "/v1/datasets/support-prod/imports").JSON(t)
+	commit := f.last("POST", "/v1/datasets/support-prod/imports")
+	imp := commit.JSON(t)
+	if commit.Header.Get("Idempotency-Key") != "retry-42" || f.last("POST", "/v1/uploads").Header.Get("Idempotency-Key") == "retry-42" || imp["metadata"].(map[string]any)["source_name"] != "demo" {
+		t.Fatal("the import should receive the retry key and dataset metadata")
+	}
 	src := imp["source"].(map[string]any)
 	if src["kind"] != "upload" || src["upload_id"] != ticket["upload_id"] || src["format"] != "jsonl" || imp["connector"] != "grad_trajectories" {
 		t.Fatalf("import request %v", imp)

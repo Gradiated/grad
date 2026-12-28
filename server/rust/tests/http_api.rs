@@ -146,8 +146,54 @@ async fn exercise(url: String) {
             .unwrap();
         assert_eq!(response.status(), 200);
     }
-    let source = json!({"source":{"kind":"upload","upload_id":sha}});
-    let import = api.post("/v1/datasets/demo/imports", &source, 202).await;
+    let source = json!({"source":{"kind":"upload","upload_id":sha},
+        "metadata":{"origin":"example","nested":{"a":1,"b":2}}});
+    let submit = |name: &str, key: &str, body: &Value| {
+        api.request(Method::POST, &format!("/v1/datasets/{name}/imports"))
+            .header("Idempotency-Key", key)
+            .json(body)
+    };
+    for field in ["view", "benchmark", "rubric"] {
+        let mut invalid = source.clone();
+        invalid["metadata"][field] = json!({});
+        data(submit("demo", "retry-42", &invalid), 422).await;
+    }
+    let import = data(submit("demo", "retry-42", &source), 202).await;
+    let mut reordered = source.clone();
+    reordered["metadata"] = json!({"nested":{"b":2,"a":1},"origin":"example"});
+    let replay = submit("demo", "retry-42", &reordered).send().await.unwrap();
+    assert_eq!(replay.headers()["idempotent-replayed"], "true");
+    assert_eq!(replay.json::<Value>().await.unwrap()["id"], import["id"]);
+    let alias = submit("demo", "alias", &source).send().await.unwrap();
+    assert!(!alias.headers().contains_key("idempotent-replayed"));
+    assert_eq!(alias.json::<Value>().await.unwrap()["id"], import["id"]);
+    let mut invalid = source.clone();
+    invalid["metadata"]["rubric"] = Value::Null;
+    assert_eq!(
+        data(submit("demo", "retry-42", &invalid), 422).await["code"],
+        "idempotency_key_reused"
+    );
+    assert_eq!(
+        data(submit("demo", "new-key", &invalid), 422).await["code"],
+        "validation_error"
+    );
+    let mut changed = source.clone();
+    changed["metadata"]["origin"] = json!("changed");
+    for key in ["retry-42", "alias"] {
+        assert_eq!(
+            data(submit("demo", key, &changed), 422).await["code"],
+            "idempotency_key_reused"
+        );
+    }
+    assert_eq!(
+        data(submit("unused", "alias", &source), 422).await["code"],
+        "idempotency_key_reused"
+    );
+    data(api.request(Method::GET, "/v1/datasets/unused"), 404).await;
+    assert_eq!(
+        api.get("/v1/datasets/demo").await["metadata"]["origin"],
+        "example"
+    );
     assert_eq!(import["imported_count"], 1);
     assert_eq!(
         api.post("/v1/datasets/demo/imports", &source, 202).await["id"],
@@ -170,6 +216,15 @@ async fn exercise(url: String) {
         import["id"]
     );
     assert_eq!(api.get("/v1/imports?dataset=dem").await["data"], json!([]));
+    assert_eq!(
+        data(submit("demo", "update", &changed), 202).await["id"],
+        import["id"]
+    );
+    data(submit("demo", "retry-42", &source), 202).await;
+    let updated = api.get("/v1/datasets/demo").await;
+    assert_eq!(updated["metadata"]["origin"], "changed");
+    assert_eq!(updated["version"], 1);
+    assert_eq!(updated["record_count"], 1);
     let request =
         json!({"dataset":"demo","name":"smoke","recipe":{"kind":"sft","model":"test/tiny-qwen3"}});
     let mut quantized = request.clone();
@@ -237,7 +292,90 @@ async fn exercise(url: String) {
     });
     legacy_filter_retries(&api, &store, &client).await;
     run_retries(&api, &client).await;
+    data(submit("temporary", "deleted", &source), 202).await;
+    assert_eq!(
+        api.request(Method::DELETE, "/v1/datasets/temporary")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        204
+    );
+    let gone = data(submit("temporary", "deleted", &source), 410).await;
+    assert_eq!(gone["code"], "dataset_deleted");
+    assert!(gone["detail"]
+        .as_str()
+        .unwrap()
+        .contains("new idempotency key"));
+    for (name, source) in [
+        ("hf-retry", json!({"kind":"hf","repo":"example/data"})),
+        (
+            "benchmark-retry",
+            json!({"kind":"benchmark","benchmark":"gsm8k"}),
+        ),
+    ] {
+        let body = json!({"source":source, "metadata":{"origin":"example"}});
+        let job = data(submit(name, name, &body), 202).await;
+        let replay = submit(name, name, &body).send().await.unwrap();
+        assert_eq!(replay.headers()["idempotent-replayed"], "true");
+        assert_eq!(replay.json::<Value>().await.unwrap()["id"], job["id"]);
+        let mut changed = body.clone();
+        changed["metadata"]["rubric"] = Value::Null;
+        assert_eq!(
+            data(submit(name, name, &changed), 422).await["code"],
+            "idempotency_key_reused"
+        );
+        client
+            .execute(
+                "UPDATE grad_jobs SET status='failed',finished_at=now() WHERE id=$1",
+                &[&job["id"].as_str().unwrap()],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            api.request(Method::DELETE, &format!("/v1/datasets/{name}"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            204
+        );
+        assert_eq!(
+            data(submit(name, name, &body), 410).await["code"],
+            "dataset_deleted"
+        );
+        data(
+            api.request(Method::GET, &format!("/v1/datasets/{name}")),
+            404,
+        )
+        .await;
+    }
     dataset_push_retries(&api, tmp.path(), &sha).await;
+    // The push test removed the shared staged upload. Both the original
+    // import and a later key bound by content deduplication still replay.
+    for key in ["retry-42", "alias"] {
+        let replay = submit("demo", key, &reordered).send().await.unwrap();
+        assert_eq!(replay.status(), 202);
+        assert_eq!(replay.headers()["idempotent-replayed"], "true");
+        assert_eq!(replay.json::<Value>().await.unwrap()["id"], import["id"]);
+        assert_eq!(
+            data(submit("demo", key, &changed), 422).await["code"],
+            "idempotency_key_reused"
+        );
+    }
+    // Before the key table, only the job carried the original key.
+    client.execute(
+        "DELETE FROM grad_import_keys WHERE workspace_id='local' AND idempotency_key='retry-42'",
+        &[],
+    ).await.unwrap();
+    assert_eq!(
+        data(submit("demo", "retry-42", &reordered), 202).await["id"],
+        import["id"]
+    );
+    assert_eq!(
+        data(submit("demo", "retry-42", &changed), 422).await["code"],
+        "idempotency_key_reused"
+    );
     let reader = Uuid::new_v4().to_string();
     client
         .execute(
@@ -558,6 +696,12 @@ async fn dataset_push_retries(api: &Api, storage: &std::path::Path, sha: &str) {
     };
     let initial =
         json!({"records":[{"prompt":"test","completion":"one"}],"metadata":{"stage":"first"}});
+    let mut invalid = initial.clone();
+    invalid["metadata"]["rubric"] = Value::Null;
+    assert_eq!(
+        data(push("first", &invalid), 422).await["code"],
+        "validation_error"
+    );
     let (a, b) = tokio::join!(
         push("first", &initial).send(),
         push("first", &initial).send()

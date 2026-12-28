@@ -348,6 +348,10 @@ pub struct PushProgress {
 /// Options for [`Datasets::import_file`].
 #[derive(Debug, Clone, Default)]
 pub struct ImportFileOptions {
+    /// Keys merged into dataset metadata on successful import.
+    pub metadata: Option<BTreeMap<String, Value>>,
+    /// Reuse this key when retrying the import across processes.
+    pub idempotency_key: Option<String>,
     /// `auto` (default), `jsonl`, `json` or `parquet`.
     pub format: Option<String>,
     /// Connector (`auto`, `openai_chat`, `otel`, `langfuse`, ...).
@@ -671,6 +675,7 @@ impl Datasets<'_> {
                     ..Default::default()
                 },
                 connector: Some(CreateImportRequestConnector::Auto),
+                metadata: None,
             },
         )
         .await
@@ -972,10 +977,21 @@ impl Datasets<'_> {
 
     /// Start an import job (`POST /v1/datasets/{name}/imports`).
     pub async fn create_import(&self, name: &str, req: &CreateImportRequest) -> Result<ImportJob> {
+        self.start_import(name, req, None).await
+    }
+
+    async fn start_import(
+        &self,
+        name: &str,
+        req: &CreateImportRequest,
+        key: Option<&str>,
+    ) -> Result<ImportJob> {
         check_path_param("dataset name", name)?;
         get(
             self.c,
-            Req::post(format!("/v1/datasets/{}/imports", seg(name))).json(body(req)?),
+            Req::post(format!("/v1/datasets/{}/imports", seg(name)))
+                .key(key)
+                .json(body(req)?),
         )
         .await
     }
@@ -988,9 +1004,10 @@ impl Datasets<'_> {
         opts: &ImportFileOptions,
     ) -> Result<ImportJob> {
         let ticket = self.c.upload_file(path).await?;
-        self.create_import(
+        self.start_import(
             name,
             &CreateImportRequest {
+                metadata: opts.metadata.clone(),
                 source: ImportSource {
                     kind: ImportSourceKind::Upload,
                     upload_id: Some(ticket.upload_id),
@@ -1002,6 +1019,7 @@ impl Datasets<'_> {
                     .as_deref()
                     .map(CreateImportRequestConnector::from),
             },
+            opts.idempotency_key.as_deref(),
         )
         .await
     }
@@ -1017,8 +1035,15 @@ impl Datasets<'_> {
         connector: Option<String>,
     ) -> Result<ImportJob> {
         let connector = connector.as_deref().map(CreateImportRequestConnector::from);
-        self.create_import(name, &CreateImportRequest { source, connector })
-            .await
+        self.create_import(
+            name,
+            &CreateImportRequest {
+                source,
+                connector,
+                metadata: None,
+            },
+        )
+        .await
     }
 
     /// Connect an observability provider to dataset `name` (see [`Sources::create`]).
