@@ -1210,31 +1210,25 @@ sys.exit(worker.serve_forever())
         self.assertFalse(runner.calls)
         self.assertFalse(srv.calls("dataset"))
 
-    def test_shutdown_during_trainer_claim_keeps_original_deadline(self) -> None:
+    def test_shutdown_during_trainer_claim_returns_before_load(self) -> None:
         srv = self.server(jobs=[{"id": "session", "attempt": 1, "kind": "trainer"}])
-        worker = self.worker(srv, reclaim_grace_s=90)
+        worker = self.worker(srv)
         claim = worker.claim
-        deadline = []
 
         def interrupted():
             job = claim()
-            worker.request_shutdown(grace_s=5)
-            deadline.append(time.monotonic() + 5)
+            worker.request_shutdown()
             return job
 
         with (
             mock.patch.object(worker, "claim", side_effect=interrupted),
-            mock.patch.object(worker, "_arm_deadline") as arm,
-            mock.patch("grad_trainer.session.serve", return_value={"status": "parked"}) as serve,
+            mock.patch("grad_trainer.session.serve") as serve,
         ):
-            self.assertEqual(worker.run_once()["status"], "parked")
-        state = serve.call_args.args[2]
-        self.assertEqual(state.stop_reason, "reclaimed")
-        arm.assert_called_once()
-        self.assertIs(arm.call_args.args[0], state)
-        self.assertLessEqual(state.reclaim_deadline, deadline[0])
-        self.assertLessEqual(arm.call_args.args[1], 5)
-        self.assertFalse(srv.calls("complete"))
+            worker.run_once()
+        serve.assert_not_called()
+        complete, = srv.bodies("complete")
+        self.assertEqual((complete["status"], complete["reason"]), ("abandoned", "compute_reclaimed"))
+        self.assertFalse(srv.calls("ready"))
 
     def test_shutdown_waits_for_the_single_hand_back_sender(self) -> None:
         srv = self.server(jobs=[train_job()], fail_next={"complete": [503]})

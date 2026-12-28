@@ -210,33 +210,26 @@ class TrainerLiveTest(unittest.TestCase):
         self.assertEqual(again["status"], "done", again)
         self.close(resumed["id"])
 
-    def test_shutdown_during_claim_parks_and_preserves_queued_work(self) -> None:
+    def test_shutdown_during_claim_or_load_preserves_queued_work(self) -> None:
         status, trainer = call(self.base, "/v1/trainers", {"model": QWEN_ID, "max_cost_usd": 1})
         self.assertEqual(status, 202, trainer)
         tid = trainer["id"]
         op = self.op(tid, "forward", {"data": [{"messages": CHATS[0]}]})
-        # First worker runs out of grace while still loading. Its deadline
-        # must release the untouched attempt without failing the queued op.
+        # The first drain overtakes a claim. The second arrives after
+        # model loading but before the worker announces readiness.
         early = TrainerWorker(
             server_url=self.base, api_key=self.server.trainer_key, worker_id="early",
             workdir=self.server.dir / "early", kinds=["trainer"], gpu=None,
         )
         claim = early.claim
 
-        def expired():
+        def interrupted():
             job = claim()
             early.request_shutdown(grace_s=0)
             return job
 
-        def delayed_load(worker, job, state, job_dir):
-            if state.hand_back_done.wait(5):
-                return worker._post(state, "ready", {})
-            return {"status": "timed_out"}
-
-        with mock.patch.object(early, "claim", side_effect=expired), mock.patch(
-            "grad_trainer.session.serve", side_effect=delayed_load
-        ):
-            self.assertEqual(early.run_once()["status"], "handed_back")
+        with mock.patch.object(early, "claim", side_effect=interrupted):
+            self.assertEqual(early.run_once()["status"], "queued")
         _, saved = call(self.base, f"/v1/trainers/{tid}")
         self.assertEqual((saved["status"], saved["pending_ops"]), ("queued", 1))
 
@@ -244,21 +237,41 @@ class TrainerLiveTest(unittest.TestCase):
             server_url=self.base, api_key=self.server.trainer_key, worker_id="draining",
             workdir=self.server.dir / "draining", kinds=["trainer"], gpu=None,
         )
-        claim = worker.claim
 
-        def interrupted():
-            job = claim()
+        def drain_before_ready():
             worker.request_shutdown()
-            return job
+            return {"template_revision": "v1", "stop_token_ids": [0]}
 
-        with mock.patch.object(worker, "claim", side_effect=interrupted):
-            self.assertEqual(worker.run_once()["status"], "parked")
+        with mock.patch("grad_trainer.session._LanguageSession.ready", side_effect=drain_before_ready):
+            self.assertEqual(worker.run_once()["status"], "queued")
         _, saved = call(self.base, f"/v1/trainers/{tid}")
         self.assertEqual((saved["status"], saved["usage"]["tokens"]), ("queued", 0))
         self.worker("replacement")
         done = self.wait(tid, op)
         self.assertEqual(done["status"], "done", done)
         self.close(tid)
+
+    def test_close_during_claim_finishes_without_a_replacement(self) -> None:
+        status, trainer = call(self.base, "/v1/trainers", {"model": QWEN_ID, "max_cost_usd": 1})
+        self.assertEqual(status, 202, trainer)
+        tid = trainer["id"]
+        worker = TrainerWorker(
+            server_url=self.base, api_key=self.server.trainer_key, worker_id="early",
+            workdir=self.server.dir / "early", kinds=["trainer"], gpu=None,
+        )
+        claim = worker.claim
+
+        def interrupted():
+            job = claim()
+            _, closing = call(self.base, f"/v1/trainers/{tid}/close", {"abort": False})
+            self.assertTrue(closing["closing"])
+            worker.request_shutdown()
+            return job
+
+        with mock.patch.object(worker, "claim", side_effect=interrupted):
+            self.assertEqual(worker.run_once()["status"], "completed")
+        _, saved = call(self.base, f"/v1/trainers/{tid}")
+        self.assertEqual(saved["status"], "closed")
 
     def test_uncheckpointed_hand_back_after_ready_still_fails_the_session(self) -> None:
         status, trainer = call(self.base, "/v1/trainers", {"model": QWEN_ID, "max_cost_usd": 1})

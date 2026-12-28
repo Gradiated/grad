@@ -170,21 +170,30 @@ impl Store {
             && request["reason"] == "compute_reclaimed"
             && t["ready_attempt"] != t["attempt"]
             && tx
-                .execute(
-                    "UPDATE grad_jobs j SET status='queued',worker_id=NULL,worker_key=NULL,
-                    lease_expires_at=NULL,updated_at=now()
-                 WHERE j.id=$1 AND NOT EXISTS (SELECT FROM grad_trainer_ops o
-                    WHERE o.trainer_id=j.id AND o.attempt=j.attempt)",
-                    &[&id],
+                .query_opt(
+                    "SELECT 1 FROM grad_trainer_ops WHERE trainer_id=$1 AND attempt=$2 LIMIT 1",
+                    &[&id, &int(request, "attempt")?],
                 )
                 .await?
-                == 1;
-        let status = if untouched {
+                .is_none();
+        let closing = !t["close_seq"].is_null();
+        if untouched && closing {
+            ops::expire(&tx, id).await?;
+        }
+        let closed = closing && !pending(&tx, id).await?;
+        let status = if untouched && !closed {
+            tx.execute(
+                "UPDATE grad_jobs SET status='queued',worker_id=NULL,worker_key=NULL,
+                    lease_expires_at=NULL,updated_at=now() WHERE id=$1",
+                &[&id],
+            )
+            .await?;
             tx.commit().await?;
             "queued"
         } else {
             let error = match request["status"].as_str() {
-                Some("completed") if !t["close_seq"].is_null() && !pending(&tx, id).await? => None,
+                Some("completed") if closed => None,
+                Some("abandoned") if untouched && closed => None,
                 Some("failed" | "abandoned") => Some(
                     request["error"]
                         .as_str()

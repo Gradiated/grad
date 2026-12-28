@@ -762,7 +762,6 @@ class TrainerWorker:
         self.max_jobs: int | None = max_jobs if max_jobs else None
         self._exit: Callable[[int], None] = os._exit
         self._shutdown = threading.Event()
-        self._shutdown_deadline: float | None = None
         self._current: _JobState | None = None
         # Reentrant: the SIGTERM handler takes it on the training thread, which may hold it.
         self._lock = threading.RLock()
@@ -787,17 +786,13 @@ class TrainerWorker:
         # Also runs in the main thread's signal handler. A signal can
         # interrupt the logger while its lock is held, so log in the job instead.
         with self._lock:
-            now = time.monotonic()
-            # A claim may still be in flight. Its remaining grace starts at
-            # the original signal, even if the server replies much later.
-            if self._shutdown_deadline is None:
-                self._shutdown_deadline = now + (self.reclaim_grace_s if grace_s is None else grace_s)
             self._shutdown.set()
             state = self._current
             if state is None or state.reclaim_deadline is not None or state.handed_back:
                 return
-            state.reclaim_deadline = self._shutdown_deadline
-            grace = max(0.0, state.reclaim_deadline - now)
+            now = time.monotonic()
+            grace = self.reclaim_grace_s if grace_s is None else grace_s
+            state.reclaim_deadline = now + grace
             if state.kind == "trainer":
                 # The session stops its op between micro-batches (it changes nothing and runs
                 # again later), saves the state and parks; past the grace, a hand-back.
@@ -1315,11 +1310,9 @@ class TrainerWorker:
             setup_progress.start()
         try:
             if self._shutdown.is_set():
-                if kind != "trainer":
-                    return self._hand_back(state)
-                # Apply the original shutdown deadline to this late claim.
-                # The driver can still checkpoint and park its queued ops.
-                self.request_shutdown()
+                # No work has started. Return even interactive claims before
+                # loading a model or marking the session ready.
+                return self._hand_back(state)
             if job.get("artifact_import"):
                 return self._run_artifact_import(job, state, job_dir)
             if job.get("kind") == "import":
