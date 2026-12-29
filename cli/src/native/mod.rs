@@ -243,6 +243,7 @@ async fn control(op: Control) -> CliResult<Value> {
         Err(e) if e.is_connect() || e.is_request() => {
             match op {
                 Control::Load { .. } => start().await?,
+                Control::Plan { .. } if e.is_connect() => return Ok(Value::Null),
                 Control::StopAll if e.is_connect() => return Ok(json!([])),
                 Control::List => {}
                 _ => return Err(err(e)),

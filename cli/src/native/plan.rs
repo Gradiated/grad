@@ -41,23 +41,22 @@ pub(super) struct Settings {
 }
 
 pub async fn snapshot() -> Snapshot {
-    plan_snapshot(None).await
-}
-
-async fn plan_snapshot(wait_for: Option<String>) -> Snapshot {
-    // A recommendation or download should never start a daemon.
-    if let Some(state) = control(Control::Plan { wait_for })
+    // Initial recommendations are best effort and never start a daemon.
+    plan_snapshot(None)
         .await
         .ok()
-        .and_then(|v| serde_json::from_value(v).ok())
-    {
-        return state;
-    }
-    Snapshot {
-        available: memory::available_memory(Default::default()),
-        loaded: BTreeMap::new(),
-    }
+        .flatten()
+        .unwrap_or_else(|| Snapshot {
+            available: memory::available_memory(Default::default()),
+            loaded: BTreeMap::new(),
+        })
 }
+
+async fn plan_snapshot(wait_for: Option<String>) -> CliResult<Option<Snapshot>> {
+    // No manager is a normal cold start. A cancelled wait must reach the caller.
+    serde_json::from_value(control(Control::Plan { wait_for }).await?).map_err(err)
+}
+
 pub struct Recommendation {
     pub execution: Execution,
     pub quant: &'static str,
@@ -386,10 +385,14 @@ pub async fn prepare(
                 if gpu.is_some() {
                     let fits = !check_cpu || cpu_fallback_fits(ready.estimated_bytes(id, context)?, capacity);
                     let candidate = choose_binary(fits).await?;
-                    if candidate.0 != selected.0 && !plan_snapshot(Some(id.to_owned())).await.loaded.get(id)
-                        .is_some_and(|s| s.pinned_cpu_bundle(&selected.0, ready.quant, context))
-                    {
-                        selected = candidate;
+                    if candidate.0 != selected.0 {
+                        let pinned = usage != Usage::Pull && plan_snapshot(Some(id.to_owned())).await?
+                            .as_ref()
+                            .and_then(|state| state.loaded.get(id))
+                            .is_some_and(|s| s.pinned_cpu_bundle(&selected.0, ready.quant, context));
+                        if !pinned {
+                            selected = candidate;
+                        }
                     }
                 }
                 prepared = Some(ready);

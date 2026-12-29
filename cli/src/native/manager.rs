@@ -18,6 +18,10 @@ use tokio::{
 
 type Shared = Arc<Mutex<Manager>>;
 
+fn startup_cancelled() -> CliError {
+    err("Model startup cancelled by grad stop --all")
+}
+
 // The startup lock admits one pending load. Its settings disappear automatically
 // when the load finishes, fails, or the requesting connection goes away.
 struct Pending {
@@ -358,9 +362,16 @@ impl Manager {
                 // needs to know whether this particular launch actually succeeded.
                 if wait_for.is_some_and(|id| m.pending.upgrade().is_some_and(|p| p.id == id)) {
                     let startup = m.startup.clone();
+                    let mut cancellation = m.cancel_loads.subscribe();
                     drop(m);
-                    let _guard = startup.lock().await;
+                    let _guard = tokio::select! {
+                        _ = cancellation.changed() => return Err(startup_cancelled()),
+                        guard = startup.lock() => guard,
+                    };
                     m = state.lock().await;
+                    if cancellation.has_changed().unwrap_or(true) {
+                        return Err(startup_cancelled());
+                    }
                 }
                 let mut loaded: BTreeMap<_, _> = m
                     .workers
@@ -430,10 +441,9 @@ impl Manager {
         let mut cancellation = m.cancel_loads.subscribe();
         drop(m);
         let _guard = startup.lock().await;
-        let cancelled = || err("Model startup cancelled by grad stop --all");
         let mut m = state.lock().await;
         if cancellation.has_changed().unwrap_or(true) {
-            return Err(cancelled());
+            return Err(startup_cancelled());
         }
         // Another request may have satisfied this load while we queued.
         m.check_alias(&id, access)?;
@@ -486,12 +496,12 @@ impl Manager {
             error
         };
         let worker = tokio::select! {
-            _ = cancellation.changed() => return Err(cancelled()),
+            _ = cancellation.changed() => return Err(startup_cancelled()),
             result = Worker::spawn(spec, revision, worker_env, Some((state, &pending)), Some(reservation)) => result.map_err(reload_error)?,
         };
         let mut m = state.lock().await;
         if cancellation.has_changed().unwrap_or(true) {
-            return Err(cancelled());
+            return Err(startup_cancelled());
         }
         drop(pending);
         m.workers.insert(id.clone(), worker);
@@ -759,6 +769,19 @@ async fn plans_only_inherit_pending_settings_for_the_lifetime_of_a_load() {
         plan(Some("other")).await.unwrap()["loaded"],
         snapshot["loaded"]
     );
+    // stop --all must cancel the attach even before startup releases its lock.
+    let queued = plan(Some("reload"));
+    tokio::pin!(queued);
+    assert!(futures_util::poll!(&mut queued).is_pending());
+    Manager::apply(state.clone(), Control::StopAll)
+        .await
+        .unwrap();
+    assert!(matches!(
+        futures_util::poll!(&mut queued),
+        std::task::Poll::Ready(Err(error)) if error.message.contains("cancelled")
+    ));
+
+    state.lock().await.pending = Arc::downgrade(&pending);
     let attach = plan(Some("reload"));
     tokio::pin!(attach);
     assert!(futures_util::poll!(&mut attach).is_pending());
