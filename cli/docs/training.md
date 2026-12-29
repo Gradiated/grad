@@ -59,7 +59,9 @@ grad train -f study.yaml --seeds 42,123,999 --max-cost-usd 9 --idempotency-key s
 - `--wait` submits all runs before waiting. `--timeout` applies to the whole wait. Failed runs produce a nonzero exit. With `--json`, inspect `error.details.runs` for the latest known states and `error.details.metrics` for completed results.
 - Run names use the base name plus `-001`, `-002` and so on, in YAML order with the last list varying fastest. Use a base name up to 60 characters and at most 100 distinct runs.
 
-Use `--seeds` on its own or alongside a sweep, or set a `seed` axis in the YAML. Training seeds vary example order independently of `split.seed`, which controls held-out records. If the training seed is omitted it defaults to the split seed. Swept fields override base YAML values. A conflicting command-line override is an error. The summary groups completed runs by the resolved settings, including the split, and reports the selection metric's mean and sample standard deviation across training seeds.
+Use `--seeds` on its own or alongside a sweep, or set a `seed` axis in the YAML. Training seeds vary example order independently of `split.seed`, which controls held-out records. If the training seed is omitted it defaults to the split seed. Swept fields override base YAML values. A conflicting command-line override is an error.
+
+The summary groups completed runs by the resolved settings, including the split, and reports the selection metric's mean and sample standard deviation across training seeds. Each group shows the resolved values of the swept fields, including defaults. For `lr: auto` or `lr_scale`, the summary shows the actual learning rate as `lr`. In JSON, `data.metrics[].run_ids` lists the runs that contributed to each summary. Each run's `parameters` keeps the original sweep values.
 
 ### Retrying a sweep
 

@@ -6,7 +6,7 @@ use grad_sdk::{
 };
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 fn amount(value: f64) -> String {
     if value > 0.0 && value < 0.0001 {
@@ -55,10 +55,32 @@ pub(super) struct Trial {
 #[derive(Serialize)]
 struct Summary {
     parameters: Value,
+    run_ids: Vec<String>,
     metric_name: String,
     count: usize,
     mean: f64,
     stddev: Option<f64>,
+}
+
+// Project only swept settings. Equivalent requests can use different numeric
+// spellings, spell out a default, or arrive at the same rate through lr_scale.
+fn resolved_parameters(config: &ResolvedRunConfig, axes: &BTreeSet<&str>) -> Value {
+    let resolved = json!(config);
+    let mut parameters = json!({});
+    for &axis in axes {
+        let value = match axis {
+            "beta" => &resolved["recipe_params"]["loss"]["beta"],
+            "group_size" | "temperature" | "kl_coef" => &resolved["recipe_params"][axis],
+            _ => match axis.split_once('.') {
+                Some((parent, field)) => &resolved[parent][field],
+                None => &resolved[axis],
+            },
+        };
+        if value.is_number() || (axis == "schedule" && value.is_string()) {
+            parameters[axis] = value.clone();
+        }
+    }
+    parameters
 }
 
 impl Trial {
@@ -164,35 +186,42 @@ impl Report {
     // Only pool repetitions of the same configuration. A split.seed axis
     // describes different evaluation examples and remains a grouping key.
     pub fn aggregate(&mut self) {
+        // Use the same axes for every group, including settings that some
+        // rows inherit from the base recipe instead of specifying explicitly.
+        let axes = self
+            .runs
+            .iter()
+            .filter_map(|row| row.parameters.as_object())
+            .flat_map(|params| params.keys())
+            .filter_map(|key| match key.as_str() {
+                "seed" => None,
+                "lr_scale" => Some("lr"),
+                axis => Some(axis),
+            })
+            .collect();
         let mut groups = BTreeMap::new();
         for row in &self.runs {
-            let (Some(RunStatus::Completed), Some(metric), Some(value)) =
-                (&row.status, &row.metric_name, row.metric_value)
+            let (Some(RunStatus::Completed), Some(id), Some(metric), Some(value)) =
+                (&row.status, &row.run_id, &row.metric_name, row.metric_value)
             else {
                 continue;
             };
-            let members = self.runs.iter().filter(|r| r.group == row.group);
-            if !members.clone().any(|r| r.parameters.get("seed").is_some()) {
+            if !self
+                .runs
+                .iter()
+                .any(|r| r.group == row.group && r.parameters.get("seed").is_some())
+            {
                 continue;
             }
-            let (_, values) = groups.entry((metric, row.group)).or_insert_with(|| {
-                // Equivalent rows can spell out different defaults. Only label
-                // settings shared by every member, even while some are pending.
-                let mut params = row.parameters.clone();
-                if let Some(fields) = params.as_object_mut() {
-                    fields.remove("seed");
-                    for member in members {
-                        fields.retain(|k, v| member.parameters.get(k) == Some(v));
-                    }
-                }
-                params.sort_all_objects();
-                (params, Vec::new())
-            });
+            let (ids, values) = groups
+                .entry((metric, row.group))
+                .or_insert_with(|| (Vec::new(), Vec::new()));
+            ids.push(id.clone());
             values.push(value);
         }
         self.metrics = groups
             .into_iter()
-            .map(|((metric, _), (parameters, values))| {
+            .map(|((metric, group), (run_ids, values))| {
                 let count = values.len();
                 let mean = values.iter().sum::<f64>() / count as f64;
                 let stddev = (count > 1).then(|| {
@@ -200,7 +229,8 @@ impl Report {
                         .sqrt()
                 });
                 Summary {
-                    parameters,
+                    parameters: resolved_parameters(&self.configs[group], &axes),
+                    run_ids,
                     metric_name: metric.clone(),
                     count,
                     mean,

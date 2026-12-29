@@ -235,6 +235,7 @@ fn timeout_includes_other_results_and_the_slow_runs_latest_status() {
     assert_eq!(runs[1]["status"], "failed");
     assert_eq!(runs[2]["status"], "completed");
     assert_eq!(details["metrics"][0]["count"], 1);
+    assert_eq!(details["metrics"][0]["run_ids"], json!(["run_3"]));
     assert_eq!(details["metrics"][0]["mean"], 3.0);
     assert_eq!(server.count("GET", "/v1/runs/run_3"), 1);
 }

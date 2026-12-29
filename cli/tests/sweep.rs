@@ -42,6 +42,7 @@ fn reply(r: &Recorded) -> Reply {
         "name": name, "recipe_kind": "sft", "dataset_version": 3,
         "seed": req["recipe"]["seed"], "split": req["split"],
         "epochs": req["recipe"]["epochs"].as_i64().unwrap_or(1),
+        "optimizer": {"grad_clip": req["recipe"]["optimizer"]["grad_clip"].as_f64().unwrap_or(1.0)},
         "lr": req["recipe"]["lr"].as_f64().unwrap_or(0.0001),
         "lr_source": if req["recipe"]["lr"].is_number() { "explicit" } else { "auto" }
     });
@@ -373,22 +374,57 @@ fn wait_reports_the_mean_and_sample_stddev_across_training_seeds() {
     assert!((metric["stddev"].as_f64().unwrap() - 2_f64.sqrt()).abs() < 1e-10);
 }
 
+fn completed(r: &Recorded) -> Reply {
+    if r.path() != CREATE {
+        return reply(r);
+    }
+    let req = r.json();
+    let seed = &req["recipe"]["seed"];
+    Reply::json(
+        202,
+        json!({
+            "id":format!("run_{seed}"), "status":"completed",
+            "eval_report":{"metric_name":"eval_loss","eval_loss":seed}
+        }),
+    )
+}
+
+#[test]
+fn wait_labels_numeric_spellings_with_the_resolved_optimizer_value() {
+    let server = MockServer::start(completed);
+    let groups = "sweep:
+  - {seed: 1, optimizer.grad_clip: 1}
+  - {seed: 3, optimizer.grad_clip: 1.0}
+  - {seed: 5, optimizer.grad_clip: 2}
+  - {seed: 7, optimizer.grad_clip: 2.0}";
+    let report = data(train(&server, groups, &["--wait", "--json"]));
+    let metrics = report["metrics"].as_array().unwrap();
+    assert_eq!(metrics.len(), 2);
+    assert_eq!(
+        metrics[0]["parameters"],
+        json!({"optimizer.grad_clip": 1.0})
+    );
+    assert_eq!(
+        metrics[1]["parameters"],
+        json!({"optimizer.grad_clip": 2.0})
+    );
+    assert_eq!(metrics[0]["run_ids"], json!(["run_1", "run_3"]));
+    assert_eq!(metrics[1]["run_ids"], json!(["run_5", "run_7"]));
+    let out = train(&server, groups, &["--wait"]).success();
+    let text = String::from_utf8_lossy(&out.get_output().stdout);
+    assert!(
+        text.contains("eval_loss · optimizer.grad_clip=1.0 (n=2)"),
+        "{text}"
+    );
+    assert!(
+        text.contains("eval_loss · optimizer.grad_clip=2.0 (n=2)"),
+        "{text}"
+    );
+}
+
 #[test]
 fn wait_keeps_distinct_configs_separate_and_ignores_yaml_key_order() {
-    let server = MockServer::start(|r| {
-        if r.path() == CREATE {
-            let req = r.json();
-            let seed = &req["recipe"]["seed"];
-            return Reply::json(
-                202,
-                json!({
-                    "id":format!("run_{seed}"), "status":"completed",
-                    "eval_report":{"metric_name":"eval_loss","eval_loss":seed}
-                }),
-            );
-        }
-        reply(r)
-    });
+    let server = MockServer::start(completed);
     let groups = "sweep:
   - {seed: 1, lr: 0.0001, epochs: 1}
   - {lr: 0.0001, seed: 3}
@@ -398,7 +434,7 @@ fn wait_keeps_distinct_configs_separate_and_ignores_yaml_key_order() {
     assert_eq!(metrics.len(), 2);
     assert_eq!(metrics[0]["mean"], 2.0);
     assert_eq!(metrics[1]["mean"], 6.0);
-    assert_eq!(metrics[0]["parameters"], json!({"lr": 0.0001}));
+    assert_eq!(metrics[0]["parameters"], json!({"lr": 0.0001, "epochs": 1}));
     assert_eq!(metrics[1]["parameters"], json!({"lr": 0.0002, "epochs": 2}));
 }
 

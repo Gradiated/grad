@@ -691,6 +691,14 @@ sweep:
     let report = invoke(&train);
     assert_eq!(report["run_count"], 4);
     assert_eq!(report["metrics"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        report["metrics"][0]["parameters"],
+        json!({"epochs": 1, "split.seed": 7})
+    );
+    assert_eq!(
+        report["metrics"][1]["parameters"],
+        json!({"epochs": 1, "split.seed": 19})
+    );
     for group in report["metrics"].as_array().unwrap() {
         assert_eq!(group["count"], 2);
         assert!(group["stddev"].is_number());
