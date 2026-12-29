@@ -54,12 +54,20 @@ grad train -f study.yaml --seeds 42,123,999 --max-cost-usd 9 --idempotency-key s
 ```
 
 - `--count` expands locally. Add `--json` to inspect `data.run_count` and `data.runs[].parameters`. The workspace validates the recipe and data during planning.
-- `--plan` checks each run on one dataset snapshot without starting training. Submission repeats this check before the first create. Pin `dataset_snapshot` in the YAML to reuse a version across separate commands.
-- `--max-cost-usd` or YAML `max_cost_usd` is the total training limit. Each run gets an equal share rounded down to whole nano-USD. A run can stop at its own cap. Unused budget stays unspent. Cloud requires a positive limit.
-- `--wait` submits all runs before waiting. `--timeout` applies to the whole wait. Failed runs produce a nonzero exit. With `--json`, inspect `error.details.runs` after a partial submission or wait failure. To retry, use the same key, file, flags and dataset version. Changing an existing request under the same key can cause a conflict. Use a fresh key for a new experiment.
+- `--plan` checks each run on one dataset snapshot without starting training. Submission repeats this check before the first create. If two rows resolve to the same settings and seed after defaults or rounding, Grad rejects the sweep before submission.
+- `--max-cost-usd` or YAML `max_cost_usd` is the total training limit. Each run gets an equal share rounded down to whole nano-USD. A run can stop at its own cap. Unused budget stays unspent. Cloud requires a positive limit. The reported `cost_usd` includes the entire last step, even when billing stops at the cap.
+- `--wait` submits all runs before waiting. `--timeout` applies to the whole wait. Failed runs produce a nonzero exit. With `--json`, inspect `error.details.runs` for the latest known states and `error.details.metrics` for completed results.
 - Run names use the base name plus `-001`, `-002` and so on, in YAML order with the last list varying fastest. Use a base name up to 60 characters and at most 100 distinct runs.
 
-Use `--seeds` on its own or alongside a sweep, or set a `seed` axis in the YAML. Training seeds vary example order independently of `split.seed`, which controls held-out records. If the training seed is omitted it defaults to the split seed. The summary groups completed runs by the other swept settings and reports the selection metric's mean and sample standard deviation when available.
+Use `--seeds` on its own or alongside a sweep, or set a `seed` axis in the YAML. Training seeds vary example order independently of `split.seed`, which controls held-out records. If the training seed is omitted it defaults to the split seed. Swept fields override base YAML values. A conflicting command-line override is an error. The summary groups completed runs by the resolved settings, including the split, and reports the selection metric's mean and sample standard deviation across training seeds.
+
+### Retrying a sweep
+
+For unattended runs, supply `--idempotency-key` before starting. If you omit it, Grad generates a key. JSON output returns that key in `data.retry_key` or `error.details.retry_key`, so a process killed before printing its result can lose the generated key.
+
+To resume a partial submission, reuse the same key, trial order, budget and settings. Copy `dataset_snapshot` and the versioned `model` from the retry hint into the run file, removing any overriding `--dataset` or `--model` flag. These pins also appear in the JSON plan and error details. They keep the requests identical if the dataset or an `@latest` artifact advances. Changed requests can cause a conflict. Use a fresh key to start a new experiment.
+
+### Sweep parameters
 
 Supported axes are `seed`, `split.seed`, `lr` (alias `learning_rate`), `lr_scale`, `epochs`, `batch_size`, `warmup`, `schedule`, `adapter.rank`, `adapter.alpha`, `optimizer.weight_decay`, `optimizer.grad_clip`, `beta`, `temperature`, `group_size` and `kl_coef`. Recipe restrictions still apply. Sweep one learning-rate field at a time.
 

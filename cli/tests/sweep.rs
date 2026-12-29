@@ -40,7 +40,9 @@ fn reply(r: &Recorded) -> Reply {
     let name = &req["name"];
     let config = json!({
         "name": name, "recipe_kind": "sft", "dataset_version": 3,
-        "seed": req["recipe"]["seed"], "split": req["split"]
+        "seed": req["recipe"]["seed"], "split": req["split"],
+        "lr": req["recipe"]["lr"].as_f64().unwrap_or(0.0001),
+        "lr_source": if req["recipe"]["lr"].is_number() { "explicit" } else { "auto" }
     });
     match (r.method.as_str(), r.path()) {
         ("GET", "/v1/datasets/demo") => Reply::json(
@@ -99,6 +101,10 @@ fn count_rejects_missing_sweeps_and_conflicting_seeds_offline() {
     for settings in [GRID, "sweep: [{seed: 42, lr: 0.0001}]"] {
         train(&server, settings, &["--count", "--seeds", "1,2"]).code(2);
     }
+    for spec in ["seed=1", "seed.unknown=2"] {
+        train(&server, "", &["--count", "--seeds", "1,2", "--set", spec]).code(2);
+    }
+    train(&server, GRID, &["--count", "--local"]).code(2);
     assert!(server.requests().is_empty());
 }
 
@@ -137,6 +143,110 @@ fn plan_previews_the_grid_on_one_snapshot_without_creating_runs() {
                 .any(|r| r["parameters"] == json!({"seed":seed, "lr":lr})));
         }
     }
+}
+
+#[test]
+fn duplicate_resolved_defaults_prevent_all_creates() {
+    let server = MockServer::start(reply);
+    // The automatic rate matches the explicit rate, and the training seed
+    // defaults to split.seed. Different request shapes would train the same job.
+    let grid = "sweep: [{lr: auto}, {seed: 7, lr: 0.0001}]";
+    let failed = train(&server, grid, &["--json"]).code(2);
+    let err: Value = serde_json::from_slice(&failed.get_output().stderr).unwrap();
+    assert!(err["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("same configuration"));
+    assert_eq!(server.count("POST", PLAN), 2);
+    assert_eq!(server.count("POST", CREATE), 0);
+}
+
+#[test]
+fn plan_warns_when_the_sweep_overrides_a_seed_or_exceeds_a_share() {
+    let server = MockServer::start(|r| {
+        if r.path() == PLAN {
+            let seed = r.json()["recipe"]["seed"].as_i64().unwrap();
+            return Reply::json(
+                200,
+                json!({
+                    "dataset_version": 3, "resolved_config":{"seed":seed, "split":{"seed":7}},
+                    "estimated_cost_usd": if seed == 1 { 1.0 } else { 5.0 }
+                }),
+            );
+        }
+        reply(r)
+    });
+    let out = train(&server, "seed: 42", &["--seeds", "1,2", "--plan", "--json"]).success();
+    let response: Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+    let warnings = response["warnings"].to_string();
+    assert!(warnings.contains("base seed"), "{warnings}");
+    assert!(
+        warnings.contains("trial-002") && warnings.contains("budget"),
+        "{warnings}"
+    );
+    assert!(!warnings.contains("trial-001"));
+    assert_eq!(server.count("POST", CREATE), 0);
+}
+
+#[test]
+fn nested_flags_cannot_silently_override_swept_fields() {
+    let server = MockServer::start(reply);
+    let grid = "sweep: {adapter.rank: [8, 16]}";
+    for spec in ["adapter.rank=32", "adapter={kind: lora, rank: 32}"] {
+        train(&server, grid, &["--count", "--set", spec]).code(2);
+    }
+    train(
+        &server,
+        grid,
+        &["--count", "--set", "adapter={kind: lora, alpha: 32}"],
+    )
+    .success()
+    .stdout("2\n");
+    assert!(server.requests().is_empty());
+}
+
+#[test]
+fn nested_dpo_loss_flags_cannot_override_a_beta_sweep() {
+    let server = MockServer::start(reply);
+    for spec in ["loss.beta=0.3", "loss={kind: sigmoid, beta: 0.3}"] {
+        train(
+            &server,
+            "sweep: {beta: [0.1, 0.2]}",
+            &["--recipe", "dpo", "--count", "--set", spec],
+        )
+        .code(2);
+    }
+    assert!(server.requests().is_empty());
+}
+
+#[test]
+fn invalid_split_input_with_cli_overrides_is_a_usage_error() {
+    let server = MockServer::start(reply);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bad.yaml");
+    std::fs::write(
+        &path,
+        "name: study\ndataset: demo\nrecipe: sft\nsplit: invalid\n",
+    )
+    .unwrap();
+    assert_cmd::cargo::cargo_bin_cmd!("grad")
+        .env("HOME", dir.path())
+        .env("GRAD_TELEMETRY_DISABLED", "1")
+        .args([
+            "--base-url",
+            &server.url,
+            "train",
+            "--count",
+            "--seeds",
+            "1,2",
+            "--split",
+            "random",
+            "-f",
+        ])
+        .arg(path)
+        .assert()
+        .code(2);
+    assert!(server.requests().is_empty());
 }
 
 #[test]
@@ -276,7 +386,8 @@ fn unsupported_server_and_separate_billing_never_start_jobs() {
     for field in ["seed", "evals", "labeling"] {
         let server = MockServer::start(move |r| {
             if r.path() == PLAN {
-                let mut plan = json!({"dataset_version":3, "resolved_config":{"seed":42}});
+                let mut plan =
+                    json!({"dataset_version":3, "resolved_config":{"seed":42, "split":{"seed":7}}});
                 match field {
                     "seed" => plan["resolved_config"] = json!({}),
                     "labeling" => plan["labeling"] = json!({}),

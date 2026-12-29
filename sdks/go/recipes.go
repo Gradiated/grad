@@ -141,7 +141,7 @@ type Common struct {
 	// to keep training its LoRA adapter (SFT and DPO); empty means the recipe default.
 	Model string
 	// Seed controls training randomness. Nil keeps the split seed.
-	Seed *int
+	Seed *int64
 	// Adapter defaults to LoRA{Rank: 32}.
 	Adapter Adapter
 	// LR is "auto" (default) or a float64 learning rate.

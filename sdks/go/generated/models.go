@@ -3803,7 +3803,7 @@ type RecipeSpec struct {
 	Kind  RecipeKind `json:"kind"`
 	Model *string    `json:"model,omitempty"`
 	// Seed Controls training randomness such as example order. Defaults to split.seed. Setting it leaves the train/eval split unchanged.
-	Seed    *int         `json:"seed,omitempty"`
+	Seed    *int64       `json:"seed,omitempty"`
 	Adapter *AdapterSpec `json:"adapter,omitempty"`
 	LR      any          `json:"lr,omitempty"`
 	LRScale *float64     `json:"lr_scale,omitempty"`
@@ -4095,7 +4095,7 @@ type ResolvedRunConfig struct {
 	// Model The base model trained.
 	Model string `json:"model"`
 	// Seed Explicit training seed. When absent, training uses the resolved split seed.
-	Seed *int `json:"seed,omitempty"`
+	Seed *int64 `json:"seed,omitempty"`
 	// TemplateRevision The pinned chat template (`qwen3@3`); evals of the run's checkpoints use it too.
 	TemplateRevision string                   `json:"template_revision"`
 	Adapter          ResolvedRunConfigAdapter `json:"adapter"`

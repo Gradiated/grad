@@ -200,6 +200,9 @@ fn run_file(a: &RunSpecArgs) -> CliResult<RunFile> {
     }
     if a.split.is_some() || a.eval_fraction.is_some() {
         let mut split = rf.split.take().unwrap_or_else(|| json!({}));
+        if !split.is_object() {
+            return Err(CliError::usage("Expected a mapping for 'split'"));
+        }
         if let Some(s) = &a.split {
             split["strategy"] = json!(s);
         }

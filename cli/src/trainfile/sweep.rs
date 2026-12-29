@@ -2,27 +2,35 @@
 
 use super::{build_request, set_path, RunFile};
 use crate::output::{CliError, CliResult};
-use grad_sdk::{PlanRunRequest, RecipeKind};
+use grad_sdk::{AdapterSpecKind, PlanRunRequest, RecipeKind, SplitSpecStrategy};
 use serde_json::{json, Map, Value};
 
-const MAX_RUNS: usize = 100;
+pub(crate) const MAX_RUNS: usize = 100;
 
 // Only hyperparameters belong in the public list of trial values. In particular,
 // free-form recipe fields can contain prompts or integration settings.
 fn validate_axis(key: &str, values: &[Value]) -> CliResult<()> {
     for (i, value) in values.iter().enumerate() {
+        // Keep offline counts within the bounds of the recipe and split specs.
+        let integer = value.as_i64();
+        let number = value.as_f64();
         let valid = match key {
             "schedule" => matches!(value.as_str(), Some("linear" | "cosine" | "constant")),
-            "seed" | "split.seed" | "epochs" | "batch_size" | "group_size" | "adapter.rank"
-            | "adapter.alpha" => value.is_i64(),
-            "lr" => value == "auto" || value.as_f64().is_some_and(|lr| lr > 0.0),
-            "lr_scale"
-            | "warmup"
-            | "optimizer.weight_decay"
-            | "optimizer.grad_clip"
-            | "beta"
-            | "temperature"
-            | "kl_coef" => value.is_number(),
+            "seed" => integer.is_some_and(|n| (0..(1_i64 << 53)).contains(&n)),
+            "split.seed" => integer.is_some_and(|n| n.unsigned_abs() < (1 << 53)),
+            "epochs" => matches!(integer, Some(1..=20)),
+            "batch_size" => matches!(integer, Some(1..=4096)),
+            "group_size" => matches!(integer, Some(2..=64)),
+            "adapter.rank" => matches!(integer, Some(1..=256)),
+            "adapter.alpha" => matches!(integer, Some(1..=512)),
+            "lr" => value == "auto" || number.is_some_and(|n| n > 0.0),
+            "lr_scale" => number.is_some_and(|n| n > 0.0 && n <= 100.0),
+            "warmup" => number.is_some_and(|n| (0.0..=0.5).contains(&n)),
+            "optimizer.weight_decay" => number.is_some_and(|n| (0.0..=1.0).contains(&n)),
+            "optimizer.grad_clip" => number.is_some_and(|n| (0.0..=1000.0).contains(&n)),
+            "beta" => number.is_some_and(|n| n > 0.0),
+            "temperature" => number.is_some_and(|n| n > 0.0 && n <= 2.0),
+            "kl_coef" => number.is_some_and(|n| (0.0..=10.0).contains(&n)),
             _ => {
                 return Err(CliError::usage(format!(
                     "Unsupported sweep parameter '{key}'"
@@ -141,10 +149,26 @@ fn append_group(
                         .entry("adapter")
                         .or_insert_with(|| json!({"kind":"lora"}));
                 }
+                // DPO accepts beta in either location. Override an inherited
+                // loss.beta without sending conflicting values to the planner.
+                if key == "beta" {
+                    if let Some(loss) = run.params.get_mut("loss").and_then(Value::as_object_mut) {
+                        loss.remove("beta");
+                    }
+                }
                 set_path(&mut run.params, key, value.clone());
             }
         }
         let mut request = build_request(run)?;
+        // Paired recipes default to by_group only when split is absent. Adding
+        // split.seed alone must not separate members of a preference group.
+        if base.split.is_none()
+            && matches!(request.recipe.kind, RecipeKind::Dpo | RecipeKind::Reward)
+        {
+            if let Some(split) = &mut request.split {
+                split.strategy = Some(SplitSpecStrategy::ByGroup);
+            }
+        }
         if matches!(
             request.recipe.kind,
             RecipeKind::Router | RecipeKind::Decision
@@ -152,6 +176,24 @@ fn append_group(
             return Err(CliError::usage(
                 "Sweeps are unavailable for fixed-schedule router and decision recipes",
             ));
+        }
+        let kind = &request.recipe.kind;
+        if let Some(key) = selected.keys().find(|key| match key.as_str() {
+            "beta" => *kind != RecipeKind::Dpo,
+            "temperature" | "group_size" | "kl_coef" => *kind != RecipeKind::Grpo,
+            "adapter.rank" | "adapter.alpha" => {
+                matches!(kind, RecipeKind::Embedding | RecipeKind::Cartridge)
+                    || request
+                        .recipe
+                        .adapter
+                        .as_ref()
+                        .is_some_and(|a| a.kind != AdapterSpecKind::Lora)
+            }
+            _ => false,
+        }) {
+            return Err(CliError::usage(format!(
+                "Sweep parameter '{key}' does not apply to this {kind} recipe"
+            )));
         }
         // Compare effective typed requests before assigning unique names. lr is
         // a number-or-auto union, so normalize integers just as the planner does.
@@ -225,6 +267,24 @@ mod tests {
             json!(req.split),
             json!({"strategy":"random","seed":2,"eval_fraction":0.2})
         );
+    }
+
+    #[test]
+    fn split_seed_preserves_implicit_grouping_for_preference_recipes() {
+        for recipe in ["dpo", "reward-model"] {
+            let mut file = base();
+            file.recipe = Some(recipe.into());
+            let grid = json!([{"split.seed":[4,5]}, {"seed":6}]);
+            let explicit = expand(file.clone(), grid.clone()).unwrap();
+            assert_eq!(json!(explicit[0].1.split)["strategy"], "random");
+            file.split = None;
+            let implicit = expand(file, grid).unwrap();
+            assert_eq!(
+                json!(implicit[1].1.split),
+                json!({"strategy":"by_group","seed":5})
+            );
+            assert!(implicit[2].1.split.is_none());
+        }
     }
 
     #[test]
@@ -318,6 +378,81 @@ mod tests {
         ] {
             assert!(expand(base(), grid.clone()).is_err(), "{grid}");
         }
+    }
+
+    #[test]
+    fn checks_axis_ranges_before_counting_runs() {
+        let max_seed = (1_i64 << 53) - 1;
+        let cases = [
+            ("seed", json!([0, max_seed]), json!([-1, max_seed + 1])),
+            (
+                "split.seed",
+                json!([-max_seed, max_seed]),
+                json!([-max_seed - 1, max_seed + 1]),
+            ),
+            ("epochs", json!([1, 20]), json!([0, 21])),
+            ("batch_size", json!([1, 4096]), json!([0, 4097])),
+            ("adapter.rank", json!([1, 256]), json!([0, 257])),
+            ("adapter.alpha", json!([1, 512]), json!([0, 513])),
+            ("lr_scale", json!([0.1, 100]), json!([0, 101])),
+            ("warmup", json!([0, 0.5]), json!([-0.1, 0.51])),
+            ("optimizer.weight_decay", json!([0, 1]), json!([-0.1, 1.1])),
+            ("optimizer.grad_clip", json!([0, 1000]), json!([-0.1, 1001])),
+            ("beta", json!([0.1, 1]), json!([-1, 0])),
+            ("temperature", json!([0.1, 2]), json!([0, 2.1])),
+            ("kl_coef", json!([0, 10]), json!([-0.1, 11])),
+            ("group_size", json!([2, 64]), json!([1, 65])),
+        ];
+        for (key, valid, invalid) in cases {
+            validate_axis(key, valid.as_array().unwrap()).unwrap();
+            for value in invalid.as_array().unwrap() {
+                assert!(
+                    validate_axis(key, std::slice::from_ref(value)).is_err(),
+                    "{key}: {value}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn checks_recipe_specific_sweep_axes() {
+        for (recipe, grid) in [
+            (
+                "grpo",
+                json!({"temperature":[0.5], "group_size":[2], "kl_coef":[0.1]}),
+            ),
+            ("dpo", json!({"beta":[0.1]})),
+        ] {
+            assert!(expand(base(), grid.clone()).is_err());
+            let mut file = base();
+            file.recipe = Some(recipe.into());
+            assert!(expand(file, grid).is_ok());
+        }
+        for recipe in ["cartridge", "embedding"] {
+            let mut file = base();
+            file.recipe = Some(recipe.into());
+            assert!(expand(file, json!({"adapter.rank":[8]})).is_err());
+        }
+        let mut file = base();
+        file.params
+            .insert("adapter".into(), json!({"kind":"prefix_kv"}));
+        assert!(expand(file, json!({"adapter.alpha":[8]})).is_err());
+    }
+
+    #[test]
+    fn sweeping_beta_overrides_a_nested_dpo_loss_only_in_that_group() {
+        let mut file = base();
+        file.recipe = Some("dpo".into());
+        file.params
+            .insert("loss".into(), json!({"kind":"dpo", "beta":0.2}));
+        let trials = expand(file, json!([{"beta":0.3}, {"seed":42}])).unwrap();
+        let swept = &trials[0].1.recipe;
+        assert_eq!(swept.beta, Some(0.3));
+        assert_eq!(json!(swept.loss), json!({"kind":"dpo"}));
+        assert_eq!(
+            json!(trials[1].1.recipe.loss),
+            json!({"kind":"dpo","beta":0.2})
+        );
     }
 
     #[test]

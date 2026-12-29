@@ -1,0 +1,220 @@
+//! Preserve the state needed to inspect or retry a partially completed sweep.
+
+#[path = "../../sdks/rust/tests/support/mock.rs"]
+mod mock;
+
+use mock::{MockServer, Recorded, Reply};
+use serde_json::{json, Value};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+const SEEDS: &str = "sweep: {seed: [1, 2, 3]}";
+const PLAN: &str = "/v1/runs/plan";
+const CREATE: &str = "/v1/runs";
+
+fn train(server: &MockServer, grid: &str, args: &[&str], code: i32) -> Value {
+    let dir = tempfile::tempdir().unwrap();
+    let base = "name: study\ndataset: demo\nrecipe: sft";
+    std::fs::write(dir.path().join("run.yaml"), format!("{base}\n{grid}\n")).unwrap();
+    let result = assert_cmd::cargo::cargo_bin_cmd!("grad")
+        .current_dir(dir.path())
+        .env("HOME", dir.path())
+        .env("XDG_CONFIG_HOME", dir.path())
+        .env_remove("GRADIATED_PROFILE")
+        .env_remove("GRAD_PROJECT")
+        .env("GRAD_TELEMETRY_DISABLED", "1")
+        .args(["--base-url", &server.url, "--api-key", "grad_cli_test"])
+        .args(["train", "-f", "run.yaml", "--max-cost-usd", "1", "--json"])
+        .args(args)
+        .timeout(Duration::from_secs(10))
+        .assert()
+        .code(code);
+    let output = result.get_output();
+    serde_json::from_slice(if code == 0 {
+        &output.stdout
+    } else {
+        &output.stderr
+    })
+    .unwrap()
+}
+
+fn reply(r: &Recorded) -> Reply {
+    let body = r.json();
+    let seed = &body["recipe"]["seed"];
+    match r.path() {
+        "/v1/datasets/demo" => Reply::json(
+            200,
+            json!({"id":"ds_demo", "name":"demo", "version":3, "ready_version":3}),
+        ),
+        PLAN => Reply::json(
+            200,
+            json!({
+                "dataset_version": 3, "resolved_config": {"seed": seed, "split": {"seed": 7}}
+            }),
+        ),
+        CREATE => Reply::json(
+            202,
+            json!({"id": format!("run_{seed}"), "status": "queued"}),
+        ),
+        _ => Reply::problem(404, "not_found", "Unexpected endpoint"),
+    }
+}
+
+#[test]
+fn ignored_split_seed_stops_the_sweep_before_any_create() {
+    // Different training seeds keep both plans distinct even when the server
+    // returns the same split seed for both.
+    let server = MockServer::start(reply);
+    let grid = "sweep: [{seed: 1, split.seed: 7}, {seed: 2, split.seed: 8}]";
+    train(&server, grid, &[], 2);
+    assert_eq!(server.count("POST", PLAN), 2);
+    assert_eq!(server.count("POST", CREATE), 0);
+}
+
+#[test]
+fn retry_with_the_generated_key_replays_identical_requests_after_partial_submission() {
+    let lose_response = AtomicBool::new(true);
+    let fail = AtomicBool::new(true);
+    let server = MockServer::start(move |r| {
+        if r.path() == CREATE && lose_response.swap(false, Ordering::SeqCst) {
+            return Reply::Drop;
+        }
+        if r.path() == CREATE
+            && r.json()["recipe"]["seed"] == 2
+            && fail.swap(false, Ordering::SeqCst)
+        {
+            return Reply::problem(422, "validation_error", "Could not start run");
+        }
+        reply(r)
+    });
+    let error = train(&server, SEEDS, &[], 5);
+    let details = &error["error"]["details"];
+    let key = details["retry_key"].as_str().unwrap();
+    assert_eq!(details["runs"][0]["run_id"], "run_1");
+    assert!(details["runs"][1]["run_id"].is_null());
+    let result = train(&server, SEEDS, &["--idempotency-key", key], 0);
+    assert_eq!(result["data"]["runs"][2]["run_id"], "run_3");
+    let requests = server.requests();
+    let creates: Vec<_> = requests.iter().filter(|r| r.path() == CREATE).collect();
+    // Trial 1 is retried by the SDK, trial 2 fails, then the CLI replays both.
+    assert_eq!(creates.len(), 6);
+    for (original, retry) in [(0, 1), (0, 3), (2, 4)] {
+        let header = creates[original].header("idempotency-key").unwrap();
+        assert_eq!(creates[retry].header("idempotency-key"), Some(header));
+        assert_eq!(creates[retry].body, creates[original].body);
+    }
+}
+
+#[test]
+fn retry_pins_the_original_dataset_and_model_if_both_advance() {
+    const MODEL: &str = "base@2026-12-01-1";
+    const LATEST: &str = "/v1/artifacts/base%40latest";
+    let moved = AtomicBool::new(false);
+    let server = MockServer::start(move |r| {
+        let advanced = moved.load(Ordering::SeqCst);
+        match r.path() {
+            "/v1/datasets/demo" if advanced => Reply::json(
+                200,
+                json!({
+                    "id":"ds_demo", "name":"demo", "version":4, "ready_version":4
+                }),
+            ),
+            LATEST => {
+                let id = if advanced { "base@2026-12-01-2" } else { MODEL };
+                Reply::json(200, json!({"id": id}))
+            }
+            CREATE if !advanced && r.json()["recipe"]["seed"] == 2 => {
+                moved.store(true, Ordering::SeqCst);
+                Reply::problem(422, "validation_error", "Could not start run")
+            }
+            _ => reply(r),
+        }
+    });
+    let result = train(&server, &format!("model: base@latest\n{SEEDS}"), &[], 5);
+    let error = &result["error"];
+    let details = &error["details"];
+    let snapshot = &details["dataset_snapshot"];
+    assert_eq!(snapshot, &json!({"id":"ds_demo","version":3}));
+    assert_eq!(details["model"], MODEL);
+    let hint = error["hint"].as_str().unwrap();
+    let dataset_pin = format!("dataset_snapshot: {snapshot}");
+    let model_pin = format!("model: {}", details["model"]);
+    assert!(
+        hint.contains(&dataset_pin) && hint.contains(&model_pin),
+        "{hint}"
+    );
+
+    let key = details["retry_key"].as_str().unwrap();
+    let pinned = format!("{dataset_pin}\n{model_pin}\n{SEEDS}");
+    train(&server, &pinned, &["--idempotency-key", key], 0);
+    assert_eq!(server.count("GET", "/v1/datasets/demo"), 1);
+    assert_eq!(server.count("GET", LATEST), 1);
+    let requests = server.requests();
+    let creates: Vec<_> = requests.iter().filter(|r| r.path() == CREATE).collect();
+    assert_eq!(creates.len(), 5);
+    for req in requests.iter().filter(|r| r.method == "POST") {
+        assert_eq!(&req.json()["dataset_snapshot"], snapshot);
+        assert_eq!(req.json()["recipe"]["model"], MODEL);
+    }
+    for i in 0..2 {
+        assert_eq!(creates[i].body, creates[i + 2].body);
+        assert_eq!(
+            creates[i].header("idempotency-key"),
+            creates[i + 2].header("idempotency-key")
+        );
+    }
+}
+
+fn polling_server(statuses: &'static [&'static str]) -> MockServer {
+    MockServer::start(move |r| {
+        let Some(id) = r.path().strip_prefix("/v1/runs/run_") else {
+            return reply(r);
+        };
+        let seed: usize = id.parse().unwrap();
+        Reply::json(
+            200,
+            json!({
+                "id": format!("run_{seed}"), "status": statuses[seed - 1],
+                "eval_report": {"metric_name": "eval_loss", "eval_loss": seed}
+            }),
+        )
+    })
+}
+
+#[test]
+fn timeout_includes_other_results_and_the_slow_runs_latest_status() {
+    let server = polling_server(&["running", "failed", "completed"]);
+    let result = train(&server, SEEDS, &["--wait", "--timeout", "1"], 1);
+    let error = &result["error"];
+    assert_eq!(error["code"], "timeout");
+    let details = &error["details"];
+    assert!(details["retry_key"].is_string());
+    let runs = &details["runs"];
+    assert_eq!(runs[0]["status"], "running");
+    assert_eq!(runs[1]["status"], "failed");
+    assert_eq!(runs[2]["status"], "completed");
+    assert_eq!(details["metrics"][0]["count"], 1);
+    assert_eq!(details["metrics"][0]["mean"], 3.0);
+    assert_eq!(server.count("GET", "/v1/runs/run_3"), 1);
+}
+
+#[test]
+fn wait_keeps_every_terminal_status_and_aggregates_only_completed_trials() {
+    let statuses = &[
+        "failed",
+        "cancelled",
+        "stopped_budget",
+        "stopped_balance",
+        "completed",
+        "completed",
+    ];
+    let server = polling_server(statuses);
+    let result = train(&server, "sweep: {seed: [1, 2, 3, 4, 5, 6]}", &["--wait"], 7);
+    assert_eq!(result["error"]["code"], "sweep_failed");
+    let details = &result["error"]["details"];
+    for (i, status) in statuses.iter().enumerate() {
+        assert_eq!(details["runs"][i]["status"], *status);
+    }
+    assert_eq!(details["metrics"][0]["count"], 2);
+    assert_eq!(details["metrics"][0]["mean"], 5.5);
+}

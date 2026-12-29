@@ -1131,6 +1131,7 @@
               },
               "seed": {
                 "type": "integer",
+                "format": "int64",
                 "minimum": 0,
                 "maximum": 9007199254740991,
                 "description": "Controls training randomness such as example order. Defaults to split.seed. Setting it leaves the train/eval split unchanged."
@@ -2232,6 +2233,7 @@
               },
               "seed": {
                 "type": "integer",
+                "format": "int64",
                 "minimum": 0,
                 "maximum": 9007199254740991,
                 "description": "Controls training randomness such as example order. Defaults to split.seed. Setting it leaves the train/eval split unchanged."

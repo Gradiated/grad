@@ -7,34 +7,39 @@ use crate::cli::{RunSpecArgs, TrainingCompute};
 use crate::commands::{cloud_endpoint, on_interrupt, positive, projects, Ctx};
 use crate::output::{self, CliError, CliResult};
 use crate::tui::inline::sanitize_inline_text;
-use grad_sdk::{
-    Client, CreateOptions, DatasetSnapshot, Error, PlanRunRequest, RunStatus, WaitOptions,
-};
+use futures_util::{stream, StreamExt};
+use grad_sdk::{Client, CreateOptions, DatasetSnapshot, PlanRunRequest, RunStatus, WaitOptions};
 use report::Report;
 use serde_json::{json, Value};
 use std::time::Duration;
 
 /// A flag targeting a swept field would silently change which runs get paid for.
 pub(super) fn merge_axes(args: &RunSpecArgs, file: &mut RunFile) -> CliResult {
-    let Some(grid) = &mut file.sweep else {
-        if let Some(seeds) = &args.seeds {
-            if args
-                .set
-                .iter()
-                .any(|s| s.split_once('=').is_some_and(|(k, _)| k.trim() == "seed"))
-            {
-                return Err(CliError::usage("Choose either --seeds or --set seed."));
-            }
-            file.sweep = Some(json!({"seed": seeds}));
-        }
+    let seeds_only = file.sweep.is_none();
+    if seeds_only && args.seeds.is_none() {
         return Ok(());
-    };
+    }
+    let grid = file.sweep.get_or_insert_with(|| json!({}));
     let groups = match grid {
         Value::Array(groups) => groups.as_mut_slice(),
         _ => std::slice::from_mut(grid),
     };
+    // Bound the expansion before copying a potentially long seed list into every group.
+    let max = trainfile::sweep::MAX_RUNS;
+    if groups
+        .len()
+        .saturating_mul(args.seeds.as_ref().map_or(1, Vec::len))
+        > max
+    {
+        return Err(CliError::usage(format!(
+            "A sweep can contain at most {max} runs"
+        )));
+    }
     for group in groups {
-        let Some(fields) = group.as_object_mut().filter(|m| !m.is_empty()) else {
+        let Some(fields) = group
+            .as_object_mut()
+            .filter(|m| seeds_only || !m.is_empty())
+        else {
             return Err(CliError::usage(
                 "Each sweep group must be a non-empty mapping.",
             ));
@@ -63,12 +68,23 @@ pub(super) fn merge_axes(args: &RunSpecArgs, file: &mut RunFile) -> CliResult {
                 "kl_coef" => args.kl_coef.is_some(),
                 _ => false,
             };
-            if flagged
-                || args
-                    .set
-                    .iter()
-                    .any(|s| s.split_once('=').is_some_and(|(k, _)| k.trim() == key))
-            {
+            let overridden = args.set.iter().any(|s| {
+                let Some((flag, _)) = s.split_once('=') else {
+                    return false;
+                };
+                let flag = flag.trim();
+                let path = if key == "beta" { "loss.beta" } else { key };
+                flag == key
+                    || flag == path
+                    || flag
+                        .split_once('.')
+                        .is_some_and(|(parent, _)| parent == key)
+                    || path.split_once('.').is_some_and(|(parent, field)| {
+                        flag == parent
+                            && file.params.get(parent).and_then(|v| v.get(field)).is_some()
+                    })
+            });
+            if flagged || overridden {
                 return Err(CliError::usage(format!(
                     "'{key}' is set by both a flag and the sweep. Remove one of them."
                 )));
@@ -80,7 +96,16 @@ pub(super) fn merge_axes(args: &RunSpecArgs, file: &mut RunFile) -> CliResult {
 
 fn per_run_limit(total: f64, count: usize) -> CliResult<f64> {
     // Billing rounds each run to nano-USD. Leave any remainder unallocated.
-    let nanos = (total * 1e9 / count as f64).floor();
+    // Decimal whole-nano totals like $2.01 can land just below an integer
+    // after multiplication. Snap only if the integer represents the same cap.
+    let scaled = total * 1e9;
+    let whole = scaled.round();
+    let budget = if whole / 1e9 == total {
+        whole
+    } else {
+        scaled.floor()
+    };
+    let nanos = (budget / count as f64).floor();
     if nanos < 1.0 || !nanos.is_finite() {
         return Err(CliError::usage(
             "The sweep budget must allow at least one nano-USD per run.",
@@ -107,19 +132,19 @@ async fn snapshot(client: &Client, req: &PlanRunRequest) -> CliResult<DatasetSna
 
 pub(super) async fn run(ctx: &Ctx, args: &TrainArgs, file: RunFile, grid: Value) -> CliResult {
     let total = positive(file.max_cost_usd, "max_cost_usd")?;
+    let base_seed = file.params.contains_key("seed");
     let mut trials = trainfile::sweep::expand(file, grid)?;
+    if base_seed
+        && trials
+            .iter()
+            .any(|(params, _)| params.get("seed").is_some())
+    {
+        ctx.out
+            .warn("Swept training seeds override the base seed in the run file for those trials.");
+    }
     let limit = total
         .map(|cap| per_run_limit(cap, trials.len()))
         .transpose()?;
-    if args.count {
-        ctx.out.line(trials.len().to_string());
-        let runs: Vec<_> = trials.iter().map(|(parameters, req)| {
-            json!({"name":req.name, "parameters":parameters, "max_cost_usd":limit})
-        }).collect();
-        return ctx
-            .out
-            .done(&json!({"run_count":runs.len(), "runs":runs, "max_cost_usd":total}));
-    }
     if matches!(
         args.compute(),
         Some(TrainingCompute::Local | TrainingCompute::Worker(_))
@@ -151,6 +176,15 @@ pub(super) async fn run(ctx: &Ctx, args: &TrainArgs, file: RunFile, grid: Value)
             "Sweeps do not support separately billed checkpoint evals. Remove recipe.evals.",
         ));
     }
+    if args.count {
+        ctx.out.line(trials.len().to_string());
+        let runs: Vec<_> = trials.iter().map(|(parameters, req)| {
+            json!({"name":req.name, "parameters":parameters, "max_cost_usd":limit})
+        }).collect();
+        return ctx
+            .out
+            .done(&json!({"run_count":runs.len(), "runs":runs, "max_cost_usd":total}));
+    }
     let client = ctx.client().await?;
     let cloud = cloud_endpoint(client.base_url());
     if !cloud && args.compute() == Some(TrainingCompute::Cloud) {
@@ -171,7 +205,7 @@ pub(super) async fn run(ctx: &Ctx, args: &TrainArgs, file: RunFile, grid: Value)
         other => other.clone(),
     };
     let mut warnings = std::collections::BTreeMap::<String, Vec<String>>::new();
-    let mut report = Report::new(pin.clone(), total);
+    let mut report = Report::new(pin.clone(), model.clone(), total);
     for (parameters, req) in &mut trials {
         req.project = project.clone();
         req.recipe.model = model.clone();
@@ -185,14 +219,30 @@ pub(super) async fn run(ctx: &Ctx, args: &TrainArgs, file: RunFile, grid: Value)
         })?;
         if plan.dataset_version != pin.version
             || (req.recipe.seed.is_some() && req.recipe.seed != plan.resolved_config.seed)
+            || req
+                .split
+                .as_ref()
+                .and_then(|s| s.seed)
+                .is_some_and(|seed| seed != plan.resolved_config.split.seed)
         {
             return Err(CliError::usage(format!(
-                "The server did not honor the dataset version or training seed for {}. Update the server before running this sweep.",
+                "The server did not honor the dataset version, training seed or split seed for {}. No runs were submitted.",
                 req.name
             )));
         }
         if plan.labeling.is_some() || plan.cost_breakdown.eval_usd > 0.0 {
             return Err(CliError::usage("Sweeps do not support separate labeling or evaluation charges. Use an already labeled dataset."));
+        }
+        if limit.is_some_and(|cap| plan.estimated_cost_usd > cap)
+            && !plan.warnings.iter().any(|w| w.contains("stopped_budget"))
+        {
+            warnings
+                .entry(
+                    "The estimate exceeds this run's share of the budget. Training may stop early."
+                        .into(),
+                )
+                .or_default()
+                .push(req.name.clone());
         }
         for warning in &plan.warnings {
             warnings
@@ -200,7 +250,7 @@ pub(super) async fn run(ctx: &Ctx, args: &TrainArgs, file: RunFile, grid: Value)
                 .or_default()
                 .push(req.name.clone());
         }
-        report.add(req, parameters.take(), &plan);
+        report.add(req, parameters.take(), plan)?;
     }
     for (warning, names) in warnings {
         let scope = if names.len() == trials.len() {
@@ -246,7 +296,7 @@ async fn submit(
         Some(key) => format!("--idempotency-key {key}"),
         None => "the same --idempotency-key".into(),
     };
-    let hint = format!("Submitted runs keep going. Retry the unchanged sweep with {retry}.");
+    let hint = report.retry_hint(&retry);
     on_interrupt(&hint);
     // Keep the index stable across retries. A changed request for an existing
     // slot must hit the server's conflict check instead of becoming a new job.
@@ -267,7 +317,10 @@ async fn submit(
 
     if args.wait {
         let timeout = Duration::from_secs(args.timeout.unwrap_or(86_400));
-        match tokio::time::timeout(timeout, wait(client, &mut report)).await {
+        let outcome = tokio::time::timeout(timeout, wait(client, &mut report)).await;
+        report.aggregate();
+        report.print_results(&ctx.out);
+        match outcome {
             Err(_) => {
                 return Err(report.error(
                     CliError::general("timeout", "Timed out waiting for sweep results.").hint(hint),
@@ -276,7 +329,6 @@ async fn submit(
             Ok(Err(err)) => return Err(report.error(err.hint(hint))),
             Ok(Ok(())) => {}
         }
-        report.print_results(&ctx.out);
         if report
             .runs
             .iter()
@@ -293,23 +345,43 @@ async fn submit(
 }
 
 async fn wait(client: &Client, report: &mut Report) -> CliResult {
-    let opts = WaitOptions {
-        timeout: None,
-        ..Default::default()
-    };
-    for trial in &mut report.runs {
-        if trial.status.as_ref().is_some_and(RunStatus::is_terminal) {
-            continue;
+    // Poll in bounded rounds so a slow run cannot hide completed siblings.
+    // Record each response immediately, including when the overall wait expires.
+    let opts = WaitOptions::default();
+    let mut interval = opts.interval;
+    let mut errors = vec![0; report.runs.len()];
+    loop {
+        let pending: Vec<_> = report
+            .runs
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| !row.status.as_ref().is_some_and(RunStatus::is_terminal))
+            .filter_map(|(i, row)| Some((i, row.run_id.clone()?)))
+            .collect();
+        let mut responses = stream::iter(pending)
+            .map(|(i, id)| async move { (i, client.runs().get(&id).await) })
+            .buffer_unordered(5);
+        let mut waiting = false;
+        while let Some((i, result)) = responses.next().await {
+            match result {
+                Ok(run) => {
+                    errors[i] = 0;
+                    waiting |= !run.status.is_terminal();
+                    report.runs[i].record(&run);
+                }
+                Err(e) if e.is_transient() && errors[i] < opts.max_transient_errors => {
+                    errors[i] += 1;
+                    waiting = true;
+                }
+                Err(e) => return Err(e.into()),
+            }
         }
-        let Some(id) = &trial.run_id else { continue };
-        match client.runs().wait(id, &opts).await {
-            Ok(run) => trial.record(&run),
-            Err(Error::RunFailed(run)) => trial.record(&run),
-            Err(e) => return Err(e.into()),
+        if !waiting {
+            return Ok(());
         }
+        tokio::time::sleep(interval).await;
+        interval = (interval * 2).min(opts.max_interval);
     }
-    report.aggregate();
-    Ok(())
 }
 
 #[cfg(test)]
@@ -318,6 +390,9 @@ mod tests {
     #[test]
     fn budgets_round_down_at_billing_precision() {
         assert_eq!(per_run_limit(1.0, 6).unwrap(), 0.166666666);
+        assert_eq!(per_run_limit(2.01, 3).unwrap(), 0.67);
+        assert_eq!(per_run_limit(15e-9, 15).unwrap(), 1e-9);
+        assert!(per_run_limit(14.99e-9, 15).is_err());
         assert!(per_run_limit(1e-9, 2).is_err());
     }
 }

@@ -1,13 +1,27 @@
 use super::super::compact_json;
-use crate::output::{num, opt, usd, CliError, Out};
-use grad_sdk::{DatasetSnapshot, PlanRunRequest, PlanRunResponse, Run, RunStatus};
+use crate::output::{num, opt, usd, CliError, CliResult, Out};
+use crate::tui::inline::sanitize_inline_text;
+use grad_sdk::{
+    DatasetSnapshot, PlanRunRequest, PlanRunResponse, ResolvedRunConfig, Run, RunStatus,
+};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
+fn amount(value: f64) -> String {
+    if value > 0.0 && value < 0.0001 {
+        format!("${value:.9}")
+    } else {
+        usd(value)
+    }
+}
+
 #[derive(Serialize)]
 pub(super) struct Report {
     dataset_snapshot: DatasetSnapshot,
+    model: Option<String>,
+    #[serde(skip)]
+    configs: Vec<ResolvedRunConfig>,
     run_count: usize,
     estimated_cost_usd: f64,
     max_cost_usd: Option<f64>,
@@ -24,8 +38,13 @@ pub(super) struct Trial {
     estimated_cost_usd: f64,
     max_cost_usd: Option<f64>,
     split_seed: i64,
+    training_seed: i64,
+    #[serde(skip)]
+    group: usize,
     pub run_id: Option<String>,
     pub status: Option<RunStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
     cost_usd: Option<f64>,
     artifact_id: Option<String>,
     metric_name: Option<String>,
@@ -45,6 +64,7 @@ impl Trial {
     pub fn record(&mut self, run: &Run) {
         self.run_id = Some(run.id.clone());
         self.status = Some(run.status.clone());
+        self.error = run.error.clone();
         self.artifact_id = run.artifact_id.clone();
         self.cost_usd = Some(run.cost_usd);
         if let Some(report) = &run.eval_report {
@@ -59,9 +79,15 @@ impl Trial {
 }
 
 impl Report {
-    pub fn new(dataset_snapshot: DatasetSnapshot, max_cost_usd: Option<f64>) -> Self {
+    pub fn new(
+        dataset_snapshot: DatasetSnapshot,
+        model: Option<String>,
+        max_cost_usd: Option<f64>,
+    ) -> Self {
         Self {
             dataset_snapshot,
+            model,
+            configs: vec![],
             run_count: 0,
             max_cost_usd,
             estimated_cost_usd: 0.0,
@@ -71,7 +97,36 @@ impl Report {
         }
     }
 
-    pub fn add(&mut self, req: &PlanRunRequest, parameters: Value, plan: &PlanRunResponse) {
+    pub fn add(
+        &mut self,
+        req: &PlanRunRequest,
+        parameters: Value,
+        plan: PlanRunResponse,
+    ) -> CliResult {
+        // Defaults and learning-rate rounding can make different requests
+        // equivalent. Ignore provenance and group by every setting except seed.
+        let mut config = plan.resolved_config;
+        config.name.clear();
+        config.lr_source.clear();
+        let split_seed = config.split.seed;
+        let training_seed = config.seed.take().unwrap_or(split_seed);
+        let group = match self.configs.iter().position(|other| other == &config) {
+            Some(index) => index,
+            None => {
+                self.configs.push(config);
+                self.configs.len() - 1
+            }
+        };
+        if let Some(row) = self
+            .runs
+            .iter()
+            .find(|r| r.group == group && r.training_seed == training_seed)
+        {
+            return Err(CliError::usage(format!(
+                "{} resolves to the same configuration as {}. Remove the duplicate. No runs were submitted.",
+                req.name, row.name
+            )));
+        }
         self.run_count += 1;
         self.estimated_cost_usd += plan.estimated_cost_usd;
         self.runs.push(Trial {
@@ -79,9 +134,22 @@ impl Report {
             parameters,
             estimated_cost_usd: plan.estimated_cost_usd,
             max_cost_usd: req.max_cost_usd,
-            split_seed: plan.resolved_config.split.seed,
+            split_seed,
+            training_seed,
+            group,
             ..Default::default()
         });
+        Ok(())
+    }
+
+    pub fn retry_hint(&self, key: &str) -> String {
+        let pin = json!(self.dataset_snapshot);
+        let model = self
+            .model
+            .as_ref()
+            .map(|m| format!(" and `model: {}`", json!(m)))
+            .unwrap_or_default();
+        format!("Submitted runs keep going. Retry with {key} and the same settings. Pin `dataset_snapshot: {pin}`{model} in the run file and omit flags overriding these pins.")
     }
 
     pub fn error(&self, mut err: CliError) -> CliError {
@@ -99,18 +167,20 @@ impl Report {
             else {
                 continue;
             };
-            let mut params = row.parameters.clone();
-            if params
-                .as_object_mut()
-                .and_then(|p| p.remove("seed"))
-                .is_none()
+            if !self
+                .runs
+                .iter()
+                .any(|r| r.group == row.group && r.parameters.get("seed").is_some())
             {
                 continue;
             }
-            params.sort_all_objects();
-            let (_, values) = groups
-                .entry((metric, params.to_string()))
-                .or_insert_with(|| (params, Vec::new()));
+            let (_, values) = groups.entry((metric, row.group)).or_insert_with(|| {
+                let mut params = row.parameters.clone();
+                if let Some(fields) = params.as_object_mut() {
+                    fields.remove("seed");
+                }
+                (params, Vec::new())
+            });
             values.push(value);
         }
         self.metrics = groups
@@ -134,14 +204,17 @@ impl Report {
     }
 
     pub fn print_plan(&self, out: &Out) {
+        if let Some(model) = &self.model {
+            out.line(format!("Model · {}", sanitize_inline_text(model)));
+        }
         out.line(format!(
             "Sweep · {} runs · dataset {} v{} · estimated {}{}",
             self.runs.len(),
             self.dataset_snapshot.id,
             self.dataset_snapshot.version,
-            usd(self.estimated_cost_usd),
+            amount(self.estimated_cost_usd),
             self.max_cost_usd
-                .map(|cap| format!(" · total limit {}", usd(cap)))
+                .map(|cap| format!(" · total limit {}", amount(cap)))
                 .unwrap_or_default()
         ));
         out.table(
@@ -152,8 +225,8 @@ impl Report {
                     vec![
                         r.name.clone(),
                         compact_json(&r.parameters),
-                        usd(r.estimated_cost_usd),
-                        opt(&r.max_cost_usd.map(usd)),
+                        amount(r.estimated_cost_usd),
+                        opt(&r.max_cost_usd.map(amount)),
                     ]
                 })
                 .collect(),
@@ -169,7 +242,7 @@ impl Report {
                     vec![
                         r.name.clone(),
                         opt(&r.status),
-                        opt(&r.cost_usd.map(usd)),
+                        opt(&r.cost_usd.map(amount)),
                         opt(&r.metric_name),
                         opt(&r.metric_value.map(num)),
                         opt(&r.artifact_id),
@@ -177,6 +250,11 @@ impl Report {
                 })
                 .collect(),
         );
+        for r in &self.runs {
+            if let Some(error) = &r.error {
+                out.note(format!("{} · {}", r.name, sanitize_inline_text(error)));
+            }
+        }
         for m in &self.metrics {
             let params = compact_json(&m.parameters);
             out.line(format!(
