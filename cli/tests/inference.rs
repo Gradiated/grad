@@ -677,6 +677,7 @@ async fn explicit_override_of_cached_engine_shares_served_worker_and_retunes_idl
     kill_worker(original);
     let response = reqwest::Client::builder()
         .no_proxy()
+        .timeout(std::time::Duration::from_secs(200))
         .build()
         .unwrap()
         .post(format!("http://127.0.0.1:{port}/v1/chat/completions"))
@@ -686,6 +687,17 @@ async fn explicit_override_of_cached_engine_shares_served_worker_and_retunes_idl
         .unwrap();
     assert!(response.status().is_success(), "{response:?}");
     assert_ne!(pid(), original);
+
+    // Reloading new weights changes the model but keeps the executable.
+    let restarted = pid();
+    kill_worker(restarted);
+    std::fs::write(&model, "updated weights").unwrap();
+    let reloaded = result(
+        grad(&home).env("GRAD_LLAMA_SERVER", dir.join("llama-server-b123")),
+        &serve,
+    );
+    assert_eq!(reloaded["ok"], true, "{reloaded}");
+    assert_ne!(pid(), restarted);
 
     // The replacement still reports the admitted build after eviction.
     std::fs::remove_dir_all(&dir).unwrap();
@@ -702,6 +714,7 @@ async fn explicit_override_of_cached_engine_shares_served_worker_and_retunes_idl
     let snapshot: Value = reqwest::Client::builder()
         .unix_socket(socket)
         .no_proxy()
+        .timeout(std::time::Duration::from_secs(200))
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .unwrap()

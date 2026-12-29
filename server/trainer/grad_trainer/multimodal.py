@@ -286,17 +286,22 @@ class MediaItem:
         return cls(kind="audio", mime="audio/wav", raw_bytes=raw)
 
 
-def check_media_counts(items: Sequence[MediaItem], *, where: str = "datum") -> None:
+def media_limit_error(items: Sequence[MediaItem]) -> str | None:
+    """Return the first exceeded single-datum media limit, if any."""
     images = sum(1 for m in items if m.kind == "image")
     audios = sum(1 for m in items if m.kind == "audio")
     if images > MAX_IMAGES_PER_DATUM:
-        raise RecipeDataError(f"{where}: {images} images exceed the maximum of {MAX_IMAGES_PER_DATUM} per item.")
+        return f"{images} images exceed the maximum of {MAX_IMAGES_PER_DATUM} per item."
     if audios > MAX_AUDIO_PER_DATUM:
-        raise RecipeDataError(f"{where}: {audios} audio clips exceed the maximum of {MAX_AUDIO_PER_DATUM} per item.")
+        return f"{audios} audio clips exceed the maximum of {MAX_AUDIO_PER_DATUM} per item."
     if images + audios > MAX_MEDIA_ITEMS_PER_DATUM:
-        raise RecipeDataError(
-            f"{where}: {images + audios} media items exceed the maximum of {MAX_MEDIA_ITEMS_PER_DATUM} per item."
-        )
+        return f"{images + audios} media items exceed the maximum of {MAX_MEDIA_ITEMS_PER_DATUM} per item."
+    return None
+
+
+def check_media_counts(items: Sequence[MediaItem], *, where: str = "datum") -> None:
+    if error := media_limit_error(items):
+        raise RecipeDataError(f"{where}: {error}")
 
 
 def parse_media_list(

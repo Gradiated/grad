@@ -49,16 +49,24 @@ impl Pending {
         *self.gpu.lock().unwrap() = host.map(|h| (pid.unwrap_or_default(), h));
     }
 
-    fn new(spec: &Spec, revision: &Revision, serving: bool) -> Arc<Self> {
-        Self::with_runtime(spec, revision, serving, assets::managed_runtime(spec))
-    }
-
-    fn with_runtime(
+    fn new(
         spec: &Spec,
         revision: &Revision,
         serving: bool,
-        managed_runtime: Option<String>,
+        previous: Option<&Worker>,
     ) -> Arc<Self> {
+        // A reload can change weights or launch settings after the cache
+        // symlink disappears. Runtime identity belongs to the executable.
+        let managed_runtime = match previous {
+            Some(old)
+                if old.spec.binary == spec.binary
+                    && old.spec.execution == spec.execution
+                    && old.spec.managed == spec.managed =>
+            {
+                old.managed_runtime.clone()
+            }
+            _ => assets::managed_runtime(spec),
+        };
         // Reserve the minimum only while the fitter is still choosing a placement.
         let initial = assets::gpu::can_offload(spec).then(|| memory::HostProjection {
             bytes: memory::minimum_host(spec.base.as_ref().unwrap_or(&spec.model)),
@@ -279,13 +287,7 @@ impl Manager {
         }
         let reservation = calibration::reserve_worker()?;
         let (spec, env) = (spec.clone(), env.clone());
-        // Recovery can still launch the resolved executable after its cache
-        // symlink is gone. Keep its identity throughout the restart.
-        let pending = if replacing {
-            Pending::new(&spec, &revision, serving)
-        } else {
-            Pending::with_runtime(&spec, &revision, serving, old.managed_runtime.clone())
-        };
+        let pending = Pending::new(&spec, &revision, serving, Some(old));
         // Memory pressure can clear before the next request. Keep the endpoint
         // and its owners registered while the exited worker reserves no RAM.
         m.pending = Arc::downgrade(&pending);
@@ -447,7 +449,12 @@ impl Manager {
         // between reaping the previous process and starting its successor.
         let reservation = calibration::reserve_worker()?;
         let socket = m.reserve_port(access)?;
-        let pending = Pending::new(&spec, &revision, matches!(access, Access::Serve { .. }));
+        let pending = Pending::new(
+            &spec,
+            &revision,
+            matches!(access, Access::Serve { .. }),
+            m.workers.get(&id),
+        );
 
         m.pending = Arc::downgrade(&pending);
         let previous: Vec<_> = replaced
@@ -658,7 +665,7 @@ fn pending_gpu_load_reserves_host_buffers_for_the_base_model() {
     fs::write(&spec.path, "weights").unwrap();
     spec.base = Some(spec.model);
     spec.model = "trained".into();
-    let pending = Pending::new(&spec, &Revision::read(&spec).unwrap(), false);
+    let pending = Pending::new(&spec, &Revision::read(&spec).unwrap(), false, None);
     let (settings, reserved) = pending.snapshot();
     let initial = memory::minimum_host("qwen/qwen3.8-27b");
     assert_eq!(settings.estimated_bytes, initial);
@@ -689,7 +696,7 @@ async fn failed_device_discovery_preserves_mapped_weights_and_pending_buffers() 
     spec.path = dir.path().join("model.gguf");
     fs::write(&spec.path, "weights").unwrap();
     let revision = Revision::read(&spec).unwrap();
-    let pending = Pending::new(&spec, &revision, false);
+    let pending = Pending::new(&spec, &revision, false, None);
     let mut cmd = tokio::process::Command::new(&spec.binary);
     let required = spec.estimated_bytes(revision.bytes);
     let plan = assets::gpu::place(&mut cmd, &spec, required, 16 << 30, 0, None)

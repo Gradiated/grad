@@ -41,7 +41,7 @@ from .backends.runtime import AdapterPrecision, TorchRuntime
 from .errors import RecipeConfigError, RecipeDataError
 from .losses import CrossEntropy, Datum, Loss
 from .models import ResolvedModel, describe_model, resolve_model
-from .multimodal import MediaItem, build_mm_inputs, group_mm_rows, load_processor, tokenize_multimodal
+from .multimodal import MediaItem, build_mm_inputs, group_mm_rows, load_processor, media_limit_error, tokenize_multimodal
 from .sampler import HFSampler, SampleItem, Sampler, StreamCallback, _estimate_base_bytes_from_path, make_sampler
 from .telemetry import setup_step
 from .templates import end_of_turn_ids, render_chat
@@ -563,14 +563,13 @@ class LoraEngine:
             )
             if prepared.needs_batch_context and groups:
                 # A mixed batch can split solely to keep text on varlen attention.
-                # Token counts don't bound encoder activations. During training,
-                # retain a text graph alongside at most one media datum, which
-                # has its own (smaller) image and audio limits.
-                media_rows = sum(bool(datums[i].media) for i in examples)
+                # Retain both graphs only if all images and audio together
+                # fit the media limits for one datum, regardless of row count.
+                media = [item for i in examples for item in datums[i].media]
                 combined = (
                     self.varlen and len(groups) == 2
-                    and 0 < media_rows < len(examples)
-                    and (not backward or media_rows == 1)
+                    and bool(media) and any(not datums[i].media for i in examples)
+                    and (not backward or media_limit_error(media) is None)
                     and len(examples) * max(len(datums[i].tokens) for i in examples) <= self.micro_batch_tokens
                 )
                 if len(groups) == 1 or combined:

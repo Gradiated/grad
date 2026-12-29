@@ -195,21 +195,28 @@ class PromotedLossesTests(TorchCase):
                 self.assertAlmostEqual(result["loss"], split["loss"], places=6)
                 self.assertAlmostEqual(result["kl_ref"], split["kl_ref"], places=6)
 
-            # Even within the token budget, a full media batch needs to
-            # release the text graph before training the media encoder.
+            # Count media across rows. The same combined budget applies
+            # whether the items are spread across one or several examples.
             eng.micro_batch_tokens = 3 * max(len(d.tokens) for d in rows)
-            for item, count in (
-                (rows[1].media[0], MAX_IMAGES_PER_DATUM),
-                (MediaItem("audio", "audio/wav", b""), MAX_AUDIO_PER_DATUM),
+            image = rows[1].media[0]
+            audio = MediaItem("audio", "audio/wav", b"")
+            images = (image,) * MAX_IMAGES_PER_DATUM
+            clips = (audio,) * MAX_AUDIO_PER_DATUM
+            for first, second, calls in (
+                ((image,), (image,), 2),
+                (images[:-1], (image,), 2),
+                (clips[:-1], (audio,), 2),
+                (images, (image,), 4),
+                (clips, (audio,), 4),
+                (images, (audio,), 4),
             ):
-                media_row = replace(rows[1], media=(item,) * count)
-                batch = [rows[0], media_row, media_row]
+                batch = [rows[0], replace(rows[1], media=first), replace(rows[1], media=second)]
                 forward.reset_mock()
                 score = eng.forward_backward(batch, KTO(), backward=False)
                 self.assertEqual(forward.call_count, 2)
                 forward.reset_mock()
                 trained = eng.forward_backward(batch, KTO())
-                self.assertEqual(forward.call_count, 4)
+                self.assertEqual(forward.call_count, calls)
                 self.assertAlmostEqual(score["loss"], trained["loss"], places=6)
 
     def test_kto_saved_forwards_restore_grad_mode_and_roll_back_on_abort(self) -> None:
