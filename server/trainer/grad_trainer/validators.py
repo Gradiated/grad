@@ -40,11 +40,17 @@ _MAX_MATH_DEPTH = 48
 _NUMBER_RE = re.compile(r"(?<!\d)-?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)")
 # The possessive *+ repeats match the same text as plain ones here, without cubic backtracking
 # over a long run of asterisks or spaces after "Answer".
-_CHOICE_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"(?:[Aa]nswer|ANSWER)(?:\s+is)?\**+\s*+[:：]?\**+\s*+(?:\(([A-Pa-p])\)|\**([A-HJ-P]|I(?!\s+[a-z]|['’]))\b)"),
+_LABELED_CHOICE_RE = re.compile(
+    r"(?P<final>\b(?:[Ff]inal|FINAL)[ \t]+(?=(?:[Aa]nswer|ANSWER)\b))?(?:[Aa]nswer|ANSWER)"
+    r"(?:\s+is)?\**+\s*+[:：]?\**+\s*+"
+    r"(?:\((?P<parenthesized>[A-Pa-p])\)|\**(?P<bare>[A-HJ-P]|I(?!\s+[a-z]|['’]))\b)"
+)
+_BARE_CHOICE_PATTERNS = (
     re.compile(r"^\s*\(?([A-Pa-p])[).:\s]*$"),
     re.compile(r"^\s*\(?([A-P])[).:]"),
 )
+_CHOICE_QUOTES = {"'": "'", '"': '"', "`": "`", "‘": "’", "“": "”"}
+_CHOICE_QUOTE_END_RE = re.compile(r"\**+[.!?]?(['\"`’”])")
 _BOXED_RE = re.compile(r"\\(?:boxed|fbox)\b")
 _BRACE_TOKEN_RE = re.compile(r"\\.|[{}]", re.DOTALL)
 _ANSWER_LINE_RE = re.compile(
@@ -197,18 +203,33 @@ def final_number_matches(output: str, reference: str | None) -> bool:
 
 
 def choice_matches(output: str, reference: str | None) -> bool:
-    """Multiple choice: the chosen letter (``Answer: C``, ``(C)``, ``C.``) matches ``reference``."""
+    """Match ``reference`` against a choice, preferring the last explicit final answer."""
     if reference is None:
         return False
     want = reference.strip().upper()
     if not want:
         return False
-    for pattern in _CHOICE_PATTERNS:
-        m = pattern.search(output)
-        if m:
-            letter = m.group(1) or m.group(2)
-            if letter:
-                return letter.upper() == want
+    text = output.strip()
+    first = final = None
+    for match in _LABELED_CHOICE_RE.finditer(text):
+        start, end = match.span()
+        if start and (quote := _CHOICE_QUOTES.get(text[start - 1])):
+            closing = _CHOICE_QUOTE_END_RE.match(text, end)
+            # Keep a reply that consists entirely of a quoted answer.
+            if closing and closing.group(1) == quote and (start != 1 or closing.end() != len(text)):
+                continue
+        letter = match.group("parenthesized") or match.group("bare")
+        if match.group("final"):
+            final = letter
+        elif first is None:
+            first = letter
+    chosen = final or first
+    if chosen is not None:
+        return chosen.upper() == want
+    for pattern in _BARE_CHOICE_PATTERNS:
+        match = pattern.search(text)
+        if match:
+            return match.group(1).upper() == want
     return False
 
 

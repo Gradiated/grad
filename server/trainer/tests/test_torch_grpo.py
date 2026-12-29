@@ -13,6 +13,7 @@ import numpy as np
 
 from helpers import QWEN_ID, Recorder, TorchCase, run_recipe
 
+from grad_trainer.benchmarks import CHOICE_INSTRUCTION
 from grad_trainer.bundles import bundle_directory, read_artifact_bundle
 from grad_trainer.engine import LoraEngine
 from grad_trainer.errors import RecipeConfigError, RecipeDataError
@@ -240,6 +241,24 @@ class ValidatorTests(unittest.TestCase):
             "Answer : : B": None,
         }.items():
             self.assertEqual(choice_matches(text, want or "B"), want is not None, text)
+
+    def test_choice_prefers_final_answers_and_skips_quoted_examples(self) -> None:
+        _, score = build_validator("choice")
+        for text, want in (
+            ("Answer: B\nActually, I misread it. Final answer: C", "C"),
+            (CHOICE_INSTRUCTION + "\nAnswer: C", "C"),
+            ("Final answer: C", "C"),
+            ("Final answer: B\n**Final answer:** C", "C"),
+            ("Example: ‘Final answer: B.’ Answer: C", "C"),
+            ("Answer: B ... Answer: C", "B"),
+            ("Answer: B\nThe semifinal answer: C", "B"),
+            ("Answer: B\nFinal AnswerC", "B"),
+            ("'Answer: B'", "B"),
+            (CHOICE_INSTRUCTION, None),
+        ):
+            with self.subTest(text=text):
+                for key in ("B", "C"):
+                    self.assertEqual(score(text, key), float(key == want))
 
     def test_math_equivalence(self) -> None:
         self.assertEqual(extract_math_answer(r"So $\boxed{\frac{1}{2}}$."), r"\frac{1}{2}")
