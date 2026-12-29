@@ -205,6 +205,7 @@ impl Worker {
 
     pub(super) fn settings(&self) -> plan::Settings {
         plan::Settings {
+            compact_runtime: assets::compact_runtime(&self.spec),
             execution: self.spec.execution,
             context: self.spec.context,
             quant: self.spec.quant.clone(),
@@ -357,7 +358,7 @@ impl Worker {
         // The GGUF revision already captured the adapter after the base file.
         let adapter = revision.files.get(1).map_or(0, |file| file.bytes);
         let headroom = async || match state {
-            Some((manager, _)) => manager.lock().await.available(None),
+            Some((manager, _)) => manager.lock().await.available(Default::default()),
             None => memory::available_memory(Default::default()),
         };
         let available = headroom().await;
@@ -369,12 +370,10 @@ impl Worker {
             Some(plan) => (Some(plan.devices), plan.retry),
             None => (None, false),
         };
-        let set_pending_pid = |pid: Option<u32>| {
-            if let Some(slot) = state.and_then(|(_, load)| load.gpu_pid.as_ref()) {
-                slot.store(pid.unwrap_or_default(), Ordering::Relaxed);
-            }
-        };
-        let spawn = |mut cmd: tokio::process::Command, slots: u32| -> CliResult<Child> {
+        let spawn = |mut cmd: tokio::process::Command,
+                     slots: u32,
+                     host: Option<memory::HostProjection>|
+         -> CliResult<Child> {
             if spec.execution != Execution::Mlx {
                 cmd.arg("--ctx-size")
                     .arg((spec.context * slots).to_string())
@@ -393,11 +392,13 @@ impl Worker {
                 .transpose()?;
             launch::bind_lifetime(&mut cmd, shared);
             let child = cmd.spawn()?;
-            set_pending_pid(child.id());
+            if let Some((_, pending)) = state {
+                pending.set_child(child.id(), host);
+            }
             Ok(child)
         };
         cmd.stderr(if retry { Stdio::piped() } else { Stdio::null() });
-        let mut child = spawn(cmd, slots)?;
+        let mut child = spawn(cmd, slots, projection)?;
         let mut diagnostics = child.stderr.take().map(|mut pipe| {
             // Signal as soon as the error appears. A helper may inherit stderr
             // and keep it open after the worker exits.
@@ -416,7 +417,9 @@ impl Worker {
         loop {
             if let Some(exit) = child.try_wait()? {
                 use std::os::unix::process::ExitStatusExt;
-                set_pending_pid(None);
+                if let Some((_, pending)) = state {
+                    pending.set_child(None, projection);
+                }
                 let retry = match diagnostics.take() {
                     Some(reader) if !exit.success() && exit.signal() != Some(libc::SIGBUS) => {
                         matches!(
@@ -450,7 +453,7 @@ impl Worker {
                         placement = Some(plan.devices);
                         fallback.stderr(Stdio::null());
                         slots = plan.slots;
-                        child = spawn(fallback, slots)?;
+                        child = spawn(fallback, slots, projection)?;
                         deadline = Instant::now() + startup;
                         continue;
                     }

@@ -36,7 +36,14 @@ pub fn supported() -> bool {
         && (std::env::var_os("GRAD_LLAMA_SERVER").is_some()
             || platform(std::env::consts::OS, std::env::consts::ARCH).is_some())
 }
-fn engine(execution: Execution, offline: bool) -> CliResult<&'static Asset> {
+pub(super) fn compact_runtime(spec: &Spec) -> Option<String> {
+    if spec.managed && spec.execution == Execution::CompactCpu {
+        return engine_key(&spec.binary).map(str::to_owned);
+    }
+    None
+}
+
+fn engine(execution: Execution, offline: bool, compact: Option<&str>) -> CliResult<&'static Asset> {
     let platform = platform(std::env::consts::OS, std::env::consts::ARCH).ok_or_else(|| {
         CliError::usage("No native runtime for this platform. Set GRAD_LLAMA_SERVER to an installed llama-server.")
     })?;
@@ -44,12 +51,17 @@ fn engine(execution: Execution, offline: bool) -> CliResult<&'static Asset> {
     let cached = |asset: &Asset| -> CliResult<bool> {
         Ok(root()?.join(&asset.sha256).join("llama-server").is_file())
     };
-    // CompactCpu always uses the runtime on which it was calibrated.
-    // A missing runtime invalidates the profile at lookup.
+    // A warm CPU profile can outlive a change in GPU visibility. Resolve
+    // its original build through our own release pins, never a supplied path.
+    if execution == Execution::CompactCpu {
+        if let Some(active) = compact.and_then(|key| RELEASES.engines.get(key)) {
+            return Ok(active);
+        }
+    }
     if matches!(execution, Execution::LlamaCpp | Execution::CompactCpu) {
         if let Some(key) = gpu::runtime() {
             let gpu = &RELEASES.engines[key];
-            if execution == Execution::CompactCpu || !offline || cached(gpu)? {
+            if !offline || cached(gpu)? {
                 return Ok(gpu);
             }
         }
@@ -67,6 +79,24 @@ fn engine(execution: Execution, offline: bool) -> CliResult<&'static Asset> {
     }
     Ok(cpu)
 }
+#[cfg(unix)]
+#[test]
+fn warm_compact_profile_keeps_its_managed_runtime() {
+    let dir = tempfile::tempdir().unwrap();
+    for key in ["ubuntu-x64", "cuda-x64", "vulkan-x64"] {
+        let mut spec = gpu::test_spec(dir.path(), key, "");
+        assert!(compact_runtime(&spec).is_none());
+        spec.execution = Execution::CompactCpu;
+        let active = compact_runtime(&spec);
+        for offline in [true, false] {
+            let asset = engine(spec.execution, offline, active.as_deref()).unwrap();
+            assert_eq!(asset.sha256, RELEASES.engines[key].sha256);
+        }
+        spec.managed = false;
+        assert!(compact_runtime(&spec).is_none());
+    }
+}
+
 fn weights() -> CliResult<PathBuf> {
     Ok(root()?.join("weights"))
 }
@@ -109,13 +139,17 @@ pub fn variants(id: &str) -> Value {
     }
     result
 }
-pub(super) fn binary(execution: Execution, offline: bool) -> CliResult<(PathBuf, bool)> {
+pub(super) fn binary(
+    execution: Execution,
+    offline: bool,
+    compact: Option<&str>,
+) -> CliResult<(PathBuf, bool)> {
     if let Some(path) = std::env::var_os("GRAD_LLAMA_SERVER") {
         return Ok((fs::canonicalize(path)?, false));
     }
     Ok((
         root()?
-            .join(&engine(execution, offline)?.sha256)
+            .join(&engine(execution, offline, compact)?.sha256)
             .join("llama-server"),
         true,
     ))

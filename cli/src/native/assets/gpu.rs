@@ -319,21 +319,25 @@ pub(in crate::native) async fn place(
         // If only the report is missing, keep runtime fitting on the selected
         // GPUs and use the CPU projection as a ceiling for possible spill.
         let mut budget = host;
-        if host.is_none() {
+        let require_cpu = report.is_some() || retry.is_some();
+        if host.is_none() && (available > 0 || require_cpu) {
             let cpu = ["--fit", "off", "--n-gpu-layers", "0"];
-            if available > 0 {
-                budget = project("none", &[], &cpu).await.map(|p| p.host);
-            }
-            if report.is_some() || retry.is_some() {
-                let Some(host) = budget else {
-                    return Err(CliError::general(memory::INSUFFICIENT,
-                        "Insufficient GPU memory and no verified CPU split. Stop another model or reduce context or quantization."));
-                };
+            let ceiling = if available > 0 {
+                project("none", &[], &cpu).await
+            } else {
+                None
+            };
+            let Some(ceiling) = ceiling else {
+                return Err(CliError::general(memory::INSUFFICIENT,
+                    "Could not verify a GPU or CPU memory budget. Stop another model or reduce context or quantization."));
+            };
+            budget = Some(ceiling.host);
+            if require_cpu {
                 cmd.args(["--device", "none"]).args(cpu);
                 return Ok(Some(Placement {
                     devices: "cpu".into(),
                     slots,
-                    host: Some(host),
+                    host: budget,
                     retry: false,
                 }));
             }
@@ -1058,6 +1062,7 @@ CUDA1: B (8000 MiB, 6000 MiB free)'",
         );
         assert!(!plan.retry);
         assert!(!memory::fits(plan.host.unwrap().bytes, 8 << 30));
+        assert!(memory::fits(plan.host.unwrap().bytes, 24 << 30));
         let mut cmd = tokio::process::Command::new(&spec.binary);
         let plan = place(&mut cmd, &spec, 5 << 30, 0, 0, None)
             .await
@@ -1070,6 +1075,16 @@ CUDA1: B (8000 MiB, 6000 MiB free)'",
             ["--device", "CUDA0"]
         );
     }
+    // Even when the generic estimate fits, an unknown KV layout could
+    // spill more memory than the host has available.
+    script(spec.binary.parent().unwrap(), "llama-fit-params", "exit 1");
+    let mut cmd = tokio::process::Command::new(&spec.binary);
+    let error = place(&mut cmd, &spec, 5 << 30, 8 << 30, 0, None)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(error.code, memory::INSUFFICIENT);
+    assert_eq!(cmd.as_std().get_args().len(), 0);
 }
 
 #[test]

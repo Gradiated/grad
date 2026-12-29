@@ -33,7 +33,7 @@ pub(super) fn lookup(id: &str, q: &str, context: u32) -> Option<Execution> {
         Connection::open_with_flags(database().ok()?, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
     db.busy_timeout(Duration::ZERO).ok()?;
     let profile = read(&db, id, q, context)?;
-    if profile == Execution::CompactCpu && !assets::binary(profile, false).ok()?.0.is_file() {
+    if profile == Execution::CompactCpu && !assets::binary(profile, false, None).ok()?.0.is_file() {
         return None;
     }
     Some(profile)
@@ -156,7 +156,7 @@ pub async fn optimize(
         ));
     }
     let base = prepare(ctx, &model, &opts, Usage::Text).await?;
-    if base.binary != assets::binary(Execution::LlamaCpp, false)?.0 {
+    if base.binary != assets::binary(Execution::LlamaCpp, false, None)?.0 {
         return Err(err(format!(
             "The preferred runtime is missing. Run grad models pull {id} --engine llama-cpp before calibrating."
         )));

@@ -8,10 +8,7 @@ use self::worker::{Revision, Worker};
 use super::*;
 use std::{
     collections::BTreeMap,
-    sync::{
-        atomic::{AtomicU32, Ordering},
-        Arc, Weak,
-    },
+    sync::{Arc, Weak},
     time::Instant,
 };
 use tokio::{
@@ -27,43 +24,49 @@ struct Pending {
     id: String,
     settings: plan::Settings,
     serving: bool,
-    gpu_pid: Option<AtomicU32>,
+    // Publish the child and its measured placement together, including on retry.
+    gpu: std::sync::Mutex<Option<(u32, memory::HostProjection)>>,
 }
 
 impl Pending {
-    fn reserved(&self) -> memory::Reservation {
-        let bytes = self.settings.estimated_bytes;
-        match &self.gpu_pid {
-            Some(pid) => memory::HostProjection {
-                bytes,
-                mapped: 0,
-                shared: 0,
+    fn snapshot(&self) -> (plan::Settings, memory::Reservation) {
+        let mut settings = self.settings.clone();
+        let gpu = *self.gpu.lock().unwrap();
+        let reserved = match gpu {
+            Some((pid, host)) => {
+                settings.estimated_bytes = host.bytes;
+                host.reserved_for(pid)
             }
-            .reserved_for(pid.load(Ordering::Relaxed)),
             None => memory::Reservation {
-                mapped: bytes,
+                mapped: settings.estimated_bytes,
                 outstanding: 0,
             },
-        }
+        };
+        (settings, reserved)
+    }
+
+    fn set_child(&self, pid: Option<u32>, host: Option<memory::HostProjection>) {
+        *self.gpu.lock().unwrap() = host.map(|h| (pid.unwrap_or_default(), h));
     }
 
     fn new(spec: &Spec, revision: &Revision, serving: bool) -> Arc<Self> {
         let gpu = assets::gpu::accelerated(spec) && spec.execution == Execution::LlamaCpp;
+        // Reserve the minimum only while the fitter is still choosing a placement.
+        let initial = gpu.then(|| memory::HostProjection {
+            bytes: memory::minimum_host(spec.base.as_ref().unwrap_or(&spec.model)),
+            mapped: 0,
+            shared: 0,
+        });
         Arc::new(Self {
             id: spec.model.clone(),
             serving,
-            gpu_pid: gpu.then(AtomicU32::default),
+            gpu: std::sync::Mutex::new(initial.map(|host| (0, host))),
             settings: plan::Settings {
+                compact_runtime: assets::compact_runtime(spec),
                 execution: spec.execution,
                 context: spec.context,
                 quant: spec.quant.clone(),
-                // Charge at least the buffers required even at full offload.
-                // The startup lock serializes admission once the exact fit is known.
-                estimated_bytes: if gpu {
-                    memory::minimum_host(spec.base.as_ref().unwrap_or(&spec.model))
-                } else {
-                    revision.reservation(spec)
-                },
+                estimated_bytes: revision.reservation(spec),
                 in_use: true,
             },
         })
@@ -91,8 +94,7 @@ struct Manager {
     public: Option<(u16, tokio::task::JoinHandle<()>)>,
 }
 impl Manager {
-    fn available(&self, pending: Option<&Pending>) -> u64 {
-        let mut reserved = pending.map(Pending::reserved).unwrap_or_default();
+    fn available(&self, mut reserved: memory::Reservation) -> u64 {
         for worker in self.workers.values() {
             let other = worker.reserved();
             reserved.mapped = reserved.mapped.saturating_add(other.mapped);
@@ -337,12 +339,17 @@ impl Manager {
                     .iter()
                     .map(|(id, w)| (id.clone(), w.settings()))
                     .collect();
-                let pending = m.pending.upgrade();
-                if let Some(p) = &pending {
-                    loaded.insert(p.id.clone(), p.settings.clone());
-                }
+                let reserved = m
+                    .pending
+                    .upgrade()
+                    .map(|pending| {
+                        let (settings, reserved) = pending.snapshot();
+                        loaded.insert(pending.id.clone(), settings);
+                        reserved
+                    })
+                    .unwrap_or_default();
                 return Ok(json!(Snapshot {
-                    available: m.available(pending.as_deref()),
+                    available: m.available(reserved),
                     loaded
                 }));
             }
@@ -412,7 +419,7 @@ impl Manager {
         if !replaced.is_empty()
             && !(assets::gpu::accelerated(&spec) && spec.execution == Execution::LlamaCpp)
         {
-            let available = m.available(None);
+            let available = m.available(Default::default());
             if available != 0 {
                 let capacity = replaced.iter().fold(available, |bytes, key| {
                     bytes.saturating_add(m.workers[key].settings().estimated_bytes)
@@ -636,20 +643,26 @@ fn pending_gpu_load_reserves_host_buffers_for_the_base_model() {
     spec.base = Some(spec.model);
     spec.model = "trained".into();
     let pending = Pending::new(&spec, &Revision::read(&spec).unwrap(), false);
-    assert_eq!(
-        pending.settings.estimated_bytes,
-        memory::minimum_host("qwen/qwen3.8-27b")
-    );
-    let initial = pending.reserved().outstanding;
-    assert_eq!(initial, pending.settings.estimated_bytes);
+    let (settings, reserved) = pending.snapshot();
+    let initial = memory::minimum_host("qwen/qwen3.8-27b");
+    assert_eq!(settings.estimated_bytes, initial);
+    assert_eq!(reserved.outstanding, initial);
+    let host = memory::HostProjection {
+        bytes: initial * 3,
+        mapped: initial,
+        shared: 0,
+    };
+    pending.set_child(None, Some(host));
+    let (settings, reserved) = pending.snapshot();
+    assert_eq!(settings.estimated_bytes, host.bytes);
+    assert_eq!(reserved.mapped, initial);
+    assert_eq!(reserved.outstanding, initial * 2);
     #[cfg(target_os = "linux")]
     if fs::read_to_string("/proc/self/status").is_ok_and(|s| s.contains("RssAnon:")) {
-        pending
-            .gpu_pid
-            .as_ref()
-            .unwrap()
-            .store(std::process::id(), Ordering::Relaxed);
-        assert!(pending.reserved().outstanding < initial);
+        pending.set_child(Some(std::process::id()), Some(host));
+        let (_, live) = pending.snapshot();
+        assert_eq!(live.mapped, initial);
+        assert!(live.outstanding < reserved.outstanding);
     }
 }
 
@@ -659,6 +672,7 @@ async fn plans_only_inherit_pending_settings_for_the_lifetime_of_a_load() {
     let pending = Arc::new(Pending {
         id: "reload".into(),
         settings: plan::Settings {
+            compact_runtime: None,
             execution: Execution::default(),
             context: 16384,
             quant: "file".into(),
@@ -666,7 +680,7 @@ async fn plans_only_inherit_pending_settings_for_the_lifetime_of_a_load() {
             in_use: true,
         },
         serving: false,
-        gpu_pid: None,
+        gpu: Default::default(),
     });
     state.lock().await.pending = Arc::downgrade(&pending);
     let plan = || Manager::apply(state.clone(), Control::Plan);
