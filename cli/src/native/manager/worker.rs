@@ -3,6 +3,61 @@ use super::*;
 use std::{collections::BTreeSet, io::Write};
 use tokio::process::Child;
 
+// The bundled macOS llama-server reports placement at startup. Keep only the
+// layer counts, never request text. An unknown log format leaves device=auto.
+async fn observe_offload(
+    mut pipe: impl tokio::io::AsyncRead + Unpin,
+    result: Arc<std::sync::OnceLock<(u32, u32)>>,
+) {
+    use tokio::io::AsyncReadExt;
+    let mut buffer = [0; 4096];
+    let mut tail = 0;
+    while let Ok(n) = pipe.read(&mut buffer[tail..]).await {
+        if n == 0 {
+            return;
+        }
+        let data = &buffer[..tail + n];
+        if let Some(counts) = String::from_utf8_lossy(data)
+            .lines()
+            .find_map(offload_counts)
+        {
+            let _ = result.set(counts);
+            break;
+        }
+        let end = data.len();
+        tail = end.min(96);
+        buffer.copy_within(end - tail..end, 0);
+    }
+    // Drain verbose diagnostics even if the initial read failed.
+    let _ = tokio::io::copy(&mut pipe, &mut tokio::io::sink()).await;
+}
+
+fn offload_counts(line: &str) -> Option<(u32, u32)> {
+    let (_, summary) = line.split_once("load_tensors: offloaded ")?;
+    let (counts, _) = summary.split_once(" layers to GPU")?;
+    let (used, total) = counts.split_once('/')?;
+    let (used, total) = (used.parse().ok()?, total.parse().ok()?);
+    (total > 0 && used <= total).then_some((used, total))
+}
+
+#[tokio::test]
+async fn placement_uses_only_valid_worker_reports() {
+    for (counts, expected) in [
+        ("25/25", Some((25, 25))),
+        ("0/25", Some((0, 25))),
+        ("3/2", None),
+        ("unknown", None),
+    ] {
+        let data = format!(
+            "{}load_tensors: offloaded {counts} layers to GPU\n",
+            " ".repeat(4080)
+        );
+        let result = Arc::new(std::sync::OnceLock::new());
+        observe_offload(data.as_bytes(), result.clone()).await;
+        assert_eq!(result.get().copied(), expected);
+    }
+}
+
 // Drain the managed worker's diagnostics without retaining paths or prompts.
 // A bad model or unsupported flag should not trigger another expensive load.
 async fn device_allocation_failed(mut stderr: impl tokio::io::AsyncRead + Unpin) -> bool {
@@ -248,6 +303,8 @@ pub(in crate::native) struct Worker {
     revision: Revision,
     projection: Option<memory::HostProjection>,
     pub(super) placement: Option<String>,
+    pub(super) offload: Arc<std::sync::OnceLock<(u32, u32)>>,
+    pub(super) slots: u32,
     pub(super) worker_env: BTreeMap<String, String>,
     _weights: Vec<fs::File>,
     _reservation: Option<fs::File>,
@@ -321,6 +378,14 @@ impl Worker {
         Ok(())
     }
 
+    fn host_bytes(&self) -> u64 {
+        memory::parallel_estimate(
+            self.spec.base.as_ref().unwrap_or(&self.spec.model),
+            self.revision.bytes,
+            self.spec.context,
+            self.slots,
+        )
+    }
     pub(super) fn settings(&self) -> plan::Settings {
         plan::Settings {
             compact_runtime: assets::compact_runtime(&self.spec),
@@ -335,7 +400,7 @@ impl Worker {
                 self.projection
                     .map_or_else(|| self.revision.reservation(&self.spec), |host| host.bytes)
             } else {
-                self.spec.estimated_bytes(self.revision.bytes)
+                self.host_bytes()
             },
             in_use: self.pinned(),
         }
@@ -349,6 +414,15 @@ impl Worker {
     }
     // A queued generation is visible in ps, but owns no handle yet.
     // Replacing the revision cancels it instead of blocking the reload.
+    pub(super) fn requests(&self) -> (usize, usize) {
+        let active = (self.slots as usize).saturating_sub(self.handle.slot.available_permits());
+        // Each live request holds one handle, including while waiting for a slot.
+        let requests = Arc::strong_count(&self.handle).saturating_sub(1);
+        (
+            active,
+            requests.saturating_sub(active) + self.generation.receiver_count(),
+        )
+    }
     pub(super) fn busy(&self) -> bool {
         self.active() || self.generation.receiver_count() > 0
     }
@@ -361,7 +435,11 @@ impl Worker {
         };
         let Some(host) = self.projection else {
             return memory::Reservation {
-                mapped: self.revision.reservation(&self.spec),
+                mapped: if cfg!(target_os = "macos") {
+                    self.host_bytes()
+                } else {
+                    self.revision.reservation(&self.spec)
+                },
                 outstanding: 0,
             };
         };
@@ -517,8 +595,38 @@ impl Worker {
             }
             Ok(child)
         };
-        cmd.stderr(if retry { Stdio::piped() } else { Stdio::null() });
+        let observe = cfg!(all(target_os = "macos", target_arch = "aarch64"))
+            && spec.managed
+            && spec.execution == Execution::LlamaCpp
+            && !retry;
+        if observe && placement.is_none() {
+            let id = spec.base.as_ref().unwrap_or(&spec.model);
+            let live = memory::metal_headroom().await;
+            slots = memory::metal_slots(id, revision.bytes, spec.context, available.min(live));
+            if slots > 1 {
+                projection = Some(memory::HostProjection {
+                    bytes: memory::parallel_estimate(id, revision.bytes, spec.context, slots),
+                    mapped: revision.bytes,
+                    shared: 0,
+                });
+            }
+        }
+        if observe {
+            // Level 4 includes the loader's offload summary in our macOS build.
+            cmd.args(["--log-verbosity", "4"]);
+        }
+        cmd.stderr(if retry || observe {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        });
         let mut child = spawn(cmd, slots, projection)?;
+        let offload = Arc::new(std::sync::OnceLock::new());
+        if observe {
+            if let Some(pipe) = child.stderr.take() {
+                tokio::spawn(observe_offload(pipe, offload.clone()));
+            }
+        }
         let mut diagnostics = child.stderr.take().map(|mut pipe| {
             // Signal as soon as the error appears. A helper may inherit stderr
             // and keep it open after the worker exits.
@@ -620,6 +728,8 @@ impl Worker {
             worker_env,
             projection,
             placement,
+            offload,
+            slots,
             _weights: weights,
             _reservation: reservation,
             revision,

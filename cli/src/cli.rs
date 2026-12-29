@@ -730,8 +730,13 @@ send to the server, and is never printed. BROWSER overrides the browser command.
 Examples:
   grad doctor
   grad --profile local doctor
-  grad doctor --json")]
-    Doctor,
+  grad doctor --json
+  grad doctor --prepare-training mlx")]
+    Doctor {
+        /// Install and verify one training environment without downloading a model
+        #[arg(long, value_parser = ["mlx", "torch"])]
+        prepare_training: Option<String>,
+    },
 
     /// Generate shell completions
     #[command(
@@ -1132,7 +1137,7 @@ pub struct InferArgs {
 pub enum ModelsCmd {
     /// Pin a trained local version, or follow new successful runs with NAME@latest
     Use {
-        /// Trained version from grad models list --local, or NAME@latest
+        /// Full version from grad models search NAME --local, or NAME@latest
         model: String,
     },
     /// Register a downloaded Grad bundle in place under a local name
@@ -1149,7 +1154,7 @@ pub enum ModelsCmd {
         #[command(flatten)]
         download: DownloadArgs,
     },
-    /// Find supported inference models by name
+    /// Find models by name. Use --local to see full trained version IDs
     Search {
         #[command(flatten)]
         target: ComputeArgs,
