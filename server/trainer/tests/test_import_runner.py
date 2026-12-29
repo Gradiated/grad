@@ -59,6 +59,19 @@ class ImportRunnerTests(TempDirCase):
         self.assertNotIn("raw", other)
         self.assertIsNone(record_error(imported))
 
+    def test_boolean_scores_are_imported_as_numbers(self) -> None:
+        path = self.tmpdir() / "scored.jsonl"
+        rows = [
+            {"messages": [{"role": "user", "content": "q"}], "scores": {"passed": True, "refused": False, "helpful": {"avg": True}, "quality": 0.5}},
+            {"prompt": "p", "scores": {"a/x": True, "b/y": False}},
+        ]
+        path.write_text("\n".join(json.dumps(row) for row in rows))
+        _, batches = self.run_import({"type": "file", "path": str(path)})
+        self.assertEqual(
+            [record.get("scores") for record in batches[0]],
+            [{"passed": 1.0, "refused": 0.0, "helpful": 1.0, "quality": 0.5}, {"a/x": 1.0, "b/y": 0.0}],
+        )
+
     def test_a_bad_row_drops_that_row_not_the_import(self) -> None:
         # Bad bytes, a BOM (Windows editors) and a row nested past the parser's limit.
         path = self.tmpdir() / "traces.jsonl"
