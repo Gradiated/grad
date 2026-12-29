@@ -1933,7 +1933,7 @@ impl Runs<'_> {
         self.get_as(id).await
     }
 
-    /// Poll an already accepted run. Missing, null or blank status fields
+    /// Poll an already accepted run by its exact ID. Missing, null or blank status fields
     /// preserve `previous` and set `status_reported` to false. Callers should
     /// bound consecutive incomplete polls just as they bound transient errors.
     pub async fn poll_with_raw_config(
@@ -1942,17 +1942,10 @@ impl Runs<'_> {
         previous: &RunStatus,
     ) -> Result<RunWithRawConfig> {
         let RunPoll(mut response) = self.get_as(id).await?;
+        if response.run.id != id {
+            return Err(Error::RunMismatch);
+        }
         if !response.status_reported {
-            if response.run.id != id {
-                return Err(Error::Decode {
-                    method: "GET".into(),
-                    url: self
-                        .c
-                        .t()
-                        .shown_url(&Req::get(format!("/v1/runs/{}", seg(id)))),
-                    message: "partial response for a different run".into(),
-                });
-            }
             response.run.status.clone_from(previous);
         }
         Ok(response)

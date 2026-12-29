@@ -1713,6 +1713,7 @@ async fn raw_config_poll_carries_forward_only_missing_status_on_the_same_run() {
             "blank" => run["status"] = json!(" "),
             "wrong_type" => run["status"] = json!(false),
             "mismatch" => run["id"] = json!("other"),
+            "completed_mismatch" => run = json!({"id":"other","status":"completed"}),
             "complete" => run["status"] = json!("completed"),
             _ => {}
         }
@@ -1736,10 +1737,16 @@ async fn raw_config_poll_carries_forward_only_missing_status_on_the_same_run() {
         );
         assert_eq!(response.reported_cost_usd, Some(0.04));
     }
-    for id in ["wrong_type", "mismatch"] {
+    assert!(matches!(
+        c.runs()
+            .poll_with_raw_config("wrong_type", &RunStatus::Running)
+            .await,
+        Err(Error::Decode { .. })
+    ));
+    for id in ["mismatch", "completed_mismatch"] {
         assert!(matches!(
             c.runs().poll_with_raw_config(id, &RunStatus::Running).await,
-            Err(Error::Decode { .. })
+            Err(error) if error.code() == "run_mismatch"
         ));
     }
 }

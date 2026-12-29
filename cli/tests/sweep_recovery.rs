@@ -5,7 +5,7 @@ mod mock;
 
 use mock::{MockServer, Recorded, Reply};
 use serde_json::{json, Value};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 const SEEDS: &str = "sweep: {seed: [1, 2, 3]}";
@@ -788,12 +788,16 @@ fn interim_nulls_preserve_nested_recipe_settings_and_terminal_nulls_clear_them()
     assert_eq!(groups[1]["run_ids"], json!(["run_3"]));
 }
 
+fn pinned_eval(name: &str, dataset: &str, limit: Option<u64>) -> Value {
+    json!({"name":name, "dataset":dataset,"dataset_version":2, "limit":limit,
+        "rubric":[{"name":"quality","kind":"validator","validator":"exact_match"}]})
+}
+
 #[test]
 fn named_evals_claim_their_slots_before_unnamed_evals_on_the_same_dataset() {
     let result = poll_settings(
         json!({"checkpoint_evals":[
-            {"name":"a","dataset":"d","limit":10},
-            {"name":"b","dataset":"d","limit":20}
+            pinned_eval("a","d",Some(10)), pinned_eval("b","d",Some(20))
         ]}),
         vec![
             json!({}),
@@ -825,6 +829,41 @@ fn only_unidentified_evaluations_and_rubrics_exclude_runs() {
     assert_eq!(groups.as_array().unwrap().len(), 1);
     assert_eq!(groups[0]["run_ids"], json!(["run_1", "run_4", "run_5"]));
     assert_eq!(result["warnings"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn incomplete_pinned_settings_never_group_runs_using_sdk_defaults() {
+    let mut updates = vec![json!({"checkpoint_evals":[pinned_eval("a", "d", None)]})];
+    for key in ["name", "dataset", "dataset_version", "rubric", "limit"] {
+        let mut eval = pinned_eval("a", "d", None);
+        eval.as_object_mut().unwrap().remove(key);
+        updates.push(json!({"checkpoint_evals":[eval]}));
+    }
+    for rubric in [
+        json!([]),
+        json!([null]),
+        json!([{"name":"r","kind":"regex"}]),
+        json!([{"name":"v","kind":"validator"}]),
+        json!([{"name":"j","kind":"judge"}]),
+    ] {
+        let mut eval = pinned_eval("a", "d", None);
+        eval["rubric"] = rubric;
+        updates.push(json!({"checkpoint_evals":[eval]}));
+    }
+    let count = updates.len();
+    let result = poll_settings(json!({}), updates);
+    let groups = &result["data"]["metrics"];
+    assert_eq!(groups.as_array().unwrap().len(), 1);
+    assert_eq!(groups[0]["run_ids"], json!(["run_1"]));
+    assert_eq!(result["warnings"].as_array().unwrap().len(), count - 1);
+    for (i, run) in result["data"]["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .enumerate()
+    {
+        assert_eq!(run["metric_value"], (i + 1) as f64);
+    }
 }
 
 #[test]
@@ -886,8 +925,8 @@ fn checkpoint_evals_follow_names_across_reorders_and_null_slots() {
     let server = MockServer::start(|r| {
         if r.path() == CREATE {
             let seed = r.json()["recipe"]["seed"].as_i64().unwrap();
-            let a = json!({"name":"a","dataset":"d","limit":10});
-            let b = json!({"name":"b","dataset":"d"});
+            let a = pinned_eval("a", "d", Some(10));
+            let b = pinned_eval("b", "d", None);
             let evals = if seed == 2 {
                 json!([b, a])
             } else {
@@ -912,8 +951,8 @@ fn checkpoint_evals_follow_names_across_reorders_and_null_slots() {
             "1" => json!({"checkpoint_evals":[b,a]}),
             "3" => json!({"checkpoint_evals":[{"name":"a","limit":null}, null]}),
             "4" => json!({"checkpoint_evals":[{"name":"a","limit":null}, b]}),
-            "5" => json!({"checkpoint_evals":[{"name":"new","dataset":"d"}, b]}),
-            "6" => json!({"checkpoint_evals":[{"name":"new","dataset":"d","limit":10}, b]}),
+            "5" => json!({"checkpoint_evals":[pinned_eval("new","d",None), b]}),
+            "6" => json!({"checkpoint_evals":[pinned_eval("new","d",Some(10)), b]}),
             // The old first item moved. Its old slot must not use it again.
             "8" => json!({"checkpoint_evals":[null, a]}),
             // A new list with an unknown entry cannot be reconstructed.
@@ -940,6 +979,82 @@ fn checkpoint_evals_follow_names_across_reorders_and_null_slots() {
 }
 
 #[test]
+fn incomplete_poll_keeps_pinned_evaluations_available_for_later_named_updates() {
+    let names = json!([{"name":"a"},{"name":"b"}]);
+    let rules = json!([{"name":"a","rubric":[{"name":"quality"}]},{"name":"b"}]);
+    let mixed = json!([{"name":"a","limit":20},null,null]);
+    let hidden = json!([{"name":"b"},null,null]);
+    let clear = json!([{"name":"a","limit":null},{"name":"b"}]);
+    // Each sequence ends with the terminal poll. Value::Null means the
+    // response omits checkpoint_evals entirely.
+    let updates = [
+        vec![Value::Null],
+        vec![json!([null]), names.clone()],
+        vec![json!([null]), Value::Null],
+        vec![
+            json!([{"name":"a","rubric":[null,null]},null]),
+            rules.clone(),
+        ],
+        vec![mixed.clone(), names],
+        vec![
+            json!([{"name":"a","rubric":[{"name":"other"},null]},null]),
+            rules,
+        ],
+        vec![mixed, Value::Null],
+        vec![hidden.clone(), clear.clone(), Value::Null],
+        vec![hidden, clear],
+    ];
+    let polls = updates.each_ref().map(|_| AtomicUsize::new(0));
+    let server = MockServer::start(move |r| {
+        if r.path() == CREATE {
+            let seed = &r.json()["recipe"]["seed"];
+            return Reply::json(
+                202,
+                json!({
+                    "id":format!("run_{seed}"),"status":"running",
+                    "resolved_config":{"seed":seed,"lr":0.001,"split":{"seed":7},
+                        "checkpoint_evals":[
+                            pinned_eval("a","d",Some(10)), pinned_eval("b","d",None)
+                        ]}
+                }),
+            );
+        }
+        let Some(id) = r.path().strip_prefix("/v1/runs/run_") else {
+            return reply(r);
+        };
+        let seed: usize = id.parse().unwrap();
+        let sequence = &updates[seed - 1];
+        let index = polls[seed - 1].fetch_add(1, Ordering::SeqCst);
+        let mut run = json!({"id":format!("run_{id}"),"status":"running"});
+        if !sequence[index].is_null() {
+            run["resolved_config"] = json!({"checkpoint_evals":sequence[index]});
+        }
+        if index + 1 == sequence.len() {
+            run["status"] = json!("completed");
+            run["eval_report"] = json!({"metric_name":"eval_loss","eval_loss":seed});
+        }
+        Reply::json(200, run)
+    });
+    let result = train(
+        &server,
+        "sweep: {seed: [1,2,3,4,5,6,7,8,9]}",
+        &["--wait"],
+        0,
+    );
+    let metrics = &result["data"]["metrics"];
+    assert_eq!(
+        metrics[0]["run_ids"],
+        json!(["run_1", "run_2", "run_3", "run_4", "run_6", "run_8"])
+    );
+    assert_eq!(metrics[1]["run_ids"], json!(["run_5"]));
+    assert_eq!(metrics[2]["run_ids"], json!(["run_9"]));
+    assert_eq!(metrics.as_array().unwrap().len(), 3);
+    assert_eq!(result["warnings"].as_array().unwrap().len(), 1);
+    assert!(result["warnings"].to_string().contains("study-007"));
+    assert_eq!(result["data"]["runs"][6]["metric_value"], 7.0);
+}
+
+#[test]
 fn partial_polls_cannot_erase_the_saved_context_limit_or_starting_artifact() {
     let first = AtomicBool::new(true);
     let server = MockServer::start(move |r| {
@@ -951,7 +1066,7 @@ fn partial_polls_cannot_erase_the_saved_context_limit_or_starting_artifact() {
                     "id":format!("run_{seed}"),"status":"running","cost_usd":0.012,
                     "resolved_config":{"seed":seed,"split":{"seed":7},"lr":0.0002,
                     "max_seq_len":4096,"base_artifact":{"id":"a_original"},
-                    "checkpoint_evals":[{"name":"quality","dataset":"d"},{"name":"other"}],
+                    "checkpoint_evals":[pinned_eval("quality","d",None),pinned_eval("other","e",None)],
                     "optimizer":{"grad_clip":0.5,"weight_decay":0.01,"betas":[0.9,0.95]}}
                 }),
             );
@@ -997,7 +1112,7 @@ fn terminal_nulls_clear_optional_settings_but_preserve_seeds_and_required_fields
                 json!({
                     "id":format!("run_{seed}"),"status":"queued",
                     "resolved_config":{"seed":seed,"split":{"seed":7},"lr":0.0002,"max_seq_len":4096,
-                        "reasoning_effort":"medium","checkpoint_evals":[{"name":"test"}],
+                        "reasoning_effort":"medium","checkpoint_evals":[pinned_eval("test","d",None)],
                         "optimizer":{"grad_clip":1.0}}
                 }),
             );
@@ -1148,7 +1263,7 @@ fn missing_poll_status_preserves_progress_and_does_not_interrupt_siblings() {
     let server = MockServer::start(move |r| match r.path() {
         "/v1/runs/run_1" if first.swap(false, Ordering::SeqCst) => Reply::json(
             200,
-            json!({"id":"run_1","cost_usd":0.04,"resolved_config":{"lr":0.0004}}),
+            json!({"id":"run_1","cost_usd":0.04,"artifact_id":"study@1","resolved_config":{"lr":0.0004}}),
         ),
         path if path.starts_with("/v1/runs/run_") => Reply::json(
             200,
@@ -1163,6 +1278,7 @@ fn missing_poll_status_preserves_progress_and_does_not_interrupt_siblings() {
     assert_eq!(server.count("GET", "/v1/runs/run_1"), 2);
     assert_eq!(server.count("GET", "/v1/runs/run_2"), 1);
     assert_eq!(result["data"]["runs"][0]["cost_usd"], 0.04);
+    assert_eq!(result["data"]["runs"][0]["artifact_id"], "study@1");
     assert_eq!(result["data"]["metrics"][0]["run_ids"], json!(["run_1"]));
     assert_eq!(
         result["data"]["metrics"][1]["run_ids"],
@@ -1173,7 +1289,11 @@ fn missing_poll_status_preserves_progress_and_does_not_interrupt_siblings() {
 #[test]
 fn repeated_missing_status_respects_timeout_and_retains_running_state() {
     let server = MockServer::start(|r| match r.path() {
-        CREATE => Reply::json(202, json!({"id":"run_1","status":"running"})),
+        CREATE => Reply::json(
+            202,
+            json!({"id":"run_1","status":"running",
+            "artifact_id":"study@1","error":"retrying"}),
+        ),
         "/v1/runs/run_1" => Reply::json(200, json!({"id":"run_1","status":null})),
         _ => reply(r),
     });
@@ -1185,6 +1305,11 @@ fn repeated_missing_status_respects_timeout_and_retains_running_state() {
     );
     assert_eq!(result["error"]["code"], "timeout");
     assert_eq!(result["error"]["details"]["runs"][0]["status"], "running");
+    assert_eq!(
+        result["error"]["details"]["runs"][0]["artifact_id"],
+        "study@1"
+    );
+    assert_eq!(result["error"]["details"]["runs"][0]["error"], "retrying");
 }
 
 #[test]

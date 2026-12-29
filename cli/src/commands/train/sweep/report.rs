@@ -49,6 +49,8 @@ pub(super) struct Trial {
     #[serde(skip)]
     saved: Value,
     #[serde(skip)]
+    eval_history: settings::EvalHistory,
+    #[serde(skip)]
     config: ResolvedRunConfig,
     #[serde(skip)]
     summary: Option<SummaryParameters>,
@@ -179,21 +181,13 @@ impl Trial {
             mut run,
             raw_config: mut raw,
             reported_cost_usd,
+            status_reported,
             ..
         } = response;
-        if self.run_id.as_ref().is_some_and(|id| id != &run.id) {
-            return Err(CliError::general(
-                "run_mismatch",
-                format!(
-                    "The server returned a different run while polling {}.",
-                    self.name
-                ),
-            ));
-        }
         let resolved = std::mem::take(&mut run.resolved_config);
         let terminal = run.status.is_terminal();
         // Retain the run ID even if the server returned contradictory seeds.
-        self.record_status(run, reported_cost_usd);
+        self.record_status(run, reported_cost_usd, status_reported);
         if raw == self.saved {
             return Ok(());
         }
@@ -209,7 +203,11 @@ impl Trial {
             fields.remove("seed");
         }
         let final_config = terminal.then(|| json!(resolved));
-        if !settings::merge(&mut raw, &self.saved, final_config.as_ref()) || raw == self.saved {
+        if !settings::merge(&mut raw, &self.saved, final_config.as_ref()) {
+            return Ok(());
+        }
+        self.eval_history.reconcile(&mut raw, &self.saved, terminal);
+        if raw == self.saved {
             return Ok(());
         }
         self.summary = None;
@@ -258,11 +256,16 @@ impl Trial {
         Ok(())
     }
 
-    fn record_status(&mut self, run: Run, reported_cost_usd: Option<f64>) {
+    fn record_status(&mut self, run: Run, reported_cost_usd: Option<f64>, status_reported: bool) {
         self.run_id = Some(run.id);
         self.status = Some(run.status);
-        self.error = run.error;
-        self.artifact_id = run.artifact_id;
+        if status_reported || run.error.is_some() {
+            self.error = run.error;
+        }
+        // A released artifact can be observed before the terminal status.
+        if let Some(id) = run.artifact_id.filter(|id| !id.trim().is_empty()) {
+            self.artifact_id = Some(id);
+        }
         // The run's token count is cumulative across attempts at a fixed
         // price. A stale poll cannot reduce a previously reported cost.
         if let Some(cost) = reported_cost_usd {

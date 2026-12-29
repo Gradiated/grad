@@ -67,9 +67,11 @@ The summary groups completed runs by the resolved settings, including the split,
 
 A `null` summary value means the server did not provide a usable value for that setting. Grad uses the expanded request, including inherited settings, to keep different values in separate groups. It lists the contributing run IDs alongside incomplete or ambiguous summaries.
 
-Grad requires a run ID and status at submission. With `--wait`, a later poll that omits the status keeps the last known state and counts toward that run’s transient retry limit. Grad still records the cost and settings returned by the poll. Omitted fields and interim nulls preserve earlier values. A final null clears optional settings such as `max_seq_len` or `reasoning_effort`. Nulls never erase saved seeds, optimizer or adapter values, or required fields. Grad keeps each reported optimizer beta until the server supplies a new number for that position. To disable gradient clipping, set `optimizer.grad_clip: 0`.
+Grad requires a run ID and status at submission. With `--wait`, a later poll that omits the status keeps the last known state and counts toward that run’s transient retry limit. Grad still records the cost, settings and artifact ID returned by the poll. A released artifact ID stays in the report even if the final response omits it.
 
-Grad matches checkpoint evaluations by name first. It can recover a missing name when exactly one unmatched evaluation uses the reported dataset. If an evaluation or rubric entry remains unidentified, Grad shows the individual run and excludes it from group statistics. Logger settings do not affect grouping. Lists inside recipe parameters are complete values.
+Omitted fields and interim nulls preserve earlier settings. A final null clears optional settings such as `max_seq_len` or `reasoning_effort`. Nulls never erase saved seeds, optimizer or adapter values, or required fields. Grad keeps each reported optimizer beta until the server supplies a new number for that position. To disable gradient clipping, set `optimizer.grad_clip: 0`.
+
+Grad matches checkpoint evaluations by name first. It can recover a missing name when exactly one unmatched evaluation uses the reported dataset. An interim list of only nulls preserves the saved evaluations or rubric. If Grad cannot recover an evaluation’s name, dataset, version, limit or complete rubric, it shows the individual run with a warning and excludes it from group statistics. Logger settings do not affect grouping. Lists inside recipe parameters are complete values.
 
 Grad fills missing seeds from the checked plan. If a replay has a different default split and no explicit training seed, the training seed follows the saved split.
 

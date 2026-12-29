@@ -3,9 +3,9 @@ use grad_sdk::ResolvedRunConfig;
 use serde::Deserialize;
 use serde_json::Value;
 
-// Recipe lists are opaque. In objects, interim nulls preserve saved values
-// while explicit final nulls are part of the recipe.
-fn merge_recipe_params(latest: &mut Value, previous: &Value, terminal: bool) {
+// Inherit omitted object fields without interpreting lists. In recipe
+// parameters, only interim nulls can also stand for an earlier value.
+fn merge_object_fields(latest: &mut Value, previous: &Value, terminal: bool) {
     if latest.is_null() && !terminal {
         latest.clone_from(previous);
         return;
@@ -13,7 +13,7 @@ fn merge_recipe_params(latest: &mut Value, previous: &Value, terminal: bool) {
     if let (Value::Object(fields), Value::Object(old)) = (latest, previous) {
         for (key, value) in old {
             if let Some(new) = fields.get_mut(key) {
-                merge_recipe_params(new, value, terminal);
+                merge_object_fields(new, value, terminal);
             } else {
                 fields.insert(key.clone(), value.clone());
             }
@@ -25,6 +25,12 @@ fn has_text(value: &Value) -> bool {
     value.as_str().is_some_and(|s| !s.trim().is_empty())
 }
 
+fn compatible(item: &Value, old: &Value) -> bool {
+    ["dataset", "kind"]
+        .iter()
+        .all(|&key| old[key].is_null() || item[key].is_null() || old[key] == item[key])
+}
+
 // An unnamed partial entry can still be identified by a unique remaining
 // dataset (evaluation) or kind (rubric entry).
 fn matching_item(item: &Value, available: &[Option<&Value>]) -> Option<usize> {
@@ -33,13 +39,57 @@ fn matching_item(item: &Value, available: &[Option<&Value>]) -> Option<usize> {
         .find(|&key| has_text(&item[key]))?;
     let mut matches = available.iter().enumerate().filter_map(|(index, slot)| {
         let old = (*slot)?;
-        let compatible = ["dataset", "kind"]
-            .iter()
-            .all(|&key| old[key].is_null() || item[key].is_null() || old[key] == item[key]);
-        (old[identity] == item[identity] && compatible).then_some(index)
+        (old[identity] == item[identity] && compatible(item, old)).then_some(index)
     });
     let first = matches.next()?;
     matches.next().is_none().then_some(first)
+}
+
+// A mixed list with holes can hide evaluations or rubric rules. Keep one
+// copy of the last known list while it is incomplete. Only an explicit
+// name can recover a hidden item, never a position or a shared dataset.
+#[derive(Default)]
+pub(super) struct EvalHistory(Value);
+
+impl EvalHistory {
+    pub fn reconcile(&mut self, latest: &mut Value, previous: &Value, terminal: bool) {
+        if self.0.is_null() {
+            if terminal || !incomplete_evals(latest) {
+                return;
+            }
+            self.0.clone_from(&previous["checkpoint_evals"]);
+        }
+        if let Some(items) = latest.get_mut("checkpoint_evals") {
+            recover_named(items, &mut self.0, terminal);
+        }
+        if terminal || !incomplete_evals(latest) {
+            self.0 = Value::Null;
+        }
+    }
+}
+
+fn recover_named(latest: &mut Value, history: &mut Value, terminal: bool) {
+    let (Some(items), Some(saved)) = (latest.as_array_mut(), history.as_array_mut()) else {
+        return;
+    };
+    for item in items.iter_mut().filter(|item| has_text(&item["name"])) {
+        let Some(old) = saved.iter_mut().find(|old| old["name"] == item["name"]) else {
+            continue;
+        };
+        if !compatible(item, old) {
+            old.clone_from(item);
+            continue;
+        }
+        // A null limit on a reappearing evaluation is a placeholder until
+        // the final response, just as it is for a continuously visible one.
+        merge_object_fields(item, old, terminal);
+        if let (Some(rules), Some(prior)) = (item.get_mut("rubric"), old.get_mut("rubric")) {
+            recover_named(rules, prior, terminal);
+        }
+        if !item["rubric"].is_array() || complete_rubric(&item["rubric"]) {
+            old.clone_from(item);
+        }
+    }
 }
 
 // Match known entries first. A null can reuse the old slot only if that
@@ -87,7 +137,16 @@ pub(super) fn merge(latest: &mut Value, previous: &Value, final_config: Option<&
     if let Value::Array(items) = latest {
         let prior = previous.as_array().map(Vec::as_slice).unwrap_or_default();
         merge_list(items, prior, final_config);
-        // Even a list of only unresolved slots is evidence of missing data.
+        // A shorter or longer list of placeholders in a progress response
+        // supplies no new information. Keep the saved list, including its
+        // order. Without a saved list, retain the holes as incomplete.
+        if final_config.is_none()
+            && !prior.is_empty()
+            && !items.is_empty()
+            && items.iter().all(Value::is_null)
+        {
+            return false;
+        }
         return true;
     }
     let Some(fields) = latest.as_object_mut() else {
@@ -96,10 +155,14 @@ pub(super) fn merge(latest: &mut Value, previous: &Value, final_config: Option<&
     fields.retain(|key, field| {
         let resolved = final_config.map(|config| &config[key]);
         if field.is_null() {
+            // A pinned evaluation always includes its nullable limit.
+            if key == "limit" && previous.get(key).is_none() {
+                return true;
+            }
             return resolved.is_some_and(Value::is_null);
         }
         if key == "recipe_params" {
-            merge_recipe_params(field, &previous[key], final_config.is_some());
+            merge_object_fields(field, &previous[key], final_config.is_some());
             return true;
         }
         // Each optimizer beta has a fixed position. Keep a known sibling
@@ -134,14 +197,35 @@ pub(super) fn merge(latest: &mut Value, previous: &Value, final_config: Option<&
         || previous.as_object().is_some_and(|old| !old.is_empty())
 }
 
+// Check the wire fields before the SDK supplies defaults for omissions.
+fn complete_rule(rule: &Value) -> bool {
+    has_text(&rule["name"])
+        && match rule["kind"].as_str() {
+            Some("regex") => rule["pattern"].as_str().is_some_and(|s| !s.is_empty()),
+            Some("validator") => has_text(&rule["validator"]),
+            Some("judge") => has_text(&rule["model"]),
+            Some("code") => true,
+            _ => false,
+        }
+}
+
+fn complete_rubric(rubric: &Value) -> bool {
+    rubric
+        .as_array()
+        .is_some_and(|rules| !rules.is_empty() && rules.iter().all(complete_rule))
+}
+
 pub(super) fn incomplete_evals(raw: &Value) -> bool {
-    fn entries(list: &Value) -> impl Iterator<Item = &Value> {
-        list.as_array().into_iter().flatten()
-    }
-    entries(&raw["checkpoint_evals"]).any(|eval| {
-        !has_text(&eval["name"])
-            || entries(&eval["rubric"])
-                .any(|rule| !has_text(&rule["name"]) || !has_text(&rule["kind"]))
+    raw["checkpoint_evals"].as_array().is_some_and(|items| {
+        items.iter().any(|eval| {
+            !has_text(&eval["name"])
+                || !has_text(&eval["dataset"])
+                || !eval["dataset_version"].as_u64().is_some_and(|v| v > 0)
+                || !eval
+                    .get("limit")
+                    .is_some_and(|v| v.is_null() || v.as_u64().is_some_and(|n| n > 0))
+                || !complete_rubric(&eval["rubric"])
+        })
     })
 }
 

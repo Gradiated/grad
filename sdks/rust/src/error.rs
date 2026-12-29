@@ -164,6 +164,8 @@ pub enum Error {
     },
     /// An artifact bundle failed the safety checks during extraction.
     UnsafeArchive(String),
+    /// A status poll returned a different run than the one requested.
+    RunMismatch,
     /// A run reached a terminal status other than `completed`.
     RunFailed(Box<Run>),
     /// An evaluation reached `failed` or `cancelled`.
@@ -251,6 +253,7 @@ impl Error {
             Error::Redirect { .. } => "redirect_refused".into(),
             Error::Checksum { .. } => "checksum_mismatch".into(),
             Error::UnsafeArchive(_) => "unsafe_archive".into(),
+            Error::RunMismatch => "run_mismatch".into(),
             Error::RunFailed(run) => format!("run_{}", run.status.as_str()),
             Error::EvalFailed(ev) => format!("eval_{}", ev.status.as_str()),
             Error::ImportFailed(_) => "import_failed".into(),
@@ -380,6 +383,7 @@ impl fmt::Display for Error {
                 what, expected, actual
             ),
             Error::UnsafeArchive(msg) => write!(f, "refusing to extract artifact bundle: {}", msg),
+            Error::RunMismatch => write!(f, "the server returned a different run while polling"),
             Error::Router(msg) => f.write_str(msg),
             Error::Model(m) => f.write_str(&m.message),
             Error::TrainerOp(op) => {
@@ -610,6 +614,7 @@ mod tests {
                 "unsafe_archive",
                 "refusing to extract",
             ),
+            (Error::RunMismatch, "run_mismatch", "different run"),
             (Error::RunFailed(Box::new(run)), "run_stopped_budget", "cap"),
             (
                 Error::EvalFailed(Box::new(ev)),
