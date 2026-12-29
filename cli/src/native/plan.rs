@@ -98,6 +98,24 @@ fn cpu_fallback_fits(bytes: u64, capacity: u64) -> bool {
 }
 
 impl Settings {
+    // Conversion can outlast another request's entire load. The manager
+    // still validates the file revision and device mask before attaching.
+    fn pinned_cpu_bundle(&self, binary: &Path, quant: &str, context: u32) -> bool {
+        let execution = if assets::gpu::is_gpu_binary(binary) {
+            Execution::CpuFallback
+        } else {
+            Execution::LlamaCpp
+        };
+        self.in_use
+            && self.execution == execution
+            && self.context == context
+            && self.quant == quant
+            && self
+                .managed_runtime
+                .as_deref()
+                .is_none_or(|key| Some(key) == assets::engine_key(binary))
+    }
+
     async fn active_runtime(
         &self,
         offline: bool,
@@ -360,9 +378,18 @@ pub async fn prepare(
                     && runtime.1 && !assets::gpu::preferred(&runtime.0);
                 let gpu = if provisional { assets::gpu::runtime() } else { None };
                 let ready = bundle::convert(ctx, model, opts, precision, &runtime.0, gpu).await?;
-                let fits = !check_cpu || cpu_fallback_fits(ready.estimated_bytes(id, context)?, capacity);
+                let mut selected = runtime;
+                if gpu.is_some() {
+                    let fits = !check_cpu || cpu_fallback_fits(ready.estimated_bytes(id, context)?, capacity);
+                    let candidate = choose_binary(fits).await?;
+                    if candidate.0 != selected.0 && !snapshot().await.loaded.get(id)
+                        .is_some_and(|s| s.pinned_cpu_bundle(&selected.0, ready.quant, context))
+                    {
+                        selected = candidate;
+                    }
+                }
                 prepared = Some(ready);
-                if gpu.is_some() { choose_binary(fits).await? } else { runtime }
+                selected
             }
         };
         let gpu_build = managed && assets::gpu::is_gpu_binary(&binary);
@@ -659,15 +686,17 @@ async fn growing_agent_context_respects_cached_and_explicit_precision() {
                 &offline,
                 Some("cuda-sm103-x64"),
             );
-            tokio::pin!(install);
-            tokio::select! {
-                biased;
-                _ = &mut install => panic!("neither quantizer was ready"),
-                _ = std::future::ready(()) => {}
-            }
+            use std::os::unix::fs::PermissionsExt;
             let quantizer = runtime.with_file_name("llama-quantize");
             std::fs::write(&quantizer, []).unwrap();
             std::fs::write(&runtime, []).unwrap();
+            tokio::pin!(install);
+            tokio::select! {
+                biased;
+                _ = &mut install => panic!("accepted a non-executable quantizer"),
+                _ = std::future::ready(()) => {}
+            }
+            std::fs::set_permissions(&quantizer, std::fs::Permissions::from_mode(0o755)).unwrap();
             let binary = tokio::time::timeout(std::time::Duration::from_secs(2), install)
                 .await
                 .expect("waited for the CPU archive after GPU publication")
@@ -738,6 +767,33 @@ async fn growing_agent_context_respects_cached_and_explicit_precision() {
     opts.quantization = Some(Quantization::Q8);
     let plan = snapshot.recommend(id, Usage::Agent, &opts).unwrap();
     assert_eq!((plan.quant, plan.fits), ("q8", Some(false)));
+}
+
+#[cfg(unix)]
+#[test]
+fn bundle_upgrade_preserves_only_a_matching_pinned_cpu_worker() {
+    let dir = tempfile::tempdir().unwrap();
+    let cpu = assets::gpu::test_spec(dir.path(), "ubuntu-x64", "");
+    let mut worker = Settings {
+        managed_runtime: assets::managed_runtime(&cpu),
+        execution: cpu.execution,
+        context: cpu.context,
+        quant: cpu.quant.clone(),
+        estimated_bytes: 0,
+        in_use: true,
+    };
+    assert!(worker.pinned_cpu_bundle(&cpu.binary, &cpu.quant, cpu.context));
+    assert!(!worker.pinned_cpu_bundle(&cpu.binary, "q8", cpu.context));
+    assert!(!worker.pinned_cpu_bundle(&cpu.binary, &cpu.quant, cpu.context * 2));
+    worker.in_use = false;
+    assert!(!worker.pinned_cpu_bundle(&cpu.binary, &cpu.quant, cpu.context));
+    worker.in_use = true;
+    worker.managed_runtime = Some("cuda-x64".into());
+    assert!(!worker.pinned_cpu_bundle(&cpu.binary, &cpu.quant, cpu.context));
+    worker.managed_runtime = None;
+    worker.execution = Execution::CpuFallback;
+    let fallback = assets::gpu::test_spec(dir.path(), "vulkan-x64", "");
+    assert!(worker.pinned_cpu_bundle(&fallback.binary, &cpu.quant, cpu.context));
 }
 
 #[test]

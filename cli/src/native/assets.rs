@@ -333,6 +333,15 @@ pub(super) fn engine_key(bin: &Path) -> Option<&'static str> {
         .find(|(_, a)| dir.ends_with(&a.sha256))
         .map(|(key, _)| key.as_str())
 }
+// Match the exporter's check before substituting a cached quantizer.
+fn executable(path: &Path) -> bool {
+    #[cfg(unix)]
+    if rustix::fs::access(path, rustix::fs::Access::EXEC_OK).is_err() {
+        return false;
+    }
+    path.is_file()
+}
+
 // Conversion can use a compatible build published while waiting for the
 // installer. Serving always requires the exact binary selected by the planner.
 pub(super) async fn install(
@@ -360,7 +369,7 @@ pub(super) async fn install(
             let path = engine_path(candidate)?;
             if engine_key(&path).is_some_and(|key| gpu::compatible(key, alternate_gpu))
                 && path.is_file()
-                && path.with_file_name("llama-quantize").is_file()
+                && executable(&path.with_file_name("llama-quantize"))
             {
                 return Ok(Runtime::Ready(path));
             }
