@@ -7,6 +7,14 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
+## [0.13.0] - 2026-12-29
+
+- Speed up B300 startup and large Qwen3.5 LoRA batches ([#340](https://github.com/Gradiated/grad/pull/340))
+- Improve local training setup, model handoff and concurrent Metal serving ([#349](https://github.com/Gradiated/grad/pull/349))
+- Place local inference on available Linux GPUs and improve private worker recovery ([#332](https://github.com/Gradiated/grad/pull/332))
+- Enforce cloud workspace retention and preserve saved model artifacts ([#329](https://github.com/Gradiated/grad/pull/329))
+- Honor pinned eval samples and preserve file import retry keys and metadata across SDKs ([#330](https://github.com/Gradiated/grad/pull/330))
+
 ### Changed
 
 - Prepare dependencies ahead of time with `grad doctor --prepare-training mlx` or `torch`.

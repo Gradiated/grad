@@ -423,7 +423,7 @@ kubectl -n grad create secret generic grad \
 ### 2. Install the chart
 
 ```bash
-GRAD_VERSION=0.12.1
+GRAD_VERSION=0.13.0
 helm upgrade --install grad oci://registry-1.docker.io/gradiated/grad --version "$GRAD_VERSION" \
   --namespace grad \
   --set secrets.create=false --set secrets.existingSecret=grad \
