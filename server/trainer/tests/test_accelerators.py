@@ -149,6 +149,67 @@ class AcceleratorTests(TorchCase):
                     gated(x, gate)
                 self.assertEqual((rms.call_count, silu.call_count), (3, 3))
 
+    def test_bf16_policy_is_limited_to_validated_models(self):
+        from types import SimpleNamespace
+
+        import torch
+        from grad_trainer.backends import lora_kernels, qwen_kernels, torch_common as tc
+        from grad_trainer.backends.runtime import AdapterPrecision
+
+        device = torch.device("cuda")
+        model = SimpleNamespace(config=SimpleNamespace(model_type="qwen3"), dtype=torch.bfloat16)
+        with (
+            patch.object(tc, "nvidia", return_value=True),
+            patch.object(lora_kernels, "install") as projections,
+            patch.object(qwen_kernels, "install") as hybrid,
+        ):
+            self.assertFalse(AdapterPrecision.configure(device, None, {}, sample_only=True).bf16)
+            self.assertFalse(AdapterPrecision.configure(device, model, {"train_multimodal_projector": True}, sample_only=False).bf16)
+            model.is_loaded_in_4bit = True
+            self.assertFalse(AdapterPrecision.configure(device, model, {}, sample_only=False).bf16)
+            model.is_loaded_in_4bit = False
+            model.config.model_type = "other"
+            self.assertFalse(AdapterPrecision.configure(device, model, {}, sample_only=False).bf16)
+            projections.assert_not_called()
+            model.config.model_type = "qwen3"
+            self.assertTrue(AdapterPrecision.configure(device, model, {}, sample_only=False).bf16)
+            projections.assert_called_once_with(model)
+            hybrid.assert_not_called()
+            model.config.model_type = "qwen3_5"
+            self.assertTrue(AdapterPrecision.configure(device, model, {}, sample_only=False).bf16)
+            hybrid.assert_called_once_with(model)
+
+    def test_adapter_projection_preserves_weights_and_respects_peft_dispatch(self):
+        import torch
+        from peft import LoraConfig
+        from peft.helpers import disable_input_dtype_casting
+        from peft.tuners.lora.layer import Linear
+
+        from grad_trainer.backends import lora_kernels, torch_common as tc
+
+        base = torch.nn.Linear(8, 12, bias=False).bfloat16().requires_grad_(False)
+        layer = Linear(base, "default", config=LoraConfig(r=4, lora_alpha=8), r=4, lora_alpha=8)
+        a, b = layer.lora_A["default"].float(), layer.lora_B["default"].float()
+        torch.nn.init.normal_(b.weight, std=0.1)
+        x = torch.randn(2, 5, 8, dtype=torch.bfloat16, requires_grad=True)
+        params = dict(layer.named_parameters())
+        with disable_input_dtype_casting(layer), torch.autocast("cpu", dtype=torch.bfloat16):
+            expected = layer(x)
+            lora_kernels.install(layer)
+            lora_kernels.install(layer)
+            with patch.object(tc, "nvidia", return_value=True), patch.object(torch, "addmm", wraps=torch.addmm) as mm:
+                actual = layer(x)
+                mm.assert_called_once()
+                self.assertEqual(params, dict(layer.named_parameters()))
+                torch.testing.assert_close(actual, expected, atol=0.016, rtol=0.016)
+                grads = [torch.autograd.grad(out.sum(), (x, a.weight, b.weight)) for out in (actual, expected)]
+                torch.testing.assert_close(*grads)
+                with b.register_forward_hook(lambda m, args, output: output * 0):
+                    torch.testing.assert_close(layer(x), base(x))
+                layer.enable_adapters(False)
+                torch.testing.assert_close(layer(x), base(x))
+                mm.assert_called_once()
+
     def test_bf16_frozen_head_only_fuses_unmodified_logits(self):
         import sys
         from types import SimpleNamespace

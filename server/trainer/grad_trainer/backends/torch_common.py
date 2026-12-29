@@ -963,9 +963,14 @@ def _frozen_linear(head: Any, h: torch.Tensor, softcap: float | None = None, tem
             return False
     elif h.device.type not in ("cpu", "mps") or h.dtype != torch.float32:
         return False
+    return not any(p.requires_grad for p in head.parameters()) and plain_linear(head)
+
+
+def plain_linear(head: torch.nn.Module) -> bool:
+    """Safe to call the linear algebra directly without bypassing custom behavior."""
     hooks = torch.nn.modules.module
     return (
-        not any(p.requires_grad for p in head.parameters())
+        type(head) is torch.nn.Linear
         and "forward" not in vars(head)
         and not head._forward_hooks
         and not head._forward_pre_hooks

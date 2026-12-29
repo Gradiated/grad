@@ -43,14 +43,16 @@ class AdapterPrecision:
         if (
             not sample_only
             and tc.nvidia(device)
-            and getattr(lm.config, "model_type", None) == "qwen3_5"
+            and getattr(lm.config, "model_type", None) in ("qwen3", "qwen3_5")
             and not getattr(lm, "is_loaded_in_4bit", False)
             and lm.dtype == torch.bfloat16
             and not lora.get("train_multimodal_projector")
         ):
-            from . import qwen_kernels
+            from . import lora_kernels, qwen_kernels
 
-            qwen_kernels.install(lm)
+            if lm.config.model_type == "qwen3_5":
+                qwen_kernels.install(lm)
+            lora_kernels.install(lm)
             return cls(device, bf16=True)
         return cls(device)
 
