@@ -132,7 +132,8 @@ class AcceleratorTests(TorchCase):
             torch.testing.assert_close((norm(x), gated(x, gate)), expected)
             with patch.object(torch, "is_autocast_enabled", return_value=True):
                 model.eval()
-                torch.testing.assert_close((norm(x), gated(x, gate)), expected)
+                with torch.no_grad():
+                    torch.testing.assert_close((norm(x), gated(x, gate)), expected)
                 model.train()
                 norm(x.float())
                 gated(x, gate.float())
@@ -144,9 +145,11 @@ class AcceleratorTests(TorchCase):
                 torch.testing.assert_close(rms.call_args.args[1], norm.weight.float() + 1)
                 self.assertEqual(rms.call_args.kwargs["eps"], norm.eps)
                 silu.assert_called_once_with(x, gate, gated.weight, None, eps=gated.variance_epsilon)
-                norm(x)
-                gated(x, gate)
-                self.assertEqual((rms.call_count, silu.call_count), (2, 2))
+                for training in (True, False):
+                    model.train(training)
+                    norm(x)
+                    gated(x, gate)
+                self.assertEqual((rms.call_count, silu.call_count), (3, 3))
 
     def test_bf16_frozen_head_only_fuses_unmodified_logits(self):
         import sys
