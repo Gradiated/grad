@@ -85,6 +85,9 @@ fn engine(execution: Execution, offline: bool, compact: Option<&str>) -> CliResu
 #[cfg(unix)]
 #[test]
 fn warm_compact_profile_keeps_its_managed_runtime() {
+    if platform(std::env::consts::OS, std::env::consts::ARCH).is_none() {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     for key in ["ubuntu-x64", "cuda-x64", "vulkan-x64"] {
         let mut spec = gpu::test_spec(dir.path(), key, "");

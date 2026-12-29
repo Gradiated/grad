@@ -50,9 +50,8 @@ impl Pending {
     }
 
     fn new(spec: &Spec, revision: &Revision, serving: bool) -> Arc<Self> {
-        let gpu = assets::gpu::accelerated(spec) && spec.execution == Execution::LlamaCpp;
         // Reserve the minimum only while the fitter is still choosing a placement.
-        let initial = gpu.then(|| memory::HostProjection {
+        let initial = assets::gpu::can_offload(spec).then(|| memory::HostProjection {
             bytes: memory::minimum_host(spec.base.as_ref().unwrap_or(&spec.model)),
             mapped: 0,
             shared: 0,
@@ -416,9 +415,7 @@ impl Manager {
         // A file can change at the same path after planning. Check before
         // stopping anything, crediting exactly the workers this load replaces.
         let replaced = m.replacement_ids(&spec);
-        if !replaced.is_empty()
-            && !(assets::gpu::accelerated(&spec) && spec.execution == Execution::LlamaCpp)
-        {
+        if !replaced.is_empty() && !assets::gpu::can_offload(&spec) {
             let available = m.available(Default::default());
             if available != 0 {
                 let capacity = replaced.iter().fold(available, |bytes, key| {
@@ -664,6 +661,30 @@ fn pending_gpu_load_reserves_host_buffers_for_the_base_model() {
         assert_eq!(live.mapped, initial);
         assert!(live.outstanding < reserved.outstanding);
     }
+}
+
+#[tokio::test]
+async fn failed_device_discovery_preserves_mapped_weights_and_pending_buffers() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut spec = assets::gpu::test_spec(dir.path(), "cuda-x64", "exit 1");
+    spec.path = dir.path().join("model.gguf");
+    fs::write(&spec.path, "weights").unwrap();
+    let revision = Revision::read(&spec).unwrap();
+    let pending = Pending::new(&spec, &revision, false);
+    let mut cmd = tokio::process::Command::new(&spec.binary);
+    let required = spec.estimated_bytes(revision.bytes);
+    let plan = assets::gpu::place(&mut cmd, &spec, required, 16 << 30, 0, None)
+        .await
+        .unwrap();
+    assert!(plan.is_none());
+    pending.set_child(None, revision.startup_host(&spec, plan.as_ref()));
+    let (settings, reserved) = pending.snapshot();
+    assert_eq!(settings.estimated_bytes, required);
+    assert_eq!(reserved.mapped, revision.bytes);
+    assert_eq!(reserved.outstanding, required - revision.bytes);
+    assert!(reserved.outstanding >= memory::minimum_host(&spec.model));
+    spec.execution = Execution::CompactCpu;
+    assert!(revision.startup_host(&spec, None).is_none());
 }
 
 #[tokio::test]

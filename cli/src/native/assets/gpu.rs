@@ -81,6 +81,11 @@ pub(in crate::native) fn accelerated(spec: &Spec) -> bool {
     spec.managed && is_gpu_binary(&spec.binary)
 }
 
+#[cfg(unix)]
+pub(in crate::native) fn can_offload(spec: &Spec) -> bool {
+    spec.execution == Execution::LlamaCpp && accelerated(spec)
+}
+
 pub(in crate::native) fn is_gpu_binary(binary: &Path) -> bool {
     engine_key(binary).is_some_and(|key| key.starts_with("cuda-") || key.starts_with("vulkan-"))
 }
@@ -128,7 +133,7 @@ pub(in crate::native) async fn place(
     adapter: u64,
     retry: Option<(u32, &str)>,
 ) -> CliResult<Option<Placement>> {
-    if !accelerated(spec) || spec.execution != Execution::LlamaCpp {
+    if !can_offload(spec) {
         return Ok(None);
     }
     if retry.is_some() {

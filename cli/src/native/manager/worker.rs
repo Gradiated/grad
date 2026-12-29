@@ -181,6 +181,23 @@ impl Revision {
             self.bytes
         }
     }
+    // If device discovery fails, reserve the same host estimate used for
+    // admission. Mapped weights and future buffers affect cgroups differently.
+    pub(super) fn startup_host(
+        &self,
+        spec: &Spec,
+        placement: Option<&assets::gpu::Placement>,
+    ) -> Option<memory::HostProjection> {
+        if let Some(host) = placement.and_then(|p| p.host.or(p.spill_ceiling)) {
+            return Some(host);
+        }
+        assets::gpu::can_offload(spec).then(|| memory::HostProjection {
+            bytes: spec.estimated_bytes(self.bytes),
+            mapped: self.bytes,
+            shared: 0,
+        })
+    }
+
     pub(super) fn read(spec: &Spec) -> CliResult<Self> {
         use std::os::unix::fs::MetadataExt;
         let mut files = vec![];
@@ -447,8 +464,9 @@ impl Worker {
         let available = headroom().await;
         let gpu = assets::gpu::place(&mut cmd, &spec, required, available, adapter, None).await?;
         let mut slots = gpu.as_ref().map_or(1, |p| p.slots);
+        #[cfg(target_os = "linux")]
         let spill_ceiling = gpu.as_ref().and_then(|p| p.spill_ceiling);
-        let mut projection = gpu.as_ref().and_then(|p| p.host).or(spill_ceiling);
+        let mut projection = revision.startup_host(&spec, gpu.as_ref());
         memory::check(projection.map_or(required, |host| host.bytes), available)?;
         let (mut placement, retry) = match gpu {
             Some(plan) => (Some(plan.devices), plan.retry),
