@@ -101,11 +101,13 @@ class PackingTests(TorchCase):
         rows = [Datum(tokens=np.arange(1, 33), weights=np.repeat([0., 1.], 16).astype(np.float32))]
         # Exercise the same dispatch on CPU CI, using CPU autocast for projections.
         if device.type == "cpu":
-            engine._qwen_bf16 = True
+            from grad_trainer.backends.runtime import AdapterPrecision
+
+            engine.precision = AdapterPrecision(device, bf16=True)
             cast = mock.patch.object(tc, "autocast", side_effect=lambda _: torch.autocast("cpu", dtype=torch.bfloat16))
             cast.start()
             self.addCleanup(cast.stop)
-        elif not engine._qwen_bf16:
+        elif not engine.precision.bf16:
             self.skipTest("requires bf16 CUDA or CPU")
         engine.forward_backward(rows, CrossEntropy())
         engine.optim_step(AdamW(lr=0.01))
@@ -124,9 +126,8 @@ class PackingTests(TorchCase):
         dropped = Datum(
             tokens=rows[0].tokens, weights=np.zeros(32, np.float32), media=(MediaItem("image", "image/png", b""),)
         )
-        with mock.patch.object(tc, "autocast") as amp:
-            engine.forward_backward([*rows, dropped], CrossEntropy(), backward=False)
-            amp.assert_not_called()
+        filtered = engine.forward_backward([*rows, dropped], CrossEntropy(), backward=False)
+        self.assertAlmostEqual(metrics["loss"], filtered["loss"], places=5)
 
         prompt = rows[0].tokens[:12].tolist()
         generate = tc.generate

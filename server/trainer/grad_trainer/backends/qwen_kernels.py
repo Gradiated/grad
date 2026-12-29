@@ -58,7 +58,7 @@ def _install_norms(model: torch.nn.Module) -> None:
 
     def enabled(layer: Any, x: torch.Tensor) -> bool:
         # Scoring, checkpointed forwards and backward replay must agree.
-        # Text rollouts use the same autocast scope as the policy loss.
+        # Rollouts use the same autocast scope as the policy loss.
         return (
             torch.is_autocast_enabled("cuda")
             and nvidia(x.device)

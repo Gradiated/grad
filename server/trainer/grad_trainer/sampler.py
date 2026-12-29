@@ -453,7 +453,7 @@ class HFSampler:
                                 return_dict_in_generate=True,
                             )
                             # Rollouts and policy updates use the same adapter precision.
-                            with e._adapter_casts(has_media), e._autocast(has_media):
+                            with e.precision.adapter_casts(e.model), e.precision.autocast():
                                 result, width = tc.generate(
                                     e.model,
                                     rows,

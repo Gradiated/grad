@@ -37,7 +37,7 @@ import torch
 from safetensors.torch import load_file
 
 from .backends import torch_common as tc
-from .backends.runtime import TorchRuntime
+from .backends.runtime import AdapterPrecision, TorchRuntime
 from .errors import RecipeConfigError, RecipeDataError
 from .losses import CrossEntropy, Datum, Loss
 from .models import ResolvedModel, describe_model, resolve_model
@@ -122,18 +122,7 @@ class LoraEngine:
         self.runtime = runtime or TorchRuntime.for_device(device)
         self.sample_batch_tokens = self.runtime.backend.sample_budget(micro_batch_tokens)
         self.template_revision = template_revision
-        self._qwen_bf16 = (
-            not sample_only
-            and tc.nvidia(device)
-            and getattr(self.model_config, "model_type", None) == "qwen3_5"
-            and not getattr(self.lm, "is_loaded_in_4bit", False)
-            and self.lm.dtype == torch.bfloat16
-            and not lora.get("train_multimodal_projector")
-        )
-        if self._qwen_bf16:
-            from .backends import qwen_kernels
-
-            qwen_kernels.install(self.lm)
+        self.precision = AdapterPrecision.configure(device, self.lm, lora, sample_only=sample_only)
         self.varlen = tc.uses_varlen(self.lm) if self.lm is not None else False
         self.pad_id = int(tokenizer.pad_token_id)
         self.optimizer: torch.optim.Optimizer | None = None
@@ -425,9 +414,7 @@ class LoraEngine:
         keep = [i for i, m in enumerate(mask) if np.any(m[1:])]
         lengths = [len(d.tokens) for d in datums]
         examples = {i: (datums[i].tokens, mask[i] != 0) for i in keep}
-        # Use the original batch to choose precision even when training
-        # filters out an unsupervised media row that scoring keeps.
-        has_media = any(d.media for d in datums)
+        has_media = any(datums[i].media for i in keep)
         if paired:
             pairs = [(2 * k, 2 * k + 1) for k in range(len(datums) // 2) if 2 * k in examples and 2 * k + 1 in examples]
             groups: list[list[list[int]]] = []
@@ -472,18 +459,6 @@ class LoraEngine:
         ]
         return examples, True, group_mm_rows(rows, lengths, media_counts, self.micro_batch_tokens)
 
-    def _autocast(self, has_media: bool) -> Any:
-        return tc.autocast(self.device) if self._qwen_bf16 and not has_media else contextlib.nullcontext()
-
-    def _adapter_casts(self, has_media: bool) -> Any:
-        if not self._qwen_bf16 or has_media:
-            return contextlib.nullcontext()
-        from peft.helpers import disable_input_dtype_casting
-
-        # Scoring and training must use the same bf16 projections. Leave
-        # FP32 weights to autocast, including during checkpoint replay.
-        return disable_input_dtype_casting(self.model)
-
     def _run_groups(
         self,
         datums: Sequence[Datum],
@@ -513,7 +488,7 @@ class LoraEngine:
                 )
                 batch = replace(batch, mm_inputs=mm_inputs)
             with torch.set_grad_enabled(grad):
-                with self._autocast(has_media):
+                with self.precision.autocast():
                     out = tc.packed_token_logprobs(self.lm, batch, temperature, compute_entropy=compute_entropy)
                 yield out
 
@@ -535,7 +510,7 @@ class LoraEngine:
             raise RecipeDataError(f"temperature must be in (0, 2], not {temperature}.")
         self.check_tokens([d.tokens for d in datums])
         examples, has_media, groups = self._plan_micro(datums, mask, paired=paired)
-        with self._adapter_casts(has_media):
+        with self.precision.adapter_casts(self.model):
             yield from self._run_groups(
                 datums, examples, has_media, groups, values, grad=grad, abort=abort, temperature=temperature
             )
@@ -570,7 +545,7 @@ class LoraEngine:
         scalars: dict[str, float] = {}
         maxima: dict[str, float] = {}
         batch_context: dict[str, Any] | None = None
-        with self._adapter_casts(has_media), tc.accumulate_gradients(self.params) if backward else contextlib.nullcontext():
+        with self.precision.adapter_casts(self.model), tc.accumulate_gradients(self.params) if backward else contextlib.nullcontext():
             if prepared.needs_batch_context and len(groups) > 1:
                 state = loss.init_context()  # type: ignore[attr-defined]
                 for out in self._run_groups(

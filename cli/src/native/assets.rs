@@ -39,7 +39,14 @@ pub fn supported() -> bool {
 #[cfg(unix)]
 fn matches_cached_binary(binary: &Path, cached: &Path) -> bool {
     // The manager resolves symlinks before storing a worker's binary.
-    binary == cached || cached.canonicalize().is_ok_and(|path| binary == path)
+    // A live process can outlast the cached executable.
+    binary == cached
+        || (binary.file_name() == cached.file_name()
+            && cached
+                .parent()
+                .and_then(|dir| dir.canonicalize().ok())
+                .as_deref()
+                == binary.parent())
 }
 
 #[cfg(unix)]
@@ -121,20 +128,26 @@ fn select_engine(
 }
 #[cfg(unix)]
 #[test]
-fn warm_compact_profile_keeps_its_managed_runtime() {
-    if platform(std::env::consts::OS, std::env::consts::ARCH).is_none() {
-        return;
-    }
+fn linked_cache_matches_a_running_binary_even_after_eviction() {
     let temp = tempfile::tempdir().unwrap();
     let cached = temp.path().join("llama-server");
     fs::write(&cached, []).unwrap();
     let alias = temp.path().join("linked-data");
     std::os::unix::fs::symlink(temp.path(), &alias).unwrap();
-    assert!(matches_cached_binary(
-        &cached.canonicalize().unwrap(),
-        &alias.join("llama-server")
-    ));
+    let binary = cached.canonicalize().unwrap();
+    let linked = alias.join("llama-server");
+    assert!(matches_cached_binary(&binary, &linked));
+    fs::remove_file(cached).unwrap();
+    assert!(matches_cached_binary(&binary, &linked));
+    assert!(!matches_cached_binary(&binary, &alias.join("other")));
+}
 
+#[cfg(unix)]
+#[test]
+fn warm_compact_profile_keeps_its_managed_runtime() {
+    if platform(std::env::consts::OS, std::env::consts::ARCH).is_none() {
+        return;
+    }
     let b300 = Some("cuda-sm103-x64");
     for offline in [true, false] {
         let asset = select_engine(Execution::LlamaCpp, offline, Some("cuda-x64"), b300).unwrap();

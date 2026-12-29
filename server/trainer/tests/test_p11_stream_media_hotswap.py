@@ -180,6 +180,26 @@ class ContextAndVllmDefaultTests(unittest.TestCase):
         group_totals = sorted(sum(len(mixed[i].tokens) for row in g for i in row) for g in mixed_groups)
         self.assertEqual(group_totals, [4096, 16384, 65536])
 
+    def test_masked_media_keeps_text_packing(self) -> None:
+        import numpy as np
+
+        from grad_trainer.engine import Datum, LoraEngine
+        from grad_trainer.multimodal import MediaItem
+
+        eng = object.__new__(LoraEngine)
+        eng.max_len = eng.micro_batch_tokens = 128
+        eng.varlen = True
+        tokens = np.arange(16)
+        text = Datum(tokens=tokens)
+        image = Datum(tokens=tokens, media=(MediaItem("image", "image/png", b""),))
+        masks = [np.ones(16, bool)] * 4 + [np.zeros(16, bool)] * 2
+        for paired in (False, True):
+            examples, has_media, groups = eng._plan_micro([text] * 4 + [image, image], masks, paired=paired)
+            self.assertFalse(has_media)
+            self.assertEqual(list(examples), [0, 1, 2, 3])
+            self.assertEqual(len(groups), 1)
+            self.assertEqual(sum(groups[0], []), [0, 1, 2, 3])
+
     def test_vllm_kv_capacity_retry_helper_and_effective_sample_limit(self) -> None:
         from grad_trainer._vllm_worker import _is_kv_capacity_error, _next_retry_max_model_len
         from grad_trainer.session import _effective_sample_max_len
