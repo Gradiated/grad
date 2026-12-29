@@ -659,12 +659,18 @@ class WorkerProtocolTests(unittest.TestCase):
         path = Path(self.tmp.name) / "checkpoint"
         path.write_bytes(b"backup")
         request, response = HTTPConnection.request, HTTPConnection.getresponse
+        connect = HTTPConnection.connect
         clock = mock.Mock()
         clock.monotonic.return_value = 100
 
+        def open_socket(conn):
+            self.assertEqual(conn.timeout, 7)
+            connect(conn)
+
         def send(conn, *args, **kwargs):
+            clock.monotonic.return_value = 103  # time elapsed since the opener got the request
             request(conn, *args, **kwargs)
-            clock.monotonic.return_value = 108  # body took eight of the ten seconds
+            clock.monotonic.return_value = 108
 
         def receive(conn):
             self.assertEqual(conn.sock.gettimeout(), 2)
@@ -672,6 +678,7 @@ class WorkerProtocolTests(unittest.TestCase):
 
         with (
             mock.patch.object(worker_module, "time", clock),
+            mock.patch.object(HTTPConnection, "connect", open_socket),
             mock.patch.object(HTTPConnection, "request", send),
             mock.patch.object(HTTPConnection, "getresponse", receive),
         ):

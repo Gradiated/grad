@@ -207,10 +207,17 @@ class _UploadHandler(urllib.request.HTTPHandler, urllib.request.HTTPSHandler):
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise TimeoutError("PUT deadline elapsed")
+                self.timeout = min(self.timeout, remaining)
                 if self.sock is not None:
-                    self.sock.settimeout(min(self.timeout, remaining))
+                    self.sock.settimeout(self.timeout)
+
+            def connect(self):
+                self._update_timeout()
+                super().connect()
 
             def send(self, data):
+                if self.sock is None and self.auto_open:
+                    self.connect()
                 self._update_timeout()
                 return super().send(data)
 
@@ -1983,7 +1990,6 @@ class TrainerWorker:
                 # A registration conflict can follow a lost acknowledgement.
                 # A rejected upload ticket, however, never reached registration.
                 if registering and isinstance(exc, ServerError) and exc.status == 409:
-                    state.checkpoint_failures = 0
                     self.telemetry.observe_checkpoint(None, reason=reason, ok=None)
                     _log(f"checkpoint step {step} ignored: {exc}", "warn", step=step, reason=reason)
                 else:
