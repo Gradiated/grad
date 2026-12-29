@@ -274,9 +274,9 @@ fn has_target(chat: &[Value]) -> bool {
 }
 
 /// Full conversation preference pairs can include the prompt on both sides.
-fn pair(r: &Value) -> (Vec<Value>, Vec<Value>, Vec<Value>) {
+fn pair(r: &Value, dpo_v5: bool) -> (Vec<Value>, Vec<Value>, Vec<Value>) {
     let response = |value: &Value| match value.as_str() {
-        Some(text) if text.trim().is_empty() => Vec::new(),
+        Some(text) if dpo_v5 && text.trim().is_empty() => Vec::new(),
         _ => messages(value, "assistant"),
     };
     let chosen = response(&r["chosen"]);
@@ -287,7 +287,7 @@ fn pair(r: &Value) -> (Vec<Value>, Vec<Value>, Vec<Value>) {
         .take_while(|(a, b)| a == b)
         .count();
     let prompt = r.get("prompt").or_else(|| r.get("messages"));
-    let identical = n == chosen.len() && n == rejected.len();
+    let identical = dpo_v5 && n == chosen.len() && n == rejected.len();
     if identical || (prompt.is_some() && n == chosen.len().min(rejected.len())) {
         while n > 0 && chosen[n - 1]["role"] == "assistant" {
             n -= 1;
@@ -550,8 +550,10 @@ pub(super) fn measure_rows(
                         || r.get("messages").is_some()
                         || (r["chosen"].is_array() && r["rejected"].is_array()))
                 {
-                    let (p, a, b) = pair(r);
-                    counts.preference(&render, &p, &a, &b, eval)?
+                    let (p, a, b) = pair(r, recipe.dpo_v5);
+                    let skipped = counts.preference(&render, &p, &a, &b, eval)?;
+                    // Older rules counted skipped rows as usable.
+                    skipped.filter(|_| recipe.dpo_v5)
                 } else if let Some(score) =
                     recipe.rubric.as_ref().and_then(|k| r["scores"][k].as_f64())
                 {

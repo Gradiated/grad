@@ -1988,7 +1988,7 @@ export interface RenderedDatum {
 }
 
 export interface ResolvedRunConfig {
-  /** Version of the automatic defaults. New plans with image records use `auto@4` for dimension-aware image estimates. Without images, SFT uses `auto@3` and other recipes use `auto@2`. Resumed runs keep their original rule. */
+  /** Version of the automatic defaults. New DPO plans use `auto@5` to exclude blank preference responses and use dimension-aware image estimates. Other new image plans use `auto@4`. Without images, SFT uses `auto@3` and other recipes use `auto@2`. Resumed runs keep their original rule. */
   ruleVersion: string;
   dataset: string;
   /** The pinned dataset version. */

@@ -159,14 +159,44 @@ fn saved_rules_must_be_supported_by_the_recipe() {
     }
     let req = request(json!({"kind":"dpo"}));
     let rows = [json!({"prompt":"Q","chosen":"yes","rejected":"no"})];
+    let legacy = grad_core::plan_with_rule(&req, &rows, 1, Some("auto@2")).unwrap();
+    assert_eq!(legacy["resolved_config"]["rule_version"], "auto@2");
     assert_eq!(
-        grad_core::plan_with_rule(&req, &rows, 1, Some("auto@2")).unwrap(),
+        grad_core::plan_with_rule(&req, &rows, 1, Some("auto@5")).unwrap(),
         plan(&req, &rows, 1).unwrap()
     );
     for rule in ["auto@1", "auto@3", "invalid"] {
         let err = grad_core::plan_with_rule(&req, &rows, 1, Some(rule)).unwrap_err();
         assert!(err.to_string().contains("Unsupported saved DPO rule"));
     }
+}
+
+#[test]
+fn dpo_replays_the_previous_schedule_for_blank_preferences() {
+    let mut req = request(json!({"kind":"dpo","model":"test/tiny-qwen3"}));
+    req["split"] = json!({"eval_fraction":0});
+    let mut records = vec![json!({"prompt":"2+2?","chosen":"","rejected":"3"}); 100];
+    records[0]["chosen"] = json!("4");
+
+    let saved = grad_core::plan_with_rule(&req, &records, 1, Some("auto@2")).unwrap();
+    assert_eq!(saved["usable_records"], 100);
+    assert_eq!(saved["resolved_config"]["rule_version"], "auto@2");
+    assert_eq!(saved["resolved_config"]["batch_size"], 25);
+    assert_eq!(saved["estimated_steps"], 4);
+
+    let current = plan(&req, &records, 1).unwrap();
+    assert_eq!(current["usable_records"], 1);
+    assert_eq!(current["resolved_config"]["rule_version"], "auto@5");
+    assert_eq!(current["resolved_config"]["batch_size"], 8);
+    assert_eq!(current["estimated_steps"], 1);
+    assert_ne!(
+        saved["resolved_config"]["lr"],
+        current["resolved_config"]["lr"]
+    );
+    assert_eq!(
+        current,
+        grad_core::plan_with_rule(&req, &records, 1, Some("auto@5")).unwrap()
+    );
 }
 
 #[test]
@@ -459,7 +489,7 @@ fn preference_training_keeps_its_existing_auto_batch() {
     let records = vec![json!({"prompt":"Q","chosen":"yes","rejected":"no"}); 1000];
     let p = plan(&request(json!({"kind":"dpo"})), &records, 1).unwrap();
     assert_eq!(p["resolved_config"]["batch_size"], 128);
-    assert_eq!(p["resolved_config"]["rule_version"], "auto@2");
+    assert_eq!(p["resolved_config"]["rule_version"], "auto@5");
 }
 
 #[test]
@@ -1122,6 +1152,29 @@ fn qwen_inline_image_grid_drives_preview_and_plan_cost() {
 }
 
 #[test]
+fn dpo_replays_the_old_image_rule_without_rejecting_blank_preference_strings() {
+    let mut req = request(json!({"kind":"dpo","model":"qwen/qwen3.5-2b"}));
+    req["split"] = json!({"eval_fraction":0});
+    let row = json!({"prompt":[{"role":"user","content":[{
+        "type":"image_url","image_url":{
+            "url":"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAABQAAAAjACAIAAADnuRfUAAAg"
+        }
+    }]}],"chosen":"yes","rejected":"no"});
+    let mut blank = row.clone();
+    blank["rejected"] = json!("");
+    let records = [row, blank];
+
+    let old = grad_core::plan_with_rule(&req, &records, 1, Some("auto@4")).unwrap();
+    let new = grad_core::plan_with_rule(&req, &records, 1, Some("auto@5")).unwrap();
+    assert_eq!(old["resolved_config"]["rule_version"], "auto@4");
+    assert_eq!(old["usable_records"], 2);
+    assert_eq!(new["resolved_config"]["rule_version"], "auto@5");
+    assert_eq!(new["usable_records"], 1);
+    assert_eq!(new, plan(&req, &records, 1).unwrap());
+    assert!(old["estimated_tokens"].as_u64().unwrap() > new["estimated_tokens"].as_u64().unwrap());
+}
+
+#[test]
 fn qwen_grid_counts_each_image_and_preserves_legacy_replay() {
     let image = json!({"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAABQAAAAjACAIAAADnuRfUAAAg"}});
     let invoice = json!({"messages":[{"role":"user","content":[image,image]},{"role":"assistant","content":"ok"}]});
@@ -1171,7 +1224,12 @@ fn image_grid_reaches_preference_rollout_and_distillation_estimates() {
         };
         let current = run(&invoice, None);
         let old = run(&invoice, Some("auto@2"));
-        assert_eq!(current, run(&invoice, Some("auto@4")));
+        let current_rule = if req["recipe"]["kind"] == "dpo" {
+            "auto@5"
+        } else {
+            "auto@4"
+        };
+        assert_eq!(current, run(&invoice, Some(current_rule)));
         assert_eq!(
             old["estimated_tokens"],
             run(&fallback, None)["estimated_tokens"]

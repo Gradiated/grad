@@ -186,11 +186,22 @@ def extract_pairs(records: Iterable[dict[str, Any]]) -> tuple[list[Pair], int]:
     return pairs, dropped[0]
 
 
-def iter_pairs(records: Iterable[dict[str, Any]], dropped: list[int]) -> Iterator[Pair]:
-    """``extract_pairs`` as it reads: a record with its own chosen/rejected (or a correction)
-    is yielded at once, so a caller that encodes each pair never holds the dataset's messages;
-    trajectory sides are grouped and yielded at the end. ``dropped[0]`` counts dropped rows."""
+def _blank_response(value: object) -> bool:
+    # Match Rust's trim, which excludes the ASCII information separators from whitespace.
+    return isinstance(value, str) and all(
+        ch.isspace() and not "\x1c" <= ch <= "\x1f" for ch in value
+    )
+
+
+def iter_pairs(
+    records: Iterable[dict[str, Any]], dropped: list[int], *, rule_version: str = "auto@1"
+) -> Iterator[Pair]:
+    """Stream direct pairs and group trajectories, counting dropped rows in ``dropped[0]``.
+
+    The DPO rule recorded in the plan decides whether blank strings are eligible.
+    """
     groups: dict[str, dict[str, list[dict[str, Any]]]] = {}
+    skip_blanks = rule_version == "auto@5"
 
     def valid(pair: Pair) -> Pair | None:
         prompt, chosen, rejected, _ = pair
@@ -205,11 +216,14 @@ def iter_pairs(records: Iterable[dict[str, Any]], dropped: list[int]) -> Iterato
         if rec.get("schema") == TRAJECTORY_SCHEMA and role in ("chosen", "rejected") and group is not None:
             groups.setdefault(str(group), {"chosen": [], "rejected": []})[role].append(rec)
             continue
-        if rec.get("chosen") is None or rec.get("rejected") is None:
+        chosen_raw, rejected_raw = rec.get("chosen"), rec.get("rejected")
+        if chosen_raw is None or rejected_raw is None or (
+            skip_blanks and (_blank_response(chosen_raw) or _blank_response(rejected_raw))
+        ):
             dropped[0] += 1
             continue
-        chosen = as_messages(rec["chosen"], "assistant")
-        rejected = as_messages(rec["rejected"], "assistant")
+        chosen = as_messages(chosen_raw, "assistant")
+        rejected = as_messages(rejected_raw, "assistant")
         if rec.get("prompt") is not None:
             prompt, chosen, rejected = _strip_shared_prefix(as_messages(rec["prompt"], "user"), chosen, rejected)
         elif rec.get("messages"):
