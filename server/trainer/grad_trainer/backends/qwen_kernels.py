@@ -1,8 +1,9 @@
-"""Use the installed FLA convolution on uncached Qwen3.5 training batches."""
+"""Model-local FLA kernels for Qwen3.5 training."""
 
 from __future__ import annotations
 
 import importlib.util
+from types import MethodType
 from typing import Any
 
 import torch
@@ -14,6 +15,7 @@ from .torch_common import nvidia
 # Small projections are already fast with cuDNN. On H200 the crossover
 # was between 24 and 32 million bf16 elements across the two head layouts.
 _MIN_ELEMENTS = 32 * 1024 * 1024
+_BOUNDARY_KEYS = ("cu_seqlens", "cu_seq_lens_q", "cu_seq_lens_k", "seq_idx", "position_ids")
 
 
 class _TrainingConv(torch.nn.Module):
@@ -37,8 +39,7 @@ class _TrainingConv(torch.nn.Module):
             or conv1d.bias is not None
             or conv1d.weight.dtype != hidden_states.dtype
             or conv1d.weight.requires_grad
-            or kwargs.get("cu_seqlens") is not None
-            or kwargs.get("seq_idx") is not None
+            or any(kwargs.get(k) is not None for k in _BOUNDARY_KEYS)
         ):
             return self.original(conv1d, hidden_states, cache, layer_idx, activation=activation, **kwargs)
         # FLA consumes [batch, time, channels] directly from the QKV projection.
@@ -47,7 +48,42 @@ class _TrainingConv(torch.nn.Module):
         return F.silu(out).transpose(1, 2)
 
 
+def _install_norms(model: torch.nn.Module) -> None:
+    try:
+        from fla.modules.norm.fused_norm_gate import rms_norm_gated
+        from fla.modules.norm.layernorm import rms_norm
+        from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5RMSNorm, Qwen3_5RMSNormGated
+    except (ImportError, OSError):
+        return
+
+    def enabled(layer: Any, x: torch.Tensor) -> bool:
+        # Checkpointing replays the forward under the same autocast settings,
+        # but with a different grad mode. Sampling stays on the original path.
+        return (
+            layer.training and torch.is_autocast_enabled("cuda") and nvidia(x.device)
+            and x.dtype == torch.bfloat16 and not layer.weight.requires_grad
+        )
+
+    def norm(layer: Any, x: torch.Tensor) -> torch.Tensor:
+        if not enabled(layer, x):
+            return Qwen3_5RMSNorm.forward(layer, x)
+        # Qwen stores an offset from one, unlike the gated norm below.
+        return rms_norm(x, layer.weight.float() + 1.0, None, eps=layer.eps)
+
+    def gated(layer: Any, hidden_states: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
+        if not enabled(layer, hidden_states) or gate.dtype != hidden_states.dtype or layer.activation != "silu":
+            return Qwen3_5RMSNormGated.forward(layer, hidden_states, gate)
+        return rms_norm_gated(hidden_states, gate, layer.weight, None, eps=layer.variance_epsilon)
+
+    # Keep module identity, hooks and parameter names intact for PEFT exports.
+    forwards = {Qwen3_5RMSNorm: norm, Qwen3_5RMSNormGated: gated}
+    for layer in model.modules():
+        if type(layer) in forwards and "forward" not in vars(layer):
+            layer.forward = MethodType(forwards[type(layer)], layer)
+
+
 def install(model: torch.nn.Module) -> None:
+    _install_norms(model)
     if importlib.util.find_spec("causal_conv1d") is not None:
         return
     try:

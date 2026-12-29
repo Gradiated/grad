@@ -925,7 +925,16 @@ class _FrozenLinearLoss(torch.autograd.Function):
         else:
             with torch.enable_grad():
                 part = h.detach().requires_grad_()
-                loss, right = _chunk_cross_entropy(head, part, targets, softcap, temperature)
+                if nvidia(h.device):
+                    from fla.modules.fused_cross_entropy import cross_entropy_loss
+
+                    # Only this chunk owns the projection. Read accuracy before
+                    # the kernel reuses the bf16 logits for their gradient.
+                    logits = head(part)
+                    right = logits.argmax(-1) == targets
+                    loss, _ = cross_entropy_loss(logits, targets, inplace_backward=True)
+                else:
+                    loss, right = _chunk_cross_entropy(head, part, targets, softcap, temperature)
                 (grad,) = torch.autograd.grad(loss.sum(), part)
         ctx.save_for_backward(grad)
         return loss.detach(), right
@@ -937,15 +946,26 @@ class _FrozenLinearLoss(torch.autograd.Function):
         return grad * scale.unsqueeze(-1), None, None, None, None
 
 
-def _frozen_linear(head: Any, h: torch.Tensor) -> bool:
+def _frozen_linear(head: Any, h: torch.Tensor, softcap: float | None = None, temperature: float = 1.0) -> bool:
     # Wrappers or hooks may mix rows or carry their own trainable parameters.
     # Check global hooks at each call because they can change after model setup.
+    if type(head) is not torch.nn.Linear:
+        return False
+    if nvidia(h.device):
+        if (
+            h.dtype != torch.bfloat16 or head.weight.dtype != h.dtype or softcap or temperature != 1.0
+            or not torch.is_autocast_enabled("cuda")
+        ):
+            return False
+        try:
+            from fla.modules.fused_cross_entropy import cross_entropy_loss  # noqa: F401
+        except (ImportError, OSError):
+            return False
+    elif h.device.type not in ("cpu", "mps") or h.dtype != torch.float32:
+        return False
     hooks = torch.nn.modules.module
     return (
-        h.device.type in ("cpu", "mps")
-        and h.dtype == torch.float32
-        and type(head) is torch.nn.Linear
-        and not any(p.requires_grad for p in head.parameters())
+        not any(p.requires_grad for p in head.parameters())
         and "forward" not in vars(head)
         and not head._forward_hooks
         and not head._forward_pre_hooks
@@ -974,7 +994,7 @@ def chunked_cross_entropy(
     per-row hidden gradient. Other training heads checkpoint and recompute logits.
     """
     chunk = _ce_rows(lm_head, chunk)
-    frozen = torch.is_grad_enabled() and h.requires_grad and _frozen_linear(lm_head, h)
+    frozen = torch.is_grad_enabled() and h.requires_grad and _frozen_linear(lm_head, h, softcap, temperature)
     losses: list[torch.Tensor] = []
     correct: list[torch.Tensor] = []
     for start in range(0, h.shape[0], chunk):

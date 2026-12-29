@@ -66,7 +66,7 @@ def passes(shapes: Sequence[Shape] = SHAPES) -> list[Run]:
     return runs
 
 #: Bump to rewarm every worker when the warm-up itself changes.
-VERSION = 2
+VERSION = 3
 
 _PACKAGES = ("torch", "triton", "fla-core", "transformers")
 _MODULES = ("torch", "triton", "fla", "transformers")  # what those packages import as
@@ -192,14 +192,15 @@ def warm(device: Any, runs: Sequence[Run] | None = None, *, hidden: int = 256) -
             )
             model = Qwen3_5TextModel(config).to(device=device, dtype=dtype).train()
             if device.type == "cuda":
-                from .backends import qwen_conv
+                from .backends import qwen_kernels
 
-                qwen_conv.install(model.requires_grad_(False))
+                qwen_kernels.install(model.requires_grad_(False))
             models[shape] = model
         embeds = torch.randn(rows, tokens, hidden, device=device, dtype=dtype, requires_grad=True)
         mask = torch.ones(rows, tokens, device=device, dtype=torch.long)
         mask[1:, tokens // 2 :] = 0  # right padding, as collate_packed pads rows
-        out = models[shape](inputs_embeds=embeds, attention_mask=mask, use_cache=use_cache)
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
+            out = models[shape](inputs_embeds=embeds, attention_mask=mask, use_cache=use_cache)
         out.last_hidden_state.float().square().mean().backward()
         del embeds, mask, out
     if device.type == "cuda":

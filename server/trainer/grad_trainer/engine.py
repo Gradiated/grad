@@ -122,6 +122,18 @@ class LoraEngine:
         self.runtime = runtime or TorchRuntime.for_device(device)
         self.sample_batch_tokens = self.runtime.backend.sample_budget(micro_batch_tokens)
         self.template_revision = template_revision
+        self._qwen_bf16 = (
+            not sample_only
+            and tc.nvidia(device)
+            and getattr(self.model_config, "model_type", None) == "qwen3_5"
+            and not getattr(self.lm, "is_loaded_in_4bit", False)
+            and self.lm.dtype == torch.bfloat16
+            and not lora.get("train_multimodal_projector")
+        )
+        if self._qwen_bf16:
+            from .backends import qwen_kernels
+
+            qwen_kernels.install(self.lm)
         self.varlen = tc.uses_varlen(self.lm) if self.lm is not None else False
         self.pad_id = int(tokenizer.pad_token_id)
         self.optimizer: torch.optim.Optimizer | None = None
@@ -310,15 +322,6 @@ class LoraEngine:
             model, lora = runtime.adapter.attach(
                 base, resolved, adapter, adapter_dir, checkpointing, sample_only=sample_only
             )
-        if (
-            not sample_only
-            and tc.nvidia(device)
-            and getattr(base.config, "model_type", None) == "qwen3_5"
-            and not getattr(base, "is_loaded_in_4bit", False)
-        ):
-            from .backends import qwen_conv
-
-            qwen_conv.install(base)
         engine = cls(
             runtime=runtime,
             resolved=resolved,
@@ -479,6 +482,7 @@ class LoraEngine:
         abort: Abort,
         temperature: float = 1.0,
         compute_entropy: bool = False,
+        mixed_precision: bool = False,
     ) -> Iterator[tc.TokenLogprobs]:
         for group in groups:
             if abort is not None and abort():
@@ -496,7 +500,9 @@ class LoraEngine:
                 )
                 batch = replace(batch, mm_inputs=mm_inputs)
             with torch.set_grad_enabled(grad):
-                yield tc.packed_token_logprobs(self.lm, batch, temperature, compute_entropy=compute_entropy)
+                with tc.autocast(self.device) if mixed_precision else contextlib.nullcontext():
+                    out = tc.packed_token_logprobs(self.lm, batch, temperature, compute_entropy=compute_entropy)
+                yield out
 
     def _micro(
         self,
@@ -550,7 +556,15 @@ class LoraEngine:
         scalars: dict[str, float] = {}
         maxima: dict[str, float] = {}
         batch_context: dict[str, Any] | None = None
-        with tc.accumulate_gradients(self.params) if backward else contextlib.nullcontext():
+        mixed_precision = self._qwen_bf16 and not has_media and type(loss) is CrossEntropy
+        casts = contextlib.nullcontext()
+        if mixed_precision:
+            from peft.helpers import disable_input_dtype_casting
+
+            # Autocast handles the FP32 adapter weights. Avoid expanding each
+            # activation to FP32 and back, including during checkpoint replay.
+            casts = disable_input_dtype_casting(self.model)
+        with casts, tc.accumulate_gradients(self.params) if backward else contextlib.nullcontext():
             if prepared.needs_batch_context and len(groups) > 1:
                 state = loss.init_context()  # type: ignore[attr-defined]
                 for out in self._run_groups(
@@ -568,6 +582,7 @@ class LoraEngine:
                 abort=abort,
                 temperature=temperature,
                 compute_entropy=needs_entropy,
+                mixed_precision=mixed_precision,
             ):
                 if prepared.needs_batch_context and batch_context is None:
                     state = loss.init_context()  # type: ignore[attr-defined]
