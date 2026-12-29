@@ -220,7 +220,7 @@ async fn snapshot(client: &Client, req: &PlanRunRequest) -> CliResult<DatasetSna
 enum SweepProject {
     Named(String),
     EmptyWorkspace,
-    Unavailable,
+    Omitted,
 }
 
 const DEFAULT_PROJECT: &str = "default-project";
@@ -233,7 +233,7 @@ impl SweepProject {
         let index = match client.projects().list().await {
             Ok(index) => index,
             // Older servers and restricted tokens may not expose the index.
-            Err(e) if matches!(e.status(), 403 | 404 | 501) => return Ok(Self::Unavailable),
+            Err(e) if matches!(e.status(), 403 | 404 | 501) => return Ok(Self::Omitted),
             Err(e) => return Err(response_error(e, "the project lookup")),
         };
         match index.projects.as_slice() {
@@ -252,7 +252,7 @@ impl SweepProject {
         match self {
             Self::Named(name) => Some(name.clone()),
             Self::EmptyWorkspace => Some(DEFAULT_PROJECT.to_owned()),
-            Self::Unavailable => None,
+            Self::Omitted => None,
         }
     }
 }
@@ -331,8 +331,12 @@ pub(super) async fn run(ctx: &Ctx, args: &TrainArgs, file: RunFile, grid: Value)
         return Err(CliError::usage("Set --max-cost-usd for the whole sweep before starting Cloud training. Use --plan to preview it."));
     }
 
-    let selected = projects::submission(ctx, &client, args.spec.project.clone(), path).await?;
-    let project = SweepProject::resolve(&client, selected).await?;
+    let project = if args.omit_project {
+        SweepProject::Omitted
+    } else {
+        let selected = projects::submission(ctx, &client, args.spec.project.clone(), path).await?;
+        SweepProject::resolve(&client, selected).await?
+    };
     let pin = snapshot(&client, first).await?;
     let model = match &first.recipe.model {
         Some(reference) if reference.ends_with("@latest") => Some(
@@ -439,8 +443,10 @@ async fn submit(
         Some(key) => key.clone(),
         None => {
             let key = format!("sweep-{}", crate::oauth::random_base64url(16));
-            ctx.out
-                .note(format!("To retry this sweep, use --idempotency-key {key}"));
+            ctx.out.note(format!(
+                "To retry this sweep, use --idempotency-key {key} {}",
+                report.retry_project_flag()
+            ));
             report.retry_key = Some(key.clone());
             key
         }

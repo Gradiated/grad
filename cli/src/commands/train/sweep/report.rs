@@ -339,6 +339,13 @@ impl Report {
         Ok(())
     }
 
+    pub fn retry_project_flag(&self) -> String {
+        match &self.project {
+            Some(name) => format!("--project {name}"),
+            None => "--omit-project".into(),
+        }
+    }
+
     pub fn retry_hint(&self, key: &str) -> String {
         let dataset = json!(self.dataset);
         let pin = json!(self.dataset_snapshot);
@@ -347,12 +354,8 @@ impl Report {
             .as_ref()
             .map(|m| format!(" Also set `model: {}`.", json!(m)))
             .unwrap_or_default();
-        let project = self
-            .project
-            .as_ref()
-            .map(|name| format!(" Pass --project {name}."))
-            .unwrap_or_default();
-        format!("Submitted runs keep going. For recovery, keep {key} and the same settings.{project} Set `dataset: {dataset}` and `dataset_snapshot: {pin}` in the run file.{model} Then remove --dataset and any model overrides.")
+        let project = self.retry_project_flag();
+        format!("Submitted runs keep going. For recovery, keep {key} and the same settings. Pass {project}. Set `dataset: {dataset}` and `dataset_snapshot: {pin}` in the run file.{model} Then remove --dataset and any model overrides.")
     }
 
     // Wait until the last response before warning. A poll can supply values
@@ -492,6 +495,10 @@ impl Report {
     pub fn print_plan(&self, out: &Out) {
         if let Some(project) = &self.project {
             out.line(format!("Project · {}", sanitize_inline_text(project)));
+        } else {
+            out.line(
+                "Project · omitted. Use --omit-project with the same --idempotency-key on retry.",
+            );
         }
         if let Some(model) = &self.model {
             out.line(format!("Model · {}", sanitize_inline_text(model)));

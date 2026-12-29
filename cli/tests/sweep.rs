@@ -147,6 +147,34 @@ fn sweep_checks_keys_and_mode_before_planning_or_splitting_the_budget() {
 }
 
 #[test]
+fn omit_project_requires_a_sweep_retry_and_excludes_explicit_projects() {
+    let server = MockServer::start(reply);
+    let retry = ["--omit-project", "--idempotency-key", "original"];
+    train(&server, GRID, &["--omit-project"]).code(2);
+    train(&server, "", &retry).code(2);
+    train(
+        &server,
+        GRID,
+        &[&retry[..], &["--project", "research"]].concat(),
+    )
+    .code(2);
+    assert!(server.requests().is_empty());
+}
+
+#[test]
+fn generated_key_note_preserves_an_omitted_project() {
+    let server = MockServer::start(reply);
+    let out = train(&server, "sweep: {seed: [1,2]}", &[]).success();
+    let stderr = String::from_utf8_lossy(&out.get_output().stderr);
+    assert!(
+        stderr.lines().any(
+            |line| line.contains("--idempotency-key sweep-") && line.contains("--omit-project")
+        ),
+        "{stderr}"
+    );
+}
+
+#[test]
 fn plan_previews_the_grid_on_one_snapshot_without_creating_runs() {
     let server = MockServer::start(reply);
     let summary = data(train(&server, GRID, &["--plan", "--json"]));

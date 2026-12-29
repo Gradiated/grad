@@ -195,6 +195,56 @@ fn retry_pins_the_sole_project_before_a_second_project_appears() {
 }
 
 #[test]
+fn retry_can_keep_the_project_omitted_when_lookup_recovers() {
+    let recovered = AtomicBool::new(false);
+    let server = MockServer::start(move |r| {
+        if r.path() == "/v1/projects" {
+            if !recovered.load(Ordering::SeqCst) {
+                return Reply::problem(403, "forbidden", "Cannot read projects");
+            }
+            return Reply::json(200, json!({"projects":[{"id":"prj_a","name":"research"}]}));
+        }
+        if r.path() == CREATE
+            && r.json()["recipe"]["seed"] == 2
+            && !recovered.swap(true, Ordering::SeqCst)
+        {
+            return Reply::problem(422, "validation_error", "Could not start run");
+        }
+        reply(r)
+    });
+    let error = train(&server, SEEDS, &[], 5);
+    let hint = error["error"]["hint"].as_str().unwrap();
+    assert!(hint.contains("--omit-project"), "{hint}");
+    let key = error["error"]["details"]["retry_key"].as_str().unwrap();
+    let result = train(
+        &server,
+        SEEDS,
+        &["--idempotency-key", key, "--omit-project"],
+        0,
+    );
+    assert!(result["data"].get("project").is_none());
+    assert_eq!(server.count("GET", "/v1/projects"), 1);
+    let requests = server.requests();
+    for r in requests
+        .iter()
+        .filter(|r| matches!(r.path(), PLAN | CREATE))
+    {
+        assert!(r.json().get("project").is_none());
+    }
+    let creates: Vec<_> = requests.iter().filter(|r| r.path() == CREATE).collect();
+    assert_eq!(creates.len(), 5);
+    for i in 0..2 {
+        assert_eq!(creates[i].body, creates[i + 2].body);
+        assert_eq!(
+            creates[i].header("idempotency-key"),
+            creates[i + 2].header("idempotency-key")
+        );
+    }
+    let fresh = train(&server, SEEDS, &["--plan"], 0);
+    assert_eq!(fresh["data"]["project"], "research");
+}
+
+#[test]
 fn an_empty_workspace_pins_the_default_only_after_successful_preflight() {
     let initialized = AtomicBool::new(false);
     let server = MockServer::start(move |r| {

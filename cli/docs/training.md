@@ -89,7 +89,15 @@ Grad checks up to five runs at a time. If a status check fails permanently, Grad
 
 Grad pins the selected project or the workspace’s only project. If you have several projects, select one with `--project NAME`, `GRAD_PROJECT` or `grad.toml`. In an empty workspace, submission creates `default-project` after all plans pass and before sending the first run. The project remains if the first run fails. Neither `--count` nor `--plan` creates a project.
 
-The plan and retry details include `project` when available. On retry, pass that name with `--project NAME` even if you have since added more projects. If the server does not allow project lookup and you did not select a project, Grad leaves the project unset. Adding a project later can prevent that sweep from replaying. Replaying a run returns its current status and any artifact ID, even without `--wait`.
+The plan and retry details include `project` when available. On retry, pass that name with `--project NAME` even if you have since added more projects. Replaying a run returns its current status and any artifact ID, even without `--wait`.
+
+If project lookup was unavailable and you did not select a project, Grad omitted the project from the original requests. In that case the retry hint includes `--omit-project`. Use it with the original key, seeds and budget to keep the requests identical even if lookup works again. For the example above, after applying the retry hint to `study.yaml`, run
+
+```sh
+grad train -f study.yaml --seeds 42,123,999 --max-cost-usd 9 --idempotency-key study-v1 --omit-project --wait
+```
+
+`--omit-project` skips project lookup and ignores `GRAD_PROJECT` and `grad.toml`. If the workspace now has multiple projects, the server may reject a plan without an explicit project.
 
 Grad groups results using the settings saved with each run. If the automatic learning rate changes between attempts, the summary shows a separate group for each rate, even when you varied only the training seed. If two trials end up with the same settings and seed, Grad warns and counts only the first completed result for that seed in each metric. All trials remain visible in `data.runs`.
 

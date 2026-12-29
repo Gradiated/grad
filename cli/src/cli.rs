@@ -1804,6 +1804,9 @@ pub struct TrainArgs {
     /// Count sweep runs offline without planning or submitting them
     #[arg(long, conflicts_with_all = ["plan", "wait"])]
     pub count: bool,
+    /// Retry a sweep originally sent without a project, ignoring project discovery
+    #[arg(long, requires = "idempotency_key", conflicts_with_all = ["project", "count"])]
+    pub omit_project: bool,
     /// Idempotency-Key: rerunning with the same key returns the run it created
     #[arg(long, value_name = "KEY")]
     pub idempotency_key: Option<String>,

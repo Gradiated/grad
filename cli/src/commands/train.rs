@@ -752,6 +752,11 @@ pub async fn train(ctx: &Ctx, a: TrainArgs) -> CliResult {
             "--count requires a sweep in the run file or --seeds.",
         ));
     }
+    if a.omit_project {
+        return Err(CliError::usage(
+            "--omit-project is only for retrying a sweep. Use a sweep in the run file or --seeds.",
+        ));
+    }
     let mut req = trainfile::build_request(file)?;
     let worker = match a.compute() {
         Some(TrainingCompute::Worker(name)) => Some(name.to_owned()),
