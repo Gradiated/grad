@@ -102,7 +102,12 @@ async fn dispatch(cli: Cli, ctx: &Ctx) -> CliResult {
         Command::Sources { action } => sources::sources(ctx, action).await,
         Command::Ui(a) if a.stop => local::stop(ctx, a.force).await,
         Command::Ui(a) => ui::ui(ctx, a).await,
-        Command::Doctor => doctor::doctor(ctx).await,
+        Command::Doctor {
+            prepare_training: Some(engine),
+        } => direct::prepare_training(ctx, &engine).await,
+        Command::Doctor {
+            prepare_training: None,
+        } => doctor::doctor(ctx).await,
         Command::Proxy(a) => proxy::proxy(ctx, a).await,
         Command::Telemetry { action } => telemetry::run_command(ctx, action),
         Command::Feedback(a) => feedback::feedback(ctx, a).await,

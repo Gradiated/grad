@@ -15,6 +15,7 @@ pub mod feedback;
 pub mod inference;
 pub mod integrations;
 pub mod library;
+pub(crate) mod local_model;
 pub mod projects;
 pub mod proxy;
 pub mod run;

@@ -1411,13 +1411,7 @@ async fn follow_and_report(
         }));
         return Ok(());
     }
-    print_finished(
-        &ctx.out,
-        ctx.global.plain,
-        &finished,
-        artifact.as_ref(),
-        initial_eval_loss,
-    );
+    print_finished(ctx, &finished, artifact.as_ref(), initial_eval_loss);
     ctx.out
         .done(&json!({ "run": finished, "artifact": artifact }))
 }
@@ -1499,7 +1493,8 @@ fn extra_eval_report_details(report: &EvalReport) -> ExtraReportDetails {
         match v {
             Value::Null => {}
             Value::Number(n)
-                if matches!(k.as_str(), "truncated" | "dropped_records")
+                if (matches!(k.as_str(), "truncated" | "dropped_records")
+                    || k.starts_with("skipped_"))
                     && n.as_i64() == Some(0) => {}
             Value::Object(inner) => {
                 let rows: Vec<_> = inner
@@ -1737,12 +1732,13 @@ fn format_finished_next(run: &Run, artifact: Option<&Artifact>, paint: Paint) ->
 }
 
 fn print_finished(
-    out: &Out,
-    plain: bool,
+    ctx: &Ctx,
     run: &Run,
     artifact: Option<&Artifact>,
     initial_eval_loss: Option<(i64, f64)>,
 ) {
+    let out = &ctx.out;
+    let plain = ctx.global.plain;
     if out.json {
         return;
     }
@@ -1754,6 +1750,26 @@ fn print_finished(
     }
     if structured_recipe {
         inspection::write_results(out, run);
+    }
+    if ctx.workspace && crate::local::selected(&ctx.global).unwrap_or(false) {
+        let next = artifact.and_then(|a| super::local_model::for_version(&a.reference()));
+        out.line("");
+        if let Some(lines) = next {
+            for line in lines {
+                out.line(line);
+            }
+        } else if let Some(a) = artifact.filter(|a| a.format != ArtifactFormat::Reference) {
+            out.line(format!(
+                "  Download grad --profile local artifacts download {} --output {}",
+                super::deploy::shell_quote(&a.reference()),
+                super::deploy::shell_quote(&format!("./{}", a.name))
+            ));
+        }
+        out.line(format!(
+            "  Inspect  grad --profile local runs get {}",
+            run.id
+        ));
+        return;
     }
     for line in format_finished_next(run, artifact, paint) {
         out.line(line);

@@ -6,6 +6,7 @@ import contextlib
 from dataclasses import asdict
 import json
 import logging
+import math
 import os
 import signal
 from pathlib import Path
@@ -47,6 +48,9 @@ def plan(resolved: dict, device: Device) -> dict:
     if resolved.get("resolved_config", {}).get("adapter", {}).get("quantization") == "nf4" and not device.id.startswith("cuda:"):
         raise ValueError("QLoRA requires a CUDA device. Omit --qlora to train with a full-precision base.")
     minimum = resolved.get("min_gpu_memory_gb")
+    # The local planner estimates the actual Mac working set, including MLX precision.
+    if device.id == "mps" and "local_data" in resolved:
+        minimum = None
     if minimum and device.memory_gib is not None and device.memory_gib < minimum:
         resolved["warnings"].append(
             f"{device.id} has {device.memory_gib} GiB, below the estimated {minimum} GiB required."
@@ -86,6 +90,15 @@ def _step_summary(metric: dict, total: int | None) -> str:
     return "  ".join(fields)
 
 
+def _evaluation(report: dict) -> dict:
+    # Rust needs strict JSON even if a diverged run still exported its bundle.
+    return {
+        key: value
+        for key in ("eval_examples", "eval_loss", "eval_token_accuracy", "selected_step")
+        if isinstance(value := report.get(key), (int, float)) and math.isfinite(value)
+    }
+
+
 def train(args: dict, device: Device, stdout) -> dict:
     with contextlib.ExitStack() as locks:
         if args["action"] == "train" and args.get("resume"):
@@ -110,6 +123,11 @@ def _train(args: dict, device: Device, stdout, locks: contextlib.ExitStack) -> d
         if "local_data" in resolved:
             samples = Measurements(args, device, resolved["resolved_config"])
             resolved["local_plan"] = recommend(args, device, resolved, samples)
+        if resolved.get("resolved_config", {}).get("mlx_bits") == 4:
+            advice = "4-bit training can reduce accuracy. Compare held-out results with native MLX (omit --mlx-bits) or tune --lr-scale."
+            resolved["warnings"].append(advice)
+            if not args["plan"]:
+                print(advice, file=sys.stderr)
         if args["plan"]:
             return resolved
         config = resolved["resolved_config"]
@@ -212,6 +230,8 @@ def _train(args: dict, device: Device, stdout, locks: contextlib.ExitStack) -> d
     result = {"artifact": str(bundle), "sha256": info.sha256, "format": output.artifact_format}
     if not queued:
         result["steps_completed"] = info.manifest.get("steps_completed")
+        if config["recipe_kind"] == "sft":
+            result["evaluation"] = _evaluation(output.eval_report)
     if not queued and samples:
         result["local_plan"] = resolved["local_plan"]
         result["actual_micro_batch_tokens"] = config.get("micro_batch_tokens")
@@ -292,16 +312,37 @@ def _run(stdout):
                 fetch(args["dataset"], Path(args["path"]))
                 print("{}", file=stdout)
                 return
+            if args["action"] == "train" and not args.get("plan"):
+                print("Dependencies ready · checking training device…", file=sys.stderr)
             selector = os.environ.get("GRAD_TRAINER_DEVICE") or "auto"
             if args["action"] == "train" and args.get("plan") and "--metal-preview" in sys.argv[2:]:
                 device = preview_metal(selector)
                 if device.id == "mps":
+                    engine = "MLX" if args.get("engine") == "mlx" else "PyTorch"
                     args["resolved"]["warnings"].append(
-                        "Memory is estimated from macOS. Training verifies PyTorch support before the first step."
+                        f"Memory is estimated from macOS. Training verifies {engine} support before the first step."
                     )
             else:
                 device = resolve_device(selector)
             device.activate()
+            if args["action"] == "prepare_training":
+                if args["engine"] == "mlx":
+                    if device.id != "mps":
+                        raise ValueError("MLX requires Apple Silicon with Metal available.")
+                    import mlx.core as mx
+                    from .recipes import mlx_sft  # noqa: F401
+
+                    if not mx.metal.is_available():
+                        raise ValueError("MLX could not access Metal.")
+                    mx.eval(mx.ones((1,), stream=mx.gpu))
+                else:
+                    import torch
+                    import peft  # noqa: F401
+                    import transformers  # noqa: F401
+
+                    torch.ones(1, device=device.id.replace("rocm:", "cuda:", 1)).item()
+                print(json.dumps({**asdict(device), "engine": args["engine"]}), file=stdout)
+                return
             if args["action"] == "device":
                 print(json.dumps(asdict(device)), file=stdout)
                 return

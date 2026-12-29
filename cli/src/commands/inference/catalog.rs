@@ -33,6 +33,43 @@ pub(super) fn canonical(id: &str) -> CliResult<String> {
     Ok(id)
 }
 
+fn show_library(ctx: &Ctx, artifacts: &[crate::native::library::Artifact]) {
+    if ctx.out.json || artifacts.is_empty() {
+        return;
+    }
+    let mut groups = BTreeMap::new();
+    for a in artifacts {
+        let (chosen, count) = groups.entry(&a.name).or_insert((a, 0));
+        *count += 1;
+        if a.selected {
+            *chosen = a;
+        }
+    }
+    ctx.out.line("\nTrained models");
+    for (name, (a, count)) in groups {
+        let version = a.id.split_once('@').map(|(_, v)| v).unwrap_or(&a.id);
+        let short = if version.len() == 64 && version.bytes().all(|b| b.is_ascii_hexdigit()) {
+            &version[..10]
+        } else {
+            version
+        };
+        let status = if a.size_bytes == 0 {
+            "missing"
+        } else if a.selected {
+            "selected"
+        } else {
+            "no selection"
+        };
+        let label = if count == 1 { "version" } else { "versions" };
+        ctx.out.line(format!(
+            "{name}  {}  {count} {label}  {short} · {status}",
+            a.base_model
+        ));
+    }
+    ctx.out
+        .line("Full version IDs: grad models search NAME --local");
+}
+
 pub(super) async fn inspect(
     ctx: &Ctx,
     target: Target,
@@ -112,7 +149,11 @@ pub(super) async fn inspect(
         }));
     }
     if target == Target::Local && id.is_none() && recipe.is_none() {
-        for a in crate::native::library::list()? {
+        let artifacts = crate::native::library::list()?;
+        if query.is_none() {
+            show_library(ctx, &artifacts);
+        }
+        for a in artifacts {
             if query
                 .as_ref()
                 .is_some_and(|q| !a.id.contains(&q.to_ascii_lowercase()))
@@ -126,10 +167,12 @@ pub(super) async fn inspect(
             } else {
                 ""
             };
-            ctx.out.line(format!(
-                "{}  {}  {}  {status}",
-                a.id, a.format, a.base_model
-            ));
+            if query.is_some() {
+                ctx.out.line(format!(
+                    "{}  {}  {}  {status}",
+                    a.id, a.format, a.base_model
+                ));
+            }
             let mut item = serde_json::to_value(&a).map_err(crate::native::err)?;
             item["target"] = "local".into();
             item["cached_locally"] = (a.size_bytes > 0).into();
@@ -168,8 +211,8 @@ pub(in crate::commands) async fn saved(
         }
     };
     if standalone {
+        show_library(ctx, &local);
         for a in local {
-            ctx.out.line(format!("{}  {}  local", a.id, a.base_model));
             rows.push(serde_json::json!({"id":a.id,"base_model":a.base_model,"format":a.format,"sha256":a.sha256,"cached_locally":a.size_bytes>0,"target":"local"}));
         }
     } else {

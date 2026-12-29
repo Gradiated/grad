@@ -34,6 +34,85 @@ pub fn estimate(id: &str, bytes: u64, context: u32) -> u64 {
     bytes.saturating_add(HOST_OVERHEAD + recurrent + u64::from(context) * per_token)
 }
 
+// Installed RAM alone misses other applications. Treat only free pages and
+// a conservative allowance for reclaimable file cache as usable for promotion.
+pub(super) async fn metal_headroom() -> u64 {
+    let output = tokio::process::Command::new("/usr/bin/vm_stat")
+        .env("LC_ALL", "C")
+        .kill_on_drop(true)
+        .output()
+        .await;
+    output
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| vm_headroom(&String::from_utf8_lossy(&o.stdout)))
+        .unwrap_or_default()
+}
+
+fn vm_headroom(stats: &str) -> Option<u64> {
+    let page_size: u64 = stats
+        .lines()
+        .next()?
+        .split_once("page size of ")?
+        .1
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()?;
+    let pages = |label: &str| -> Option<u64> {
+        stats
+            .lines()
+            .find_map(|line| line.strip_prefix(label))?
+            .trim()
+            .trim_end_matches('.')
+            .parse()
+            .ok()
+    };
+    let cache = pages("Pages inactive:")?.min(pages("File-backed pages:")?);
+    pages("Pages free:")?
+        .checked_add(cache)?
+        .checked_mul(page_size)
+}
+
+#[test]
+fn live_headroom_limits_reclaimable_memory() {
+    let stats = "Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free: 1.\nPages inactive: 10.\nFile-backed pages: 2.";
+    assert_eq!(vm_headroom(stats), Some(3 * 16384));
+    assert_eq!(vm_headroom("missing"), None);
+}
+
+// Keep the full advertised context for every simultaneous Metal sequence.
+// Reserve recurrent checkpoints per slot and leave half of free RAM for other loads.
+pub(super) fn metal_slots(id: &str, bytes: u64, context: u32, available: u64) -> u32 {
+    if available == 0 || layout(id).is_none() {
+        return 1;
+    }
+    [4, 2]
+        .into_iter()
+        .find(|&n| {
+            context.checked_mul(n).is_some()
+                && parallel_estimate(id, bytes, context, n) <= available / 2
+        })
+        .unwrap_or(1)
+}
+
+pub(super) fn parallel_estimate(id: &str, bytes: u64, context: u32, slots: u32) -> u64 {
+    let extra = estimate(id, 0, context) - HOST_OVERHEAD;
+    estimate(id, bytes, context)
+        .saturating_add(extra.saturating_mul(u64::from(slots.saturating_sub(1))))
+}
+
+#[test]
+fn metal_slots_respect_memory_and_context() {
+    let id = "qwen/qwen3.5-2b";
+    let budget = |n| 2 * parallel_estimate(id, 1 << 30, 8192, n);
+    for (available, count) in [(0, 1), (budget(2) - 1, 1), (budget(2), 2), (budget(4), 4)] {
+        assert_eq!(metal_slots(id, 1 << 30, 8192, available), count);
+    }
+    assert_eq!(metal_slots("file", 0, 8192, u64::MAX), 1);
+    assert_eq!(metal_slots(id, 0, u32::MAX, u64::MAX), 1);
+}
+
 #[test]
 fn context_cost_uses_only_attention_layers() {
     for (id, per_token) in [
