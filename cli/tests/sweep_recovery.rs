@@ -58,7 +58,10 @@ fn reply(r: &Recorded) -> Reply {
         ),
         CREATE => Reply::json(
             202,
-            json!({"id": format!("run_{seed}"), "status": "queued"}),
+            json!({
+                "id": format!("run_{seed}"), "status": "queued",
+                "resolved_config": {"seed": seed, "split": {"seed": 7}}
+            }),
         ),
         _ => Reply::problem(404, "not_found", "Unexpected endpoint"),
     }
@@ -106,6 +109,54 @@ fn retry_with_the_generated_key_replays_identical_requests_after_partial_submiss
         let header = creates[original].header("idempotency-key").unwrap();
         assert_eq!(creates[retry].header("idempotency-key"), Some(header));
         assert_eq!(creates[retry].body, creates[original].body);
+    }
+}
+
+#[test]
+fn retry_groups_metrics_by_the_rates_saved_with_each_run_after_recalibration() {
+    for grid in ["sweep: {seed: [1, 2, 3], lr: [auto]}", SEEDS] {
+        let recalibrated = AtomicBool::new(false);
+        let server = MockServer::start(move |r| {
+            let seed = r.json()["recipe"]["seed"].as_i64().unwrap_or_default();
+            let config = |lr: f64| json!({"lr":lr, "seed":seed, "split":{"seed":7}});
+            match r.path() {
+                PLAN => {
+                    let lr = if recalibrated.load(Ordering::SeqCst) {
+                        0.0002
+                    } else {
+                        0.0001
+                    };
+                    Reply::json(
+                        200,
+                        json!({"dataset_version":3, "resolved_config":config(lr)}),
+                    )
+                }
+                CREATE if seed == 2 && !recalibrated.swap(true, Ordering::SeqCst) => {
+                    Reply::problem(422, "validation_error", "Could not start run")
+                }
+                // Only the first run already exists when the client retries.
+                CREATE => Reply::json(
+                    202,
+                    json!({
+                        "id":format!("run_{seed}"), "status":"completed",
+                        "resolved_config":config(if seed == 1 { 0.0001 } else { 0.0002 }),
+                        "eval_report":{"metric_name":"eval_loss","eval_loss":seed}
+                    }),
+                ),
+                _ => reply(r),
+            }
+        });
+        let error = train(&server, grid, &[], 5);
+        let key = error["error"]["details"]["retry_key"].as_str().unwrap();
+        let result = train(&server, grid, &["--wait", "--idempotency-key", key], 0);
+        let metrics = result["data"]["metrics"].as_array().unwrap();
+        assert_eq!(metrics.len(), 2, "{metrics:?}");
+        assert_eq!(metrics[0]["parameters"], json!({"lr":0.0001}));
+        assert_eq!(metrics[0]["run_ids"], json!(["run_1"]));
+        assert_eq!(metrics[0]["mean"], 1.0);
+        assert_eq!(metrics[1]["parameters"], json!({"lr":0.0002}));
+        assert_eq!(metrics[1]["run_ids"], json!(["run_2", "run_3"]));
+        assert_eq!(metrics[1]["mean"], 2.5);
     }
 }
 

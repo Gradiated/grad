@@ -35,17 +35,21 @@ fn data(command: assert_cmd::assert::Assert) -> Value {
     response["data"].clone()
 }
 
-fn reply(r: &Recorded) -> Reply {
-    let req = r.json();
-    let name = &req["name"];
-    let config = json!({
-        "name": name, "recipe_kind": "sft", "dataset_version": 3,
+fn resolved_config(req: &Value) -> Value {
+    json!({
+        "name": req["name"], "recipe_kind": "sft", "dataset_version": 3,
         "seed": req["recipe"]["seed"], "split": req["split"],
         "epochs": req["recipe"]["epochs"].as_i64().unwrap_or(1),
         "optimizer": {"grad_clip": req["recipe"]["optimizer"]["grad_clip"].as_f64().unwrap_or(1.0)},
         "lr": req["recipe"]["lr"].as_f64().unwrap_or(0.0001),
         "lr_source": if req["recipe"]["lr"].is_number() { "explicit" } else { "auto" }
-    });
+    })
+}
+
+fn reply(r: &Recorded) -> Reply {
+    let req = r.json();
+    let name = &req["name"];
+    let config = resolved_config(&req);
     match (r.method.as_str(), r.path()) {
         ("GET", "/v1/datasets/demo") => Reply::json(
             200,
@@ -376,24 +380,77 @@ fn wait_reports_the_mean_and_sample_stddev_across_training_seeds() {
     assert!((metric["stddev"].as_f64().unwrap() - 2_f64.sqrt()).abs() < 1e-10);
 }
 
-fn completed(r: &Recorded) -> Reply {
-    if r.path() != CREATE {
-        return reply(r);
-    }
-    let req = r.json();
-    let seed = &req["recipe"]["seed"];
-    Reply::json(
-        202,
-        json!({
-            "id":format!("run_{seed}"), "status":"completed",
-            "eval_report":{"metric_name":"eval_loss","eval_loss":seed}
-        }),
-    )
+fn completed_server(resolve: fn(&Value) -> Value) -> MockServer {
+    MockServer::start(move |r| {
+        if r.path() != CREATE {
+            return reply(r);
+        }
+        let req = r.json();
+        let seed = &req["recipe"]["seed"];
+        Reply::json(
+            202,
+            json!({
+                "id":format!("run_{seed}"), "status":"completed",
+                "resolved_config":resolve(&req),
+                "eval_report":{"metric_name":"eval_loss","eval_loss":seed}
+            }),
+        )
+    })
+}
+
+#[test]
+fn wait_cleans_server_values_for_the_terminal_and_preserves_json() {
+    const SCHEDULE: &str = "custom\u{1b}[2J\r\nschedule";
+    let server = completed_server(|req| {
+        let mut config = resolved_config(req);
+        config["schedule"] = json!(SCHEDULE);
+        config
+    });
+    let grid = "sweep: {seed: [1, 2], schedule: [linear]}";
+    let out = train(&server, grid, &["--wait"]).success();
+    let text = String::from_utf8_lossy(&out.get_output().stdout);
+    assert!(text.contains("schedule=custom  schedule (n=2)"), "{text:?}");
+    assert!(!text.contains(['\u{1b}', '\r']));
+    let report = data(train(&server, grid, &["--wait", "--json"]));
+    assert_eq!(report["metrics"][0]["parameters"]["schedule"], SCHEDULE);
+}
+
+#[test]
+fn wait_identifies_the_runs_when_the_server_omits_swept_fields() {
+    let server = completed_server(|req| json!({"seed":req["recipe"]["seed"], "split":{"seed":7}}));
+    let grid = "sweep: {seed: [1, 2], lr: [auto], epochs: [1], optimizer.grad_clip: [0]}";
+    let out = train(&server, grid, &["--wait"]).success();
+    let text = String::from_utf8_lossy(&out.get_output().stdout);
+    assert!(text.contains("run_1, run_2"), "{text}");
+    assert!(
+        !text.contains("lr=0") && !text.contains("epochs=0"),
+        "{text}"
+    );
+    let report = data(train(&server, grid, &["--wait", "--json"]));
+    assert_eq!(
+        report["metrics"][0]["parameters"],
+        json!({"epochs":null, "lr":null, "optimizer.grad_clip":null})
+    );
+}
+
+#[test]
+fn wait_lists_members_when_different_defaults_give_groups_the_same_label() {
+    let server = completed_server(|req| {
+        let mut config = resolved_config(req);
+        if config["seed"].as_i64().unwrap() > 2 {
+            config["epochs"] = json!(2);
+        }
+        config
+    });
+    let out = train(&server, "sweep: {seed: [1, 2, 3, 4]}", &["--wait"]).success();
+    let text = String::from_utf8_lossy(&out.get_output().stdout);
+    assert!(text.contains("Runs · run_1, run_2"), "{text}");
+    assert!(text.contains("Runs · run_3, run_4"), "{text}");
 }
 
 #[test]
 fn wait_labels_numeric_spellings_with_the_resolved_optimizer_value() {
-    let server = MockServer::start(completed);
+    let server = completed_server(resolved_config);
     let groups = "sweep:
   - {seed: 1, optimizer.grad_clip: 1}
   - {seed: 3, optimizer.grad_clip: 1.0}
@@ -426,7 +483,7 @@ fn wait_labels_numeric_spellings_with_the_resolved_optimizer_value() {
 
 #[test]
 fn wait_keeps_distinct_configs_separate_and_ignores_yaml_key_order() {
-    let server = MockServer::start(completed);
+    let server = completed_server(resolved_config);
     let groups = "sweep:
   - {seed: 1, lr: 0.0001, epochs: 1}
   - {lr: 0.0001, seed: 3}

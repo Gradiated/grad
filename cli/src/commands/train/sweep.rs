@@ -114,6 +114,15 @@ fn per_run_limit(total: f64, count: usize) -> CliResult<f64> {
     Ok(nanos / 1e9)
 }
 
+fn exceeds_share(estimate: f64, cap: f64) -> bool {
+    // The planner compares nano-USD, then reports the estimate rounded to
+    // micro-USD. Only warn if even the low end of that interval exceeds the
+    // cap. Keep finer precision when a server supplies it.
+    let nanos = (estimate * 1e9).round();
+    let rounding = if nanos % 1_000.0 == 0.0 { 500.0 } else { 0.0 };
+    nanos - rounding > (cap * 1e9).round()
+}
+
 async fn snapshot(client: &Client, req: &PlanRunRequest) -> CliResult<DatasetSnapshot> {
     if let Some(pin) = &req.dataset_snapshot {
         return Ok(pin.clone());
@@ -234,10 +243,7 @@ pub(super) async fn run(ctx: &Ctx, args: &TrainArgs, file: RunFile, grid: Value)
         if plan.labeling.is_some() || plan.cost_breakdown.eval_usd > 0.0 {
             return Err(CliError::usage("Sweeps do not support separate labeling or evaluation charges. Use an already labeled dataset."));
         }
-        // The server compares unrounded costs and reports estimates to six
-        // decimals. Only add a fallback warning for a visible excess at that
-        // precision, preserving any finer-grained warning from the server.
-        if limit.is_some_and(|cap| (plan.estimated_cost_usd * 1e6).round() > (cap * 1e6).round())
+        if limit.is_some_and(|cap| exceeds_share(plan.estimated_cost_usd, cap))
             && !plan
                 .warnings
                 .iter()
@@ -317,9 +323,13 @@ async fn submit(
                 CliError::from(e).hint(format!("Submission stopped at {}. {hint}", req.name)),
             )
         })?;
-        ctx.out
-            .line(format!("{}  {}  {}", req.name, run.id, run.status));
-        report.runs[i].record(&run);
+        ctx.out.line(format!(
+            "{}  {}  {}",
+            req.name,
+            sanitize_inline_text(&run.id),
+            sanitize_inline_text(run.status.as_str())
+        ));
+        report.runs[i].record(run);
     }
 
     if args.wait {
@@ -374,7 +384,7 @@ async fn wait(client: &Client, report: &mut Report) -> CliResult {
                 Ok(run) => {
                     errors[i] = 0;
                     waiting |= !run.status.is_terminal();
-                    report.runs[i].record(&run);
+                    report.runs[i].record(run);
                 }
                 Err(e) if e.is_transient() && errors[i] < opts.max_transient_errors => {
                     errors[i] += 1;
@@ -394,6 +404,17 @@ async fn wait(client: &Client, report: &mut Report) -> CliResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn budget_fallback_respects_the_precision_of_the_estimate() {
+        let cap = per_run_limit(1.0, 6).unwrap();
+        assert!(!exceeds_share(0.166667, cap));
+        assert!(!exceeds_share(0.166667, 0.1666665));
+        assert!(exceeds_share(0.166667, 0.166666499));
+        assert!(!exceeds_share(0.166666666, cap));
+        assert!(exceeds_share(0.166666667, cap));
+    }
+
     #[test]
     fn budgets_round_down_at_billing_precision() {
         assert_eq!(per_run_limit(1.0, 6).unwrap(), 0.166666666);

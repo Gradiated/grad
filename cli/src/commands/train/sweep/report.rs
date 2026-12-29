@@ -21,8 +21,6 @@ pub(super) struct Report {
     dataset: String,
     dataset_snapshot: DatasetSnapshot,
     model: Option<String>,
-    #[serde(skip)]
-    configs: Vec<ResolvedRunConfig>,
     run_count: usize,
     estimated_cost_usd: f64,
     max_cost_usd: Option<f64>,
@@ -41,7 +39,7 @@ pub(super) struct Trial {
     split_seed: i64,
     training_seed: i64,
     #[serde(skip)]
-    group: usize,
+    config: ResolvedRunConfig,
     pub run_id: Option<String>,
     pub status: Option<RunStatus>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -62,7 +60,7 @@ struct Summary {
     stddev: Option<f64>,
 }
 
-// Project only swept settings. Equivalent requests can use different numeric
+// Project resolved settings. Equivalent requests can use different numeric
 // spellings, spell out a default, or arrive at the same rate through lr_scale.
 fn resolved_parameters(config: &ResolvedRunConfig, axes: &BTreeSet<&str>) -> Value {
     let resolved = json!(config);
@@ -76,19 +74,39 @@ fn resolved_parameters(config: &ResolvedRunConfig, axes: &BTreeSet<&str>) -> Val
                 None => &resolved[axis],
             },
         };
-        if value.is_number() || (axis == "schedule" && value.is_string()) {
-            parameters[axis] = value.clone();
-        }
+        // The SDK defaults absent required numbers to zero. Do not report
+        // that as an actual setting for fields that must be positive.
+        let known = match axis {
+            "schedule" => value.is_string(),
+            "epochs" | "batch_size" | "lr" => value.as_f64().is_some_and(|n| n > 0.0),
+            _ => value.is_number(),
+        };
+        parameters[axis] = if known { value.clone() } else { Value::Null };
     }
     parameters
 }
 
 impl Trial {
-    pub fn record(&mut self, run: &Run) {
-        self.run_id = Some(run.id.clone());
-        self.status = Some(run.status.clone());
-        self.error = run.error.clone();
-        self.artifact_id = run.artifact_id.clone();
+    fn set_config(&mut self, mut config: ResolvedRunConfig) {
+        // Compare effective settings independently of trial name, learning
+        // rate provenance and training seed. Keep the split in the group.
+        config.name.clear();
+        config.lr_source.clear();
+        self.split_seed = config.split.seed;
+        self.training_seed = config.seed.take().unwrap_or(self.split_seed);
+        self.config = config;
+    }
+
+    pub fn record(&mut self, run: Run) {
+        // Create can replay an older run whose defaults differ from today's
+        // plan. The saved settings are fixed for the lifetime of that run.
+        if self.run_id.is_none() {
+            self.set_config(run.resolved_config);
+        }
+        self.run_id = Some(run.id);
+        self.status = Some(run.status);
+        self.error = run.error;
+        self.artifact_id = run.artifact_id;
         self.cost_usd = Some(run.cost_usd);
         if let Some(report) = &run.eval_report {
             self.metric_name = Some(report.metric_name.clone());
@@ -112,7 +130,6 @@ impl Report {
             dataset,
             dataset_snapshot,
             model,
-            configs: vec![],
             run_count: 0,
             max_cost_usd,
             estimated_cost_usd: 0.0,
@@ -128,24 +145,18 @@ impl Report {
         parameters: Value,
         plan: PlanRunResponse,
     ) -> CliResult {
-        // Defaults and learning-rate rounding can make different requests
-        // equivalent. Ignore provenance and group by every setting except seed.
-        let mut config = plan.resolved_config;
-        config.name.clear();
-        config.lr_source.clear();
-        let split_seed = config.split.seed;
-        let training_seed = config.seed.take().unwrap_or(split_seed);
-        let group = match self.configs.iter().position(|other| other == &config) {
-            Some(index) => index,
-            None => {
-                self.configs.push(config);
-                self.configs.len() - 1
-            }
+        let mut trial = Trial {
+            name: req.name.clone(),
+            parameters,
+            estimated_cost_usd: plan.estimated_cost_usd,
+            max_cost_usd: req.max_cost_usd,
+            ..Default::default()
         };
+        trial.set_config(plan.resolved_config);
         if let Some(row) = self
             .runs
             .iter()
-            .find(|r| r.group == group && r.training_seed == training_seed)
+            .find(|r| r.config == trial.config && r.training_seed == trial.training_seed)
         {
             return Err(CliError::usage(format!(
                 "{} resolves to the same configuration as {}. Remove the duplicate. No runs were submitted.",
@@ -154,16 +165,7 @@ impl Report {
         }
         self.run_count += 1;
         self.estimated_cost_usd += plan.estimated_cost_usd;
-        self.runs.push(Trial {
-            name: req.name.clone(),
-            parameters,
-            estimated_cost_usd: plan.estimated_cost_usd,
-            max_cost_usd: req.max_cost_usd,
-            split_seed,
-            training_seed,
-            group,
-            ..Default::default()
-        });
+        self.runs.push(trial);
         Ok(())
     }
 
@@ -188,7 +190,7 @@ impl Report {
     pub fn aggregate(&mut self) {
         // Use the same axes for every group, including settings that some
         // rows inherit from the base recipe instead of specifying explicitly.
-        let axes = self
+        let mut axes: BTreeSet<_> = self
             .runs
             .iter()
             .filter_map(|row| row.parameters.as_object())
@@ -199,6 +201,15 @@ impl Report {
                 axis => Some(axis),
             })
             .collect();
+        // Recalibration can change an implicit learning rate even in a
+        // seed-only sweep. Make those groups distinguishable in the output.
+        if self
+            .runs
+            .windows(2)
+            .any(|w| w[0].config.lr != w[1].config.lr)
+        {
+            axes.insert("lr");
+        }
         let mut groups = BTreeMap::new();
         for row in &self.runs {
             let (Some(RunStatus::Completed), Some(id), Some(metric), Some(value)) =
@@ -206,15 +217,15 @@ impl Report {
             else {
                 continue;
             };
-            if !self
+            let Some(group) = self
                 .runs
                 .iter()
-                .any(|r| r.group == row.group && r.parameters.get("seed").is_some())
-            {
+                .position(|r| r.config == row.config && r.parameters.get("seed").is_some())
+            else {
                 continue;
-            }
+            };
             let (ids, values) = groups
-                .entry((metric, row.group))
+                .entry((metric, group))
                 .or_insert_with(|| (Vec::new(), Vec::new()));
             ids.push(id.clone());
             values.push(value);
@@ -229,7 +240,7 @@ impl Report {
                         .sqrt()
                 });
                 Summary {
-                    parameters: resolved_parameters(&self.configs[group], &axes),
+                    parameters: resolved_parameters(&self.runs[group].config, &axes),
                     run_ids,
                     metric_name: metric.clone(),
                     count,
@@ -247,7 +258,7 @@ impl Report {
         out.line(format!(
             "Sweep · {} runs · dataset {} v{} · estimated {}{}",
             self.runs.len(),
-            self.dataset_snapshot.id,
+            sanitize_inline_text(&self.dataset_snapshot.id),
             self.dataset_snapshot.version,
             amount(self.estimated_cost_usd),
             self.max_cost_usd
@@ -278,11 +289,11 @@ impl Report {
                 .map(|r| {
                     vec![
                         r.name.clone(),
-                        opt(&r.status),
+                        sanitize_inline_text(&opt(&r.status)),
                         opt(&r.cost_usd.map(amount)),
-                        opt(&r.metric_name),
+                        sanitize_inline_text(&opt(&r.metric_name)),
                         opt(&r.metric_value.map(num)),
-                        opt(&r.artifact_id),
+                        sanitize_inline_text(&opt(&r.artifact_id)),
                     ]
                 })
                 .collect(),
@@ -293,10 +304,10 @@ impl Report {
             }
         }
         for m in &self.metrics {
-            let params = compact_json(&m.parameters);
+            let params = sanitize_inline_text(&compact_json(&m.parameters));
             out.line(format!(
                 "{}{} (n={})  {}{}",
-                m.metric_name,
+                sanitize_inline_text(&m.metric_name),
                 if params.is_empty() {
                     String::new()
                 } else {
@@ -308,6 +319,21 @@ impl Report {
                     .map(|sd| format!(" ± {}", num(sd)))
                     .unwrap_or_default()
             ));
+            let incomplete = m
+                .parameters
+                .as_object()
+                .is_some_and(|p| p.values().any(Value::is_null));
+            let ambiguous = self.metrics.iter().any(|other| {
+                other.metric_name == m.metric_name
+                    && other.parameters == m.parameters
+                    && other.run_ids != m.run_ids
+            });
+            if incomplete || ambiguous {
+                out.line(format!(
+                    "  Runs · {}",
+                    sanitize_inline_text(&m.run_ids.join(", "))
+                ));
+            }
         }
     }
 }
