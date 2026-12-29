@@ -9,6 +9,7 @@ pub mod evals;
 pub mod internal;
 mod limits;
 mod maintenance;
+mod retention;
 pub use maintenance::{JobPolicy, Sweep};
 mod media;
 pub mod metrics;
@@ -76,6 +77,8 @@ pub enum StoreError {
     ProjectRequired,
     #[error("invalid run list filter")]
     InvalidFilter,
+    #[error("expected a non-negative integer for tokens_processed")]
+    InvalidTokenCount,
     #[error("the requested resource does not exist")]
     NotFound,
     #[error("a recovery checkpoint already exists for this step")]

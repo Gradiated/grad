@@ -158,6 +158,7 @@ impl From<StoreError> for Problem {
             ),
             StoreError::ProjectRequired => Self::invalid("This workspace has multiple projects. Set the project field to a project name or pass --project NAME in the CLI."),
             StoreError::InvalidFilter => Self::invalid("Invalid list filter."),
+            StoreError::InvalidTokenCount => Self::invalid("Expected a non-negative integer for tokens_processed."),
             StoreError::NotFound => Self::new(
                 StatusCode::NOT_FOUND,
                 "not_found",
@@ -296,4 +297,15 @@ pub(crate) async fn envelope(req: Request, next: Next) -> Response {
             .or_insert(HeaderValue::from_static(value));
     }
     res
+}
+
+#[test]
+fn invalid_usage_and_unreadable_records_have_distinct_responses() {
+    let usage = Problem::from(StoreError::InvalidTokenCount);
+    assert_eq!(usage.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(usage.detail().contains("tokens_processed"));
+
+    let record = Problem::from(StoreError::InvalidRecord);
+    assert_eq!(record.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(record.code(), "internal_error");
 }

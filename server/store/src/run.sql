@@ -1,6 +1,6 @@
 SELECT jsonb_build_object(
     'id',j.id, 'project_id',j.project_id, 'workspace_id',j.workspace_id, 'name',r.name,
-    'dataset_id',coalesce(r.dataset_id,'local:'||(j.payload->>'input')), 'dataset_name',r.dataset_name, 'dataset_version',r.dataset_version,
+    'dataset_id',coalesce(r.dataset_id,r.deleted_dataset_id,'local:'||(j.payload->>'input')), 'dataset_name',r.dataset_name, 'dataset_version',r.dataset_version,
     'recipe_kind',r.recipe_kind, 'status',j.status,
     'resolved_config', (r.resolved_config - 'max_seq_len') ||
       CASE WHEN r.resolved_config ? 'loggers' THEN

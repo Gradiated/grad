@@ -13,7 +13,10 @@ use axum::{
     Extension, Json, Router,
 };
 use futures_util::TryStreamExt;
-use grad_store::{queue::job_blob, Claim};
+use grad_store::{
+    queue::{job_blob, reported_tokens},
+    Claim,
+};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -284,11 +287,7 @@ async fn progress(
     }
     // A replay can duplicate an already accepted step. Account for current
     // work independently of metric deduplication, before checking balance.
-    if let Some(tokens) = req.get("tokens_processed") {
-        let tokens = tokens
-            .as_i64()
-            .filter(|n| *n >= 0)
-            .ok_or_else(|| Problem::invalid("Invalid cumulative token count."))?;
+    if let Some(tokens) = reported_tokens(&req)? {
         s.store.flush_training_usage(&lease, tokens).await?;
     }
     s.store.metric(&lease, metric).await?;
@@ -391,6 +390,8 @@ async fn checkpoint(
 ) -> Result<Json<Value>> {
     validate(&w, &mut req, Some(&id))?;
     let lease = s.store.training_lease(&id, &req).await?;
+    // Fence stale attempts first, then validate before reading the upload.
+    reported_tokens(&req)?;
     let (key, bytes) = verified(&s, &lease, &req, None).await?;
     // A private checkpoint can resume only on its assigned machine. It
     // cannot bypass validation by being promoted into a serving release.
@@ -447,6 +448,7 @@ async fn complete(
         }
         Err(error) => return Err(error.into()),
     };
+    let tokens = reported_tokens(&req)?;
     let status = req["status"]
         .as_str()
         .ok_or_else(|| Problem::invalid("Expected a completion status."))?;
@@ -469,11 +471,7 @@ async fn complete(
         } else {
             None
         };
-    if let Some(tokens) = req.get("tokens_processed") {
-        let tokens = tokens
-            .as_i64()
-            .filter(|n| *n >= 0)
-            .ok_or_else(|| Problem::invalid("Invalid final token count."))?;
+    if let Some(tokens) = tokens {
         s.store.flush_training_usage(&lease, tokens).await?;
     }
     match status {

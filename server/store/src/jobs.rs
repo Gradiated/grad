@@ -33,6 +33,23 @@ impl Claim {
     }
 }
 
+/// The caller holds the job lock. Late or repeated reports must neither
+/// lower the attempt's token count nor bill the same work a second time.
+pub(super) async fn record_training_usage(
+    tx: &Transaction<'_>,
+    id: &str,
+    tokens: i64,
+) -> Result<(), StoreError> {
+    tx.execute(
+        "UPDATE grad_runs SET attempt_tokens=greatest(attempt_tokens,$2) WHERE id=$1",
+        &[&id, &tokens],
+    )
+    .await?;
+    tx.execute(include_str!("training_usage.sql"), &[&id, &tokens])
+        .await?;
+    Ok(())
+}
+
 impl Store {
     pub async fn create_run(
         &self,
@@ -246,6 +263,7 @@ impl Store {
             return Ok((run, true));
         }
         {
+            crate::datasets::lock_input(&tx, workspace, &dataset.id).await?;
             let mut config = config.clone();
             if let Some(spec) = labels {
                 let (label_id, _) = self
@@ -522,18 +540,12 @@ impl Store {
     /// The same job lock and high-water mark fence both paths, including retries.
     pub async fn flush_training_usage(&self, claim: &Claim, tokens: i64) -> Result<(), StoreError> {
         if tokens < 0 {
-            return Err(StoreError::InvalidRecord);
+            return Err(StoreError::InvalidTokenCount);
         }
         let mut client = self.db().await?;
         let tx = client.transaction().await?;
         claim.lock(&tx).await?;
-        tx.execute(
-            "UPDATE grad_runs SET attempt_tokens=greatest(attempt_tokens,$2) WHERE id=$1",
-            &[&claim.id, &tokens],
-        )
-        .await?;
-        tx.execute(include_str!("training_usage.sql"), &[&claim.id, &tokens])
-            .await?;
+        record_training_usage(&tx, &claim.id, tokens).await?;
         tx.commit().await?;
         Ok(())
     }

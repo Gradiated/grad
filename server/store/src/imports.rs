@@ -134,6 +134,9 @@ impl Store {
         let artifact = payload.get("artifact").is_some();
         let mut client = self.db().await?;
         let tx = client.transaction().await?;
+        if let Some(dataset) = payload["dataset_id"].as_str() {
+            crate::datasets::lock_input(&tx, ws, dataset).await?;
+        }
         let (id, outcome) = self.insert_import(&tx, ws, payload, key).await?;
         if outcome == WriteOutcome::Created {
             self.check_admission(&tx, ws, "import").await?;
@@ -203,7 +206,7 @@ impl Store {
         let ds: String = match tx
             .query_opt(
                 "SELECT id FROM grad_datasets WHERE workspace_id=$1 AND (id=$2 OR name=$2)
-             ORDER BY (id=$2) DESC LIMIT 1",
+             ORDER BY (id=$2) DESC LIMIT 1 FOR UPDATE",
                 &[&ws, &name],
             )
             .await?
@@ -381,7 +384,7 @@ impl Store {
         dataset: &str,
         key: &str,
         sha: Option<&str>,
-    ) -> Result<(String, i64, i64)> {
+    ) -> Result<(String, Vec<u8>, i64)> {
         use std::io::Read;
         const MAX: u64 = 32 * 1024 * 1024;
         static CONVERSIONS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
@@ -420,7 +423,6 @@ impl Store {
         })
         .await
         .map_err(|_| StoreError::Storage)??;
-        let size = encoded.len() as i64;
         let dest = match self.objects()? {
             crate::Objects::Local(_) => format!("{}/{}.parquet", hash(ws), hash(&encoded)),
             crate::Objects::S3(_) => format!(
@@ -429,8 +431,7 @@ impl Store {
                 hash(&encoded)
             ),
         };
-        self.objects()?.put(&dest, encoded).await?;
-        Ok((dest, size, rows))
+        Ok((dest, encoded, rows))
     }
     pub async fn claim_import(&self, req: &Value) -> Result<Option<Value>> {
         let mut client = self.db().await?;
@@ -474,7 +475,7 @@ impl Store {
                 // Give other workers a turn even during slow storage I/O.
                 tx.execute("UPDATE grad_jobs SET payload=payload||jsonb_build_object('retry_at',now()+interval '30 seconds') WHERE id=$1",&[&id]).await?;
                 // Convert one historical part per poll. Release the queue lock
-                // and connection before doing any storage I/O.
+                // and connection before downloading and encoding the old part.
                 outcomes::commit(tx, done).await?;
                 drop(client);
                 let ws:&str=row.try_get(0)?;
@@ -485,6 +486,14 @@ impl Store {
                 if matches!(converted,Err(StoreError::Unavailable)) {return Ok(None);}
                 let mut client=self.db().await?;
                 let tx=client.transaction().await?;
+                let converted=match converted {
+                    Ok((key,encoded,rows))=>{
+                        let bytes=encoded.len() as i64;
+                        crate::maintenance::protect_blob(&tx, &key).await?;
+                        self.objects()?.put(&key,encoded).await.map(|()| (key,bytes,rows))
+                    }
+                    Err(error)=>Err(error),
+                };
                 if let Ok((key,bytes,rows))=converted {
                     tx.execute("UPDATE grad_dataset_parts SET key=$2,bytes=$3,rows=$4,format='parquet'
                         WHERE id=$1 AND format='jsonl' AND key=$5", &[&part,&key,&bytes,&rows,&old]).await?;

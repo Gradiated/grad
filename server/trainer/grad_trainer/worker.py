@@ -1107,10 +1107,6 @@ class TrainerWorker:
         seconds of extra compute. Longer steps wait, where the round trip costs under 2%."""
         point = {**metric}
         point.setdefault("timestamp", _now_iso())
-        tokens = point.get("tokens")
-        if isinstance(tokens, (int, float)):
-            state.max_tokens = max(state.max_tokens, int(tokens))
-        self.telemetry.observe_step(tokens if isinstance(tokens, (int, float)) else None)
         self._settle_progress(state)
         if state.progress is not None:
             # Reclaim or lease loss interrupted the previous report. A saved
@@ -1764,6 +1760,11 @@ class TrainerWorker:
             stop = state.stop.is_set()
             if state.handed_back or state.lease_lost:
                 raise LeaseLost()
+            # A balance stop can skip progress but still save this completed step.
+            tokens = metric.get("tokens")
+            if isinstance(tokens, (int, float)):
+                state.max_tokens = max(state.max_tokens, int(tokens))
+            self.telemetry.observe_step(tokens if isinstance(tokens, (int, float)) else None)
             if stop and state.reclaim_deadline is None:
                 return True
             stop = self._report_step(state, metric)
@@ -1856,6 +1857,8 @@ class TrainerWorker:
                     "checkpoints",
                     {
                         "step": step,
+                        # Progress may still be in flight when this save becomes resumable.
+                        "tokens_processed": state.max_tokens,
                         "eval_score": eval_score,
                         "upload_id": upload_id,
                         "format": fmt,

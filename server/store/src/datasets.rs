@@ -16,6 +16,22 @@ pub(crate) enum WriteOutcome {
     Replay,
 }
 
+/// Pin a new consumer's input until commit. If deletion won the race, the
+/// locking read sees the missing row before we publish a job or check its FK.
+pub(crate) async fn lock_input(
+    tx: &Transaction<'_>,
+    workspace: &str,
+    dataset: &str,
+) -> Result<(), StoreError> {
+    tx.query_opt(
+        "SELECT id FROM grad_datasets WHERE workspace_id=$1 AND id=$2 FOR KEY SHARE",
+        &[&workspace, &dataset],
+    )
+    .await?
+    .ok_or(StoreError::NotFound)?;
+    Ok(())
+}
+
 /// Serialize with fold publication. A later fold must not restore older
 /// values for fields that have already been edited on the live dataset.
 pub(crate) async fn merge_metadata(
@@ -343,6 +359,7 @@ impl Store {
                 }
                 tx.control("RELEASE SAVEPOINT enqueue_append").await?;
             }
+            crate::maintenance::protect_blob(tx, &key).await?;
             self.objects()?.put(&key, bytes).await?;
         } else if let Some(hit) = previous.iter().find(|r| {
             idempotency_key.is_some()
@@ -671,16 +688,16 @@ impl Store {
             return Ok(false);
         };
         let id: &str = row.try_get(0)?;
-        if tx.query_opt("SELECT id FROM grad_jobs WHERE kind IN ('dataset','import') AND status IN ('queued','running') AND payload->>'dataset_id'=$1 LIMIT 1",&[&id]).await?.is_some(){return Err(StoreError::Conflict);}
-        tx.execute("DELETE FROM grad_datasets WHERE id=$1", &[&id])
-            .await
-            .map_err(|e| {
-                if e.code().is_some_and(|s| s.code() == "23503") {
-                    StoreError::Conflict
-                } else {
-                    e.into()
-                }
-            })?;
+        // Manual deletion waits for source edits. The cleanup worker skips them.
+        // Recheck consumers after the wait in case a sync just queued an import.
+        tx.query(
+            "SELECT id FROM grad_sources WHERE workspace_id=$1 AND dataset_id=$2 FOR UPDATE",
+            &[&ws, &id],
+        )
+        .await?;
+        if !Self::remove_dataset(&tx, ws, id, None).await? {
+            return Err(StoreError::Conflict);
+        }
         tx.commit().await?;
         Ok(true)
     }
@@ -993,6 +1010,15 @@ impl Store {
         format: &str,
         include_raw: bool,
     ) -> Result<Value, StoreError> {
+        self.db()
+            .await?
+            .query_opt(
+                "SELECT id FROM grad_datasets WHERE workspace_id=$1 AND id=$2",
+                &[&ws, &ds.id],
+            )
+            .await?
+            .ok_or(StoreError::NotFound)?;
+
         let rows = ds.records.len();
         let data = encode_export(ds.records, format, include_raw).await?;
         let id = new_id("djob");
@@ -1001,9 +1027,28 @@ impl Store {
             "version":ds.version,"format":format,"include_raw":include_raw},
             "result":{"files":[{"key":key,"rows":rows,"bytes":data.len()}]}});
         self.objects()?.put(&key, data).await?;
-        let saved = self.db().await?.query(&format!("INSERT INTO grad_jobs(id,workspace_id,kind,status,attempt,max_attempts,payload,created_at,updated_at,finished_at)
+
+        // Lock only for publication. If the dataset expired during upload,
+        // enqueue this job's unique object instead of publishing a stale export.
+        let mut client = self.db().await?;
+        let tx = client.transaction().await?;
+        match lock_input(&tx, ws, &ds.id).await {
+            Ok(()) => (),
+            Err(StoreError::NotFound) => {
+                tx.execute("INSERT INTO grad_content_cleanup(key) VALUES ($1)", &[&key])
+                    .await?;
+                tx.commit().await?;
+                return Err(StoreError::NotFound);
+            }
+            Err(error) => return Err(error),
+        }
+
+        let saved = tx.query(&format!("INSERT INTO grad_jobs(id,workspace_id,kind,status,attempt,max_attempts,payload,created_at,updated_at,finished_at)
             VALUES($1,$2,'dataset','completed',1,1,$3,now(),now(),now()){}", crate::outcomes::returning()),&[&id,&ws,&payload]).await?;
-        crate::outcomes::Finished::read(&saved, crate::outcomes::Failure::JobError)?.record();
+        let finished = crate::outcomes::Finished::read(&saved, crate::outcomes::Failure::JobError)?;
+        tx.commit().await?;
+        drop(client);
+        finished.record();
         self.export(ws, &ds.name, &id)
             .await?
             .ok_or(StoreError::NotFound)

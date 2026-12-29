@@ -53,8 +53,11 @@ summary = import_runner.run(source, connector, emit_batch=post_records, workdir=
   examples (prompt groups, questions, trajectories) from the records first, so they peak near
   the raw size.
 
-- `RunOutput.tokens_processed` counts tokens metered during this call; metrics carry the
-  run's cumulative `tokens` and `cost_usd` (a resume continues the checkpoint's meter).
+- `RunOutput.tokens_processed`, step metrics and checkpoint registrations report
+  cumulative usage for the current attempt. The server records only the increase
+  over prior reports in the same attempt. Saving a checkpoint commits that usage
+  even if a progress report is still in flight. Checkpoint metadata includes the
+  full run total in `tokens_total`. A resumed attempt reports only new work.
   Training tokens are tokenizer tokens of every training sequence forwarded (DPO counts
   chosen + rejected; the cartridge teacher's prompts and answers are metered once per call).
   Held-out evaluation is not metered.

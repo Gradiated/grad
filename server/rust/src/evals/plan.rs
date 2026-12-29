@@ -620,7 +620,7 @@ pub(crate) async fn prepare(
         };
         let other = state
             .store
-            .eval_by_id(ws, text(base, "id"))
+            .eval_by_id(ws, text(base, "id"), Some(dataset_id))
             .await
             .map_err(|e| match e {
                 grad_store::StoreError::NotFound => mismatch(),
@@ -628,7 +628,6 @@ pub(crate) async fn prepare(
             })?;
         if other["status"] != "completed"
             || other["mode"] != mode
-            || other["task_source"]["dataset"] != dataset_name
             || other["task_source"]["version"] != version
             || !array(&other["models"]).contains(&base["model"])
             || comparable(&other["rubric"]) != comparable(&json!(items))

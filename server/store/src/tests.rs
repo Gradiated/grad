@@ -952,6 +952,35 @@ async fn snapshots_merge_score_patches_and_export_the_pinned_version() {
     db.cleanup().await;
 }
 
+#[tokio::test]
+async fn deleted_snapshot_cannot_publish_an_export_after_name_reuse() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    let rows = [json!({"id":"r","prompt":"one"})];
+    s.push_records("a", "train", &rows, json!({}), None)
+        .await
+        .unwrap();
+    let snapshot = s
+        .dataset_records("a", "train", None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(s.delete_dataset("a", "train").await.unwrap());
+    s.create_dataset("a", "train", &json!({})).await.unwrap();
+    assert!(matches!(
+        s.create_export("a", snapshot, "parquet", false).await,
+        Err(StoreError::NotFound)
+    ));
+    assert!(!db.blobs.path().join("ws/a/jobs").exists());
+    let exports = "SELECT id FROM grad_jobs WHERE payload->>'op'='export'";
+    let jobs = s.db().await.unwrap().query(exports, &[]).await.unwrap();
+    assert!(jobs.is_empty());
+    db.cleanup().await;
+}
+
 /// Runs the queued fold as a worker would, reporting `records` visible records.
 async fn fold_as_worker(s: &Store, rows: &[Value], records: usize) -> Value {
     let claim = json!({"worker_id":"folder","worker_key":"key","lease_seconds":60});
@@ -2921,6 +2950,34 @@ async fn maintenance_recovers_a_crashed_trainer_without_a_peer_claim() {
     let req = json!({"worker_id":"host-abc","worker_key":key,"lease_seconds":120});
     let claim = s.worker_claim(&req).unwrap();
     assert_eq!(s.claim_training(&claim).await.unwrap().unwrap()["id"], id);
+    // The worker can die after saving a checkpoint with progress still in flight.
+    let mut checkpoint = req.clone();
+    checkpoint["attempt"] = json!(1);
+    checkpoint["step"] = json!(2);
+    checkpoint["upload_id"] = json!("d".repeat(64));
+    checkpoint["tokens_processed"] = json!(20);
+    let lease = s.training_lease(id, &checkpoint).await.unwrap();
+    for _ in 0..2 {
+        s.record_checkpoint(&lease, &checkpoint, "blob", 10)
+            .await
+            .unwrap();
+    }
+
+    // A conflicting save must roll back its usage along with the checkpoint.
+    checkpoint["upload_id"] = json!("e".repeat(64));
+    checkpoint["tokens_processed"] = json!(30);
+    assert!(matches!(
+        s.record_checkpoint(&lease, &checkpoint, "blob", 10).await,
+        Err(StoreError::Conflict)
+    ));
+
+    s.metric(&lease, &json!({"step":1,"tokens":10}))
+        .await
+        .unwrap();
+    assert_eq!(
+        s.run("a", id).await.unwrap().unwrap()["tokens_processed"],
+        20
+    );
     let retire = || s.retire_idle_trainer("orchestrator:pool", "host", "lease");
     client
         .execute(
@@ -2947,6 +3004,15 @@ async fn maintenance_recovers_a_crashed_trainer_without_a_peer_claim() {
         s.run("a", id).await.unwrap().unwrap()["last_interruption"]["reason"],
         "lease_lost"
     );
+    let billed: i64 = client
+        .query_one(
+            "SELECT sum(tokens)::bigint FROM grad_usage WHERE ref_id=$1",
+            &[&id],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(billed, 20);
     drop(client);
     db.cleanup().await;
 }
@@ -3373,7 +3439,7 @@ async fn eval_handoffs_preserve_progress_and_fence_superseded_leases() {
         Err(StoreError::Conflict)
     ));
     let row = json!({"task_index":0,"task_id":"x","model":"m","sample_index":0,"record":{},"input":[],"output":"yes","prompt_tokens":4});
-    s.insert_eval_outputs("eval", &evals::Guard::Worker(&second), vec![row])
+    s.insert_eval_outputs("a", "eval", &evals::Guard::Worker(&second), vec![row])
         .await
         .unwrap();
     s.abandon_eval("eval", &second, true, None).await.unwrap();
@@ -3500,7 +3566,7 @@ async fn busy_score_writeback_stages_patches_and_releases_the_lease() {
         s.dataset("a", "demo").await.unwrap().unwrap()["ready_version"],
         1
     );
-    let pending = s.eval_by_id("a", "eval").await.unwrap();
+    let pending = s.eval_by_id("a", "eval", None).await.unwrap();
     assert_eq!(pending["status"], "running");
     assert!(pending["scored_dataset_version"].is_null());
     assert!(pending["completed_at"].is_null());
@@ -3508,7 +3574,7 @@ async fn busy_score_writeback_stages_patches_and_releases_the_lease() {
         .batch_execute("UPDATE grad_dataset_versions SET state='superseded' WHERE version=3")
         .await
         .unwrap();
-    let superseded = s.eval_by_id("a", "eval").await.unwrap();
+    let superseded = s.eval_by_id("a", "eval", None).await.unwrap();
     assert_eq!(superseded["status"], "failed");
     assert!(superseded["scored_dataset_version"].is_null());
     client
@@ -3674,6 +3740,12 @@ async fn cancelled_training_can_report_usage_once_without_extending_its_lease() 
         stop["lease_expires_at"]
     );
     assert!(s.training_lease(id, &req).await.is_err());
+    req["tokens_processed"] = json!(-1);
+    assert!(matches!(
+        s.acknowledge_cancel(id, &req).await,
+        Err(StoreError::InvalidTokenCount)
+    ));
+
     req["tokens_processed"] = json!(30);
     let mut wrong = req.clone();
     wrong["attempt"] = json!(2);
@@ -3902,7 +3974,81 @@ async fn collection_reclaims_expired_and_orphaned_objects_but_preserves_shared_b
             VALUES ($1,'w','dataset','completed',2,3,$2,now(),now(),now())",
             &[&id,&payload]).await.unwrap();
     }
+    // A full backlog must not consume this tick's checkpoint deletion budget.
+    client
+        .execute(
+            "INSERT INTO grad_content_cleanup(key,queued_at)
+             SELECT 'unknown-' || n, now()-interval '1 hour' FROM generate_series(1,64) n",
+            &[],
+        )
+        .await
+        .unwrap();
+    let offline = db.blobs.path().join("offline");
+    s.clone()
+        .with_blob_dir(&offline)
+        .sweep_objects(&mut Sweep::default())
+        .await
+        .unwrap();
+    assert!(!offline.exists());
+    let queued = client
+        .query_one("SELECT key FROM grad_content_cleanup", &[])
+        .await
+        .unwrap();
+    assert_eq!(queued.get::<_, String>(0), expired);
+    client
+        .execute("UPDATE grad_content_cleanup SET queued_at=now()", &[])
+        .await
+        .unwrap();
+
+    // A writer can recreate the mount point before storage comes back.
+    // Even after a restart the original queue entry must survive.
+    let restarted = s.clone().with_blob_dir(&offline);
+    restarted
+        .objects()
+        .unwrap()
+        .put(&current, vec![1])
+        .await
+        .unwrap();
+    client
+        .execute(
+            "INSERT INTO grad_content_cleanup(key) VALUES ($1)",
+            &[&current],
+        )
+        .await
+        .unwrap();
+    restarted
+        .sweep_objects(&mut Sweep::default())
+        .await
+        .unwrap();
+    assert!(matches!(
+        restarted.objects().unwrap().head(&current).await,
+        Err(StoreError::NotFound)
+    ));
+
+    // Cleaning a different object on the replacement disk proves nothing
+    // about the expired file on the original volume.
+    client
+        .execute("UPDATE grad_content_cleanup SET queued_at=now()", &[])
+        .await
+        .unwrap();
+    restarted
+        .sweep_objects(&mut Sweep::default())
+        .await
+        .unwrap();
+    let pending = client
+        .query_one("SELECT key,queued_at>now() FROM grad_content_cleanup", &[])
+        .await
+        .unwrap();
+    assert_eq!(pending.get::<_, String>(0), expired);
+    assert!(pending.get::<_, bool>(1));
+
+    // The orphan scan can reclaim the returned file even during retry backoff.
     s.sweep_objects(&mut Sweep::default()).await.unwrap();
+    assert!(client
+        .query("SELECT FROM grad_content_cleanup", &[])
+        .await
+        .unwrap()
+        .is_empty());
     for key in [&expired, &staged, &orphan, &unlisted, &wrong_workspace] {
         assert!(
             matches!(objects.head(key).await, Err(StoreError::NotFound)),
@@ -5636,5 +5782,535 @@ async fn registered_worker_assignments_are_fenced() {
         .await
         .unwrap()
         .is_none());
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn submissions_racing_dataset_expiry_return_not_found() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    s.push_records(
+        "a",
+        "train",
+        &[json!({"id":"one","prompt":"abc"})],
+        json!({}),
+        None,
+    )
+    .await
+    .unwrap();
+    let ds = s
+        .dataset_records("a", "train", None)
+        .await
+        .unwrap()
+        .unwrap();
+    let config = json!({"name":"eval","models":["m"],"model_targets":{},"dataset_id":ds.id,
+        "dataset_name":"train","dataset_version":ds.version,"rubric":[],"mode":"eval","samples":1,
+        "temperature":0,"max_tokens":10,"pass_threshold":0.5,"judge_models":[],"judge_targets":{},
+        "local_scorers":[],"total_outputs":1});
+    let snapshot = s
+        .dataset_records("a", "train", None)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut c = s.db().await.unwrap();
+    let tx = c.transaction().await.unwrap();
+    tx.execute("DELETE FROM grad_datasets WHERE id=$1", &[&ds.id])
+        .await
+        .unwrap();
+    let release = async {
+        const WAITERS: &str = "SELECT count(DISTINCT pid) FROM pg_locks
+            WHERE relation='grad_datasets'::regclass AND cardinality(pg_blocking_pids(pid))>0";
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while tx.query_one(WAITERS, &[]).await.unwrap().get::<_, i64>(0) < 3 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("run, eval and export publication must wait for deletion");
+        tx.commit().await.unwrap();
+    };
+    let run_plan = plan("race");
+    let (run, eval, export, ()) = tokio::join!(
+        s.create_run("a", &ds, &run_plan, None, None),
+        s.create_eval("a", &config, None, "test"),
+        s.create_export("a", snapshot, "parquet", false),
+        release
+    );
+    assert!(matches!(run, Err(StoreError::NotFound)), "{run:?}");
+    assert!(matches!(eval, Err(StoreError::NotFound)), "{eval:?}");
+    assert!(matches!(export, Err(StoreError::NotFound)), "{export:?}");
+    let key: String = c
+        .query_one("SELECT key FROM grad_content_cleanup", &[])
+        .await
+        .unwrap()
+        .get(0);
+    let objects = s.objects().unwrap();
+    assert!(objects.head(&key).await.is_ok());
+    s.sweep_objects(&mut Sweep::default()).await.unwrap();
+    assert!(matches!(
+        objects.head(&key).await,
+        Err(StoreError::NotFound)
+    ));
+    assert!(c
+        .query_opt("SELECT id FROM grad_jobs LIMIT 1", &[])
+        .await
+        .unwrap()
+        .is_none());
+    drop(c);
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn workspace_retention_protects_active_runs_and_preserves_history() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    s.create_dataset("a", "train", &json!({})).await.unwrap();
+    s.create_dataset("b", "train", &json!({})).await.unwrap();
+    s.append_records("a", "train", &[json!({"id":"one","prompt":"abc"})], None)
+        .await
+        .unwrap();
+    let ds = s
+        .dataset_records("a", "train", None)
+        .await
+        .unwrap()
+        .unwrap();
+    let run = s
+        .create_run("a", &ds, &plan("one"), None, None)
+        .await
+        .unwrap();
+    let id = run["id"].as_str().unwrap();
+    assert_eq!(
+        s.next_retention_workspace("").await.unwrap().as_deref(),
+        Some("a")
+    );
+    let c = s.db().await.unwrap();
+    c.execute(
+        "UPDATE grad_datasets SET updated_at=now()-interval '10 days'",
+        &[],
+    )
+    .await
+    .unwrap();
+    let key: String = c
+        .query_one(
+            "SELECT key FROM grad_dataset_parts WHERE dataset_id=$1",
+            &[&ds.id],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert!(s.objects().unwrap().head(&key).await.is_ok());
+    assert!(s.expire_content("a", 6).await.is_err());
+    s.expire_content("a", 7).await.unwrap();
+    assert!(s.dataset("a", "train").await.unwrap().is_some());
+    c.execute(
+        "UPDATE grad_jobs SET status='stopped_budget',finished_at=now() WHERE id=$1",
+        &[&id],
+    )
+    .await
+    .unwrap();
+    s.expire_content("a", 7).await.unwrap();
+    assert!(s.dataset("a", "train").await.unwrap().is_some());
+    c.execute(
+        "UPDATE grad_jobs SET finished_at=now()-interval '8 days' WHERE id=$1",
+        &[&id],
+    )
+    .await
+    .unwrap();
+    s.expire_content("a", 7).await.unwrap();
+    assert!(s.dataset("a", "train").await.unwrap().is_none());
+    assert!(s.dataset("b", "train").await.unwrap().is_some());
+    assert_eq!(s.run("a", id).await.unwrap().unwrap()["dataset_id"], ds.id);
+    assert!(matches!(
+        s.resume_training("a", id, Some(10.0)).await,
+        Err(StoreError::Conflict)
+    ));
+    s.sweep_objects(&mut Sweep::default()).await.unwrap();
+    assert!(matches!(
+        s.objects().unwrap().head(&key).await,
+        Err(StoreError::NotFound)
+    ));
+    drop(c);
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn retention_preserves_source_configuration_and_allows_explicit_pending_deletion() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    s.push_records(
+        "a",
+        "logs",
+        &[json!({"id":"x","prompt":"one"})],
+        json!({}),
+        None,
+    )
+    .await
+    .unwrap();
+    let mut c = s.db().await.unwrap();
+    c.batch_execute("UPDATE grad_datasets SET updated_at=now()-interval '10 days',
+        created_at='2025-01-01',metadata='{\"description\":\"logs\"}',idempotency_key='key',request_hash='hash';
+        INSERT INTO grad_sources(id,workspace_id,dataset_id,provider,schedule,status,created_at,updated_at)
+        SELECT 'src','a',id,'test','daily','paused',now(),now() FROM grad_datasets").await.unwrap();
+    let original: String = c
+        .query_one("SELECT dataset_id FROM grad_sources", &[])
+        .await
+        .unwrap()
+        .get(0);
+    // A sync holds this lock while enqueueing its import, before the job is visible.
+    let sync = c.transaction().await.unwrap();
+    sync.query_one("SELECT id FROM grad_sources WHERE id='src' FOR UPDATE", &[])
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        s.expire_content("a", 7).await.unwrap();
+        assert!(s.dataset("a", "logs").await.unwrap().is_some());
+    })
+    .await
+    .expect("cleanup must skip a source that is enqueueing a sync");
+    sync.commit().await.unwrap();
+    s.expire_content("a", 7).await.unwrap();
+    let replacement:String=c.query_one("SELECT d.id FROM grad_sources s JOIN grad_datasets d ON d.id=s.dataset_id
+        WHERE s.id='src' AND s.status='paused' AND s.schedule='daily' AND d.name='logs' AND d.version=0 AND d.record_count=0
+        AND d.created_at='2025-01-01' AND d.metadata->>'description'='logs'
+        AND d.idempotency_key='key' AND d.request_hash='hash'",&[]).await.unwrap().get(0);
+    assert_ne!(original, replacement);
+    assert!(c
+        .query_opt(
+            "SELECT FROM grad_dataset_parts WHERE dataset_id=$1",
+            &[&original]
+        )
+        .await
+        .unwrap()
+        .is_none());
+    c.execute(
+        "INSERT INTO grad_dataset_versions(dataset_id,version,created_at) VALUES($1,1,now())",
+        &[&replacement],
+    )
+    .await
+    .unwrap();
+    let edit = c.transaction().await.unwrap();
+    edit.query_one("SELECT id FROM grad_sources WHERE id='src' FOR UPDATE", &[])
+        .await
+        .unwrap();
+    {
+        let delete = s.delete_dataset("a", "logs");
+        tokio::pin!(delete);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), &mut delete)
+                .await
+                .is_err()
+        );
+        edit.commit().await.unwrap();
+        assert!(delete.await.unwrap());
+    }
+    drop(c);
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn retention_removes_legacy_parts_from_the_original_blob_directory() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let other = tempdir().unwrap();
+    let mut s = db.store.clone();
+    s.objects = Some(Objects::local(other.path().to_owned()));
+    s.migrate().await.unwrap();
+    s.create_dataset("a", "legacy", &json!({})).await.unwrap();
+    let sha = blobs::hash("legacy");
+    let file = format!("{sha}.jsonl.gz");
+    let key = format!("{}/{file}", blobs::hash("a"));
+    let path = s.object_path("a", &sha, &file, "jsonl.gz").unwrap();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, "legacy").unwrap();
+    s.objects()
+        .unwrap()
+        .put(&key, b"unrelated".to_vec())
+        .await
+        .unwrap();
+    let c = s.client().await.unwrap();
+    c.batch_execute(
+        "INSERT INTO grad_dataset_versions(dataset_id,version,state,created_at,ready_at)
+        SELECT id,1,'ready',now(),now() FROM grad_datasets",
+    )
+    .await
+    .unwrap();
+    c.execute(
+        "INSERT INTO grad_dataset_parts(dataset_id,version,key,count,created_at,format)
+        SELECT id,1,$1,1,now(),'jsonl' FROM grad_datasets",
+        &[&file],
+    )
+    .await
+    .unwrap();
+    assert!(s.delete_dataset("a", "legacy").await.unwrap());
+    s.sweep_objects(&mut Sweep::default()).await.unwrap();
+    assert!(!path.exists());
+    assert_eq!(s.objects().unwrap().head(&key).await.unwrap(), 9);
+    drop(c);
+    drop(s);
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn local_cleanup_recovers_after_a_delete_loses_its_commit() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    let c = s.client().await.unwrap();
+    let key = format!("uploads/a/{}", blobs::hash("already deleted"));
+    let objects = s.objects().unwrap();
+    objects.put(&key, vec![1]).await.unwrap();
+    c.execute("INSERT INTO grad_content_cleanup(key) VALUES ($1)", &[&key])
+        .await
+        .unwrap();
+
+    // Simulate the original queue entry surviving a successful unlink.
+    s.sweep_objects(&mut Sweep::default()).await.unwrap();
+    assert!(matches!(
+        objects.head(&key).await,
+        Err(StoreError::NotFound)
+    ));
+    c.execute("INSERT INTO grad_content_cleanup(key) VALUES ($1)", &[&key])
+        .await
+        .unwrap();
+
+    let replacement = tempdir().unwrap();
+    let restarted = s.clone().with_blob_dir(replacement.path());
+    restarted
+        .sweep_objects(&mut Sweep::default())
+        .await
+        .unwrap();
+    let pending = c
+        .query_one("SELECT key,queued_at>now() FROM grad_content_cleanup", &[])
+        .await
+        .unwrap();
+    assert_eq!(pending.get::<_, String>(0), key);
+    assert!(pending.get::<_, bool>(1));
+    // A genuinely absent primary file leaves the retry queue only once
+    // old enough for the normal orphan scan to take over.
+    c.execute("UPDATE grad_content_cleanup SET queued_at=now(),missing_since=missing_since-interval '8 days'", &[])
+        .await
+        .unwrap();
+
+    // A missing root cannot run the orphan scan. Even an old retry stays queued.
+    replacement.close().unwrap();
+    restarted
+        .sweep_objects(&mut Sweep::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        c.execute("UPDATE grad_content_cleanup SET queued_at=now()", &[])
+            .await
+            .unwrap(),
+        1
+    );
+
+    s.sweep_objects(&mut Sweep::default()).await.unwrap();
+    assert!(c
+        .query("SELECT FROM grad_content_cleanup", &[])
+        .await
+        .unwrap()
+        .is_empty());
+    drop(c);
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn unavailable_legacy_storage_does_not_block_other_cleanup() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let mut s = db.store.clone();
+    s.migrate().await.unwrap();
+    let c = s.client().await.unwrap();
+    let legacy = format!("{}/{}.jsonl.gz", blobs::hash("a"), blobs::hash("old"));
+    let upload = format!("uploads/a/{}", blobs::hash("new"));
+    s.objects().unwrap().put(&upload, vec![1]).await.unwrap();
+    c.execute("INSERT INTO grad_content_cleanup(key,queued_at) VALUES ($1,now()-interval '1 minute'),($2,now())", &[&legacy,&upload]).await.unwrap();
+
+    s.blob_dir = None;
+    s.sweep_objects(&mut Sweep::default()).await.unwrap();
+    assert!(matches!(
+        s.objects().unwrap().head(&upload).await,
+        Err(StoreError::NotFound)
+    ));
+    let row = c
+        .query_one("SELECT key,queued_at>now() FROM grad_content_cleanup", &[])
+        .await
+        .unwrap();
+    assert_eq!(row.get::<_, String>(0), legacy);
+    assert!(row.get::<_, bool>(1));
+
+    let root = db.blobs.path().join("legacy");
+    let offline = db.blobs.path().join("offline");
+    let file = root.join(&legacy);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, b"old").unwrap();
+    s.blob_dir = Some(root.clone());
+    std::fs::rename(&root, &offline).unwrap();
+    c.execute("UPDATE grad_content_cleanup SET queued_at=now()", &[])
+        .await
+        .unwrap();
+
+    s.sweep_objects(&mut Sweep::default()).await.unwrap();
+    assert!(!root.exists());
+    let row = c
+        .query_one("SELECT key,queued_at>now() FROM grad_content_cleanup", &[])
+        .await
+        .unwrap();
+    assert_eq!(row.get::<_, String>(0), legacy);
+    assert!(row.get::<_, bool>(1));
+
+    // A job can recreate even the workspace directory on the bare mount point.
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    c.execute("UPDATE grad_content_cleanup SET queued_at=now()", &[])
+        .await
+        .unwrap();
+    s.sweep_objects(&mut Sweep::default()).await.unwrap();
+    let row = c
+        .query_one("SELECT key,queued_at>now() FROM grad_content_cleanup", &[])
+        .await
+        .unwrap();
+    assert_eq!(row.get::<_, String>(0), legacy);
+    assert!(row.get::<_, bool>(1));
+
+    std::fs::remove_dir_all(&root).unwrap();
+    std::fs::rename(&offline, &root).unwrap();
+    c.execute("UPDATE grad_content_cleanup SET queued_at=now()", &[])
+        .await
+        .unwrap();
+    s.sweep_objects(&mut Sweep::default()).await.unwrap();
+    assert!(!file.exists());
+    assert!(c
+        .query("SELECT FROM grad_content_cleanup", &[])
+        .await
+        .unwrap()
+        .is_empty());
+    drop(c);
+    drop(s);
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn retention_only_shortens_checkpoint_lifetimes_for_completed_runs() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    let c = s.db().await.unwrap();
+    c.batch_execute("INSERT INTO grad_jobs(id,workspace_id,kind,status,max_attempts,created_at,updated_at,finished_at)
+        SELECT status,'a','train',status,1,now(),now(),now()-interval '8 days' FROM unnest(ARRAY['completed','failed','stopped_budget']) status;
+        INSERT INTO grad_runs(id,name,dataset_name,dataset_version,recipe_kind,resolved_config,price_per_million_tokens,total_steps)
+        SELECT id,id,'local',0,'sft','{}',0,10 FROM grad_jobs;
+        INSERT INTO grad_artifacts(id,workspace_id,kind,run_id,attempt,step,base_model,recipe_kind,storage_key,sha256,size_bytes,created_at,expires_at)
+        SELECT 'ck_'||id,'a','checkpoint',id,1,10,'base','sft',id,'digest',1,now(),now()+interval '1 day' FROM grad_jobs").await.unwrap();
+    queued_eval(s).await;
+    c.execute("UPDATE grad_evals SET run_id='completed',run_step=10,models=jsonb_build_array('ck_completed') WHERE id='eval'", &[]).await.unwrap();
+    s.expire_content("a", 7).await.unwrap();
+    assert!(s.checkpoint("a", "ck_completed", None).await.is_ok());
+    c.execute(
+        "UPDATE grad_jobs SET status='completed',finished_at=now() WHERE id='eval'",
+        &[],
+    )
+    .await
+    .unwrap();
+    s.expire_content("a", 7).await.unwrap();
+    let shortened: String = c
+        .query_one(
+            "SELECT run_id FROM grad_artifacts WHERE expires_at<=now()",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(shortened, "completed");
+    assert!(matches!(
+        s.trainer_checkpoint("a", "ck_completed").await,
+        Err(StoreError::NotFound)
+    ));
+    drop(c);
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn retention_keeps_in_use_eval_outputs_then_removes_the_trajectory() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    queued_eval(s).await;
+    let c = s.db().await.unwrap();
+    let lease = claim_eval_attempt(s, 1).await;
+    let outputs: Vec<_> = (0..2).map(|i| json!({"task_index":i,"task_id":"task","model":"m","sample_index":0,"record":{},"input":[],"trajectory":{"messages":["x".repeat(17000)]}})).collect();
+    assert!(matches!(
+        s.insert_eval_outputs("b", "eval", &evals::Guard::Worker(&lease), outputs.clone())
+            .await,
+        Err(StoreError::Conflict)
+    ));
+    s.insert_eval_outputs("a", "eval", &evals::Guard::Worker(&lease), outputs)
+        .await
+        .unwrap();
+    let keys = c
+        .query(
+            "SELECT trajectory_key FROM grad_eval_outputs WHERE eval_id='eval'",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(keys.len(), 2);
+    let key: String = keys[0].get(0);
+    assert_eq!(keys[1].get::<_, String>(0), key);
+    assert!(s.objects().unwrap().head(&key).await.is_ok());
+    c.execute("UPDATE grad_jobs SET status='completed',finished_at=now()-interval '10 days' WHERE id='eval'",&[]).await.unwrap();
+    s.expire_content("a", 7).await.unwrap();
+    assert!(c
+        .query_opt(
+            "SELECT FROM grad_eval_outputs WHERE eval_id='eval' LIMIT 1",
+            &[]
+        )
+        .await
+        .unwrap()
+        .is_some());
+    c.execute(
+        "UPDATE grad_jobs SET status='failed',finished_at=now() WHERE id='dependent'",
+        &[],
+    )
+    .await
+    .unwrap();
+    s.expire_content("a", 7).await.unwrap();
+    assert!(c
+        .query_opt(
+            "SELECT FROM grad_eval_outputs WHERE eval_id='eval' LIMIT 1",
+            &[]
+        )
+        .await
+        .unwrap()
+        .is_none());
+    assert!(c
+        .query_one(
+            "SELECT outputs_expired FROM grad_evals WHERE id='eval'",
+            &[]
+        )
+        .await
+        .unwrap()
+        .get::<_, bool>(0));
+    s.sweep_objects(&mut Sweep::default()).await.unwrap();
+    assert!(matches!(
+        s.objects().unwrap().head(&key).await,
+        Err(StoreError::NotFound)
+    ));
+    drop(c);
     db.cleanup().await;
 }

@@ -1796,6 +1796,7 @@ RegisterTrainerCheckpointRequest = TypedDict(
     {
         "worker_id": "str",
         "attempt": "int",
+        "tokens_processed": "NotRequired[int]",
         "step": "int",
         "eval_score": "NotRequired[float | None]",
         "upload_id": "str",
@@ -3585,7 +3586,7 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "RecipeSpec": frozenset({"adapter", "advantage", "batch_size", "beta", "candidates", "checkpoint_ttl_days", "clip_high", "clip_low", "context_text", "doc_prefix", "epochs", "eval_every", "evals", "fallback", "group_size", "kind", "kl_coef", "loggers", "loss", "lr", "lr_scale", "matryoshka_dims", "max_new_tokens", "max_quality_drop", "max_seq_len", "max_steps", "max_tokens", "model", "models", "num_tokens", "optimizer", "pool", "preserve_thinking", "pricing", "query_prefix", "questions", "reasoning_effort", "reduction", "rollout", "rubric", "schedule", "score_range", "select", "skip_zero_var", "slot_token", "system_prompt", "teacher", "temp", "temperature", "thinking", "train_on", "validator", "validator_pattern", "warmup"}),
     "RegisterImportPartRequest": frozenset({"attempt", "count", "detected_scores", "max_ts", "min_ts", "records", "resets", "score_updates", "seq", "sha256", "upload_id", "worker_id"}),
     "RegisterImportPartResponse": frozenset({"staged"}),
-    "RegisterTrainerCheckpointRequest": frozenset({"attempt", "eval_score", "format", "metadata", "step", "upload_id", "worker_id"}),
+    "RegisterTrainerCheckpointRequest": frozenset({"attempt", "eval_score", "format", "metadata", "step", "tokens_processed", "upload_id", "worker_id"}),
     "RegisteredWorker": frozenset({"active_run_id", "created_at", "id", "last_seen_at", "name", "workspace_id"}),
     "RenderDatasetRequest": frozenset({"limit", "model", "preserve_thinking", "reasoning_effort", "thinking", "train_on"}),
     "RenderDatasetResponse": frozenset({"dataset", "examples", "model", "template_revision", "token_counts"}),
@@ -3987,7 +3988,7 @@ class GeneratedApiClient:
         return cast("Run", self._t.request("POST", f"/v1/workers/{quote_path_param(id, 'id')}/runs", json_body=body, headers={"Idempotency-Key": idempotency_key or new_idempotency_key()}, timeout=timeout))
 
     def delete_dataset(self, name: str, *, timeout: float | None = None) -> Any:
-        """Delete a dataset and its versions (409 while referenced by runs, evals, sources, or active imports)."""
+        """Delete a dataset and its versions, preserving finished run and evaluation history (409 while in use)."""
         return self._t.request("DELETE", f"/v1/datasets/{quote_path_param(name, 'name')}", timeout=timeout)
 
     def delete_environment(self, id: str, *, timeout: float | None = None) -> DeleteEnvironmentResponse:

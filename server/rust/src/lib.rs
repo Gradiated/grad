@@ -149,6 +149,10 @@ async fn serve_until(
             None
         }
     };
+    let _retention = config
+        .cloud
+        .clone()
+        .map(|cloud| maintenance::retention(store.clone(), cloud));
     let _dataset_recovery = datasets::start_recovery(store.clone());
     let scheduler = sources::scheduler(store.clone());
     let _scheduler = tokio_util::task::AbortOnDropHandle::new(scheduler);

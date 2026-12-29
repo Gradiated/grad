@@ -7067,6 +7067,10 @@ components:
         attempt:
           type: integer
           minimum: 1
+        tokens_processed:
+          type: integer
+          minimum: 0
+          description: Cumulative processed tokens for this attempt at registration, excluding work restored from an earlier attempt.
         step:
           type: integer
           minimum: 0
@@ -13365,7 +13369,7 @@ paths:
                 $ref: "#/components/schemas/Problem"
     delete:
       operationId: deleteDataset
-      summary: Delete a dataset and its versions (409 while referenced by runs, evals, sources, or active imports)
+      summary: Delete a dataset and its versions, preserving finished run and evaluation history (409 while in use)
       tags: *a1
       parameters:
         - schema:
