@@ -224,22 +224,23 @@ async fn send_control(mut http: reqwest::Client, op: Control) -> CliResult<Value
     // starting an MLX executable with llama-server arguments.
     let mut payload = serde_json::to_value(&op).map_err(err)?;
     if let Control::Load { spec, access, .. } = &op {
-        // Earlier GPU-aware managers do not recognize the SM 10.3 release hash.
-        payload["op"] = json!(if spec.managed
-            && assets::engine_key(&spec.binary) == Some("cuda-sm103-x64")
-        {
-            "load_sm103"
-        } else if assets::gpu::is_gpu_binary(&spec.binary) {
-            "load_gpu"
-        } else if matches!(access, Access::Serve { named: true, .. }) {
-            "load_named"
-        } else if spec.version.is_some() || spec.adapter.is_some() {
-            "load_adapter"
-        } else if spec.execution != Execution::LlamaCpp {
-            "load_planned"
-        } else {
-            "load"
-        });
+        // Older managers cannot compare CUDA masks for this release hash,
+        // even when the caller selected the cached executable explicitly.
+        payload["op"] = json!(
+            if assets::engine_key(&spec.binary) == Some("cuda-sm103-x64") {
+                "load_sm103"
+            } else if assets::gpu::is_gpu_binary(&spec.binary) {
+                "load_gpu"
+            } else if matches!(access, Access::Serve { named: true, .. }) {
+                "load_named"
+            } else if spec.version.is_some() || spec.adapter.is_some() {
+                "load_adapter"
+            } else if spec.execution != Execution::LlamaCpp {
+                "load_planned"
+            } else {
+                "load"
+            }
+        );
     }
     // Retry once if the idle manager disappears or explicitly declines a
     // load before admission. A stop --all cancellation is always final.
@@ -373,7 +374,8 @@ async fn load_worker(
     if let Err(error) = submit(&spec).await {
         // An older manager may have won startup during downloads. A 422
         // rejects the opcode before admission, so it is safe to replan once.
-        if error.code != SM103_UNSUPPORTED {
+        // Only Grad-managed executables may switch builds.
+        if !spec.managed || error.code != SM103_UNSUPPORTED {
             return Err(error);
         }
         spec = replan.await?;
@@ -408,12 +410,24 @@ async fn load_replans_when_an_older_manager_wins_startup() {
         spec.execution = Execution::CompactCpu;
         spec
     };
-    let admitted = load_worker(
-        client_at(&socket).unwrap(),
-        spec("cuda-sm103-x64"),
-        Access::Session { owner: 42 },
-        async { Ok(spec("cuda-x64")) },
-    )
+    let sm103 = spec("cuda-sm103-x64");
+    let access = Access::Session { owner: 42 };
+    let mut explicit = sm103.clone();
+    explicit.managed = false;
+    explicit.execution = Execution::LlamaCpp;
+    let refused = load_worker(client_at(&socket).unwrap(), explicit, access, async {
+        panic!("an explicit executable must not be replaced")
+    })
+    .await
+    .unwrap_err();
+    assert!(refused.message.contains("previous Grad manager"));
+    let request = requests.try_recv().unwrap();
+    assert_eq!(request["op"], "load_sm103");
+    assert_eq!(request["spec"]["managed"], false);
+
+    let admitted = load_worker(client_at(&socket).unwrap(), sm103, access, async {
+        Ok(spec("cuda-x64"))
+    })
     .await
     .unwrap();
     server.abort();
