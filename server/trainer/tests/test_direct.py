@@ -21,6 +21,12 @@ from grad_trainer.devices import Device as Hardware
 
 
 class DirectTests(TempDirCase):
+    def test_evaluation_summary_is_strict_json_after_divergence(self):
+        for loss in (float("nan"), float("inf"), float("-inf"), None):
+            result = direct._evaluation({"eval_examples": 7, "eval_loss": loss, "eval_token_accuracy": 0.0})
+            self.assertEqual(result, {"eval_examples": 7, "eval_token_accuracy": 0.0})
+            json.dumps(result, allow_nan=False)
+
     def test_trainer_exits_when_cli_releases_its_records_lock(self):
         path = self.tmpdir() / "records.json"
         with path.open("wb") as lease:

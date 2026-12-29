@@ -1730,6 +1730,12 @@ fn print_finished(
             for line in lines {
                 out.line(line);
             }
+        } else if let Some(a) = artifact.filter(|a| a.format != ArtifactFormat::Reference) {
+            out.line(format!(
+                "  Download grad --profile local artifacts download {} --output {}",
+                super::deploy::shell_quote(&a.reference()),
+                super::deploy::shell_quote(&format!("./{}", a.name))
+            ));
         }
         out.line(format!(
             "  Inspect  grad --profile local runs get {}",

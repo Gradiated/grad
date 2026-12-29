@@ -166,6 +166,7 @@ impl Manager {
                 let layers = w.offload.get().copied();
                 let device = match layers {
                     Some((0,_)) => "cpu",
+                    Some((used,total)) if used < total => "metal+cpu",
                     Some(_) => "metal",
                     None => w.placement.as_deref().unwrap_or_else(||w.spec.execution.device()),
                 };

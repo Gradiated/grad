@@ -6,6 +6,7 @@ import contextlib
 from dataclasses import asdict
 import json
 import logging
+import math
 import os
 import signal
 from pathlib import Path
@@ -87,6 +88,15 @@ def _step_summary(metric: dict, total: int | None) -> str:
     if "tokens" in metric:
         fields.append(f"tokens {metric['tokens']:,}")
     return "  ".join(fields)
+
+
+def _evaluation(report: dict) -> dict:
+    # Rust needs strict JSON even if a diverged run still exported its bundle.
+    return {
+        key: value
+        for key in ("eval_examples", "eval_loss", "eval_token_accuracy", "selected_step")
+        if isinstance(value := report.get(key), (int, float)) and math.isfinite(value)
+    }
 
 
 def train(args: dict, device: Device, stdout) -> dict:
@@ -221,11 +231,7 @@ def _train(args: dict, device: Device, stdout, locks: contextlib.ExitStack) -> d
     if not queued:
         result["steps_completed"] = info.manifest.get("steps_completed")
         if config["recipe_kind"] == "sft":
-            result["evaluation"] = {
-                k: output.eval_report[k]
-                for k in ("eval_examples", "eval_loss", "eval_token_accuracy", "selected_step")
-                if output.eval_report.get(k) is not None
-            }
+            result["evaluation"] = _evaluation(output.eval_report)
     if not queued and samples:
         result["local_plan"] = resolved["local_plan"]
         result["actual_micro_batch_tokens"] = config.get("micro_batch_tokens")

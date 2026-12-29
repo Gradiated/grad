@@ -159,6 +159,7 @@ pub async fn artifacts(ctx: &Ctx, action: ArtifactsCmd) -> CliResult {
                 && crate::local::selected(&ctx.global).unwrap_or(false)
             {
                 crate::native::library::list().ok().and_then(|models| {
+                    let reference = reference.trim().to_ascii_lowercase();
                     models
                         .into_iter()
                         .filter(|a| a.sha256 == res.sha256 && a.size_bytes > 0)

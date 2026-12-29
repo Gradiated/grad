@@ -185,7 +185,7 @@ pub(super) async fn run(ctx: &Ctx, mut request: Value) -> CliResult {
     if config["recipe_kind"] == "sft" {
         let name = config["name"].as_str().unwrap_or("model");
         ctx.out.line(format!(
-            "\n✓ Trained {name} in {:.1}s",
+            "\n✓ Trained {name} · {:.1}s including setup and export",
             started.elapsed().as_secs_f64()
         ));
         if let Some(summary) = evaluation(&data["evaluation"]) {
@@ -300,7 +300,7 @@ fn show_plan(ctx: &Ctx, data: &Value, config: &Value) {
         let budget = local["available_gib"]
             .as_f64()
             .or_else(|| device["memory_gib"].as_f64())
-            .map(|v| format!(" of {v:.1} GiB available"))
+            .map(|v| format!(" of {v:.1} GiB scheduling budget"))
             .unwrap_or_default();
         rows.insert(
             1,

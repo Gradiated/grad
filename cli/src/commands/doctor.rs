@@ -288,6 +288,13 @@ async fn run_cmd(bin: &str, args: &[&str]) -> Option<(bool, String)> {
 }
 
 fn check_local() -> Check {
+    if let Err(e) = std::net::TcpListener::bind(("127.0.0.1", 0)) {
+        return Check::fail(
+            "local",
+            format!("Cannot listen on loopback: {e}"),
+            "Allow local network listeners for the workspace and grad serve.",
+        );
+    }
     match crate::local::running() {
         Ok(Some(server)) => Check::pass(
             "local",
@@ -299,10 +306,7 @@ fn check_local() -> Check {
             ),
         ),
         Ok(None) => match crate::local::check_database() {
-            Ok(()) => match std::net::TcpListener::bind(("127.0.0.1", 0)) {
-                Ok(_) => Check::pass("local", "SQLite workspace starts on demand · loopback available"),
-                Err(e) => Check::fail("local", format!("Cannot listen on loopback: {e}"), "Allow local network listeners for the workspace and grad serve."),
-            },
+            Ok(()) => Check::pass("local", "SQLite workspace starts on demand · loopback available"),
             Err(e) if e.code == "workspace_busy" => Check::warn(
                 "local", e.message, "Wait for the other workspace operation to finish.",
             ),
