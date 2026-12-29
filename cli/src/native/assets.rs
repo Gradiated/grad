@@ -271,9 +271,6 @@ pub(super) async fn keep_runtime(
     id: &str,
     cpu_fits: bool,
 ) -> CliResult<bool> {
-    if !offline && execution != Execution::CompactCpu {
-        return Ok(true);
-    }
     let Some(active) = RELEASES.engines.get(key) else {
         return Ok(false);
     };

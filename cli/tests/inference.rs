@@ -1109,6 +1109,46 @@ fn oversized_gguf_replacement_preserves_the_idle_worker() {
 
 #[cfg(unix)]
 #[test]
+fn warm_worker_blocks_calibration_and_preserves_gguf_validation() {
+    let home = TempDir::new().unwrap();
+    let _stop = StopWorkers(&home);
+    let worker = fake_worker(&home);
+    let model = home.path().join("revision.gguf");
+    std::fs::write(&model, "warm").unwrap();
+    let infer = || {
+        let mut cmd = grad(&home);
+        cmd.env("GRAD_LLAMA_SERVER", &worker).args([
+            "infer",
+            model.to_str().unwrap(),
+            "test",
+            "--local",
+            "--offline",
+        ]);
+        cmd
+    };
+    assert_eq!(result(&mut infer(), &[])["data"]["text"], "warm");
+    let calibration = result(&mut grad(&home), &["optimize", "qwen/qwen3.5-4b"]);
+    assert!(
+        calibration["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Stop local workers"),
+        "{calibration}"
+    );
+    std::fs::remove_file(model.as_path()).unwrap();
+    let output = infer().args(["--quantization", "q4"]).output().unwrap();
+    assert!(!output.status.success());
+    // Setup progress and the final error are separate JSON lines.
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    let invalid: Value = serde_json::from_str(stderr.lines().last().unwrap()).unwrap();
+    assert_eq!(
+        invalid["error"]["message"], "A GGUF file already specifies its quantization",
+        "{invalid}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn replacing_a_gguf_refreshes_idle_workers_but_preserves_served_models() {
     use std::fs;
     let home = TempDir::new().unwrap();

@@ -100,6 +100,17 @@ fn cpu_fallback_fits(bytes: u64, capacity: u64) -> bool {
     capacity != 0 && memory::fits(bytes, capacity)
 }
 
+fn has_cuda_worker(rows: &Value, id: &str) -> bool {
+    rows.as_array().is_some_and(|workers| {
+        workers.iter().any(|w| {
+            w["version"].as_str().or_else(|| w["model"].as_str()) == Some(id)
+                && w["device"]
+                    .as_str()
+                    .is_some_and(|device| device.starts_with("CUDA"))
+        })
+    })
+}
+
 impl Settings {
     // Conversion can outlast another request's entire load. The manager
     // still validates the file revision and device mask before attaching.
@@ -127,14 +138,18 @@ impl Settings {
         cpu_fits: bool,
         visible: Option<&str>,
     ) -> CliResult<Option<&str>> {
-        // Managers from before SM 10.3 support only sent a runtime for
-        // compact CPU workers. Their only CUDA build was the portable one.
-        let Some(key) = self
-            .managed_runtime
-            .as_deref()
-            .or_else(|| (self.execution == Execution::LlamaCpp).then_some("cuda-x64"))
-        else {
-            return Ok(None);
+        let key = match self.managed_runtime.as_deref() {
+            Some(key) => key,
+            // Older managers only supported portable CUDA. A missing key
+            // alone could also mean a CPU or custom worker.
+            None if self.execution == Execution::LlamaCpp && visible == Some("cuda-sm103-x64") => {
+                let rows = control(Control::List).await?;
+                if !has_cuda_worker(&rows, id) {
+                    return Ok(None);
+                }
+                "cuda-x64"
+            }
+            None => return Ok(None),
         };
         // Waiting for an installer only helps if this request can use its build.
         if self.execution == Execution::LlamaCpp && !assets::gpu::compatible(key, visible) {
@@ -198,6 +213,14 @@ impl Snapshot {
         Ok(same)
     }
 
+    // An online pull installs the preferred runtime for future loads,
+    // independently of the executable used by a running worker.
+    fn runtime_worker(&self, id: &str, usage: Usage, opts: &DownloadArgs) -> Option<&Settings> {
+        self.loaded
+            .get(id)
+            .filter(|_| usage != Usage::Pull || opts.offline)
+    }
+
     fn execution(
         &self,
         id: &str,
@@ -205,16 +228,19 @@ impl Snapshot {
         usage: Usage,
         catalog: bool,
     ) -> CliResult<Execution> {
-        let preferred = self.loaded.get(id).map(|w| w.execution).or_else(|| {
-            (catalog
-                && usage == Usage::Text
-                && HARDWARE.host == engine::Host::AppleSilicon
-                && HARDWARE.mlx_installed
-                && prefer_mlx_cache(opts.quantization, |engine, quant| {
-                    engine.variant(id, quant).is_ok_and(|(_, cached)| cached)
-                }))
-            .then_some(Execution::Mlx)
-        });
+        let preferred = self
+            .runtime_worker(id, usage, opts)
+            .map(|w| w.execution)
+            .or_else(|| {
+                (catalog
+                    && usage == Usage::Text
+                    && HARDWARE.host == engine::Host::AppleSilicon
+                    && HARDWARE.mlx_installed
+                    && prefer_mlx_cache(opts.quantization, |engine, quant| {
+                        engine.variant(id, quant).is_ok_and(|(_, cached)| cached)
+                    }))
+                .then_some(Execution::Mlx)
+            });
         HARDWARE.select(
             opts,
             usage,
@@ -342,7 +368,7 @@ pub async fn prepare(
         None => state.execution(id, opts, usage, false)?,
     };
     let result = async {
-        let current = state.loaded.get(id)
+        let current = state.runtime_worker(id, usage, opts)
             .filter(|s| s.execution == execution && s.compatible(plan.as_ref(), usage, opts));
         let choose_binary = async |cpu_fits: bool| -> CliResult<(PathBuf, bool)> {
             if execution == Execution::Mlx {
@@ -361,6 +387,7 @@ pub async fn prepare(
             && current.is_some_and(|worker| !worker.in_use);
         let capacity = state.capacity(id);
         let mut prepared = None;
+        let mut gguf = None;
         let (binary, managed) = match model {
             ModelRef::Catalog(_) => {
                 // A reusable GPU worker can make plan.fits true on a small host.
@@ -368,10 +395,15 @@ pub async fn prepare(
                 choose_binary(!check_cpu || cpu_fallback_fits(bytes, capacity)).await?
             }
             ModelRef::Gguf(path) => {
-                let fits = !check_cpu || cpu_fallback_fits(
-                    memory::estimate(id, std::fs::metadata(path)?.len(), context), capacity,
-                );
-                choose_binary(fits).await?
+                if matches!(opts.quantization, Some(Quantization::Q4 | Quantization::Q8)) {
+                    return Err(CliError::usage(
+                        "A GGUF file already specifies its quantization",
+                    ));
+                }
+                let path = Path::new(path).canonicalize()?;
+                let required = memory::estimate(id, path.metadata()?.len(), context);
+                gguf = Some((path, required));
+                choose_binary(!check_cpu || cpu_fallback_fits(required, capacity)).await?
             }
             ModelRef::Bundle(_) | ModelRef::Trained { .. } => {
                 // The quantizer and serving runtime need not be the same.
@@ -436,14 +468,8 @@ pub async fn prepare(
                     plan.context,
                 )
             }
-            ModelRef::Gguf(path) => {
-                if matches!(opts.quantization, Some(Quantization::Q4 | Quantization::Q8)) {
-                    return Err(CliError::usage(
-                        "A GGUF file already specifies its quantization",
-                    ));
-                }
-                let path = Path::new(path).canonicalize()?;
-                let required = memory::estimate(id, path.metadata()?.len(), context);
+            ModelRef::Gguf(_) => {
+                let (path, required) = gguf.expect("validated GGUF");
                 // The manager validates the file revision before reusing a worker.
                 // Its host reservation may be smaller than the model on disk.
                 if !state
@@ -504,6 +530,20 @@ pub async fn prepare(
         assets::event(mode, "failed", id, "setup", 0, 0)
     }
     result
+}
+
+#[test]
+fn legacy_cuda_placement_must_match_the_requested_model() {
+    let rows = json!([
+        {"model":"cpu","device":"auto"},
+        {"model":"gpu","device":"CUDA0,CUDA1"},
+        {"model":"alias","version":"alias@1","device":"CUDA0"},
+    ]);
+    assert!(has_cuda_worker(&rows, "gpu"));
+    assert!(has_cuda_worker(&rows, "alias@1"));
+    assert!(!has_cuda_worker(&rows, "alias@2"));
+    assert!(!has_cuda_worker(&rows, "cpu"));
+    assert!(!has_cuda_worker(&rows, "absent"));
 }
 
 #[test]
@@ -573,12 +613,12 @@ async fn growing_agent_context_respects_cached_and_explicit_precision() {
                 download::Mode::Plain,
                 "test",
                 true,
-                Some("cuda-x64"),
+                Some("cuda-sm103-x64"),
             )
             .await
             .unwrap()
     }
-    assert_eq!(selected(&active, false).await, Some("cuda-x64"));
+    assert_eq!(selected(&active, false).await, None);
     assert!(active.compatible(None, Usage::Text, &DownloadArgs::default()));
     assert!(!active.compatible(None, Usage::Agent, &DownloadArgs::default()));
     let mut snapshot = Snapshot {
@@ -586,6 +626,8 @@ async fn growing_agent_context_respects_cached_and_explicit_precision() {
         loaded: BTreeMap::from([(id.into(), active)]),
     };
     let mut opts = DownloadArgs::default();
+    assert!(snapshot.runtime_worker(id, Usage::Pull, &opts).is_none());
+    assert!(snapshot.runtime_worker(id, Usage::Text, &opts).is_some());
     let plan = snapshot.recommend(id, Usage::Agent, &opts).unwrap();
     assert_eq!((plan.quant, plan.fits), ("q4", Some(true)));
     assert!(!snapshot.loaded[id].compatible(Some(&plan), Usage::Agent, &opts));
@@ -601,7 +643,9 @@ async fn growing_agent_context_respects_cached_and_explicit_precision() {
     std::fs::create_dir(runtime.parent().unwrap()).unwrap();
     std::fs::write(&runtime, []).unwrap();
     assert_eq!(selected(&worker, true).await, Some("cuda-x64"));
+    assert_eq!(selected(&worker, false).await, Some("cuda-x64"));
     std::fs::remove_file(&runtime).unwrap();
+    assert_eq!(selected(&worker, false).await, None);
     // The installer can publish the executable and remove both archives
     // while an offline load is choosing its build.
     async fn assert_waits_for_gpu(
@@ -768,8 +812,9 @@ async fn growing_agent_context_respects_cached_and_explicit_precision() {
         assert_eq!(selected(&worker, true).await, None);
         worker.execution = Execution::LlamaCpp;
         assert_eq!(selected(&worker, true).await, None);
-        assert_eq!(selected(&worker, false).await, Some("cuda-x64"));
+        assert_eq!(selected(&worker, false).await, None);
         worker.in_use = true;
+        assert_eq!(selected(&worker, false).await, Some("cuda-x64"));
         assert_eq!(selected(&worker, true).await, Some("cuda-x64"));
     }
 
@@ -785,6 +830,7 @@ async fn growing_agent_context_respects_cached_and_explicit_precision() {
     };
     cache("q8");
     opts.offline = true;
+    assert!(snapshot.runtime_worker(id, Usage::Pull, &opts).is_some());
     let offline = snapshot.recommend(id, Usage::Agent, &opts).unwrap();
     assert_eq!((offline.quant, offline.fits), ("q8", Some(false)));
     cache("q4");
