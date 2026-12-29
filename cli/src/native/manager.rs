@@ -83,6 +83,7 @@ impl Pending {
                 context: spec.context,
                 quant: spec.quant.clone(),
                 estimated_bytes: revision.reservation(spec),
+                cpu_bytes: Some(spec.estimated_bytes(revision.bytes)),
                 in_use: true,
             },
         })
@@ -724,6 +725,7 @@ async fn plans_only_inherit_pending_settings_for_the_lifetime_of_a_load() {
             context: 16384,
             quant: "file".into(),
             estimated_bytes: 4096,
+            cpu_bytes: None,
             in_use: true,
         },
         serving: false,

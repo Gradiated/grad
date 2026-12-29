@@ -36,6 +36,9 @@ pub(super) struct Settings {
     pub context: u32,
     pub quant: String,
     pub estimated_bytes: u64,
+    // A GPU worker may reserve much less RAM than loading its weights on CPU.
+    #[serde(default)]
+    pub cpu_bytes: Option<u64>,
     #[serde(default)]
     pub in_use: bool,
 }
@@ -93,11 +96,33 @@ fn prefer_mlx_cache(quant: Option<Quantization>, cached: impl Fn(Execution, &str
 }
 
 impl Settings {
+    fn cpu_fallback_fits(
+        &self,
+        model: &ModelRef,
+        plan: Option<&Recommendation>,
+        capacity: u64,
+    ) -> bool {
+        if self.execution != Execution::LlamaCpp {
+            return true;
+        }
+        // A compatible GPU worker makes plan.fits true even on a small host.
+        // Check the CPU estimate instead, using current weights for mutable files.
+        let required = match model {
+            ModelRef::Catalog(_) => plan.map(|p| p.bytes),
+            ModelRef::Gguf(path) => std::fs::metadata(path)
+                .ok()
+                .map(|file| memory::estimate(path, file.len(), self.context)),
+            ModelRef::Bundle(_) | ModelRef::Trained { .. } => self.cpu_bytes,
+        };
+        capacity != 0 && required.is_some_and(|bytes| memory::fits(bytes, capacity))
+    }
+
     async fn active_runtime(
         &self,
         offline: bool,
         mode: download::Mode,
         id: &str,
+        cpu_fits: bool,
     ) -> CliResult<Option<&str>> {
         // Managers from before SM 10.3 support only sent a runtime for
         // compact CPU workers. Their only CUDA build was the portable one.
@@ -108,8 +133,8 @@ impl Settings {
         else {
             return Ok(None);
         };
-        let keep =
-            self.in_use || assets::keep_runtime(self.execution, offline, key, mode, id).await?;
+        let keep = self.in_use
+            || assets::keep_runtime(self.execution, offline, key, mode, id, cpu_fits).await?;
         Ok(keep.then_some(key))
     }
 
@@ -314,7 +339,9 @@ pub async fn prepare(
             .filter(|s| s.execution == execution && s.compatible(plan.as_ref(), usage, opts));
         let active = match current {
             Some(worker) if std::env::var_os("GRAD_LLAMA_SERVER").is_none() => {
-                worker.active_runtime(opts.offline, mode, id).await?
+                let cpu_fits = !opts.offline || usage == Usage::Pull
+                    || worker.cpu_fallback_fits(model, plan.as_ref(), state.capacity(id));
+                worker.active_runtime(opts.offline, mode, id, cpu_fits).await?
             }
             _ => None,
         };
@@ -489,11 +516,12 @@ async fn growing_agent_context_respects_cached_and_explicit_precision() {
         context: TEXT_CONTEXT,
         quant: "q8".into(),
         estimated_bytes: memory::estimate(id, q8, TEXT_CONTEXT),
+        cpu_bytes: Some(memory::estimate(id, q8, TEXT_CONTEXT)),
         in_use: false,
     };
     async fn selected(worker: &Settings, offline: bool) -> Option<&str> {
         worker
-            .active_runtime(offline, download::Mode::Plain, "test")
+            .active_runtime(offline, download::Mode::Plain, "test", true)
             .await
             .unwrap()
     }
@@ -521,24 +549,32 @@ async fn growing_agent_context_respects_cached_and_explicit_precision() {
     std::fs::write(&runtime, []).unwrap();
     assert_eq!(selected(&worker, true).await, Some("cuda-x64"));
     std::fs::remove_file(&runtime).unwrap();
-    // An online installer can publish the executable and remove both archives
+    // The installer can publish the executable and remove both archives
     // while an offline load is choosing its build.
-    let cuda_archive = runtime.parent().unwrap().with_extension("tgz");
-    if assets::supported() {
-        let installer = assets::acquire(&cuda_archive, download::Mode::Plain, id)
-            .await
-            .unwrap();
-        let selection = selected(&worker, true);
+    async fn assert_waits_for_gpu(
+        worker: &Settings,
+        cpu_fits: bool,
+        runtime: &Path,
+        installer: std::fs::File,
+    ) {
+        let selection = worker.active_runtime(true, download::Mode::Plain, "test", cpu_fits);
         tokio::pin!(selection);
         tokio::select! {
             biased;
             _ = &mut selection => panic!("offline selection bypassed the installer"),
             _ = std::future::ready(()) => {}
         }
-        std::fs::write(&runtime, []).unwrap();
+        std::fs::write(runtime, []).unwrap();
         drop(installer);
-        assert_eq!(selection.await, Some("cuda-x64"));
-        std::fs::remove_file(&runtime).unwrap();
+        assert_eq!(selection.await.unwrap(), Some("cuda-x64"));
+        std::fs::remove_file(runtime).unwrap();
+    }
+    let cuda_archive = runtime.parent().unwrap().with_extension("tgz");
+    if assets::supported() {
+        let installer = assets::acquire(&cuda_archive, download::Mode::Plain, id)
+            .await
+            .unwrap();
+        assert_waits_for_gpu(&worker, true, &runtime, installer).await;
     }
     // A cached CPU archive is still usable when the GPU build is gone.
     // Model the installer's verification stamps with sparse release files.
@@ -571,7 +607,22 @@ async fn growing_agent_context_respects_cached_and_explicit_precision() {
                 .await
                 .expect("offline selection waited despite a restorable CPU runtime");
         assert_eq!(fallback, None);
-        drop(installer);
+
+        // A GPU-resident model can be reusable and still exceed the CPU budget.
+        let model = ModelRef::Catalog(id.into());
+        let mut constrained = Snapshot {
+            available: 1 << 30,
+            loaded: snapshot.loaded.clone(),
+        };
+        constrained.loaded.get_mut(id).unwrap().estimated_bytes = memory::minimum_host(id);
+        let same = constrained
+            .recommend_for(id, Usage::Text, &opts, Execution::LlamaCpp)
+            .unwrap();
+        assert_eq!(same.fits, Some(true));
+        let fits = worker.cpu_fallback_fits(&model, Some(&same), constrained.capacity(id));
+        assert!(!fits);
+        assert!(worker.cpu_fallback_fits(&model, Some(&same), same.bytes * 2));
+        assert_waits_for_gpu(&worker, fits, &runtime, installer).await;
         assert_eq!(selected(&worker, true).await, None);
         archive(&release["engines"]["cuda-x64"]);
         assert_eq!(selected(&worker, true).await, None);
@@ -620,6 +671,27 @@ async fn growing_agent_context_respects_cached_and_explicit_precision() {
 }
 
 #[test]
+fn offline_cpu_budget_uses_current_files_and_full_converted_weights() {
+    // Older managers report only the worker's current host reservation.
+    let mut worker: Settings = serde_json::from_value(json!({
+        "context": TEXT_CONTEXT, "quant": "file", "estimated_bytes": 1 << 20
+    }))
+    .unwrap();
+    let bundle = ModelRef::Bundle("fixture.grad.tar.gz".into());
+    let capacity = 2 << 30;
+    assert!(!worker.cpu_fallback_fits(&bundle, None, capacity));
+    worker.cpu_bytes = Some(1 << 30);
+    assert!(worker.cpu_fallback_fits(&bundle, None, capacity));
+    assert!(!worker.cpu_fallback_fits(&bundle, None, 0));
+
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let gguf = ModelRef::Gguf(file.path().to_str().unwrap().into());
+    assert!(worker.cpu_fallback_fits(&gguf, None, capacity));
+    file.as_file().set_len(capacity).unwrap();
+    assert!(!worker.cpu_fallback_fits(&gguf, None, capacity));
+}
+
+#[test]
 fn pinned_catalog_worker_uses_resolved_offline_execution() {
     let id = "qwen/qwen3.5-0.8b";
     let active = Settings {
@@ -628,6 +700,7 @@ fn pinned_catalog_worker_uses_resolved_offline_execution() {
         context: TEXT_CONTEXT,
         quant: "q4".into(),
         estimated_bytes: 0,
+        cpu_bytes: None,
         in_use: true,
     };
     let snapshot = Snapshot {

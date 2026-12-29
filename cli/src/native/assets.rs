@@ -272,6 +272,7 @@ pub(super) async fn keep_runtime(
     key: &str,
     mode: Mode,
     id: &str,
+    cpu_fits: bool,
 ) -> CliResult<bool> {
     if !offline && execution != Execution::CompactCpu {
         return Ok(true);
@@ -286,9 +287,11 @@ pub(super) async fn keep_runtime(
     if !offline {
         return Ok(false);
     }
-    // Prefer installed replacements over restoring an evicted build.
+    // Only switch to CPU when the host can take the full model. Another
+    // compatible GPU build can still offload the weights.
     let fallback = engine(execution, true, None)?;
-    if installed(fallback) {
+    let fallback_path = engine_path(fallback)?;
+    if fallback_path.is_file() && (cpu_fits || gpu::preferred(&fallback_path)) {
         return Ok(false);
     }
     // An installer removes archives as it publishes the executable. Only
@@ -296,7 +299,7 @@ pub(super) async fn keep_runtime(
     let archive = active.archive()?;
     let _guard = match cache::lock(&archive) {
         Err(error) if error.code == "model_busy" => {
-            if fallback.sha256 != active.sha256 && fallback.archived().await {
+            if cpu_fits && fallback.sha256 != active.sha256 && fallback.archived().await {
                 return Ok(false);
             }
             acquire(&archive, mode, id).await?
