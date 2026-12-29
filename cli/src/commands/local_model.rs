@@ -29,14 +29,23 @@ pub(crate) fn for_version(reference: &str) -> Option<Vec<String>> {
 
 fn commands(name: &str, version: &str, selected: bool) -> Vec<String> {
     let target = shell_quote(if selected { name } else { version });
+    // Bare names and SHA pins resolve on device. Date IDs can also exist in Cloud.
+    let grad = if version
+        .split_once('@')
+        .is_some_and(|(_, v)| v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        "grad"
+    } else {
+        "grad --profile local"
+    };
     let mut lines = vec![];
     if !selected {
         lines.push(format!(
             "Using the exact version to preserve the current selection for {name}."
         ));
     }
-    lines.push(format!("  Chat     grad chat {target} --local"));
-    lines.push(format!("  Serve    grad serve {target} --detach"));
+    lines.push(format!("  Chat     {grad} chat {target} --local"));
+    lines.push(format!("  Serve    {grad} serve {target} --detach"));
     lines
 }
 
@@ -55,12 +64,12 @@ mod tests {
     use super::*;
     #[test]
     fn short_name_only_when_it_selects_this_version() {
-        let short = commands("blue", "blue@123", true).join("\n");
+        let short = commands("blue", &format!("blue@{}", "a".repeat(64)), true).join("\n");
         assert!(short.contains("grad chat blue --local"));
         assert!(short.contains("grad serve blue --detach"));
-        let pinned = commands("blue", "blue@123", false).join("\n");
-        assert!(pinned.contains("grad chat blue@123 --local"));
-        assert!(pinned.contains("grad serve blue@123 --detach"));
+        let pinned = commands("blue", "blue@2026-12-29-2", false).join("\n");
+        assert!(pinned.contains("grad --profile local chat blue@2026-12-29-2 --local"));
+        assert!(pinned.contains("grad --profile local serve blue@2026-12-29-2 --detach"));
         assert!(
             demo(Path::new("run one/model.grad.tar.gz"))[1].contains("'run one/model.grad.tar.gz'")
         );

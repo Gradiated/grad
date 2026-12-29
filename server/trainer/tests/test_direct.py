@@ -419,6 +419,20 @@ class PlacementTests(TempDirCase):
         self.assertEqual(device.memory_gib, 15.9)
         self.assertEqual(device.memory_gib, gpu.gpu()["memory_gb"])
 
+    def test_prepare_torch_preserves_rocm_selector_and_probes_cuda_target(self):
+        request = {"action": "prepare_training", "engine": "torch"}
+        torch = Mock()
+        output = io.StringIO()
+        with (
+            patch("sys.stdin", io.StringIO(json.dumps(request))),
+            patch.dict(os.environ, {"GRAD_TRAINER_DEVICE": "rocm:1"}),
+            patch.dict(sys.modules, {"torch": torch, "peft": Mock(), "transformers": Mock()}),
+            patch.object(placement, "select", return_value=Hardware("rocm", "cuda:1", "fixture", 24 * 2**30)),
+        ):
+            direct._run(output)
+        torch.ones.assert_called_once_with(1, device="cuda:1")
+        self.assertEqual(json.loads(output.getvalue())["id"], "rocm:1")
+
     def test_managed_metal_preview_uses_the_same_budget_without_torch(self):
         request = {"action": "train", "plan": True, "resolved": {"warnings": []}}
         with (

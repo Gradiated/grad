@@ -334,7 +334,7 @@ def _run(stdout):
                     import peft  # noqa: F401
                     import transformers  # noqa: F401
 
-                    torch.ones(1, device=device.id).item()
+                    torch.ones(1, device=device.id.replace("rocm:", "cuda:", 1)).item()
                 print(json.dumps({**asdict(device), "engine": args["engine"]}), file=stdout)
                 return
             if args["action"] == "device":

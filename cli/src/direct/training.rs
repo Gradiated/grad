@@ -179,24 +179,22 @@ pub(super) async fn run(ctx: &Ctx, mut request: Value) -> CliResult {
     }
     let config = &request["resolved"]["resolved_config"];
     publish(config, &mut data);
-    if ctx.out.json || config["recipe_kind"] != "sft" {
+    if ctx.out.json {
         return print_result(ctx, &data);
     }
-    let name = config["name"].as_str().unwrap_or("model");
-    ctx.out.line(format!(
-        "\n✓ Trained {name} in {:.1}s",
-        started.elapsed().as_secs_f64()
-    ));
-    if let Some(summary) = evaluation(&data["evaluation"]) {
-        ctx.out.line(summary);
+    if config["recipe_kind"] == "sft" {
+        let name = config["name"].as_str().unwrap_or("model");
+        ctx.out.line(format!(
+            "\n✓ Trained {name} in {:.1}s",
+            started.elapsed().as_secs_f64()
+        ));
+        if let Some(summary) = evaluation(&data["evaluation"]) {
+            ctx.out.line(summary);
+        }
     }
-    if let Some(value) = data["artifact"].as_str() {
-        ctx.out.line(format!("Bundle  {value}"));
-    }
-    if let Some(value) = data["export"].as_str() {
-        ctx.out.line(format!("Export  {value}"));
-    }
+    print_result(ctx, &data)?;
     let lines = if let Some(version) = data["version"].as_str() {
+        ctx.out.line(format!("Saved {version}"));
         crate::commands::local_model::for_version(version)
     } else if config["model"]
         .as_str()

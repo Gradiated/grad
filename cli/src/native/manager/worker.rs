@@ -22,13 +22,14 @@ async fn observe_offload(
             .find_map(offload_counts)
         {
             let _ = result.set(counts);
-            let _ = tokio::io::copy(&mut pipe, &mut tokio::io::sink()).await;
-            return;
+            break;
         }
         let end = data.len();
         tail = end.min(96);
         buffer.copy_within(end - tail..end, 0);
     }
+    // Drain verbose diagnostics even if the initial read failed.
+    let _ = tokio::io::copy(&mut pipe, &mut tokio::io::sink()).await;
 }
 
 fn offload_counts(line: &str) -> Option<(u32, u32)> {
@@ -599,12 +600,16 @@ impl Worker {
             && spec.execution == Execution::LlamaCpp
             && !retry;
         if observe && placement.is_none() {
-            slots = memory::metal_slots(
-                spec.base.as_ref().unwrap_or(&spec.model),
-                revision.bytes,
-                spec.context,
-                available,
-            );
+            let id = spec.base.as_ref().unwrap_or(&spec.model);
+            let live = memory::metal_headroom().await;
+            slots = memory::metal_slots(id, revision.bytes, spec.context, available.min(live));
+            if slots > 1 {
+                projection = Some(memory::HostProjection {
+                    bytes: memory::parallel_estimate(id, revision.bytes, spec.context, slots),
+                    mapped: revision.bytes,
+                    shared: 0,
+                });
+            }
         }
         if observe {
             // Level 4 includes the loader's offload summary in our macOS build.
