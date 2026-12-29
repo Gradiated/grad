@@ -721,14 +721,26 @@ impl Transport {
     /// `result_url` spills served as `application/octet-stream` (or without a
     /// `Content-Type` header) always decode as JSON.
     pub async fn json<T: DeserializeOwned>(&self, req: Req) -> Result<T> {
+        self.json_with_metadata(req, |_| ())
+            .await
+            .map(|(body, ())| body)
+    }
+
+    /// Return metadata from the same attempt as the successfully read body.
+    pub(crate) async fn json_with_metadata<T: DeserializeOwned, M>(
+        &self,
+        req: Req,
+        metadata: impl Fn(&HeaderMap) -> M,
+    ) -> Result<(T, M)> {
         let method = req.method.clone();
         let mut attempt = 0u32;
-        let (status, url, bytes) = loop {
+        let (status, url, bytes, meta) = loop {
             let resp = self.send(&req).await?;
             let url = Self::display_url(resp.url());
             let status = resp.status();
+            let meta = metadata(resp.headers());
             match resp.bytes().await {
-                Ok(b) => break (status, url, b),
+                Ok(b) => break (status, url, b, meta),
                 Err(e) => {
                     let err = if e.is_timeout() {
                         Error::Timeout {
@@ -765,7 +777,7 @@ impl Transport {
         } else {
             stripped
         };
-        serde_json::from_slice(slice).map_err(|e| Error::Decode {
+        let body = serde_json::from_slice(slice).map_err(|e| Error::Decode {
             method: method.to_string(),
             url,
             message: format!(
@@ -773,7 +785,8 @@ impl Transport {
                 e,
                 String::from_utf8_lossy(&bytes[..bytes.len().min(120)])
             ),
-        })
+        })?;
+        Ok((body, meta))
     }
 }
 

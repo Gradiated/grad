@@ -55,7 +55,13 @@ pub(super) struct EvalHistory(BTreeMap<String, SavedEval>);
 #[derive(Default)]
 struct SavedEval {
     latest: Value,
-    rules: BTreeMap<String, Value>,
+    rules: BTreeMap<String, SavedRule>,
+}
+
+#[derive(Default)]
+struct SavedRule {
+    current: Value,
+    replacement: Option<Value>,
 }
 
 impl EvalHistory {
@@ -71,7 +77,7 @@ impl EvalHistory {
             .and_then(Value::as_array_mut)
         {
             for item in items {
-                if let Some(saved) = item["name"].as_str().and_then(|name| self.0.get(name)) {
+                if let Some(saved) = item["name"].as_str().and_then(|name| self.0.get_mut(name)) {
                     saved.recover(item, terminal);
                 }
             }
@@ -88,7 +94,10 @@ impl EvalHistory {
             if !compatible(item, &saved.latest) {
                 saved.rules.clear();
             }
-            remember_named(&item["rubric"], &mut saved.rules, Value::clone_from);
+            remember_named(&item["rubric"], &mut saved.rules, |saved, rule| {
+                saved.current.clone_from(rule);
+                saved.replacement = None;
+            });
             // An incomplete rubric never rolls back a confirmed limit or version.
             saved.latest.clone_from(item);
         });
@@ -105,7 +114,7 @@ fn remember_named<T: Default>(
     let Some(items) = list.as_array() else {
         return;
     };
-    if items.iter().all(|item| has_text(&item["name"])) {
+    if !items.is_empty() && items.iter().all(|item| has_text(&item["name"])) {
         saved.retain(|name, _| items.iter().any(|item| item["name"] == name.as_str()));
     }
     for item in items {
@@ -116,24 +125,65 @@ fn remember_named<T: Default>(
 }
 
 impl SavedEval {
-    fn recover(&self, item: &mut Value, terminal: bool) {
+    fn recover(&mut self, item: &mut Value, terminal: bool) {
         if !compatible(item, &self.latest) {
             return;
         }
         merge_object_fields(item, &self.latest, terminal);
         if let Some(rules) = item.get_mut("rubric").and_then(Value::as_array_mut) {
+            // A reappearing evaluation had no slot to inherit from in merge_list.
+            if !terminal && rules.iter().all(Value::is_null) {
+                if let Some(prior) = self.latest["rubric"].as_array() {
+                    rules.clone_from(prior);
+                }
+            }
             for rule in rules {
-                if let Some(old) = rule["name"].as_str().and_then(|name| self.rules.get(name)) {
-                    if compatible(rule, old) {
-                        merge_object_fields(rule, old, terminal);
-                    } else if !terminal && !complete_rule(rule) && complete_rule(old) {
-                        // A partial change of kind cannot replace a known rule.
-                        // Leave this slot unresolved until a later named update.
-                        *rule = Value::Null;
-                    }
+                if let Some(saved) = rule["name"]
+                    .as_str()
+                    .and_then(|name| self.rules.get_mut(name))
+                {
+                    saved.recover(rule, terminal);
                 }
             }
         }
+    }
+}
+
+impl SavedRule {
+    fn recover(&mut self, rule: &mut Value, terminal: bool) {
+        if let Some(replacement) = &self.replacement {
+            if continues_replacement(rule, replacement, terminal) {
+                merge_object_fields(rule, replacement, terminal);
+            }
+        }
+        if compatible(rule, &self.current) {
+            merge_object_fields(rule, &self.current, terminal);
+        } else if !terminal && !complete_rule(rule) && complete_rule(&self.current) {
+            // Preserve the new kind's fields without counting this unresolved
+            // slot or overwriting the last complete rule of the same name.
+            self.replacement = Some(rule.take());
+        }
+    }
+}
+
+// A progress update with only shared fields cannot decide the kind. Keep
+// the change pending until a specific field or a final response settles it.
+fn continues_replacement(rule: &Value, replacement: &Value, terminal: bool) -> bool {
+    if has_text(&rule["kind"]) {
+        return rule["kind"] == replacement["kind"];
+    }
+    if rule.as_object().is_some_and(|fields| {
+        fields
+            .keys()
+            .all(|key| matches!(key.as_str(), "name" | "weight"))
+    }) {
+        return !terminal;
+    }
+    match replacement["kind"].as_str() {
+        Some("regex") => !rule["pattern"].is_null() || !rule["flags"].is_null(),
+        Some("judge") => !rule["model"].is_null() || !rule["prompt"].is_null(),
+        Some("validator") => !rule["validator"].is_null(),
+        _ => false,
     }
 }
 

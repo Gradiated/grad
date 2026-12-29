@@ -1584,6 +1584,7 @@ async fn create_with_raw_config_preserves_field_presence_in_one_request() {
         .await
         .unwrap();
     assert_eq!(srv.count("POST", "/v1/runs"), 1);
+    assert!(!response.replayed);
     assert_eq!(response.run.id, "run_1");
     assert_eq!(response.run.resolved_config.seed, Some(0));
     assert_eq!(
@@ -1591,6 +1592,26 @@ async fn create_with_raw_config_preserves_field_presence_in_one_request() {
         json!({"seed":0, "warmup":0, "future_field":true})
     );
     assert_eq!(response.reported_cost_usd, None);
+}
+
+#[tokio::test]
+async fn raw_config_uses_the_replay_header_from_the_create_response() {
+    let srv = MockServer::start(|_| {
+        Reply::json(202, json!({"id":"run_1","status":"running"}))
+            .with_header("Idempotent-Replayed", "true")
+    });
+    let response = client(&srv.url)
+        .runs()
+        .create_with_raw_config(
+            &PlanRunRequest::new("d", "sft", RecipeSpec::new(RecipeKind::Sft)),
+            &CreateOptions {
+                idempotency_key: Some("retry".into()),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(response.replayed);
+    assert_eq!(srv.count("POST", "/v1/runs"), 1);
 }
 
 #[tokio::test]

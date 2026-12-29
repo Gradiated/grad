@@ -177,7 +177,7 @@ impl Trial {
         req: &PlanRunRequest,
         axes: &BTreeSet<String>,
     ) -> CliResult {
-        let initial = self.run_id.is_none();
+        let fresh = self.run_id.is_none() && !response.replayed;
         let terminal = response.run.status.is_terminal();
         let mut raw = response.raw_config.take();
         let resolved = std::mem::take(&mut response.run.resolved_config);
@@ -197,9 +197,9 @@ impl Trial {
         if fields.get("seed").is_some_and(Value::is_null) {
             fields.remove("seed");
         }
-        // Creation (including an idempotent replay) and the terminal poll
-        // can confirm nullable settings. Progress nulls are placeholders.
-        let confirmed = (initial || terminal).then(|| json!(resolved));
+        // A replay returns the run's current state, which may be partial.
+        // Only a fresh submission or a terminal run confirms null settings.
+        let confirmed = (fresh || terminal).then(|| json!(resolved));
         if !settings::merge(&mut raw, &self.saved, confirmed.as_ref()) {
             return Ok(());
         }
@@ -262,7 +262,7 @@ impl Trial {
         }
         match run.artifact_id {
             Some(id) if !id.trim().is_empty() => self.artifact_id = Some(id),
-            None if response.status_reported && response.artifact_id_reported => {
+            _ if response.status_reported && response.artifact_id_reported => {
                 self.artifact_id = None;
             }
             _ => {}

@@ -1087,6 +1087,123 @@ fn progress_placeholders_do_not_pin_limits_or_discard_saved_lists_and_rules() {
     }
 }
 
+#[test]
+fn a_progress_rubric_of_placeholders_preserves_a_hidden_evaluation() {
+    let hidden = json!([{"name":"b"},null,null]);
+    let empty = json!([{"name":"a","rubric":[]},{"name":"b"}]);
+    let nulls = json!([{"name":"a","rubric":[null,null]},{"name":"b"}]);
+    let named = json!([{"name":"a","rubric":[{"name":"quality"}]},{"name":"b"}]);
+    let result = poll_evaluations([
+        vec![Value::Null],
+        vec![hidden.clone(), empty.clone(), named.clone()],
+        vec![hidden.clone(), nulls.clone(), named],
+        vec![hidden.clone(), empty.clone(), Value::Null],
+        vec![hidden.clone(), nulls, Value::Null],
+        vec![hidden, empty],
+    ]);
+    assert_eq!(
+        result["data"]["metrics"][0]["run_ids"],
+        json!(["run_1", "run_2", "run_3", "run_4", "run_5"])
+    );
+    assert_eq!(result["warnings"].as_array().unwrap().len(), 1);
+    assert!(result["warnings"].to_string().contains("study-006"));
+}
+
+#[test]
+fn a_nonterminal_replay_cannot_confirm_a_null_evaluation_limit() {
+    let server = MockServer::start(|r| {
+        if r.path() == CREATE {
+            let seed = r.json()["recipe"]["seed"].as_u64().unwrap();
+            let mut run = json!({
+                "id":format!("run_{seed}"),"status":"running",
+                "resolved_config":{"seed":seed,"lr":0.001,"split":{"seed":7},
+                    "checkpoint_evals":[pinned_eval("a","d",(seed == 5).then_some(50))]}
+            });
+            if seed == 4 {
+                run["status"] = json!("completed");
+                run["eval_report"] = json!({"metric_name":"eval_loss","eval_loss":seed});
+            }
+            let reply = Reply::json(202, run);
+            return if seed == 1 {
+                reply
+            } else {
+                reply.with_header("Idempotent-Replayed", "true")
+            };
+        }
+        let Some(id) = r.path().strip_prefix("/v1/runs/run_") else {
+            return reply(r);
+        };
+        let mut run = json!({"id":format!("run_{id}"),"status":"completed",
+            "eval_report":{"metric_name":"eval_loss","eval_loss":id.parse::<u64>().unwrap()}});
+        if id == "3" {
+            run["resolved_config"] = json!({"checkpoint_evals":[{"name":"a","limit":null}]});
+        }
+        Reply::json(200, run)
+    });
+    let result = train(&server, "sweep: {seed: [1,2,3,4,5]}", &["--wait"], 0);
+    let metrics = &result["data"]["metrics"];
+    assert_eq!(metrics[0]["run_ids"], json!(["run_1", "run_3", "run_4"]));
+    assert_eq!(metrics[1]["run_ids"], json!(["run_5"]));
+    assert_eq!(result["warnings"].as_array().unwrap().len(), 1);
+    assert!(result["warnings"].to_string().contains("study-002"));
+    assert_eq!(result["data"]["runs"][1]["metric_value"], 2.0);
+}
+
+#[test]
+fn partial_rule_replacements_keep_their_own_fields_until_confirmed() {
+    let update = |rule: Value| json!([{"name":"a","rubric":[rule]},{"name":"b"}]);
+    let partial = update(json!({"name":"quality","kind":"regex","flags":"i"}));
+    let sensitive = update(json!({"name":"quality","kind":"regex","pattern":"yes"}));
+    let insensitive = update(json!({"name":"quality","kind":"regex","pattern":"yes","flags":"i"}));
+    let result = poll_evaluations([
+        vec![sensitive.clone()],
+        vec![insensitive],
+        vec![partial.clone(), sensitive.clone()],
+        vec![
+            partial.clone(),
+            json!([{"name":"b"},null,null]),
+            sensitive.clone(),
+        ],
+        vec![
+            partial.clone(),
+            update(json!({"name":"quality","pattern":"yes"})),
+        ],
+        vec![partial.clone(), Value::Null],
+        vec![Value::Null],
+        vec![partial.clone(), update(json!({"name":"quality"}))],
+        vec![
+            partial.clone(),
+            update(json!({"name":"quality","kind":"regex","pattern":"yes","flags":"m"})),
+        ],
+        vec![
+            partial.clone(),
+            update(json!({"name":"quality"})),
+            sensitive.clone(),
+        ],
+        vec![
+            partial,
+            update(json!({"name":"quality","weight":2})),
+            sensitive,
+        ],
+        vec![update(
+            json!({"name":"quality","kind":"regex","pattern":"yes","flags":"i","weight":2}),
+        )],
+    ]);
+    let metrics = &result["data"]["metrics"];
+    assert_eq!(metrics[0]["run_ids"], json!(["run_1"]));
+    assert_eq!(
+        metrics[1]["run_ids"],
+        json!(["run_2", "run_3", "run_4", "run_5", "run_10"])
+    );
+    assert_eq!(metrics[2]["run_ids"], json!(["run_7", "run_8"]));
+    assert_eq!(metrics[3]["run_ids"], json!(["run_9"]));
+    assert_eq!(metrics[4]["run_ids"], json!(["run_11", "run_12"]));
+    assert_eq!(metrics.as_array().unwrap().len(), 5);
+    assert_eq!(result["warnings"].as_array().unwrap().len(), 1);
+    assert!(result["warnings"].to_string().contains("study-006"));
+    assert_eq!(result["data"]["runs"][5]["metric_value"], 6.0);
+}
+
 fn poll_evaluations<const N: usize>(updates: [Vec<Value>; N]) -> Value {
     let polls = updates.each_ref().map(|_| AtomicUsize::new(0));
     let server = MockServer::start(move |r| {
@@ -1382,13 +1499,18 @@ fn explicit_artifact_nulls_remove_stale_references_but_omissions_keep_them() {
         ),
         "/v1/runs/run_2" => Reply::json(200, json!({"id":"run_2","status":"cancelled"})),
         "/v1/runs/run_3" => Reply::json(200, json!({"id":"run_3","status":"completed"})),
+        "/v1/runs/run_4" => Reply::json(
+            200,
+            json!({"id":"run_4","status":"completed","artifact_id":"  "}),
+        ),
         _ => reply(r),
     });
-    let result = train(&server, SEEDS, &["--wait"], 7);
+    let result = train(&server, "sweep: {seed: [1,2,3,4]}", &["--wait"], 7);
     let runs = &result["error"]["details"]["runs"];
     assert!(runs[0]["artifact_id"].is_null());
     assert!(runs[1]["artifact_id"].is_null());
     assert_eq!(runs[2]["artifact_id"], "study@3");
+    assert!(runs[3]["artifact_id"].is_null());
 }
 
 #[test]

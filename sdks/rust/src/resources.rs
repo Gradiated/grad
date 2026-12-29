@@ -1697,6 +1697,8 @@ fn finish_run(run: Run) -> Result<Run> {
 #[non_exhaustive]
 pub struct RunWithRawConfig {
     pub run: Run,
+    /// True when the server marked the submission as an idempotent replay.
+    pub replayed: bool,
     /// False only when a poll had to carry forward the last known status.
     pub status_reported: bool,
     /// True if the response supplied `artifact_id`, including an explicit null.
@@ -1787,6 +1789,7 @@ impl<'de> serde::Deserialize<'de> for RunPoll {
         };
         Ok(Self(RunWithRawConfig {
             run,
+            replayed: false,
             status_reported,
             artifact_id_reported,
             error_reported,
@@ -1887,7 +1890,7 @@ impl Runs<'_> {
     /// returned run's `warnings` holds the plan's warnings, such as another
     /// queued or running run with the same name (names aren't unique).
     pub async fn create(&self, req: &PlanRunRequest, opts: &CreateOptions) -> Result<Run> {
-        self.create_as(req, opts).await
+        get(self.c, Self::create_request(req, opts)?).await
     }
 
     /// Create a run and retain the saved configuration exactly as returned.
@@ -1898,21 +1901,23 @@ impl Runs<'_> {
         req: &PlanRunRequest,
         opts: &CreateOptions,
     ) -> Result<RunWithRawConfig> {
-        self.create_as(req, opts).await
+        let (mut response, replayed): (RunWithRawConfig, _) = self
+            .c
+            .t()
+            .json_with_metadata(Self::create_request(req, opts)?, |headers| {
+                headers
+                    .get("idempotent-replayed")
+                    .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"true"))
+            })
+            .await?;
+        response.replayed = replayed;
+        Ok(response)
     }
 
-    async fn create_as<T: DeserializeOwned>(
-        &self,
-        req: &PlanRunRequest,
-        opts: &CreateOptions,
-    ) -> Result<T> {
-        get(
-            self.c,
-            Req::post("/v1/runs")
-                .key(opts.idempotency_key.as_deref())
-                .json(body(req)?),
-        )
-        .await
+    fn create_request(req: &PlanRunRequest, opts: &CreateOptions) -> Result<Req> {
+        Ok(Req::post("/v1/runs")
+            .key(opts.idempotency_key.as_deref())
+            .json(body(req)?))
     }
 
     pub async fn create_on_worker(
