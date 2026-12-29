@@ -99,14 +99,11 @@ fn select_engine(
     if matches!(execution, Execution::LlamaCpp | Execution::CompactCpu) {
         if let Some(key) = runtime {
             // Reuse a live worker started offline on the portable CUDA build.
-            if execution == Execution::LlamaCpp
-                && key == "cuda-sm103-x64"
-                && active == Some("cuda-x64")
-            {
-                return Ok(&RELEASES.engines["cuda-x64"]);
+            if let Some(active) = active.filter(|build| gpu::compatible(build, runtime)) {
+                return Ok(&RELEASES.engines[active]);
             }
             let gpu = &RELEASES.engines[key];
-            if !cached_only || active == Some(key) || cached(gpu)? {
+            if !cached_only || cached(gpu)? {
                 return Ok(gpu);
             }
             // Offline upgrades keep using the previously installed CUDA runtime.

@@ -338,7 +338,6 @@ impl Worker {
             } else {
                 self.spec.estimated_bytes(self.revision.bytes)
             },
-            cpu_bytes: Some(self.spec.estimated_bytes(self.revision.bytes)),
             in_use: self.pinned(),
         }
     }

@@ -36,9 +36,6 @@ pub(super) struct Settings {
     pub context: u32,
     pub quant: String,
     pub estimated_bytes: u64,
-    // A GPU worker may reserve much less RAM than loading its weights on CPU.
-    #[serde(default)]
-    pub cpu_bytes: Option<u64>,
     #[serde(default)]
     pub in_use: bool,
 }
@@ -95,34 +92,19 @@ fn prefer_mlx_cache(quant: Option<Quantization>, cached: impl Fn(Execution, &str
     !available(Execution::LlamaCpp) && available(Execution::Mlx)
 }
 
-impl Settings {
-    fn cpu_fallback_fits(
-        &self,
-        model: &ModelRef,
-        plan: Option<&Recommendation>,
-        capacity: u64,
-    ) -> bool {
-        if self.execution != Execution::LlamaCpp {
-            return true;
-        }
-        // A compatible GPU worker makes plan.fits true even on a small host.
-        // Check the CPU estimate instead, using current weights for mutable files.
-        let required = match model {
-            ModelRef::Catalog(_) => plan.map(|p| p.bytes),
-            ModelRef::Gguf(path) => std::fs::metadata(path)
-                .ok()
-                .map(|file| memory::estimate(path, file.len(), self.context)),
-            ModelRef::Bundle(_) | ModelRef::Trained { .. } => self.cpu_bytes,
-        };
-        capacity != 0 && required.is_some_and(|bytes| memory::fits(bytes, capacity))
-    }
+// Do not give up a usable GPU installer on an unknown host-memory reading.
+fn cpu_fallback_fits(bytes: u64, capacity: u64) -> bool {
+    capacity != 0 && memory::fits(bytes, capacity)
+}
 
+impl Settings {
     async fn active_runtime(
         &self,
         offline: bool,
         mode: download::Mode,
         id: &str,
         cpu_fits: bool,
+        visible: Option<&str>,
     ) -> CliResult<Option<&str>> {
         // Managers from before SM 10.3 support only sent a runtime for
         // compact CPU workers. Their only CUDA build was the portable one.
@@ -133,6 +115,10 @@ impl Settings {
         else {
             return Ok(None);
         };
+        // Waiting for an installer only helps if this request can use its build.
+        if self.execution == Execution::LlamaCpp && !assets::gpu::compatible(key, visible) {
+            return Ok(None);
+        }
         let keep = self.in_use
             || assets::keep_runtime(self.execution, offline, key, mode, id, cpu_fits).await?;
         Ok(keep.then_some(key))
@@ -337,17 +323,45 @@ pub async fn prepare(
     let result = async {
         let current = state.loaded.get(id)
             .filter(|s| s.execution == execution && s.compatible(plan.as_ref(), usage, opts));
-        let active = match current {
-            Some(worker) if std::env::var_os("GRAD_LLAMA_SERVER").is_none() => {
-                let cpu_fits = !opts.offline || usage == Usage::Pull
-                    || worker.cpu_fallback_fits(model, plan.as_ref(), state.capacity(id));
-                worker.active_runtime(opts.offline, mode, id, cpu_fits).await?
+        let choose_binary = async |cpu_fits: bool| -> CliResult<(PathBuf, bool)> {
+            if execution == Execution::Mlx {
+                return Ok((engine::mlx_binary()?, true));
             }
-            _ => None,
+            let active = match current {
+                Some(worker) if std::env::var_os("GRAD_LLAMA_SERVER").is_none() => {
+                    worker.active_runtime(opts.offline, mode, id, cpu_fits, assets::gpu::runtime()).await?
+                }
+                _ => None,
+            };
+            assets::binary(execution, opts.offline, active)
         };
-        let (binary, managed) = match execution {
-            Execution::Mlx => (engine::mlx_binary()?, true),
-            _ => assets::binary(execution, opts.offline, active)?,
+        let (context, precision) = state.settings(id, usage, opts);
+        let check_cpu = opts.offline && usage != Usage::Pull && execution == Execution::LlamaCpp
+            && current.is_some_and(|worker| !worker.in_use);
+        let capacity = state.capacity(id);
+        let mut prepared = None;
+        let (binary, managed) = match model {
+            ModelRef::Catalog(_) => {
+                // A reusable GPU worker can make plan.fits true on a small host.
+                let bytes = plan.as_ref().expect("catalog plan").bytes;
+                choose_binary(!check_cpu || cpu_fallback_fits(bytes, capacity)).await?
+            }
+            ModelRef::Gguf(path) => {
+                let fits = !check_cpu || cpu_fallback_fits(
+                    memory::estimate(id, std::fs::metadata(path)?.len(), context), capacity,
+                );
+                choose_binary(fits).await?
+            }
+            ModelRef::Bundle(_) | ModelRef::Trained { .. } => {
+                // Conversion can use any compatible quantizer. Only reconsider
+                // a CPU choice if the prepared weights actually require offload.
+                let runtime = choose_binary(true).await?;
+                let ready = bundle::convert(ctx, model, opts, precision, &runtime.0).await?;
+                let needs_gpu = check_cpu && runtime.1 && !assets::gpu::preferred(&runtime.0)
+                    && !cpu_fallback_fits(ready.estimated_bytes(id, context)?, capacity);
+                prepared = Some(ready);
+                if needs_gpu { choose_binary(false).await? } else { runtime }
+            }
         };
         let gpu_build = managed && assets::gpu::is_gpu_binary(&binary);
         let cpu_fallback = gpu_build && !assets::gpu::preferred(&binary);
@@ -359,7 +373,7 @@ pub async fn prepare(
         let offload = gpu_build && execution == Execution::LlamaCpp;
         let check_host = |bytes| {
             let required = if offload { memory::minimum_host(id) } else { bytes };
-            memory::check(required, state.capacity(id))
+            memory::check(required, capacity)
         };
         let mut adapter = None;
         let mut base = None;
@@ -393,7 +407,6 @@ pub async fn prepare(
                     ));
                 }
                 let path = Path::new(path).canonicalize()?;
-                let (context, _) = state.settings(id, usage, opts);
                 let required = memory::estimate(id, path.metadata()?.len(), context);
                 // The manager validates the file revision before reusing a worker.
                 // Its host reservation may be smaller than the model on disk.
@@ -407,8 +420,7 @@ pub async fn prepare(
                 (path, "file", context)
             }
             ModelRef::Bundle(_) | ModelRef::Trained { .. } => {
-                let (context, precision) = state.settings(id, usage, opts);
-                let ready = bundle::convert(ctx, model, opts, precision, &binary).await?;
+                let ready = prepared.expect("prepared bundle");
                 base = ready.base;
                 adapter = ready.adapter;
                 (ready.path, ready.quant, context)
@@ -516,12 +528,17 @@ async fn growing_agent_context_respects_cached_and_explicit_precision() {
         context: TEXT_CONTEXT,
         quant: "q8".into(),
         estimated_bytes: memory::estimate(id, q8, TEXT_CONTEXT),
-        cpu_bytes: Some(memory::estimate(id, q8, TEXT_CONTEXT)),
         in_use: false,
     };
     async fn selected(worker: &Settings, offline: bool) -> Option<&str> {
         worker
-            .active_runtime(offline, download::Mode::Plain, "test", true)
+            .active_runtime(
+                offline,
+                download::Mode::Plain,
+                "test",
+                true,
+                Some("cuda-x64"),
+            )
             .await
             .unwrap()
     }
@@ -557,7 +574,13 @@ async fn growing_agent_context_respects_cached_and_explicit_precision() {
         runtime: &Path,
         installer: std::fs::File,
     ) {
-        let selection = worker.active_runtime(true, download::Mode::Plain, "test", cpu_fits);
+        let selection = worker.active_runtime(
+            true,
+            download::Mode::Plain,
+            "test",
+            cpu_fits,
+            Some("cuda-sm103-x64"),
+        );
         tokio::pin!(selection);
         tokio::select! {
             biased;
@@ -574,6 +597,14 @@ async fn growing_agent_context_respects_cached_and_explicit_precision() {
         let installer = assets::acquire(&cuda_archive, download::Mode::Plain, id)
             .await
             .unwrap();
+        let hidden = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            worker.active_runtime(true, download::Mode::Plain, id, false, None),
+        )
+        .await
+        .expect("masked GPU should not wait for an installer")
+        .unwrap();
+        assert_eq!(hidden, None);
         assert_waits_for_gpu(&worker, true, &runtime, installer).await;
     }
     // A cached CPU archive is still usable when the GPU build is gone.
@@ -609,7 +640,6 @@ async fn growing_agent_context_respects_cached_and_explicit_precision() {
         assert_eq!(fallback, None);
 
         // A GPU-resident model can be reusable and still exceed the CPU budget.
-        let model = ModelRef::Catalog(id.into());
         let mut constrained = Snapshot {
             available: 1 << 30,
             loaded: snapshot.loaded.clone(),
@@ -619,9 +649,10 @@ async fn growing_agent_context_respects_cached_and_explicit_precision() {
             .recommend_for(id, Usage::Text, &opts, Execution::LlamaCpp)
             .unwrap();
         assert_eq!(same.fits, Some(true));
-        let fits = worker.cpu_fallback_fits(&model, Some(&same), constrained.capacity(id));
+        let fits = cpu_fallback_fits(same.bytes, constrained.capacity(id));
         assert!(!fits);
-        assert!(worker.cpu_fallback_fits(&model, Some(&same), same.bytes * 2));
+        assert!(cpu_fallback_fits(same.bytes, same.bytes * 2));
+        assert!(!cpu_fallback_fits(same.bytes, 0));
         assert_waits_for_gpu(&worker, fits, &runtime, installer).await;
         assert_eq!(selected(&worker, true).await, None);
         archive(&release["engines"]["cuda-x64"]);
@@ -671,24 +702,30 @@ async fn growing_agent_context_respects_cached_and_explicit_precision() {
 }
 
 #[test]
-fn offline_cpu_budget_uses_current_files_and_full_converted_weights() {
-    // Older managers report only the worker's current host reservation.
-    let mut worker: Settings = serde_json::from_value(json!({
-        "context": TEXT_CONTEXT, "quant": "file", "estimated_bytes": 1 << 20
-    }))
-    .unwrap();
-    let bundle = ModelRef::Bundle("fixture.grad.tar.gz".into());
+fn offline_cpu_budget_tracks_replaced_weights_and_adapters() {
+    let weights = tempfile::NamedTempFile::new().unwrap();
+    let adapter = tempfile::NamedTempFile::new().unwrap();
+    let ready = bundle::Prepared {
+        path: weights.path().into(),
+        base: Some("qwen/qwen3.5-0.8b".into()),
+        quant: "q4",
+        adapter: Some(adapter.path().into()),
+    };
     let capacity = 2 << 30;
-    assert!(!worker.cpu_fallback_fits(&bundle, None, capacity));
-    worker.cpu_bytes = Some(1 << 30);
-    assert!(worker.cpu_fallback_fits(&bundle, None, capacity));
-    assert!(!worker.cpu_fallback_fits(&bundle, None, 0));
-
-    let file = tempfile::NamedTempFile::new().unwrap();
-    let gguf = ModelRef::Gguf(file.path().to_str().unwrap().into());
-    assert!(worker.cpu_fallback_fits(&gguf, None, capacity));
-    file.as_file().set_len(capacity).unwrap();
-    assert!(!worker.cpu_fallback_fits(&gguf, None, capacity));
+    let fits = || {
+        cpu_fallback_fits(
+            ready
+                .estimated_bytes("fixture.grad.tar.gz", TEXT_CONTEXT)
+                .unwrap(),
+            capacity,
+        )
+    };
+    weights.as_file().set_len(capacity).unwrap();
+    assert!(!fits());
+    weights.as_file().set_len(1 << 20).unwrap();
+    assert!(fits());
+    adapter.as_file().set_len(capacity).unwrap();
+    assert!(!fits());
 }
 
 #[test]
@@ -700,7 +737,6 @@ fn pinned_catalog_worker_uses_resolved_offline_execution() {
         context: TEXT_CONTEXT,
         quant: "q4".into(),
         estimated_bytes: 0,
-        cpu_bytes: None,
         in_use: true,
     };
     let snapshot = Snapshot {

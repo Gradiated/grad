@@ -160,9 +160,11 @@ pub(in crate::native) fn is_gpu_binary(binary: &Path) -> bool {
 }
 
 pub(in crate::native) fn preferred(binary: &Path) -> bool {
-    let key = engine_key(binary);
-    let preferred = runtime();
-    key == preferred || (preferred == Some("cuda-sm103-x64") && key == Some("cuda-x64"))
+    engine_key(binary).is_some_and(|key| compatible(key, runtime()))
+}
+
+pub(in crate::native) fn compatible(key: &str, visible: Option<&str>) -> bool {
+    visible == Some(key) || (visible == Some("cuda-sm103-x64") && key == "cuda-x64")
 }
 
 // Loader paths matter at launch. Only device selection matters for reuse.

@@ -14,6 +14,20 @@ pub(super) struct Prepared {
     pub base: Option<String>,
 }
 
+impl Prepared {
+    pub(super) fn estimated_bytes(&self, id: &str, context: u32) -> CliResult<u64> {
+        let mut bytes = self.path.metadata()?.len();
+        if let Some(adapter) = &self.adapter {
+            bytes = bytes.saturating_add(adapter.metadata()?.len());
+        }
+        Ok(memory::estimate(
+            self.base.as_deref().unwrap_or(id),
+            bytes,
+            context,
+        ))
+    }
+}
+
 pub(super) async fn convert(
     ctx: &Ctx,
     model: &ModelRef,
