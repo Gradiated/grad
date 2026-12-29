@@ -34,6 +34,7 @@ pub(super) async fn convert(
     opts: &DownloadArgs,
     preference: Quantization,
     binary: &Path,
+    alternate_gpu: Option<&str>,
 ) -> CliResult<Prepared> {
     let id = model.id();
     let (path, expected) = match model {
@@ -62,7 +63,7 @@ pub(super) async fn convert(
             return Err(CliError::usage("Preparation may download the converter, runtime and full base weights. Run grad models pull without a cap first, or use --offline with cached weights and cached or installed conversion tools."));
         }
         let converter = assets::converter(mode, id, opts).await?;
-        assets::install(binary, mode, id, opts).await?;
+        let binary = assets::install(binary, mode, id, opts, alternate_gpu).await?;
         if mode == download::Mode::Json {
             eprintln!(
                 "{}",

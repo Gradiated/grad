@@ -353,14 +353,16 @@ pub async fn prepare(
                 choose_binary(fits).await?
             }
             ModelRef::Bundle(_) | ModelRef::Trained { .. } => {
-                // Conversion can use any compatible quantizer. Only reconsider
-                // a CPU choice if the prepared weights actually require offload.
+                // The quantizer and serving runtime need not be the same.
+                // A GPU installer may finish while conversion is running.
                 let runtime = choose_binary(true).await?;
-                let ready = bundle::convert(ctx, model, opts, precision, &runtime.0).await?;
-                let needs_gpu = check_cpu && runtime.1 && !assets::gpu::preferred(&runtime.0)
-                    && !cpu_fallback_fits(ready.estimated_bytes(id, context)?, capacity);
+                let provisional = opts.offline && execution == Execution::LlamaCpp
+                    && runtime.1 && !assets::gpu::preferred(&runtime.0);
+                let gpu = if provisional { assets::gpu::runtime() } else { None };
+                let ready = bundle::convert(ctx, model, opts, precision, &runtime.0, gpu).await?;
+                let fits = !check_cpu || cpu_fallback_fits(ready.estimated_bytes(id, context)?, capacity);
                 prepared = Some(ready);
-                if needs_gpu { choose_binary(false).await? } else { runtime }
+                if gpu.is_some() { choose_binary(fits).await? } else { runtime }
             }
         };
         let gpu_build = managed && assets::gpu::is_gpu_binary(&binary);
@@ -441,7 +443,7 @@ pub async fn prepare(
             }
         }
         if execution != Execution::Mlx {
-            assets::install(&binary, mode, id, opts).await.map_err(|error| {
+            assets::install(&binary, mode, id, opts, None).await.map_err(|error| {
                 if error.code == "offline_cache_miss" && current.is_some_and(|s| s.in_use) {
                     error.hint("This model is in use. Restore its runtime cache or close its sessions and servers before switching builds.")
                 } else {
@@ -627,7 +629,7 @@ async fn growing_agent_context_respects_cached_and_explicit_precision() {
             path
         };
         let (cpu, _) = assets::binary(Execution::Cpu, true, None).unwrap();
-        archive(&release["engines"][assets::engine_key(&cpu).unwrap()]);
+        let cpu_archive = archive(&release["engines"][assets::engine_key(&cpu).unwrap()]);
         // With a verified CPU archive, offline selection must finish while
         // the CUDA installer still holds the lock.
         let installer = assets::acquire(&cuda_archive, download::Mode::Plain, id)
@@ -638,6 +640,43 @@ async fn growing_agent_context_respects_cached_and_explicit_precision() {
                 .await
                 .expect("offline selection waited despite a restorable CPU runtime");
         assert_eq!(fallback, None);
+
+        // A second installer can claim the CPU archive before conversion.
+        // Publishing the GPU tool should unblock conversion and serving even
+        // while the CPU lock remains held.
+        {
+            let _cpu_lock = assets::acquire(&cpu_archive, download::Mode::Plain, id)
+                .await
+                .unwrap();
+            let offline = DownloadArgs {
+                offline: true,
+                ..Default::default()
+            };
+            let install = assets::install(
+                &cpu,
+                download::Mode::Plain,
+                id,
+                &offline,
+                Some("cuda-sm103-x64"),
+            );
+            tokio::pin!(install);
+            tokio::select! {
+                biased;
+                _ = &mut install => panic!("neither quantizer was ready"),
+                _ = std::future::ready(()) => {}
+            }
+            let quantizer = runtime.with_file_name("llama-quantize");
+            std::fs::write(&quantizer, []).unwrap();
+            std::fs::write(&runtime, []).unwrap();
+            let binary = tokio::time::timeout(std::time::Duration::from_secs(2), install)
+                .await
+                .expect("waited for the CPU archive after GPU publication")
+                .unwrap();
+            assert_eq!(binary, runtime);
+            assert_eq!(selected(&worker, true).await, Some("cuda-x64"));
+            std::fs::remove_file(quantizer).unwrap();
+            std::fs::remove_file(&runtime).unwrap();
+        }
 
         // A GPU-resident model can be reusable and still exceed the CPU budget.
         let mut constrained = Snapshot {

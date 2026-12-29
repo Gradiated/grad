@@ -333,18 +333,47 @@ pub(super) fn engine_key(bin: &Path) -> Option<&'static str> {
         .find(|(_, a)| dir.ends_with(&a.sha256))
         .map(|(key, _)| key.as_str())
 }
-pub(super) async fn install(bin: &Path, mode: Mode, id: &str, opts: &DownloadArgs) -> CliResult {
+// Conversion can use a compatible build published while waiting for the
+// installer. Serving always requires the exact binary selected by the planner.
+pub(super) async fn install(
+    bin: &Path,
+    mode: Mode,
+    id: &str,
+    opts: &DownloadArgs,
+    alternate_gpu: Option<&str>,
+) -> CliResult<PathBuf> {
     if bin.is_file() {
-        return Ok(());
+        return Ok(bin.to_owned());
     }
     let dest = bin.parent().ok_or_else(|| err("Invalid runtime path"))?;
     let key = engine_key(bin)
         .ok_or_else(|| err("Missing custom llama-server. Check GRAD_LLAMA_SERVER."))?;
     let a = &RELEASES.engines[key];
     let archive = a.archive()?;
-    let _guard = acquire(&archive, mode, id).await?;
+    enum Runtime {
+        Ready(PathBuf),
+        Install(fs::File),
+    }
+    let guard = cache::wait_for(mode, id, || {
+        if let Some(visible) = alternate_gpu {
+            let candidate = select_engine(Execution::LlamaCpp, true, None, Some(visible))?;
+            let path = engine_path(candidate)?;
+            if engine_key(&path).is_some_and(|key| gpu::compatible(key, alternate_gpu))
+                && path.is_file()
+                && path.with_file_name("llama-quantize").is_file()
+            {
+                return Ok(Runtime::Ready(path));
+            }
+        }
+        cache::lock(&archive).map(Runtime::Install)
+    })
+    .await?;
+    let _guard = match guard {
+        Runtime::Install(lock) => lock,
+        Runtime::Ready(ready) => return Ok(ready),
+    };
     if bin.is_file() {
-        return Ok(());
+        return Ok(bin.to_owned());
     }
     fetch(a, &archive, mode, id, "runtime", opts).await?;
     let dir = tempfile::tempdir_in(root()?)?;
@@ -363,7 +392,7 @@ pub(super) async fn install(bin: &Path, mode: Mode, id: &str, opts: &DownloadArg
     }
     fs::rename(vendor, dest)?;
     let _ = fs::remove_file(archive);
-    Ok(())
+    Ok(bin.to_owned())
 }
 
 // Capture settings per worker so a long-lived manager never inherits the

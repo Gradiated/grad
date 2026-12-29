@@ -18,6 +18,14 @@ pub(super) fn lock(path: &Path) -> CliResult<fs::File> {
     Ok(f)
 }
 pub(in crate::native) async fn acquire(path: &Path, mode: Mode, id: &str) -> CliResult<fs::File> {
+    wait_for(mode, id, || lock(path)).await
+}
+
+pub(super) async fn wait_for<T>(
+    mode: Mode,
+    id: &str,
+    attempt: impl Fn() -> CliResult<T>,
+) -> CliResult<T> {
     let started = Instant::now();
     let mut waiting = false;
     let timeout = std::env::var("GRAD_MODEL_LOCK_TIMEOUT_SECONDS")
@@ -34,7 +42,7 @@ pub(in crate::native) async fn acquire(path: &Path, mode: Mode, id: &str) -> Cli
         })
         .transpose()?;
     loop {
-        match lock(path) {
+        match attempt() {
             Err(e) if e.code == "model_busy" && timeout.is_none_or(|t| started.elapsed() < t) => {
                 if !waiting {
                     event(mode, "waiting", id, "lock", 0, 0);
