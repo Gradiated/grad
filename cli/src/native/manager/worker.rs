@@ -3,12 +3,187 @@ use super::*;
 use std::{collections::BTreeSet, io::Write};
 use tokio::process::Child;
 
+// Drain the managed worker's diagnostics without retaining paths or prompts.
+// A bad model or unsupported flag should not trigger another expensive load.
+async fn device_allocation_failed(mut stderr: impl tokio::io::AsyncRead + Unpin) -> bool {
+    use tokio::io::AsyncReadExt;
+    let mut buffer = [0; 8192];
+    let mut tail = 0;
+    while let Ok(n) = stderr.read(&mut buffer[tail..]).await {
+        if n == 0 {
+            break;
+        }
+        let len = n + tail;
+        let text = String::from_utf8_lossy(&buffer[..len]).to_ascii_lowercase();
+        if text.lines().any(|line| {
+            let host_buffer = line.match_indices("_host").any(|(pos, _)| {
+                let token = line[..pos]
+                    .rsplit(char::is_whitespace)
+                    .next()
+                    .unwrap_or_default();
+                let name = token.trim_end_matches(|c: char| c.is_ascii_digit());
+                !name.contains('/')
+                    && (name.ends_with("cuda") || name.ends_with("vulkan") || name.ends_with("vk"))
+            });
+            if host_buffer
+                || [
+                    "cudamallochost",
+                    "cudahostalloc",
+                    "pinned memory",
+                    "cpu buffer",
+                    "outofhostmemory",
+                ]
+                .iter()
+                .any(|host| line.contains(host))
+            {
+                return false;
+            }
+            line.contains("outofdevicememory")
+                || ((line.contains("cuda") || line.contains("vulkan"))
+                    && (line.contains("out of memory")
+                        || line.contains("failed to allocate")
+                        || line.contains("allocation failed")))
+        }) {
+            return true;
+        }
+        tail = len.min(256);
+        buffer.copy_within(len - tail..len, 0);
+    }
+    false
+}
+
+#[tokio::test]
+async fn retry_only_device_allocation_failures() {
+    use tokio::io::AsyncWriteExt;
+    let (mut writer, reader) = tokio::io::duplex(128);
+    writer
+        .write_all(b"cudaMalloc failed: out of memory\n")
+        .await
+        .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), device_allocation_failed(reader))
+            .await
+            .unwrap()
+    );
+    for line in [
+        "cudaMalloc failed: out of memory",
+        "vk::Device::allocateMemory: ErrorOutOfDeviceMemory",
+        "failed to allocate CUDA0 buffer",
+        "failed to allocate CUDA0 buffer for /models/my_host_model.gguf",
+        "failed to allocate Vulkan0 buffer for /models/vk_host.gguf",
+    ] {
+        assert!(device_allocation_failed(line.as_bytes()).await);
+    }
+    for line in [
+        "CUDA0: GPU\nfailed to allocate CPU buffer",
+        "failed to allocate CUDA_Host buffer",
+        "alloc_tensor_range: failed to allocate Vulkan_Host buffer of size 42",
+        "failed to allocate Vulkan0_Host buffer",
+        "failed to allocate Vulkan12_Host buffer",
+        "ggml_backend_vk_host_buffer_type_alloc_buffer: vulkan failed to allocate buffer",
+        "ggml_vk_host_malloc: Vulkan out of memory",
+        "cudaMallocHost failed: out of memory",
+        "ggml_backend_cuda_host_buffer_type_alloc_buffer: failed to allocate pinned memory",
+        "invalid GGUF",
+        "unknown option",
+    ] {
+        assert!(!device_allocation_failed(line.as_bytes()).await);
+    }
+}
+
 #[derive(PartialEq, Eq)]
 struct FileRevision {
     device: u64,
     inode: u64,
     bytes: u64,
     changed: (i64, i64),
+}
+
+// Count the model's remaining mappings, including nonresident pages.
+// Some filesystems report different device numbers in stat and procfs.
+// Without a positive match there is no evidence that weights left RAM.
+#[cfg(target_os = "linux")]
+impl FileRevision {
+    fn mapped_bytes(&self, maps: &str) -> Option<u64> {
+        let device = format!(
+            "{:02x}:{:02x}",
+            libc::major(self.device),
+            libc::minor(self.device)
+        );
+        let inode = self.inode.to_string();
+        let mut total = 0u64;
+        for line in maps.lines() {
+            let mut fields = line.split_ascii_whitespace();
+            let range = fields.next()?;
+            let dev = fields.nth(2)?;
+            let ino = fields.next()?;
+            if dev == device && ino == inode {
+                let (start, end) = range.split_once('-')?;
+                let start = u64::from_str_radix(start, 16).ok()?;
+                let end = u64::from_str_radix(end, 16).ok()?;
+                total = total.checked_add(end.checked_sub(start)?)?;
+            }
+        }
+        (total > 0).then_some(total)
+    }
+
+    fn refine_spill(
+        &self,
+        maps: &str,
+        status: &str,
+        adapter: u64,
+        host: &mut memory::HostProjection,
+    ) {
+        let (Some(mapped), Some(anon)) = (self.mapped_bytes(maps), memory::resident_anon(status))
+        else {
+            return;
+        };
+        let base = host.mapped.saturating_sub(adapter).min(self.bytes);
+        let unmapped = base.saturating_sub(mapped);
+        host.mapped -= unmapped;
+        // The runtime can repack weights into anonymous CPU buffers. Count
+        // live RAM as a floor, since it also includes projected KV and scratch.
+        let live = host.mapped.saturating_add(anon);
+        host.bytes = live.clamp(host.bytes - unmapped, host.bytes);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn adaptive_load_needs_matching_mappings_and_counts_repacked_weights() {
+    let weights = FileRevision {
+        device: libc::makedev(8, 1),
+        inode: 42,
+        bytes: 16 << 30,
+        changed: (0, 0),
+    };
+    let project = |maps, status| {
+        let mut host = memory::HostProjection {
+            bytes: 19 << 30,
+            mapped: 17 << 30,
+            shared: 0,
+        };
+        weights.refine_spill(maps, status, 1 << 30, &mut host);
+        (host.mapped >> 30, host.bytes >> 30)
+    };
+    let maps = "100000000-140000000 r--p 00000000 08:01 42 /weights file
+200000000-240000000 r--p 40000000 08:01 42 /weights file
+300000000-340000000 r--p 00000000 08:02 42 /other
+400000000-440000000 r--p 00000000 08:01 43 /other";
+    let status = "RssAnon: 1048576 kB";
+    for bad in [
+        "",
+        "invalid",
+        "0-x r--p 00000000 08:01 42",
+        "1000-2000 r--p 00000000 08:02 42 /weights file",
+        "1000-2000 r--p 00000000 08:01 43 /other",
+    ] {
+        assert_eq!(project(bad, status), (17, 19));
+    }
+    assert_eq!(project(maps, "RssAnon: unknown"), (17, 19));
+    assert_eq!(project(maps, status), (3, 5));
+    assert_eq!(project(maps, "RssAnon: 8388608 kB"), (3, 11));
+    assert_eq!(project(maps, "RssAnon: 20971520 kB"), (3, 19));
 }
 
 #[derive(PartialEq, Eq)]
@@ -24,6 +199,23 @@ impl Revision {
             self.bytes
         }
     }
+    // If device discovery fails, reserve the same host estimate used for
+    // admission. Mapped weights and future buffers affect cgroups differently.
+    pub(super) fn startup_host(
+        &self,
+        spec: &Spec,
+        placement: Option<&assets::gpu::Placement>,
+    ) -> Option<memory::HostProjection> {
+        if let Some(host) = placement.and_then(|p| p.host.or(p.spill_ceiling)) {
+            return Some(host);
+        }
+        assets::gpu::can_offload(spec).then(|| memory::HostProjection {
+            bytes: spec.estimated_bytes(self.bytes),
+            mapped: self.bytes,
+            shared: 0,
+        })
+    }
+
     pub(super) fn read(spec: &Spec) -> CliResult<Self> {
         use std::os::unix::fs::MetadataExt;
         let mut files = vec![];
@@ -54,6 +246,8 @@ impl Revision {
 }
 pub(in crate::native) struct Worker {
     revision: Revision,
+    projection: Option<memory::HostProjection>,
+    pub(super) placement: Option<String>,
     pub(super) worker_env: BTreeMap<String, String>,
     _weights: Vec<fs::File>,
     _reservation: Option<fs::File>,
@@ -129,12 +323,20 @@ impl Worker {
 
     pub(super) fn settings(&self) -> plan::Settings {
         plan::Settings {
+            compact_runtime: assets::compact_runtime(&self.spec),
             execution: self.spec.execution,
             context: self.spec.context,
             quant: self.spec.quant.clone(),
-            estimated_bytes: self
-                .pid()
-                .map_or(0, |_| self.spec.estimated_bytes(self.revision.bytes)),
+            // The OS already charges live CPU buffers to available RAM. A
+            // replacement reclaims those too, but never GPU-resident weights.
+            estimated_bytes: if self.pid().is_none() {
+                0
+            } else if self.placement.is_some() {
+                self.projection
+                    .map_or_else(|| self.revision.reservation(&self.spec), |host| host.bytes)
+            } else {
+                self.spec.estimated_bytes(self.revision.bytes)
+            },
             in_use: self.pinned(),
         }
     }
@@ -153,15 +355,28 @@ impl Worker {
     pub(super) fn pending_loads(&self) -> usize {
         self.registration.receiver_count()
     }
-    pub(super) fn reserved(&self) -> u64 {
-        if self.pid().is_none() {
-            return 0;
-        }
-        self.revision.reservation(&self.spec)
+    pub(super) fn reserved(&self) -> memory::Reservation {
+        let Some(pid) = self.pid() else {
+            return memory::Reservation::default();
+        };
+        let Some(host) = self.projection else {
+            return memory::Reservation {
+                mapped: self.revision.reservation(&self.spec),
+                outstanding: 0,
+            };
+        };
+        host.reserved_for(pid)
     }
-    pub(super) fn matches(&self, spec: &Spec, revision: &Revision) -> bool {
-        // The same executable can be selected automatically or by explicit path.
-        self.spec.execution == spec.execution
+    pub(super) fn matches(
+        &self,
+        spec: &Spec,
+        revision: &Revision,
+        env: &BTreeMap<String, String>,
+    ) -> bool {
+        // An explicit path to a cached runtime still uses its device mask.
+        (spec.execution != Execution::LlamaCpp
+            || assets::gpu::same_devices(&spec.binary, &self.worker_env, env))
+            && self.spec.execution == spec.execution
             && self.spec.binary == spec.binary
             && self.spec.model == spec.model
             && self.spec.path == spec.path
@@ -213,7 +428,7 @@ impl Worker {
         std::mem::swap(&mut self.registration, &mut old.registration);
         // Queued requests follow the same model through launch-only changes.
         // Never forward one to different weights, context or executable.
-        if self.matches(&old.spec, &old.revision) {
+        if self.matches(&old.spec, &old.revision, &old.worker_env) {
             std::mem::swap(&mut self.generation, &mut old.generation);
         }
     }
@@ -242,6 +457,7 @@ impl Worker {
         spec: Spec,
         revision: Revision,
         worker_env: BTreeMap<String, String>,
+        state: Option<(&Shared, &Pending)>,
         reservation: Option<fs::File>,
     ) -> CliResult<Self> {
         let mut weights = Vec::new();
@@ -256,24 +472,119 @@ impl Worker {
             .tempdir_in(socket()?.parent().unwrap())?;
         let path = directory.path().join("model.sock");
         let (mut cmd, client) = launch::worker(&spec, &path, &worker_env)?;
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
-        // Custom binaries may spawn long-lived helpers. Only Grad's own
-        // workers should inherit the shared reservation across exec.
-        let shared = reservation
-            .as_ref()
-            .filter(|_| spec.managed)
-            .map(fs::File::try_clone)
-            .transpose()?;
-        launch::bind_lifetime(&mut cmd, shared);
-        let mut child = cmd.spawn()?;
-        let deadline = Instant::now() + Duration::from_secs(180);
+        let required = spec.estimated_bytes(revision.bytes);
+        // The GGUF revision already captured the adapter after the base file.
+        let adapter = revision.files.get(1).map_or(0, |file| file.bytes);
+        let headroom = async || match state {
+            Some((manager, _)) => manager.lock().await.available(Default::default()),
+            None => memory::available_memory(Default::default()),
+        };
+        let available = headroom().await;
+        let gpu = assets::gpu::place(&mut cmd, &spec, required, available, adapter, None).await?;
+        let mut slots = gpu.as_ref().map_or(1, |p| p.slots);
+        #[cfg(target_os = "linux")]
+        let spill_ceiling = gpu.as_ref().and_then(|p| p.spill_ceiling);
+        let mut projection = revision.startup_host(&spec, gpu.as_ref());
+        memory::check(projection.map_or(required, |host| host.bytes), available)?;
+        let (mut placement, retry) = match gpu {
+            Some(plan) => (Some(plan.devices), plan.retry),
+            None => (None, false),
+        };
+        let spawn = |mut cmd: tokio::process::Command,
+                     slots: u32,
+                     host: Option<memory::HostProjection>|
+         -> CliResult<Child> {
+            if spec.execution != Execution::Mlx {
+                cmd.arg("--ctx-size")
+                    .arg((spec.context * slots).to_string())
+                    .arg("--parallel")
+                    .arg(slots.to_string());
+            }
+            cmd.stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .kill_on_drop(true);
+            // Custom binaries may spawn long-lived helpers. Only Grad's own
+            // workers should inherit the shared reservation across exec.
+            let shared = reservation
+                .as_ref()
+                .filter(|_| spec.managed)
+                .map(fs::File::try_clone)
+                .transpose()?;
+            launch::bind_lifetime(&mut cmd, shared);
+            let child = cmd.spawn()?;
+            if let Some((_, pending)) = state {
+                pending.set_child(child.id(), host);
+            }
+            Ok(child)
+        };
+        cmd.stderr(if retry { Stdio::piped() } else { Stdio::null() });
+        let mut child = spawn(cmd, slots, projection)?;
+        let mut diagnostics = child.stderr.take().map(|mut pipe| {
+            // Signal as soon as the error appears. A helper may inherit stderr
+            // and keep it open after the worker exits.
+            let (send, receive) = tokio::sync::oneshot::channel();
+            tokio::spawn(async move {
+                let failed = device_allocation_failed(&mut pipe).await;
+                let _ = send.send(failed);
+                if failed {
+                    let _ = tokio::io::copy(&mut pipe, &mut tokio::io::sink()).await;
+                }
+            });
+            receive
+        });
+        let startup = Duration::from_secs(180);
+        let mut deadline = Instant::now() + startup;
         loop {
             if let Some(exit) = child.try_wait()? {
+                use std::os::unix::process::ExitStatusExt;
+                if let Some((_, pending)) = state {
+                    pending.set_child(None, projection);
+                }
+                let retry = match diagnostics.take() {
+                    Some(reader) if !exit.success() && exit.signal() != Some(libc::SIGBUS) => {
+                        matches!(
+                            tokio::time::timeout(Duration::from_secs(1), reader).await,
+                            Ok(Ok(true))
+                        )
+                    }
+                    _ => false,
+                };
+                if retry {
+                    // VRAM may have changed since the full-offload probe.
+                    // Retry once with a fresh, measured split at the same context.
+                    let (mut fallback, _) = launch::worker(&spec, &path, &worker_env)?;
+                    let plan = assets::gpu::place(
+                        &mut fallback,
+                        &spec,
+                        required,
+                        headroom().await,
+                        adapter,
+                        placement.as_deref().map(|devices| (slots, devices)),
+                    )
+                    .await?;
+                    if let Some(plan) = plan {
+                        projection = plan.host;
+                        let available = headroom().await;
+                        memory::require_retry_budget(available)?;
+                        memory::check(projection.map_or(required, |host| host.bytes), available)?;
+                        if path.try_exists()? {
+                            fs::remove_file(&path)?;
+                        }
+                        placement = Some(plan.devices);
+                        fallback.stderr(Stdio::null());
+                        slots = plan.slots;
+                        child = spawn(fallback, slots, projection)?;
+                        deadline = Instant::now() + startup;
+                        continue;
+                    }
+                }
+                let hint = if exit.signal() == Some(libc::SIGBUS) {
+                    "A model or runtime file may be incomplete. Verify file sizes and checksums, then re-download any damaged files."
+                } else {
+                    "Check the weights, available memory and runtime compatibility."
+                };
                 return Err(err(format!(
-                    "Model worker exited during startup ({exit}). Check the weights, available memory and runtime compatibility."
+                    "Model worker exited during startup ({exit}). {hint}"
                 )));
             }
             if client.ready().await {
@@ -289,6 +600,16 @@ impl Worker {
                 "Model file changed while loading. Retry with the updated file.",
             ));
         }
+        #[cfg(target_os = "linux")]
+        if let (Some(mut host), Some(pid)) = (spill_ceiling, child.id()) {
+            if let (Ok(maps), Ok(status)) = (
+                fs::read_to_string(format!("/proc/{pid}/maps")),
+                fs::read_to_string(format!("/proc/{pid}/status")),
+            ) {
+                revision.files[0].refine_spill(&maps, &status, adapter, &mut host);
+                projection = Some(host);
+            }
+        }
         record(&spec.model, "loaded");
         Ok(Self {
             child,
@@ -297,13 +618,15 @@ impl Worker {
             registration: Default::default(),
             generation: Default::default(),
             worker_env,
+            projection,
+            placement,
             _weights: weights,
             _reservation: reservation,
             revision,
             spec,
             handle: Arc::new(Handle {
                 client,
-                slot: Arc::new(tokio::sync::Semaphore::new(1)),
+                slot: Arc::new(tokio::sync::Semaphore::new(slots as usize)),
                 _directory: directory,
             }),
             owners: Default::default(),

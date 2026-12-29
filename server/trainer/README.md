@@ -74,6 +74,10 @@ summary = import_runner.run(source, connector, emit_batch=post_records, workdir=
   If a progress request stalls during shutdown, the worker prioritizes saving the
   checkpoint and returning the job to the queue. The last step can be missing from
   Grad or tracker charts even though the checkpoint and token count include it.
+  After a transient upload failure, the worker can retain one packed checkpoint.
+  A newer save takes priority. If a backup is still pending after the final model
+  uploads, the worker allows one extra attempt of up to 10 seconds before reporting
+  completion. Large backups may exceed that window.
 - The final artifact is `bundles.bundle_directory(out.artifact_dir, path, manifest=out.manifest, eval_report=out.eval_report)`.
   `bundle_directory` stamps `format_version` and `created_by`, and raises `ValueError` when the
   manifest or the format's config file breaks its schema; the worker then fails the job.
@@ -103,7 +107,9 @@ it at once, and imports and dataset folds leave it running. A stopped prewarm st
 worker is idle, keeping what it had compiled. A marker in `TRITON_CACHE_DIR` ends it for good on
 that cache. Keep the cache on a volume that outlives the container (the
 image's `/home/grad/.cache/huggingface/triton`, the Helm chart's model cache). `GRAD_KERNEL_PREWARM=0` turns
-it off. Local workers (`grad train --local`) never prewarm.
+it off. Private workers (`grad worker start`) warm kernels only while a training job holds
+the GPU reservation. If interrupted, they try again during the next job's downloads until
+the completion marker exists. Local workers (`grad train --local`) never prewarm.
 
 A training step that hasn't finished in 10 times the run's step time (at least 30 min) is hung (a
 wedged GPU, a stuck read): the worker hands the attempt back with a warning event and exits with

@@ -16,6 +16,7 @@ fn fingerprint() -> &'static str {
         hash.update(include_bytes!("launch.rs"));
         hash.update(include_bytes!("engine.rs"));
         hash.update(b"short-prefill-v1");
+        hash.update(assets::gpu::runtime().unwrap_or("cpu"));
         hash.update(serde_json::to_vec(&*HARDWARE).expect("hardware descriptor"));
         hex::encode(hash.finalize())
     });
@@ -31,7 +32,16 @@ pub(super) fn lookup(id: &str, q: &str, context: u32) -> Option<Execution> {
     let db =
         Connection::open_with_flags(database().ok()?, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
     db.busy_timeout(Duration::ZERO).ok()?;
-    read(&db, id, q, context)
+    let profile = read(&db, id, q, context)?;
+    if profile == Execution::CompactCpu
+        && !assets::binary(Execution::LlamaCpp, false, None)
+            .ok()?
+            .0
+            .is_file()
+    {
+        return None;
+    }
+    Some(profile)
 }
 
 fn read(db: &Connection, id: &str, q: &str, context: u32) -> Option<Execution> {
@@ -151,6 +161,11 @@ pub async fn optimize(
         ));
     }
     let base = prepare(ctx, &model, &opts, Usage::Text).await?;
+    if base.binary != assets::binary(Execution::LlamaCpp, false, None)?.0 {
+        return Err(err(format!(
+            "The preferred runtime is missing. Run grad models pull {id} --engine llama-cpp before calibrating."
+        )));
+    }
     let precision = base.quant.clone();
     let window = base.context;
     let mut candidates = vec![base.clone()];

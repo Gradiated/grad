@@ -41,7 +41,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from queue import SimpleQueue
-from typing import Any, BinaryIO, Callable, Mapping, Sequence, TypeVar
+from typing import Any, BinaryIO, Callable, Iterator, Mapping, Sequence, TypeVar
 
 import duckdb
 import pyarrow as pa
@@ -51,7 +51,7 @@ from . import bulk_import
 from . import dataset_jobs
 from . import limits, logs, prewarm
 from . import import_runner as connector_import_runner
-from .bundles import MAX_UPLOAD_BYTES, bundle_directory, extract_bundle
+from .bundles import MAX_UPLOAD_BYTES, BundleInfo, bundle_directory, extract_bundle
 from .errors import GPUOutOfMemoryError, InvalidManifestError, SourceUnavailableError
 from .gpu import ALLOC_CONF, release_gpu_memory
 from .loggers import Loggers
@@ -194,6 +194,40 @@ class _WorkerProxyHandler(urllib.request.ProxyHandler):
         return super().proxy_open(req, proxy, type)
 
 
+class _UploadHandler(urllib.request.HTTPHandler, urllib.request.HTTPSHandler):
+    """Keep urllib's proxy and TLS handling, but charge the PUT body against the header wait."""
+
+    def do_open(self, http_class, req, **kwargs):
+        deadline = getattr(req, "upload_deadline", None)
+        if deadline is None:
+            return super().do_open(http_class, req, **kwargs)
+
+        class UploadConnection(http_class):
+            def _update_timeout(self):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("PUT deadline elapsed")
+                self.timeout = min(self.timeout, remaining)
+                if self.sock is not None:
+                    self.sock.settimeout(self.timeout)
+
+            def connect(self):
+                self._update_timeout()
+                super().connect()
+
+            def send(self, data):
+                if self.sock is None and self.auto_open:
+                    self.connect()
+                self._update_timeout()
+                return super().send(data)
+
+            def getresponse(self):
+                self._update_timeout()
+                return super().getresponse()
+
+        return super().do_open(UploadConnection, req, **kwargs)
+
+
 class _RefuseRedirects(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[no-untyped-def]
         return None
@@ -316,7 +350,7 @@ class ProtocolClient:
         self.sleep = sleep
         # The current job's W3C traceparent: its requests join the trace that created it.
         self.traceparent: str | None = None
-        self._opener = urllib.request.build_opener(_WorkerProxyHandler(), _RefuseRedirects)
+        self._opener = urllib.request.build_opener(_WorkerProxyHandler(), _UploadHandler, _RefuseRedirects)
 
     def resolve(self, url: str) -> str:
         """Absolute URLs pass through; server paths are joined to the base URL."""
@@ -338,7 +372,7 @@ class ProtocolClient:
         method: str,
         url: str,
         *,
-        data: bytes | BinaryIO | None = None,
+        data: bytes | BinaryIO | Iterator[bytes] | None = None,
         headers: dict[str, str] | None = None,
         timeout_s: float | None = None,
         deadline: float | None = None,
@@ -371,7 +405,9 @@ class ProtocolClient:
                 if deadline is not None:
                     timeout = min(timeout, deadline - time.monotonic())
                     if timeout <= 0:
-                        raise ServerUnreachable("POST deadline elapsed")
+                        raise ServerUnreachable(f"{method} deadline elapsed")
+                    if method == "PUT":
+                        req.upload_deadline = deadline
                 return self._opener.open(req, timeout=timeout)
             except urllib.error.HTTPError as exc:
                 try:
@@ -384,7 +420,7 @@ class ProtocolClient:
                     body = b""
                 # A token file rotated between the read and the request: one retry
                 # with the new token (a body stream cannot be re-sent).
-                if exc.code == 401 and retry_401 and self._rotating and not hasattr(data, "read"):
+                if exc.code == 401 and retry_401 and self._rotating and (data is None or isinstance(data, bytes)):
                     fresh = self._token()
                     if fresh and fresh != token:
                         token = fresh
@@ -474,22 +510,31 @@ class ProtocolClient:
                 self.sleep(next(delays))
 
     def put_file(
-        self, url: str, path: Path, headers: dict[str, str], *, attempts: int = 6
+        self, url: str, path: Path, headers: dict[str, str], *, attempts: int = 6, deadline: float | None = None
     ) -> None:
         """PUT a bundle; storage throttling (S3 503 SlowDown) and resets back off about 15 s
         in all before this gives up (a checkpoint is then skipped; a final bundle gets a new
         ticket and tries again, see ``TrainerWorker._until_answered``)."""
         delays = backoff_delays(self.retry_base_s, self.retry_cap_s)
         size = path.stat().st_size
+
+        def chunks(fh: BinaryIO) -> Iterator[bytes]:
+            while chunk := fh.read(256 * 1024):
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise TimeoutError("PUT deadline elapsed")
+                yield chunk
+
         for attempt in range(1, attempts + 1):
             hdrs = {"Content-Type": "application/octet-stream", **headers}
             hdrs["Content-Length"] = str(size)
             try:
                 with (
                     path.open("rb") as fh,
-                    self._open("PUT", url, data=fh, headers=hdrs) as resp,
+                    self._open(
+                        "PUT", url, data=fh if deadline is None else chunks(fh), headers=hdrs, deadline=deadline
+                    ) as resp,
                 ):
-                    resp.read()
+                    _read_reply(resp, deadline)
                 return
             except (ServerError, ServerUnreachable) as exc:
                 retryable = isinstance(exc, ServerUnreachable) or exc.transient
@@ -522,6 +567,15 @@ class BundleTooLarge(ValueError):
 
 
 @dataclass
+class _PendingCheckpoint:
+    step: int
+    score: float | None
+    info: BundleInfo
+    metadata: dict[str, Any]
+    reason: str
+
+
+@dataclass
 class _JobState:
     job_id: str
     attempt: int
@@ -541,7 +595,8 @@ class _JobState:
     step_seconds: float | None = None
     checkpoint_started: float | None = None
     checkpoint_seconds: float | None = None
-    checkpoint_failures: int = 0  # in a row
+    checkpoint_warning_sent: bool = False
+    pending_checkpoint: _PendingCheckpoint | None = None
     # Setup up to the first training step (telemetry.setup_step seconds), reported once.
     setup: dict[str, float] | None = None
     setup_started: float | None = None
@@ -787,6 +842,7 @@ class TrainerWorker:
         # Compile GPU kernels in the background while idle (see prewarm.py).
         self.prewarm_kernels = prewarm_kernels
         self.prewarm_device: str | None = None  # the CUDA target configure_device selected
+        self._compute_fd: int | None = None
         self._prewarm: prewarm.Prewarm | None = None
         self._prewarm_lock = threading.Lock()
         self._prewarm_resume = False  # a job stopped it part way: start it again once idle
@@ -1399,7 +1455,8 @@ class TrainerWorker:
         signal.signal(signal.SIGTERM, _handle)
         signal.signal(signal.SIGINT, _handle)
         sweep_stale_job_dirs(self.workdir)
-        self._start_prewarm()
+        if not os.environ.get("GRAD_COMPUTE_LOCK"):
+            self._start_prewarm()
         try:
             return self._serve()
         finally:
@@ -1418,7 +1475,13 @@ class TrainerWorker:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 return None
-            return self.run_once()
+            self._compute_fd = lock.fileno()
+            try:
+                return self.run_once()
+            finally:
+                self._compute_fd = None
+                self._stop_prewarm()
+                self._prewarm_resume = False  # never warm a shared GPU while idle
 
     def _serve(self) -> int:
         if self.termination_notice == "aws":
@@ -1497,7 +1560,9 @@ class TrainerWorker:
                 return
             self._prewarm_stuck = None
         try:
-            started = prewarm.Prewarm.start(str(gpu["name"]), device=self.prewarm_device)
+            started = prewarm.Prewarm.start(
+                str(gpu["name"]), device=self.prewarm_device, compute_fd=self._compute_fd
+            )
         except Exception as exc:  # never keeps the worker from taking jobs
             _log(f"GPU kernel prewarm did not start ({exc})", "warn")
             return
@@ -1562,16 +1627,19 @@ class TrainerWorker:
                     raise
             elif suffix not in ("progress", "parts", "complete", "uploads", "source-page", "ready", "states", "park"):
                 raise
-            # Cancellation also returns 409 on progress. Only /complete can
-            # distinguish it from a stale attempt and record final usage.
-            if suffix == "progress" and state.completing and exc.status == 409:
+            # Leave ambiguous conflicts to /complete so cancellation still
+            # records final usage. Explicit lease loss ends checkpoint replay.
+            if (exc.status == 409 and suffix == "progress" and state.completing) or (
+                suffix == "uploads" and payload.get("kind") == "checkpoint" and deadline is not None
+                and exc.code not in ("lease_lost", "trainer_job_not_found", "job_not_found")
+            ):
                 raise
             state.lease_lost = True
             state.request_stop("lease_lost")
             raise LeaseLost() from exc
 
     def _upload(
-        self, state: _JobState, kind: str, path: Path, sha256: str, size: int
+        self, state: _JobState, kind: str, path: Path, sha256: str, size: int, *, deadline: float | None = None
     ) -> str:
         if size > MAX_UPLOAD_BYTES:
             # grad-server refuses the ticket (400): no attempt could ever upload this bundle.
@@ -1580,13 +1648,16 @@ class TrainerWorker:
                 "an upload may be."
             )
         ticket = self._post(
-            state, "uploads", {"kind": kind, "sha256": sha256, "size_bytes": size}
+            state, "uploads", {"kind": kind, "sha256": sha256, "size_bytes": size},
+            deadline=deadline, attempts=1 if deadline is not None else 3,
         )
         if ticket.get("method", "PUT") != "PUT":
             raise RuntimeError(f"Unsupported upload method {ticket.get('method')!r}.")
         headers = {str(k): str(v) for k, v in (ticket.get("headers") or {}).items()}
         started = time.monotonic()
-        self.client.put_file(str(ticket["url"]), path, headers)
+        self.client.put_file(
+            str(ticket["url"]), path, headers, deadline=deadline, attempts=1 if deadline is not None else 6
+        )
         self.telemetry.observe_upload(kind, size, time.monotonic() - started)
         return str(ticket["upload_id"])
 
@@ -1679,7 +1750,28 @@ class TrainerWorker:
         with recording_setup(self._prewarm_setup_hook) as setup:
             state.begin_setup()
             state.setup = setup
-            return self._setup_and_train(job, state, job_dir)
+            # A private GPU is reserved only between claim and hand-back.
+            # Prewarm.start checks the GPU's completion marker. A partially
+            # populated cache may belong to a previous interrupted download.
+            if self._compute_fd is not None:
+                self._start_prewarm()
+            try:
+                return self._setup_and_train(job, state, job_dir)
+            finally:
+                # A cancelled or reclaimed job may finish without a replay.
+                self._discard_pending_checkpoint(state, job_ended=True)
+
+    def _discard_pending_checkpoint(self, state: _JobState, *, job_ended: bool = False) -> None:
+        pending, state.pending_checkpoint = state.pending_checkpoint, None
+        if pending:
+            if job_ended:
+                _log(f"Job ended without confirming the checkpoint at step {pending.step}.", "warn", step=pending.step)
+            else:
+                _log(f"Discarding the local checkpoint backup for step {pending.step}.", step=pending.step)
+            try:
+                self.telemetry.observe_checkpoint(None, reason=pending.reason, ok=False)
+            except Exception:
+                _log_traceback(f"Could not report discarded checkpoint at step {pending.step}")
 
     def _setup_and_train(
         self, job: dict[str, Any], state: _JobState, job_dir: Path
@@ -1791,24 +1883,41 @@ class TrainerWorker:
                 return "checkpoint"
             raise _HandBack()
 
-        def checkpoint_failed(step: int, reason: str, exc: Exception) -> None:
-            # Training goes on without it, but the run can't resume from or promote this
-            # step: tell the user once per streak of failures (a full disk fails them all).
-            self.telemetry.observe_checkpoint(None, reason=reason, ok=False)
+        def checkpoint_failed(step: int, reason: str, exc: Exception, *, retained: bool) -> None:
+            # Count a retained save only when replay succeeds, fails or is abandoned.
+            if not retained:
+                self.telemetry.observe_checkpoint(None, reason=reason, ok=False)
             _log_traceback(f"checkpoint step {step} failed", step=step, reason=reason)
-            state.checkpoint_failures += 1
-            if state.checkpoint_failures == 1:
-                self._note(
-                    state,
-                    "warning",
-                    f"The checkpoint at step {step} was not saved ({exc}). Training continues; "
-                    "until a checkpoint saves, an interruption restarts from the last saved one.",
-                )
+            if not state.checkpoint_warning_sent:
+                state.checkpoint_warning_sent = True
+                if retained:
+                    message = (
+                        f"Checkpoint at step {step} is unavailable ({exc}). The worker will retry only if "
+                        "the final model uploads and no newer save has replaced this backup."
+                    )
+                else:
+                    message = f"The checkpoint at step {step} was not saved ({exc})."
+                self._note(state, "warning", f"{message} Only saved checkpoints can be used to resume training.")
+
+        def clear_pending() -> None:
+            if state.pending_checkpoint:
+                state.pending_checkpoint.info.path.unlink(missing_ok=True)
+                self._discard_pending_checkpoint(state)
+
+        def pack(source: Path, path: Path, **options: Any) -> BundleInfo:
+            try:
+                return bundle_directory(source, path, **options)
+            except OSError as exc:
+                if exc.errno != errno.ENOSPC or not state.pending_checkpoint:
+                    raise
+                # A fresh checkpoint or the final model outranks the retained backup.
+                clear_pending()
+                return bundle_directory(source, path, **options)
 
         def on_checkpoint(
             step: int,
             eval_score: float | None,
-            checkpoint_dir: Path,
+            checkpoint_dir: Path | BundleInfo,
             metadata: dict[str, Any],
         ) -> None:
             # The training loop calls this from its checkpoint thread, one checkpoint at a
@@ -1817,6 +1926,13 @@ class TrainerWorker:
                 return
             bundle = job_dir / f"checkpoint-{step}.grad.tar.gz"
             started = time.monotonic()
+            info = None
+            # One short budget for the replay ticket, storage PUT and registration.
+            deadline = started + 10 if isinstance(checkpoint_dir, BundleInfo) else None
+            if isinstance(checkpoint_dir, BundleInfo):
+                state.pending_checkpoint = None  # one retry, using the original packed file
+            elif state.pending_checkpoint and state.pending_checkpoint.step == step:
+                clear_pending()  # a fresh save will reuse this path
 
             def decide() -> tuple[str, dict[str, Any]]:
                 # The save the worker hands the run back on (below) is the one a reclaim asked
@@ -1838,14 +1954,14 @@ class TrainerWorker:
             try:
                 inner = dict(metadata.get("manifest") or {})
                 fmt = metadata.get("artifact_format") or inner.get("format")
-                info = bundle_directory(
+                info = checkpoint_dir if isinstance(checkpoint_dir, BundleInfo) else pack(
                     checkpoint_dir,
                     bundle,
                     manifest={**inner, "kind": "checkpoint", "step": step, "format": fmt},
                 )
                 upload_started = time.monotonic()
                 upload_id = self._upload(
-                    state, "checkpoint", bundle, info.sha256, info.size_bytes
+                    state, "checkpoint", bundle, info.sha256, info.size_bytes, deadline=deadline
                 )
                 upload_seconds = round(time.monotonic() - upload_started, 3)
                 # A reclaim noticed during the upload can make this the save the run is
@@ -1864,6 +1980,7 @@ class TrainerWorker:
                         "format": fmt,
                         "metadata": {**metadata, "upload_seconds": upload_seconds, **marks},
                     },
+                    deadline=deadline, attempts=1 if deadline is not None else 3,
                 )
             # A save that failed before its registration is labelled as of now: the notice may
             # have landed during the upload. One that failed registering keeps its label.
@@ -1871,18 +1988,31 @@ class TrainerWorker:
                 reason = reason if registering else decide()[0]
                 self.telemetry.observe_checkpoint(None, reason=reason, ok=False)
                 raise
-            except ServerError as exc:
-                reason = reason if registering else decide()[0]
-                if exc.status == 409:
-                    _log(f"checkpoint step {step} ignored: {exc}", "warn", step=step, reason=reason)
-                else:
-                    checkpoint_failed(step, reason, exc)
             except Exception as exc:
                 reason = reason if registering else decide()[0]
-                checkpoint_failed(step, reason, exc)
+                # A registration conflict can follow a lost acknowledgement.
+                # A rejected upload ticket, however, never reached registration.
+                if registering and isinstance(exc, ServerError) and exc.status == 409:
+                    # A conflict is ambiguous. Warn again on the next definite failure.
+                    state.checkpoint_warning_sent = False
+                    self.telemetry.observe_checkpoint(None, reason=reason, ok=None)
+                    _log(f"checkpoint step {step} ignored: {exc}", "warn", step=step, reason=reason)
+                else:
+                    retained = (
+                        isinstance(checkpoint_dir, Path) and info is not None
+                        and reason != "emergency" and not self._shutdown.is_set()
+                        and isinstance(exc, (ServerError, ServerUnreachable)) and _transient(exc)
+                    )
+                    if retained:
+                        clear_pending()
+                        state.pending_checkpoint = _PendingCheckpoint(step, eval_score, info, metadata, reason)
+                    if isinstance(checkpoint_dir, BundleInfo):
+                        _log(f"Checkpoint at step {step} was not saved after retry.", "warn", step=step)
+                    checkpoint_failed(step, reason, exc, retained=retained)
             else:
                 # Registered: nothing from here on can count it as a lost save.
-                state.checkpoint_failures = 0
+                clear_pending()
+                state.checkpoint_warning_sent = False
                 took = time.monotonic() - started
                 try:
                     self.telemetry.observe_checkpoint(took, reason=reason, ok=True)
@@ -1897,11 +2027,12 @@ class TrainerWorker:
                 except Exception:
                     _log_traceback(f"checkpoint step {step} saved, but reporting it failed", step=step)
             finally:
-                bundle.unlink(missing_ok=True)
+                if not state.pending_checkpoint or state.pending_checkpoint.info.path != bundle:
+                    bundle.unlink(missing_ok=True)
                 if state.checkpoint_started is not None:
                     state.checkpoint_seconds = time.monotonic() - state.checkpoint_started
             # As decided before the post, unless the notice landed during the post itself.
-            if state.emergency and step >= state.step:
+            if state.emergency and step >= state.step and deadline is None:
                 raise _HandBack()
 
         def on_phase(phase: str, step: int) -> None:
@@ -1915,7 +2046,11 @@ class TrainerWorker:
             cpu_warning = "Running on CPU since no GPU available, training will be slow."
             _log(cpu_warning, "warn", model=model_id)
             self._note(state, "warning", cpu_warning)
-        callbacks = RunCallbacks(on_step=on_step, on_checkpoint=on_checkpoint, on_phase=on_phase)
+        callbacks = RunCallbacks(
+            on_step=on_step, on_checkpoint=on_checkpoint, on_phase=on_phase,
+            before_checkpoint_write=clear_pending,
+            has_pending_checkpoint=lambda: state.pending_checkpoint is not None,
+        )
         budget = Budget(job.get("max_cost_usd"), float(job.get("price_per_million_tokens") or 0.0))
         work = job_dir / "work"
         self.telemetry.set_phase("loading_model")
@@ -1969,6 +2104,7 @@ class TrainerWorker:
                 "warn",
                 micro_batch_tokens=retry_tokens,
             )
+            clear_pending()
             config = {**config, "micro_batch_tokens": retry_tokens}
             retried = True
             self._phase(state, "loading_model")  # the retry reloads the model: not a hung step
@@ -2037,8 +2173,9 @@ class TrainerWorker:
         if artifact_dir.is_dir() and any(artifact_dir.iterdir()):
             self._phase(state, "uploading")
             bundle = job_dir / "artifact.grad.tar.gz"
+
             try:
-                info = bundle_directory(
+                info = pack(
                     artifact_dir,
                     bundle,
                     manifest={
@@ -2063,6 +2200,10 @@ class TrainerWorker:
                 return self._complete(state, {"status": "failed", "error": str(exc), "tokens_processed": tokens})
             # The server stores the bundle's own manifest: files, format_version, created_by.
             payload["manifest"] = info.manifest
+            pending = state.pending_checkpoint
+            if pending and not self._shutdown.is_set() and state.stop_reason != "cancelled":
+                _log(f"Retrying checkpoint step {pending.step} after reconnecting")
+                on_checkpoint(pending.step, pending.score, pending.info, pending.metadata)
         self._phase(state, "completing")
         return self._complete(state, payload)
 

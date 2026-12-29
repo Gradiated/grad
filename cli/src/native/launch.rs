@@ -110,8 +110,20 @@ pub(super) fn worker(
             HARDWARE.tuned_cpu,
             spec.execution,
             HARDWARE.logical_cpus,
+            // The runtime projection excludes host-side snapshots. Avoid an
+            // unbounded reservation for an unknown recurrent architecture.
+            if assets::gpu::accelerated(spec)
+                && memory::recurrent_state(spec.base.as_ref().unwrap_or(&spec.model)).is_none()
+            {
+                0
+            } else {
+                memory::CHECKPOINTS
+            },
         );
-        if matches!(spec.execution, Execution::Cpu | Execution::CompactCpu) {
+        if matches!(
+            spec.execution,
+            Execution::Cpu | Execution::CpuFallback | Execution::CompactCpu
+        ) {
             cmd.args(["--device", "none", "--n-gpu-layers", "0"]);
         }
         let library_var = if cfg!(target_os = "macos") {
@@ -137,10 +149,6 @@ pub(super) fn worker(
         cmd.arg("-m").arg(&spec.path).arg("--host").arg(path).args([
             "--alias",
             &spec.model,
-            "--ctx-size",
-            &spec.context.to_string(),
-            "--parallel",
-            "1",
             "--no-webui",
             "--no-slots",
             "--no-mmproj",
@@ -161,14 +169,14 @@ fn tune_worker(
     tuned_cpu: bool,
     execution: Execution,
     threads: usize,
+    checkpoints: u64,
 ) {
     if !managed {
         return;
     }
     // Recurrent checkpoints can each cost tens of MiB, even with --cache-ram 0.
     // Keep recent turns fast and recompute older branches from the prompt.
-    cmd.arg("--ctx-checkpoints")
-        .arg(memory::CHECKPOINTS.to_string());
+    cmd.arg("--ctx-checkpoints").arg(checkpoints.to_string());
     if execution == Execution::CompactCpu {
         let compact = threads.div_ceil(if tuned_cpu { 4 } else { 2 });
         cmd.arg("--threads").arg(compact.to_string());
@@ -186,7 +194,14 @@ fn tune_worker(
 fn managed_workers_bound_checkpoints_independently_of_cpu_tuning() {
     let args = |managed, tuned| {
         let mut cmd = Command::new("llama-server");
-        tune_worker(&mut cmd, managed, tuned, Execution::LlamaCpp, 16);
+        tune_worker(
+            &mut cmd,
+            managed,
+            tuned,
+            Execution::LlamaCpp,
+            16,
+            memory::CHECKPOINTS,
+        );
         cmd.as_std()
             .get_args()
             .map(|arg| arg.to_owned())

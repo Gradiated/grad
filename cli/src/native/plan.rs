@@ -27,6 +27,8 @@ pub struct Snapshot {
 pub(super) struct Settings {
     #[serde(default)]
     pub execution: Execution,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compact_runtime: Option<String>,
     pub context: u32,
     pub quant: String,
     pub estimated_bytes: u64,
@@ -44,7 +46,7 @@ pub async fn snapshot() -> Snapshot {
         return state;
     }
     Snapshot {
-        available: memory::available_memory(0),
+        available: memory::available_memory(Default::default()),
         loaded: BTreeMap::new(),
     }
 }
@@ -106,19 +108,24 @@ impl Snapshot {
     }
     // The manager checks again when loading, after any downloads.
     #[cfg(any(unix, test))]
-    fn check_replacement(&self, id: &str, plan: &Recommendation) -> CliResult {
-        if let Some(active) = self.loaded.get(id) {
-            if active.in_use
-                && (active.context != plan.context
-                    || active.quant != plan.quant
-                    || active.execution != plan.execution)
-            {
-                return Err(err(format!(
-                    "{id} is in use with different settings. Finish the session or run grad stop {id} before reloading."
-                )));
-            }
+    fn reuse_catalog(
+        &self,
+        id: &str,
+        plan: &Recommendation,
+        execution: Execution,
+    ) -> CliResult<bool> {
+        let Some(active) = self.loaded.get(id) else {
+            return Ok(false);
+        };
+        let same = active.context == plan.context
+            && active.quant == plan.quant
+            && active.execution == execution;
+        if active.in_use && !same {
+            return Err(err(format!(
+                "{id} is in use with different settings. Finish the session or run grad stop {id} before reloading."
+            )));
         }
-        Ok(())
+        Ok(same)
     }
 
     fn execution(
@@ -205,9 +212,12 @@ impl Snapshot {
             Quantization::Q8 => {
                 matches!(opts.quantization, Some(Quantization::Q8))
                     || self.loaded.get(id).is_some_and(|s| s.context == context)
+                    || (opts.offline && cached8 && !cached4)
                     || memory::fits(high, available)
             }
-            Quantization::Auto if cached4 != cached8 => cached8 && memory::fits(high, available),
+            Quantization::Auto if cached4 != cached8 => {
+                cached8 && (opts.offline || memory::fits(high, available))
+            }
             Quantization::Auto => high <= available.saturating_mul(8) / 10,
         };
         let (quant, bytes) = if use_high {
@@ -264,7 +274,19 @@ pub async fn prepare(
     let result = async {
         let (binary, managed) = match execution {
             Execution::Mlx => (engine::mlx_binary()?, true),
-            _ => assets::binary()?,
+            _ => assets::binary(execution, opts.offline, state.loaded.get(id).and_then(|s| s.compact_runtime.as_deref()))?,
+        };
+        let gpu_build = managed && assets::gpu::is_gpu_binary(&binary);
+        let cpu_fallback = gpu_build && !assets::gpu::preferred(&binary);
+        if cpu_fallback && execution == Execution::LlamaCpp {
+            execution = Execution::CpuFallback;
+        }
+        // The manager probes the selected runtime after installation, under
+        // its startup lock. Only then can it account for GPU offload.
+        let offload = gpu_build && execution == Execution::LlamaCpp;
+        let check_host = |bytes| {
+            let required = if offload { memory::minimum_host(id) } else { bytes };
+            memory::check(required, state.capacity(id))
         };
         let mut adapter = None;
         let mut base = None;
@@ -272,10 +294,12 @@ pub async fn prepare(
             ModelRef::Catalog(id) => {
                 let plan = plan.expect("catalog plan");
                 // Pull is also useful for preparing files for another machine.
-                if usage != Usage::Pull {
-                    state.check_replacement(id, &plan)?;
-                    if plan.fits == Some(false) {
-                        memory::check(plan.bytes, state.capacity(id))?;
+                if usage != Usage::Pull && !state.reuse_catalog(id, &plan, execution)? {
+                    check_host(plan.bytes)?;
+                    if offload && !opts.offline && plan.fits == Some(false)
+                        && !execution.variant(id, plan.quant)?.1
+                    {
+                        ctx.out.note(format!("{id} needs GPU memory to fit. Grad can check VRAM for this context only after downloading the weights."));
                     }
                 }
                 (
@@ -298,12 +322,14 @@ pub async fn prepare(
                 let path = Path::new(path).canonicalize()?;
                 let (context, _) = state.settings(id, usage, opts);
                 let required = memory::estimate(id, path.metadata()?.len(), context);
+                // The manager validates the file revision before reusing a worker.
+                // Its host reservation may be smaller than the model on disk.
                 if !state
                     .loaded
                     .get(id)
-                    .is_some_and(|w| w.context == context && w.estimated_bytes == required)
+                    .is_some_and(|w| w.context == context && w.execution == execution)
                 {
-                    memory::check(required, state.capacity(id))?;
+                    check_host(required)?;
                 }
                 (path, "file", context)
             }
@@ -315,15 +341,22 @@ pub async fn prepare(
                 (ready.path, ready.quant, context)
             }
         };
-        if execution != Execution::Mlx {
-            assets::install(&binary, mode, id, opts).await?;
-        }
-        if matches!(model, ModelRef::Trained { .. }) && state.can_calibrate(id, usage, opts) {
+        if !cpu_fallback
+            && matches!(model, ModelRef::Trained { .. })
+            && state.can_calibrate(id, usage, opts)
+        {
             if let Some(profile) =
                 calibration::lookup(model.pinned(), quant, context).filter(|p| *p != Execution::Mlx)
             {
-                execution = profile;
+                // All non-MLX trials share the same managed binary. Apply
+                // only the execution flags that were measured with it.
+                if binary == assets::binary(Execution::LlamaCpp, false, None)?.0 {
+                    execution = profile;
+                }
             }
+        }
+        if execution != Execution::Mlx {
+            assets::install(&binary, mode, id, opts).await?;
         }
         let version = matches!(model, ModelRef::Trained { .. }).then(|| model.pinned().to_owned());
         Ok(Spec {
@@ -378,10 +411,26 @@ fn preference_respects_explicit_overrides_and_converted_bundles() {
 }
 
 #[test]
-fn growing_agent_context_can_downshift_inherited_q8_but_respects_explicit_q8() {
+fn growing_agent_context_respects_cached_and_explicit_precision() {
+    // Give this test a private model cache without changing other tests' environment.
+    if std::env::var_os("GRAD_TEST_Q8_CHILD").is_none() {
+        let home = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "native::plan::growing_agent_context_respects_cached_and_explicit_precision",
+            ])
+            .env("XDG_DATA_HOME", home.path())
+            .env("GRAD_TEST_Q8_CHILD", "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
     let id = "qwen/qwen3.5-4b";
     let q8 = assets::variant(id, "q8").unwrap().0;
     let active = Settings {
+        compact_runtime: None,
         execution: Execution::default(),
         context: TEXT_CONTEXT,
         quant: "q8".into(),
@@ -395,10 +444,64 @@ fn growing_agent_context_can_downshift_inherited_q8_but_respects_explicit_q8() {
     let mut opts = DownloadArgs::default();
     let plan = snapshot.recommend(id, Usage::Agent, &opts).unwrap();
     assert_eq!((plan.quant, plan.fits), ("q4", Some(true)));
-    snapshot.check_replacement(id, &plan).unwrap();
+    snapshot.reuse_catalog(id, &plan, plan.execution).unwrap();
+
+    let release: Value = serde_json::from_str(include_str!("releases.json")).unwrap();
+    let weights = root().unwrap().join("weights");
+    std::fs::create_dir(&weights).unwrap();
+    let cache = |q: &str| {
+        let asset = &release["models"][id][q];
+        let path = weights.join(format!("{}.gguf", asset["sha256"].as_str().unwrap()));
+        std::fs::File::create_new(path)
+            .unwrap()
+            .set_len(asset["bytes"].as_u64().unwrap())
+            .unwrap();
+    };
+    cache("q8");
+    opts.offline = true;
+    let offline = snapshot.recommend(id, Usage::Agent, &opts).unwrap();
+    assert_eq!((offline.quant, offline.fits), ("q8", Some(false)));
+    cache("q4");
+    assert_eq!(
+        snapshot.recommend(id, Usage::Agent, &opts).unwrap().quant,
+        "q4"
+    );
+
     snapshot.loaded.get_mut(id).unwrap().in_use = true;
-    assert!(snapshot.check_replacement(id, &plan).is_err());
+    assert!(snapshot.reuse_catalog(id, &plan, plan.execution).is_err());
     opts.quantization = Some(Quantization::Q8);
     let plan = snapshot.recommend(id, Usage::Agent, &opts).unwrap();
     assert_eq!((plan.quant, plan.fits), ("q8", Some(false)));
+}
+
+#[test]
+fn pinned_catalog_worker_uses_resolved_offline_execution() {
+    let id = "qwen/qwen3.5-0.8b";
+    let active = Settings {
+        compact_runtime: None,
+        execution: Execution::CpuFallback,
+        context: TEXT_CONTEXT,
+        quant: "q4".into(),
+        estimated_bytes: 0,
+        in_use: true,
+    };
+    let snapshot = Snapshot {
+        available: 1,
+        loaded: BTreeMap::from([(id.into(), active)]),
+    };
+    let plan = snapshot
+        .recommend_for(
+            id,
+            Usage::Text,
+            &DownloadArgs::default(),
+            Execution::LlamaCpp,
+        )
+        .unwrap();
+    assert_eq!(plan.fits, Some(false));
+    assert!(snapshot
+        .reuse_catalog(id, &plan, Execution::CpuFallback)
+        .unwrap());
+    assert!(snapshot
+        .reuse_catalog(id, &plan, Execution::LlamaCpp)
+        .is_err());
 }

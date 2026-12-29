@@ -14,7 +14,24 @@ from ..runner_types import BaseArtifact, Budget, ResumeState, RunCallbacks, RunO
 from ..records import MergedDataset
 from ..run_examples import collect_examples
 from ..splits import split_indices
-from ..trainer import TrainingLoop, TrainingTask
+from ..trainer import TrainingLoop, TrainingTask, disk_full
+
+
+def _export_artifact(task: TrainingTask, directory: Path, callbacks: RunCallbacks | None) -> None:
+    prepare = getattr(task, "prepare_final_export", None)
+    export = prepare() if prepare else task.export
+    clear = callbacks.before_checkpoint_write if callbacks else None
+    pending = callbacks.has_pending_checkpoint if callbacks else None
+    for attempt in range(2):
+        shutil.rmtree(directory, ignore_errors=True)
+        try:
+            directory.mkdir(parents=True)
+            export(directory)
+            return
+        except Exception as exc:
+            if attempt or not clear or not pending or not pending() or not disk_full(exc):
+                raise
+            clear()
 
 
 class RecipeRunner:
@@ -136,10 +153,7 @@ class RecipeRunner:
             report = task.final_report()
             examples = collect_examples(task)
             artifact_dir = workdir / "artifact"
-            shutil.rmtree(artifact_dir, ignore_errors=True)
-            artifact_dir.mkdir(parents=True)
-            export_final = getattr(task, "export_final", task.export)
-            export_final(artifact_dir)
+            _export_artifact(task, artifact_dir, callbacks)
 
             warnings = list(task.warnings) + loop.warnings + list(report.pop("warnings", []))
             eval_report = {

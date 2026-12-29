@@ -50,6 +50,9 @@ pub(super) fn command(program: impl AsRef<OsStr>) -> Command {
             "GRAD_MODELS_MIRROR",
             "GRAD_MODELS_CACHE",
             "OMP_NUM_THREADS",
+            "TRITON_CACHE_DIR",
+            "TRITON_HOME",
+            "GRAD_KERNEL_PREWARM",
         ],
     );
     // Private workers default to completed mirror copies. An explicit 0

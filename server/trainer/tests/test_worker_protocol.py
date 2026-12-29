@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import fcntl
 from datetime import timedelta
 import io
@@ -105,9 +106,10 @@ class _CheckpointLabels(WorkerTelemetry):
         super().__init__(gpus=lambda: [])
         self.reasons: list[str] = []
         self.failed: list[str] = []  # the reasons of checkpoints it failed to save
+        self.conflicts: list[str] = []
 
-    def observe_checkpoint(self, seconds: float | None, *, reason: str = "periodic", ok: bool = True) -> None:
-        (self.reasons if ok else self.failed).append(reason)
+    def observe_checkpoint(self, seconds: float | None, *, reason: str = "periodic", ok: bool | None = True) -> None:
+        (self.conflicts if ok is None else self.reasons if ok else self.failed).append(reason)
         super().observe_checkpoint(seconds, reason=reason, ok=ok)
 
 
@@ -118,7 +120,7 @@ class _ReportFails(_CheckpointLabels):
         super().__init__()
         self.error = error
 
-    def observe_checkpoint(self, seconds: float | None, *, reason: str = "periodic", ok: bool = True) -> None:
+    def observe_checkpoint(self, seconds: float | None, *, reason: str = "periodic", ok: bool | None = True) -> None:
         super().observe_checkpoint(seconds, reason=reason, ok=ok)
         if ok:
             raise self.error
@@ -650,6 +652,62 @@ class WorkerProtocolTests(unittest.TestCase):
                 self.assertEqual(len(srv.bodies("progress")), steps)  # every report is in before /complete
                 self.assertEqual(srv.bodies("uploads"), [])
 
+    def test_replay_put_subtracts_upload_time_before_waiting_for_headers(self) -> None:
+        from http.client import HTTPConnection
+
+        srv = self.server()
+        client = ProtocolClient(srv.base_url, KEY)
+        path = Path(self.tmp.name) / "checkpoint"
+        path.write_bytes(b"backup")
+        request, response = HTTPConnection.request, HTTPConnection.getresponse
+        connect = HTTPConnection.connect
+        clock = mock.Mock()
+        clock.monotonic.return_value = 100
+
+        def open_socket(conn):
+            self.assertEqual(conn.timeout, 7)
+            connect(conn)
+
+        def send(conn, *args, **kwargs):
+            clock.monotonic.return_value = 103  # time elapsed since the opener got the request
+            request(conn, *args, **kwargs)
+            clock.monotonic.return_value = 108
+
+        def receive(conn):
+            self.assertEqual(conn.sock.gettimeout(), 2)
+            return response(conn)
+
+        with (
+            mock.patch.object(worker_module, "time", clock),
+            mock.patch.object(HTTPConnection, "connect", open_socket),
+            mock.patch.object(HTTPConnection, "request", send),
+            mock.patch.object(HTTPConnection, "getresponse", receive),
+        ):
+            client.put_file("/blobs/uploads/backup", path, {}, attempts=1, deadline=110)
+        self.assertEqual(srv.uploads["backup"], b"backup")
+
+    def test_replay_put_subtracts_elapsed_time_before_each_chunk(self) -> None:
+        from http.client import HTTPConnection
+
+        srv = self.server()
+        client = ProtocolClient(srv.base_url, KEY)
+        path = Path(self.tmp.name) / "checkpoint"
+        path.write_bytes(b"x" * (256 * 1024 + 1))
+        send = HTTPConnection.send
+        clock = mock.Mock()
+        clock.monotonic.return_value = 100
+        timeouts = []
+
+        def send_chunk(conn, data):
+            if data.startswith(b"x"):
+                timeouts.append(conn.sock.gettimeout())
+                clock.monotonic.return_value = 109
+            return send(conn, data)
+
+        with mock.patch.object(worker_module, "time", clock), mock.patch.object(HTTPConnection, "send", send_chunk):
+            client.put_file("/blobs/uploads/backup", path, {}, attempts=1, deadline=110)
+        self.assertEqual(timeouts, [10, 1])
+
     def test_progress_deadline_includes_response_body(self) -> None:
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -1171,9 +1229,120 @@ sys.exit(worker.serve_forever())
                 saved, lost = ([], [reason]) if failing else ([reason], [])
                 self.assertEqual((labels.reasons, labels.failed), (saved, lost))
 
+    def test_reconnect_retries_only_the_newest_packed_checkpoint(self) -> None:
+        srv = self.server(jobs=[train_job()], fail_next={"uploads": [503] * 6})
+        labels = _CheckpointLabels()
+        worker = self.worker(srv, StubRunner(checkpoint_at=(1, 3)), telemetry=labels)
+        with mock.patch.object(worker_module, "bundle_directory", wraps=bundle_directory) as pack:
+            self.assertEqual(worker.run_once()["status"], "completed")
+        self.assertEqual(pack.call_count, 3)  # two checkpoints and the final model
+        self.assertEqual((labels.reasons, labels.failed), (["periodic"], ["periodic"]))
+        self.assertEqual([c["step"] for c in srv.bodies("checkpoints")], [3])
+        self.assertEqual([b["kind"] for b in srv.bodies("uploads")][-2:], ["artifact", "checkpoint"])
+
+    def test_new_checkpoint_and_final_model_take_disk_priority_over_pending_backup(self) -> None:
+        for target in ("artifact", "checkpoint-3"):
+            with self.subTest(target=target):
+                srv = self.server(jobs=[train_job()], fail_next={"uploads": [503] * 3})
+                attempts = []
+
+                def pack(source, path, **kwargs):
+                    if path.name == f"{target}.grad.tar.gz":
+                        attempts.append((path.parent / "checkpoint-1.grad.tar.gz").exists())
+                        if attempts[-1]:
+                            path.write_bytes(b"partial")
+                            raise OSError(errno.ENOSPC, "disk full")
+                    return bundle_directory(source, path, **kwargs)
+
+                steps = (1,) if target == "artifact" else (1, 3)
+                with mock.patch.object(worker_module, "bundle_directory", side_effect=pack):
+                    worker = self.worker(srv, StubRunner(checkpoint_at=steps))
+                    self.assertEqual(worker.run_once()["status"], "completed")
+                self.assertEqual(attempts, [True, False])
+                self.assertEqual(srv.bodies("uploads")[-1]["kind"], "artifact")
+                self.assertEqual([c["step"] for c in srv.bodies("checkpoints")], list(steps[1:]))
+
+    def test_replay_ticket_conflict_still_reports_final_usage(self) -> None:
+        for status in (404, 409):
+            srv = self.server(jobs=[train_job()], fail_next={"uploads": [503] * 3 + [None, status]})
+            labels = _CheckpointLabels()
+            self.worker(srv, telemetry=labels).run_once()
+            self.assertEqual((labels.reasons, labels.failed), ([], ["periodic"]))
+            self.assertEqual(srv.bodies("uploads")[-1]["kind"], "checkpoint")
+            self.assertGreater(srv.bodies("complete")[0]["tokens_processed"], 0)
+
+    def test_replay_registration_conflict_does_not_report_a_lost_save(self) -> None:
+        srv = self.server(jobs=[train_job()], fail_next={"checkpoints": [0, 0, 0, 409]})
+        labels = _CheckpointLabels()
+        with mock.patch.object(worker_module, "_log") as log:
+            self.assertEqual(self.worker(srv, telemetry=labels).run_once()["status"], "completed")
+        self.assertEqual(len(srv.calls("checkpoints")), 4)
+        self.assertEqual(labels.conflicts, ["periodic"])
+        self.assertEqual((labels.reasons, labels.failed), ([], []))
+        self.assertFalse(any("was not saved" in call.args[0] for call in log.call_args_list))
+        self.assertGreater(srv.bodies("complete")[0]["tokens_processed"], 0)
+
+    def test_explicit_lease_loss_stops_checkpoint_replay(self) -> None:
+        srv = self.server()
+        worker = self.worker(srv)
+        for status, code in ((404, "trainer_job_not_found"), (404, "job_not_found"), (409, "lease_lost")):
+            with self.subTest(code=code):
+                state = worker_module._JobState(job_id="job", attempt=1)
+                with mock.patch.object(srv, "dispatch", return_value=srv._problem(status, code)):
+                    with self.assertRaises(worker_module.LeaseLost):
+                        worker._post(state, "uploads", {"kind": "checkpoint"}, deadline=time.monotonic() + 10)
+                self.assertTrue(state.lease_lost)
+
+    def test_replay_uses_one_bounded_storage_attempt(self) -> None:
+        srv = self.server(jobs=[train_job()], fail_next={"uploads": [503] * 3})
+        labels = _CheckpointLabels()
+        worker = self.worker(srv, telemetry=labels)
+        put = worker.client.put_file
+
+        def unavailable(url, path, headers, **options):
+            if path.name.startswith("checkpoint-"):
+                srv.put_status = 503
+            return put(url, path, headers, **options)
+
+        with mock.patch.object(worker.client, "put_file", side_effect=unavailable) as calls:
+            self.assertEqual(worker.run_once()["status"], "completed")
+        self.assertEqual((labels.reasons, labels.failed), ([], ["periodic"]))
+        self.assertEqual(calls.call_args.kwargs["attempts"], 1)
+        self.assertLessEqual(calls.call_args.kwargs["deadline"], time.monotonic() + 10)
+        self.assertEqual(sum(r.method == "PUT" for r in srv.requests), 2)
+
+    def test_failed_registration_retries_once_without_failing_the_run(self) -> None:
+        srv = self.server(jobs=[train_job()], checkpoint_status=503)
+        self.assertEqual(self.worker(srv).run_once()["status"], "completed")
+        uploads = srv.bodies("uploads")
+        self.assertEqual([u["kind"] for u in uploads], ["checkpoint", "artifact", "checkpoint"])
+        self.assertEqual(uploads[0]["sha256"], uploads[2]["sha256"])
+
+    def test_private_worker_resumes_partial_prewarm_only_while_reserved(self) -> None:
+        srv = self.server(jobs=[train_job(), train_job()])
+        worker = self.worker(srv, gpu={"name": "L40S"}, prewarm_kernels=True)
+        worker.prewarm_device = "cuda:0"
+        warm = mock.Mock()
+        warm.stop.return_value = True
+        warm.alive.return_value = False
+        with (
+            mock.patch.dict(os.environ, GRAD_COMPUTE_LOCK=str(Path(self.tmp.name) / "gpu.lock")),
+            mock.patch.object(worker_module, "_triton_entries", return_value=10),
+            mock.patch.object(worker_module.prewarm.Prewarm, "start", side_effect=[warm, None]) as start,
+        ):
+            for _ in range(2):
+                self.assertEqual(worker._poll()["status"], "completed")
+                self.assertFalse(worker._prewarm_resume)
+                self.assertIsNone(worker._compute_fd)
+            warm.stop.assert_called_once()
+            self.assertEqual(start.call_count, 2)
+            for call in start.call_args_list:
+                self.assertEqual(call, mock.call("L40S", device="cuda:0", compute_fd=mock.ANY))
+                self.assertIsInstance(call.kwargs["compute_fd"], int)
+
     def test_a_saved_checkpoint_whose_report_fails_is_not_counted_lost(self) -> None:
         # Steps 1 and 3 fail to upload; step 2 registers, then reporting it raises. Step 2
-        # is saved, not lost, and ends the streak, so step 3's failure warns again.
+        # ends the streak, so step 3 warns again before its retry succeeds.
         for error in (RuntimeError("telemetry is down"), ServerError(503, "down", "push failed", "push")):
             with self.subTest(error=type(error).__name__):
                 srv = self.server(jobs=[train_job()], fail_next={"uploads": [500, 500, 500, None, 500, 500, 500]})
@@ -1181,13 +1350,14 @@ sys.exit(worker.serve_forever())
                 worker = self.worker(srv, StubRunner(checkpoint_at=(1, 2, 3)), telemetry=labels)
                 with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                     self.assertEqual(worker.run_once()["status"], "completed")
-                self.assertEqual([c["step"] for c in srv.bodies("checkpoints")], [2])
-                self.assertEqual((labels.reasons, labels.failed), (["periodic"], ["periodic", "periodic"]))
+                self.assertEqual([c["step"] for c in srv.bodies("checkpoints")], [2, 3])
+                self.assertEqual((labels.reasons, labels.failed), (["periodic"] * 2, ["periodic"]))
                 warnings = [e["message"] for e in srv.bodies("events") if e["type"] == "warning"]
-                lost = [w for w in warnings if "was not saved" in w]
-                self.assertEqual(len(lost), 2, warnings)
-                self.assertIn("step 1", lost[0])
-                self.assertIn("step 3", lost[1])
+                retries = [w for w in warnings if "will retry" in w]
+                self.assertEqual(len(retries), 2, warnings)
+                self.assertIn("step 1", retries[0])
+                self.assertIn("step 3", retries[1])
+                self.assertFalse(any("was not saved" in w for w in warnings))
 
     def test_reclaimed_compute_without_time_to_save_hands_back_at_once(self) -> None:
         srv = self.server(jobs=[train_job()])
@@ -1569,6 +1739,17 @@ sys.exit(worker.serve_forever())
         worker.recipe_runner_factory = factory
         worker.run_once()
         self.assertIn("Unsupported recipe kind", srv.bodies("complete")[0]["error"])
+
+    def test_checkpoint_conflict_rearms_warning_without_counting_a_save(self) -> None:
+        srv = self.server(jobs=[train_job()], fail_next={"checkpoints": [422, 409, 422]})
+        labels = _CheckpointLabels()
+        runner = StubRunner(steps=4, checkpoint_at=(1, 2, 3))
+        self.assertEqual(self.worker(srv, runner, telemetry=labels).run_once()["status"], "completed")
+        warnings = [e["message"] for e in srv.bodies("events") if e.get("type") == "warning"]
+        self.assertEqual(len(warnings), 2)
+        self.assertIn("checkpoint at step 1 was not saved", warnings[0])
+        self.assertIn("checkpoint at step 3 was not saved", warnings[1])
+        self.assertEqual((labels.reasons, labels.conflicts, labels.failed), ([], ["periodic"], ["periodic"] * 2))
 
     def test_checkpoint_conflict_is_ignored(self) -> None:
         srv = self.server(jobs=[train_job()], checkpoint_status=409)
@@ -2516,7 +2697,7 @@ sys.exit(worker.serve_forever())
         prewarm.stop.side_effect = lambda: phases.append(worker._current.phase if worker._current else None)
         with mock.patch.object(worker_module.prewarm.Prewarm, "start", return_value=prewarm) as start:
             worker._start_prewarm()
-        start.assert_called_once_with("NVIDIA H100", device="cuda:0")
+        start.assert_called_once_with("NVIDIA H100", device="cuda:0", compute_fd=None)
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(worker.run_once()["status"], "completed")
         self.assertEqual(phases, ["loading_model"])  # stopped once, as the job left its load for its first step
@@ -2598,7 +2779,7 @@ sys.exit(worker.serve_forever())
             mock.patch.object(worker_module.prewarm.Prewarm, "start", return_value=None) as start,
         ):
             self.assertEqual(worker._serve(), 0)
-        start.assert_called_once_with("NVIDIA H100", device="cuda:0")  # once, at the second idle poll
+        start.assert_called_once_with("NVIDIA H100", device="cuda:0", compute_fd=None)  # once, at the second idle poll
         self.assertFalse(worker._prewarm_resume)
         self.assertIsNone(worker._prewarm_stuck)
 

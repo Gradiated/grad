@@ -1,25 +1,37 @@
 //! Byte budgets used by both planning and final worker admission.
-use super::{err, CliResult};
+use super::{CliError, CliResult};
+pub(super) const INSUFFICIENT: &str = "insufficient_memory";
+#[cfg(unix)]
+pub(super) const PROBE_FAILED: &str = "memory_probe_failed";
 pub(super) const CHECKPOINTS: u64 = 8;
+pub(super) const HOST_OVERHEAD: u64 = 512 << 20;
 
 // Qwen3.5 stores K and V in two-byte elements on full attention layers.
 // Budget fp32 recurrent state for the active sequence and eight checkpoints.
 // Keep the original generic estimate for user-provided files.
-pub fn estimate(id: &str, bytes: u64, context: u32) -> u64 {
+fn layout(id: &str) -> Option<(u64, u64, u64)> {
     // (transformer blocks, KV heads, recurrent value heads)
-    let layout: Option<(u64, u64, u64)> = match id {
+    match id {
         "qwen/qwen3.5-0.8b" | "qwen/qwen3.5-2b" => Some((24, 2, 16)),
         "qwen/qwen3.5-4b" | "qwen/qwen3.5-9b" => Some((32, 4, 32)),
         "qwen/qwen3.8-27b" => Some((64, 4, 48)),
         _ => None,
-    };
-    let (per_token, recurrent) = layout.map_or((65536, 0), |(blocks, kv, heads)| {
-        let attention = blocks / 4;
-        let kv_bytes = attention * kv * 256 * 2 * 2;
-        let state_bytes = (blocks - attention) * heads * 128 * 128 * 4;
-        (kv_bytes, state_bytes * (1 + CHECKPOINTS))
-    });
-    bytes.saturating_add(512 * 1024 * 1024 + recurrent + u64::from(context) * per_token)
+    }
+}
+
+pub(super) fn recurrent_state(id: &str) -> Option<u64> {
+    layout(id).map(|(blocks, _, heads)| (blocks - blocks / 4) * heads * 128 * 128 * 4)
+}
+
+// Even a full GPU offload keeps recurrent snapshots on the host.
+pub(super) fn minimum_host(id: &str) -> u64 {
+    HOST_OVERHEAD + recurrent_state(id).unwrap_or_default() * CHECKPOINTS
+}
+
+pub fn estimate(id: &str, bytes: u64, context: u32) -> u64 {
+    let per_token = layout(id).map_or(65536, |(blocks, kv, _)| blocks / 4 * kv * 256 * 2 * 2);
+    let recurrent = recurrent_state(id).unwrap_or_default() * (1 + CHECKPOINTS);
+    bytes.saturating_add(HOST_OVERHEAD + recurrent + u64::from(context) * per_token)
 }
 
 #[test]
@@ -31,18 +43,154 @@ fn context_cost_uses_only_attention_layers() {
     ] {
         assert_eq!(estimate(id, 0, 8193) - estimate(id, 0, 8192), per_token);
     }
+    assert_eq!(minimum_host("file"), HOST_OVERHEAD);
+    assert_eq!(minimum_host("qwen/qwen3.8-27b"), (512 + 8 * 144) << 20);
     assert_eq!(estimate("file", u64::MAX, u32::MAX), u64::MAX);
 }
 pub fn fits(required: u64, available: u64) -> bool {
     available == 0 || required <= available.saturating_mul(9) / 10
 }
+// A zero reading means unknown. A retry after device allocation failed may
+// move weights and cache to the host, so it needs positive evidence of room.
+pub(super) fn require_retry_budget(available: u64) -> CliResult {
+    if available == 0 {
+        return Err(CliError::general(INSUFFICIENT,
+            "Cannot verify available host memory after GPU allocation failed. Reduce context or quantization."));
+    }
+    Ok(())
+}
+
 pub fn check(required: u64, available: u64) -> CliResult {
     if fits(required, available) {
         Ok(())
     } else {
-        Err(err(format!("Insufficient memory. Estimated {required} bytes with {available} available. Stop another model or reduce context or quantization.")))
+        Err(CliError::general(INSUFFICIENT, format!("Insufficient memory. Estimated {required} bytes with {available} available. Stop another model or reduce context or quantization.")))
     }
 }
+
+#[derive(Clone, Copy)]
+pub(super) struct HostProjection {
+    pub bytes: u64,
+    pub mapped: u64,
+    pub shared: u64,
+}
+
+pub(super) fn resident_anon(status: &str) -> Option<u64> {
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("RssAnon:"))
+        .and_then(|value| value.trim().strip_suffix(" kB")?.trim().parse::<u64>().ok())
+        .and_then(|kb| kb.checked_mul(1024))
+}
+
+impl HostProjection {
+    // Pending workers have no PID before spawn or between attempts.
+    pub(super) fn reserved_for(self, pid: u32) -> Reservation {
+        if pid != 0 && cfg!(target_os = "linux") {
+            if let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) {
+                let driver = if self.shared > 0 {
+                    resident_gpu_memory(pid)
+                } else {
+                    0
+                };
+                return self.reserve(&status, driver);
+            }
+        }
+        self.reserve("", 0)
+    }
+
+    // Linux already deducts resident anonymous pages from MemAvailable. Keep
+    // file-backed weights reserved even when the kernel could reclaim them.
+    pub(super) fn reserve(self, status: &str, driver: u64) -> Reservation {
+        let resident = resident_anon(status).unwrap_or_default();
+        Reservation {
+            mapped: self.mapped,
+            outstanding: self
+                .bytes
+                .saturating_sub(self.mapped)
+                .saturating_sub(resident)
+                .saturating_sub(driver.min(self.shared)),
+        }
+    }
+}
+
+#[test]
+fn resident_buffers_reduce_the_reservation_but_never_release_mapped_weights() {
+    let host = HostProjection {
+        bytes: 10 << 20,
+        mapped: 3 << 20,
+        shared: 0,
+    };
+    assert_eq!(
+        host.reserve("RssFile: 4096 kB\nRssAnon:\t2048 kB\n", 0)
+            .total(),
+        8 << 20
+    );
+    assert_eq!(host.reserve("RssAnon: 16384 kB", 0).total(), host.mapped);
+    assert_eq!(host.reserve("RssAnon: unknown", 0).total(), host.bytes);
+    assert_eq!(host.reserve("", 0).total(), host.bytes);
+}
+
+// A driver may expose the same buffers through several descriptors. Use
+// the largest reported resident system heap, never dedicated VRAM or totals.
+pub(super) fn resident_gpu_memory(pid: u32) -> u64 {
+    use std::fs;
+    let root = std::path::PathBuf::from(format!("/proc/{pid}"));
+    fs::read_dir(root.join("fdinfo"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let device = fs::read_link(root.join("fd").join(entry.file_name())).ok()?;
+            if !device.starts_with("/dev/dri") {
+                return None;
+            }
+            fs::read_to_string(entry.path())
+                .ok()?
+                .lines()
+                .filter_map(resident_heap)
+                .max()
+        })
+        .max()
+        .unwrap_or_default()
+}
+
+fn resident_heap(line: &str) -> Option<u64> {
+    let (key, value) = line.split_once(':')?;
+    if !matches!(
+        key,
+        "drm-resident-gtt" | "drm-memory-gtt" | "drm-resident-system" | "drm-resident-system0"
+    ) {
+        return None;
+    }
+    let mut fields = value.split_whitespace();
+    let size = fields.next()?.parse::<u64>().ok()?;
+    size.checked_mul(match fields.next() {
+        Some("KiB") => 1024,
+        Some("MiB") => 1 << 20,
+        None => 1,
+        _ => return None,
+    })
+}
+
+#[test]
+fn shared_memory_credit_is_bounded_by_the_selected_heap() {
+    let host = HostProjection {
+        bytes: 10 << 20,
+        mapped: 1 << 20,
+        shared: 4 << 20,
+    };
+    let status = "RssAnon: 2048 kB";
+    let driver = resident_heap("drm-resident-gtt: 3072 KiB").unwrap();
+    assert_eq!(host.reserve(status, driver).total(), 5 << 20);
+    assert_eq!(host.reserve(status, 8 << 20).total(), 4 << 20);
+    assert_eq!(host.reserve(status, 0).total(), 8 << 20);
+    assert_eq!(resident_heap("drm-resident-system0: 3 MiB"), Some(driver));
+    assert_eq!(resident_heap("drm-resident-vram: 3 MiB"), None);
+    assert_eq!(resident_heap("drm-total-gtt: 3 MiB"), None);
+    assert_eq!(resident_heap("drm-resident-gtt: invalid"), None);
+}
+
 fn host_budget(host: u64, reserved: u64) -> u64 {
     if host == 0 {
         0
@@ -51,7 +199,21 @@ fn host_budget(host: u64, reserved: u64) -> u64 {
     }
 }
 
-pub(super) fn available_memory(reserved: u64) -> u64 {
+// Mapped weights can already appear in the cgroup working set. Future
+// buffers (including context snapshots) have not been charged there yet.
+#[derive(Default, Clone, Copy)]
+pub(super) struct Reservation {
+    pub mapped: u64,
+    pub outstanding: u64,
+}
+
+impl Reservation {
+    fn total(self) -> u64 {
+        self.mapped.saturating_add(self.outstanding)
+    }
+}
+
+pub(super) fn available_memory(reserved: Reservation) -> u64 {
     #[cfg(target_os = "macos")]
     {
         static RAM: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| {
@@ -62,7 +224,7 @@ pub(super) fn available_memory(reserved: u64) -> u64 {
                 .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse().ok())
                 .unwrap_or_default()
         });
-        host_budget(*RAM, reserved)
+        host_budget(*RAM, reserved.total())
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -70,7 +232,7 @@ pub(super) fn available_memory(reserved: u64) -> u64 {
     }
 }
 #[cfg(not(target_os = "macos"))]
-fn linux_budget(reserved: u64) -> u64 {
+fn linux_budget(reserved: Reservation) -> u64 {
     use std::{fs, path::Path};
     let linux = fs::read_to_string("/proc/meminfo").unwrap_or_default();
     let host = linux
@@ -87,7 +249,7 @@ fn linux_budget(reserved: u64) -> u64 {
         .unwrap_or("");
     // MemAvailable includes reclaimable mappings. A cgroup's working set
     // already includes active weights, so reserve them only on the host side.
-    let mut budget = host_budget(host, reserved);
+    let mut budget = host_budget(host, reserved.total());
     // A nested cgroup can share a tighter parent limit with sibling workers.
     for path in Path::new(relative).ancestors() {
         if !path
@@ -105,9 +267,9 @@ fn linux_budget(reserved: u64) -> u64 {
         if let Some(cap) = read("memory.max") {
             let used = read("memory.current").map(|current| {
                 let stats = fs::read_to_string(dir.join("memory.stat")).unwrap_or_default();
-                working_set(current, &stats, reserved)
+                working_set(current, &stats, reserved.mapped)
             });
-            budget = headroom(budget, Some(cap), used);
+            budget = headroom(budget, Some(cap), used, reserved.outstanding);
         }
     }
     budget
@@ -115,7 +277,7 @@ fn linux_budget(reserved: u64) -> u64 {
 // A just-downloaded GGUF is already charged to memory.current. Discount
 // clean inactive file pages that the kernel can reclaim under pressure.
 #[cfg(any(test, not(target_os = "macos")))]
-fn working_set(current: u64, stats: &str, reserved: u64) -> u64 {
+fn working_set(current: u64, stats: &str, mapped_weights: u64) -> u64 {
     let count = |key: &str| {
         stats
             .lines()
@@ -129,7 +291,7 @@ fn working_set(current: u64, stats: &str, reserved: u64) -> u64 {
     };
     // Keep mapped weights charged even if their pages have aged off the active list.
     let inactive = count("inactive_file");
-    let mapped = count("file_mapped").min(reserved);
+    let mapped = count("file_mapped").min(mapped_weights);
     let reclaimable = inactive
         .saturating_sub(mapped.saturating_sub(count("active_file")))
         .saturating_sub(count("file_dirty"))
@@ -137,9 +299,13 @@ fn working_set(current: u64, stats: &str, reserved: u64) -> u64 {
     current.saturating_sub(reclaimable)
 }
 #[cfg(any(test, not(target_os = "macos")))]
-fn headroom(host: u64, limit: Option<u64>, used: Option<u64>) -> u64 {
+fn headroom(host: u64, limit: Option<u64>, used: Option<u64>, outstanding: u64) -> u64 {
     // Zero denotes an unknown budget elsewhere. Keep a known exhausted budget finite.
-    let remaining = limit.map(|cap| cap.saturating_sub(used.unwrap_or_default()).max(1));
+    let remaining = limit.map(|cap| {
+        cap.saturating_sub(used.unwrap_or_default())
+            .saturating_sub(outstanding)
+            .max(1)
+    });
     if host == 0 {
         return remaining.unwrap_or_default();
     }
@@ -148,10 +314,40 @@ fn headroom(host: u64, limit: Option<u64>, used: Option<u64>) -> u64 {
 
 #[test]
 fn memory_budget_accounts_for_existing_cgroup_usage() {
-    assert_eq!(headroom(100, Some(75), Some(25)), 50);
-    assert_eq!(headroom(20, Some(75), Some(25)), 20);
-    assert_eq!(headroom(100, Some(75), Some(80)), 1);
-    assert_eq!(headroom(100, None, Some(25)), 100);
+    assert_eq!(headroom(100, Some(75), Some(25), 0), 50);
+    assert_eq!(headroom(20, Some(75), Some(25), 0), 20);
+    assert_eq!(headroom(100, Some(75), Some(80), 0), 1);
+    assert_eq!(headroom(100, None, Some(25), 0), 100);
+}
+
+#[test]
+fn cgroup_reserves_future_buffers_only_until_they_become_resident() {
+    let host = HostProjection {
+        bytes: 10 << 20,
+        mapped: 3 << 20,
+        shared: 0,
+    };
+    for mib in [0, 2, 7] {
+        let reservation = host.reserve(&format!("RssAnon: {} kB", mib * 1024), 0);
+        let used = working_set(
+            (3 + mib) << 20,
+            "file_mapped 3145728\ninactive_file 3145728",
+            reservation.mapped,
+        );
+        assert_eq!(
+            headroom(
+                64 << 20,
+                Some(16 << 20),
+                Some(used),
+                reservation.outstanding
+            ),
+            6 << 20
+        );
+        assert_eq!(
+            headroom(64 << 20, Some(9 << 20), Some(used), reservation.outstanding),
+            1
+        );
+    }
 }
 
 #[test]
@@ -165,8 +361,8 @@ fn loaded_weights_are_reserved_once_on_each_budget() {
             10 - active
         );
         let used = working_set(10, &stats, 8);
-        assert_eq!(headroom(host, Some(16), Some(used)), 8);
-        assert_eq!(headroom(host_budget(13, 8), Some(16), Some(used)), 5);
+        assert_eq!(headroom(host, Some(16), Some(used), 0), 8);
+        assert_eq!(headroom(host_budget(13, 8), Some(16), Some(used), 0), 5);
     }
     assert_eq!(host_budget(8, 8), 1);
     assert_eq!(host_budget(0, 8), 0);

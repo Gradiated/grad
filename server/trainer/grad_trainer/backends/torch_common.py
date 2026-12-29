@@ -10,7 +10,7 @@ import random
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterable, Iterator, Sequence
+from typing import Any, Callable, Iterable, Iterator, Sequence
 
 import torch
 import torch.nn.functional as F
@@ -113,12 +113,15 @@ def load_causal_lm(
         "quantization_config": quantization_config,
         "device_map": {"": device},
     }
+    # Use installed kernels (e.g. FLA). Transformers otherwise fetches extra
+    # Hub kernels on train(), even for an already cached, offline model.
     model = (cls or AutoModelForCausalLM).from_pretrained(
         str(resolved.path),
         dtype=pick_dtype(device),
         attn_implementation={"text_config": impl} if cls is not None else impl,
         use_safetensors=True if safetensors_only else None,
         trust_remote_code=False,
+        use_kernels=False,
         **placement,
     )
     model.config.use_cache = False
@@ -153,6 +156,7 @@ def load_text_prefix(resolved: ResolvedModel, device: torch.device, layers: int)
         dtype=pick_dtype(device),
         attn_implementation={"text_config": "sdpa"} if cls is not None else "sdpa",
         trust_remote_code=False,
+        use_kernels=False,
     )
     inner = model.model
     decoder = inner.language_model if cls is not None else inner
@@ -362,11 +366,20 @@ def applied_lora_settings(model: Any, adapter: dict[str, Any]) -> dict[str, Any]
     return settings
 
 
-def _enable_gradient_checkpointing(model: Any) -> None:
+def _enable_gradient_checkpointing(model: Any, *, projector: bool) -> None:
+    # Qwen3.5 text blocks take a differentiable hidden state and return one
+    # tensor. Reentrant replay avoids recording their forward graphs on CUDA.
+    # Keep the more general path for quantized bases and trainable vision towers.
+    reentrant = (
+        model.config.model_type == "qwen3_5"
+        and nvidia(model.device)
+        and not getattr(model, "is_loaded_in_4bit", False)
+        and not projector
+    )
     if hasattr(model, "activation_checkpointing_enable"):
-        model.activation_checkpointing_enable(activation_checkpointing_kwargs={"use_reentrant": False})
-    else:  # pragma: no cover - transformers before the rename
-        model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+        model.activation_checkpointing_enable(activation_checkpointing_kwargs={"use_reentrant": reentrant})
+    else:  # transformers before the rename
+        model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": reentrant})
     model.enable_input_require_grads()
     # from_pretrained returns the model in eval mode, and transformers only checkpoints layers
     # while `module.training` is True; without this, checkpointing is silently a no-op.
@@ -415,7 +428,7 @@ def apply_lora(model: Any, adapter: dict[str, Any], gradient_checkpointing: bool
         task_type="CAUSAL_LM",
     )
     if gradient_checkpointing:
-        _enable_gradient_checkpointing(model)
+        _enable_gradient_checkpointing(model, projector=settings["train_multimodal_projector"])
     peft_model = get_peft_model(model, config)
     if gradient_checkpointing:
         peft_model.train()
@@ -479,7 +492,7 @@ def load_lora(
 
     resolved_lora = validate_lora_adapter_dir(adapter_dir, adapter, resolved, model=model)
     if gradient_checkpointing:
-        _enable_gradient_checkpointing(model)
+        _enable_gradient_checkpointing(model, projector=resolved_lora["train_multimodal_projector"])
     peft_model = PeftModel.from_pretrained(model, str(adapter_dir), is_trainable=True)
     if gradient_checkpointing:
         peft_model.train()
@@ -664,16 +677,8 @@ def check_merged_export_fits(base_lm: Any) -> None:
         )
 
 
-def export_merged(
-    model: Any,
-    tokenizer: Any,
-    directory: Path,
-    resolved: ResolvedModel,
-    *,
-    processor: Any = None,
-) -> None:
-    """Merge LoRA into the base weights and save standalone safetensors (destroys the adapter)."""
-    directory.mkdir(parents=True, exist_ok=True)
+def prepare_merged_export(model: Any, tokenizer: Any, *, processor: Any = None) -> Callable[[Path], None]:
+    """Merge LoRA once. Only the disk write can be repeated after the adapter is consumed."""
     merged = model.merge_and_unload()
     declared = getattr(merged.config, "dtype", None) or getattr(merged.config, "torch_dtype", None)
     if declared in (torch.bfloat16, torch.float16, "bfloat16", "float16"):
@@ -682,10 +687,15 @@ def export_merged(
             merged = merged.cpu()
         merged = merged.to(getattr(torch, str(declared).replace("torch.", "")))
     merged.config.use_cache = True
-    merged.save_pretrained(str(directory), safe_serialization=True, max_shard_size="5GB")
-    tokenizer.save_pretrained(str(directory))
-    if processor is not None:
-        processor.save_pretrained(str(directory))
+
+    def save(directory: Path) -> None:
+        directory.mkdir(parents=True, exist_ok=True)
+        merged.save_pretrained(str(directory), safe_serialization=True, max_shard_size="5GB")
+        tokenizer.save_pretrained(str(directory))
+        if processor is not None:
+            processor.save_pretrained(str(directory))
+
+    return save
 
 
 # -- packing --------------------------------------------------------------------------------
@@ -818,16 +828,16 @@ def collate_packed(
 
 CE_CHUNK_POSITIONS = 1024
 # Cross entropy keeps several vocabulary-sized fp32 buffers alive at once.
-_LOCAL_LOGIT_BYTES = 256 * 1024**2
+_LOGIT_BYTES = 256 * 1024**2
 
 
-def _ce_rows(head: Any, h: torch.Tensor, chunk: int | None) -> int:
+def _ce_rows(head: Any, chunk: int | None) -> int:
     if chunk is not None:
         return chunk
     vocab = getattr(head, "out_features", None)
-    if h.device.type not in ("cpu", "mps") or not vocab:
+    if not vocab:
         return CE_CHUNK_POSITIONS
-    rows = _LOCAL_LOGIT_BYTES // (4 * vocab)
+    rows = _LOGIT_BYTES // (4 * vocab)
     return min(CE_CHUNK_POSITIONS, max(1, rows // 16 * 16))
 
 
@@ -963,7 +973,7 @@ def chunked_cross_entropy(
     Bound vocabulary buffers by chunk. Local frozen linear projections save only the
     per-row hidden gradient. Other training heads checkpoint and recompute logits.
     """
-    chunk = _ce_rows(lm_head, h, chunk)
+    chunk = _ce_rows(lm_head, chunk)
     frozen = torch.is_grad_enabled() and h.requires_grad and _frozen_linear(lm_head, h)
     losses: list[torch.Tensor] = []
     correct: list[torch.Tensor] = []
@@ -994,7 +1004,7 @@ def chunked_cross_entropy_with_entropy(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Like :func:`chunked_cross_entropy`, also returning exact per-token Shannon entropy
     ``-sum(p * log p)`` over the chunked logits without holding full-sequence logits in memory."""
-    chunk = _ce_rows(lm_head, h, chunk)
+    chunk = _ce_rows(lm_head, chunk)
     losses: list[torch.Tensor] = []
     correct: list[torch.Tensor] = []
     entropies: list[torch.Tensor] = []
@@ -1062,6 +1072,7 @@ def packed_token_logprobs(
             input_ids=batch.input_ids,
             attention_mask=batch.attention_mask,
             position_ids=None if batch.mm_inputs else batch.position_ids,
+            use_cache=False,  # Nested text decoders can default to caching even when the parent doesn't.
             **varlen,
             **batch.mm_inputs,
         ).last_hidden_state

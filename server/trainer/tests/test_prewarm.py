@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import fcntl
 import io
 import json
 import os
@@ -92,8 +93,14 @@ class PrewarmTests(unittest.TestCase):
             contextlib.redirect_stdout(io.StringIO()) as out,
         ):
             env = {**self.env, "GRAD_WORKER_TOKEN": "gradw_x", "TRAINER_API_KEY": "k", "AWS_SECRET_ACCESS_KEY": "s"}
-            running = prewarm.Prewarm.start("NVIDIA H100", env, device="cuda:1")
-            assert running is not None
+            with tempfile.NamedTemporaryFile() as reservation, open(reservation.name, "ab") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                running = prewarm.Prewarm.start("NVIDIA H100", env, device="cuda:1", compute_fd=lock.fileno())
+                assert running is not None
+                self.addCleanup(running.stop)
+                lock.close()
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(reservation, fcntl.LOCK_EX | fcntl.LOCK_NB)
             package_root = str(Path(prewarm.__file__).resolve().parents[1])
             cmd = spawn.call_args.args[0]
             self.assertEqual(cmd[1:5], ["-I", "-B", "-c", prewarm._ENTRY_POINT])

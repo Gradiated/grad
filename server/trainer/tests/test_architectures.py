@@ -79,6 +79,27 @@ def resolved(name: str):
 
 
 class PackingTests(TorchCase):
+    def test_local_training_skips_hub_kernels_and_decoder_cache(self) -> None:
+        import torch
+        import transformers
+
+        from grad_trainer.backends import torch_common as tc
+
+        model = resolved("qwen3_5")
+        cpu = torch.device("cpu")
+        cls = transformers.Qwen3_5ForConditionalGeneration
+        with mock.patch.object(cls, "from_pretrained", wraps=cls.from_pretrained) as load:
+            lm = tc.load_causal_lm(model, cpu).train()
+            tc.load_text_prefix(model, cpu, layers=1)
+        self.assertEqual([call.kwargs.get("use_kernels") for call in load.call_args_list], [False, False])
+
+        lm.config.get_text_config().use_cache = True
+        batch = tc.collate_packed([[0]], [([1, 2, 3], [False, True, True])], 0, cpu)
+        caches = []
+        with lm.model.register_forward_hook(lambda _, args, out: caches.append(out.cache)):
+            tc.packed_token_losses(lm, batch)
+        self.assertEqual(caches, [None])
+
     def test_inkling_context_limit(self):
         from grad_trainer.backends.torch_common import text_max_len
 
@@ -143,6 +164,53 @@ class PackingTests(TorchCase):
 
 
 class LoraTests(TorchCase):
+    def test_reentrant_replay_is_limited_to_dense_cuda_text_lora(self) -> None:
+        from grad_trainer.backends import torch_common as tc
+
+        for family, cuda, nf4, projector, expected in (
+            ("qwen3_5", True, False, False, True),
+            ("qwen3_5", False, False, False, False),
+            ("qwen3_5", True, True, False, False),
+            ("qwen3_5", True, False, True, False),
+            ("qwen3_5_moe", True, False, False, False),
+        ):
+            model = mock.Mock(is_loaded_in_4bit=nf4)
+            model.config.model_type = family
+            with mock.patch.object(tc, "nvidia", return_value=cuda):
+                tc._enable_gradient_checkpointing(model, projector=projector)
+            model.activation_checkpointing_enable.assert_called_once_with(
+                activation_checkpointing_kwargs={"use_reentrant": expected}
+            )
+            model.enable_input_require_grads.assert_called_once()
+
+            del model.activation_checkpointing_enable
+            with mock.patch.object(tc, "nvidia", return_value=cuda):
+                tc._enable_gradient_checkpointing(model, projector=projector)
+            model.gradient_checkpointing_enable.assert_called_once_with(
+                gradient_checkpointing_kwargs={"use_reentrant": expected}
+            )
+
+    def test_qwen_checkpoint_replay_matches_frozen_base_gradients(self) -> None:
+        import torch
+
+        from grad_trainer.backends import torch_common as tc
+
+        res = resolved("qwen3_5")
+        gradients = []
+        for reentrant in (False, True):
+            base = tc.load_causal_lm(res, torch.device("cpu"))
+            torch.manual_seed(7)
+            with mock.patch.object(tc, "nvidia", return_value=reentrant):
+                model = tc.apply_lora(base, {"rank": 4, "alpha": 8}, gradient_checkpointing=True)
+            ids = torch.tensor([[2, 5, 11, 3]])
+            model(input_ids=ids, labels=ids, use_cache=False).loss.backward()
+            self.assertTrue(all(p.grad is None for p in model.parameters() if not p.requires_grad))
+            grads = {k: p.grad for k, p in tc.trainable_named(model).items()}
+            self.assertTrue(grads and all(g is not None for g in grads.values()))
+            self.assertTrue(any(g.count_nonzero() for g in grads.values()))
+            gradients.append(grads)
+        torch.testing.assert_close(*gradients)
+
     def test_only_the_language_model_is_adapted_and_the_adapter_reloads(self) -> None:
         import torch
         from peft import PeftModel

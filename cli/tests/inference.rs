@@ -411,7 +411,10 @@ if weights.name=='slow.gguf' or weights.with_suffix('.pause').exists():
   if time.monotonic()>deadline: sys.exit(1)
   time.sleep(0.02)
 revision=weights.read_text() if weights.name=='revision.gguf' else None
-if revision=='unloadable': sys.exit(1)
+if revision=='unloadable':
+ import signal,resource
+ resource.setrlimit(resource.RLIMIT_CORE,(0,0))
+ os.kill(os.getpid(),signal.SIGBUS)
 if weights.with_suffix('.fail').exists():
  with weights.with_suffix('.fail').open('a') as f: f.write('x')
  sys.exit(1)
@@ -467,6 +470,103 @@ fn kill_worker(pid: u64) {
         assert!(std::time::Instant::now() < deadline, "worker did not exit");
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn offline_cpu_can_reuse_accelerated_builds_with_hidden_gpus() {
+    for (backend, mask, device) in [
+        ("cuda-x64", "CUDA_VISIBLE_DEVICES", "auto"),
+        ("cuda-x64", "CUDA_VISIBLE_DEVICES", "cpu"),
+        ("vulkan-x64", "HIP_VISIBLE_DEVICES", "auto"),
+        ("vulkan-x64", "HIP_VISIBLE_DEVICES", "cpu"),
+        ("vulkan-x64", "ROCR_VISIBLE_DEVICES", "cpu"),
+    ] {
+        let home = TempDir::new().unwrap();
+        let _stop = StopWorkers(&home);
+        let release: Value =
+            serde_json::from_str(include_str!("../src/native/releases.json")).unwrap();
+        let dir = home
+            .path()
+            .join(".local/share/gradiated/local/inference-v2")
+            .join(release["engines"][backend]["sha256"].as_str().unwrap());
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)
+            .unwrap();
+        let binary = dir.join("llama-server");
+        std::fs::rename(fake_worker(&home), &binary).unwrap();
+        let model = home.path().join("override.gguf");
+        std::fs::write(&model, "weights").unwrap();
+        use std::os::unix::ffi::OsStrExt;
+        let response = result(
+            grad(&home).env(mask, "-1").env(
+                "LD_LIBRARY_PATH",
+                std::ffi::OsStr::from_bytes(b"/tmp/invalid-\xff"),
+            ),
+            &[
+                "infer",
+                model.to_str().unwrap(),
+                "hello",
+                "--local",
+                "--offline",
+                "--device",
+                device,
+            ],
+        );
+        assert_eq!(response["ok"], true, "{response}");
+        let ps = result(&mut grad(&home), &["ps"]);
+        assert_eq!(ps["data"][0]["profile"], "cpu", "{ps}");
+        let args = std::fs::read_to_string(model.with_extension("args")).unwrap();
+        assert!(args.contains(r#""--device", "none""#), "{args}");
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn cached_cuda_override_respects_the_served_workers_device_mask() {
+    let home = TempDir::new().unwrap();
+    let _stop = StopWorkers(&home);
+    let release: Value = serde_json::from_str(include_str!("../src/native/releases.json")).unwrap();
+    let dir = home
+        .path()
+        .join(release["engines"]["cuda-x64"]["sha256"].as_str().unwrap());
+    std::fs::create_dir(&dir).unwrap();
+    let binary = dir.join("llama-server");
+    std::fs::rename(fake_worker(&home), &binary).unwrap();
+    let model = home.path().join("override.gguf");
+    std::fs::write(&model, "weights").unwrap();
+    let id = model.to_str().unwrap();
+    let run = |mask: &str, args: &[&str]| {
+        result(
+            grad(&home)
+                .env("GRAD_LLAMA_SERVER", &binary)
+                .env("CUDA_VISIBLE_DEVICES", mask),
+            args,
+        )
+    };
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+        .to_string();
+    let served = run(
+        "0",
+        &["serve", id, "--detach", "--offline", "--port", &port],
+    );
+    assert_eq!(served["ok"], true, "{served}");
+    let request = ["infer", id, "prompt", "--local", "--offline"];
+    let excluded = run("1", &request);
+    assert!(
+        excluded["error"]["message"]
+            .as_str()
+            .is_some_and(|s| s.contains("in use")),
+        "{excluded}"
+    );
+    assert_eq!(run("0", &request)["ok"], true);
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -830,6 +930,41 @@ fn queued_serve_replaces_an_idle_worker_that_exits_during_startup() {
     );
     assert_eq!(reloaded["context"], 4096);
     assert_ne!(reloaded["pid"].as_u64().unwrap(), original);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn oversized_gguf_replacement_preserves_the_idle_worker() {
+    use std::fs;
+    let home = TempDir::new().unwrap();
+    let worker = fake_worker(&home);
+    let _stop = StopWorkers(&home);
+    let run = |args: &[&str]| result(grad(&home).env("GRAD_LLAMA_SERVER", &worker), args);
+    let model = home.path().join("idle.gguf");
+    fs::write(&model, "weights").unwrap();
+    let infer = || {
+        run(&[
+            "infer",
+            model.to_str().unwrap(),
+            "test",
+            "--local",
+            "--offline",
+        ])
+    };
+    assert_eq!(infer()["ok"], true);
+    let warm = run(&["ps"]);
+    // A sparse file exercises admission without allocating the weights.
+    let oversized = home.path().join("oversized");
+    fs::File::create(&oversized)
+        .unwrap()
+        .set_len(1 << 42)
+        .unwrap();
+    fs::rename(oversized, &model).unwrap();
+    assert!(infer()["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("Insufficient memory"));
+    assert_eq!(run(&["ps"]), warm);
 }
 
 #[cfg(unix)]
@@ -1284,6 +1419,13 @@ async fn dead_worker_uses_new_weights_only_on_explicit_load() {
     assert!(run(&["ps"])["data"][0]["pid"].is_null());
     let refused = run(&["serve", id, "--detach", "--offline", "--port", &port]);
     assert_eq!(refused["ok"], false, "{refused}");
+    assert!(
+        refused["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("checksums"),
+        "{refused}"
+    );
     assert_eq!(
         run(&["ps"])["data"][0]["endpoint"],
         format!("http://127.0.0.1:{port}/v1")
