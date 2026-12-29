@@ -40,13 +40,17 @@ pub fn supported() -> bool {
 pub(super) fn managed_runtime(spec: &Spec) -> Option<String> {
     // Distinguish a custom server from an older manager that omitted the
     // runtime for every LlamaCpp worker. Never expose a user-supplied path.
-    if !spec.managed && spec.execution == Execution::LlamaCpp {
-        return Some("custom".into());
+    match spec.execution {
+        Execution::LlamaCpp => {
+            let key = engine_key(&spec.binary).filter(|key| {
+                spec.managed
+                    || engine_path(&RELEASES.engines[*key]).is_ok_and(|path| spec.binary == path)
+            });
+            Some(key.unwrap_or("custom").to_owned())
+        }
+        Execution::CompactCpu if spec.managed => engine_key(&spec.binary).map(str::to_owned),
+        _ => None,
     }
-    if spec.managed && matches!(spec.execution, Execution::CompactCpu | Execution::LlamaCpp) {
-        return engine_key(&spec.binary).map(str::to_owned);
-    }
-    None
 }
 
 fn engine(execution: Execution, offline: bool, active: Option<&str>) -> CliResult<&'static Asset> {
@@ -63,9 +67,7 @@ fn select_engine(
         CliError::usage("No native runtime for this platform. Set GRAD_LLAMA_SERVER to an installed llama-server.")
     })?;
     let cpu = &RELEASES.engines[platform];
-    let cached = |asset: &Asset| -> CliResult<bool> {
-        Ok(root()?.join(&asset.sha256).join("llama-server").is_file())
-    };
+    let cached = |asset: &Asset| engine_path(asset).map(|p| p.is_file());
     // A warm CPU profile can outlive a change in GPU visibility. Resolve
     // its original build through our own release pins, never a supplied path.
     if execution == Execution::CompactCpu {
@@ -139,6 +141,11 @@ fn warm_compact_profile_keeps_its_managed_runtime() {
         assert!(managed_runtime(&spec).is_none());
         spec.execution = Execution::LlamaCpp;
         assert_eq!(managed_runtime(&spec).as_deref(), Some("custom"));
+        spec.binary = root()
+            .unwrap()
+            .join(&RELEASES.engines[key].sha256)
+            .join("llama-server");
+        assert_eq!(managed_runtime(&spec).as_deref(), Some(key));
     }
 }
 
@@ -184,6 +191,10 @@ pub fn variants(id: &str) -> Value {
     }
     result
 }
+fn engine_path(asset: &Asset) -> CliResult<PathBuf> {
+    Ok(root()?.join(&asset.sha256).join("llama-server"))
+}
+
 pub(super) fn binary(
     execution: Execution,
     offline: bool,
@@ -192,12 +203,7 @@ pub(super) fn binary(
     if let Some(path) = std::env::var_os("GRAD_LLAMA_SERVER") {
         return Ok((fs::canonicalize(path)?, false));
     }
-    Ok((
-        root()?
-            .join(&engine(execution, offline, active)?.sha256)
-            .join("llama-server"),
-        true,
-    ))
+    Ok((engine_path(engine(execution, offline, active)?)?, true))
 }
 pub(super) fn engine_key(bin: &Path) -> Option<&'static str> {
     let dir = bin.parent()?;

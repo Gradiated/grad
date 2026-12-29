@@ -470,6 +470,15 @@ class LoraEngine:
         ]
         return examples, True, group_mm_rows(rows, lengths, media_counts, self.micro_batch_tokens)
 
+    def _adapter_casts(self, has_media: bool) -> Any:
+        if not self._qwen_bf16 or has_media:
+            return contextlib.nullcontext()
+        from peft.helpers import disable_input_dtype_casting
+
+        # Scoring and training must use the same bf16 projections. Leave
+        # FP32 weights to autocast, including during checkpoint replay.
+        return disable_input_dtype_casting(self.model)
+
     def _run_groups(
         self,
         datums: Sequence[Datum],
@@ -482,7 +491,6 @@ class LoraEngine:
         abort: Abort,
         temperature: float = 1.0,
         compute_entropy: bool = False,
-        mixed_precision: bool = False,
     ) -> Iterator[tc.TokenLogprobs]:
         for group in groups:
             if abort is not None and abort():
@@ -500,7 +508,7 @@ class LoraEngine:
                 )
                 batch = replace(batch, mm_inputs=mm_inputs)
             with torch.set_grad_enabled(grad):
-                with tc.autocast(self.device) if mixed_precision else contextlib.nullcontext():
+                with tc.autocast(self.device) if self._qwen_bf16 and not has_media else contextlib.nullcontext():
                     out = tc.packed_token_logprobs(self.lm, batch, temperature, compute_entropy=compute_entropy)
                 yield out
 
@@ -522,9 +530,10 @@ class LoraEngine:
             raise RecipeDataError(f"temperature must be in (0, 2], not {temperature}.")
         self.check_tokens([d.tokens for d in datums])
         examples, has_media, groups = self._plan_micro(datums, mask, paired=paired)
-        yield from self._run_groups(
-            datums, examples, has_media, groups, values, grad=grad, abort=abort, temperature=temperature
-        )
+        with self._adapter_casts(has_media):
+            yield from self._run_groups(
+                datums, examples, has_media, groups, values, grad=grad, abort=abort, temperature=temperature
+            )
 
     def forward_backward(
         self, datums: Sequence[Datum], loss: Loss, *, backward: bool = True, abort: Abort = None, temperature: float = 1.0
@@ -556,15 +565,7 @@ class LoraEngine:
         scalars: dict[str, float] = {}
         maxima: dict[str, float] = {}
         batch_context: dict[str, Any] | None = None
-        mixed_precision = self._qwen_bf16 and not has_media and type(loss) is CrossEntropy
-        casts = contextlib.nullcontext()
-        if mixed_precision:
-            from peft.helpers import disable_input_dtype_casting
-
-            # Autocast handles the FP32 adapter weights. Avoid expanding each
-            # activation to FP32 and back, including during checkpoint replay.
-            casts = disable_input_dtype_casting(self.model)
-        with casts, tc.accumulate_gradients(self.params) if backward else contextlib.nullcontext():
+        with self._adapter_casts(has_media), tc.accumulate_gradients(self.params) if backward else contextlib.nullcontext():
             if prepared.needs_batch_context and len(groups) > 1:
                 state = loss.init_context()  # type: ignore[attr-defined]
                 for out in self._run_groups(
@@ -582,7 +583,6 @@ class LoraEngine:
                 abort=abort,
                 temperature=temperature,
                 compute_entropy=needs_entropy,
-                mixed_precision=mixed_precision,
             ):
                 if prepared.needs_batch_context and batch_context is None:
                     state = loss.init_context()  # type: ignore[attr-defined]

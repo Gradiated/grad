@@ -131,10 +131,6 @@ class AcceleratorTests(TorchCase):
         with patch.object(qwen_kernels, "nvidia", return_value=True):
             torch.testing.assert_close((norm(x), gated(x, gate)), expected)
             with patch.object(torch, "is_autocast_enabled", return_value=True):
-                model.eval()
-                with torch.no_grad():
-                    torch.testing.assert_close((norm(x), gated(x, gate)), expected)
-                model.train()
                 norm(x.float())
                 gated(x, gate.float())
                 rms.assert_not_called()
@@ -145,8 +141,10 @@ class AcceleratorTests(TorchCase):
                 torch.testing.assert_close(rms.call_args.args[1], norm.weight.float() + 1)
                 self.assertEqual(rms.call_args.kwargs["eps"], norm.eps)
                 silu.assert_called_once_with(x, gate, gated.weight, None, eps=gated.variance_epsilon)
-                for training in (True, False):
-                    model.train(training)
+                model.eval()  # frozen base without checkpointing
+                norm(x)
+                gated(x, gate)
+                with torch.no_grad():  # scoring
                     norm(x)
                     gated(x, gate)
                 self.assertEqual((rms.call_count, silu.call_count), (3, 3))

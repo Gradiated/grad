@@ -79,6 +79,45 @@ def resolved(name: str):
 
 
 class PackingTests(TorchCase):
+    def test_trained_qwen_scores_with_the_same_precision_as_training(self):
+        import numpy as np
+        import torch
+        from peft.tuners.lora.layer import Linear
+
+        from grad_trainer.backends import torch_common as tc
+        from grad_trainer.engine import AdamW, LoraEngine, OpAborted
+        from grad_trainer.losses import CrossEntropy, Datum
+
+        device = tc.pick_device()
+        model_id, template = ARCHS["qwen3_5"]
+        build("qwen3_5")
+        engine = LoraEngine.load(
+            model_id, {"kind": "lora", "rank": 4, "alpha": 8}, device=device, seed=3, template_revision=template,
+        )
+        self.addCleanup(engine.close)
+        adapter = next(layer for layer in engine.model.modules() if isinstance(layer, Linear))
+        rows = [Datum(tokens=np.arange(1, 33), weights=np.repeat([0., 1.], 16).astype(np.float32))]
+        # Exercise the same dispatch on CPU CI, using CPU autocast for projections.
+        if device.type == "cpu":
+            engine._qwen_bf16 = True
+            cast = mock.patch.object(tc, "autocast", side_effect=lambda _: torch.autocast("cpu", dtype=torch.bfloat16))
+            cast.start()
+            self.addCleanup(cast.stop)
+        elif not engine._qwen_bf16:
+            self.skipTest("requires bf16 CUDA or CPU")
+        engine.forward_backward(rows, CrossEntropy())
+        engine.optim_step(AdamW(lr=0.01))
+        with self.assertRaises(OpAborted):
+            engine.forward_backward(rows, CrossEntropy(), abort=lambda: True)
+        self.assertTrue(adapter.cast_input_dtype_enabled)
+        _, metrics = engine.forward(rows)
+        self.assertTrue(adapter.cast_input_dtype_enabled)
+        assert metrics is not None
+        for backward in (False, True):
+            training = engine.forward_backward(rows, CrossEntropy(), backward=backward)
+            self.assertAlmostEqual(metrics["loss"], training["loss"], places=5)
+        self.assertTrue(adapter.cast_input_dtype_enabled)
+
     def test_local_training_skips_hub_kernels_and_decoder_cache(self) -> None:
         import torch
         import transformers

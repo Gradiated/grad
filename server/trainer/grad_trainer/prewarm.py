@@ -66,7 +66,7 @@ def passes(shapes: Sequence[Shape] = SHAPES) -> list[Run]:
     return runs
 
 #: Bump to rewarm every worker when the warm-up itself changes.
-VERSION = 3
+VERSION = 4
 
 _PACKAGES = ("torch", "triton", "fla-core", "transformers")
 _MODULES = ("torch", "triton", "fla", "transformers")  # what those packages import as
@@ -204,6 +204,18 @@ def warm(device: Any, runs: Sequence[Run] | None = None, *, hidden: int = 256) -
         out.last_hidden_state.float().square().mean().backward()
         del embeds, mask, out
     if device.type == "cuda":
+        from .backends import torch_common as tc
+
+        if tc.nvidia(device):
+            # One frozen output chunk at the catalog's Qwen3.5 vocabulary
+            # warms both halves of fused cross-entropy, including the VJP.
+            head = torch.nn.Linear(hidden, 248320, bias=False, device=device, dtype=dtype).requires_grad_(False)
+            rows = tc._ce_rows(head, None)
+            h = torch.randn(rows, hidden, device=device, dtype=dtype, requires_grad=True)
+            targets = torch.arange(rows, device=device)
+            with tc.autocast(device):
+                loss, _ = tc.chunked_cross_entropy(head, h, targets)
+            loss.sum().backward()
         torch.cuda.synchronize(device)
 
 

@@ -57,11 +57,10 @@ def _install_norms(model: torch.nn.Module) -> None:
         return
 
     def enabled(layer: Any, x: torch.Tensor) -> bool:
-        # Without checkpointing the frozen base can stay in eval mode. With
-        # checkpointing the first training pass runs without gradients.
+        # Scoring, checkpointed forwards and backward replay must agree.
+        # The engine only enables autocast for text batches, never generation.
         return (
-            (layer.training or torch.is_grad_enabled())
-            and torch.is_autocast_enabled("cuda")
+            torch.is_autocast_enabled("cuda")
             and nvidia(x.device)
             and x.dtype == torch.bfloat16
             and not layer.weight.requires_grad
