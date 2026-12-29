@@ -13,7 +13,7 @@ use grad_sdk::{
 };
 use report::Report;
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 /// A flag targeting a swept field would silently change which runs get paid for.
@@ -155,9 +155,24 @@ fn estimate(plan: &PlanRunResponse, quoted: Option<f64>) -> Estimate {
     // The billed quote takes precedence, including a zero. Cloud reprices
     // weighted tokens but can leave the teacher's catalog cost in the breakdown.
     if let Some(usd) = quoted {
+        // Legacy planners can round a training-only quote to as few as two
+        // decimal places. A matching token price can raise the warning, but
+        // must never lower the quote or replace an explicit zero.
+        let coarse_quote = usd > 0.0
+            && token_cost > usd
+            && plan.teacher.is_none()
+            && costs.train_usd == 0.0
+            && costs.teacher_usd == 0.0
+            && [1e2, 1e3, 1e4, 1e5]
+                .into_iter()
+                .any(|scale| (token_cost * scale).round() / scale == usd);
         return Estimate {
             usd,
-            minimum_nanos: precise(usd),
+            minimum_nanos: if coarse_quote {
+                token_nanos
+            } else {
+                precise(usd)
+            },
         };
     }
     let usd = costs.train_usd + costs.teacher_usd;
@@ -267,7 +282,7 @@ pub(super) async fn run(ctx: &Ctx, args: &TrainArgs, file: RunFile, grid: Value)
         }
         other => other.clone(),
     };
-    let mut warnings = std::collections::BTreeMap::<String, Vec<String>>::new();
+    let mut warnings = BTreeMap::<String, Vec<String>>::new();
     let mut report = Report::new(first.dataset.clone(), pin.clone(), model.clone(), total);
     for (parameters, req) in &mut trials {
         req.project = project.clone();
@@ -409,12 +424,24 @@ async fn submit(
     if args.wait {
         let timeout = Duration::from_secs(args.timeout.unwrap_or(86_400));
         // Keep errors already observed if the deadline interrupts the drain.
-        let mut failure = None;
-        let polling = poll_runs(client, &mut report, &trials, &axes, &mut failure);
+        let mut failures = BTreeMap::new();
+        let polling = poll_runs(client, &mut report, &trials, &axes, &mut failures);
         let timed_out = tokio::time::timeout(timeout, polling).await.is_err();
         report.aggregate(&ctx.out);
         report.print_results(&ctx.out);
-        if let Some((_, err)) = failure {
+        // Keep the first failure in sweep order as the exit status. Preserve
+        // other observed errors and their recovery advice even on timeout.
+        if let Some((_, err)) = failures.pop_first() {
+            for (i, other) in failures {
+                let name = &trials[i].1.name;
+                let code = sanitize_inline_text(&other.code);
+                let mut warning = format!("Status check for {name} also failed ({code}).");
+                if let Some(hint) = other.hint {
+                    warning.push(' ');
+                    warning.push_str(&sanitize_inline_text(&hint));
+                }
+                ctx.out.warn(warning);
+            }
             return Err(report.error(&ctx.out, with_recovery(err)));
         }
         if timed_out {
@@ -447,7 +474,7 @@ async fn poll_runs(
     report: &mut Report,
     trials: &[(Value, PlanRunRequest)],
     axes: &BTreeSet<String>,
-    failure: &mut Option<(usize, CliError)>,
+    failures: &mut BTreeMap<usize, CliError>,
 ) {
     // Poll in bounded rounds so a slow run cannot hide completed siblings.
     // Record each response immediately, including when the overall wait expires.
@@ -482,18 +509,15 @@ async fn poll_runs(
                 Err(e) => Err(e.into()),
             };
             // After a permanent failure drain only the in-flight requests.
-            // Pick the earliest failed trial in sweep order, regardless of latency.
             if let Err(err) = result {
-                if failure.as_ref().is_none_or(|(index, _)| i < *index) {
-                    *failure = Some((i, err));
-                }
-            } else if failure.is_none() {
+                failures.insert(i, err);
+            } else if failures.is_empty() {
                 if let Some(next) = requests.next() {
                     responses.push(next);
                 }
             }
         }
-        if failure.is_some() || !waiting {
+        if !failures.is_empty() || !waiting {
             return;
         }
         tokio::time::sleep(interval).await;
@@ -535,6 +559,24 @@ mod tests {
         assert!(exceeds_share(&plan, cap));
         plan.price_per_million_tokens = 0.166;
         assert!(exceeds_share(&plan, 0.168));
+        assert!(!exceeds_share(&plan, 0.17));
+    }
+
+    #[test]
+    fn legacy_quote_can_hide_a_higher_token_cost_when_rounded_to_cents() {
+        let mut plan = PlanRunResponse {
+            estimated_tokens: 1_000_000,
+            estimated_cost_usd: 0.17,
+            price_per_million_tokens: 0.1704,
+            ..Default::default()
+        };
+        assert!(exceeds_share(&plan, 0.17));
+        assert!(!exceeds_share(&plan, 0.1704));
+        assert_eq!(estimate(&plan, Some(0.17)).usd, 0.17);
+        plan.cost_breakdown.train_usd = 0.17;
+        assert!(!exceeds_share(&plan, 0.17));
+        plan.cost_breakdown.train_usd = 0.0;
+        plan.teacher = Some(Default::default());
         assert!(!exceeds_share(&plan, 0.17));
     }
 

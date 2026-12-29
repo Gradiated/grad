@@ -38,6 +38,7 @@ fn data(command: assert_cmd::assert::Assert) -> Value {
 fn resolved_config(req: &Value) -> Value {
     json!({
         "name": req["name"], "recipe_kind": "sft", "dataset_version": 3,
+        "model":"test/tiny-qwen3", "batch_size":8, "rule_version":"auto@3",
         "seed": req["recipe"]["seed"], "split": req["split"],
         "schedule": req["recipe"]["schedule"].as_str().unwrap_or("linear"),
         "warmup": req["recipe"]["warmup"].as_f64().unwrap_or(0.03),
@@ -46,6 +47,12 @@ fn resolved_config(req: &Value) -> Value {
         "lr": req["recipe"]["lr"].as_f64().unwrap_or(0.0001),
         "lr_source": if req["recipe"]["lr"].is_number() { "explicit" } else { "auto" }
     })
+}
+
+fn without_rate(req: &Value) -> Value {
+    let mut config = resolved_config(req);
+    config.as_object_mut().unwrap().remove("lr");
+    config
 }
 
 fn reply(r: &Recorded) -> Reply {
@@ -542,11 +549,11 @@ fn wait_never_pools_an_unverified_replay_with_verified_runs() {
 #[test]
 fn wait_keeps_a_missing_implicit_rate_out_of_the_known_group() {
     let server = completed_server(|req| {
-        let mut config = resolved_config(req);
-        if config["seed"] == 2 {
-            config.as_object_mut().unwrap().remove("lr");
+        if req["recipe"]["seed"] == 2 {
+            without_rate(req)
+        } else {
+            resolved_config(req)
         }
-        config
     });
     let report = data(train(
         &server,
@@ -726,7 +733,11 @@ fn wait_separates_requested_values_when_create_omits_a_swept_setting() {
 
 #[test]
 fn wait_keeps_requested_rates_and_scales_but_never_infers_missing_saved_rates() {
-    let server = completed_server(|req| json!({"seed":req["recipe"]["seed"],"split":{"seed":7}}));
+    let server = completed_server(|req| {
+        let mut config = without_rate(req);
+        config.as_object_mut().unwrap().remove("lr_source");
+        config
+    });
     let grid = "sweep:
   - {seed: [1, 2], lr: 1}
   - {seed: [3, 4], lr_scale: 1}
@@ -750,8 +761,13 @@ fn wait_keeps_requested_rates_and_scales_but_never_infers_missing_saved_rates() 
 }
 
 #[test]
-fn seed_study_with_a_saved_split_reports_an_unknown_rate_once() {
-    let server = completed_server(|req| json!({"seed":req["recipe"]["seed"],"split":{"seed":7}}));
+fn seed_study_with_saved_settings_reports_an_unknown_rate_once() {
+    let server = completed_server(|req| {
+        let mut config = without_rate(req);
+        config.as_object_mut().unwrap().remove("rule_version");
+        config["lr_source"] = json!("auto@3: calibrated at batch 128");
+        config
+    });
     let out = train(
         &server,
         "sweep: {seed: [1,2,3,4,5,6]}",
@@ -768,10 +784,54 @@ fn seed_study_with_a_saved_split_reports_an_unknown_rate_once() {
 }
 
 #[test]
+fn unknown_rate_groups_normalize_automatic_rate_and_unit_scale() {
+    let server = completed_server(without_rate);
+    let grid = "sweep: [{seed: 1}, {seed: 2, lr: auto}, {seed: 3, lr_scale: 1}]";
+    let report = data(train(&server, grid, &["--wait", "--json"]));
+    let groups = report["metrics"].as_array().unwrap();
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0]["parameters"], json!({"lr":null}));
+    assert_eq!(groups[0]["count"], 3);
+    assert_eq!(groups[0]["stddev"], 1.0);
+}
+
+#[test]
+fn unknown_rate_needs_saved_training_settings_and_calibration() {
+    let server = completed_server(|req| {
+        let mut config = without_rate(req);
+        let missing = match config["seed"].as_i64().unwrap() {
+            1 => "model",
+            2 => "epochs",
+            3 => "batch_size",
+            4 => "split",
+            5 => {
+                config.as_object_mut().unwrap().remove("lr_source");
+                "rule_version"
+            }
+            _ => return json!({"seed":req["recipe"]["seed"],"split":{"seed":7}}),
+        };
+        config.as_object_mut().unwrap().remove(missing);
+        config
+    });
+    let result = data(train(
+        &server,
+        "sweep: {seed: [1,2,3,4,5,6,7]}",
+        &["--wait", "--json"],
+    ));
+    assert_eq!(result["metrics"], json!([]));
+    for (i, row) in result["runs"].as_array().unwrap().iter().enumerate() {
+        assert_eq!(row["metric_value"], (i + 1) as f64);
+    }
+}
+
+#[test]
 fn unknown_rate_groups_keep_different_saved_calibrations_separate() {
     let server = completed_server(|req| {
-        let seed = req["recipe"]["seed"].as_i64().unwrap();
-        json!({"seed":seed,"split":{"seed":7},"rule_version":if seed <= 2 {"auto@2"} else {"auto@3"}})
+        let mut config = without_rate(req);
+        if config["seed"].as_i64().unwrap() <= 2 {
+            config["rule_version"] = json!("auto@2");
+        }
+        config
     });
     let result = data(train(
         &server,

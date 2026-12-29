@@ -128,9 +128,11 @@ fn summary_parameters(
         // request, calibration and evidence of the split in the comparison
         // key, without presenting any of them as a measured rate.
         reported["lr"] = Value::Null;
+        // An omitted rate and "auto" both request calibration. Normalize
+        // numeric spellings and the wire default for the multiplier too.
         fallback["lr"] = json!([
-            req.recipe.lr,
-            req.recipe.lr_scale,
+            req.recipe.lr.as_ref().and_then(Value::as_f64),
+            req.recipe.lr_scale.unwrap_or(1.0),
             raw["rule_version"],
             raw["lr_source"],
             raw["split"]["seed"]
@@ -140,7 +142,7 @@ fn summary_parameters(
 }
 
 // Borrow the last good response until the merged configuration decodes.
-// Omission preserves a value. An explicit null may clear a nullable setting.
+// Merge omitted fields recursively, including partial split and optimizer objects.
 fn fill_missing(latest: &mut Value, previous: &Value) {
     if let (Value::Object(fields), Value::Object(old)) = (latest, previous) {
         for (key, value) in old {
@@ -154,6 +156,19 @@ fn fill_missing(latest: &mut Value, previous: &Value) {
 }
 
 impl Trial {
+    fn can_group_without_rate(&self) -> bool {
+        let has_text = |key: &str| {
+            self.saved[key]
+                .as_str()
+                .is_some_and(|s| !s.trim().is_empty())
+        };
+        self.saved["split"]["seed"].is_i64()
+            && !self.config.model.trim().is_empty()
+            && self.config.epochs > 0
+            && self.config.batch_size > 0
+            && (has_text("rule_version") || has_text("lr_source"))
+    }
+
     fn set_config(&mut self, mut config: ResolvedRunConfig) {
         // Compare effective settings independently of trial name, learning
         // rate provenance and training seed. Keep the split in the group.
@@ -185,16 +200,21 @@ impl Trial {
         let mut saved = std::mem::take(&mut run.resolved_config);
         // Retain the run ID even if the server returned contradictory seeds.
         self.record_status(run);
-        if raw.as_object().is_none_or(|fields| fields.is_empty()) || raw == self.saved {
+        if raw == self.saved {
             return Ok(());
         }
+        let Some(fields) = raw.as_object_mut().filter(|fields| !fields.is_empty()) else {
+            return Ok(());
+        };
         self.summary = None;
         if !self.saved.is_null() {
-            // A null training seed means unspecified. It cannot reset the
-            // seed already assigned to this run.
-            if raw["seed"].is_null() && self.saved["seed"].is_i64() {
-                raw["seed"] = self.saved["seed"].clone();
-            }
+            // Partial polls can leave settings unpopulated. Only a final
+            // response can clear the two nullable fields in ResolvedRunConfig.
+            let terminal = self.status.as_ref().is_some_and(RunStatus::is_terminal);
+            fields.retain(|key, value| {
+                !value.is_null()
+                    || (terminal && matches!(key.as_str(), "label_eval_id" | "base_artifact"))
+            });
             fill_missing(&mut raw, &self.saved);
             saved = ResolvedRunConfig::deserialize(&raw).map_err(|e| {
                 CliError::general(
@@ -393,9 +413,7 @@ impl Report {
                 continue;
             };
             if row.config.lr <= 0.0 {
-                // A name and training seed alone don't establish a comparison
-                // group. Require the saved split before using a partial config.
-                if !row.saved["split"]["seed"].is_i64() {
+                if !row.can_group_without_rate() {
                     unverified += 1;
                     continue;
                 }
@@ -416,11 +434,11 @@ impl Report {
         }
         if unverified > 0 {
             out.warn(format!(
-                "Results excluded from group statistics because both the saved learning rate and split seed were missing: {unverified}."
+                "Results excluded from group statistics due to a missing learning rate and incomplete training settings or calibration: {unverified}."
             ));
         }
         if unknown_rate {
-            out.warn("Some saved learning rates are unavailable. Groups with lr=null use the saved split and matching requested settings. Actual rates may differ.");
+            out.warn("Some saved learning rates are unavailable. Groups with lr=null use matching requests, saved training settings and calibration information. Actual rates may differ.");
         }
         // Recalibration can distinguish even seed-only groups. Compare only
         // groups that actually contributed a metric.

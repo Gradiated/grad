@@ -396,6 +396,9 @@ fn metadata_alone_never_confirms_equivalent_training_settings() {
         };
         let seed: i64 = id.parse().unwrap();
         let mut config = json!({"name":format!("study-{seed}"),"seed":seed});
+        if seed >= 2 {
+            config["split"] = json!({"seed":7});
+        }
         if seed == 3 {
             config["rule_version"] = json!("auto@3");
         }
@@ -533,6 +536,69 @@ fn polling_reports_the_earliest_failed_trial_in_sweep_order() {
     let result = train(&server, "sweep: {seed: [1,2]}", &["--wait"], 1);
     assert_eq!(result["error"]["code"], "seed_mismatch");
     assert!(result["error"]["hint"].as_str().unwrap().contains("run_1"));
+}
+
+#[test]
+fn polling_preserves_a_sibling_seed_mismatch_hint_alongside_a_404() {
+    let server = MockServer::start(|r| match r.path() {
+        "/v1/runs/run_1" => {
+            std::thread::sleep(Duration::from_millis(100));
+            Reply::problem(404, "not_found", "Run unavailable")
+        }
+        "/v1/runs/run_2" => Reply::json(
+            200,
+            json!({"id":"run_2","status":"completed","resolved_config":{"seed":9}}),
+        ),
+        _ => reply(r),
+    });
+    let result = train(&server, "sweep: {seed: [1,2]}", &["--wait"], 4);
+    assert_eq!(result["error"]["code"], "not_found");
+    let warnings = result["error"]["details"]["warnings"].to_string();
+    assert!(warnings.contains("seed_mismatch"), "{warnings}");
+    assert!(warnings.contains("run_2"));
+    assert!(warnings.contains("duplicate paid runs"));
+    assert_eq!(server.count("GET", "/v1/runs/run_2"), 1);
+}
+
+#[test]
+fn partial_polls_cannot_erase_the_saved_context_limit_or_starting_artifact() {
+    let first = AtomicBool::new(true);
+    let server = MockServer::start(move |r| {
+        if r.path() == CREATE {
+            let seed = r.json()["recipe"]["seed"].as_i64().unwrap();
+            return Reply::json(
+                202,
+                json!({
+                    "id":format!("run_{seed}"),"status":"queued",
+                    "resolved_config":{"seed":seed,"split":{"seed":7},"lr":0.0002,
+                        "max_seq_len":4096,"base_artifact":{"id":"a_original"}}
+                }),
+            );
+        }
+        let Some(id) = r.path().strip_prefix("/v1/runs/run_") else {
+            return reply(r);
+        };
+        if id == "1" && first.swap(false, Ordering::SeqCst) {
+            return Reply::json(
+                200,
+                json!({
+                    "id":"run_1","status":"queued","resolved_config":{"max_seq_len":null,"base_artifact":null}
+                }),
+            );
+        }
+        Reply::json(
+            200,
+            json!({
+                "id":format!("run_{id}"),"status":"completed",
+                "eval_report":{"metric_name":"eval_loss","eval_loss":1.0}
+            }),
+        )
+    });
+    let result = train(&server, SEEDS, &["--wait"], 0);
+    assert_eq!(
+        result["data"]["metrics"][0]["run_ids"],
+        json!(["run_1", "run_2", "run_3"])
+    );
 }
 
 #[test]
