@@ -1539,6 +1539,34 @@ async fn dataset_scoring_waits_and_filters_stream_ids() {
 }
 
 #[tokio::test]
+async fn create_with_raw_config_preserves_field_presence_in_one_request() {
+    let srv = MockServer::start(|r| {
+        assert_eq!(r.header("idempotency-key"), Some("sweep-1"));
+        Reply::json(
+            202,
+            json!({
+                "id": "run_1", "status": "queued",
+                "resolved_config": {"seed": 0, "warmup": 0, "future_field": true}
+            }),
+        )
+    });
+    let (run, config) = client(&srv.url)
+        .runs()
+        .create_with_raw_config(
+            &PlanRunRequest::new("d", "sft", RecipeSpec::new(RecipeKind::Sft)),
+            &CreateOptions {
+                idempotency_key: Some("sweep-1".into()),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(srv.count("POST", "/v1/runs"), 1);
+    assert_eq!(run.id, "run_1");
+    assert_eq!(run.resolved_config.seed, Some(0));
+    assert_eq!(config, json!({"seed":0, "warmup":0, "future_field":true}));
+}
+
+#[tokio::test]
 async fn create_returns_the_plan_warnings() {
     let dup = "run support-sft is already running (run_abc); this starts a second one.";
     let srv = MockServer::start(move |r| match (r.method.as_str(), r.path()) {

@@ -8,7 +8,9 @@ use crate::commands::{cloud_endpoint, on_interrupt, positive, projects, Ctx};
 use crate::output::{self, CliError, CliResult};
 use crate::tui::inline::sanitize_inline_text;
 use futures_util::{stream, StreamExt};
-use grad_sdk::{Client, CreateOptions, DatasetSnapshot, PlanRunRequest, RunStatus, WaitOptions};
+use grad_sdk::{
+    Client, CreateOptions, DatasetSnapshot, PlanRunRequest, PlanRunResponse, RunStatus, WaitOptions,
+};
 use report::Report;
 use serde_json::{json, Value};
 use std::time::Duration;
@@ -114,13 +116,15 @@ fn per_run_limit(total: f64, count: usize) -> CliResult<f64> {
     Ok(nanos / 1e9)
 }
 
-fn exceeds_share(estimate: f64, cap: f64) -> bool {
-    // The planner compares nano-USD, then reports the estimate rounded to
-    // micro-USD. Only warn if even the low end of that interval exceeds the
-    // cap. Keep finer precision when a server supplies it.
-    let nanos = (estimate * 1e9).round();
-    let rounding = if nanos % 1_000.0 == 0.0 { 500.0 } else { 0.0 };
-    nanos - rounding > (cap * 1e9).round()
+fn exceeds_share(plan: &PlanRunResponse, cap: f64) -> bool {
+    // Both planners compare token cost at nano-USD precision before rounding
+    // the displayed estimate. Older servers may only supply the estimate.
+    let cost = if plan.estimated_tokens > 0 && plan.price_per_million_tokens > 0.0 {
+        plan.estimated_tokens as f64 * plan.price_per_million_tokens / 1e6
+    } else {
+        plan.estimated_cost_usd
+    };
+    (cost * 1e9).round() > (cap * 1e9).round()
 }
 
 async fn snapshot(client: &Client, req: &PlanRunRequest) -> CliResult<DatasetSnapshot> {
@@ -243,7 +247,7 @@ pub(super) async fn run(ctx: &Ctx, args: &TrainArgs, file: RunFile, grid: Value)
         if plan.labeling.is_some() || plan.cost_breakdown.eval_usd > 0.0 {
             return Err(CliError::usage("Sweeps do not support separate labeling or evaluation charges. Use an already labeled dataset."));
         }
-        if limit.is_some_and(|cap| exceeds_share(plan.estimated_cost_usd, cap))
+        if limit.is_some_and(|cap| exceeds_share(&plan, cap))
             && !plan
                 .warnings
                 .iter()
@@ -318,24 +322,30 @@ async fn submit(
         let options = CreateOptions {
             idempotency_key: Some(format!("sweep-{prefix}-{i}")),
         };
-        let run = client.runs().create(req, &options).await.map_err(|e| {
-            report.error(
-                CliError::from(e).hint(format!("Submission stopped at {}. {hint}", req.name)),
-            )
-        })?;
+        let (run, raw) = client
+            .runs()
+            .create_with_raw_config(req, &options)
+            .await
+            .map_err(|e| {
+                report.error(
+                    CliError::from(e).hint(format!("Submission stopped at {}. {hint}", req.name)),
+                )
+            })?;
         ctx.out.line(format!(
             "{}  {}  {}",
             req.name,
             sanitize_inline_text(&run.id),
             sanitize_inline_text(run.status.as_str())
         ));
-        report.runs[i].record(run);
+        if let Err(err) = report.runs[i].submitted(run, raw, req, &ctx.out) {
+            return Err(report.error(err.hint(hint)));
+        }
     }
 
     if args.wait {
         let timeout = Duration::from_secs(args.timeout.unwrap_or(86_400));
         let outcome = tokio::time::timeout(timeout, wait(client, &mut report)).await;
-        report.aggregate();
+        report.aggregate(&ctx.out);
         report.print_results(&ctx.out);
         match outcome {
             Err(_) => {
@@ -406,13 +416,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn budget_fallback_respects_the_precision_of_the_estimate() {
+    fn budget_fallback_uses_token_cost_when_available() {
         let cap = per_run_limit(1.0, 6).unwrap();
-        assert!(!exceeds_share(0.166667, cap));
-        assert!(!exceeds_share(0.166667, 0.1666665));
-        assert!(exceeds_share(0.166667, 0.166666499));
-        assert!(!exceeds_share(0.166666666, cap));
-        assert!(exceeds_share(0.166666667, cap));
+        let mut plan = PlanRunResponse {
+            estimated_cost_usd: 0.167,
+            ..Default::default()
+        };
+        assert!(exceeds_share(&plan, 0.1669996));
+        plan.estimated_cost_usd = 0.166667;
+        plan.estimated_tokens = 1_000_000;
+        plan.price_per_million_tokens = 0.166666666;
+        assert!(!exceeds_share(&plan, cap));
+        plan.price_per_million_tokens = 0.166666667;
+        assert!(exceeds_share(&plan, cap));
     }
 
     #[test]

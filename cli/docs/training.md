@@ -63,11 +63,11 @@ Use `--seeds` on its own or alongside a sweep, or set a `seed` axis in the YAML.
 
 The summary groups completed runs by the resolved settings, including the split, and reports the selection metric's mean and sample standard deviation across training seeds. Each group shows the resolved values of the swept fields, including defaults. For `lr: auto` or `lr_scale`, the summary shows the actual learning rate as `lr`. In JSON, `data.metrics[].run_ids` lists the runs that contributed to each summary. Each run's `parameters` keeps the original sweep values.
 
-A `null` summary value means the server did not provide a usable value for that setting. Grad lists the contributing run IDs alongside incomplete or ambiguous summaries.
+A `null` summary value means the server did not provide a usable value for that setting. Grad keeps runs with different requested values in separate groups and lists the contributing run IDs alongside incomplete or ambiguous summaries. When a server omits seed information or the entire saved configuration, Grad warns and uses the checked plan for the missing information. A conflicting training or split seed stops further submissions.
 
 ### Retrying a sweep
 
-Grad groups results using the settings saved with each run. If the automatic learning rate changes between attempts, the summary shows a separate group for each rate, even when you varied only the training seed.
+Grad groups results using the settings saved with each run. If the automatic learning rate changes between attempts, the summary shows a separate group for each rate, even when you varied only the training seed. If two trials end up with the same settings and seed, Grad warns and counts only the first completed result for that seed in each metric. All trials remain visible in `data.runs`.
 
 For unattended runs, supply `--idempotency-key` before starting. If you omit it, Grad generates a key. JSON output returns that key in `data.retry_key` or `error.details.retry_key`, so a process killed before printing its result can lose the generated key.
 

@@ -39,6 +39,8 @@ fn resolved_config(req: &Value) -> Value {
     json!({
         "name": req["name"], "recipe_kind": "sft", "dataset_version": 3,
         "seed": req["recipe"]["seed"], "split": req["split"],
+        "schedule": req["recipe"]["schedule"].as_str().unwrap_or("linear"),
+        "warmup": req["recipe"]["warmup"].as_f64().unwrap_or(0.03),
         "epochs": req["recipe"]["epochs"].as_i64().unwrap_or(1),
         "optimizer": {"grad_clip": req["recipe"]["optimizer"]["grad_clip"].as_f64().unwrap_or(1.0)},
         "lr": req["recipe"]["lr"].as_f64().unwrap_or(0.0001),
@@ -187,6 +189,8 @@ fn plan_warns_when_the_sweep_overrides_a_seed_or_exceeds_a_share() {
                     // The first estimate rounds up to the nearest micro-USD.
                     // Its unrounded cost can still fit under the $8/3 share.
                     "estimated_cost_usd": if seed == 1 { 2.666667 } else { 5.0 },
+                    "estimated_tokens": 1_000_000,
+                    "price_per_million_tokens": if seed == 1 { 2.6666665 } else { 5.0 },
                     "warnings": if seed == 3 {
                         vec!["Estimated training cost ($5.000000) exceeds max_cost_usd ($2.666667). The run will stop at its budget."]
                     } else { vec![] }
@@ -386,13 +390,19 @@ fn completed_server(resolve: fn(&Value) -> Value) -> MockServer {
             return reply(r);
         }
         let req = r.json();
-        let seed = &req["recipe"]["seed"];
+        let index = req["name"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("trial-")
+            .unwrap()
+            .parse::<usize>()
+            .unwrap();
         Reply::json(
             202,
             json!({
-                "id":format!("run_{seed}"), "status":"completed",
+                "id":format!("run_{index}"), "status":"completed",
                 "resolved_config":resolve(&req),
-                "eval_report":{"metric_name":"eval_loss","eval_loss":seed}
+                "eval_report":{"metric_name":"eval_loss","eval_loss":req["recipe"]["seed"]}
             }),
         )
     })
@@ -434,6 +444,161 @@ fn wait_identifies_the_runs_when_the_server_omits_swept_fields() {
 }
 
 #[test]
+fn wait_keeps_checked_seeds_and_groups_when_create_returns_no_config() {
+    let server = completed_server(|_| json!({}));
+    let summary = data(train(&server, GRID, &["--wait", "--json"]));
+    for r in summary["runs"].as_array().unwrap() {
+        assert_eq!(r["training_seed"], r["parameters"]["seed"]);
+        assert_eq!(r["split_seed"], 7);
+    }
+    let metrics = summary["metrics"].as_array().unwrap();
+    assert_eq!(metrics.len(), 2);
+    assert_eq!(metrics[0]["parameters"]["lr"], 0.0001);
+    assert_eq!(metrics[1]["parameters"]["lr"], 0.0002);
+    assert!(metrics.iter().all(|m| m["count"] == 2));
+}
+
+#[test]
+fn wait_distinguishes_explicit_defaults_from_missing_schedule_and_warmup() {
+    let server = completed_server(|req| {
+        if req["recipe"]["schedule"] == "linear" {
+            resolved_config(req)
+        } else {
+            json!({"lr":0.0001})
+        }
+    });
+    let grid = "sweep:
+  - {seed: [1, 2], schedule: linear, warmup: 0}
+  - {seed: [1, 2], schedule: cosine, warmup: 0.1}";
+    let summary = data(train(&server, grid, &["--wait", "--json"]));
+    let metrics = summary["metrics"].as_array().unwrap();
+    assert_eq!(metrics.len(), 2);
+    assert_eq!(
+        metrics[0]["parameters"],
+        json!({"schedule":"linear","warmup":0.0})
+    );
+    assert_eq!(
+        metrics[1]["parameters"],
+        json!({"schedule":null,"warmup":null})
+    );
+    assert_eq!(summary["runs"][2]["training_seed"], 1);
+    assert_eq!(summary["runs"][2]["split_seed"], 7);
+}
+
+#[test]
+fn contradictory_saved_seeds_stop_further_creates_and_preserve_the_run_id() {
+    for wrong in [json!({"seed":9}), json!({"split":{"seed":9}})] {
+        let server = MockServer::start(move |r| {
+            if r.path() == CREATE {
+                Reply::json(
+                    202,
+                    json!({"id":"run_1","status":"queued","resolved_config":wrong}),
+                )
+            } else {
+                reply(r)
+            }
+        });
+        let out = train(&server, GRID, &["--json"]).code(1);
+        let result: Value = serde_json::from_slice(&out.get_output().stderr).unwrap();
+        assert_eq!(result["error"]["code"], "seed_mismatch");
+        assert_eq!(result["error"]["details"]["runs"][0]["run_id"], "run_1");
+        assert_eq!(server.count("POST", CREATE), 1);
+    }
+}
+
+#[test]
+fn wait_counts_a_seed_once_when_replay_collapses_two_planned_rates() {
+    let server = completed_server(|req| {
+        let mut config = resolved_config(req);
+        config["lr"] = json!(0.0002);
+        config["rule_version"] = if req["recipe"]["lr"] == "auto" {
+            json!("auto@3")
+        } else {
+            json!("auto@4")
+        };
+        config
+    });
+    let grid = "sweep: [{seed: 1, lr: auto}, {seed: [1, 2], lr: 0.0002}]";
+    let out = train(&server, grid, &["--wait", "--json"]).success();
+    let result: Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+    assert!(result["warnings"]
+        .to_string()
+        .contains("repeats training seed 1"));
+    let metrics = result["data"]["metrics"].as_array().unwrap();
+    assert_eq!(metrics.len(), 1);
+    assert_eq!(metrics[0]["mean"], 1.5);
+    assert_eq!(metrics[0]["run_ids"], json!(["run_1", "run_3"]));
+    assert_eq!(result["data"]["runs"].as_array().unwrap().len(), 3);
+}
+
+#[test]
+fn wait_ignores_rates_on_failed_runs_and_runs_without_a_metric() {
+    let server = MockServer::start(|r| {
+        if r.path() != CREATE {
+            return reply(r);
+        }
+        let seed = r.json()["recipe"]["seed"].as_i64().unwrap();
+        Reply::json(
+            202,
+            json!({
+                "id":format!("run_{seed}"),
+                "status":if seed == 3 {"failed"} else {"completed"},
+                "resolved_config":{"seed":seed,"lr":if seed <= 2 {0.0001} else {0.0002},"split":{"seed":7}},
+                "eval_report":if seed == 4 {Value::Null} else {json!({"metric_name":"eval_loss","eval_loss":seed})}
+            }),
+        )
+    });
+    let out = train(
+        &server,
+        "sweep: {seed: [1, 2, 3, 4]}",
+        &["--wait", "--json"],
+    )
+    .code(7);
+    let result: Value = serde_json::from_slice(&out.get_output().stderr).unwrap();
+    let group = &result["error"]["details"]["metrics"][0];
+    assert_eq!(group["parameters"], json!({}));
+    assert_eq!(group["run_ids"], json!(["run_1", "run_2"]));
+}
+
+#[test]
+fn wait_separates_requested_values_when_create_omits_a_swept_setting() {
+    let server = completed_server(|req| {
+        let mut config = resolved_config(req);
+        config.as_object_mut().unwrap().remove("optimizer");
+        config
+    });
+    let grid = "sweep:
+  - {seed: 1, optimizer.grad_clip: 1}
+  - {seed: 2, optimizer.grad_clip: 1.0}
+  - {seed: [1, 2], optimizer.grad_clip: 2}";
+    let report = data(train(&server, grid, &["--wait", "--json"]));
+    let metrics = report["metrics"].as_array().unwrap();
+    assert_eq!(metrics.len(), 2, "{metrics:?}");
+    for group in metrics {
+        assert_eq!(group["parameters"], json!({"optimizer.grad_clip":null}));
+        assert_eq!(group["count"], 2);
+    }
+    assert_eq!(metrics[0]["run_ids"], json!(["run_1", "run_2"]));
+    assert_eq!(metrics[1]["run_ids"], json!(["run_3", "run_4"]));
+}
+
+#[test]
+fn wait_distinguishes_requested_rates_from_scales_when_the_rate_is_missing() {
+    let server = completed_server(|req| json!({"seed":req["recipe"]["seed"],"split":{"seed":7}}));
+    let grid = "sweep:
+  - {seed: [1, 2], lr: 1}
+  - {seed: [3, 4], lr_scale: 1}
+  - {seed: [5, 6], lr_scale: 2}";
+    let report = data(train(&server, grid, &["--wait", "--json"]));
+    let metrics = report["metrics"].as_array().unwrap();
+    assert_eq!(metrics.len(), 3, "{metrics:?}");
+    for (group, mean) in metrics.iter().zip([1.5, 3.5, 5.5]) {
+        assert_eq!(group["parameters"], json!({"lr":null}));
+        assert_eq!(group["mean"], mean);
+    }
+}
+
+#[test]
 fn wait_lists_members_when_different_defaults_give_groups_the_same_label() {
     let server = completed_server(|req| {
         let mut config = resolved_config(req);
@@ -467,8 +632,8 @@ fn wait_labels_numeric_spellings_with_the_resolved_optimizer_value() {
         metrics[1]["parameters"],
         json!({"optimizer.grad_clip": 2.0})
     );
-    assert_eq!(metrics[0]["run_ids"], json!(["run_1", "run_3"]));
-    assert_eq!(metrics[1]["run_ids"], json!(["run_5", "run_7"]));
+    assert_eq!(metrics[0]["run_ids"], json!(["run_1", "run_2"]));
+    assert_eq!(metrics[1]["run_ids"], json!(["run_3", "run_4"]));
     let out = train(&server, groups, &["--wait"]).success();
     let text = String::from_utf8_lossy(&out.get_output().stdout);
     assert!(

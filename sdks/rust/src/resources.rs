@@ -1757,6 +1757,37 @@ impl Runs<'_> {
     /// returned run's `warnings` holds the plan's warnings, such as another
     /// queued or running run with the same name (names aren't unique).
     pub async fn create(&self, req: &PlanRunRequest, opts: &CreateOptions) -> Result<Run> {
+        self.create_as(req, opts).await
+    }
+
+    /// Create a run and retain the saved configuration exactly as returned.
+    /// Use this when an omitted field must be distinguished from an explicit
+    /// zero or another default supplied by the typed decoder.
+    pub async fn create_with_raw_config(
+        &self,
+        req: &PlanRunRequest,
+        opts: &CreateOptions,
+    ) -> Result<(Run, Value)> {
+        let mut response: Value = self.create_as(req, opts).await?;
+        let run = serde::Deserialize::deserialize(&response).map_err(|e: serde_json::Error| {
+            Error::Decode {
+                method: "POST".into(),
+                url: "/v1/runs".into(),
+                message: e.to_string(),
+            }
+        })?;
+        let config = response
+            .get_mut("resolved_config")
+            .map(Value::take)
+            .unwrap_or_default();
+        Ok((run, config))
+    }
+
+    async fn create_as<T: DeserializeOwned>(
+        &self,
+        req: &PlanRunRequest,
+        opts: &CreateOptions,
+    ) -> Result<T> {
         get(
             self.c,
             Req::post("/v1/runs")

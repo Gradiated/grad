@@ -40,6 +40,8 @@ pub(super) struct Trial {
     training_seed: i64,
     #[serde(skip)]
     config: ResolvedRunConfig,
+    #[serde(skip)]
+    missing: BTreeSet<&'static str>,
     pub run_id: Option<String>,
     pub status: Option<RunStatus>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -60,11 +62,18 @@ struct Summary {
     stddev: Option<f64>,
 }
 
-// Project resolved settings. Equivalent requests can use different numeric
-// spellings, spell out a default, or arrive at the same rate through lr_scale.
-fn resolved_parameters(config: &ResolvedRunConfig, axes: &BTreeSet<&str>) -> Value {
-    let resolved = json!(config);
-    let mut parameters = json!({});
+#[derive(PartialEq)]
+struct SummaryParameters {
+    reported: Value,
+    // Distinguish requests when a saved setting is unavailable, without
+    // presenting a requested value as the one that was used for training.
+    fallback: Value,
+}
+
+fn summary_parameters(trial: &Trial, axes: &BTreeSet<&str>) -> SummaryParameters {
+    let resolved = json!(trial.config);
+    let mut reported = json!({});
+    let mut fallback = json!({});
     for &axis in axes {
         let value = match axis {
             "beta" => &resolved["recipe_params"]["loss"]["beta"],
@@ -81,9 +90,25 @@ fn resolved_parameters(config: &ResolvedRunConfig, axes: &BTreeSet<&str>) -> Val
             "epochs" | "batch_size" | "lr" => value.as_f64().is_some_and(|n| n > 0.0),
             _ => value.is_number(),
         };
-        parameters[axis] = if known { value.clone() } else { Value::Null };
+        if known && !trial.missing.contains(axis) {
+            reported[axis] = value.clone();
+        } else {
+            reported[axis] = Value::Null;
+            let key = if axis == "lr" && trial.parameters.get("lr_scale").is_some() {
+                "lr_scale"
+            } else {
+                axis
+            };
+            let requested = &trial.parameters[key];
+            // A numeric 1 and 1.0 are the same request. Keep the key so a
+            // scale of 1 remains different from an explicit rate of 1.
+            fallback[key] = match requested.as_f64() {
+                Some(n) => json!(n),
+                None => requested.clone(),
+            };
+        }
     }
-    parameters
+    SummaryParameters { reported, fallback }
 }
 
 impl Trial {
@@ -92,17 +117,67 @@ impl Trial {
         // rate provenance and training seed. Keep the split in the group.
         config.name.clear();
         config.lr_source.clear();
+        config.rule_version.clear();
+        config.loggers = None;
         self.split_seed = config.split.seed;
         self.training_seed = config.seed.take().unwrap_or(self.split_seed);
         self.config = config;
     }
 
-    pub fn record(&mut self, run: Run) {
-        // Create can replay an older run whose defaults differ from today's
-        // plan. The saved settings are fixed for the lifetime of that run.
-        if self.run_id.is_none() {
-            self.set_config(run.resolved_config);
+    pub fn submitted(
+        &mut self,
+        mut run: Run,
+        raw: Value,
+        req: &PlanRunRequest,
+        out: &Out,
+    ) -> CliResult {
+        let mut saved = std::mem::take(&mut run.resolved_config);
+        // Retain the run ID even if the server returned contradictory seeds.
+        self.record(run);
+        let split = raw["split"]["seed"].as_i64();
+        if req.recipe.seed.zip(saved.seed).is_some_and(|(a, b)| a != b)
+            || req
+                .split
+                .as_ref()
+                .and_then(|s| s.seed)
+                .zip(split)
+                .is_some_and(|(a, b)| a != b)
+        {
+            return Err(CliError::general(
+                "seed_mismatch",
+                format!(
+                    "The saved training or split seed for {} differs from the request.",
+                    self.name
+                ),
+            ));
         }
+        // A replay can predate today's calibration. Use the saved settings
+        // when available, preserving checked seeds on partial responses.
+        if split.is_none() || (req.recipe.seed.is_some() && saved.seed.is_none()) {
+            out.warn(format!(
+                "{}: the server omitted seed information. Using the plan for missing values.",
+                self.name
+            ));
+        }
+        if raw.as_object().is_none_or(|fields| fields.is_empty()) {
+            return Ok(());
+        }
+        saved.seed = saved.seed.or(req.recipe.seed);
+        if split.is_none() {
+            saved.split.seed = self.split_seed;
+        }
+        // These SDK defaults are valid user settings, so only the wire
+        // response distinguishes an omission from e.g. explicit warmup=0.
+        for axis in ["schedule", "warmup"] {
+            if raw.get(axis).is_none() {
+                self.missing.insert(axis);
+            }
+        }
+        self.set_config(saved);
+        Ok(())
+    }
+
+    pub fn record(&mut self, run: Run) {
         self.run_id = Some(run.id);
         self.status = Some(run.status);
         self.error = run.error;
@@ -187,7 +262,7 @@ impl Report {
 
     // Only pool repetitions of the same configuration. A split.seed axis
     // describes different evaluation examples and remains a grouping key.
-    pub fn aggregate(&mut self) {
+    pub fn aggregate(&mut self, out: &Out) {
         // Use the same axes for every group, including settings that some
         // rows inherit from the base recipe instead of specifying explicitly.
         let mut axes: BTreeSet<_> = self
@@ -203,27 +278,45 @@ impl Report {
             .collect();
         // Recalibration can change an implicit learning rate even in a
         // seed-only sweep. Make those groups distinguishable in the output.
-        if self
+        let mut rates = self
             .runs
-            .windows(2)
-            .any(|w| w[0].config.lr != w[1].config.lr)
+            .iter()
+            .filter(|r| r.status == Some(RunStatus::Completed) && r.metric_value.is_some())
+            .map(|r| r.config.lr)
+            .filter(|&lr| lr > 0.0);
+        if rates
+            .next()
+            .is_some_and(|first| rates.any(|lr| lr != first))
         {
             axes.insert("lr");
         }
+        let parameters: Vec<_> = self
+            .runs
+            .iter()
+            .map(|r| summary_parameters(r, &axes))
+            .collect();
         let mut groups = BTreeMap::new();
-        for row in &self.runs {
+        let mut seen = BTreeSet::new();
+        for (i, row) in self.runs.iter().enumerate() {
             let (Some(RunStatus::Completed), Some(id), Some(metric), Some(value)) =
                 (&row.status, &row.run_id, &row.metric_name, row.metric_value)
             else {
                 continue;
             };
-            let Some(group) = self
-                .runs
-                .iter()
-                .position(|r| r.config == row.config && r.parameters.get("seed").is_some())
-            else {
+            let Some(group) = self.runs.iter().enumerate().position(|(j, r)| {
+                r.config == row.config
+                    && parameters[i] == parameters[j]
+                    && r.parameters.get("seed").is_some()
+            }) else {
                 continue;
             };
+            if !seen.insert((metric, group, row.training_seed)) {
+                out.warn(format!(
+                    "{} repeats training seed {} for the same saved settings. Only the first result for this seed contributes to the summary.",
+                    row.name, row.training_seed
+                ));
+                continue;
+            }
             let (ids, values) = groups
                 .entry((metric, group))
                 .or_insert_with(|| (Vec::new(), Vec::new()));
@@ -240,7 +333,7 @@ impl Report {
                         .sqrt()
                 });
                 Summary {
-                    parameters: resolved_parameters(&self.runs[group].config, &axes),
+                    parameters: parameters[group].reported.clone(),
                     run_ids,
                     metric_name: metric.clone(),
                     count,
