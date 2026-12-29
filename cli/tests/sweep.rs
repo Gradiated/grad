@@ -14,7 +14,7 @@ const GRID: &str = "sweep: {seed: [42, 123], lr: [0.0001, 0.0002]}";
 
 fn train(server: &MockServer, settings: &str, args: &[&str]) -> assert_cmd::assert::Assert {
     let dir = tempfile::tempdir().unwrap();
-    let base = "name: trial\ndataset: demo\nrecipe: sft\nsplit: {seed: 7}";
+    let base = "name: trial\ndataset: demo\nrecipe: sft\nsplit: {seed: 7}\nmax_cost_usd: 8";
     std::fs::write(dir.path().join("run.yaml"), format!("{base}\n{settings}\n")).unwrap();
     assert_cmd::cargo::cargo_bin_cmd!("grad")
         .current_dir(dir.path())
@@ -24,7 +24,7 @@ fn train(server: &MockServer, settings: &str, args: &[&str]) -> assert_cmd::asse
         .env_remove("GRAD_PROJECT")
         .env("GRAD_TELEMETRY_DISABLED", "1")
         .args(["--base-url", &server.url, "--api-key", "grad_cli_test"])
-        .args(["train", "-f", "run.yaml", "--max-cost-usd", "8"])
+        .args(["train", "-f", "run.yaml"])
         .args(args)
         .timeout(Duration::from_secs(10))
         .assert()
@@ -81,7 +81,8 @@ fn reply(r: &Recorded) -> Reply {
 fn count_expands_grids_and_selected_combinations_offline() {
     let server = MockServer::start(reply);
     let grid = "sweep: {lr: [0.0001, 0.0002], adapter.rank: [8, 16]}";
-    let selected = "sweep: [{lr: 0.0001, adapter.rank: 8}, {lr: 0.0002, adapter.rank: 16}]";
+    let selected =
+        "sweep: [{learning_rate: 0.0001, adapter.rank: 8}, {lr: 0.0002, adapter.rank: 16}]";
     let args = ["--count", "--seeds", "42,123,999"];
     train(&server, grid, &args).success().stdout("12\n");
     train(&server, selected, &args).success().stdout("6\n");
@@ -128,6 +129,20 @@ fn count_rejects_missing_sweeps_and_conflicting_seeds_offline() {
         train(&server, "", &["--count", "--seeds", "1,2", "--set", spec]).code(2);
     }
     train(&server, GRID, &["--count", "--local"]).code(2);
+    assert!(server.requests().is_empty());
+}
+
+#[test]
+fn sweep_checks_keys_and_mode_before_planning_or_splitting_the_budget() {
+    let server = MockServer::start(reply);
+    for mode in [None, Some("--plan"), Some("--count")] {
+        let mut args = vec!["--idempotency-key", "bad key"];
+        args.extend(mode);
+        let out = train(&server, GRID, &args).code(2);
+        assert!(String::from_utf8_lossy(&out.get_output().stderr).contains("visible ASCII"));
+    }
+    let out = train(&server, GRID, &["--local", "--max-cost-usd", "0.000000001"]).code(2);
+    assert!(String::from_utf8_lossy(&out.get_output().stderr).contains("queued workspace runs"));
     assert!(server.requests().is_empty());
 }
 
@@ -240,6 +255,34 @@ fn plan_uses_the_billed_quote_when_tokens_imply_a_different_cost() {
     );
     assert_eq!(result["data"]["estimated_cost_usd"], 6.0);
     assert_eq!(server.count("POST", CREATE), 0);
+}
+
+#[test]
+fn plan_counts_each_run_once_per_visible_warning() {
+    let server = MockServer::start(|r| {
+        if r.path() == PLAN {
+            let seed = r.json()["recipe"]["seed"].as_i64().unwrap();
+            let warnings = match seed {
+                1 => vec!["Repeated", "\x1b[31mRepeated\x1b[0m", "Common"],
+                2 => vec!["Repeated", "Common"],
+                _ => vec!["Common"],
+            };
+            return Reply::json(
+                200,
+                json!({
+                    "dataset_version": 3, "resolved_config":{"seed":seed, "split":{"seed":7}},
+                    "warnings": warnings
+                }),
+            );
+        }
+        reply(r)
+    });
+    let out = train(&server, "sweep: {seed: [1,2,3]}", &["--plan", "--json"]).success();
+    let response: Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+    assert_eq!(
+        response["warnings"],
+        json!(["All runs · Common", "trial-001, trial-002 · Repeated"])
+    );
 }
 
 #[test]
@@ -386,18 +429,22 @@ fn retry_after_partial_submission_reuses_distinct_keys_and_pinned_requests() {
     let error: Value = serde_json::from_slice(&failed.get_output().stderr).unwrap();
     assert_eq!(error["error"]["details"]["runs"][0]["run_id"], "run_42");
     let summary = data(train(&server, settings, &args));
+    // This legacy mock returns 404 for the project index.
+    assert!(summary.get("project").is_none());
     let rows = summary["runs"].as_array().unwrap();
     assert_eq!(rows.len(), 2);
     assert_ne!(rows[0]["run_id"], rows[1]["run_id"]);
     assert_eq!(server.count("GET", "/v1/datasets/demo"), 0);
 
     let requests = server.requests();
-    let paths: Vec<_> = requests.iter().map(Recorded::path).collect();
+    assert_eq!(server.count("GET", "/v1/projects"), 2);
+    let requests: Vec<_> = requests.iter().filter(|r| r.method == "POST").collect();
+    let paths: Vec<_> = requests.iter().map(|r| r.path()).collect();
     assert_eq!(paths, [PLAN, PLAN, CREATE, CREATE].repeat(2));
     let mut keys = Vec::new();
     for (i, seed) in [42, 123].iter().enumerate() {
-        let create = &requests[2 + i];
-        let retry = &requests[6 + i];
+        let create = requests[2 + i];
+        let retry = requests[6 + i];
         let body = create.json();
         assert_eq!(body, requests[i].json());
         assert_eq!(body, retry.json());

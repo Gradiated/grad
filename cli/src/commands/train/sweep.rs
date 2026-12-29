@@ -215,7 +215,66 @@ async fn snapshot(client: &Client, req: &PlanRunRequest) -> CliResult<DatasetSna
     })
 }
 
+// A run's idempotency hash includes the project name. Resolve it once for
+// the whole batch, even when the server could infer a sole project today.
+enum SweepProject {
+    Named(String),
+    EmptyWorkspace,
+    Unavailable,
+}
+
+const DEFAULT_PROJECT: &str = "default-project";
+
+impl SweepProject {
+    async fn resolve(client: &Client, selected: Option<String>) -> CliResult<Self> {
+        if let Some(name) = selected {
+            return Ok(Self::Named(name));
+        }
+        let index = match client.projects().list().await {
+            Ok(index) => index,
+            // Older servers and restricted tokens may not expose the index.
+            Err(e) if matches!(e.status(), 403 | 404 | 501) => return Ok(Self::Unavailable),
+            Err(e) => return Err(response_error(e, "the project lookup")),
+        };
+        match index.projects.as_slice() {
+            [] => Ok(Self::EmptyWorkspace),
+            [only] => {
+                grad_core::validate_project_slug(&only.name).map_err(CliError::usage)?;
+                Ok(Self::Named(only.name.clone()))
+            }
+            _ => Err(CliError::usage(
+                "This workspace has multiple projects. Select one with --project NAME.",
+            )),
+        }
+    }
+
+    fn name(&self) -> Option<String> {
+        match self {
+            Self::Named(name) => Some(name.clone()),
+            Self::EmptyWorkspace => Some(DEFAULT_PROJECT.to_owned()),
+            Self::Unavailable => None,
+        }
+    }
+}
+
 pub(super) async fn run(ctx: &Ctx, args: &TrainArgs, file: RunFile, grid: Value) -> CliResult {
+    if matches!(
+        args.compute(),
+        Some(TrainingCompute::Local | TrainingCompute::Worker(_))
+    ) || args.progress_jsonl
+    {
+        return Err(CliError::usage(
+            "Sweeps use queued workspace runs. Omit --local, private compute and --progress-jsonl.",
+        ));
+    }
+    args.validate_mode(false)?;
+    if args.idempotency_key.as_deref().is_some_and(|key| {
+        key.is_empty() || key.len() > 255 || !key.bytes().all(|b| b.is_ascii_graphic())
+    }) {
+        return Err(CliError::usage(
+            "--idempotency-key must be 1 to 255 visible ASCII characters.",
+        ));
+    }
     let total = positive(file.max_cost_usd, "max_cost_usd")?;
     let base_seed = file.params.contains_key("seed");
     let mut trials = trainfile::sweep::expand(file, grid)?;
@@ -230,16 +289,6 @@ pub(super) async fn run(ctx: &Ctx, args: &TrainArgs, file: RunFile, grid: Value)
     let limit = total
         .map(|cap| per_run_limit(cap, trials.len()))
         .transpose()?;
-    if matches!(
-        args.compute(),
-        Some(TrainingCompute::Local | TrainingCompute::Worker(_))
-    ) || args.progress_jsonl
-    {
-        return Err(CliError::usage(
-            "Sweeps use queued workspace runs. Omit --local, private compute and --progress-jsonl.",
-        ));
-    }
-    args.validate_mode(false)?;
     let first = &trials[0].1;
     if first
         .recipe
@@ -282,7 +331,8 @@ pub(super) async fn run(ctx: &Ctx, args: &TrainArgs, file: RunFile, grid: Value)
         return Err(CliError::usage("Set --max-cost-usd for the whole sweep before starting Cloud training. Use --plan to preview it."));
     }
 
-    let project = projects::submission(ctx, &client, args.spec.project.clone(), path).await?;
+    let selected = projects::submission(ctx, &client, args.spec.project.clone(), path).await?;
+    let project = SweepProject::resolve(&client, selected).await?;
     let pin = snapshot(&client, first).await?;
     let model = match &first.recipe.model {
         Some(reference) if reference.ends_with("@latest") => Some(
@@ -296,29 +346,34 @@ pub(super) async fn run(ctx: &Ctx, args: &TrainArgs, file: RunFile, grid: Value)
         other => other.clone(),
     };
     let mut warnings = BTreeMap::<String, Vec<String>>::new();
-    let mut report = Report::new(first.dataset.clone(), pin.clone(), model.clone(), total);
+    let mut report = Report::new(
+        first.dataset.clone(),
+        pin.clone(),
+        model.clone(),
+        project.name(),
+        total,
+    );
     for (parameters, req) in &mut trials {
-        req.project = project.clone();
+        if let SweepProject::Named(name) = &project {
+            req.project = Some(name.clone());
+        }
         req.recipe.model = model.clone();
         req.dataset_snapshot = Some(pin.clone());
         req.max_cost_usd = limit;
-        let (mut plan, quoted) = client
-            .runs()
-            .plan_with_raw_estimate(req)
-            .await
-            .map_err(|e| {
-                response_error(e, &req.name).hint(format!(
-                    "Could not plan {}. No runs were submitted.",
-                    req.name
-                ))
-            })?;
+        let response = client.runs().plan_with_raw_fields(req).await.map_err(|e| {
+            response_error(e, &req.name).hint(format!(
+                "Could not plan {}. No runs were submitted.",
+                req.name
+            ))
+        })?;
+        let mut plan = response.plan;
         if plan.dataset_version != pin.version
             || (req.recipe.seed.is_some() && req.recipe.seed != plan.resolved_config.seed)
             || req
                 .split
                 .as_ref()
                 .and_then(|s| s.seed)
-                .is_some_and(|seed| seed != plan.resolved_config.split.seed)
+                .is_some_and(|seed| Some(seed) != response.split_seed)
         {
             return Err(CliError::usage(format!(
                 "The server did not honor the dataset version, training seed or split seed for {}. No runs were submitted.",
@@ -328,7 +383,7 @@ pub(super) async fn run(ctx: &Ctx, args: &TrainArgs, file: RunFile, grid: Value)
         if plan.labeling.is_some() || plan.cost_breakdown.eval_usd > 0.0 {
             return Err(CliError::usage("Sweeps do not support separate labeling or evaluation charges. Use an already labeled dataset."));
         }
-        let cost = estimate(&plan, quoted, cloud);
+        let cost = estimate(&plan, response.estimated_cost_usd, cloud);
         plan.estimated_cost_usd = cost.usd;
         let already_warned = plan
             .warnings
@@ -353,7 +408,10 @@ pub(super) async fn run(ctx: &Ctx, args: &TrainArgs, file: RunFile, grid: Value)
         }
         report.add(req, parameters.take(), plan)?;
     }
-    for (warning, names) in warnings {
+    for (warning, mut names) in warnings {
+        // Each trial appends its warnings together. Several may have the
+        // same visible text after terminal control sequences are removed.
+        names.dedup();
         let scope = if names.len() == trials.len() {
             "All runs".to_owned()
         } else {
@@ -366,24 +424,18 @@ pub(super) async fn run(ctx: &Ctx, args: &TrainArgs, file: RunFile, grid: Value)
         return ctx.out.done(&report);
     }
 
-    submit(ctx, &client, args, trials, report).await
+    submit(ctx, &client, args, project, trials, report).await
 }
 
 async fn submit(
     ctx: &Ctx,
     client: &Client,
     args: &TrainArgs,
-    trials: Vec<(Value, PlanRunRequest)>,
+    project: SweepProject,
+    mut trials: Vec<(Value, PlanRunRequest)>,
     mut report: Report,
 ) -> CliResult {
     let key = match &args.idempotency_key {
-        Some(key)
-            if key.is_empty() || key.len() > 255 || !key.bytes().all(|b| b.is_ascii_graphic()) =>
-        {
-            return Err(CliError::usage(
-                "--idempotency-key must be 1 to 255 visible ASCII characters.",
-            ));
-        }
         Some(key) => key.clone(),
         None => {
             let key = format!("sweep-{}", crate::oauth::random_base64url(16));
@@ -393,6 +445,18 @@ async fn submit(
             key
         }
     };
+    if matches!(project, SweepProject::EmptyWorkspace) {
+        // The first job normally creates this project implicitly. Do it only
+        // after successful preflight so the first POST and retries can name it.
+        match client.projects().create(DEFAULT_PROJECT).await {
+            Ok(_) => {}
+            Err(e) if e.status() == 409 && e.code() == "project_exists" => {}
+            Err(e) => return Err(response_error(e, "default project creation")),
+        }
+        for (_, req) in &mut trials {
+            req.project = project.name();
+        }
+    }
     let retry = match &report.retry_key {
         Some(key) => format!("--idempotency-key {key}"),
         None => "the same --idempotency-key".into(),

@@ -1539,25 +1539,36 @@ async fn dataset_scoring_waits_and_filters_stream_ids() {
 }
 
 #[tokio::test]
-async fn plan_with_raw_estimate_distinguishes_zero_from_an_absent_total() {
+async fn plan_with_raw_fields_distinguishes_zero_from_missing_values() {
     let srv = MockServer::start(|r| {
         let mut plan = json!({
             "estimated_tokens":1_000_000, "price_per_million_tokens":1.0,
             "cost_breakdown":{"train_usd":0.5,"teacher_usd":2.0,"eval_usd":0.25}
         });
         match r.json()["name"].as_str() {
-            Some("free") => plan["estimated_cost_usd"] = json!(0),
-            Some("paid") => plan["estimated_cost_usd"] = json!(2.75),
+            Some("free") => {
+                plan["estimated_cost_usd"] = json!(0);
+                plan["resolved_config"] = json!({"split":{"seed":0}});
+            }
+            Some("paid") => {
+                plan["estimated_cost_usd"] = json!(2.75);
+                plan["resolved_config"] = json!({"split":{"seed":7}});
+            }
             _ => {}
         }
         Reply::json(200, plan)
     });
     let c = client(&srv.url);
-    for (name, expected) in [("free", Some(0.0)), ("paid", Some(2.75)), ("legacy", None)] {
+    for (name, cost, seed) in [
+        ("free", Some(0.0), Some(0)),
+        ("paid", Some(2.75), Some(7)),
+        ("legacy", None, None),
+    ] {
         let req = PlanRunRequest::new("d", name, RecipeSpec::new(RecipeKind::Sft));
-        let (plan, reported) = c.runs().plan_with_raw_estimate(&req).await.unwrap();
-        assert_eq!(reported, expected);
-        assert_eq!(plan, c.runs().plan(&req).await.unwrap());
+        let response = c.runs().plan_with_raw_fields(&req).await.unwrap();
+        assert_eq!(response.estimated_cost_usd, cost);
+        assert_eq!(response.split_seed, seed);
+        assert_eq!(response.plan, c.runs().plan(&req).await.unwrap());
     }
 }
 

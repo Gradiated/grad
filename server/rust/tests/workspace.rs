@@ -540,10 +540,14 @@ async fn cursors_and_replays_keep_the_original_snapshot() {
     run["dataset_snapshot"]["id"] = json!("another-dataset");
     rejected(plan().json(&run)).await;
     run["dataset_snapshot"]["id"] = tiny["id"].clone();
-    assert_eq!(
-        json_response(api.request(Method::POST, "runs").json(&run)).await["dataset_version"],
-        1
-    );
+    let submit = |api: &Api| {
+        api.request(Method::POST, "runs")
+            .header("idempotency-key", "pinned-run")
+            .json(&run)
+    };
+    let created = json_response(submit(&api)).await;
+    assert_eq!(created["dataset_version"], 1);
+    assert_eq!(created["status"], "queued");
     json_response(
         api.request(Method::POST, "projects")
             .json(&json!({"name":"second"})),
@@ -553,12 +557,20 @@ async fn cursors_and_replays_keep_the_original_snapshot() {
     api.stop().await;
     let db = rusqlite::Connection::open(dir.path().join("workspace.sqlite3")).unwrap();
     db.execute(
-        "UPDATE runs SET body=json_set(body,'$.status','completed')",
+        "UPDATE runs SET body=json_set(body,'$.status','completed','$.artifact_id','art_done')",
         [],
     )
     .unwrap();
     drop(db);
     let api = Api::start(dir.path()).await;
+    let replay = submit(&api).send().await.unwrap();
+    assert_eq!(replay.status(), StatusCode::ACCEPTED);
+    assert_eq!(replay.headers()["idempotent-replayed"], "true");
+    let replay = replay.json::<Value>().await.unwrap();
+    assert_eq!(replay["id"], created["id"]);
+    assert_eq!(replay["status"], "completed");
+    assert_eq!(replay["artifact_id"], "art_done");
+    assert_eq!(api.get("runs/counts").await["total"], 1);
     assert_eq!(
         api.request(Method::DELETE, "datasets/tiny")
             .send()

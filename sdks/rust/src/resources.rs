@@ -1692,6 +1692,28 @@ fn finish_run(run: Run) -> Result<Run> {
     }
 }
 
+/// A plan with the optional wire values that the typed response defaults to zero.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct PlanWithRawFields {
+    pub plan: PlanRunResponse,
+    pub estimated_cost_usd: Option<f64>,
+    pub split_seed: Option<i64>,
+}
+
+impl<'de> serde::Deserialize<'de> for PlanWithRawFields {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        let response = Value::deserialize(deserializer)?;
+        Ok(Self {
+            plan: PlanRunResponse::deserialize(&response).map_err(serde::de::Error::custom)?,
+            estimated_cost_usd: response["estimated_cost_usd"].as_f64(),
+            split_seed: response["resolved_config"]["split"]["seed"].as_i64(),
+        })
+    }
+}
+
 /// A run with the wire values needed to interpret partial status responses.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
@@ -1859,30 +1881,9 @@ impl Runs<'_> {
         get(self.c, Req::post("/v1/runs/plan").json(body(req)?)).await
     }
 
-    /// Plan a run and distinguish a quoted zero from an omitted cost on older
-    /// servers. The generated plan alone defaults missing numbers to zero.
-    pub async fn plan_with_raw_estimate(
-        &self,
-        req: &PlanRunRequest,
-    ) -> Result<(PlanRunResponse, Option<f64>)> {
-        struct WirePlan(PlanRunResponse, Option<f64>);
-
-        impl<'de> serde::Deserialize<'de> for WirePlan {
-            fn deserialize<D: serde::Deserializer<'de>>(
-                deserializer: D,
-            ) -> std::result::Result<Self, D::Error> {
-                let response = Value::deserialize(deserializer)?;
-                let plan =
-                    PlanRunResponse::deserialize(&response).map_err(serde::de::Error::custom)?;
-                let cost = response
-                    .get("estimated_cost_usd")
-                    .map(|_| plan.estimated_cost_usd);
-                Ok(Self(plan, cost))
-            }
-        }
-
-        let WirePlan(plan, cost) = get(self.c, Req::post("/v1/runs/plan").json(body(req)?)).await?;
-        Ok((plan, cost))
+    /// Plan a run and distinguish explicit zeroes from omitted cost and split seed fields.
+    pub async fn plan_with_raw_fields(&self, req: &PlanRunRequest) -> Result<PlanWithRawFields> {
+        get(self.c, Req::post("/v1/runs/plan").json(body(req)?)).await
     }
 
     /// Create and enqueue a run. Pass your own `idempotency_key` to retry the

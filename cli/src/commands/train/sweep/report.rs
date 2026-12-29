@@ -23,6 +23,8 @@ pub(super) struct Report {
     dataset: String,
     dataset_snapshot: DatasetSnapshot,
     model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    project: Option<String>,
     run_count: usize,
     estimated_cost_usd: f64,
     max_cost_usd: Option<f64>,
@@ -288,12 +290,14 @@ impl Report {
         dataset: String,
         dataset_snapshot: DatasetSnapshot,
         model: Option<String>,
+        project: Option<String>,
         max_cost_usd: Option<f64>,
     ) -> Self {
         Self {
             dataset,
             dataset_snapshot,
             model,
+            project,
             run_count: 0,
             max_cost_usd,
             estimated_cost_usd: 0.0,
@@ -343,7 +347,12 @@ impl Report {
             .as_ref()
             .map(|m| format!(" Also set `model: {}`.", json!(m)))
             .unwrap_or_default();
-        format!("Submitted runs keep going. For recovery, keep {key} and the same settings. Set `dataset: {dataset}` and `dataset_snapshot: {pin}` in the run file.{model} Then remove --dataset and any model overrides.")
+        let project = self
+            .project
+            .as_ref()
+            .map(|name| format!(" Pass --project {name}."))
+            .unwrap_or_default();
+        format!("Submitted runs keep going. For recovery, keep {key} and the same settings.{project} Set `dataset: {dataset}` and `dataset_snapshot: {pin}` in the run file.{model} Then remove --dataset and any model overrides.")
     }
 
     // Wait until the last response before warning. A poll can supply values
@@ -481,6 +490,9 @@ impl Report {
     }
 
     pub fn print_plan(&self, out: &Out) {
+        if let Some(project) = &self.project {
+            out.line(format!("Project · {}", sanitize_inline_text(project)));
+        }
         if let Some(model) = &self.model {
             out.line(format!("Model · {}", sanitize_inline_text(model)));
         }

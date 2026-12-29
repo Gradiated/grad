@@ -118,7 +118,18 @@ async fn create(
 ) -> Result<(StatusCode, HeaderMap, Json<Value>)> {
     let identity = Identity::new(&headers, "run", &req)?;
     let (run, replayed) = s.db.write(identity, move |db| enqueue(db, req)).await?;
-    s.wake.notify_one();
+    let run = if replayed {
+        // The idempotency record identifies the accepted run. Its original
+        // queued response predates any progress, artifacts or terminal state.
+        s.db.transaction(move |db| {
+            let id = run["id"].as_str().ok_or_else(Problem::internal)?;
+            find(db, id)
+        })
+        .await?
+    } else {
+        s.wake.notify_one();
+        run
+    };
     Ok((
         StatusCode::ACCEPTED,
         common::replay_headers(replayed),

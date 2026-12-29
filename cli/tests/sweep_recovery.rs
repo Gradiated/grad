@@ -105,6 +105,142 @@ fn ignored_split_seed_stops_the_sweep_before_any_create() {
 }
 
 #[test]
+fn an_explicit_zero_split_seed_requires_a_wire_value_before_submission() {
+    let grid = "sweep: [{seed: 1, split.seed: 7}, {seed: 2, split.seed: 0}]";
+    for (split, exit) in [(json!({}), 2), (json!({"seed":0}), 0)] {
+        let server = MockServer::start(move |r| {
+            if matches!(r.path(), PLAN | CREATE) && r.json()["recipe"]["seed"] == 2 {
+                return Reply::json(
+                    200,
+                    json!({
+                        "id":"run_2", "status":"queued", "dataset_version":3,
+                        "resolved_config":{"seed":2,"split":split,"lr":0.0002}
+                    }),
+                );
+            }
+            reply(r)
+        });
+        let result = train(&server, grid, &[], exit);
+        assert_eq!(server.count("POST", PLAN), 2);
+        if exit == 0 {
+            assert_eq!(server.count("POST", CREATE), 2);
+            assert_eq!(result["data"]["runs"][1]["split_seed"], 0);
+        } else {
+            assert_eq!(server.count("POST", CREATE), 0);
+            assert!(result["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("split seed"));
+        }
+    }
+}
+
+#[test]
+fn retry_pins_the_sole_project_before_a_second_project_appears() {
+    let second_project = AtomicBool::new(false);
+    let server = MockServer::start(move |r| {
+        if r.path() == "/v1/projects" {
+            let mut projects = vec![json!({"id":"prj_a","name":"research"})];
+            if second_project.load(Ordering::SeqCst) && r.query().is_empty() {
+                projects.push(json!({"id":"prj_b","name":"production"}));
+            }
+            return Reply::json(200, json!({"projects":projects}));
+        }
+        if r.path() == CREATE
+            && r.json()["recipe"]["seed"] == 2
+            && !second_project.swap(true, Ordering::SeqCst)
+        {
+            return Reply::problem(422, "validation_error", "Could not start run");
+        }
+        reply(r)
+    });
+    let failure = train(&server, SEEDS, &[], 5);
+    let error = &failure["error"];
+    assert_eq!(error["details"]["project"], "research");
+    assert!(error["hint"]
+        .as_str()
+        .unwrap()
+        .contains("--project research"));
+    let key = error["details"]["retry_key"].as_str().unwrap();
+    let ambiguous = train(&server, SEEDS, &["--idempotency-key", key], 2);
+    assert!(ambiguous["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("--project"));
+    assert_eq!(server.count("POST", PLAN), 3);
+    assert_eq!(server.count("POST", CREATE), 2);
+    let retry = train(
+        &server,
+        SEEDS,
+        &["--project", "research", "--idempotency-key", key],
+        0,
+    );
+    assert_eq!(retry["data"]["project"], "research");
+    let requests = server.requests();
+    for req in requests
+        .iter()
+        .filter(|r| matches!(r.path(), PLAN | CREATE))
+    {
+        assert_eq!(req.json()["project"], "research");
+    }
+    let creates: Vec<_> = requests.iter().filter(|r| r.path() == CREATE).collect();
+    assert_eq!(creates.len(), 5);
+    for i in 0..2 {
+        assert_eq!(creates[i].body, creates[i + 2].body);
+        assert_eq!(
+            creates[i].header("idempotency-key"),
+            creates[i + 2].header("idempotency-key")
+        );
+    }
+}
+
+#[test]
+fn an_empty_workspace_pins_the_default_only_after_successful_preflight() {
+    let initialized = AtomicBool::new(false);
+    let server = MockServer::start(move |r| {
+        let project = json!({"id":"prj_default","name":"default-project"});
+        match (r.method.as_str(), r.path()) {
+            ("GET", "/v1/projects") => {
+                let projects = if initialized.load(Ordering::SeqCst) {
+                    vec![project]
+                } else {
+                    vec![]
+                };
+                Reply::json(200, json!({"projects":projects}))
+            }
+            ("POST", "/v1/projects") => {
+                initialized.store(true, Ordering::SeqCst);
+                Reply::json(201, project)
+            }
+            _ => reply(r),
+        }
+    });
+    let plan = train(&server, SEEDS, &["--plan"], 0);
+    assert_eq!(plan["data"]["project"], "default-project");
+    train(&server, "sweep: {split.seed: [8]}", &[], 2);
+    train(&server, SEEDS, &["--idempotency-key", "bad key"], 2);
+    assert_eq!(server.count("POST", "/v1/projects"), 0);
+    assert_eq!(server.count("POST", CREATE), 0);
+
+    for _ in 0..2 {
+        let result = train(&server, SEEDS, &["--idempotency-key", "same"], 0);
+        assert_eq!(result["data"]["project"], "default-project");
+    }
+    assert_eq!(server.count("POST", "/v1/projects"), 1);
+    assert_eq!(
+        server.last("POST", "/v1/projects").unwrap().json()["name"],
+        "default-project"
+    );
+    let requests = server.requests();
+    let creates: Vec<_> = requests.iter().filter(|r| r.path() == CREATE).collect();
+    assert_eq!(creates.len(), 6);
+    for i in 0..3 {
+        assert_eq!(creates[i].json()["project"], "default-project");
+        assert_eq!(creates[i].body, creates[i + 3].body);
+    }
+}
+
+#[test]
 fn retry_with_the_generated_key_replays_identical_requests_after_partial_submission() {
     let lose_response = AtomicBool::new(true);
     let fail = AtomicBool::new(true);
