@@ -353,7 +353,15 @@ impl Manager {
             _ => state.lock().await,
         };
         match op {
-            Control::Plan => {
+            Control::Plan { wait_for } => {
+                // Initial plans include pending reservations. An attach decision
+                // needs to know whether this particular launch actually succeeded.
+                if wait_for.is_some_and(|id| m.pending.upgrade().is_some_and(|p| p.id == id)) {
+                    let startup = m.startup.clone();
+                    drop(m);
+                    let _guard = startup.lock().await;
+                    m = state.lock().await;
+                }
                 let mut loaded: BTreeMap<_, _> = m
                     .workers
                     .iter()
@@ -730,16 +738,35 @@ async fn plans_only_inherit_pending_settings_for_the_lifetime_of_a_load() {
         gpu: Default::default(),
     });
     state.lock().await.pending = Arc::downgrade(&pending);
-    let plan = || Manager::apply(state.clone(), Control::Plan);
-    let snapshot = plan().await.unwrap();
+    let plan = |wait_for: Option<&str>| {
+        Manager::apply(
+            state.clone(),
+            Control::Plan {
+                wait_for: wait_for.map(str::to_owned),
+            },
+        )
+    };
+    let startup = state.lock().await.startup.clone();
+    let guard = startup.lock().await;
+    let snapshot = plan(None).await.unwrap();
     assert_eq!(snapshot["loaded"]["reload"]["context"], 16384);
     assert_eq!(snapshot["loaded"]["reload"]["estimated_bytes"], 4096);
     assert_eq!(
         Manager::apply(state.clone(), Control::List).await.unwrap(),
         json!([])
     );
+    assert_eq!(
+        plan(Some("other")).await.unwrap()["loaded"],
+        snapshot["loaded"]
+    );
+    let attach = plan(Some("reload"));
+    tokio::pin!(attach);
+    assert!(futures_util::poll!(&mut attach).is_pending());
+    // A failed launch releases its reservation without publishing a worker.
     drop(pending);
-    assert_eq!(plan().await.unwrap()["loaded"], json!({}));
+    drop(guard);
+    assert_eq!(attach.await.unwrap()["loaded"], json!({}));
+    assert_eq!(plan(None).await.unwrap()["loaded"], json!({}));
 }
 
 #[tokio::test]

@@ -351,6 +351,32 @@ pub(super) async fn install(
     opts: &DownloadArgs,
     alternate_gpu: Option<&str>,
 ) -> CliResult<PathBuf> {
+    let alternate = || {
+        let visible = alternate_gpu?;
+        let candidate = select_engine(Execution::LlamaCpp, true, None, Some(visible)).ok()?;
+        let path = engine_path(candidate).ok()?;
+        (gpu::compatible(engine_key(&path)?, alternate_gpu) && path.is_file()).then_some(path)
+    };
+    match install_runtime(bin, mode, id, opts, alternate).await {
+        // A compatible adapter needs no quantizer. For a merged model the
+        // exporter can still find one on PATH if neither build supplies it.
+        Err(error)
+            if opts.offline
+                && matches!(error.code.as_str(), "offline_cache_miss" | "model_busy") =>
+        {
+            alternate().ok_or(error)
+        }
+        result => result,
+    }
+}
+
+async fn install_runtime(
+    bin: &Path,
+    mode: Mode,
+    id: &str,
+    opts: &DownloadArgs,
+    alternate: impl Fn() -> Option<PathBuf>,
+) -> CliResult<PathBuf> {
     if bin.is_file() {
         return Ok(bin.to_owned());
     }
@@ -364,15 +390,10 @@ pub(super) async fn install(
         Install(fs::File),
     }
     let guard = cache::wait_for(mode, id, || {
-        if let Some(visible) = alternate_gpu {
-            let candidate = select_engine(Execution::LlamaCpp, true, None, Some(visible))?;
-            let path = engine_path(candidate)?;
-            if engine_key(&path).is_some_and(|key| gpu::compatible(key, alternate_gpu))
-                && path.is_file()
-                && executable(&path.with_file_name("llama-quantize"))
-            {
-                return Ok(Runtime::Ready(path));
-            }
+        if let Some(path) =
+            alternate().filter(|path| executable(&path.with_file_name("llama-quantize")))
+        {
+            return Ok(Runtime::Ready(path));
         }
         cache::lock(&archive).map(Runtime::Install)
     })

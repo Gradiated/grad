@@ -41,8 +41,12 @@ pub(super) struct Settings {
 }
 
 pub async fn snapshot() -> Snapshot {
+    plan_snapshot(None).await
+}
+
+async fn plan_snapshot(wait_for: Option<String>) -> Snapshot {
     // A recommendation or download should never start a daemon.
-    if let Some(state) = control(Control::Plan)
+    if let Some(state) = control(Control::Plan { wait_for })
         .await
         .ok()
         .and_then(|v| serde_json::from_value(v).ok())
@@ -382,7 +386,7 @@ pub async fn prepare(
                 if gpu.is_some() {
                     let fits = !check_cpu || cpu_fallback_fits(ready.estimated_bytes(id, context)?, capacity);
                     let candidate = choose_binary(fits).await?;
-                    if candidate.0 != selected.0 && !snapshot().await.loaded.get(id)
+                    if candidate.0 != selected.0 && !plan_snapshot(Some(id.to_owned())).await.loaded.get(id)
                         .is_some_and(|s| s.pinned_cpu_bundle(&selected.0, ready.quant, context))
                     {
                         selected = candidate;
@@ -672,7 +676,7 @@ async fn growing_agent_context_respects_cached_and_explicit_precision() {
         // Publishing the GPU tool should unblock conversion and serving even
         // while the CPU lock remains held.
         {
-            let _cpu_lock = assets::acquire(&cpu_archive, download::Mode::Plain, id)
+            let cpu_lock = assets::acquire(&cpu_archive, download::Mode::Plain, id)
                 .await
                 .unwrap();
             let offline = DownloadArgs {
@@ -704,7 +708,31 @@ async fn growing_agent_context_respects_cached_and_explicit_precision() {
             assert_eq!(binary, runtime);
             assert_eq!(selected(&worker, true).await, Some("cuda-x64"));
             std::fs::remove_file(quantizer).unwrap();
+            drop(cpu_lock);
+            std::fs::remove_file(&cpu_archive).unwrap();
+            // The exporter can use PATH or convert an adapter directly.
+            let fallback = assets::install(
+                &cpu,
+                download::Mode::Plain,
+                id,
+                &offline,
+                Some("cuda-sm103-x64"),
+            )
+            .await
+            .unwrap();
+            assert_eq!(fallback, runtime);
             std::fs::remove_file(&runtime).unwrap();
+            let missing = assets::install(
+                &cpu,
+                download::Mode::Plain,
+                id,
+                &offline,
+                Some("cuda-sm103-x64"),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(missing.code, "offline_cache_miss");
+            archive(&release["engines"][assets::engine_key(&cpu).unwrap()]);
         }
 
         // A GPU-resident model can be reusable and still exceed the CPU budget.

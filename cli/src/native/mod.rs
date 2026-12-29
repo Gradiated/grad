@@ -186,7 +186,10 @@ async fn start() -> CliResult {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 enum Control {
-    Plan,
+    Plan {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wait_for: Option<String>,
+    },
     #[serde(
         alias = "load_sm103",
         alias = "load_gpu",
