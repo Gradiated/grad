@@ -571,8 +571,8 @@ fn cached_cuda_override_respects_the_served_workers_device_mask() {
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-#[test]
-fn explicit_override_of_cached_engine_shares_served_worker_and_retunes_idle_worker() {
+#[tokio::test]
+async fn explicit_override_of_cached_engine_shares_served_worker_and_retunes_idle_worker() {
     let home = TempDir::new().unwrap();
     let _stop = StopWorkers(&home);
     let release: Value = serde_json::from_str(include_str!("../src/native/releases.json")).unwrap();
@@ -590,7 +590,8 @@ fn explicit_override_of_cached_engine_shares_served_worker_and_retunes_idle_work
         .create(&dir)
         .unwrap();
     let binary = dir.join("llama-server");
-    std::fs::rename(fake_worker(&home), &binary).unwrap();
+    std::fs::rename(fake_worker(&home), dir.join("llama-server-b123")).unwrap();
+    std::os::unix::fs::symlink("llama-server-b123", &binary).unwrap();
     let link = home.path().join("custom");
     std::os::unix::fs::symlink(&binary, &link).unwrap();
     let model = home.path().join("override.gguf");
@@ -666,6 +667,39 @@ fn explicit_override_of_cached_engine_shares_served_worker_and_retunes_idle_work
     for flag in ["--ctx-checkpoints", "--threads", "--no-repack"] {
         assert!(!args().contains(flag));
     }
+
+    // The manager must retain the override's original cache identity even
+    // when the symlink and its target can no longer be resolved.
+    std::fs::remove_dir_all(&dir).unwrap();
+    use sha2::{Digest, Sha256};
+    let root = home
+        .path()
+        .join(".local/share/gradiated/local/inference-v2");
+    let hash = hex::encode(Sha256::digest(root.as_os_str().as_encoded_bytes()));
+    let socket = format!(
+        "/tmp/grad-{}-{}/manager.sock",
+        rustix::process::getuid().as_raw(),
+        &hash[..20]
+    );
+    let snapshot: Value = reqwest::Client::builder()
+        .unix_socket(socket)
+        .build()
+        .unwrap()
+        .post("http://localhost/control")
+        .json(&serde_json::json!({"op":"plan"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let worker = snapshot["loaded"]
+        .as_object()
+        .unwrap()
+        .values()
+        .next()
+        .unwrap();
+    assert_eq!(worker["compact_runtime"], "ubuntu-x64");
 }
 
 #[cfg(unix)]

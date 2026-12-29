@@ -79,6 +79,24 @@ def resolved(name: str):
 
 
 class PackingTests(TorchCase):
+    def test_fp32_packed_attention_uses_sliding_sdpa_even_on_cuda(self):
+        import torch
+        from grad_trainer.backends import torch_common as tc
+
+        q = torch.randn(1, 2, 7, 8, requires_grad=True)
+        bounds = torch.tensor([0, 3, 7])
+        # Exercise the CUDA dispatch guard on CPU with FP32 projection outputs.
+        with mock.patch.object(torch.Tensor, "is_cuda", True):
+            out, _ = tc.varlen_attention(None, q, q, q, None, cu_seq_lens_q=bounds, sliding_window=2)
+        for start, end in ((0, 3), (3, 7)):
+            for i in range(start, end):
+                window = q[:, :, max(start, i - 1):i + 1]
+                expected = torch.nn.functional.scaled_dot_product_attention(q[:, :, i:i + 1], window, window)
+                torch.testing.assert_close(out[:, i], expected[:, :, 0])
+        out.sum().backward()
+        self.assertTrue(torch.isfinite(q.grad).all())
+
+
     def test_trained_qwen_scores_with_the_same_precision_as_training(self):
         import numpy as np
         import torch

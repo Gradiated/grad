@@ -221,7 +221,10 @@ class ContextAndVllmDefaultTests(unittest.TestCase):
         self.assertEqual(build_media.call_args.args[3], [image.media])
 
         _, paired_groups = eng._plan_micro(batch, masks[:4], paired=True)
-        self.assertEqual(paired_groups[0], [[0], [1]])
+        self.assertEqual(paired_groups, [[[0], [1]], [[2, 3]]])
+        pairs = [text] * 4 + [image, text] + [text] * 4
+        _, paired_groups = eng._plan_micro(pairs, [masks[0]] * len(pairs), paired=True)
+        self.assertEqual(paired_groups, [[[0, 1], [2, 3]], [[4], [5]], [[6, 7], [8, 9]]])
         eng.varlen = False
         _, padded_groups = eng._plan_micro(batch, masks[:4])
         self.assertEqual(padded_groups, [[[0], [1], [2], [3]]])

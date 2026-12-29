@@ -414,40 +414,39 @@ class LoraEngine:
         keep = [i for i, m in enumerate(mask) if np.any(m[1:])]
         lengths = [len(d.tokens) for d in datums]
         examples = {i: (datums[i].tokens, mask[i] != 0) for i in keep}
-        media = [i for i in keep if datums[i].media]
         if paired:
             pairs = [(2 * k, 2 * k + 1) for k in range(len(datums) // 2) if 2 * k in examples and 2 * k + 1 in examples]
             groups: list[list[list[int]]] = []
-            if not media and self.varlen:
-                cur: list[list[int]] = []
-                cur_tokens = 0
-                for c, r in pairs:
-                    pair_tokens = lengths[c] + lengths[r]
-                    if cur and cur_tokens + pair_tokens > self.micro_batch_tokens:
-                        groups.append(cur)
-                        cur, cur_tokens = [], 0
-                    cur.append([c, r])
-                    cur_tokens += pair_tokens
-                if cur:
-                    groups.append(cur)
-                return examples, groups
-            cur = []
-            width = 0
+            cur: list[list[int]] = []
+            size = 0
             for c, r in pairs:
-                pair_width = max(lengths[c], lengths[r])
-                new_width = max(width, pair_width)
-                if cur and (media or new_width * (len(cur) + 2) > self.micro_batch_tokens):
-                    groups.append(cur)
-                    cur, new_width = [], pair_width
-                cur.append([c])
-                cur.append([r])
-                width = new_width
+                if datums[c].media or datums[r].media:
+                    # Keep both sides together and isolate their media budget.
+                    if cur:
+                        groups.append(cur)
+                        cur, size = [], 0
+                    groups.append([[c], [r]])
+                elif self.varlen:
+                    tokens = lengths[c] + lengths[r]
+                    if cur and size + tokens > self.micro_batch_tokens:
+                        groups.append(cur)
+                        cur, size = [], 0
+                    cur.append([c, r])
+                    size += tokens
+                else:
+                    width = max(lengths[c], lengths[r])
+                    if cur and max(size, width) * (len(cur) + 2) > self.micro_batch_tokens:
+                        groups.append(cur)
+                        cur, size = [], 0
+                    cur.extend([[c], [r]])
+                    size = max(size, width)
             if cur:
                 groups.append(cur)
             return examples, groups
         # Scoring includes masked examples. Keep text on the same attention
         # kernel when a loss later filters out the last media example.
         groups = []
+        media = [i for i in keep if datums[i].media]
         if not media or self.varlen:
             text = [i for i in keep if not datums[i].media] if media else keep
             pack_limit = min(self.max_len, self.micro_batch_tokens)
@@ -555,27 +554,32 @@ class LoraEngine:
         maxima: dict[str, float] = {}
         batch_context: dict[str, Any] | None = None
         with self.precision.adapter_casts(self.model), tc.accumulate_gradients(self.params) if backward else contextlib.nullcontext():
-            if prepared.needs_batch_context and len(groups) > 1:
+            outputs = self._run_groups(
+                datums, examples, groups, prepared.arrays, grad=backward, abort=abort,
+                temperature=temperature, compute_entropy=needs_entropy,
+            )
+            if prepared.needs_batch_context and groups:
+                # A mixed batch can split solely to keep text on varlen attention.
+                # Retain both graphs only within a single padded batch's budget.
+                combined = (
+                    self.varlen and len(groups) == 2
+                    and any(datums[i].media for i in examples)
+                    and any(not datums[i].media for i in examples)
+                    and len(examples) * max(len(datums[i].tokens) for i in examples) <= self.micro_batch_tokens
+                )
+                if len(groups) == 1 or combined:
+                    saved = list(outputs)
+                    context_outputs = iter(saved)
+                    outputs = iter(saved)
+                else:
+                    context_outputs = self._run_groups(
+                        datums, examples, groups, prepared.arrays, grad=False, abort=abort, temperature=temperature
+                    )
                 state = loss.init_context()  # type: ignore[attr-defined]
-                for out in self._run_groups(
-                    datums, examples, groups, prepared.arrays, grad=False, abort=abort, temperature=temperature
-                ):
+                for out in context_outputs:
                     loss.accumulate_context(state, out.logprobs, out.values, out.segment)  # type: ignore[attr-defined]
                 batch_context = loss.finalize_context(state)  # type: ignore[attr-defined]
-            for out in self._run_groups(
-                datums,
-                examples,
-                groups,
-                prepared.arrays,
-                grad=backward,
-                abort=abort,
-                temperature=temperature,
-                compute_entropy=needs_entropy,
-            ):
-                if prepared.needs_batch_context and batch_context is None:
-                    state = loss.init_context()  # type: ignore[attr-defined]
-                    loss.accumulate_context(state, out.logprobs, out.values, out.segment)  # type: ignore[attr-defined]
-                    batch_context = loss.finalize_context(state)  # type: ignore[attr-defined]
+            for out in outputs:
                 if segment_aware:
                     value = loss.terms(out.logprobs, out.values, segment=out.segment, context=batch_context)  # type: ignore[call-arg]
                 else:

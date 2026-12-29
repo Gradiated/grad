@@ -165,6 +165,36 @@ class PromotedLossesTests(TorchCase):
         val.backward()
         self.assertTrue(torch.isfinite(lp.grad).all())
 
+    def test_kto_reuses_mixed_forwards_within_the_token_budget(self) -> None:
+        from dataclasses import replace
+        from unittest import mock
+
+        from grad_trainer.backends import torch_common as tc
+        from grad_trainer.losses import KTO
+        from grad_trainer.multimodal import MediaItem
+
+        eng = engine()
+        self.addCleanup(eng.close)
+        rows, _ = _ref_datums(eng, shifts=(0.2, -0.1), advantages=(1., -1.))
+        rows[1] = replace(rows[1], media=(MediaItem("image", "image/png", b""),))
+        eng.varlen = True
+        limit = 2 * max(len(d.tokens) for d in rows)
+        with (
+            mock.patch("grad_trainer.engine.build_mm_inputs", return_value={}),
+            mock.patch.object(tc, "packed_token_logprobs", wraps=tc.packed_token_logprobs) as forward,
+        ):
+            for backward in (False, True):
+                eng.micro_batch_tokens = limit
+                forward.reset_mock()
+                result = eng.forward_backward(rows, KTO(), backward=backward)
+                self.assertEqual(forward.call_count, 2)
+                eng.micro_batch_tokens = limit - 1
+                forward.reset_mock()
+                split = eng.forward_backward(rows, KTO(), backward=backward)
+                self.assertEqual(forward.call_count, 4)
+                self.assertAlmostEqual(result["loss"], split["loss"], places=6)
+                self.assertAlmostEqual(result["kl_ref"], split["kl_ref"], places=6)
+
     def test_kto_matches_hand_computed_loss_gradients_and_batch_z_ref_across_micro_batches(self) -> None:
         import numpy as np
 

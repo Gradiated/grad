@@ -244,8 +244,8 @@ def varlen_attention(
 
     Causal within each example (within the layer's ``sliding_window`` when it has one: a token
     sees itself and the ``window - 1`` before it, as transformers' masks), nothing across
-    examples, and no ``T x T`` mask. CUDA runs torch's varlen flash attention; head dims flash
-    doesn't support (Gemma 4's 512-wide global layers) and CPU run SDPA per example.
+    examples, and no cross-example mask. CUDA flash attention requires half precision
+    and head dimensions up to 256. Other inputs run SDPA per example.
     """
     from transformers.integrations.sdpa_attention import sdpa_attention_forward
 
@@ -254,7 +254,11 @@ def varlen_attention(
             module, query, key, value, attention_mask, dropout=dropout, scaling=scaling, sliding_window=sliding_window, **kwargs
         )
     q, k, v = (t[0].transpose(0, 1) for t in (query, key, value))  # [T, H, D]
-    if q.is_cuda and not torch.version.hip and q.shape[-1] <= 256:
+    # Quantized projections can return FP32 even with bf16 internal compute.
+    if (
+        q.is_cuda and not torch.version.hip and q.shape[-1] <= 256
+        and q.dtype == k.dtype == v.dtype and q.dtype in (torch.float16, torch.bfloat16)
+    ):
         from torch.nn.attention.varlen import varlen_attn
 
         cu = cu_seq_lens_q.to(device=q.device, dtype=torch.int32)

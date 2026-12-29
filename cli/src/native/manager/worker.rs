@@ -246,6 +246,7 @@ impl Revision {
 }
 pub(in crate::native) struct Worker {
     revision: Revision,
+    managed_runtime: Option<String>,
     projection: Option<memory::HostProjection>,
     pub(super) placement: Option<String>,
     pub(super) worker_env: BTreeMap<String, String>,
@@ -323,7 +324,7 @@ impl Worker {
 
     pub(super) fn settings(&self) -> plan::Settings {
         plan::Settings {
-            managed_runtime: assets::managed_runtime(&self.spec),
+            managed_runtime: self.managed_runtime.clone(),
             execution: self.spec.execution,
             context: self.spec.context,
             quant: self.spec.quant.clone(),
@@ -623,6 +624,10 @@ impl Worker {
             _weights: weights,
             _reservation: reservation,
             revision,
+            // A running process can outlive the cache directory and its symlinks.
+            // Keep the runtime identified at admission. Trials are never published.
+            managed_runtime: state
+                .and_then(|(_, pending)| pending.settings.managed_runtime.clone()),
             spec,
             handle: Arc::new(Handle {
                 client,
