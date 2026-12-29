@@ -99,9 +99,7 @@ impl Settings {
         self.managed_runtime
             .as_deref()
             .or_else(|| (self.execution == Execution::LlamaCpp).then_some("cuda-x64"))
-            // An idle worker can be replaced by an installed build if its
-            // original cache entry is gone and we cannot download it.
-            .filter(|key| self.in_use || !offline || assets::runtime_cached(key))
+            .filter(|key| self.in_use || assets::keep_runtime(self.execution, offline, key))
     }
 
     fn compatible(&self, plan: Option<&Recommendation>, usage: Usage, opts: &DownloadArgs) -> bool {
@@ -301,9 +299,9 @@ pub async fn prepare(
         None => state.execution(id, opts, usage, false)?,
     };
     let result = async {
-        let active = state.loaded.get(id)
-            .filter(|s| s.execution == execution && s.compatible(plan.as_ref(), usage, opts))
-            .and_then(|s| s.active_runtime(opts.offline));
+        let current = state.loaded.get(id)
+            .filter(|s| s.execution == execution && s.compatible(plan.as_ref(), usage, opts));
+        let active = current.and_then(|s| s.active_runtime(opts.offline));
         let (binary, managed) = match execution {
             Execution::Mlx => (engine::mlx_binary()?, true),
             _ => assets::binary(execution, opts.offline, active)?,
@@ -388,7 +386,13 @@ pub async fn prepare(
             }
         }
         if execution != Execution::Mlx {
-            assets::install(&binary, mode, id, opts).await?;
+            assets::install(&binary, mode, id, opts).await.map_err(|error| {
+                if error.code == "offline_cache_miss" && current.is_some_and(|s| s.in_use) {
+                    error.hint("This model is in use. Restore its runtime cache or close its sessions and servers before switching builds.")
+                } else {
+                    error
+                }
+            })?;
         }
         let version = matches!(model, ModelRef::Trained { .. }).then(|| model.pinned().to_owned());
         Ok(Spec {
@@ -453,6 +457,7 @@ fn growing_agent_context_respects_cached_and_explicit_precision() {
                 "native::plan::growing_agent_context_respects_cached_and_explicit_precision",
             ])
             .env("XDG_DATA_HOME", home.path())
+            .env_remove("GRAD_LLAMA_SERVER")
             .env("GRAD_TEST_Q8_CHILD", "1")
             .status()
             .unwrap();
@@ -493,10 +498,23 @@ fn growing_agent_context_respects_cached_and_explicit_precision() {
     std::fs::write(&runtime, []).unwrap();
     assert_eq!(worker.active_runtime(true), Some("cuda-x64"));
     std::fs::remove_file(runtime).unwrap();
-    assert_eq!(worker.active_runtime(true), None);
-    assert_eq!(worker.active_runtime(false), Some("cuda-x64"));
-    worker.in_use = true;
+    // With no installed alternative, install() can still unpack the original
+    // release and CUDA libraries from verified archives while offline.
     assert_eq!(worker.active_runtime(true), Some("cuda-x64"));
+    worker.execution = Execution::CompactCpu;
+    assert_eq!(worker.active_runtime(true), Some("cuda-x64"));
+    assert_eq!(worker.active_runtime(false), None);
+    if assets::supported() {
+        let (cpu, _) = assets::binary(Execution::Cpu, true, None).unwrap();
+        std::fs::create_dir_all(cpu.parent().unwrap()).unwrap();
+        std::fs::write(&cpu, []).unwrap();
+        assert_eq!(worker.active_runtime(true), None);
+        worker.execution = Execution::LlamaCpp;
+        assert_eq!(worker.active_runtime(true), None);
+        assert_eq!(worker.active_runtime(false), Some("cuda-x64"));
+        worker.in_use = true;
+        assert_eq!(worker.active_runtime(true), Some("cuda-x64"));
+    }
 
     let weights = root().unwrap().join("weights");
     std::fs::create_dir(&weights).unwrap();

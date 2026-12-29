@@ -106,7 +106,7 @@ fn select_engine(
                 return Ok(&RELEASES.engines["cuda-x64"]);
             }
             let gpu = &RELEASES.engines[key];
-            if !cached_only || cached(gpu)? {
+            if !cached_only || active == Some(key) || cached(gpu)? {
                 return Ok(gpu);
             }
             // Offline upgrades keep using the previously installed CUDA runtime.
@@ -173,6 +173,10 @@ fn warm_compact_profile_keeps_its_managed_runtime() {
     for offline in [true, false] {
         let asset = select_engine(Execution::LlamaCpp, offline, Some("cuda-x64"), b300).unwrap();
         assert_eq!(asset.sha256, RELEASES.engines["cuda-x64"].sha256);
+    }
+    for key in ["cuda-x64", "cuda-sm103-x64", "vulkan-x64"] {
+        let asset = select_engine(Execution::LlamaCpp, true, Some(key), Some(key)).unwrap();
+        assert_eq!(asset.sha256, RELEASES.engines[key].sha256);
     }
     for active in [None, Some("custom")] {
         let fresh = select_engine(Execution::LlamaCpp, false, active, b300).unwrap();
@@ -246,11 +250,17 @@ fn engine_path(asset: &Asset) -> CliResult<PathBuf> {
     Ok(root()?.join(&asset.sha256).join("llama-server"))
 }
 
-pub(super) fn runtime_cached(key: &str) -> bool {
-    RELEASES
-        .engines
-        .get(key)
-        .is_some_and(|asset| engine_path(asset).is_ok_and(|path| path.is_file()))
+pub(super) fn keep_runtime(execution: Execution, offline: bool, key: &str) -> bool {
+    if !offline && execution != Execution::CompactCpu {
+        return true;
+    }
+    let installed = |asset: &Asset| engine_path(asset).is_ok_and(|path| path.is_file());
+    if RELEASES.engines.get(key).is_some_and(installed) {
+        return true;
+    }
+    // Online compact loads can fetch the CPU build. Offline, keep the
+    // original archive as a last resort if no executable is installed.
+    offline && !engine(execution, true, None).is_ok_and(installed)
 }
 
 pub(super) fn binary(

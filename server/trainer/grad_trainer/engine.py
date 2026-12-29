@@ -517,10 +517,9 @@ class LoraEngine:
             raise RecipeDataError(f"temperature must be in (0, 2], not {temperature}.")
         self.check_tokens([d.tokens for d in datums])
         examples, groups = self._plan_micro(datums, mask, paired=paired)
-        with self.precision.adapter_casts(self.model):
-            yield from self._run_groups(
-                datums, examples, groups, values, grad=grad, abort=abort, temperature=temperature
-            )
+        return self._run_groups(
+            datums, examples, groups, values, grad=grad, abort=abort, temperature=temperature
+        )
 
     def forward_backward(
         self, datums: Sequence[Datum], loss: Loss, *, backward: bool = True, abort: Abort = None, temperature: float = 1.0
@@ -774,13 +773,14 @@ class LoraEngine:
             m[:1] = 0.0
             mask.append(m)
         logprobs = [np.zeros(len(d.tokens), dtype=np.float32) for d in datums]
-        for out in self._micro(datums, mask, {}, grad=False, abort=abort, temperature=eff_temp):
-            seg = out.segment.cpu().numpy()
-            pos = out.position.cpu().numpy()
-            lp = out.logprobs.float().cpu().numpy()
-            for s in np.unique(seg):
-                rows = seg == s
-                logprobs[int(s)][pos[rows]] = lp[rows]
+        with self.precision.adapter_casts(self.model):
+            for out in self._micro(datums, mask, {}, grad=False, abort=abort, temperature=eff_temp):
+                seg = out.segment.cpu().numpy()
+                pos = out.position.cpu().numpy()
+                lp = out.logprobs.float().cpu().numpy()
+                for s in np.unique(seg):
+                    rows = seg == s
+                    logprobs[int(s)][pos[rows]] = lp[rows]
         return logprobs
 
     def forward(
@@ -803,7 +803,7 @@ class LoraEngine:
         loss_sum = 0.0
         correct = 0.0
         trained = 0
-        with self._weights(weights):
+        with self._weights(weights), self.precision.adapter_casts(self.model):
             for out in self._micro(datums, mask, {"c": c}, grad=False, abort=abort, temperature=temperature):
                 seg = out.segment.cpu().numpy()
                 pos = out.position.cpu().numpy()
