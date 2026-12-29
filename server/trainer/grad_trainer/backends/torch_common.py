@@ -58,7 +58,7 @@ def nvidia(device: torch.device) -> bool:
 
 
 def native_cuda_bf16(device: torch.device) -> bool:
-    # PyTorch's BF16 support check includes emulation. Triton needs native support.
+    # PyTorch's BF16 support check includes emulation. The fused kernels require SM 8.0+.
     return nvidia(device) and torch.cuda.get_device_capability(device)[0] >= 8
 
 
@@ -221,9 +221,8 @@ VARLEN_ATTENTION = "grad_varlen"
 
 
 def use_varlen(device: torch.device) -> bool:
-    """Packed batches use varlen flash attention on CUDA; CPU (and ``GRAD_TRAINER_VARLEN=0``)
-    trains padded rows."""
-    if os.environ.get("GRAD_TRAINER_VARLEN", "").strip() == "0" or not nvidia(device):
+    """Select packed FlashAttention only on Ampere or newer, before building any rows."""
+    if os.environ.get("GRAD_TRAINER_VARLEN", "").strip() == "0" or not native_cuda_bf16(device):
         return False
     try:
         from torch.nn.attention.varlen import varlen_attn  # noqa: F401

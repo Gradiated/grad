@@ -79,6 +79,30 @@ def resolved(name: str):
 
 
 class PackingTests(TorchCase):
+    def test_gemma_text_packing_checks_the_selected_gpu_even_with_emulated_bf16(self):
+        import torch
+        from transformers import Gemma4ForConditionalGeneration
+
+        from grad_trainer.backends import torch_common as tc
+
+        gemma = resolved("gemma4")
+        device = torch.device("cuda:1")
+        with (
+            mock.patch.dict(os.environ, GRAD_TRAINER_VARLEN="1"),
+            mock.patch.object(torch.version, "hip", None),
+            mock.patch.object(torch.cuda, "is_bf16_supported", return_value=True),
+            mock.patch.object(torch.cuda, "get_device_capability", return_value=(7, 5)) as capability,
+            mock.patch.object(Gemma4ForConditionalGeneration, "from_pretrained") as load,
+        ):
+            tc.load_causal_lm(gemma, device, packed=True)
+            self.assertEqual(load.call_args.kwargs["dtype"], torch.bfloat16)
+            self.assertEqual(load.call_args.kwargs["attn_implementation"], {"text_config": "sdpa"})
+            capability.assert_called_once_with(device)
+
+            capability.return_value = (8, 0)
+            tc.load_causal_lm(gemma, device, packed=True)
+            self.assertEqual(load.call_args.kwargs["attn_implementation"], {"text_config": tc.VARLEN_ATTENTION})
+
     def test_fp32_packed_attention_uses_sliding_sdpa_even_on_cuda(self):
         import torch
         from grad_trainer.backends import torch_common as tc
