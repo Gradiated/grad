@@ -13,9 +13,13 @@ const PLAN: &str = "/v1/runs/plan";
 const CREATE: &str = "/v1/runs";
 
 fn train(server: &MockServer, grid: &str, args: &[&str], code: i32) -> Value {
+    train_file(server, &format!("dataset: demo\n{grid}"), args, code)
+}
+
+fn train_file(server: &MockServer, settings: &str, args: &[&str], code: i32) -> Value {
     let dir = tempfile::tempdir().unwrap();
-    let base = "name: study\ndataset: demo\nrecipe: sft";
-    std::fs::write(dir.path().join("run.yaml"), format!("{base}\n{grid}\n")).unwrap();
+    let base = "name: study\nrecipe: sft";
+    std::fs::write(dir.path().join("run.yaml"), format!("{base}\n{settings}\n")).unwrap();
     let result = assert_cmd::cargo::cargo_bin_cmd!("grad")
         .current_dir(dir.path())
         .env("HOME", dir.path())
@@ -106,6 +110,18 @@ fn retry_with_the_generated_key_replays_identical_requests_after_partial_submiss
 }
 
 #[test]
+fn plan_records_a_dataset_supplied_only_by_flag() {
+    let server = MockServer::start(reply);
+    let result = train_file(&server, SEEDS, &["--dataset", "demo", "--plan"], 0);
+    assert_eq!(result["data"]["dataset"], "demo");
+    assert_eq!(
+        result["data"]["dataset_snapshot"],
+        json!({"id":"ds_demo","version":3})
+    );
+    assert_eq!(server.count("POST", CREATE), 0);
+}
+
+#[test]
 fn retry_pins_the_original_dataset_and_model_if_both_advance() {
     const MODEL: &str = "base@2026-12-01-1";
     const LATEST: &str = "/v1/artifacts/base%40latest";
@@ -130,29 +146,40 @@ fn retry_pins_the_original_dataset_and_model_if_both_advance() {
             _ => reply(r),
         }
     });
-    let result = train(&server, &format!("model: base@latest\n{SEEDS}"), &[], 5);
+    // The original dataset came from a flag. Reusing the flag would clear the
+    // snapshot, while simply dropping it would revert to the other dataset.
+    let result = train_file(
+        &server,
+        &format!("dataset: other\nmodel: base@latest\n{SEEDS}"),
+        &["--dataset", "demo"],
+        5,
+    );
     let error = &result["error"];
     let details = &error["details"];
     let snapshot = &details["dataset_snapshot"];
+    assert_eq!(details["dataset"], "demo");
     assert_eq!(snapshot, &json!({"id":"ds_demo","version":3}));
     assert_eq!(details["model"], MODEL);
     let hint = error["hint"].as_str().unwrap();
+    let dataset = format!("dataset: {}", details["dataset"]);
     let dataset_pin = format!("dataset_snapshot: {snapshot}");
     let model_pin = format!("model: {}", details["model"]);
     assert!(
-        hint.contains(&dataset_pin) && hint.contains(&model_pin),
+        hint.contains(&dataset) && hint.contains(&dataset_pin) && hint.contains(&model_pin),
         "{hint}"
     );
 
     let key = details["retry_key"].as_str().unwrap();
-    let pinned = format!("{dataset_pin}\n{model_pin}\n{SEEDS}");
-    train(&server, &pinned, &["--idempotency-key", key], 0);
+    let pinned = format!("{dataset}\n{dataset_pin}\n{model_pin}\n{SEEDS}");
+    let retry = train_file(&server, &pinned, &["--idempotency-key", key], 0);
+    assert_eq!(retry["data"]["dataset"], "demo");
     assert_eq!(server.count("GET", "/v1/datasets/demo"), 1);
     assert_eq!(server.count("GET", LATEST), 1);
     let requests = server.requests();
     let creates: Vec<_> = requests.iter().filter(|r| r.path() == CREATE).collect();
     assert_eq!(creates.len(), 5);
     for req in requests.iter().filter(|r| r.method == "POST") {
+        assert_eq!(req.json()["dataset"], "demo");
         assert_eq!(&req.json()["dataset_snapshot"], snapshot);
         assert_eq!(req.json()["recipe"]["model"], MODEL);
     }

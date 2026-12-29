@@ -65,7 +65,7 @@ Use `--seeds` on its own or alongside a sweep, or set a `seed` axis in the YAML.
 
 For unattended runs, supply `--idempotency-key` before starting. If you omit it, Grad generates a key. JSON output returns that key in `data.retry_key` or `error.details.retry_key`, so a process killed before printing its result can lose the generated key.
 
-To resume a partial submission, reuse the same key, trial order, budget and settings. Copy `dataset_snapshot` and the versioned `model` from the retry hint into the run file, removing any overriding `--dataset` or `--model` flag. These pins also appear in the JSON plan and error details. They keep the requests identical if the dataset or an `@latest` artifact advances. Changed requests can cause a conflict. Use a fresh key to start a new experiment.
+To resume a partial submission, reuse the same key, trial order, budget and settings. Copy `dataset`, `dataset_snapshot` and the versioned `model` (if present) from the retry hint into the run file. Then remove any `--dataset`, `--model` or `--set model=…` flags. Passing `--dataset` clears the snapshot, even when the name matches. These fields also appear in the JSON plan and error details. They keep the requests identical if the dataset or an `@latest` artifact advances. Changed requests can cause a conflict. Use a fresh key to start a new experiment.
 
 ### Sweep parameters
 

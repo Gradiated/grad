@@ -18,6 +18,7 @@ fn amount(value: f64) -> String {
 
 #[derive(Serialize)]
 pub(super) struct Report {
+    dataset: String,
     dataset_snapshot: DatasetSnapshot,
     model: Option<String>,
     #[serde(skip)]
@@ -80,11 +81,13 @@ impl Trial {
 
 impl Report {
     pub fn new(
+        dataset: String,
         dataset_snapshot: DatasetSnapshot,
         model: Option<String>,
         max_cost_usd: Option<f64>,
     ) -> Self {
         Self {
+            dataset,
             dataset_snapshot,
             model,
             configs: vec![],
@@ -143,13 +146,14 @@ impl Report {
     }
 
     pub fn retry_hint(&self, key: &str) -> String {
+        let dataset = json!(self.dataset);
         let pin = json!(self.dataset_snapshot);
         let model = self
             .model
             .as_ref()
-            .map(|m| format!(" and `model: {}`", json!(m)))
+            .map(|m| format!(" Also set `model: {}`.", json!(m)))
             .unwrap_or_default();
-        format!("Submitted runs keep going. Retry with {key} and the same settings. Pin `dataset_snapshot: {pin}`{model} in the run file and omit flags overriding these pins.")
+        format!("Submitted runs keep going. Set `dataset: {dataset}` and `dataset_snapshot: {pin}` in the run file.{model} Then remove --dataset and any model overrides. Retry with {key} and the same settings.")
     }
 
     pub fn error(&self, mut err: CliError) -> CliError {

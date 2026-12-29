@@ -205,7 +205,7 @@ pub(super) async fn run(ctx: &Ctx, args: &TrainArgs, file: RunFile, grid: Value)
         other => other.clone(),
     };
     let mut warnings = std::collections::BTreeMap::<String, Vec<String>>::new();
-    let mut report = Report::new(pin.clone(), model.clone(), total);
+    let mut report = Report::new(first.dataset.clone(), pin.clone(), model.clone(), total);
     for (parameters, req) in &mut trials {
         req.project = project.clone();
         req.recipe.model = model.clone();
