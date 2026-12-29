@@ -4,7 +4,7 @@ use crate::tui::inline::sanitize_inline_text;
 use grad_sdk::{
     DatasetSnapshot, PlanRunRequest, PlanRunResponse, ResolvedRunConfig, Run, RunStatus,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -40,6 +40,10 @@ pub(super) struct Trial {
     training_seed: i64,
     #[serde(skip)]
     planned_seed: Option<i64>,
+    #[serde(skip)]
+    planned_split_seed: i64,
+    #[serde(skip)]
+    saved: Value,
     #[serde(skip)]
     config: ResolvedRunConfig,
     #[serde(skip)]
@@ -98,7 +102,8 @@ fn summary_parameters(
         // The SDK defaults absent required numbers to zero. Do not report
         // that as an actual setting for fields that must be positive.
         let known = match axis {
-            "schedule" | "warmup" => raw.get(axis).is_some(),
+            "schedule" => raw[axis].is_string(),
+            "warmup" => raw[axis].is_number(),
             "split.seed" => raw["split"]["seed"].is_i64(),
             "epochs" | "batch_size" | "lr" => value.as_f64().is_some_and(|n| n > 0.0),
             _ => value.is_number(),
@@ -121,6 +126,20 @@ fn summary_parameters(
     SummaryParameters { reported, fallback }
 }
 
+// A queued response and a poll can each contain only part of the same
+// immutable configuration. Preserve earlier fields that a later reply omits.
+fn fill_missing(latest: &mut Value, previous: Value) {
+    if let (Value::Object(fields), Value::Object(old)) = (latest, previous) {
+        for (key, value) in old {
+            if let Some(new) = fields.get_mut(&key) {
+                fill_missing(new, value);
+            } else {
+                fields.insert(key, value);
+            }
+        }
+    }
+}
+
 impl Trial {
     fn set_config(&mut self, mut config: ResolvedRunConfig) {
         // Compare effective settings independently of trial name, learning
@@ -134,17 +153,43 @@ impl Trial {
         self.config = config;
     }
 
-    pub fn submitted(
+    pub fn record(
         &mut self,
         mut run: Run,
-        raw: Value,
+        mut raw: Value,
         req: &PlanRunRequest,
         axes: &BTreeSet<String>,
-        out: &Out,
     ) -> CliResult {
+        if self.run_id.as_ref().is_some_and(|id| id != &run.id) {
+            return Err(CliError::general(
+                "run_mismatch",
+                format!(
+                    "The server returned a different run while polling {}.",
+                    self.name
+                ),
+            ));
+        }
         let mut saved = std::mem::take(&mut run.resolved_config);
         // Retain the run ID even if the server returned contradictory seeds.
-        self.record(run);
+        self.record_status(run);
+        if raw.as_object().is_none_or(|fields| fields.is_empty()) || raw == self.saved {
+            return Ok(());
+        }
+        self.summary = None;
+        if !self.saved.is_null() {
+            fill_missing(&mut raw, self.saved.take());
+            saved = ResolvedRunConfig::deserialize(&raw).map_err(|e| {
+                CliError::general(
+                    "invalid_config",
+                    format!(
+                        "Could not read the saved configuration for {}: {e}",
+                        self.name
+                    ),
+                )
+            })?;
+        }
+        self.saved = raw;
+        let raw = &self.saved;
         let split = raw["split"]["seed"].as_i64();
         if req.recipe.seed.zip(saved.seed).is_some_and(|(a, b)| a != b)
             || req
@@ -165,32 +210,18 @@ impl Trial {
                 "Inspect the accepted run {id} and resolve the seed mismatch on the server before resubmitting. The same key replays that run. A new key can create duplicate paid runs."
             )));
         }
-        // A replay can predate today's calibration. Keep the individual
-        // result, but never substitute today's plan for a saved configuration.
-        if raw.as_object().is_none_or(|fields| fields.is_empty()) {
-            out.warn(format!(
-                "{}: no saved configuration was returned. Showing planned seeds and excluding this run from summaries.", self.name
-            ));
-            return Ok(());
-        }
-        if split.is_none() || (saved.seed.is_none() && self.planned_seed.is_some()) {
-            out.warn(format!(
-                "{}: the server omitted seed information. Using the plan for missing values.",
-                self.name
-            ));
-        }
-        // When neither response sets a training seed, the saved split seed
-        // is the training default, even if the server's default has changed.
-        saved.seed = saved.seed.or(self.planned_seed);
-        if split.is_none() {
-            saved.split.seed = self.split_seed;
+        // A replay can predate today's split default. An implicit training
+        // seed follows the saved split if it differs from the checked plan.
+        saved.split.seed = split.unwrap_or(self.planned_split_seed);
+        if req.recipe.seed.is_some() || saved.split.seed == self.planned_split_seed {
+            saved.seed = saved.seed.or(self.planned_seed);
         }
         self.set_config(saved);
-        self.summary = Some(summary_parameters(&self.config, &raw, req, axes));
+        self.summary = Some(summary_parameters(&self.config, &self.saved, req, axes));
         Ok(())
     }
 
-    pub fn record(&mut self, run: Run) {
+    fn record_status(&mut self, run: Run) {
         self.run_id = Some(run.id);
         self.status = Some(run.status);
         self.error = run.error;
@@ -238,6 +269,7 @@ impl Report {
             parameters,
             estimated_cost_usd: plan.estimated_cost_usd,
             planned_seed: plan.resolved_config.seed,
+            planned_split_seed: plan.resolved_config.split.seed,
             max_cost_usd: req.max_cost_usd,
             ..Default::default()
         };
@@ -266,10 +298,30 @@ impl Report {
             .as_ref()
             .map(|m| format!(" Also set `model: {}`.", json!(m)))
             .unwrap_or_default();
-        format!("Submitted runs keep going. Set `dataset: {dataset}` and `dataset_snapshot: {pin}` in the run file.{model} Then remove --dataset and any model overrides. Retry with {key} and the same settings.")
+        format!("Submitted runs keep going. For recovery, keep {key} and the same settings. Set `dataset: {dataset}` and `dataset_snapshot: {pin}` in the run file.{model} Then remove --dataset and any model overrides.")
+    }
+
+    // Wait until the last response before warning. A poll can supply values
+    // left out of the initial create, or a later poll can omit them again.
+    pub fn warn_incomplete(&self, out: &Out) {
+        for row in self.runs.iter().filter(|r| r.run_id.is_some()) {
+            if row.saved.is_null() {
+                out.warn(format!(
+                    "{}: no saved configuration was returned. Showing planned seeds. Group statistics require saved settings.", row.name
+                ));
+            } else if row.saved["split"]["seed"].is_null()
+                || (row.saved["seed"].is_null() && row.planned_seed == Some(row.training_seed))
+            {
+                out.warn(format!(
+                    "{}: the server omitted seed information. Using the plan for missing values.",
+                    row.name
+                ));
+            }
+        }
     }
 
     pub fn error(&self, out: &Out, mut err: CliError) -> CliError {
+        self.warn_incomplete(out);
         let mut details = json!(self);
         let warnings = out.pending_warnings();
         if !warnings.is_empty() {

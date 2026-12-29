@@ -65,7 +65,9 @@ The summary groups completed runs by the resolved settings, including the split,
 
 A `null` summary value means the server did not provide a usable value for that setting. Grad uses the expanded request, including inherited settings, to keep different values in separate groups. It lists the contributing run IDs alongside incomplete or ambiguous summaries.
 
-If the server omits a seed, Grad uses the checked plan to fill in the missing seed. If the entire saved configuration is missing, Grad warns and keeps the individual result in `runs` but excludes it from group statistics. A conflicting training or split seed stops further submissions. Inspect the accepted run and resolve the mismatch before retrying. Reusing the same key replays the conflicting run.
+With `--wait`, Grad combines saved settings from submission and subsequent status checks. If no saved configuration arrives, Grad warns and keeps the individual result in `runs` but excludes it from group statistics. Grad fills missing seeds from the checked plan. If a replay has a different default split and no explicit training seed, the training seed follows the saved split.
+
+A saved seed that conflicts with an explicit request stops the sweep. Inspect the accepted run and resolve the mismatch before retrying. Reusing the same key replays the conflicting run.
 
 ### Retrying a sweep
 

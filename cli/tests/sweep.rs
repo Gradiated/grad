@@ -178,6 +178,36 @@ fn duplicate_resolved_defaults_prevent_all_creates() {
 }
 
 #[test]
+fn plan_distinguishes_a_free_run_from_an_omitted_total() {
+    let server = MockServer::start(|r| {
+        if r.path() != PLAN {
+            return reply(r);
+        }
+        let req = r.json();
+        let mut plan = json!({
+            "dataset_version":3, "resolved_config":resolved_config(&req),
+            "estimated_tokens":1_000_000, "price_per_million_tokens":0.0,
+            "cost_breakdown":{"train_usd":0.0, "teacher_usd":5.0}
+        });
+        if req["recipe"]["seed"] == 1 {
+            plan["estimated_cost_usd"] = json!(0.0);
+        }
+        Reply::json(200, plan)
+    });
+    let out = train(&server, "sweep: {seed: [1, 2]}", &["--plan", "--json"]).success();
+    let result: Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+    let warnings = result["warnings"].to_string();
+    assert!(
+        warnings.contains("trial-002") && !warnings.contains("trial-001"),
+        "{warnings}"
+    );
+    assert_eq!(result["data"]["runs"][0]["estimated_cost_usd"], 0.0);
+    assert_eq!(result["data"]["runs"][1]["estimated_cost_usd"], 5.0);
+    assert_eq!(result["data"]["estimated_cost_usd"], 5.0);
+    assert_eq!(server.count("POST", CREATE), 0);
+}
+
+#[test]
 fn plan_warns_when_the_sweep_overrides_a_seed_or_exceeds_a_share() {
     let server = MockServer::start(|r| {
         if r.path() == PLAN {
@@ -570,6 +600,8 @@ fn contradictory_saved_seeds_stop_further_creates_and_preserve_the_run_id() {
         let result: Value = serde_json::from_slice(&out.get_output().stderr).unwrap();
         assert_eq!(result["error"]["code"], "seed_mismatch");
         let hint = result["error"]["hint"].as_str().unwrap();
+        assert!(hint.contains("dataset_snapshot"));
+        assert!(hint.contains(result["error"]["details"]["retry_key"].as_str().unwrap()));
         assert!(
             hint.contains("run_1") && !hint.contains("Retry with"),
             "{hint}"

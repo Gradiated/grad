@@ -1539,6 +1539,29 @@ async fn dataset_scoring_waits_and_filters_stream_ids() {
 }
 
 #[tokio::test]
+async fn plan_with_raw_estimate_distinguishes_zero_from_an_absent_total() {
+    let srv = MockServer::start(|r| {
+        let mut plan = json!({
+            "estimated_tokens":1_000_000, "price_per_million_tokens":1.0,
+            "cost_breakdown":{"train_usd":0.5,"teacher_usd":2.0,"eval_usd":0.25}
+        });
+        match r.json()["name"].as_str() {
+            Some("free") => plan["estimated_cost_usd"] = json!(0),
+            Some("paid") => plan["estimated_cost_usd"] = json!(2.75),
+            _ => {}
+        }
+        Reply::json(200, plan)
+    });
+    let c = client(&srv.url);
+    for (name, expected) in [("free", Some(0.0)), ("paid", Some(2.75)), ("legacy", None)] {
+        let req = PlanRunRequest::new("d", name, RecipeSpec::new(RecipeKind::Sft));
+        let (plan, reported) = c.runs().plan_with_raw_estimate(&req).await.unwrap();
+        assert_eq!(reported, expected);
+        assert_eq!(plan, c.runs().plan(&req).await.unwrap());
+    }
+}
+
+#[tokio::test]
 async fn create_with_raw_config_preserves_field_presence_in_one_request() {
     let srv = MockServer::start(|r| {
         assert_eq!(r.header("idempotency-key"), Some("sweep-1"));
@@ -1564,6 +1587,25 @@ async fn create_with_raw_config_preserves_field_presence_in_one_request() {
     assert_eq!(run.id, "run_1");
     assert_eq!(run.resolved_config.seed, Some(0));
     assert_eq!(config, json!({"seed":0, "warmup":0, "future_field":true}));
+}
+
+#[tokio::test]
+async fn get_with_raw_config_preserves_omissions_and_validates_the_run_id() {
+    let srv = MockServer::start(|_| {
+        Reply::json(
+            200,
+            json!({
+                "id":"run_1","status":"completed","resolved_config":{"warmup":0.0}
+            }),
+        )
+    });
+    let c = client(&srv.url);
+    let (run, raw) = c.runs().get_with_raw_config("run_1").await.unwrap();
+    assert_eq!(run.status, RunStatus::Completed);
+    assert_eq!(raw, json!({"warmup":0.0}));
+    assert_eq!(srv.count("GET", "/v1/runs/run_1"), 1);
+    assert!(c.runs().get_with_raw_config("..").await.is_err());
+    assert_eq!(srv.requests().len(), 1);
 }
 
 #[tokio::test]

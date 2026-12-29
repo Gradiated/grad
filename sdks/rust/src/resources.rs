@@ -1692,8 +1692,7 @@ fn finish_run(run: Run) -> Result<Run> {
     }
 }
 
-// Decode both views inside the transport so malformed runs get the same
-// request URL and response context as a regular create.
+// Decode both views inside the transport to retain standard error context.
 struct RunWithRawConfig(Run, Value);
 
 impl<'de> serde::Deserialize<'de> for RunWithRawConfig {
@@ -1770,6 +1769,32 @@ impl Runs<'_> {
         get(self.c, Req::post("/v1/runs/plan").json(body(req)?)).await
     }
 
+    /// Plan a run and distinguish a quoted zero from an omitted cost on older
+    /// servers. The generated plan alone defaults missing numbers to zero.
+    pub async fn plan_with_raw_estimate(
+        &self,
+        req: &PlanRunRequest,
+    ) -> Result<(PlanRunResponse, Option<f64>)> {
+        struct WirePlan(PlanRunResponse, Option<f64>);
+
+        impl<'de> serde::Deserialize<'de> for WirePlan {
+            fn deserialize<D: serde::Deserializer<'de>>(
+                deserializer: D,
+            ) -> std::result::Result<Self, D::Error> {
+                let response = Value::deserialize(deserializer)?;
+                let plan =
+                    PlanRunResponse::deserialize(&response).map_err(serde::de::Error::custom)?;
+                let cost = response
+                    .get("estimated_cost_usd")
+                    .map(|_| plan.estimated_cost_usd);
+                Ok(Self(plan, cost))
+            }
+        }
+
+        let WirePlan(plan, cost) = get(self.c, Req::post("/v1/runs/plan").json(body(req)?)).await?;
+        Ok((plan, cost))
+    }
+
     /// Create and enqueue a run. Pass your own `idempotency_key` to retry the
     /// call (even from another process) without starting a second run. The
     /// returned run's `warnings` holds the plan's warnings, such as another
@@ -1821,6 +1846,17 @@ impl Runs<'_> {
     }
 
     pub async fn get(&self, id: &str) -> Result<Run> {
+        self.get_as(id).await
+    }
+
+    /// Fetch a run and the saved fields returned by this response, using the
+    /// same representation as [`Self::create_with_raw_config`].
+    pub async fn get_with_raw_config(&self, id: &str) -> Result<(Run, Value)> {
+        let RunWithRawConfig(run, config) = self.get_as(id).await?;
+        Ok((run, config))
+    }
+
+    async fn get_as<T: DeserializeOwned>(&self, id: &str) -> Result<T> {
         check_path_param("run id", id)?;
         get(self.c, Req::get(format!("/v1/runs/{}", seg(id)))).await
     }
