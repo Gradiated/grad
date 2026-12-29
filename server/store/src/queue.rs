@@ -32,17 +32,25 @@ const LEASE: &str =
     "j.id=$1 AND j.worker_id=$2 AND j.worker_key=$3 AND j.attempt=$4 AND j.lease_expires_at>now()";
 const ACTIVE: &str = "j.status='running'";
 
-// Older workers can omit the cumulative token count.
+/// Older workers can omit the cumulative token count for the current attempt.
+pub fn reported_tokens(request: &Value) -> Result<Option<i64>, StoreError> {
+    request
+        .get("tokens_processed")
+        .map(|value| {
+            value
+                .as_i64()
+                .filter(|n| *n >= 0)
+                .ok_or(StoreError::InvalidTokenCount)
+        })
+        .transpose()
+}
+
 async fn record_reported_usage(
     tx: &Transaction<'_>,
     id: &str,
     request: &Value,
 ) -> Result<(), StoreError> {
-    if let Some(tokens) = request.get("tokens_processed") {
-        let tokens = tokens
-            .as_i64()
-            .filter(|n| *n >= 0)
-            .ok_or(StoreError::InvalidRecord)?;
+    if let Some(tokens) = reported_tokens(request)? {
         crate::jobs::record_training_usage(tx, id, tokens).await?;
     }
     Ok(())

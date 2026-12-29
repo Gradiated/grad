@@ -540,7 +540,7 @@ impl Store {
     /// The same job lock and high-water mark fence both paths, including retries.
     pub async fn flush_training_usage(&self, claim: &Claim, tokens: i64) -> Result<(), StoreError> {
         if tokens < 0 {
-            return Err(StoreError::InvalidRecord);
+            return Err(StoreError::InvalidTokenCount);
         }
         let mut client = self.db().await?;
         let tx = client.transaction().await?;

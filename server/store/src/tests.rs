@@ -3740,6 +3740,12 @@ async fn cancelled_training_can_report_usage_once_without_extending_its_lease() 
         stop["lease_expires_at"]
     );
     assert!(s.training_lease(id, &req).await.is_err());
+    req["tokens_processed"] = json!(-1);
+    assert!(matches!(
+        s.acknowledge_cancel(id, &req).await,
+        Err(StoreError::InvalidTokenCount)
+    ));
+
     req["tokens_processed"] = json!(30);
     let mut wrong = req.clone();
     wrong["attempt"] = json!(2);

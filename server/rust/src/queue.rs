@@ -13,7 +13,10 @@ use axum::{
     Extension, Json, Router,
 };
 use futures_util::TryStreamExt;
-use grad_store::{queue::job_blob, Claim};
+use grad_store::{
+    queue::{job_blob, reported_tokens},
+    Claim,
+};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -264,21 +267,6 @@ async fn event(
     Ok(StatusCode::NO_CONTENT)
 }
 
-fn invalid_tokens() -> Problem {
-    Problem::invalid("Expected a non-negative integer for tokens_processed.")
-}
-
-fn reported_tokens(req: &Value) -> Result<Option<i64>> {
-    req.get("tokens_processed")
-        .map(|value| {
-            value
-                .as_i64()
-                .filter(|n| *n >= 0)
-                .ok_or_else(invalid_tokens)
-        })
-        .transpose()
-}
-
 async fn progress(
     State(s): State<AppState>,
     Extension(w): Extension<Worker>,
@@ -452,14 +440,7 @@ async fn complete(
     let lease = match s.store.training_lease(&id, &req).await {
         Ok(lease) => lease,
         Err(grad_store::StoreError::Conflict) => {
-            let run = s
-                .store
-                .acknowledge_cancel(&id, &req)
-                .await
-                .map_err(|e| match e {
-                    grad_store::StoreError::InvalidRecord => invalid_tokens(),
-                    other => other.into(),
-                })?;
+            let run = s.store.acknowledge_cancel(&id, &req).await?;
             return Ok(Json(
                 json!({"job_id":id,"kind":"train","status":"cancelled",
                 "run":run,"artifact":null,"import":null,"eval":null,"trainer":null}),
