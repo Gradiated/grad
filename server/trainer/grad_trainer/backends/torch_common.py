@@ -57,6 +57,11 @@ def nvidia(device: torch.device) -> bool:
     return device.type == "cuda" and not torch.version.hip
 
 
+def native_cuda_bf16(device: torch.device) -> bool:
+    # PyTorch's BF16 support check includes emulation. The fused kernels require SM 8.0+.
+    return nvidia(device) and torch.cuda.get_device_capability(device)[0] >= 8
+
+
 def pick_dtype(device: torch.device) -> torch.dtype:
     if device.type == "cuda" and torch.cuda.is_bf16_supported():
         return torch.bfloat16
@@ -216,9 +221,8 @@ VARLEN_ATTENTION = "grad_varlen"
 
 
 def use_varlen(device: torch.device) -> bool:
-    """Packed batches use varlen flash attention on CUDA; CPU (and ``GRAD_TRAINER_VARLEN=0``)
-    trains padded rows."""
-    if os.environ.get("GRAD_TRAINER_VARLEN", "").strip() == "0" or not nvidia(device):
+    """Select packed FlashAttention only on Ampere or newer, before building any rows."""
+    if os.environ.get("GRAD_TRAINER_VARLEN", "").strip() == "0" or not native_cuda_bf16(device):
         return False
     try:
         from torch.nn.attention.varlen import varlen_attn  # noqa: F401
@@ -244,8 +248,8 @@ def varlen_attention(
 
     Causal within each example (within the layer's ``sliding_window`` when it has one: a token
     sees itself and the ``window - 1`` before it, as transformers' masks), nothing across
-    examples, and no ``T x T`` mask. CUDA runs torch's varlen flash attention; head dims flash
-    doesn't support (Gemma 4's 512-wide global layers) and CPU run SDPA per example.
+    examples, and no cross-example mask. CUDA flash attention requires half precision
+    and head dimensions up to 256. Other inputs run SDPA per example.
     """
     from transformers.integrations.sdpa_attention import sdpa_attention_forward
 
@@ -254,7 +258,11 @@ def varlen_attention(
             module, query, key, value, attention_mask, dropout=dropout, scaling=scaling, sliding_window=sliding_window, **kwargs
         )
     q, k, v = (t[0].transpose(0, 1) for t in (query, key, value))  # [T, H, D]
-    if q.is_cuda and not torch.version.hip and q.shape[-1] <= 256:
+    # Quantized projections can return FP32 even with bf16 internal compute.
+    if (
+        q.is_cuda and not torch.version.hip and q.shape[-1] <= 256
+        and q.dtype == k.dtype == v.dtype and q.dtype in (torch.float16, torch.bfloat16)
+    ):
         from torch.nn.attention.varlen import varlen_attn
 
         cu = cu_seq_lens_q.to(device=q.device, dtype=torch.int32)
@@ -366,6 +374,11 @@ def applied_lora_settings(model: Any, adapter: dict[str, Any]) -> dict[str, Any]
     return settings
 
 
+def is_quantized(model: Any) -> bool:
+    """Prequantized bases can report bf16 without setting the four-bit flag."""
+    return bool(getattr(model, "is_quantized", False) or getattr(model, "is_loaded_in_4bit", False))
+
+
 def _enable_gradient_checkpointing(model: Any, *, projector: bool) -> None:
     # Qwen3.5 text blocks take a differentiable hidden state and return one
     # tensor. Reentrant replay avoids recording their forward graphs on CUDA.
@@ -373,7 +386,7 @@ def _enable_gradient_checkpointing(model: Any, *, projector: bool) -> None:
     reentrant = (
         model.config.model_type == "qwen3_5"
         and nvidia(model.device)
-        and not getattr(model, "is_loaded_in_4bit", False)
+        and not is_quantized(model)
         and not projector
     )
     if hasattr(model, "activation_checkpointing_enable"):
@@ -925,7 +938,16 @@ class _FrozenLinearLoss(torch.autograd.Function):
         else:
             with torch.enable_grad():
                 part = h.detach().requires_grad_()
-                loss, right = _chunk_cross_entropy(head, part, targets, softcap, temperature)
+                if nvidia(h.device):
+                    from fla.modules.fused_cross_entropy import cross_entropy_loss
+
+                    # Only this chunk owns the projection. Read accuracy before
+                    # the kernel reuses the bf16 logits for their gradient.
+                    logits = head(part)
+                    right = logits.argmax(-1) == targets
+                    loss, _ = cross_entropy_loss(logits, targets, inplace_backward=True)
+                else:
+                    loss, right = _chunk_cross_entropy(head, part, targets, softcap, temperature)
                 (grad,) = torch.autograd.grad(loss.sum(), part)
         ctx.save_for_backward(grad)
         return loss.detach(), right
@@ -937,20 +959,41 @@ class _FrozenLinearLoss(torch.autograd.Function):
         return grad * scale.unsqueeze(-1), None, None, None, None
 
 
-def _frozen_linear(head: Any, h: torch.Tensor) -> bool:
+def _frozen_linear(head: Any, h: torch.Tensor, softcap: float | None = None, temperature: float = 1.0) -> bool:
     # Wrappers or hooks may mix rows or carry their own trainable parameters.
     # Check global hooks at each call because they can change after model setup.
+    if type(head) is not torch.nn.Linear:
+        return False
+    if nvidia(h.device):
+        if (
+            h.dtype != torch.bfloat16 or head.weight.dtype != h.dtype or softcap or temperature != 1.0
+            or not torch.is_autocast_enabled("cuda")
+            or not native_cuda_bf16(h.device)
+        ):
+            return False
+        try:
+            from fla.modules.fused_cross_entropy import cross_entropy_loss  # noqa: F401
+        except (ImportError, OSError):
+            return False
+    elif h.device.type not in ("cpu", "mps") or h.dtype != torch.float32:
+        return False
+    return not any(p.requires_grad for p in head.parameters()) and plain_linear(head)
+
+
+def plain_linear(head: torch.nn.Module) -> bool:
+    return plain_module(head, torch.nn.Linear)
+
+
+def plain_module(module: torch.nn.Module, kind: type[torch.nn.Module]) -> bool:
+    """Safe to use a functional kernel without bypassing module customizations."""
     hooks = torch.nn.modules.module
     return (
-        h.device.type in ("cpu", "mps")
-        and h.dtype == torch.float32
-        and type(head) is torch.nn.Linear
-        and not any(p.requires_grad for p in head.parameters())
-        and "forward" not in vars(head)
-        and not head._forward_hooks
-        and not head._forward_pre_hooks
-        and not head._backward_hooks
-        and not head._backward_pre_hooks
+        type(module) is kind
+        and "forward" not in vars(module)
+        and not module._forward_hooks
+        and not module._forward_pre_hooks
+        and not module._backward_hooks
+        and not module._backward_pre_hooks
         and not hooks._global_forward_hooks
         and not hooks._global_forward_pre_hooks
         and not hooks._global_backward_hooks
@@ -974,7 +1017,7 @@ def chunked_cross_entropy(
     per-row hidden gradient. Other training heads checkpoint and recompute logits.
     """
     chunk = _ce_rows(lm_head, chunk)
-    frozen = torch.is_grad_enabled() and h.requires_grad and _frozen_linear(lm_head, h)
+    frozen = torch.is_grad_enabled() and h.requires_grad and _frozen_linear(lm_head, h, softcap, temperature)
     losses: list[torch.Tensor] = []
     correct: list[torch.Tensor] = []
     for start in range(0, h.shape[0], chunk):

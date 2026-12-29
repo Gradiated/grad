@@ -12,6 +12,14 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 - Run hyperparameter grids or selected combinations with `grad train`. Use `--seeds` for repeated trials, `--count` for an offline count and `--plan` for the total estimate. Upgrade the server first for independent training seeds.
 - Set the training seed independently of the data split with `recipe.seed`. Go callers can use `grad.Common{Seed: grad.Int64(42)}` for the full seed range.
 
+## [0.13.0] - 2026-12-29
+
+- Speed up B300 startup and large Qwen3.5 LoRA batches ([#340](https://github.com/Gradiated/grad/pull/340))
+- Improve local training setup, model handoff and concurrent Metal serving ([#349](https://github.com/Gradiated/grad/pull/349))
+- Place local inference on available Linux GPUs and improve private worker recovery ([#332](https://github.com/Gradiated/grad/pull/332))
+- Enforce cloud workspace retention and preserve saved model artifacts ([#329](https://github.com/Gradiated/grad/pull/329))
+- Honor pinned eval samples and preserve file import retry keys and metadata across SDKs ([#330](https://github.com/Gradiated/grad/pull/330))
+
 ### Changed
 
 - Prepare dependencies ahead of time with `grad doctor --prepare-training mlx` or `torch`.

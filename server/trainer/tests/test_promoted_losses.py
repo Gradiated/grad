@@ -165,6 +165,93 @@ class PromotedLossesTests(TorchCase):
         val.backward()
         self.assertTrue(torch.isfinite(lp.grad).all())
 
+    def test_kto_reuses_mixed_forwards_within_the_token_budget(self) -> None:
+        from dataclasses import replace
+        from unittest import mock
+
+        from grad_trainer.backends import torch_common as tc
+        from grad_trainer.losses import KTO
+        from grad_trainer.multimodal import MAX_AUDIO_PER_DATUM, MAX_IMAGES_PER_DATUM, MediaItem
+
+        eng = engine()
+        self.addCleanup(eng.close)
+        rows, _ = _ref_datums(eng, shifts=(0.2, -0.1), advantages=(1., -1.))
+        rows[1] = replace(rows[1], media=(MediaItem("image", "image/png", b""),))
+        eng.varlen = True
+        limit = 2 * max(len(d.tokens) for d in rows)
+        with (
+            mock.patch("grad_trainer.engine.build_mm_inputs", return_value={}),
+            mock.patch.object(tc, "packed_token_logprobs", wraps=tc.packed_token_logprobs) as forward,
+        ):
+            for backward in (False, True):
+                eng.micro_batch_tokens = limit
+                forward.reset_mock()
+                result = eng.forward_backward(rows, KTO(), backward=backward)
+                self.assertEqual(forward.call_count, 2)
+                eng.micro_batch_tokens = limit - 1
+                forward.reset_mock()
+                split = eng.forward_backward(rows, KTO(), backward=backward)
+                self.assertEqual(forward.call_count, 4)
+                self.assertAlmostEqual(result["loss"], split["loss"], places=6)
+                self.assertAlmostEqual(result["kl_ref"], split["kl_ref"], places=6)
+
+            # Count media across rows. The same combined budget applies
+            # whether the items are spread across one or several examples.
+            eng.micro_batch_tokens = 3 * max(len(d.tokens) for d in rows)
+            image = rows[1].media[0]
+            audio = MediaItem("audio", "audio/wav", b"")
+            images = (image,) * MAX_IMAGES_PER_DATUM
+            clips = (audio,) * MAX_AUDIO_PER_DATUM
+            for first, second, calls in (
+                ((image,), (image,), 2),
+                (images[:-1], (image,), 2),
+                (clips[:-1], (audio,), 2),
+                (images, (image,), 4),
+                (clips, (audio,), 4),
+                (images, (audio,), 4),
+            ):
+                batch = [rows[0], replace(rows[1], media=first), replace(rows[1], media=second)]
+                forward.reset_mock()
+                score = eng.forward_backward(batch, KTO(), backward=False)
+                self.assertEqual(forward.call_count, 2)
+                forward.reset_mock()
+                trained = eng.forward_backward(batch, KTO())
+                self.assertEqual(forward.call_count, calls)
+                self.assertAlmostEqual(score["loss"], trained["loss"], places=6)
+
+    def test_kto_saved_forwards_restore_grad_mode_and_roll_back_on_abort(self) -> None:
+        from dataclasses import replace
+        from unittest import mock
+
+        import torch
+        from grad_trainer.engine import OpAborted
+        from grad_trainer.losses import KTO
+        from grad_trainer.multimodal import MediaItem
+        from test_engine import grads
+
+        eng = engine()
+        self.addCleanup(eng.close)
+        rows, _ = _ref_datums(eng, shifts=(0.2, -0.1), advantages=(1., -1.))
+        eng.micro_batch_tokens = 2 * max(len(d.tokens) for d in rows)
+        with torch.no_grad():
+            eng.forward_backward(rows, KTO())
+            self.assertFalse(torch.is_grad_enabled())
+        before = grads(eng)
+        self.assertTrue(any(g is not None and g.abs().sum() > 0 for g in before.values()))
+
+        rows[1] = replace(rows[1], media=(MediaItem("image", "image/png", b""),))
+        eng.varlen = True
+        # The call starts with cleared gradients. Cancel as soon as the first
+        # backward produces a gradient, before the second saved group runs.
+        def cancelled():
+            return any(p.grad is not None for p in eng.params.values())
+
+        with mock.patch("grad_trainer.engine.build_mm_inputs", return_value={}), self.assertRaises(OpAborted):
+            eng.forward_backward(rows, KTO(), abort=cancelled)
+        self.assertEqual(eng.pending_calls, 1)
+        for name, grad in grads(eng).items():
+            torch.testing.assert_close(grad, before[name])
+
     def test_kto_matches_hand_computed_loss_gradients_and_batch_z_ref_across_micro_batches(self) -> None:
         import numpy as np
 

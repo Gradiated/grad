@@ -6,6 +6,7 @@ implement dtype, autocast, kernel selection and RNG capture.
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable
@@ -28,6 +29,44 @@ class DeviceBackend:
 
     def checkpointing(self, override: bool | None) -> bool:
         return self.device.type != "cpu" if override is None else override
+
+
+@dataclass(frozen=True)
+class AdapterPrecision:
+    """One precision per loaded model, independent of which prompts survive filtering."""
+
+    device: torch.device
+    bf16: bool = False
+
+    @classmethod
+    def configure(cls, device: torch.device, lm: Any, lora: dict[str, Any], *, sample_only: bool) -> AdapterPrecision:
+        if (
+            not sample_only
+            and getattr(lm.config, "model_type", None) in ("qwen3", "qwen3_5")
+            and not tc.is_quantized(lm)
+            and lm.dtype == torch.bfloat16
+            and not lora.get("train_multimodal_projector")
+            and tc.native_cuda_bf16(device)
+        ):
+            from . import lora_kernels, qwen_kernels
+
+            if lm.config.model_type == "qwen3_5":
+                qwen_kernels.install(lm)
+            lora_kernels.install(lm)
+            return cls(device, bf16=True)
+        return cls(device)
+
+    def autocast(self) -> Any:
+        return tc.autocast(self.device) if self.bf16 else nullcontext()
+
+    def adapter_casts(self, model: Any) -> Any:
+        # Keep PEFT's FP32 adapter weights. Autocast handles projections,
+        # including checkpoint replay after the forward autocast scope exits.
+        if not self.bf16:
+            return nullcontext()
+        from peft.helpers import disable_input_dtype_casting
+
+        return disable_input_dtype_casting(model)
 
 
 class LoraStrategy:

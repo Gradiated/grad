@@ -42,9 +42,78 @@ pub(in crate::native) fn runtime() -> Option<&'static str> {
                         )
                         .is_ok_and(|vendor| vendor.trim() == "0x1002")
                 });
+        if nvidia && cfg!(target_arch = "x86_64") && native_sm103(Path::new("/sys")) {
+            return Some("cuda-sm103-x64");
+        }
         select(std::env::consts::ARCH, nvidia, amd)
     });
     *GPU
+}
+
+// The CUDA 13 build ships native SM 10.3 kernels. On B300 the older
+// build compiles PTX at first use. Stay on the portable build if the
+// driver or any bound card is unknown, including mixed or hidden hosts.
+fn native_sm103(sys: &Path) -> bool {
+    let driver = fs::read_to_string(sys.join("module/nvidia/version")).unwrap_or_default();
+    if driver
+        .split('.')
+        .next()
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or_default()
+        < 580
+    {
+        return false;
+    }
+    let Ok(entries) = fs::read_dir(sys.join("bus/pci/drivers/nvidia")) else {
+        return false;
+    };
+    let mut found = false;
+    for entry in entries {
+        let Ok(entry) = entry else { return false };
+        if entry.file_name().to_string_lossy().contains(':') {
+            // The same driver may also own NVSwitch bridge functions.
+            if fs::read_to_string(entry.path().join("class")).is_ok_and(|v| v.starts_with("0x06")) {
+                continue;
+            }
+            if !fs::read_to_string(entry.path().join("device")).is_ok_and(|v| v.trim() == "0x3182")
+            {
+                return false;
+            }
+            found = true;
+        }
+    }
+    found
+}
+
+#[test]
+#[cfg(unix)]
+fn native_cuda_requires_a_compatible_driver_and_only_known_cards() {
+    let dir = tempfile::tempdir().unwrap();
+    let sys = dir.path();
+    let version = sys.join("module/nvidia/version");
+    let cards = sys.join("bus/pci/drivers/nvidia");
+    fs::create_dir_all(version.parent().unwrap()).unwrap();
+    fs::create_dir_all(cards.join("module")).unwrap();
+    fs::write(&version, "580.196.07\n").unwrap();
+    assert!(!native_sm103(sys));
+    let first = cards.join("0000:fe:00.0");
+    fs::create_dir(&first).unwrap();
+    fs::write(first.join("device"), "0x3182\n").unwrap();
+    assert!(native_sm103(sys));
+    fs::write(&version, "570.0").unwrap();
+    assert!(!native_sm103(sys));
+    fs::write(&version, "590.0").unwrap();
+    let other = cards.join("0000:ff:00.0");
+    fs::create_dir(&other).unwrap();
+    assert!(!native_sm103(sys));
+    fs::write(other.join("device"), "0x2330").unwrap();
+    assert!(!native_sm103(sys));
+    fs::write(other.join("class"), "0x068000").unwrap();
+    assert!(native_sm103(sys));
+    fs::write(other.join("class"), "0x030200").unwrap();
+    assert!(!native_sm103(sys));
+    fs::write(other.join("device"), "0x3182").unwrap();
+    assert!(native_sm103(sys));
 }
 
 fn select(arch: &str, nvidia: bool, amd: bool) -> Option<&'static str> {
@@ -91,7 +160,11 @@ pub(in crate::native) fn is_gpu_binary(binary: &Path) -> bool {
 }
 
 pub(in crate::native) fn preferred(binary: &Path) -> bool {
-    engine_key(binary) == runtime()
+    engine_key(binary).is_some_and(|key| compatible(key, runtime()))
+}
+
+pub(in crate::native) fn compatible(key: &str, visible: Option<&str>) -> bool {
+    visible == Some(key) || (visible == Some("cuda-sm103-x64") && key == "cuda-x64")
 }
 
 // Loader paths matter at launch. Only device selection matters for reuse.

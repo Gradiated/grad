@@ -46,24 +46,18 @@ pub async fn serve(
     }
     let source = workspace::local_model(ctx, raw, &download).await?;
     let model = source.id();
-    let spec = native::prepare(ctx, &source, &download, Usage::Serve).await?;
     let access = native::Access::Serve {
         port,
         named: model != source.pinned(),
         owner: (!detach).then(std::process::id),
     };
-    let execution = spec.execution;
-    let quant = spec.quant.clone();
-    let context = spec.context;
-    let version = spec.version.clone();
-    let base = spec.base.clone();
-    let serve = async {
+    let serve = async |spec: native::Spec| {
         let endpoint = format!("http://127.0.0.1:{port}");
         ctx.out
-            .line(format!("Serving {model} ({quant}) on {endpoint}/v1"));
+            .line(format!("Serving {model} ({}) on {endpoint}/v1", spec.quant));
         ctx.out.done(&json!({
-            "model":model,"version":version,"base_model":base, "endpoint":endpoint, "detached":detach,
-            "engine":execution.engine(),"device":execution.device(),"quantization":quant, "context":context
+            "model":model,"version":spec.version,"base_model":spec.base, "endpoint":endpoint, "detached":detach,
+            "engine":spec.execution.engine(),"device":spec.execution.device(),"quantization":spec.quant, "context":spec.context
         }))?;
         if !detach {
             loop {
@@ -75,7 +69,7 @@ pub async fn serve(
         }
         Ok(())
     };
-    native::with_worker(ctx, spec, access, serve).await
+    native::with_worker(ctx, &source, &download, Usage::Serve, access, serve).await
 }
 
 pub async fn chat(ctx: &Ctx, args: ChatArgs) -> CliResult {

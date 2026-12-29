@@ -170,9 +170,11 @@ Multimodal checkpoints train their language model only: LoRA goes to the modules
 `get_decoder()` (`exclude_modules` keeps the vision and audio towers out), so the adapter's keys
 are the served checkpoint's (`model.language_model.layers.*`). MoE experts are 3-D parameters,
 not Linear modules, so LoRA on Qwen3.6-35B-A3B / Gemma 4 26B-A4B reaches attention, the shared
-expert (Qwen) and the dense MLP (Gemma). On CPU, and with `GRAD_TRAINER_VARLEN=0`, every model
-trains padded rows. On CUDA, linear attention runs fla-core's kernels (the GPU image ships them;
-CPU runs transformers' PyTorch version, which is correct and slower).
+expert (Qwen) and the dense MLP (Gemma).
+
+Packed attention requires an NVIDIA GPU with compute capability 8.0 or newer. Other devices
+use padded rows, as does any run with `GRAD_TRAINER_VARLEN=0`. For linear attention, the CUDA
+image includes fla-core kernels. CPU runs the PyTorch implementation from Transformers.
 
 ### GPU memory and throughput
 

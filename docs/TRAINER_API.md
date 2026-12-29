@@ -208,7 +208,8 @@ Every loss is an additive weighted sum over tokens: `loss = scale · Σ w · ter
 ### RL requirements and diagnostics
 
 - Pass token datums with `weights` (0 on prompt/observation tokens), `sampling_logprobs`, and `advantages`.
-- Set `temperature` equal to the sampling temperature, and sample with `top_p=1` and no `top_k` so importance ratios match the exact sampling distribution.
+- Set `temperature` equal to the sampling temperature, and sample with `top_p=1` and no `top_k` to avoid truncating the sampling distribution.
+- The training engine’s built-in Hugging Face sampler uses the same adapter precision as the policy update. Separate sample-only sessions and other backends can use different precision. Check `ratio_mean` and `clip_fraction` before the first update to spot drift.
 - RL losses report `kl_sample_train`, `kl_sample_train_v2`, `sample_train_max_diff`, `entropy` (mean `−sampling_logprob`), `ratio_mean`, `ratio_max`, and (for clipped losses) `clip_fraction`.
 - Datums with all-zero weights skip model compute (no gradient added). Only an `optim_step` with zero preceding `forward_backward` ops reports `skipped: true`.
 
