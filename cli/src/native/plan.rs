@@ -27,8 +27,12 @@ pub struct Snapshot {
 pub(super) struct Settings {
     #[serde(default)]
     pub execution: Execution,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub compact_runtime: Option<String>,
+    #[serde(
+        default,
+        rename = "compact_runtime",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub managed_runtime: Option<String>,
     pub context: u32,
     pub quant: String,
     pub estimated_bytes: u64,
@@ -272,9 +276,12 @@ pub async fn prepare(
         None => state.execution(id, opts, usage, false)?,
     };
     let result = async {
+        let active = state.loaded.get(id)
+            .filter(|s| s.execution == execution)
+            .and_then(|s| s.managed_runtime.as_deref());
         let (binary, managed) = match execution {
             Execution::Mlx => (engine::mlx_binary()?, true),
-            _ => assets::binary(execution, opts.offline, state.loaded.get(id).and_then(|s| s.compact_runtime.as_deref()))?,
+            _ => assets::binary(execution, opts.offline, active)?,
         };
         let gpu_build = managed && assets::gpu::is_gpu_binary(&binary);
         let cpu_fallback = gpu_build && !assets::gpu::preferred(&binary);
@@ -430,7 +437,7 @@ fn growing_agent_context_respects_cached_and_explicit_precision() {
     let id = "qwen/qwen3.5-4b";
     let q8 = assets::variant(id, "q8").unwrap().0;
     let active = Settings {
-        compact_runtime: None,
+        managed_runtime: None,
         execution: Execution::default(),
         context: TEXT_CONTEXT,
         quant: "q8".into(),
@@ -478,7 +485,7 @@ fn growing_agent_context_respects_cached_and_explicit_precision() {
 fn pinned_catalog_worker_uses_resolved_offline_execution() {
     let id = "qwen/qwen3.5-0.8b";
     let active = Settings {
-        compact_runtime: None,
+        managed_runtime: None,
         execution: Execution::CpuFallback,
         context: TEXT_CONTEXT,
         quant: "q4".into(),

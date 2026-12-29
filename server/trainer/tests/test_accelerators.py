@@ -89,6 +89,13 @@ class AcceleratorTests(TorchCase):
             with patch.object(original, "forward", return_value=expected) as fallback:
                 wrapper(layer.conv1d, x, cache, 0, activation="silu")
                 fallback.assert_called_once_with(layer.conv1d, x, cache, 0, activation="silu")
+                from peft import LoraConfig
+                from peft.tuners.lora.layer import Conv1d
+
+                with self.assertWarnsRegex(UserWarning, "groups"):
+                    adapted = Conv1d(layer.conv1d, "default", LoraConfig(), r=24)
+                wrapper(adapted, x, None, 0, activation="silu")
+                fallback.assert_called_with(adapted, x, None, 0, activation="silu")
         kernel.assert_called_once()
 
     def test_loss_diagnostics_stay_on_devices_without_fp64(self):

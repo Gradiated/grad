@@ -37,14 +37,23 @@ pub fn supported() -> bool {
             || platform(std::env::consts::OS, std::env::consts::ARCH).is_some())
 }
 #[cfg(unix)]
-pub(super) fn compact_runtime(spec: &Spec) -> Option<String> {
-    if spec.managed && spec.execution == Execution::CompactCpu {
+pub(super) fn managed_runtime(spec: &Spec) -> Option<String> {
+    if spec.managed && matches!(spec.execution, Execution::CompactCpu | Execution::LlamaCpp) {
         return engine_key(&spec.binary).map(str::to_owned);
     }
     None
 }
 
-fn engine(execution: Execution, offline: bool, compact: Option<&str>) -> CliResult<&'static Asset> {
+fn engine(execution: Execution, offline: bool, active: Option<&str>) -> CliResult<&'static Asset> {
+    select_engine(execution, offline, active, gpu::runtime())
+}
+
+fn select_engine(
+    execution: Execution,
+    offline: bool,
+    active: Option<&str>,
+    runtime: Option<&str>,
+) -> CliResult<&'static Asset> {
     let platform = platform(std::env::consts::OS, std::env::consts::ARCH).ok_or_else(|| {
         CliError::usage("No native runtime for this platform. Set GRAD_LLAMA_SERVER to an installed llama-server.")
     })?;
@@ -55,7 +64,7 @@ fn engine(execution: Execution, offline: bool, compact: Option<&str>) -> CliResu
     // A warm CPU profile can outlive a change in GPU visibility. Resolve
     // its original build through our own release pins, never a supplied path.
     if execution == Execution::CompactCpu {
-        if let Some(active) = compact.and_then(|key| RELEASES.engines.get(key)) {
+        if let Some(active) = active.and_then(|key| RELEASES.engines.get(key)) {
             return Ok(active);
         }
     }
@@ -63,7 +72,14 @@ fn engine(execution: Execution, offline: bool, compact: Option<&str>) -> CliResu
     // never initiate a GPU runtime download just to execute on the CPU.
     let cached_only = offline || execution == Execution::CompactCpu;
     if matches!(execution, Execution::LlamaCpp | Execution::CompactCpu) {
-        if let Some(key) = gpu::runtime() {
+        if let Some(key) = runtime {
+            // Reuse a live worker started offline on the portable CUDA build.
+            if execution == Execution::LlamaCpp
+                && key == "cuda-sm103-x64"
+                && active == Some("cuda-x64")
+            {
+                return Ok(&RELEASES.engines["cuda-x64"]);
+            }
             let gpu = &RELEASES.engines[key];
             if !cached_only || cached(gpu)? {
                 return Ok(gpu);
@@ -95,18 +111,25 @@ fn warm_compact_profile_keeps_its_managed_runtime() {
     if platform(std::env::consts::OS, std::env::consts::ARCH).is_none() {
         return;
     }
+    let b300 = Some("cuda-sm103-x64");
+    for offline in [true, false] {
+        let asset = select_engine(Execution::LlamaCpp, offline, Some("cuda-x64"), b300).unwrap();
+        assert_eq!(asset.sha256, RELEASES.engines["cuda-x64"].sha256);
+    }
+    let fresh = select_engine(Execution::LlamaCpp, false, None, b300).unwrap();
+    assert_eq!(fresh.sha256, RELEASES.engines["cuda-sm103-x64"].sha256);
     let dir = tempfile::tempdir().unwrap();
     for key in ["ubuntu-x64", "cuda-x64", "cuda-sm103-x64", "vulkan-x64"] {
         let mut spec = gpu::test_spec(dir.path(), key, "");
-        assert!(compact_runtime(&spec).is_none());
+        assert_eq!(managed_runtime(&spec).as_deref(), Some(key));
         spec.execution = Execution::CompactCpu;
-        let active = compact_runtime(&spec);
+        let active = managed_runtime(&spec);
         for offline in [true, false] {
             let asset = engine(spec.execution, offline, active.as_deref()).unwrap();
             assert_eq!(asset.sha256, RELEASES.engines[key].sha256);
         }
         spec.managed = false;
-        assert!(compact_runtime(&spec).is_none());
+        assert!(managed_runtime(&spec).is_none());
     }
 }
 
@@ -155,19 +178,19 @@ pub fn variants(id: &str) -> Value {
 pub(super) fn binary(
     execution: Execution,
     offline: bool,
-    compact: Option<&str>,
+    active: Option<&str>,
 ) -> CliResult<(PathBuf, bool)> {
     if let Some(path) = std::env::var_os("GRAD_LLAMA_SERVER") {
         return Ok((fs::canonicalize(path)?, false));
     }
     Ok((
         root()?
-            .join(&engine(execution, offline, compact)?.sha256)
+            .join(&engine(execution, offline, active)?.sha256)
             .join("llama-server"),
         true,
     ))
 }
-fn engine_key(bin: &Path) -> Option<&'static str> {
+pub(super) fn engine_key(bin: &Path) -> Option<&'static str> {
     let dir = bin.parent()?;
     RELEASES
         .engines

@@ -188,6 +188,7 @@ async fn start() -> CliResult {
 enum Control {
     Plan,
     #[serde(
+        alias = "load_sm103",
         alias = "load_gpu",
         alias = "load_planned",
         alias = "load_adapter",
@@ -213,21 +214,23 @@ async fn control(op: Control) -> CliResult<Value> {
     // Older managers ignore unknown spec fields. Fail closed instead of
     // starting an MLX executable with llama-server arguments.
     let mut payload = serde_json::to_value(&op).map_err(err)?;
-    if matches!(&op, Control::Load {spec,..} if assets::gpu::is_gpu_binary(&spec.binary)) {
-        payload["op"] = json!("load_gpu");
-    } else if matches!(
-        &op,
-        Control::Load {
-            access: Access::Serve { named: true, .. },
-            ..
-        }
-    ) {
-        payload["op"] = json!("load_named");
-    } else if matches!(&op, Control::Load{spec,..} if spec.version.is_some() || spec.adapter.is_some())
-    {
-        payload["op"] = json!("load_adapter");
-    } else if matches!(&op, Control::Load{spec,..} if spec.execution!=Execution::LlamaCpp) {
-        payload["op"] = json!("load_planned");
+    if let Control::Load { spec, access, .. } = &op {
+        // Earlier GPU-aware managers do not recognize the SM 10.3 release hash.
+        payload["op"] = json!(
+            if assets::engine_key(&spec.binary) == Some("cuda-sm103-x64") {
+                "load_sm103"
+            } else if assets::gpu::is_gpu_binary(&spec.binary) {
+                "load_gpu"
+            } else if matches!(access, Access::Serve { named: true, .. }) {
+                "load_named"
+            } else if spec.version.is_some() || spec.adapter.is_some() {
+                "load_adapter"
+            } else if spec.execution != Execution::LlamaCpp {
+                "load_planned"
+            } else {
+                "load"
+            }
+        );
     }
     let send = || http.post(format!("{BASE}/control")).json(&payload).send();
     // An idle manager may exit between the socket probe and the first request.
@@ -251,7 +254,7 @@ async fn control(op: Control) -> CliResult<Value> {
     if response.status() == 422
         && matches!(
             payload["op"].as_str(),
-            Some("load_gpu" | "load_planned" | "load_adapter" | "load_named")
+            Some("load_sm103" | "load_gpu" | "load_planned" | "load_adapter" | "load_named")
         )
     {
         return Err(err("A previous Grad manager is active. Stop its models and let the manager exit, then retry."));

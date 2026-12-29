@@ -59,6 +59,10 @@ class PrewarmTests(unittest.TestCase):
     def test_marker_names_what_the_kernels_depend_on(self) -> None:
         versions = {"torch": "2.15.0", "triton": "3.9.0", "fla-core": "0.6.0", "transformers": "5.23.0"}
         name = prewarm.marker_name("NVIDIA H100", versions)
+        with mock.patch("importlib.util.find_spec", return_value=None):
+            reference = prewarm.marker_name("NVIDIA H100", versions)
+        with mock.patch("importlib.util.find_spec", return_value=object()):
+            self.assertNotEqual(reference, prewarm.marker_name("NVIDIA H100", versions))
         self.assertRegex(name, r"^grad-prewarm-[0-9a-f]{16}\.done$")
         self.assertEqual(name, prewarm.marker_name("NVIDIA H100", dict(versions)))
         self.assertNotEqual(name, prewarm.marker_name("NVIDIA B200", versions))

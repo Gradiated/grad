@@ -57,7 +57,7 @@ Run = tuple[Shape, int, int, bool]
 
 
 def passes(shapes: Sequence[Shape] = SHAPES) -> list[Run]:
-    """(head layout, rows, tokens per row, use_cache) to run, most costly first, so a warm-up stopped
+    """(head layout, rows, tokens per row, use_cache) to run, head layouts first, so a warm-up stopped
     part way (a job arrived) has done what saves the most."""
     # The uncached batch must be large enough to exercise the training convolution.
     runs = [(shape, 2, 512 if use_cache else 4096, use_cache) for shape in shapes for use_cache in (True, False)]
@@ -140,7 +140,8 @@ def marker_name(gpu_name: str, versions: Mapping[str, str | None] | None = None)
     if versions is None:
         versions = {name: _version(name) for name in _PACKAGES}
     key = json.dumps(
-        {"version": VERSION, "gpu": gpu_name, "packages": dict(versions), "passes": passes()},
+        {"version": VERSION, "gpu": gpu_name, "packages": dict(versions), "passes": passes(),
+         "causal_conv1d": importlib.util.find_spec("causal_conv1d") is not None},
         sort_keys=True,
     )
     return f"grad-prewarm-{hashlib.sha256(key.encode()).hexdigest()[:16]}.done"

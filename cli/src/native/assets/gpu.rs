@@ -71,6 +71,10 @@ fn native_sm103(sys: &Path) -> bool {
     for entry in entries {
         let Ok(entry) = entry else { return false };
         if entry.file_name().to_string_lossy().contains(':') {
+            // The same driver may also own NVSwitch bridge functions.
+            if fs::read_to_string(entry.path().join("class")).is_ok_and(|v| v.starts_with("0x06")) {
+                continue;
+            }
             if !fs::read_to_string(entry.path().join("device")).is_ok_and(|v| v.trim() == "0x3182")
             {
                 return false;
@@ -103,6 +107,10 @@ fn native_cuda_requires_a_compatible_driver_and_only_known_cards() {
     fs::create_dir(&other).unwrap();
     assert!(!native_sm103(sys));
     fs::write(other.join("device"), "0x2330").unwrap();
+    assert!(!native_sm103(sys));
+    fs::write(other.join("class"), "0x068000").unwrap();
+    assert!(native_sm103(sys));
+    fs::write(other.join("class"), "0x030200").unwrap();
     assert!(!native_sm103(sys));
     fs::write(other.join("device"), "0x3182").unwrap();
     assert!(native_sm103(sys));

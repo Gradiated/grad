@@ -323,7 +323,7 @@ impl Worker {
 
     pub(super) fn settings(&self) -> plan::Settings {
         plan::Settings {
-            compact_runtime: assets::compact_runtime(&self.spec),
+            managed_runtime: assets::managed_runtime(&self.spec),
             execution: self.spec.execution,
             context: self.spec.context,
             quant: self.spec.quant.clone(),

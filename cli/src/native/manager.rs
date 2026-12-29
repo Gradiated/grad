@@ -61,7 +61,7 @@ impl Pending {
             serving,
             gpu: std::sync::Mutex::new(initial.map(|host| (0, host))),
             settings: plan::Settings {
-                compact_runtime: assets::compact_runtime(spec),
+                managed_runtime: assets::managed_runtime(spec),
                 execution: spec.execution,
                 context: spec.context,
                 quant: spec.quant.clone(),
@@ -697,7 +697,7 @@ async fn plans_only_inherit_pending_settings_for_the_lifetime_of_a_load() {
     let pending = Arc::new(Pending {
         id: "reload".into(),
         settings: plan::Settings {
-            compact_runtime: None,
+            managed_runtime: None,
             execution: Execution::default(),
             context: 16384,
             quant: "file".into(),
