@@ -9,7 +9,7 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 
-from .torch_common import nvidia
+from .torch_common import nvidia, plain_module
 
 
 # Small projections are already fast with cuDNN. On H200 the crossover
@@ -34,7 +34,7 @@ class _TrainingConv(torch.nn.Module):
             or activation != "silu"
             or hidden_states.dtype != torch.bfloat16
             or not nvidia(hidden_states.device)
-            or type(conv1d) is not torch.nn.Conv1d
+            or not plain_module(conv1d, torch.nn.Conv1d)
             or conv1d.kernel_size != (4,)
             or conv1d.bias is not None
             or conv1d.weight.dtype != hidden_states.dtype

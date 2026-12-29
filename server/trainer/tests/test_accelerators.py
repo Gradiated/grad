@@ -89,6 +89,11 @@ class AcceleratorTests(TorchCase):
             with patch.object(original, "forward", return_value=expected) as fallback:
                 wrapper(layer.conv1d, x, cache, 0, activation="silu")
                 fallback.assert_called_once_with(layer.conv1d, x, cache, 0, activation="silu")
+                for register in (layer.conv1d.register_forward_hook, layer.conv1d.register_full_backward_hook):
+                    with self.subTest(hook=register.__name__), register(lambda *_: None):
+                        fallback.reset_mock()
+                        wrapper(layer.conv1d, x, None, 0, activation="silu")
+                        fallback.assert_called_once_with(layer.conv1d, x, None, 0, activation="silu")
                 for key in ("cu_seqlens", "cu_seq_lens_q", "cu_seq_lens_k", "seq_idx", "position_ids"):
                     kwargs = {key: torch.tensor([0, 4, 9])}
                     wrapper(layer.conv1d, x, None, 0, activation="silu", **kwargs)

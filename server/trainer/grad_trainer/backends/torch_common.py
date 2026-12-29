@@ -976,15 +976,19 @@ def _frozen_linear(head: Any, h: torch.Tensor, softcap: float | None = None, tem
 
 
 def plain_linear(head: torch.nn.Module) -> bool:
-    """Safe to call the linear algebra directly without bypassing custom behavior."""
+    return plain_module(head, torch.nn.Linear)
+
+
+def plain_module(module: torch.nn.Module, kind: type[torch.nn.Module]) -> bool:
+    """Safe to use a functional kernel without bypassing module customizations."""
     hooks = torch.nn.modules.module
     return (
-        type(head) is torch.nn.Linear
-        and "forward" not in vars(head)
-        and not head._forward_hooks
-        and not head._forward_pre_hooks
-        and not head._backward_hooks
-        and not head._backward_pre_hooks
+        type(module) is kind
+        and "forward" not in vars(module)
+        and not module._forward_hooks
+        and not module._forward_pre_hooks
+        and not module._backward_hooks
+        and not module._backward_pre_hooks
         and not hooks._global_forward_hooks
         and not hooks._global_forward_pre_hooks
         and not hooks._global_backward_hooks
