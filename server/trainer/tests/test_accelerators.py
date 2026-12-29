@@ -168,6 +168,9 @@ class AcceleratorTests(TorchCase):
             model.is_loaded_in_4bit = True
             self.assertFalse(AdapterPrecision.configure(device, model, {}, sample_only=False).bf16)
             model.is_loaded_in_4bit = False
+            model.is_quantized = True
+            self.assertFalse(AdapterPrecision.configure(device, model, {}, sample_only=False).bf16)
+            model.is_quantized = False
             model.config.model_type = "other"
             self.assertFalse(AdapterPrecision.configure(device, model, {}, sample_only=False).bf16)
             projections.assert_not_called()

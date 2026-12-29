@@ -44,7 +44,7 @@ class AdapterPrecision:
             not sample_only
             and tc.nvidia(device)
             and getattr(lm.config, "model_type", None) in ("qwen3", "qwen3_5")
-            and not getattr(lm, "is_loaded_in_4bit", False)
+            and not tc.is_quantized(lm)
             and lm.dtype == torch.bfloat16
             and not lora.get("train_multimodal_projector")
         ):

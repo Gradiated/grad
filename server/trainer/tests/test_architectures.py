@@ -238,14 +238,15 @@ class LoraTests(TorchCase):
     def test_reentrant_replay_is_limited_to_dense_cuda_text_lora(self) -> None:
         from grad_trainer.backends import torch_common as tc
 
-        for family, cuda, nf4, projector, expected in (
-            ("qwen3_5", True, False, False, True),
-            ("qwen3_5", False, False, False, False),
-            ("qwen3_5", True, True, False, False),
-            ("qwen3_5", True, False, True, False),
-            ("qwen3_5_moe", True, False, False, False),
+        for family, cuda, quantization, projector, expected in (
+            ("qwen3_5", True, None, False, True),
+            ("qwen3_5", False, None, False, False),
+            ("qwen3_5", True, "nf4", False, False),
+            ("qwen3_5", True, "other", False, False),
+            ("qwen3_5", True, None, True, False),
+            ("qwen3_5_moe", True, None, False, False),
         ):
-            model = mock.Mock(is_loaded_in_4bit=nf4)
+            model = mock.Mock(is_quantized=quantization == "other", is_loaded_in_4bit=quantization == "nf4")
             model.config.model_type = family
             with mock.patch.object(tc, "nvidia", return_value=cuda):
                 tc._enable_gradient_checkpointing(model, projector=projector)

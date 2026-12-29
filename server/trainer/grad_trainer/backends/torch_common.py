@@ -366,6 +366,11 @@ def applied_lora_settings(model: Any, adapter: dict[str, Any]) -> dict[str, Any]
     return settings
 
 
+def is_quantized(model: Any) -> bool:
+    """Prequantized bases can report bf16 without setting the four-bit flag."""
+    return bool(getattr(model, "is_quantized", False) or getattr(model, "is_loaded_in_4bit", False))
+
+
 def _enable_gradient_checkpointing(model: Any, *, projector: bool) -> None:
     # Qwen3.5 text blocks take a differentiable hidden state and return one
     # tensor. Reentrant replay avoids recording their forward graphs on CUDA.
@@ -373,7 +378,7 @@ def _enable_gradient_checkpointing(model: Any, *, projector: bool) -> None:
     reentrant = (
         model.config.model_type == "qwen3_5"
         and nvidia(model.device)
-        and not getattr(model, "is_loaded_in_4bit", False)
+        and not is_quantized(model)
         and not projector
     )
     if hasattr(model, "activation_checkpointing_enable"):
