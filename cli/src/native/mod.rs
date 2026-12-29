@@ -213,7 +213,10 @@ enum Control {
     },
 }
 async fn control(op: Control) -> CliResult<Value> {
-    let http = client()?;
+    send_control(client()?, op).await
+}
+
+async fn send_control(http: reqwest::Client, op: Control) -> CliResult<Value> {
     // Older managers ignore unknown spec fields. Fail closed instead of
     // starting an MLX executable with llama-server arguments.
     let mut payload = serde_json::to_value(&op).map_err(err)?;
@@ -245,11 +248,15 @@ async fn control(op: Control) -> CliResult<Value> {
                 Control::Load { .. } => start().await?,
                 Control::Plan { .. } if e.is_connect() => return Ok(Value::Null),
                 Control::StopAll if e.is_connect() => return Ok(json!([])),
-                Control::List => {}
+                Control::Plan { .. } | Control::List => {}
                 _ => return Err(err(e)),
             }
             match send().await {
-                Err(e) if e.is_connect() && matches!(op, Control::List) => return Ok(json!([])),
+                Err(e) if e.is_connect() => match op {
+                    Control::Plan { .. } => return Ok(Value::Null),
+                    Control::List => return Ok(json!([])),
+                    _ => return Err(err(e)),
+                },
                 other => other.map_err(err)?,
             }
         }
@@ -269,6 +276,49 @@ async fn control(op: Control) -> CliResult<Value> {
     }
     Ok(v)
 }
+#[cfg(unix)]
+#[tokio::test]
+async fn attach_plan_retries_a_disconnect_and_preserves_cancellation() {
+    use tokio::{io::AsyncReadExt, net::UnixListener};
+    for restart in [false, true] {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let path = dir.path().join("manager.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let request = send_control(
+            client_at(&path).unwrap(),
+            Control::Plan {
+                wait_for: Some("bundle".into()),
+            },
+        );
+        let manager = tokio::spawn(async move {
+            let (mut peer, _) = listener.accept().await.unwrap();
+            peer.read_u8().await.unwrap();
+            if !restart {
+                // The idle manager unlinks the socket before closing connections.
+                fs::remove_file(path).unwrap();
+                return;
+            }
+            drop(peer);
+            let app = axum::Router::new().route(
+                "/control",
+                axum::routing::post(|| async {
+                    axum::Json(json!({"error":"Model startup cancelled by grad stop --all"}))
+                }),
+            );
+            axum::serve(listener, app).await.unwrap();
+        });
+        let response = tokio::time::timeout(Duration::from_secs(3), request)
+            .await
+            .unwrap();
+        manager.abort();
+        if restart {
+            assert!(response.unwrap_err().message.contains("grad stop --all"));
+        } else {
+            assert_eq!(response.unwrap(), Value::Null);
+        }
+    }
+}
+
 #[derive(Clone, Copy, Serialize, Deserialize)]
 pub enum Access {
     Session {
