@@ -408,17 +408,17 @@ class LoraEngine:
         mask: Sequence[np.ndarray],
         *,
         paired: bool = False,
-    ) -> tuple[dict[int, tuple[np.ndarray, np.ndarray]], bool, list[list[list[int]]]]:
+    ) -> tuple[dict[int, tuple[np.ndarray, np.ndarray]], list[list[list[int]]]]:
         """Plan micro-batch row groups. When ``paired`` is True, each even/odd pair ``(2k, 2k+1)``
         always lands in the same micro-batch."""
         keep = [i for i, m in enumerate(mask) if np.any(m[1:])]
         lengths = [len(d.tokens) for d in datums]
         examples = {i: (datums[i].tokens, mask[i] != 0) for i in keep}
-        has_media = any(datums[i].media for i in keep)
+        media = [i for i in keep if datums[i].media]
         if paired:
             pairs = [(2 * k, 2 * k + 1) for k in range(len(datums) // 2) if 2 * k in examples and 2 * k + 1 in examples]
             groups: list[list[list[int]]] = []
-            if not has_media and self.varlen:
+            if not media and self.varlen:
                 cur: list[list[int]] = []
                 cur_tokens = 0
                 for c, r in pairs:
@@ -430,13 +430,13 @@ class LoraEngine:
                     cur_tokens += pair_tokens
                 if cur:
                     groups.append(cur)
-                return examples, has_media, groups
+                return examples, groups
             cur = []
             width = 0
             for c, r in pairs:
                 pair_width = max(lengths[c], lengths[r])
                 new_width = max(width, pair_width)
-                if cur and (has_media or new_width * (len(cur) + 2) > self.micro_batch_tokens):
+                if cur and (media or new_width * (len(cur) + 2) > self.micro_batch_tokens):
                     groups.append(cur)
                     cur, new_width = [], pair_width
                 cur.append([c])
@@ -444,11 +444,18 @@ class LoraEngine:
                 width = new_width
             if cur:
                 groups.append(cur)
-            return examples, has_media, groups
-        if not has_media:
+            return examples, groups
+        # Scoring includes masked examples. Keep text on the same attention
+        # kernel when a loss later filters out the last media example.
+        groups = []
+        if not media or self.varlen:
+            text = [i for i in keep if not datums[i].media] if media else keep
             pack_limit = min(self.max_len, self.micro_batch_tokens)
-            rows = [[keep[j] for j in row] for row in tc.batch_rows([lengths[i] for i in keep], pack_limit, self.varlen)]
-            return examples, False, tc.group_rows(rows, lengths, self.micro_batch_tokens)
+            rows = [[text[j] for j in row] for row in tc.batch_rows([lengths[i] for i in text], pack_limit, self.varlen)]
+            groups = tc.group_rows(rows, lengths, self.micro_batch_tokens)
+            if not media:
+                return examples, groups
+            keep = media
         rows = [[keep[j] for j in row] for row in tc.batch_rows([lengths[i] for i in keep], self.max_len, False)]
         media_counts = [
             (
@@ -457,13 +464,13 @@ class LoraEngine:
             )
             for d in datums
         ]
-        return examples, True, group_mm_rows(rows, lengths, media_counts, self.micro_batch_tokens)
+        groups.extend(group_mm_rows(rows, lengths, media_counts, self.micro_batch_tokens))
+        return examples, groups
 
     def _run_groups(
         self,
         datums: Sequence[Datum],
         examples: dict[int, tuple[np.ndarray, np.ndarray]],
-        has_media: bool,
         groups: Sequence[list[list[int]]],
         values: dict[str, list[np.ndarray]],
         *,
@@ -475,10 +482,12 @@ class LoraEngine:
         for group in groups:
             if abort is not None and abort():
                 raise OpAborted()
-            if not has_media:
-                batch = tc.collate_packed(group, examples, self.pad_id, self.device, varlen=self.varlen, values=values)
-            else:
-                batch = tc.collate_packed(group, examples, self.pad_id, self.device, varlen=False, values=values)
+            # Media examples always occupy their own row, including in pairs.
+            has_media = any(datums[row[0]].media for row in group)
+            batch = tc.collate_packed(
+                group, examples, self.pad_id, self.device, varlen=self.varlen and not has_media, values=values
+            )
+            if has_media:
                 mm_inputs = build_mm_inputs(
                     self.processor,
                     self.lm,
@@ -509,10 +518,10 @@ class LoraEngine:
         if not 0 < temperature <= 2:
             raise RecipeDataError(f"temperature must be in (0, 2], not {temperature}.")
         self.check_tokens([d.tokens for d in datums])
-        examples, has_media, groups = self._plan_micro(datums, mask, paired=paired)
+        examples, groups = self._plan_micro(datums, mask, paired=paired)
         with self.precision.adapter_casts(self.model):
             yield from self._run_groups(
-                datums, examples, has_media, groups, values, grad=grad, abort=abort, temperature=temperature
+                datums, examples, groups, values, grad=grad, abort=abort, temperature=temperature
             )
 
     def forward_backward(
@@ -533,7 +542,7 @@ class LoraEngine:
         self._sampler.on_train_start()
         prepared = loss.prepare(datums)
         self.check_tokens([d.tokens for d in datums])
-        examples, has_media, groups = self._plan_micro(datums, prepared.mask, paired=prepared.paired)
+        examples, groups = self._plan_micro(datums, prepared.mask, paired=prepared.paired)
         stats = getattr(loss, "stats", None)
         segment_aware = bool(getattr(loss, "segment_aware", False))
         needs_entropy = bool(getattr(loss, "needs_entropy", False))
@@ -549,14 +558,13 @@ class LoraEngine:
             if prepared.needs_batch_context and len(groups) > 1:
                 state = loss.init_context()  # type: ignore[attr-defined]
                 for out in self._run_groups(
-                    datums, examples, has_media, groups, prepared.arrays, grad=False, abort=abort, temperature=temperature
+                    datums, examples, groups, prepared.arrays, grad=False, abort=abort, temperature=temperature
                 ):
                     loss.accumulate_context(state, out.logprobs, out.values, out.segment)  # type: ignore[attr-defined]
                 batch_context = loss.finalize_context(state)  # type: ignore[attr-defined]
             for out in self._run_groups(
                 datums,
                 examples,
-                has_media,
                 groups,
                 prepared.arrays,
                 grad=backward,

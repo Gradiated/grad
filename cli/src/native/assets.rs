@@ -38,15 +38,19 @@ pub fn supported() -> bool {
 }
 #[cfg(unix)]
 fn matches_cached_binary(binary: &Path, cached: &Path) -> bool {
-    // The manager resolves symlinks before storing a worker's binary.
-    // A live process can outlast the cached executable.
-    binary == cached
-        || (binary.file_name() == cached.file_name()
-            && cached
-                .parent()
-                .and_then(|dir| dir.canonicalize().ok())
-                .as_deref()
-                == binary.parent())
+    if binary == cached {
+        return true;
+    }
+    // Resolve the executable itself (it can be a symlink). If a live worker
+    // outlasted its cache entry, resolve the longest surviving prefix.
+    for prefix in cached.ancestors() {
+        match prefix.canonicalize() {
+            Ok(path) => return path.join(cached.strip_prefix(prefix).unwrap()) == binary,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return false,
+        }
+    }
+    false
 }
 
 #[cfg(unix)]
@@ -130,16 +134,33 @@ fn select_engine(
 #[test]
 fn linked_cache_matches_a_running_binary_even_after_eviction() {
     let temp = tempfile::tempdir().unwrap();
-    let cached = temp.path().join("llama-server");
-    fs::write(&cached, []).unwrap();
+    let dir = temp.path().join("sha");
+    fs::create_dir(&dir).unwrap();
     let alias = temp.path().join("linked-data");
     std::os::unix::fs::symlink(temp.path(), &alias).unwrap();
+    let cached = dir.join("llama-server");
+    let linked = alias.join("sha/llama-server");
+    let versioned = dir.join("llama-server-b123");
+    fs::write(&versioned, []).unwrap();
+    std::os::unix::fs::symlink("llama-server-b123", &cached).unwrap();
+    assert!(matches_cached_binary(
+        &versioned.canonicalize().unwrap(),
+        &linked
+    ));
+
+    fs::remove_file(&cached).unwrap();
+    fs::rename(versioned, &cached).unwrap();
     let binary = cached.canonicalize().unwrap();
-    let linked = alias.join("llama-server");
     assert!(matches_cached_binary(&binary, &linked));
     fs::remove_file(cached).unwrap();
     assert!(matches_cached_binary(&binary, &linked));
-    assert!(!matches_cached_binary(&binary, &alias.join("other")));
+    fs::remove_dir(dir).unwrap();
+    assert!(matches_cached_binary(&binary, &linked));
+    assert!(!matches_cached_binary(
+        &binary,
+        &alias.join("other/llama-server")
+    ));
+    assert!(!matches_cached_binary(&binary, &alias.join("sha/other")));
 }
 
 #[cfg(unix)]
