@@ -447,7 +447,10 @@ impl Manager {
             return Err(startup_cancelled());
         }
         if m.draining {
-            return Err(err("Local model manager is shutting down. Retry the load."));
+            return Err(CliError::general(
+                MANAGER_DRAINING,
+                "Local model manager is shutting down. Retry the load.",
+            ));
         }
         // Another request may have satisfied this load while we queued.
         m.check_alias(&id, access)?;
@@ -678,9 +681,10 @@ pub(super) async fn run() -> CliResult {
                     // Let accepted requests flush their replies, especially a
                     // stop --all cancellation that would otherwise look like EOF.
                     m.draining = true;
-                    drop(m);
                     let _ = fs::remove_file(&path);
                     drop(guard);
+                    // A rejected load can now start a replacement immediately.
+                    drop(m);
                     let _ = shutdown.send(());
                     // A client that stops reading must not keep the daemon alive.
                     if let Ok(result) = tokio::time::timeout(Duration::from_secs(2), service).await {

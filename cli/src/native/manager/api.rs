@@ -10,7 +10,7 @@ async fn command(State(state): State<Shared>, Json(op): Json<Control>) -> Json<V
     Json(
         Manager::apply(state, op)
             .await
-            .unwrap_or_else(|e| json!({"error":e.message})),
+            .unwrap_or_else(|e| json!({"error":e.message, "code":e.code})),
     )
 }
 pub(super) fn api(state: Shared, public: bool) -> Router {

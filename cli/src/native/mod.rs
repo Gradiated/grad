@@ -212,11 +212,13 @@ enum Control {
         owner: u32,
     },
 }
+const MANAGER_DRAINING: &str = "manager_draining";
+
 async fn control(op: Control) -> CliResult<Value> {
     send_control(client()?, op).await
 }
 
-async fn send_control(http: reqwest::Client, op: Control) -> CliResult<Value> {
+async fn send_control(mut http: reqwest::Client, op: Control) -> CliResult<Value> {
     // Older managers ignore unknown spec fields. Fail closed instead of
     // starting an MLX executable with llama-server arguments.
     let mut payload = serde_json::to_value(&op).map_err(err)?;
@@ -238,43 +240,43 @@ async fn send_control(http: reqwest::Client, op: Control) -> CliResult<Value> {
             "load"
         });
     }
-    let send = || http.post(format!("{BASE}/control")).json(&payload).send();
-    // An idle manager may exit between the socket probe and the first request.
-    // Retry transport failures only, never a response from the manager or a generation.
-    let response = match send().await {
-        Ok(response) => response,
-        Err(e) if e.is_connect() || e.is_request() => {
-            match op {
-                Control::Load { .. } => start().await?,
+    // Retry once if the idle manager disappears or explicitly declines a
+    // load before admission. A stop --all cancellation is always final.
+    let mut retried = false;
+    let url = format!("{BASE}/control");
+    loop {
+        match http.post(&url).json(&payload).send().await {
+            Ok(response) => {
+                if response.status() == 422
+                    && matches!(op, Control::Load { .. })
+                    && payload["op"] != "load"
+                {
+                    return Err(err("A previous Grad manager is active. Stop its models and let the manager exit, then retry."));
+                }
+                let v: Value = response.json().await.map_err(err)?;
+                let Some(error) = v["error"].as_str() else {
+                    return Ok(v);
+                };
+                if retried || !matches!(op, Control::Load { .. }) || v["code"] != MANAGER_DRAINING {
+                    return Err(err(error));
+                }
+            }
+            Err(e) if e.is_connect() || e.is_request() => match op {
                 Control::Plan { .. } if e.is_connect() => return Ok(Value::Null),
                 Control::StopAll if e.is_connect() => return Ok(json!([])),
-                Control::Plan { .. } | Control::List => {}
+                Control::List if retried && e.is_connect() => return Ok(json!([])),
+                Control::Load { .. } | Control::Plan { .. } | Control::List if !retried => {}
                 _ => return Err(err(e)),
-            }
-            match send().await {
-                Err(e) if e.is_connect() => match op {
-                    Control::Plan { .. } => return Ok(Value::Null),
-                    Control::List => return Ok(json!([])),
-                    _ => return Err(err(e)),
-                },
-                other => other.map_err(err)?,
-            }
+            },
+            Err(e) => return Err(err(e)),
         }
-        Err(e) => return Err(err(e)),
-    };
-    if response.status() == 422
-        && matches!(
-            payload["op"].as_str(),
-            Some("load_sm103" | "load_gpu" | "load_planned" | "load_adapter" | "load_named")
-        )
-    {
-        return Err(err("A previous Grad manager is active. Stop its models and let the manager exit, then retry."));
+        if matches!(op, Control::Load { .. }) {
+            start().await?;
+            // Never reuse a pooled connection to the draining manager.
+            http = client()?;
+        }
+        retried = true;
     }
-    let v: Value = response.json().await.map_err(err)?;
-    if let Some(error) = v["error"].as_str() {
-        return Err(err(error));
-    }
-    Ok(v)
 }
 #[cfg(unix)]
 #[tokio::test]

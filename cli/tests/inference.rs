@@ -720,20 +720,71 @@ async fn explicit_override_of_cached_engine_shares_served_worker_and_retunes_idl
     assert_eq!(planned_runtime(&home).await, "ubuntu-x64");
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-async fn planned_runtime(home: &TempDir) -> Value {
+#[cfg(unix)]
+fn manager_socket(home: &TempDir) -> String {
     use sha2::{Digest, Sha256};
     let root = home
         .path()
         .join(".local/share/gradiated/local/inference-v2");
     let hash = hex::encode(Sha256::digest(root.as_os_str().as_encoded_bytes()));
-    let socket = format!(
+    format!(
         "/tmp/grad-{}-{}/manager.sock",
         rustix::process::getuid().as_raw(),
         &hash[..20]
-    );
+    )
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn loads_retry_idle_shutdown_but_respect_stop_all() {
+    use axum::{routing::post, Json, Router};
+    for code in ["manager_draining", "native_runtime"] {
+        let home = TempDir::new().unwrap();
+        let _stop = StopWorkers(&home);
+        let model = home.path().join("revision.gguf");
+        std::fs::write(&model, "fresh").unwrap();
+        // Initialize the private socket directory without starting a daemon.
+        assert_eq!(result(&mut grad(&home), &["ps"])["ok"], true);
+        let path = manager_socket(&home);
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let app = Router::new().route(
+            "/control",
+            post(move |Json(op): Json<Value>| {
+                let path = path.clone();
+                async move {
+                    if op["op"] == "plan" {
+                        return Json(serde_json::json!({"available":0, "loaded":{}}));
+                    }
+                    assert_eq!(op["op"], "load");
+                    std::fs::remove_file(path).unwrap();
+                    Json(serde_json::json!({"error":"load rejected", "code":code}))
+                }
+            }),
+        );
+        let old = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let response = result(
+            grad(&home).env("GRAD_LLAMA_SERVER", fake_worker(&home)),
+            &[
+                "infer",
+                model.to_str().unwrap(),
+                "test",
+                "--local",
+                "--offline",
+            ],
+        );
+        old.abort();
+        if code == "manager_draining" {
+            assert_eq!(response["data"]["text"], "fresh", "{response}");
+        } else {
+            assert_eq!(response["error"]["message"], "load rejected", "{response}");
+        }
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+async fn planned_runtime(home: &TempDir) -> Value {
     let snapshot: Value = reqwest::Client::builder()
-        .unix_socket(socket)
+        .unix_socket(manager_socket(home))
         .no_proxy()
         .timeout(std::time::Duration::from_secs(200))
         .redirect(reqwest::redirect::Policy::none())
