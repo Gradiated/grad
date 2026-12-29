@@ -2,13 +2,15 @@
 //! problem+json error mapping.
 //!
 //! - Idempotent requests (GET/HEAD/PUT/DELETE, and every POST, which carries one
-//!   `Idempotency-Key` across its retries so the server replays the first
-//!   response) are retried on 408, 429, 500, 502, 503, 504, timeouts and
+//!   `Idempotency-Key` across its retries to avoid duplicate work) are
+//!   retried on 408, 429, 500, 502, 503, 504, timeouts and
 //!   connection errors; a keyed POST also on 409 with `Retry-After` (the first
 //!   attempt still running). Unkeyed POSTs (internal worker endpoints) only on
 //!   429 and on connection failures where the request never left the client.
 //!   A 429 `queue_limit` (the workspace's queued-jobs cap) is never retried:
 //!   it returns `Error::QueueLimit` at once.
+//! - A replay of `POST /v1/runs` returns the existing run in its current state.
+//!   Its status may have changed since the first attempt.
 //! - `Retry-After` (seconds or an HTTP date) and `Retry-After-Ms` are honoured; one above 60 s returns the error at once.
 //! - Redirects are followed by hand: only same-origin GET/HEAD redirects are
 //!   followed, so a bearer token never reaches another origin and a POST is

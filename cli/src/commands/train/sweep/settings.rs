@@ -131,7 +131,8 @@ impl SavedEval {
         }
         merge_object_fields(item, &self.latest, terminal);
         if let Some(rules) = item.get_mut("rubric").and_then(Value::as_array_mut) {
-            // A reappearing evaluation had no slot to inherit from in merge_list.
+            // As in merge(), an all-placeholder progress list says nothing
+            // about membership or length. A hidden eval has no slot to inherit.
             if !terminal && rules.iter().all(Value::is_null) {
                 if let Some(prior) = self.latest["rubric"].as_array() {
                     rules.clone_from(prior);
@@ -152,7 +153,13 @@ impl SavedEval {
 impl SavedRule {
     fn recover(&mut self, rule: &mut Value, terminal: bool) {
         if let Some(replacement) = &self.replacement {
-            if continues_replacement(rule, replacement, terminal) {
+            // Until the kind is settled, a standalone weight applies to both
+            // candidates. A weight reported with a kind belongs only to it.
+            let shared = !terminal && shared_rule_fields(rule);
+            if shared && !rule["weight"].is_null() {
+                self.current["weight"].clone_from(&rule["weight"]);
+            }
+            if shared || continues_replacement(rule, replacement) {
                 merge_object_fields(rule, replacement, terminal);
             }
         }
@@ -166,18 +173,17 @@ impl SavedRule {
     }
 }
 
-// A progress update with only shared fields cannot decide the kind. Keep
-// the change pending until a specific field or a final response settles it.
-fn continues_replacement(rule: &Value, replacement: &Value, terminal: bool) -> bool {
+fn shared_rule_fields(rule: &Value) -> bool {
+    rule.as_object().is_some_and(|fields| {
+        fields
+            .iter()
+            .all(|(key, value)| value.is_null() || matches!(key.as_str(), "name" | "weight"))
+    })
+}
+
+fn continues_replacement(rule: &Value, replacement: &Value) -> bool {
     if has_text(&rule["kind"]) {
         return rule["kind"] == replacement["kind"];
-    }
-    if rule.as_object().is_some_and(|fields| {
-        fields
-            .keys()
-            .all(|key| matches!(key.as_str(), "name" | "weight"))
-    }) {
-        return !terminal;
     }
     match replacement["kind"].as_str() {
         Some("regex") => !rule["pattern"].is_null() || !rule["flags"].is_null(),

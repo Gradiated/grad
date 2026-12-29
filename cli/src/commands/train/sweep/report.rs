@@ -356,7 +356,9 @@ impl Report {
                 ));
                 continue;
             }
-            if settings::incomplete_evals(&row.saved) {
+            // Only completed runs are eligible for group statistics. An
+            // active replay can still confirm its evaluation on a later poll.
+            if row.status == Some(RunStatus::Completed) && settings::incomplete_evals(&row.saved) {
                 out.warn(format!(
                     "{}: the server returned an incomplete checkpoint evaluation or rubric. This run is excluded from group statistics.", row.name
                 ));

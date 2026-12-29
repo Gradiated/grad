@@ -1098,15 +1098,24 @@ fn a_progress_rubric_of_placeholders_preserves_a_hidden_evaluation() {
         vec![hidden.clone(), empty.clone(), named.clone()],
         vec![hidden.clone(), nulls.clone(), named],
         vec![hidden.clone(), empty.clone(), Value::Null],
-        vec![hidden.clone(), nulls, Value::Null],
-        vec![hidden, empty],
+        vec![hidden.clone(), nulls.clone(), Value::Null],
+        // A terminal list or a concrete rule is evidence of a changed shape.
+        vec![hidden.clone(), empty],
+        vec![hidden.clone(), nulls],
+        vec![
+            hidden,
+            json!([{"name":"a","rubric":[{"name":"quality"},null]},{"name":"b"}]),
+            Value::Null,
+        ],
     ]);
     assert_eq!(
         result["data"]["metrics"][0]["run_ids"],
         json!(["run_1", "run_2", "run_3", "run_4", "run_5"])
     );
-    assert_eq!(result["warnings"].as_array().unwrap().len(), 1);
-    assert!(result["warnings"].to_string().contains("study-006"));
+    assert_eq!(result["warnings"].as_array().unwrap().len(), 3);
+    for name in ["study-006", "study-007", "study-008"] {
+        assert!(result["warnings"].to_string().contains(name));
+    }
 }
 
 #[test]
@@ -1140,7 +1149,10 @@ fn a_nonterminal_replay_cannot_confirm_a_null_evaluation_limit() {
         }
         Reply::json(200, run)
     });
-    let result = train(&server, "sweep: {seed: [1,2,3,4,5]}", &["--wait"], 0);
+    let grid = "sweep: {seed: [1,2,3,4,5]}";
+    let submitted = train(&server, grid, &[], 0);
+    assert!(submitted["warnings"].is_null(), "{}", submitted["warnings"]);
+    let result = train(&server, grid, &["--wait"], 0);
     let metrics = &result["data"]["metrics"];
     assert_eq!(metrics[0]["run_ids"], json!(["run_1", "run_3", "run_4"]));
     assert_eq!(metrics[1]["run_ids"], json!(["run_5"]));
@@ -1202,6 +1214,31 @@ fn partial_rule_replacements_keep_their_own_fields_until_confirmed() {
     assert_eq!(result["warnings"].as_array().unwrap().len(), 1);
     assert!(result["warnings"].to_string().contains("study-006"));
     assert_eq!(result["data"]["runs"][5]["metric_value"], 6.0);
+}
+
+#[test]
+fn shared_weights_survive_a_rejected_rule_change() {
+    let update = |rule: Value| json!([{"name":"a","rubric":[rule]},{"name":"b"}]);
+    let old = update(json!({"name":"quality","kind":"validator","weight":1}));
+    let pending = update(json!({"name":"quality","kind":"regex","flags":"i","weight":3}));
+    let keep = update(json!({"name":"quality","kind":"validator"}));
+    let weight = update(json!({"name":"quality","weight":2}));
+    let placeholders = update(json!({"name":"quality","kind":null,"pattern":null,"weight":2}));
+    let result = poll_evaluations([
+        vec![old.clone()],
+        vec![old.clone(), pending.clone(), keep.clone()],
+        vec![weight.clone()],
+        vec![old.clone(), pending.clone(), weight.clone(), keep.clone()],
+        vec![old.clone(), pending.clone(), placeholders.clone(), keep],
+        vec![old.clone(), pending.clone(), weight, old],
+        vec![pending, placeholders, Value::Null],
+    ]);
+    let groups = &result["data"]["metrics"];
+    assert_eq!(groups[0]["run_ids"], json!(["run_1", "run_2", "run_6"]));
+    assert_eq!(groups[1]["run_ids"], json!(["run_3", "run_4", "run_5"]));
+    assert_eq!(groups.as_array().unwrap().len(), 2);
+    assert_eq!(result["warnings"].as_array().unwrap().len(), 1);
+    assert!(result["warnings"].to_string().contains("study-007"));
 }
 
 fn poll_evaluations<const N: usize>(updates: [Vec<Value>; N]) -> Value {
