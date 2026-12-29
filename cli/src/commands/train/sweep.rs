@@ -155,20 +155,17 @@ fn estimate(plan: &PlanRunResponse, quoted: Option<f64>) -> Estimate {
     // The billed quote takes precedence, including a zero. Cloud reprices
     // weighted tokens but can leave the teacher's catalog cost in the breakdown.
     if let Some(usd) = quoted {
-        // Legacy planners can round a training-only quote to as few as two
-        // decimal places. A matching token price can raise the warning, but
-        // must never lower the quote or replace an explicit zero.
-        let coarse_quote = usd > 0.0
+        // Only the legacy cent-rounded format needs a coarser comparison.
+        // Sub-cent quotes use the planner's six-decimal precision above.
+        let rounded_to_cents = usd > 0.0
             && token_cost > usd
             && plan.teacher.is_none()
             && costs.train_usd == 0.0
             && costs.teacher_usd == 0.0
-            && [1e2, 1e3, 1e4, 1e5]
-                .into_iter()
-                .any(|scale| (token_cost * scale).round() / scale == usd);
+            && (token_cost * 100.0).round() / 100.0 == usd;
         return Estimate {
             usd,
-            minimum_nanos: if coarse_quote {
+            minimum_nanos: if rounded_to_cents {
                 token_nanos
             } else {
                 precise(usd)
@@ -434,8 +431,17 @@ async fn submit(
         if let Some((_, err)) = failures.pop_first() {
             for (i, other) in failures {
                 let name = &trials[i].1.name;
+                let id = sanitize_inline_text(report.runs[i].run_id.as_deref().unwrap_or_default());
                 let code = sanitize_inline_text(&other.code);
-                let mut warning = format!("Status check for {name} also failed ({code}).");
+                let detail = other.human.map(|(text, _)| text).unwrap_or(other.message);
+                // Transport decode errors can contain a response body excerpt.
+                let message = sanitize_inline_text(
+                    detail
+                        .split(" (body starts with ")
+                        .next()
+                        .unwrap_or_default(),
+                );
+                let mut warning = format!("{name} ({id}) also failed ({code}): {message}");
                 if let Some(hint) = other.hint {
                     warning.push(' ');
                     warning.push_str(&sanitize_inline_text(&hint));
@@ -560,6 +566,20 @@ mod tests {
         plan.price_per_million_tokens = 0.166;
         assert!(exceeds_share(&plan, 0.168));
         assert!(!exceeds_share(&plan, 0.17));
+    }
+
+    #[test]
+    fn a_subcent_quote_is_not_a_legacy_cent_estimate() {
+        let mut plan = PlanRunResponse {
+            estimated_tokens: 1_000_000,
+            estimated_cost_usd: 0.1234,
+            price_per_million_tokens: 0.123403,
+            ..Default::default()
+        };
+        assert!(!exceeds_share(&plan, 0.1234));
+        assert!(exceeds_share(&plan, 0.12339));
+        plan.price_per_million_tokens = 0.1234001;
+        assert!(exceeds_share(&plan, 0.1234));
     }
 
     #[test]

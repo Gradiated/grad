@@ -1695,16 +1695,39 @@ fn finish_run(run: Run) -> Result<Run> {
 // Decode both views inside the transport to retain standard error context.
 struct RunWithRawConfig(Run, Value);
 
+// A partial status response can use null where the generated decoder
+// expects a required field. Treat those placeholders like omissions in
+// the typed view only. Keep arrays and free-form recipe parameters intact.
+fn omit_config_placeholders(value: &mut Value) {
+    if let Some(fields) = value.as_object_mut() {
+        fields.retain(|key, field| {
+            if key != "recipe_params" && field.is_object() {
+                omit_config_placeholders(field);
+            }
+            !field.is_null()
+        });
+    }
+}
+
 impl<'de> serde::Deserialize<'de> for RunWithRawConfig {
     fn deserialize<D: serde::Deserializer<'de>>(
         deserializer: D,
     ) -> std::result::Result<Self, D::Error> {
         let mut response = Value::deserialize(deserializer)?;
-        let run = Run::deserialize(&response).map_err(serde::de::Error::custom)?;
+        let run = Run::deserialize(&response);
         let config = response
             .get_mut("resolved_config")
             .map(Value::take)
             .unwrap_or_default();
+        let run = match run {
+            Ok(run) => run,
+            Err(_) if config.is_object() => {
+                response["resolved_config"] = config.clone();
+                omit_config_placeholders(&mut response["resolved_config"]);
+                Run::deserialize(&response).map_err(serde::de::Error::custom)?
+            }
+            Err(err) => return Err(serde::de::Error::custom(err)),
+        };
         Ok(Self(run, config))
     }
 }

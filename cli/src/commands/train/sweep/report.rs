@@ -141,14 +141,26 @@ fn summary_parameters(
     SummaryParameters { reported, fallback }
 }
 
-// Borrow the last good response until the merged configuration decodes.
-// Merge omitted fields recursively, including partial split and optimizer objects.
-fn fill_missing(latest: &mut Value, previous: &Value) {
-    if let (Value::Object(fields), Value::Object(old)) = (latest, previous) {
+// Interim nulls are placeholders. At completion the typed response distinguishes
+// optional fields (absent or null) from required fields (a non-null default).
+// Use it only to classify nulls, never to fill in a missing setting.
+fn merge_settings(latest: &mut Value, previous: &Value, final_config: Option<&Value>) {
+    let Some(fields) = latest.as_object_mut() else {
+        return;
+    };
+    fields.retain(|key, field| {
+        let resolved = final_config.map(|config| &config[key]);
+        if field.is_null() {
+            return resolved.is_some_and(Value::is_null);
+        }
+        if field.is_object() {
+            merge_settings(field, &previous[key], resolved);
+        }
+        true
+    });
+    if let Some(old) = previous.as_object() {
         for (key, value) in old {
-            if let Some(new) = fields.get_mut(key) {
-                fill_missing(new, value);
-            } else {
+            if !fields.contains_key(key) {
                 fields.insert(key.clone(), value.clone());
             }
         }
@@ -197,7 +209,8 @@ impl Trial {
                 ),
             ));
         }
-        let mut saved = std::mem::take(&mut run.resolved_config);
+        let resolved = std::mem::take(&mut run.resolved_config);
+        let terminal = run.status.is_terminal();
         // Retain the run ID even if the server returned contradictory seeds.
         self.record_status(run);
         if raw == self.saved {
@@ -206,26 +219,26 @@ impl Trial {
         let Some(fields) = raw.as_object_mut().filter(|fields| !fields.is_empty()) else {
             return Ok(());
         };
-        self.summary = None;
-        if !self.saved.is_null() {
-            // Partial polls can leave settings unpopulated. Only a final
-            // response can clear the two nullable fields in ResolvedRunConfig.
-            let terminal = self.status.as_ref().is_some_and(RunStatus::is_terminal);
-            fields.retain(|key, value| {
-                !value.is_null()
-                    || (terminal && matches!(key.as_str(), "label_eval_id" | "base_artifact"))
-            });
-            fill_missing(&mut raw, &self.saved);
-            saved = ResolvedRunConfig::deserialize(&raw).map_err(|e| {
-                CliError::general(
-                    "invalid_config",
-                    format!(
-                        "Could not read the saved configuration for {}: {e}",
-                        self.name
-                    ),
-                )
-            })?;
+        // The training seed is fixed once assigned, even if a final response
+        // serializes the optional seed as null.
+        if fields.get("seed").is_some_and(Value::is_null) {
+            fields.remove("seed");
         }
+        let final_config = terminal.then(|| json!(resolved));
+        merge_settings(&mut raw, &self.saved, final_config.as_ref());
+        if raw == self.saved || raw.as_object().is_some_and(|fields| fields.is_empty()) {
+            return Ok(());
+        }
+        self.summary = None;
+        let mut saved = ResolvedRunConfig::deserialize(&raw).map_err(|e| {
+            CliError::general(
+                "invalid_config",
+                format!(
+                    "Could not read the saved configuration for {}: {e}",
+                    self.name
+                ),
+            )
+        })?;
         self.saved = raw;
         self.used_planned_seed = false;
         let split = self.saved["split"]["seed"].as_i64();

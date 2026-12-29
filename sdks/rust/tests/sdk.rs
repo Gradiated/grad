@@ -1609,6 +1609,31 @@ async fn get_with_raw_config_preserves_omissions_and_validates_the_run_id() {
 }
 
 #[tokio::test]
+async fn raw_config_keeps_null_placeholders_without_masking_invalid_fields() {
+    let srv = MockServer::start(|r| {
+        let mut config =
+            json!({"split":{"seed":null,"train_records":12},"optimizer":{"grad_clip":null}});
+        if r.path().ends_with("bad") {
+            config["lr"] = json!("invalid");
+        }
+        Reply::json(
+            200,
+            json!({"id":"run_1","status":"queued","resolved_config":config}),
+        )
+    });
+    let c = client(&srv.url);
+    let (run, raw) = c.runs().get_with_raw_config("run_1").await.unwrap();
+    assert_eq!(run.resolved_config.split.train_records, 12);
+    assert_eq!(raw["split"].get("seed"), Some(&Value::Null));
+    assert_eq!(raw["optimizer"].get("grad_clip"), Some(&Value::Null));
+    assert!(matches!(
+        c.runs().get_with_raw_config("bad").await,
+        Err(Error::Decode { .. })
+    ));
+    assert_eq!(srv.requests().len(), 2);
+}
+
+#[tokio::test]
 async fn raw_config_decode_errors_include_transport_context() {
     let srv = MockServer::start(|_| {
         Reply::json(
