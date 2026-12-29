@@ -226,14 +226,8 @@ struct DatasetFile {
     name: String,
 }
 
-/// Runs before any request. Scripts, `--json` and `--progress-jsonl` get the
-/// push command instead of a prompt.
-fn dataset_file(
-    ctx: &Ctx,
-    request: &PlanRunRequest,
-    run_file: Option<&std::path::Path>,
-    inspect_only: bool,
-) -> CliResult<Option<DatasetFile>> {
+/// Validate explicit paths and unsupported sources without requiring an upload.
+fn dataset_path(ctx: &Ctx, request: &PlanRunRequest) -> CliResult<Option<std::path::PathBuf>> {
     // A snapshot always names server data, even if a local file has the same name.
     if request.dataset_snapshot.is_some() {
         return Ok(None);
@@ -255,6 +249,20 @@ fn dataset_file(
             "--dataset takes a pushed dataset name, and there is no file at {dataset}."
         )));
     }
+    Ok(Some(path))
+}
+
+/// Runs before any request. Scripts, `--json` and `--progress-jsonl` get the
+/// push command instead of a prompt.
+fn dataset_file(
+    ctx: &Ctx,
+    request: &PlanRunRequest,
+    run_file: Option<&std::path::Path>,
+    inspect_only: bool,
+) -> CliResult<Option<DatasetFile>> {
+    let Some(path) = dataset_path(ctx, request)? else {
+        return Ok(None);
+    };
     let name = dataset_name_for(&path);
     let interactive = !ctx.global.is_non_interactive()
         && std::io::stdin().is_terminal()

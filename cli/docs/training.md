@@ -53,7 +53,7 @@ grad train -f study.yaml --seeds 42,123,999 --plan --max-cost-usd 9
 grad train -f study.yaml --seeds 42,123,999 --max-cost-usd 9 --idempotency-key study-v1 --wait
 ```
 
-- `--count` expands locally, even before you upload a dataset file. Add `--json` to inspect `data.run_count` and `data.runs[].parameters`. Planning and submission require a named workspace dataset.
+- `--count` expands locally and checks that explicit file paths exist. You can count before uploading a local dataset. Add `--json` to inspect `data.run_count` and `data.runs[].parameters`. Planning and submission require a named workspace dataset.
 - `--plan` checks each run on one dataset snapshot without starting training. Submission repeats this check before the first create. If two rows resolve to the same settings and seed after defaults or rounding, Grad rejects the sweep before submission.
 - `--max-cost-usd` or YAML `max_cost_usd` is the total training limit. Each run gets an equal share rounded down to whole nano-USD. A run can stop at its own cap. Unused budget stays unspent. Cloud requires a positive limit. The reported `cost_usd` includes the entire last step, even when billing stops at the cap.
 - `--wait` submits all runs before waiting. `--timeout` applies to the whole wait. Failed runs produce a nonzero exit. With `--json`, inspect `error.details.runs` for the latest known states and `error.details.metrics` for completed results.

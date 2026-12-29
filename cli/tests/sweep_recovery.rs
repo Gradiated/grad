@@ -120,6 +120,13 @@ fn count_accepts_a_local_dataset_before_upload_but_plan_requires_a_workspace_dat
     let count = train_file(&server, &settings, &["--count"], 0);
     assert_eq!(count["data"]["run_count"], 3);
     train_file(&server, &settings, &["--plan"], 2);
+    for (dataset, message) in [
+        ("./missing/train.jsonl", "there is no file"),
+        ("hf://org/data", "import"),
+    ] {
+        let err = train(&server, SEEDS, &["--dataset", dataset, "--count"], 2);
+        assert!(err["error"]["message"].as_str().unwrap().contains(message));
+    }
     assert!(server.requests().is_empty());
 }
 

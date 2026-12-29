@@ -180,7 +180,9 @@ fn plan_warns_when_the_sweep_overrides_a_seed_or_exceeds_a_share() {
                 200,
                 json!({
                     "dataset_version": 3, "resolved_config":{"seed":seed, "split":{"seed":7}},
-                    "estimated_cost_usd": if seed == 1 { 1.0 } else { 5.0 },
+                    // The first estimate rounds up to the nearest micro-USD.
+                    // Its unrounded cost can still fit under the $8/3 share.
+                    "estimated_cost_usd": if seed == 1 { 2.666667 } else { 5.0 },
                     "warnings": if seed == 3 {
                         vec!["Estimated training cost ($5.000000) exceeds max_cost_usd ($2.666667). The run will stop at its budget."]
                     } else { vec![] }

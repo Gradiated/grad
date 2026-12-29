@@ -167,6 +167,7 @@ pub(super) async fn run(ctx: &Ctx, args: &TrainArgs, file: RunFile, grid: Value)
         ));
     }
     if args.count {
+        super::dataset_path(ctx, first)?;
         ctx.out.line(trials.len().to_string());
         let runs: Vec<_> = trials.iter().map(|(parameters, req)| {
             json!({"name":req.name, "parameters":parameters, "max_cost_usd":limit})
@@ -233,7 +234,10 @@ pub(super) async fn run(ctx: &Ctx, args: &TrainArgs, file: RunFile, grid: Value)
         if plan.labeling.is_some() || plan.cost_breakdown.eval_usd > 0.0 {
             return Err(CliError::usage("Sweeps do not support separate labeling or evaluation charges. Use an already labeled dataset."));
         }
-        if limit.is_some_and(|cap| plan.estimated_cost_usd > cap)
+        // The server compares unrounded costs and reports estimates to six
+        // decimals. Only add a fallback warning for a visible excess at that
+        // precision, preserving any finer-grained warning from the server.
+        if limit.is_some_and(|cap| (plan.estimated_cost_usd * 1e6).round() > (cap * 1e6).round())
             && !plan
                 .warnings
                 .iter()
