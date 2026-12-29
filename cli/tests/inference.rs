@@ -2038,3 +2038,56 @@ fn cloud_training_requires_budget_and_plans_files_offline() {
         );
     }
 }
+
+#[test]
+fn local_listing_groups_versions_without_hiding_pins_or_changing_json() {
+    let h = TempDir::new().unwrap();
+    let list = ["models", "list", "--local"];
+    assert_eq!(result(&mut grad(&h), &list)["ok"], true);
+    let db = rusqlite::Connection::open(
+        h.path()
+            .join(".local/share/gradiated/local/inference-v2/library.sqlite3"),
+    )
+    .unwrap();
+    let path = h.path().join("model.grad.tar.gz");
+    std::fs::write(&path, "fixture").unwrap();
+    for (created, digest) in [(1, "a".repeat(64)), (2, "b".repeat(64))] {
+        db.execute(
+            "INSERT INTO bundles(id,name,base,format,digest,run,path,created)
+                    VALUES('blue@'||?1,'blue','qwen/qwen3.5-0.8b','peft_lora',?1,'run',?2,?3)",
+            rusqlite::params![digest, path.to_str().unwrap(), created],
+        )
+        .unwrap();
+    }
+    let pinned = format!("blue@{}", "a".repeat(64));
+    let latest = format!("blue@{}", "b".repeat(64));
+    db.execute("INSERT INTO pins(name,id) VALUES('blue',?1)", [&pinned])
+        .unwrap();
+    let text = |args: &[&str]| {
+        let out = isolated_grad(&h).args(args).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let summary = text(&list);
+    assert_eq!(summary.matches("blue  ").count(), 1);
+    assert!(
+        summary.contains("2 versions  aaaaaaaaaa · selected"),
+        "{summary}"
+    );
+    assert!(!summary.contains(&pinned));
+    let details = text(&["models", "search", "blue", "--local"]);
+    assert!(details.contains(&pinned) && details.contains(&latest));
+    let data = result(&mut grad(&h), &list);
+    let versions: Vec<_> = data["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|v| v["name"] == "blue")
+        .collect();
+    assert_eq!(versions.len(), 2);
+    assert!(versions
+        .iter()
+        .any(|v| v["id"] == pinned && v["selected"] == true));
+    std::fs::remove_file(path).unwrap();
+    assert!(text(&list).contains("aaaaaaaaaa · missing"));
+}

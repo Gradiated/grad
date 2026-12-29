@@ -7,6 +7,14 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
+### Changed
+
+- Prepare dependencies ahead of time with `grad doctor --prepare-training mlx` or `torch`.
+- Managed Apple Silicon serving can run up to four requests concurrently.
+- Local training highlights memory fit and shows how to chat with or serve the finished model.
+- Local listings group versions by name. Use `grad models search NAME --local` for full IDs.
+- `grad ps` shows request counts and reports Metal layer placement when available.
+
 ### Fixed
 
 - Python evals now dry-run local scorers on the pinned dataset version.

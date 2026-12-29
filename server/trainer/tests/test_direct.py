@@ -21,6 +21,12 @@ from grad_trainer.devices import Device as Hardware
 
 
 class DirectTests(TempDirCase):
+    def test_evaluation_summary_is_strict_json_after_divergence(self):
+        for loss in (float("nan"), float("inf"), float("-inf"), None):
+            result = direct._evaluation({"eval_examples": 7, "eval_loss": loss, "eval_token_accuracy": 0.0})
+            self.assertEqual(result, {"eval_examples": 7, "eval_token_accuracy": 0.0})
+            json.dumps(result, allow_nan=False)
+
     def test_trainer_exits_when_cli_releases_its_records_lock(self):
         path = self.tmpdir() / "records.json"
         with path.open("wb") as lease:
@@ -386,6 +392,15 @@ class ServingTests(TorchCase):
 
 
 class PlacementTests(TempDirCase):
+    def test_four_bit_plan_suggests_a_quality_comparison_without_changing_lr(self):
+        for bits in (4, 8, None):
+            resolved = {"warnings": [], "resolved_config": {"lr": 0.0002}}
+            args = dict(action="train", engine="mlx", mlx_bits=bits, plan=True, resolved=resolved)
+            with patch.object(direct, "plan", return_value=resolved), patch.object(direct, "_check_mlx"):
+                result = direct.train(args, Mock(), io.StringIO())
+            self.assertEqual(result["resolved_config"]["lr"], 0.0002)
+            self.assertEqual(any("--lr-scale" in w for w in result["warnings"]), bits == 4)
+
     def test_cpu_disables_worker_auto_probe(self):
         with patch.dict(os.environ, {"GRAD_WORKER_GPU": "stale"}):
             cpu = placement.resolve_device("cpu")
@@ -409,6 +424,20 @@ class PlacementTests(TempDirCase):
             device = placement.resolve_device("mps")
         self.assertEqual(device.memory_gib, 15.9)
         self.assertEqual(device.memory_gib, gpu.gpu()["memory_gb"])
+
+    def test_prepare_torch_preserves_rocm_selector_and_probes_cuda_target(self):
+        request = {"action": "prepare_training", "engine": "torch"}
+        torch = Mock()
+        output = io.StringIO()
+        with (
+            patch("sys.stdin", io.StringIO(json.dumps(request))),
+            patch.dict(os.environ, {"GRAD_TRAINER_DEVICE": "rocm:1"}),
+            patch.dict(sys.modules, {"torch": torch, "peft": Mock(), "transformers": Mock()}),
+            patch.object(placement, "select", return_value=Hardware("rocm", "cuda:1", "fixture", 24 * 2**30)),
+        ):
+            direct._run(output)
+        torch.ones.assert_called_once_with(1, device="cuda:1")
+        self.assertEqual(json.loads(output.getvalue())["id"], "rocm:1")
 
     def test_managed_metal_preview_uses_the_same_budget_without_torch(self):
         request = {"action": "train", "plan": True, "resolved": {"warnings": []}}
@@ -436,6 +465,12 @@ class PlacementTests(TempDirCase):
             self.assertEqual(placement.preview_metal("auto").id, "cpu")
             with self.assertRaisesRegex(RuntimeError, "missing framework"):
                 placement.preview_metal("mps")
+
+    def test_mac_local_estimate_takes_precedence_over_catalog_minimum(self):
+        gpu = placement.Device("mps", "Apple Metal", 8)
+        plan = direct.plan({"warnings": [], "min_gpu_memory_gb": 16, "local_data": {}}, gpu)
+        self.assertFalse(any("below the estimated" in w for w in plan["warnings"]))
+        self.assertEqual(plan["min_gpu_memory_gb"], 16)
 
     def test_plan_warns_when_selected_gpu_is_too_small(self):
         gpu = placement.Device("cuda:1", "fixture GPU", 12)

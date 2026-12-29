@@ -438,8 +438,25 @@ pub async fn with_worker<T>(
 ) -> CliResult<T> {
     let plan = || prepare(ctx, source, opts, usage);
     let spec = plan().await?;
-    start().await?;
-    let spec = load_worker(client()?, spec, access, plan()).await?;
+    let loading = format!(
+        "Loading {} · {} · {} · {} token context…",
+        model::version_name(&spec.model).unwrap_or(&spec.model),
+        spec.execution.engine(),
+        spec.quant,
+        spec.context
+    );
+    let load = async {
+        start().await?;
+        load_worker(client()?, spec, access, plan()).await
+    };
+    tokio::pin!(load);
+    let spec = tokio::select! {
+        result = &mut load => result,
+        _ = tokio::time::sleep(Duration::from_millis(350)), if crate::download::mode(ctx) != crate::download::Mode::Json => {
+            ctx.out.note(loading);
+            load.await
+        }
+    }?;
     let model = spec.model.clone();
     let task = task(spec);
     #[cfg(unix)]
@@ -499,6 +516,23 @@ pub async fn status(ctx: &Ctx, stop: Option<String>, all: bool) -> CliResult {
                 r["pid"],
                 r["endpoint"].as_str().unwrap_or("private")
             ));
+            let mut details = Vec::new();
+            if let (Some(n), Some(total)) =
+                (r["offloaded_layers"].as_u64(), r["total_layers"].as_u64())
+            {
+                details.push(format!("{n}/{total} layers on GPU"));
+            }
+            if let (Some(active), Some(queued)) =
+                (r["active_requests"].as_u64(), r["queued_requests"].as_u64())
+            {
+                details.push(format!("{active} active · {queued} queued"));
+                if let Some(n) = r["slots"].as_u64().filter(|n| *n > 1) {
+                    details.push(format!("{n} slots"));
+                }
+            }
+            if !details.is_empty() {
+                ctx.out.line(format!("  {}", details.join(" · ")));
+            }
             if let Some(version) = r["version"].as_str() {
                 ctx.out.line(format!(
                     "  {version} · {}",

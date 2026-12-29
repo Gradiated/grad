@@ -438,7 +438,11 @@ grad serve qwen/qwen3.5-0.8b --engine mlx --detach
 
 From a source checkout with Xcode 26 and the Metal toolchain, build the CLI with `cargo build --locked -p grad-cli --bin grad`, run `bash cli/mlx/build.sh`, then copy `target/grad-mlx/{grad-mlx,mlx.metallib}` beside `target/debug/grad`. Run `python3 tests/native/inference.py --mlx` for the isolated end-to-end test. Manually triggering CI also exercises MLX on the macOS runner.
 
+Training sets up dependencies automatically. To do this ahead of time, run `grad doctor --prepare-training mlx` or `grad doctor --prepare-training torch`. This checks the selected device with a small operation and downloads no model weights. Plain `grad doctor` keeps its lightweight checks.
+
 For text SFT, add `--engine mlx` to `grad train --local` on Apple Silicon with macOS 15 or newer. This uses the managed Python training environment with MLX, a Qwen3.5 base (0.8B, 2B, 4B or 9B) and PEFT LoRA export. The base keeps its original precision by default. Add `--mlx-bits 4` or `--mlx-bits 8` to quantize the frozen weights during loading. This still requires the source model. Resume with the same engine and precision. The default trainer remains PyTorch. Use it for media, other recipes, merged exports or continuing from an existing adapter.
+
+For a 4-bit run, keep a held-out split and check actual responses to unseen prompts. If accuracy drops, compare against native MLX with the same split. When memory requires 4-bit weights, try separate runs with `--lr-scale 0.5` and `--lr-scale 1.5`, changing only the run name and learning rate. Choose using validation results and check the winner on fresh examples. Token accuracy alone can hide a model that always answers with the same label.
 
 ### Chat, serve and launch coding agents
 
@@ -491,7 +495,11 @@ grad ps
 grad stop support
 ```
 
-A name follows the newest successful version with a nonempty bundle on disk. Explicit pins and saved chats never fall back to another version. Copy the full version ID from the listing into `grad models use VERSION` to pin it. Use `grad models use support@latest` to follow new runs again. Saved chats retain their exact version. A running endpoint keeps its original version when you switch the name for new sessions. Use `grad stop support` to stop the named endpoint or `grad stop VERSION` for one specific worker. Use the same name or version with `grad launch codex --model support --local` or `grad optimize support`.
+`grad ps` shows active and queued requests. On Apple Silicon the bundled llama.cpp worker reports how many layers loaded on Metal when its startup log contains placement information.
+
+On Apple Silicon, managed llama.cpp workers can run up to four requests concurrently for known Qwen models. Grad budgets a full context and recurrent state for each slot. Unknown models or limited memory keep a single slot. Check `grad ps` during a batch to see active and queued requests.
+
+A name follows the newest successful version with a nonempty bundle on disk. Explicit pins and saved chats never fall back to another version. Run `grad models search support --local` for full version IDs, or `grad models list --local --json` for every version. Copy the full version ID into `grad models use VERSION` to pin it. Use `grad models use support@latest` to follow new runs again. Saved chats retain their exact version. A running endpoint keeps its original version when you switch the name for new sessions. Use `grad stop support` to stop the named endpoint or `grad stop VERSION` for one specific worker. Use the same name or version with `grad launch codex --model support --local` or `grad optimize support`.
 
 Grad prepares weights on first use, or ahead of time with `grad models pull support`. The managed converter runs locally. A compatible LoRA uses a small adapter file with the exact catalog base in the shared GGUF cache. Other bundles can require full-precision weights, substantial RAM and temporary disk for merging and quantization. Trained versions use llama.cpp. Use `--offline` once the required files and runtime are cached. If the managed converter is missing offline, Grad can merge with the original training weights and an installed `convert_hf_to_gguf.py` and `llama-quantize`. Preview removal with `grad models remove support` and add `--yes` to delete prepared copies while retaining the original run and shared base.
 
@@ -501,7 +509,7 @@ Plain `grad serve BUNDLE.grad.tar.gz` preserves the Python server and its `local
 
 Install the Grad release. The Rust CLI includes the training planner and Python trainer sources. Grad reuses uv when available. On Linux and macOS (x86-64 or arm64), it downloads a checksum-verified copy if needed, then caches Python and the dependencies for the selected device. A direct run needs no login, Docker, Node.js or Grad server.
 
-Use `grad train --local` (also available as `--direct`) with `--plan` to see the selected device, record counts, steps and Cloud estimates. Add `--json` to read `data.device`. Grad detects one local device automatically. Pin it with `--device cpu`, `--device mps`, `--device cuda:0` or `--device rocm:0`. The flag overrides `GRAD_TRAINER_DEVICE` and fails if the device is unavailable. GPU indices follow the runtime's visible device order. Use the same selection when starting the run.
+Use `grad train --local` (also available as `--direct`) with `--plan` to see device selection, estimated memory fit, record counts and steps. Add `--json` for `data.device` and Cloud estimates. Grad detects one local device automatically. Pin it with `--device cpu`, `--device mps`, `--device cuda:0` or `--device rocm:0`. The flag overrides `GRAD_TRAINER_DEVICE` and fails if the device is unavailable. GPU indices follow the runtime's visible device order. Use the same selection when starting the run.
 
 For direct SFT, `--plan` also shows estimated memory, sequence length, truncation and the micro-batch choice. Treat memory and time estimates as guidance. The effective batch stays fixed as Grad varies how many tokens it processes at once. Override the PyTorch budget with `--micro-batch-tokens 1024`. One long example can exceed that budget. Grad streams JSONL through a temporary snapshot and spills large token caches to temporary disk. Leave space for the input snapshot, encoded examples and checkpoint.
 
@@ -522,7 +530,7 @@ grad train --local --dataset demo.jsonl --recipe sft --name demo --model test/ti
 
 Signed-in local text SFT also saves recovery checkpoints when your account has artifact upload access. If you signed in before checkpoint backup was added, run `grad login` once to refresh permissions. While offline, Grad keeps up to three pending recovery steps per run. Once the run ends, Grad keeps the newest verified workspace checkpoint. If you repair a newer backup, the previous checkpoint returns to its original expiry unless you changed its retention. Leave space for those snapshots and the next save. Use `grad runs sync` to finish transfers. If a previously uploaded step has expired, Grad skips that step and prints the directory containing the retained local recovery files. On another machine signed into the same account, run `grad runs checkpoints RUN_ID`, then `grad checkpoints restore CHECKPOINT_ID --output ./resume`. Repeat the original local training command with `--resume ./resume`, the same input records, settings and engine. This starts a new run. Only the original account can restore the optimizer state. Other members can use the validated final model.
 
-Pass a JSONL file of Grad records or `hf://owner/dataset@revision` for the default configuration's train split. Records must fit in memory. Server-side labeling, checkpoint eval jobs and Cloud budgets require a queued run. The plan reports Cloud estimates for comparison. Direct training incurs no Grad charges.
+Pass a JSONL file of Grad records or `hf://owner/dataset@revision` for the default configuration's train split. Records must fit in memory. Server-side labeling, checkpoint eval jobs and Cloud budgets require a queued run. The JSON plan includes Cloud estimates for comparison. Direct training incurs no Grad charges.
 
 The trainer prints the run directory before starting. After an interruption, repeat the same command with `--resume .grad/runs/<run-id>`. Grad checks the resolved configuration and ordered records, then starts a new run from the latest complete checkpoint. The original run stays intact. A successful export of the canonical bundle releases the new run's optimizer checkpoint.
 

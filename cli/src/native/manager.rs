@@ -185,8 +185,18 @@ impl Manager {
                     .as_ref()
                     .filter(|_| w.public())
                     .map(|(port, _)| format!("http://127.0.0.1:{port}/v1"));
+                let layers = w.offload.get().copied();
+                let device = match layers {
+                    Some((0,_)) => "cpu",
+                    Some((used,total)) if used < total => "metal+cpu",
+                    Some(_) => "metal",
+                    None => w.placement.as_deref().unwrap_or_else(||w.spec.execution.device()),
+                };
+                let (active,queued) = w.requests();
                 json!({
-                    "engine":w.spec.execution.engine(),"device":w.placement.as_deref().unwrap_or_else(||w.spec.execution.device()),"profile":profile,"model":w.id(true), "quantization":w.spec.quant, "context":w.spec.context,
+                    "slots":w.slots,"active_requests":active,"queued_requests":queued,
+                    "offloaded_layers":layers.map(|v|v.0),"total_layers":layers.map(|v|v.1),
+                    "engine":w.spec.execution.engine(),"device":device,"profile":profile,"model":w.id(true), "quantization":w.spec.quant, "context":w.spec.context,
                     "version":w.spec.version,"base_model":w.spec.base,"pid":w.pid(), "endpoint":endpoint, "busy":w.busy(),
                     "pending_loads":w.pending_loads()
                 })
