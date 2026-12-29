@@ -333,6 +333,42 @@ fn keyed_plans_reject_new_duplicates_but_allow_replaying_two_accepted_runs() {
 }
 
 #[test]
+fn retry_warns_about_matching_accepted_rates_without_wait_or_a_seed_axis() {
+    let server = MockServer::start(|r| {
+        let req = r.json();
+        let current = resolved_config(&req);
+        let mut saved = current.clone();
+        saved["lr"] = json!(0.0002);
+        match r.path() {
+            PLAN => Reply::json(
+                200,
+                json!({
+                    "dataset_version":3, "resolved_config":current, "existing_run_config":saved
+                }),
+            ),
+            CREATE => Reply::json(
+                202,
+                json!({"id": req["name"], "status":"queued", "resolved_config":saved}),
+            ),
+            _ => reply(r),
+        }
+    });
+    let grid = "sweep: {lr: [auto, 0.0002]}";
+    let warning =
+        "trial-001 and trial-002 were already accepted with the same settings and training seed 7.";
+    let plan = train(&server, grid, &["--plan", "--idempotency-key", "study"]).success();
+    assert!(String::from_utf8_lossy(&plan.get_output().stderr).contains(warning));
+    assert_eq!(server.count("POST", CREATE), 0);
+
+    let replay = train(&server, grid, &["--json", "--idempotency-key", "study"]).success();
+    let response: Value = serde_json::from_slice(&replay.get_output().stdout).unwrap();
+    assert_eq!(response["warnings"], json!([warning]));
+    assert_eq!(response["data"]["runs"][0]["run_id"], "trial-001");
+    assert_eq!(response["data"]["runs"][1]["run_id"], "trial-002");
+    assert_eq!(server.count("POST", CREATE), 2);
+}
+
+#[test]
 fn invalid_saved_settings_never_authorize_a_new_trial() {
     for (field, invalid) in [
         ("split", json!({})),

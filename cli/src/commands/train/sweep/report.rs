@@ -311,6 +311,7 @@ impl Report {
 
     pub fn add(
         &mut self,
+        out: &Out,
         req: &PlanRunRequest,
         parameters: Value,
         plan: PlanRunResponse,
@@ -330,15 +331,21 @@ impl Report {
         trial.set_config(config);
         // Two existing runs can be replayed safely even if their saved
         // settings coincide. Never create a new duplicate of either one.
-        if let Some(row) = self.runs.iter().find(|r| {
-            !(r.accepted && accepted)
-                && r.config == trial.config
-                && r.training_seed == trial.training_seed
-        }) {
-            return Err(CliError::usage(format!(
-                "{} resolves to the same configuration as {}. No runs were submitted. Remove duplicates before a new sweep. On retry, keep the original trials in order.",
-                req.name, row.name
-            )));
+        if let Some(row) = self
+            .runs
+            .iter()
+            .find(|r| r.config == trial.config && r.training_seed == trial.training_seed)
+        {
+            if !row.accepted || !accepted {
+                return Err(CliError::usage(format!(
+                    "{} resolves to the same configuration as {}. No runs were submitted. Remove duplicates before a new sweep. On retry, keep the original trials in order.",
+                    req.name, row.name
+                )));
+            }
+            out.warn(format!(
+                "{} and {} were already accepted with the same settings and training seed {}.",
+                row.name, trial.name, trial.training_seed
+            ));
         }
         self.run_count += 1;
         self.estimated_cost_usd += plan.estimated_cost_usd;

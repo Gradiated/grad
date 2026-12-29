@@ -513,7 +513,7 @@ pub(super) async fn run(ctx: &Ctx, args: &TrainArgs, file: RunFile, grid: Value)
                 .or_default()
                 .push(req.name.clone());
         }
-        report.add(req, parameters.take(), plan)?;
+        report.add(&ctx.out, req, parameters.take(), plan)?;
     }
     for (warning, mut names) in warnings {
         // Each trial appends its warnings together. Several may have the

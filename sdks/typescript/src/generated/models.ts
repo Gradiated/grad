@@ -1701,7 +1701,7 @@ export interface PlanRunRequest {
 
 export interface PlanRunResponse {
   resolvedConfig: ResolvedRunConfig;
-  /** Saved settings when the same Idempotency-Key and request body already created a run. The resolved_config and estimates still describe a new run. */
+  /** Saved settings of the run that POST /v1/runs would replay for this request and Idempotency-Key. The resolved_config and estimates still describe a new run. */
   existingRunConfig?: ResolvedRunConfig | undefined;
   /** The dataset version the run would pin. */
   datasetVersion: number;

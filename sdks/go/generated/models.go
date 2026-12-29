@@ -3598,7 +3598,7 @@ type PlanRunRequest struct {
 // PlanRunResponse is generated from the OpenAPI schema.
 type PlanRunResponse struct {
 	ResolvedConfig ResolvedRunConfig `json:"resolved_config"`
-	// ExistingRunConfig Saved settings when the same Idempotency-Key and request body already created a run. The resolved_config and estimates still describe a new run.
+	// ExistingRunConfig Saved settings of the run that POST /v1/runs would replay for this request and Idempotency-Key. The resolved_config and estimates still describe a new run.
 	ExistingRunConfig *ResolvedRunConfig `json:"existing_run_config,omitempty"`
 	// DatasetVersion The dataset version the run would pin.
 	DatasetVersion int `json:"dataset_version"`

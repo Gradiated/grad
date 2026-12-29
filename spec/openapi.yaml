@@ -2231,7 +2231,7 @@ components:
           $ref: "#/components/schemas/ResolvedRunConfig"
         existing_run_config:
           $ref: "#/components/schemas/ResolvedRunConfig"
-          description: Saved settings when the same Idempotency-Key and request body already created a run. The resolved_config and estimates still describe a new run.
+          description: Saved settings of the run that POST /v1/runs would replay for this request and Idempotency-Key. The resolved_config and estimates still describe a new run.
         dataset_version:
           type: integer
           minimum: 0
@@ -14802,7 +14802,10 @@ paths:
     post:
       operationId: planRun
       summary: Dry-run a training recipe at zero cost
-      description: Planning never reserves an idempotency key. With the key and exact request body of a previous POST /v1/runs, the response also includes existing_run_config. Reusing an accepted key with a different body returns 422.
+      description: Planning never reserves an idempotency key. If POST /v1/runs would replay an existing run for this
+        request and Idempotency-Key, a successful plan also includes existing_run_config. A key conflict returns
+        422 idempotency_key_reused. For portable retries, preserve the original query string and JSON bytes.
+        PostgreSQL uses both for new runs. Local SQLite workspaces reserialize the parsed JSON and ignore the query string.
       tags: &a3
         - Runs
       parameters:

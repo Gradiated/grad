@@ -54,7 +54,7 @@ grad train -f study.yaml --seeds 42,123,999 --max-cost-usd 9 --idempotency-key s
 ```
 
 - `--count` expands locally and checks that explicit file paths exist. You can count before uploading a local dataset. Sweeps reject `hf://` URLs even with `--count`. Import the dataset with `grad datasets import hf` and use its workspace name. Add `--json` to inspect `data.run_count` and `data.runs[].parameters`. Planning and submission require a named workspace dataset.
-- `--plan` checks each run on one dataset snapshot without starting training. Submission repeats this check before the first create. The planner must confirm any explicit training and split seeds, including zero. If two rows resolve to the same settings and seed after defaults or rounding, Grad rejects the sweep before submission.
+- `--plan` checks each run on one dataset snapshot without starting training. Submission repeats this check before the first create. The planner must confirm any explicit training and split seeds, including zero. If a new trial would duplicate another trial's settings and seed after defaults or rounding, Grad rejects the sweep before submission.
 - `--max-cost-usd` or YAML `max_cost_usd` is the total training limit. Each run gets an equal share rounded down to whole nano-USD. A run can stop at its own cap. Unused budget stays unspent. Cloud requires a positive limit. The reported `cost_usd` includes the entire last step, even when billing stops at the cap. In JSON, `runs[].cost_usd` is `null` until the server reports a cost. An explicit zero is a known cost. Cost accumulates across attempts, so Grad keeps the highest amount the server has reported.
 - `--wait` submits all runs before waiting. `--timeout` applies to the whole wait. Failed runs produce a nonzero exit. With `--json`, inspect `error.details.runs` for the latest known states, `error.details.metrics` for completed results and `error.details.warnings` for any warnings.
 - Run names use the base name plus `-001`, `-002` and so on, in YAML order with the last list varying fastest. Use a base name up to 60 characters and at most 100 distinct runs.
@@ -101,7 +101,9 @@ grad train -f study.yaml --seeds 42,123,999 --max-cost-usd 9 --idempotency-key s
 
 When you supply `--idempotency-key`, planning checks each trial against its original submission. Grad compares saved settings for accepted trials with current plans for the remaining ones. For example, an accepted `lr: auto` run at 0.0001 stays distinct from a pending 0.0002 run even if today's automatic rate is 0.0002. A new trial that would duplicate an accepted run still stops the sweep before submission. Older servers that omit `existing_run_config` compare only current plans. The estimates always use current prices and defaults.
 
-Grad groups results using the settings saved with each run. If the automatic learning rate changes between attempts, the summary shows a separate group for each rate, even when you varied only the training seed. If two accepted trials end up with the same settings and seed, Grad replays both, warns and counts only the first completed result for that seed in each metric. All trials remain visible in `data.runs`.
+If two accepted trials have the same settings and training seed, Grad names both in a warning during planning, even without `--wait`. Retrying replays both runs. All trials remain visible in `data.runs`.
+
+With `--wait`, Grad groups results using the settings saved with each run. If the automatic learning rate changes between attempts, the summary shows a separate group for each rate, even when you varied only the training seed. Within a group, only the first completed result for each seed contributes to each metric.
 
 For unattended runs, supply `--idempotency-key` before starting. If you omit it, Grad generates a key. JSON output returns that key in `data.retry_key` or `error.details.retry_key`, so a process killed before printing its result can lose the generated key.
 
