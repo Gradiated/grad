@@ -478,6 +478,7 @@ fn offline_cpu_can_reuse_accelerated_builds_with_hidden_gpus() {
     for (backend, mask, device) in [
         ("cuda-x64", "CUDA_VISIBLE_DEVICES", "auto"),
         ("cuda-x64", "CUDA_VISIBLE_DEVICES", "cpu"),
+        ("cuda-sm103-x64", "CUDA_VISIBLE_DEVICES", "auto"),
         ("vulkan-x64", "HIP_VISIBLE_DEVICES", "auto"),
         ("vulkan-x64", "HIP_VISIBLE_DEVICES", "cpu"),
         ("vulkan-x64", "ROCR_VISIBLE_DEVICES", "cpu"),

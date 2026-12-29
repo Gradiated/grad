@@ -68,13 +68,19 @@ fn engine(execution: Execution, offline: bool, compact: Option<&str>) -> CliResu
             if !cached_only || cached(gpu)? {
                 return Ok(gpu);
             }
+            // Offline upgrades keep using the previously installed CUDA runtime.
+            if key == "cuda-sm103-x64" && cached(&RELEASES.engines["cuda-x64"])? {
+                return Ok(&RELEASES.engines["cuda-x64"]);
+            }
         }
     }
     // The planner forces CPU mode for an offline, non-preferred build.
     if let Some(arch) = platform.strip_prefix("ubuntu-") {
         if cached_only && !cached(cpu)? {
-            for backend in ["cuda", "vulkan"] {
-                let fallback = &RELEASES.engines[&format!("{backend}-{arch}")];
+            for backend in ["cuda", "vulkan", "cuda-sm103"] {
+                let Some(fallback) = RELEASES.engines.get(&format!("{backend}-{arch}")) else {
+                    continue;
+                };
                 if cached(fallback)? {
                     return Ok(fallback);
                 }
@@ -90,7 +96,7 @@ fn warm_compact_profile_keeps_its_managed_runtime() {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
-    for key in ["ubuntu-x64", "cuda-x64", "vulkan-x64"] {
+    for key in ["ubuntu-x64", "cuda-x64", "cuda-sm103-x64", "vulkan-x64"] {
         let mut spec = gpu::test_spec(dir.path(), key, "");
         assert!(compact_runtime(&spec).is_none());
         spec.execution = Execution::CompactCpu;
