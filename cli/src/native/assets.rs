@@ -13,7 +13,7 @@ struct Catalog {
     engines: BTreeMap<String, Asset>,
     models: BTreeMap<String, BTreeMap<String, Asset>>,
 }
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct Asset {
     url: String,
     bytes: u64,
@@ -211,6 +211,17 @@ fn file(asset: &Asset) -> CliResult<PathBuf> {
     Ok(weights()?.join(format!("{}.gguf", asset.sha256)))
 }
 impl Asset {
+    fn archive(&self) -> CliResult<PathBuf> {
+        Ok(root()?.join(format!("{}.tgz", self.sha256)))
+    }
+
+    async fn archived(&self) -> bool {
+        let Ok(path) = self.archive() else {
+            return false;
+        };
+        cache::cached_verified(self, &path).await.unwrap_or(false)
+    }
+
     fn cached(&self) -> bool {
         file(self).is_ok_and(|p| p.metadata().is_ok_and(|m| m.len() == self.bytes))
     }
@@ -250,17 +261,34 @@ fn engine_path(asset: &Asset) -> CliResult<PathBuf> {
     Ok(root()?.join(&asset.sha256).join("llama-server"))
 }
 
-pub(super) fn keep_runtime(execution: Execution, offline: bool, key: &str) -> bool {
+fn cuda_libraries(key: &str) -> Option<&'static Asset> {
+    key.strip_prefix("cuda-")
+        .map(|arch| &RELEASES.engines[&format!("cudart-{arch}")])
+}
+
+pub(super) async fn keep_runtime(execution: Execution, offline: bool, key: &str) -> bool {
     if !offline && execution != Execution::CompactCpu {
         return true;
     }
+    let Some(active) = RELEASES.engines.get(key) else {
+        return false;
+    };
     let installed = |asset: &Asset| engine_path(asset).is_ok_and(|path| path.is_file());
-    if RELEASES.engines.get(key).is_some_and(installed) {
+    if installed(active) {
         return true;
     }
-    // Online compact loads can fetch the CPU build. Offline, keep the
-    // original archive as a last resort if no executable is installed.
-    offline && !engine(execution, true, None).is_ok_and(installed)
+    // Prefer installed replacements. Without one, only override the CPU
+    // fallback if the complete active build can be restored offline.
+    if !offline || engine(execution, true, None).is_ok_and(installed) {
+        return false;
+    }
+    if !active.archived().await {
+        return false;
+    }
+    match cuda_libraries(key) {
+        Some(libs) => libs.archived().await,
+        None => true,
+    }
 }
 
 pub(super) fn binary(
@@ -289,7 +317,7 @@ pub(super) async fn install(bin: &Path, mode: Mode, id: &str, opts: &DownloadArg
     let key = engine_key(bin)
         .ok_or_else(|| err("Missing custom llama-server. Check GRAD_LLAMA_SERVER."))?;
     let a = &RELEASES.engines[key];
-    let archive = root()?.join(format!("{}.tgz", a.sha256));
+    let archive = a.archive()?;
     let _guard = acquire(&archive, mode, id).await?;
     if bin.is_file() {
         return Ok(());
@@ -303,9 +331,8 @@ pub(super) async fn install(bin: &Path, mode: Mode, id: &str, opts: &DownloadArg
         .map(|d| d.path())
         .find(|d| d.join("llama-server").is_file())
         .ok_or_else(|| err("Invalid runtime archive"))?;
-    if let Some(arch) = key.strip_prefix("cuda-") {
-        let libs = &RELEASES.engines[&format!("cudart-{arch}")];
-        let path = root()?.join(format!("{}.tgz", libs.sha256));
+    if let Some(libs) = cuda_libraries(key) {
+        let path = libs.archive()?;
         fetch(libs, &path, mode, id, "CUDA libraries", opts).await?;
         gpu::unpack_libraries(&path, &vendor)?;
         let _ = fs::remove_file(path);

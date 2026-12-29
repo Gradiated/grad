@@ -93,13 +93,14 @@ fn prefer_mlx_cache(quant: Option<Quantization>, cached: impl Fn(Execution, &str
 }
 
 impl Settings {
-    fn active_runtime(&self, offline: bool) -> Option<&str> {
+    async fn active_runtime(&self, offline: bool) -> Option<&str> {
         // Managers from before SM 10.3 support only sent a runtime for
         // compact CPU workers. Their only CUDA build was the portable one.
-        self.managed_runtime
+        let key = self
+            .managed_runtime
             .as_deref()
-            .or_else(|| (self.execution == Execution::LlamaCpp).then_some("cuda-x64"))
-            .filter(|key| self.in_use || assets::keep_runtime(self.execution, offline, key))
+            .or_else(|| (self.execution == Execution::LlamaCpp).then_some("cuda-x64"))?;
+        (self.in_use || assets::keep_runtime(self.execution, offline, key).await).then_some(key)
     }
 
     fn compatible(&self, plan: Option<&Recommendation>, usage: Usage, opts: &DownloadArgs) -> bool {
@@ -301,7 +302,10 @@ pub async fn prepare(
     let result = async {
         let current = state.loaded.get(id)
             .filter(|s| s.execution == execution && s.compatible(plan.as_ref(), usage, opts));
-        let active = current.and_then(|s| s.active_runtime(opts.offline));
+        let active = match current {
+            Some(worker) => worker.active_runtime(opts.offline).await,
+            None => None,
+        };
         let (binary, managed) = match execution {
             Execution::Mlx => (engine::mlx_binary()?, true),
             _ => assets::binary(execution, opts.offline, active)?,
@@ -446,8 +450,8 @@ fn preference_respects_explicit_overrides_and_converted_bundles() {
     assert!(matches!(preference(Some(Q4), Some("q8_0")), Q4));
 }
 
-#[test]
-fn growing_agent_context_respects_cached_and_explicit_precision() {
+#[tokio::test]
+async fn growing_agent_context_respects_cached_and_explicit_precision() {
     // Give this test a private model cache without changing other tests' environment.
     if std::env::var_os("GRAD_TEST_Q8_CHILD").is_none() {
         let home = tempfile::tempdir().unwrap();
@@ -474,7 +478,7 @@ fn growing_agent_context_respects_cached_and_explicit_precision() {
         estimated_bytes: memory::estimate(id, q8, TEXT_CONTEXT),
         in_use: false,
     };
-    assert_eq!(active.active_runtime(false), Some("cuda-x64"));
+    assert_eq!(active.active_runtime(false).await, Some("cuda-x64"));
     assert!(active.compatible(None, Usage::Text, &DownloadArgs::default()));
     assert!(!active.compatible(None, Usage::Agent, &DownloadArgs::default()));
     let mut snapshot = Snapshot {
@@ -496,24 +500,47 @@ fn growing_agent_context_respects_cached_and_explicit_precision() {
         .join("llama-server");
     std::fs::create_dir(runtime.parent().unwrap()).unwrap();
     std::fs::write(&runtime, []).unwrap();
-    assert_eq!(worker.active_runtime(true), Some("cuda-x64"));
+    assert_eq!(worker.active_runtime(true).await, Some("cuda-x64"));
     std::fs::remove_file(runtime).unwrap();
-    // With no installed alternative, install() can still unpack the original
-    // release and CUDA libraries from verified archives while offline.
-    assert_eq!(worker.active_runtime(true), Some("cuda-x64"));
-    worker.execution = Execution::CompactCpu;
-    assert_eq!(worker.active_runtime(true), Some("cuda-x64"));
-    assert_eq!(worker.active_runtime(false), None);
+    // A cached CPU archive is still usable when the GPU build is gone.
+    // Model the installer's verification stamps with sparse release files.
+    #[cfg(unix)]
     if assets::supported() {
+        let archive = |asset: &Value| {
+            let path = root()
+                .unwrap()
+                .join(format!("{}.tgz", asset["sha256"].as_str().unwrap()));
+            std::fs::File::create_new(&path)
+                .unwrap()
+                .set_len(asset["bytes"].as_u64().unwrap())
+                .unwrap();
+            std::fs::write(
+                path.with_extension("verified"),
+                assets::signature(&path).unwrap(),
+            )
+            .unwrap();
+            path
+        };
         let (cpu, _) = assets::binary(Execution::Cpu, true, None).unwrap();
+        archive(&release["engines"][assets::engine_key(&cpu).unwrap()]);
+        assert_eq!(worker.active_runtime(true).await, None);
+        archive(&release["engines"]["cuda-x64"]);
+        assert_eq!(worker.active_runtime(true).await, None);
+        let libs = archive(&release["engines"]["cudart-x64"]);
+        assert_eq!(worker.active_runtime(true).await, Some("cuda-x64"));
+        worker.execution = Execution::CompactCpu;
+        assert_eq!(worker.active_runtime(true).await, Some("cuda-x64"));
+        assert_eq!(worker.active_runtime(false).await, None);
+        std::fs::write(libs, b"incomplete").unwrap();
+        assert_eq!(worker.active_runtime(true).await, None);
         std::fs::create_dir_all(cpu.parent().unwrap()).unwrap();
         std::fs::write(&cpu, []).unwrap();
-        assert_eq!(worker.active_runtime(true), None);
+        assert_eq!(worker.active_runtime(true).await, None);
         worker.execution = Execution::LlamaCpp;
-        assert_eq!(worker.active_runtime(true), None);
-        assert_eq!(worker.active_runtime(false), Some("cuda-x64"));
+        assert_eq!(worker.active_runtime(true).await, None);
+        assert_eq!(worker.active_runtime(false).await, Some("cuda-x64"));
         worker.in_use = true;
-        assert_eq!(worker.active_runtime(true), Some("cuda-x64"));
+        assert_eq!(worker.active_runtime(true).await, Some("cuda-x64"));
     }
 
     let weights = root().unwrap().join("weights");
