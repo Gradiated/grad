@@ -34,6 +34,38 @@ pub fn estimate(id: &str, bytes: u64, context: u32) -> u64 {
     bytes.saturating_add(HOST_OVERHEAD + recurrent + u64::from(context) * per_token)
 }
 
+// Keep the full advertised context for every simultaneous Metal sequence.
+// Reserve recurrent checkpoints per slot and leave half of free RAM for other loads.
+pub(super) fn metal_slots(id: &str, bytes: u64, context: u32, available: u64) -> u32 {
+    if available == 0 || layout(id).is_none() {
+        return 1;
+    }
+    [4, 2]
+        .into_iter()
+        .find(|&n| {
+            context.checked_mul(n).is_some()
+                && parallel_estimate(id, bytes, context, n) <= available / 2
+        })
+        .unwrap_or(1)
+}
+
+pub(super) fn parallel_estimate(id: &str, bytes: u64, context: u32, slots: u32) -> u64 {
+    let extra = estimate(id, 0, context) - HOST_OVERHEAD;
+    estimate(id, bytes, context)
+        .saturating_add(extra.saturating_mul(u64::from(slots.saturating_sub(1))))
+}
+
+#[test]
+fn metal_slots_respect_memory_and_context() {
+    let id = "qwen/qwen3.5-2b";
+    let budget = |n| 2 * parallel_estimate(id, 1 << 30, 8192, n);
+    for (available, count) in [(0, 1), (budget(2) - 1, 1), (budget(2), 2), (budget(4), 4)] {
+        assert_eq!(metal_slots(id, 1 << 30, 8192, available), count);
+    }
+    assert_eq!(metal_slots("file", 0, 8192, u64::MAX), 1);
+    assert_eq!(metal_slots(id, 0, u32::MAX, u64::MAX), 1);
+}
+
 #[test]
 fn context_cost_uses_only_attention_layers() {
     for (id, per_token) in [

@@ -267,7 +267,9 @@ fn direct_plan_supports_the_local_alias_and_rejects_nf4_on_cpu() {
     );
     let human = String::from_utf8_lossy(&plan.stdout);
     assert!(
-        human.contains("cpu") && human.contains("Cloud estimate"),
+        human.contains("cpu")
+            && human.contains("no Grad charges")
+            && !human.contains("Cloud estimate"),
         "{human}"
     );
     let linked = grad(&home)

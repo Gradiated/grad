@@ -173,7 +173,18 @@ pub async fn artifacts(ctx: &Ctx, action: ArtifactsCmd) -> CliResult {
                 let fmt = field("format").unwrap_or("");
                 let peft = fmt == "peft_lora"
                     || (fmt.is_empty() && res.files.contains_key("adapter_config.json"));
-                if peft {
+                let local = ctx.workspace && crate::local::selected(&ctx.global).unwrap_or(false);
+                if local && !out.json {
+                    if let Some(model) = crate::native::library::list()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .find(|a| a.sha256 == res.sha256 && a.size_bytes > 0)
+                    {
+                        for line in super::local_model::next(&model) {
+                            out.line(line);
+                        }
+                    }
+                } else if peft && !out.json {
                     let base = field("base_model_repo")
                         .or_else(|| field("base_model_ref"))
                         .or_else(|| field("base_model"))

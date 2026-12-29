@@ -12,6 +12,25 @@ mod training;
 #[cfg(unix)]
 pub use training::calibrate;
 
+pub(crate) async fn prepare_training(ctx: &Ctx, engine: &str) -> CliResult {
+    let mode = if engine == "mlx" {
+        Runtime::Mlx
+    } else {
+        Runtime::Training
+    };
+    ctx.out.note(format!("Preparing {engine} training · first use may download Python and packages. No model weights required."));
+    let request = json!({"action":"prepare_training","engine":engine});
+    let data = invoke(ctx, &request, mode)
+        .await?
+        .ok_or_else(|| CliError::usage("No training device returned"))?;
+    ctx.out.line(format!(
+        "✓ {engine} ready on {} · {}",
+        data["id"].as_str().unwrap_or_default(),
+        data["name"].as_str().unwrap_or_default()
+    ));
+    ctx.out.done(&data)
+}
+
 async fn invoke(ctx: &Ctx, request: &Value, mode: Runtime) -> CliResult<Option<Value>> {
     invoke_runtime(ctx, request, mode, None).await
 }

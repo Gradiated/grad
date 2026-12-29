@@ -1059,6 +1059,9 @@ if req["action"] == "train":
         "estimated_steps": 5, "min_gpu_memory_gb": 16,
         "device": {"id": req["device"], "name": "Example GPU", "memory_gib": 24}
     }))
+elif req["action"] == "prepare_training":
+    assert req == {"action":"prepare_training","engine":"torch"}
+    print(json.dumps({"id":"mps","name":"Apple Metal","engine":"torch"}))
 elif req["action"] == "device":
     print(json.dumps({"id":"cuda:1", "name":"Example GPU", "memory_gib":24}))
 elif req["action"] == "serve":
@@ -1119,6 +1122,24 @@ fn native_runtime_handles_local_bundles_and_reports_launch_failures() {
         let r = run(cmd, &args);
         assert!(r.stderr.contains(code), "{}", r.stderr);
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_can_prepare_training_without_a_model_or_login() {
+    let sb = Sandbox::new("doctor-prepare");
+    let r = run(
+        native_command(&sb, None),
+        &["doctor", "--prepare-training", "torch", "--json"],
+    );
+    expect(&r, 0);
+    let response: serde_json::Value = serde_json::from_str(&r.stdout).unwrap();
+    assert_eq!(response["data"]["id"], "mps");
+    assert_eq!(response["data"]["engine"], "torch");
+    expect(
+        &run(sb.grad(None), &["doctor", "--prepare-training", "unknown"]),
+        2,
+    );
 }
 
 #[cfg(unix)]

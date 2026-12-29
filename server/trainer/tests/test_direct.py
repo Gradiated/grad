@@ -386,6 +386,15 @@ class ServingTests(TorchCase):
 
 
 class PlacementTests(TempDirCase):
+    def test_four_bit_plan_suggests_a_quality_comparison_without_changing_lr(self):
+        for bits in (4, 8, None):
+            resolved = {"warnings": [], "resolved_config": {"lr": 0.0002}}
+            args = dict(action="train", engine="mlx", mlx_bits=bits, plan=True, resolved=resolved)
+            with patch.object(direct, "plan", return_value=resolved), patch.object(direct, "_check_mlx"):
+                result = direct.train(args, Mock(), io.StringIO())
+            self.assertEqual(result["resolved_config"]["lr"], 0.0002)
+            self.assertEqual(any("--lr-scale" in w for w in result["warnings"]), bits == 4)
+
     def test_cpu_disables_worker_auto_probe(self):
         with patch.dict(os.environ, {"GRAD_WORKER_GPU": "stale"}):
             cpu = placement.resolve_device("cpu")
@@ -436,6 +445,12 @@ class PlacementTests(TempDirCase):
             self.assertEqual(placement.preview_metal("auto").id, "cpu")
             with self.assertRaisesRegex(RuntimeError, "missing framework"):
                 placement.preview_metal("mps")
+
+    def test_mac_local_estimate_takes_precedence_over_catalog_minimum(self):
+        gpu = placement.Device("mps", "Apple Metal", 8)
+        plan = direct.plan({"warnings": [], "min_gpu_memory_gb": 16, "local_data": {}}, gpu)
+        self.assertFalse(any("below the estimated" in w for w in plan["warnings"]))
+        self.assertEqual(plan["min_gpu_memory_gb"], 16)
 
     def test_plan_warns_when_selected_gpu_is_too_small(self):
         gpu = placement.Device("cuda:1", "fixture GPU", 12)
