@@ -73,6 +73,14 @@ pub(super) struct HostProjection {
     pub shared: u64,
 }
 
+pub(super) fn resident_anon(status: &str) -> Option<u64> {
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("RssAnon:"))
+        .and_then(|value| value.trim().strip_suffix(" kB")?.trim().parse::<u64>().ok())
+        .and_then(|kb| kb.checked_mul(1024))
+}
+
 impl HostProjection {
     // Pending workers have no PID before spawn or between attempts.
     pub(super) fn reserved_for(self, pid: u32) -> Reservation {
@@ -92,12 +100,7 @@ impl HostProjection {
     // Linux already deducts resident anonymous pages from MemAvailable. Keep
     // file-backed weights reserved even when the kernel could reclaim them.
     pub(super) fn reserve(self, status: &str, driver: u64) -> Reservation {
-        let resident = status
-            .lines()
-            .find_map(|line| line.strip_prefix("RssAnon:"))
-            .and_then(|value| value.trim().strip_suffix(" kB")?.trim().parse::<u64>().ok())
-            .and_then(|kb| kb.checked_mul(1024))
-            .unwrap_or_default();
+        let resident = resident_anon(status).unwrap_or_default();
         Reservation {
             mapped: self.mapped,
             outstanding: self
