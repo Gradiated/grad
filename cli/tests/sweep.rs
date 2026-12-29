@@ -41,6 +41,7 @@ fn reply(r: &Recorded) -> Reply {
     let config = json!({
         "name": name, "recipe_kind": "sft", "dataset_version": 3,
         "seed": req["recipe"]["seed"], "split": req["split"],
+        "epochs": req["recipe"]["epochs"].as_i64().unwrap_or(1),
         "lr": req["recipe"]["lr"].as_f64().unwrap_or(0.0001),
         "lr_source": if req["recipe"]["lr"].is_number() { "explicit" } else { "auto" }
     });
@@ -98,6 +99,14 @@ fn count_expands_grids_and_selected_combinations_offline() {
 fn count_rejects_missing_sweeps_and_conflicting_seeds_offline() {
     let server = MockServer::start(reply);
     train(&server, "", &["--count"]).code(2);
+    for bad in ["--seeds=-1,2", "--seeds=9007199254740992"] {
+        let out = train(&server, "", &["--count", bad]).code(2);
+        let message = String::from_utf8_lossy(&out.get_output().stderr);
+        assert!(
+            message.contains("--seeds") && !message.contains("sweep.seed"),
+            "{message}"
+        );
+    }
     for settings in [GRID, "sweep: [{seed: 42, lr: 0.0001}]"] {
         train(&server, settings, &["--count", "--seeds", "1,2"]).code(2);
     }
@@ -170,13 +179,21 @@ fn plan_warns_when_the_sweep_overrides_a_seed_or_exceeds_a_share() {
                 200,
                 json!({
                     "dataset_version": 3, "resolved_config":{"seed":seed, "split":{"seed":7}},
-                    "estimated_cost_usd": if seed == 1 { 1.0 } else { 5.0 }
+                    "estimated_cost_usd": if seed == 1 { 1.0 } else { 5.0 },
+                    "warnings": if seed == 3 {
+                        vec!["Estimated training cost ($5.000000) exceeds max_cost_usd ($2.666667). The run will stop at its budget."]
+                    } else { vec![] }
                 }),
             );
         }
         reply(r)
     });
-    let out = train(&server, "seed: 42", &["--seeds", "1,2", "--plan", "--json"]).success();
+    let out = train(
+        &server,
+        "seed: 42",
+        &["--seeds", "1,2,3", "--plan", "--json"],
+    )
+    .success();
     let response: Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
     let warnings = response["warnings"].to_string();
     assert!(warnings.contains("base seed"), "{warnings}");
@@ -185,6 +202,8 @@ fn plan_warns_when_the_sweep_overrides_a_seed_or_exceeds_a_share() {
         "{warnings}"
     );
     assert!(!warnings.contains("trial-001"));
+    assert_eq!(warnings.matches("trial-003").count(), 1, "{warnings}");
+    assert!(warnings.contains("exceeds max_cost_usd"), "{warnings}");
     assert_eq!(server.count("POST", CREATE), 0);
 }
 
@@ -371,14 +390,16 @@ fn wait_keeps_distinct_configs_separate_and_ignores_yaml_key_order() {
         reply(r)
     });
     let groups = "sweep:
-  - {seed: 1, lr: 0.0001, epochs: 2}
-  - {epochs: 2, lr: 0.0001, seed: 3}
+  - {seed: 1, lr: 0.0001, epochs: 1}
+  - {lr: 0.0001, seed: 3}
   - {lr: 0.0002, epochs: 2, seed: [5, 7]}";
     let summary = data(train(&server, groups, &["--wait", "--json"]));
     let metrics = summary["metrics"].as_array().unwrap();
     assert_eq!(metrics.len(), 2);
     assert_eq!(metrics[0]["mean"], 2.0);
     assert_eq!(metrics[1]["mean"], 6.0);
+    assert_eq!(metrics[0]["parameters"], json!({"lr": 0.0001}));
+    assert_eq!(metrics[1]["parameters"], json!({"lr": 0.0002, "epochs": 2}));
 }
 
 #[test]

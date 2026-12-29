@@ -10,6 +10,7 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 ### Added
 
 - Run hyperparameter grids or selected combinations with `grad train`. Use `--seeds` for repeated trials, `--count` for an offline count and `--plan` for the total estimate. Upgrade the server first for independent training seeds.
+- Set the training seed independently of the data split with `recipe.seed`. Go callers can use `grad.Common{Seed: grad.Int64(42)}` for the full seed range.
 
 ### Fixed
 

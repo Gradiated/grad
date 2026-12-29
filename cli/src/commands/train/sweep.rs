@@ -156,16 +156,6 @@ pub(super) async fn run(ctx: &Ctx, args: &TrainArgs, file: RunFile, grid: Value)
     }
     args.validate_mode(false)?;
     let first = &trials[0].1;
-    let path = args.spec.file.as_deref();
-    let run_file = path.filter(|_| args.spec.dataset.is_none());
-    if let Some(input) = dataset_file(ctx, first, run_file, true)? {
-        return Err(CliError::usage(push_first_hint(
-            &ctx.global,
-            &input.path,
-            Some(&input.name),
-            run_file,
-        )));
-    }
     if first
         .recipe
         .evals
@@ -184,6 +174,16 @@ pub(super) async fn run(ctx: &Ctx, args: &TrainArgs, file: RunFile, grid: Value)
         return ctx
             .out
             .done(&json!({"run_count":runs.len(), "runs":runs, "max_cost_usd":total}));
+    }
+    let path = args.spec.file.as_deref();
+    let run_file = path.filter(|_| args.spec.dataset.is_none());
+    if let Some(input) = dataset_file(ctx, first, run_file, true)? {
+        return Err(CliError::usage(push_first_hint(
+            &ctx.global,
+            &input.path,
+            Some(&input.name),
+            run_file,
+        )));
     }
     let client = ctx.client().await?;
     let cloud = cloud_endpoint(client.base_url());
@@ -234,7 +234,10 @@ pub(super) async fn run(ctx: &Ctx, args: &TrainArgs, file: RunFile, grid: Value)
             return Err(CliError::usage("Sweeps do not support separate labeling or evaluation charges. Use an already labeled dataset."));
         }
         if limit.is_some_and(|cap| plan.estimated_cost_usd > cap)
-            && !plan.warnings.iter().any(|w| w.contains("stopped_budget"))
+            && !plan
+                .warnings
+                .iter()
+                .any(|w| w.starts_with("Estimated training cost ("))
         {
             warnings
                 .entry(

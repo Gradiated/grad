@@ -110,6 +110,20 @@ fn retry_with_the_generated_key_replays_identical_requests_after_partial_submiss
 }
 
 #[test]
+fn count_accepts_a_local_dataset_before_upload_but_plan_requires_a_workspace_dataset() {
+    let server = MockServer::start(reply);
+    let input = tempfile::Builder::new()
+        .suffix(".jsonl")
+        .tempfile()
+        .unwrap();
+    let settings = format!("dataset: {}\n{SEEDS}", json!(input.path()));
+    let count = train_file(&server, &settings, &["--count"], 0);
+    assert_eq!(count["data"]["run_count"], 3);
+    train_file(&server, &settings, &["--plan"], 2);
+    assert!(server.requests().is_empty());
+}
+
+#[test]
 fn plan_records_a_dataset_supplied_only_by_flag() {
     let server = MockServer::start(reply);
     let result = train_file(&server, SEEDS, &["--dataset", "demo", "--plan"], 0);

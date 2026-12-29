@@ -1709,7 +1709,7 @@ pub struct RunSpecArgs {
     #[arg(long, alias = "max-cost", value_name = "USD")]
     pub max_cost_usd: Option<f64>,
     /// Repeat training with these seeds on the same split (e.g. --seeds 42,123,999)
-    #[arg(long, value_delimiter = ',', value_name = "SEEDS")]
+    #[arg(long, value_delimiter = ',', value_name = "SEEDS", value_parser = clap::value_parser!(i64).range(0..(1_i64 << 53)))]
     pub seeds: Option<Vec<i64>>,
     /// Set any recipe parameter, e.g. --set warmup=0.05 or --set adapter.merge_on_export=true (repeatable)
     #[arg(long = "set", value_name = "KEY=VALUE")]

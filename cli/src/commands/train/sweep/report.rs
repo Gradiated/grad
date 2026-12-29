@@ -171,18 +171,21 @@ impl Report {
             else {
                 continue;
             };
-            if !self
-                .runs
-                .iter()
-                .any(|r| r.group == row.group && r.parameters.get("seed").is_some())
-            {
+            let members = self.runs.iter().filter(|r| r.group == row.group);
+            if !members.clone().any(|r| r.parameters.get("seed").is_some()) {
                 continue;
             }
             let (_, values) = groups.entry((metric, row.group)).or_insert_with(|| {
+                // Equivalent rows can spell out different defaults. Only label
+                // settings shared by every member, even while some are pending.
                 let mut params = row.parameters.clone();
                 if let Some(fields) = params.as_object_mut() {
                     fields.remove("seed");
+                    for member in members {
+                        fields.retain(|k, v| member.parameters.get(k) == Some(v));
+                    }
                 }
+                params.sort_all_objects();
                 (params, Vec::new())
             });
             values.push(value);
