@@ -143,19 +143,35 @@ fn estimate(plan: &PlanRunResponse, quoted: Option<f64>) -> Estimate {
     let costs = &plan.cost_breakdown;
     let token_cost = plan.estimated_tokens as f64 * plan.price_per_million_tokens / 1e6;
     let parts = costs.train_usd + costs.teacher_usd;
-    let usd = quoted.unwrap_or(if parts > 0.0 { parts } else { token_cost });
-    // Some planners already weight teacher tokens by the price ratio. Only
-    // use token precision for distillation if it agrees with the billed total.
-    let teacher = plan.teacher.is_some() || costs.teacher_usd > 0.0;
-    let weighted = quoted.is_some_and(|total| (token_cost * 1e6).round() / 1e6 == total);
-    let minimum_nanos = if usd <= 0.0 {
-        0.0
-    } else if token_cost > 0.0 && (!teacher || weighted || (quoted.is_none() && parts == 0.0)) {
-        (token_cost * 1e9).round()
-    } else if quoted.is_some() {
-        minimum_nanos(usd)
+    let token_nanos = (token_cost * 1e9).round();
+    let Some(usd) = quoted else {
+        // The breakdown components are rounded independently.
+        return if parts > 0.0 {
+            Estimate {
+                usd: parts,
+                minimum_nanos: minimum_nanos(costs.train_usd) + minimum_nanos(costs.teacher_usd),
+            }
+        } else {
+            Estimate {
+                usd: token_cost,
+                minimum_nanos: token_nanos,
+            }
+        };
+    };
+    // The billed quote takes precedence, including a zero. Cloud reprices
+    // weighted tokens but can leave the teacher's catalog cost in the breakdown.
+    // Use finer token precision only when it reproduces the quote. Legacy
+    // planners without a breakdown may round as coarsely as cents.
+    let matches = (token_cost * 1e6).round() / 1e6 == usd
+        || (parts == 0.0
+            && plan.teacher.is_none()
+            && [1e2, 1e3, 1e4, 1e5]
+                .into_iter()
+                .any(|scale| (token_cost * scale).round() / scale == usd));
+    let minimum_nanos = if usd > 0.0 && token_cost > 0.0 && matches {
+        token_nanos
     } else {
-        minimum_nanos(costs.train_usd) + minimum_nanos(costs.teacher_usd)
+        minimum_nanos(usd)
     };
     Estimate { usd, minimum_nanos }
 }
@@ -392,19 +408,21 @@ async fn submit(
 
     if args.wait {
         let timeout = Duration::from_secs(args.timeout.unwrap_or(86_400));
-        let outcome =
-            tokio::time::timeout(timeout, wait(client, &mut report, &trials, &axes)).await;
+        // Keep the first error even if the deadline expires while draining
+        // the other responses in the same round.
+        let mut failure = None;
+        let polling = poll_runs(client, &mut report, &trials, &axes, &mut failure);
+        let timed_out = tokio::time::timeout(timeout, polling).await.is_err();
         report.aggregate(&ctx.out);
         report.print_results(&ctx.out);
-        match outcome {
-            Err(_) => {
-                return Err(report.error(
-                    &ctx.out,
-                    CliError::general("timeout", "Timed out waiting for sweep results.").hint(hint),
-                ))
-            }
-            Ok(Err(err)) => return Err(report.error(&ctx.out, with_recovery(err))),
-            Ok(Ok(())) => {}
+        if let Some(err) = failure {
+            return Err(report.error(&ctx.out, with_recovery(err)));
+        }
+        if timed_out {
+            return Err(report.error(
+                &ctx.out,
+                CliError::general("timeout", "Timed out waiting for sweep results.").hint(hint),
+            ));
         }
         if report
             .runs
@@ -425,12 +443,13 @@ async fn submit(
     ctx.out.done(&report)
 }
 
-async fn wait(
+async fn poll_runs(
     client: &Client,
     report: &mut Report,
     trials: &[(Value, PlanRunRequest)],
     axes: &BTreeSet<String>,
-) -> CliResult {
+    failure: &mut Option<CliError>,
+) {
     // Poll in bounded rounds so a slow run cannot hide completed siblings.
     // Record each response immediately, including when the overall wait expires.
     let opts = WaitOptions::default();
@@ -449,21 +468,25 @@ async fn wait(
             .buffer_unordered(5);
         let mut waiting = false;
         while let Some((i, result)) = responses.next().await {
-            match result {
+            let result = match result {
                 Ok((run, raw)) => {
                     errors[i] = 0;
                     waiting |= !run.status.is_terminal();
-                    report.runs[i].record(run, raw, &trials[i].1, axes)?;
+                    report.runs[i].record(run, raw, &trials[i].1, axes)
                 }
                 Err(e) if e.is_transient() && errors[i] < opts.max_transient_errors => {
                     errors[i] += 1;
                     waiting = true;
+                    continue;
                 }
-                Err(e) => return Err(e.into()),
+                Err(e) => Err(e.into()),
+            };
+            if let Err(err) = result {
+                failure.get_or_insert(err);
             }
         }
-        if !waiting {
-            return Ok(());
+        if failure.is_some() || !waiting {
+            return;
         }
         tokio::time::sleep(interval).await;
         interval = (interval * 2).min(opts.max_interval);
@@ -495,6 +518,7 @@ mod tests {
         assert!(!exceeds_share(&plan, cap));
         plan.price_per_million_tokens = 0.166666667;
         assert!(exceeds_share(&plan, cap));
+        assert!(estimate(&plan, None).exceeds_share(cap));
         plan.estimated_cost_usd = 0.167;
         plan.price_per_million_tokens = 0.167;
         assert!(exceeds_share(&plan, 0.1669996));
@@ -533,6 +557,13 @@ mod tests {
         assert!(fallback.exceeds_share(0.2999989));
         // A quoted total has only one rounding error, even if the parts add up.
         assert!(estimate(&plan, Some(0.3)).exceeds_share(0.2999991));
+        // A coincidental match between token cost and the sum of two
+        // rounded parts is not an independent quote.
+        plan.cost_breakdown.teacher_usd = 0.1;
+        plan.estimated_tokens = 1_000_000;
+        plan.price_per_million_tokens = 0.2;
+        assert!(!estimate(&plan, None).exceeds_share(0.1999991));
+        assert!(estimate(&plan, Some(0.2)).exceeds_share(0.1999991));
     }
 
     #[test]

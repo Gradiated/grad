@@ -43,6 +43,8 @@ pub(super) struct Trial {
     #[serde(skip)]
     planned_split_seed: i64,
     #[serde(skip)]
+    used_planned_seed: bool,
+    #[serde(skip)]
     saved: Value,
     #[serde(skip)]
     config: ResolvedRunConfig,
@@ -112,11 +114,9 @@ fn summary_parameters(
             reported[axis] = value.clone();
         } else {
             reported[axis] = Value::Null;
-            // The expanded request includes inherited settings and normalizes
-            // numbers. Keep the rate and its multiplier distinct.
+            // Use inherited settings and normalized numbers from the request.
             let recipe = &req.recipe;
             fallback[axis] = match axis {
-                "lr" => json!([recipe.lr, recipe.lr_scale]),
                 "beta" => json!(recipe.beta.or_else(|| recipe.loss.as_ref()?.beta)),
                 "split.seed" => json!(req.split.as_ref().and_then(|s| s.seed)),
                 _ => field(&requested, axis).clone(),
@@ -127,14 +127,17 @@ fn summary_parameters(
 }
 
 // A queued response and a poll can each contain only part of the same
-// immutable configuration. Preserve earlier fields that a later reply omits.
-fn fill_missing(latest: &mut Value, previous: Value) {
-    if let (Value::Object(fields), Value::Object(old)) = (latest, previous) {
+// immutable configuration. Keep known fields when a poll omits or nulls them.
+// Borrow the last good response until the merged configuration decodes.
+fn fill_missing(latest: &mut Value, previous: &Value) {
+    if latest.is_null() {
+        latest.clone_from(previous);
+    } else if let (Value::Object(fields), Value::Object(old)) = (latest, previous) {
         for (key, value) in old {
-            if let Some(new) = fields.get_mut(&key) {
+            if let Some(new) = fields.get_mut(key) {
                 fill_missing(new, value);
             } else {
-                fields.insert(key, value);
+                fields.insert(key.clone(), value.clone());
             }
         }
     }
@@ -177,7 +180,7 @@ impl Trial {
         }
         self.summary = None;
         if !self.saved.is_null() {
-            fill_missing(&mut raw, self.saved.take());
+            fill_missing(&mut raw, &self.saved);
             saved = ResolvedRunConfig::deserialize(&raw).map_err(|e| {
                 CliError::general(
                     "invalid_config",
@@ -189,8 +192,8 @@ impl Trial {
             })?;
         }
         self.saved = raw;
-        let raw = &self.saved;
-        let split = raw["split"]["seed"].as_i64();
+        self.used_planned_seed = false;
+        let split = self.saved["split"]["seed"].as_i64();
         if req.recipe.seed.zip(saved.seed).is_some_and(|(a, b)| a != b)
             || req
                 .split
@@ -213,8 +216,12 @@ impl Trial {
         // A replay can predate today's split default. An implicit training
         // seed follows the saved split if it differs from the checked plan.
         saved.split.seed = split.unwrap_or(self.planned_split_seed);
-        if req.recipe.seed.is_some() || saved.split.seed == self.planned_split_seed {
-            saved.seed = saved.seed.or(self.planned_seed);
+        self.used_planned_seed = split.is_none();
+        if saved.seed.is_none()
+            && (req.recipe.seed.is_some() || saved.split.seed == self.planned_split_seed)
+        {
+            saved.seed = self.planned_seed;
+            self.used_planned_seed |= saved.seed.is_some();
         }
         self.set_config(saved);
         self.summary = Some(summary_parameters(&self.config, &self.saved, req, axes));
@@ -309,9 +316,9 @@ impl Report {
                 out.warn(format!(
                     "{}: no saved configuration was returned. Showing planned seeds. Group statistics require saved settings.", row.name
                 ));
-            } else if row.saved["split"]["seed"].is_null()
-                || (row.saved["seed"].is_null() && row.planned_seed == Some(row.training_seed))
-            {
+                continue;
+            }
+            if row.used_planned_seed {
                 out.warn(format!(
                     "{}: the server omitted seed information. Using the plan for missing values.",
                     row.name
@@ -361,6 +368,15 @@ impl Report {
             ) else {
                 continue;
             };
+            // The planner requires a positive rate. A replay may have a different
+            // auto rate even for the same request, so never infer it from the plan.
+            if row.config.lr <= 0.0 {
+                out.warn(format!(
+                    "{}: no usable learning rate was saved. Excluding this result from group statistics.",
+                    row.name
+                ));
+                continue;
+            }
             let Some(group) = self.runs.iter().position(|r| {
                 r.config == row.config
                     && r.summary == row.summary
@@ -381,8 +397,8 @@ impl Report {
             ids.push(id.clone());
             values.push(value);
         }
-        // Recalibration or a missing rate can distinguish even seed-only
-        // groups. Compare only groups that actually contributed a metric.
+        // Recalibration can distinguish even seed-only groups. Compare only
+        // groups that actually contributed a metric.
         let mut rates = groups.keys().map(|(_, i)| self.runs[*i].config.lr);
         let show_rate = rates
             .next()
@@ -391,8 +407,7 @@ impl Report {
             .into_iter()
             .map(|((metric, group), (mut parameters, run_ids, values))| {
                 if show_rate {
-                    let lr = self.runs[group].config.lr;
-                    parameters["lr"] = json!((lr > 0.0).then_some(lr));
+                    parameters["lr"] = json!(self.runs[group].config.lr);
                 }
                 let count = values.len();
                 let mean = values.iter().sum::<f64>() / count as f64;

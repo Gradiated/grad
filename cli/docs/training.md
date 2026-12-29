@@ -55,7 +55,7 @@ grad train -f study.yaml --seeds 42,123,999 --max-cost-usd 9 --idempotency-key s
 
 - `--count` expands locally and checks that explicit file paths exist. You can count before uploading a local dataset. Sweeps reject `hf://` URLs even with `--count`. Import the dataset with `grad datasets import hf` and use its workspace name. Add `--json` to inspect `data.run_count` and `data.runs[].parameters`. Planning and submission require a named workspace dataset.
 - `--plan` checks each run on one dataset snapshot without starting training. Submission repeats this check before the first create. If two rows resolve to the same settings and seed after defaults or rounding, Grad rejects the sweep before submission.
-- `--max-cost-usd` or YAML `max_cost_usd` is the total training limit. Each run gets an equal share rounded down to whole nano-USD. A run can stop at its own cap. Unused budget stays unspent. Cloud requires a positive limit. The reported `cost_usd` includes the entire last step, even when billing stops at the cap.
+- `--max-cost-usd` or YAML `max_cost_usd` is the total training limit. Each run gets an equal share rounded down to whole nano-USD. Grad checks each share against the server's total estimate, including a quoted zero. A run can stop at its own cap. Unused budget stays unspent. Cloud requires a positive limit. The reported `cost_usd` includes the entire last step, even when billing stops at the cap.
 - `--wait` submits all runs before waiting. `--timeout` applies to the whole wait. Failed runs produce a nonzero exit. With `--json`, inspect `error.details.runs` for the latest known states, `error.details.metrics` for completed results and `error.details.warnings` for any warnings.
 - Run names use the base name plus `-001`, `-002` and so on, in YAML order with the last list varying fastest. Use a base name up to 60 characters and at most 100 distinct runs.
 
@@ -65,9 +65,11 @@ The summary groups completed runs by the resolved settings, including the split,
 
 A `null` summary value means the server did not provide a usable value for that setting. Grad uses the expanded request, including inherited settings, to keep different values in separate groups. It lists the contributing run IDs alongside incomplete or ambiguous summaries.
 
-With `--wait`, Grad combines saved settings from submission and subsequent status checks. If no saved configuration arrives, Grad warns and keeps the individual result in `runs` but excludes it from group statistics. Grad fills missing seeds from the checked plan. If a replay has a different default split and no explicit training seed, the training seed follows the saved split.
+With `--wait`, Grad combines saved settings from submission and subsequent status checks. A later missing or null seed preserves the saved seed. Grad fills missing seeds from the checked plan. If a replay has a different default split and no explicit training seed, the training seed follows the saved split.
 
-A saved seed that conflicts with an explicit request stops the sweep. Inspect the accepted run and resolve the mismatch before retrying. Reusing the same key replays the conflicting run.
+Automatic learning rates can change between attempts. Grad needs a positive learning rate from the saved configuration to group a result. If that rate never arrives, Grad warns and keeps the individual result in `runs` but excludes it from group statistics.
+
+A saved seed that conflicts with an explicit request stops further submissions. If a status check fails permanently, Grad collects the other responses in that polling round up to the timeout and returns the first error with partial results. Inspect the accepted run and resolve any seed mismatch before retrying. Reusing the same key replays the conflicting run.
 
 ### Retrying a sweep
 
