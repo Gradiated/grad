@@ -57,6 +57,7 @@ _UNWRAP_CMD_RE = re.compile(
 _SIZING_CMD_RE = re.compile(
     r"\\(?:displaystyle|textstyle|scriptstyle|left|right|bigl|bigr|Bigl|Bigr|bigg|Bigg|quad|qquad)\b"
 )
+_COMPACT_PAIR_RE = re.compile(r"^[(\[\s]*-?\d{1,3},\d{3}[\s)\]]+$")
 _THOUSANDS_RE = re.compile(r"(?<![\d.])([1-9]\d{0,2}(?:,\d{3})+)(?!\d)")
 _MIXED_FRAC_RE = re.compile(r"(^|[\s(\[+\-*/=,])(\d+)\s*\\frac\{(\d+)\}\{(\d+)\}")
 _MATH_NUM_RE = re.compile(r"(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?")
@@ -354,7 +355,10 @@ def _normalize_math(raw: str) -> str:
     s = re.sub(r"\\div\b", "/", s)
     s = s.replace("\\%", "%")
     s = _MIXED_FRAC_RE.sub(r"\1(\2+\\frac{\3}{\4})", s)
-    s = _THOUSANDS_RE.sub(lambda m: m.group(0).replace(",", ""), s)
+    # Preserve commas in compact pairs like "(1,100)", as the SDK grader does.
+    is_compact_pair = bool(_COMPACT_PAIR_RE.match(s)) and s[0] in "([" and s[-1] in ")]"
+    if not is_compact_pair:
+        s = _THOUSANDS_RE.sub(lambda m: m.group(0).replace(",", ""), s)
     return s.strip()
 
 

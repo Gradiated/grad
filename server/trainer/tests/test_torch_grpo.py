@@ -288,6 +288,17 @@ class ValidatorTests(unittest.TestCase):
         self.assertEqual(m_scorer("#### 72", "Natalia...\n#### 72"), 1.0)
         self.assertEqual(m_scorer("#### 70", "#### 72"), 0.0)
 
+    def test_math_equivalence_preserves_compact_pairs(self) -> None:
+        _, reward = build_validator("math")
+        for output, reference, expected in (
+            (r"\boxed{(1, 100)}", "(1,100)", 1.0),
+            (r"\boxed{(1,100)}", "(1,100)", 1.0),
+            (r"\boxed{1100}", "(1,100)", 0.0),
+            ("1100", "1,100", 1.0),
+        ):
+            with self.subTest(output=output, reference=reference):
+                self.assertEqual(reward(output, reference), expected)
+
 
 class GRPOUnitTests(unittest.TestCase):
     def test_reference_reads_text_parts_of_a_trailing_assistant_turn(self) -> None:
