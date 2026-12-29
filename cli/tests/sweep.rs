@@ -175,6 +175,38 @@ fn generated_key_note_preserves_an_omitted_project() {
 }
 
 #[test]
+fn generated_key_note_waits_until_default_project_exists() {
+    let fail = AtomicBool::new(true);
+    let server = MockServer::start(move |r| match (r.method.as_str(), r.path()) {
+        ("GET", "/v1/projects") => Reply::json(200, json!({"projects":[]})),
+        ("POST", "/v1/projects") if fail.swap(false, Ordering::SeqCst) => {
+            Reply::problem(403, "forbidden", "Cannot create project")
+        }
+        ("POST", "/v1/projects") => {
+            Reply::json(201, json!({"id":"prj_default","name":"default-project"}))
+        }
+        _ => reply(r),
+    });
+    let grid = "sweep: {seed: [1,2]}";
+    let failed = train(&server, grid, &[]).failure();
+    assert_eq!(server.count("POST", "/v1/projects"), 1);
+    assert_eq!(server.count("POST", CREATE), 0);
+    let stderr = String::from_utf8_lossy(&failed.get_output().stderr);
+    assert!(!stderr.contains("--project default-project"), "{stderr}");
+
+    let retry = train(&server, grid, &[]).success();
+    assert_eq!(server.count("POST", CREATE), 2);
+    let stderr = String::from_utf8_lossy(&retry.get_output().stderr);
+    assert!(
+        stderr
+            .lines()
+            .any(|line| line.contains("--idempotency-key sweep-")
+                && line.contains("--project default-project")),
+        "{stderr}"
+    );
+}
+
+#[test]
 fn plan_previews_the_grid_on_one_snapshot_without_creating_runs() {
     let server = MockServer::start(reply);
     let summary = data(train(&server, GRID, &["--plan", "--json"]));

@@ -439,18 +439,6 @@ async fn submit(
     mut trials: Vec<(Value, PlanRunRequest)>,
     mut report: Report,
 ) -> CliResult {
-    let key = match &args.idempotency_key {
-        Some(key) => key.clone(),
-        None => {
-            let key = format!("sweep-{}", crate::oauth::random_base64url(16));
-            ctx.out.note(format!(
-                "To retry this sweep, use --idempotency-key {key} {}",
-                report.retry_project_flag()
-            ));
-            report.retry_key = Some(key.clone());
-            key
-        }
-    };
     if matches!(project, SweepProject::EmptyWorkspace) {
         // The first job normally creates this project implicitly. Do it only
         // after successful preflight so the first POST and retries can name it.
@@ -463,6 +451,20 @@ async fn submit(
             req.project = project.name();
         }
     }
+    // Only recommend a project flag once the project exists. No run has
+    // been submitted yet, so a failed project setup needs no retry key.
+    let key = match &args.idempotency_key {
+        Some(key) => key.clone(),
+        None => {
+            let key = format!("sweep-{}", crate::oauth::random_base64url(16));
+            ctx.out.note(format!(
+                "To retry this sweep, use --idempotency-key {key} {}",
+                report.retry_project_flag()
+            ));
+            report.retry_key = Some(key.clone());
+            key
+        }
+    };
     let retry = match &report.retry_key {
         Some(key) => format!("--idempotency-key {key}"),
         None => "the same --idempotency-key".into(),
