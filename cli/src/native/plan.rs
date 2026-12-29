@@ -140,14 +140,22 @@ impl Settings {
     ) -> CliResult<Option<&str>> {
         let key = match self.managed_runtime.as_deref() {
             Some(key) => key,
-            // Older managers only supported portable CUDA. A missing key
-            // alone could also mean a CPU or custom worker.
+            // Legacy managers cannot accept load_sm103. Placement can be
+            // CPU even for a CUDA executable, so let the manager check an
+            // installed candidate against a pinned worker before switching.
             None if self.execution == Execution::LlamaCpp && visible == Some("cuda-sm103-x64") => {
-                let rows = control(Control::List).await?;
-                if !has_cuda_worker(&rows, id) {
+                let portable = "cuda-x64";
+                if self.in_use && assets::runtime_installed(portable) {
+                    return Ok(Some(portable));
+                }
+                // Restore an evicted build online only for a known CUDA worker.
+                if !has_cuda_worker(&control(Control::List).await?, id) {
                     return Ok(None);
                 }
-                "cuda-x64"
+                if !offline {
+                    return Ok(Some(portable));
+                }
+                portable
             }
             None => return Ok(None),
         };
@@ -618,6 +626,7 @@ async fn growing_agent_context_respects_cached_and_explicit_precision() {
             .await
             .unwrap()
     }
+    #[cfg(unix)]
     assert_eq!(selected(&active, false).await, None);
     assert!(active.compatible(None, Usage::Text, &DownloadArgs::default()));
     assert!(!active.compatible(None, Usage::Agent, &DownloadArgs::default()));
@@ -644,8 +653,32 @@ async fn growing_agent_context_respects_cached_and_explicit_precision() {
     std::fs::write(&runtime, []).unwrap();
     assert_eq!(selected(&worker, true).await, Some("cuda-x64"));
     assert_eq!(selected(&worker, false).await, Some("cuda-x64"));
+    // A pinned legacy worker may have fallen back to CPU. The cached
+    // portable binary remains an attach candidate without a CUDA placement.
+    let mut legacy = snapshot.loaded[id].clone();
+    legacy.in_use = true;
+    assert_eq!(selected(&legacy, true).await, Some("cuda-x64"));
+    assert_eq!(selected(&legacy, false).await, Some("cuda-x64"));
+
     std::fs::remove_file(&runtime).unwrap();
     assert_eq!(selected(&worker, false).await, None);
+    #[cfg(unix)]
+    {
+        // Only a legacy manager needs the portable build restored online.
+        let path = socket().unwrap();
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let app = axum::Router::new().route(
+            "/control",
+            axum::routing::post(|| async {
+                axum::Json(json!([{"model":"test","device":"CUDA0"}]))
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        legacy.in_use = false;
+        assert_eq!(selected(&legacy, false).await, Some("cuda-x64"));
+        server.abort();
+        std::fs::remove_file(path).unwrap();
+    }
     // The installer can publish the executable and remove both archives
     // while an offline load is choosing its build.
     async fn assert_waits_for_gpu(

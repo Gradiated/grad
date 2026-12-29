@@ -263,6 +263,13 @@ fn cuda_libraries(key: &str) -> Option<&'static Asset> {
         .map(|arch| &RELEASES.engines[&format!("cudart-{arch}")])
 }
 
+pub(super) fn runtime_installed(key: &str) -> bool {
+    RELEASES
+        .engines
+        .get(key)
+        .is_some_and(|asset| engine_path(asset).is_ok_and(|path| path.is_file()))
+}
+
 pub(super) async fn keep_runtime(
     execution: Execution,
     offline: bool,
@@ -274,8 +281,7 @@ pub(super) async fn keep_runtime(
     let Some(active) = RELEASES.engines.get(key) else {
         return Ok(false);
     };
-    let installed = |asset: &Asset| engine_path(asset).is_ok_and(|path| path.is_file());
-    if installed(active) {
+    if runtime_installed(key) {
         return Ok(true);
     }
     if !offline {
@@ -300,7 +306,7 @@ pub(super) async fn keep_runtime(
         }
         result => result?,
     };
-    if installed(active) {
+    if runtime_installed(key) {
         return Ok(true);
     }
     if !active.archived().await {
