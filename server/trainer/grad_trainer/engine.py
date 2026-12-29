@@ -425,7 +425,9 @@ class LoraEngine:
         keep = [i for i, m in enumerate(mask) if np.any(m[1:])]
         lengths = [len(d.tokens) for d in datums]
         examples = {i: (datums[i].tokens, mask[i] != 0) for i in keep}
-        has_media = any(datums[i].media for i in keep)
+        # Use the original batch to choose precision even when training
+        # filters out an unsupervised media row that scoring keeps.
+        has_media = any(d.media for d in datums)
         if paired:
             pairs = [(2 * k, 2 * k + 1) for k in range(len(datums) // 2) if 2 * k in examples and 2 * k + 1 in examples]
             groups: list[list[list[int]]] = []
@@ -470,6 +472,9 @@ class LoraEngine:
         ]
         return examples, True, group_mm_rows(rows, lengths, media_counts, self.micro_batch_tokens)
 
+    def _autocast(self, has_media: bool) -> Any:
+        return tc.autocast(self.device) if self._qwen_bf16 and not has_media else contextlib.nullcontext()
+
     def _adapter_casts(self, has_media: bool) -> Any:
         if not self._qwen_bf16 or has_media:
             return contextlib.nullcontext()
@@ -508,7 +513,7 @@ class LoraEngine:
                 )
                 batch = replace(batch, mm_inputs=mm_inputs)
             with torch.set_grad_enabled(grad):
-                with tc.autocast(self.device) if self._qwen_bf16 and not has_media else contextlib.nullcontext():
+                with self._autocast(has_media):
                     out = tc.packed_token_logprobs(self.lm, batch, temperature, compute_entropy=compute_entropy)
                 yield out
 

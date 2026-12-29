@@ -37,6 +37,12 @@ pub fn supported() -> bool {
             || platform(std::env::consts::OS, std::env::consts::ARCH).is_some())
 }
 #[cfg(unix)]
+fn matches_cached_binary(binary: &Path, cached: &Path) -> bool {
+    // The manager resolves symlinks before storing a worker's binary.
+    binary == cached || cached.canonicalize().is_ok_and(|path| binary == path)
+}
+
+#[cfg(unix)]
 pub(super) fn managed_runtime(spec: &Spec) -> Option<String> {
     // Distinguish a custom server from an older manager that omitted the
     // runtime for every LlamaCpp worker. Never expose a user-supplied path.
@@ -44,7 +50,8 @@ pub(super) fn managed_runtime(spec: &Spec) -> Option<String> {
         Execution::LlamaCpp => {
             let key = engine_key(&spec.binary).filter(|key| {
                 spec.managed
-                    || engine_path(&RELEASES.engines[*key]).is_ok_and(|path| spec.binary == path)
+                    || engine_path(&RELEASES.engines[*key])
+                        .is_ok_and(|path| matches_cached_binary(&spec.binary, &path))
             });
             Some(key.unwrap_or("custom").to_owned())
         }
@@ -118,6 +125,16 @@ fn warm_compact_profile_keeps_its_managed_runtime() {
     if platform(std::env::consts::OS, std::env::consts::ARCH).is_none() {
         return;
     }
+    let temp = tempfile::tempdir().unwrap();
+    let cached = temp.path().join("llama-server");
+    fs::write(&cached, []).unwrap();
+    let alias = temp.path().join("linked-data");
+    std::os::unix::fs::symlink(temp.path(), &alias).unwrap();
+    assert!(matches_cached_binary(
+        &cached.canonicalize().unwrap(),
+        &alias.join("llama-server")
+    ));
+
     let b300 = Some("cuda-sm103-x64");
     for offline in [true, false] {
         let asset = select_engine(Execution::LlamaCpp, offline, Some("cuda-x64"), b300).unwrap();

@@ -452,16 +452,18 @@ class HFSampler:
                                 use_cache=True,
                                 return_dict_in_generate=True,
                             )
-                            result, width = tc.generate(
-                                e.model,
-                                rows,
-                                pad_id=e.pad_id,
-                                device=e.device,
-                                config=config,
-                                extra_inputs=extra_inputs,
-                                stopping_criteria=StoppingCriteriaList([stops]),
-                                logits_processor=LogitsProcessorList([scorer]),
-                            )
+                            # Rollouts and policy updates use the same adapter precision.
+                            with e._adapter_casts(has_media), e._autocast(has_media):
+                                result, width = tc.generate(
+                                    e.model,
+                                    rows,
+                                    pad_id=e.pad_id,
+                                    device=e.device,
+                                    config=config,
+                                    extra_inputs=extra_inputs,
+                                    stopping_criteria=StoppingCriteriaList([stops]),
+                                    logits_processor=LogitsProcessorList([scorer]),
+                                )
                             stops.flush(force=True)
                             new = result.sequences[:, width:]
                             logprobs = scorer.finish(new)

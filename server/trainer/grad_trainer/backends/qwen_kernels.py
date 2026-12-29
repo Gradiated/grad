@@ -58,7 +58,7 @@ def _install_norms(model: torch.nn.Module) -> None:
 
     def enabled(layer: Any, x: torch.Tensor) -> bool:
         # Scoring, checkpointed forwards and backward replay must agree.
-        # The engine only enables autocast for text batches, never generation.
+        # Text rollouts use the same autocast scope as the policy loss.
         return (
             torch.is_autocast_enabled("cuda")
             and nvidia(x.device)

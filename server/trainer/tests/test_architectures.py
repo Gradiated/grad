@@ -86,14 +86,16 @@ class PackingTests(TorchCase):
 
         from grad_trainer.backends import torch_common as tc
         from grad_trainer.engine import AdamW, LoraEngine, OpAborted
-        from grad_trainer.losses import CrossEntropy, Datum
+        from grad_trainer.losses import CrossEntropy, Datum, PPO
+        from grad_trainer.multimodal import MediaItem
 
         device = tc.pick_device()
         model_id, template = ARCHS["qwen3_5"]
         build("qwen3_5")
-        engine = LoraEngine.load(
-            model_id, {"kind": "lora", "rank": 4, "alpha": 8}, device=device, seed=3, template_revision=template,
-        )
+        with mock.patch.dict(os.environ, GRAD_SAMPLER="hf"):
+            engine = LoraEngine.load(
+                model_id, {"kind": "lora", "rank": 4, "alpha": 8}, device=device, seed=3, template_revision=template,
+            )
         self.addCleanup(engine.close)
         adapter = next(layer for layer in engine.model.modules() if isinstance(layer, Linear))
         rows = [Datum(tokens=np.arange(1, 33), weights=np.repeat([0., 1.], 16).astype(np.float32))]
@@ -117,6 +119,35 @@ class PackingTests(TorchCase):
             training = engine.forward_backward(rows, CrossEntropy(), backward=backward)
             self.assertAlmostEqual(metrics["loss"], training["loss"], places=5)
         self.assertTrue(adapter.cast_input_dtype_enabled)
+
+        # A filtered media row must still select the same precision as scoring.
+        dropped = Datum(
+            tokens=rows[0].tokens, weights=np.zeros(32, np.float32), media=(MediaItem("image", "image/png", b""),)
+        )
+        with mock.patch.object(tc, "autocast") as amp:
+            engine.forward_backward([*rows, dropped], CrossEntropy(), backward=False)
+            amp.assert_not_called()
+
+        prompt = rows[0].tokens[:12].tolist()
+        generate = tc.generate
+
+        def check_precision(*args, **kwargs):
+            self.assertFalse(adapter.cast_input_dtype_enabled)
+            self.assertTrue(torch.is_autocast_enabled(device.type))
+            return generate(*args, **kwargs)
+
+        with mock.patch.object(tc, "generate", side_effect=check_precision) as generate_call:
+            sample = engine.sample([prompt], num_samples=1, max_tokens=1, temperature=1., top_p=1., seed=7)[0][0]
+            generate_call.assert_called_once()
+        self.assertTrue(adapter.cast_input_dtype_enabled)
+        tokens = np.array(prompt + sample["tokens"])
+        weights = np.zeros(len(tokens), np.float32)
+        weights[-1] = 1.
+        rollout = Datum(
+            tokens=tokens, weights=weights, advantages=weights, sampling_logprobs=weights * sample["logprobs"][0]
+        )
+        policy = engine.forward_backward([rollout], PPO())
+        self.assertAlmostEqual(policy["ratio_mean"], 1., delta=0.02)
 
     def test_local_training_skips_hub_kernels_and_decoder_cache(self) -> None:
         import torch
