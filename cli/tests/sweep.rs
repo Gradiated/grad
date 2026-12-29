@@ -918,6 +918,28 @@ fn wait_labels_numeric_spellings_with_the_resolved_optimizer_value() {
 }
 
 #[test]
+fn wait_groups_partial_optimizer_betas_by_the_known_slot() {
+    let server = completed_server(|req| {
+        let mut config = resolved_config(req);
+        let second = if req["recipe"]["seed"] == 3 {
+            0.99
+        } else {
+            0.95
+        };
+        config["optimizer"]["betas"] = json!([null, second]);
+        config
+    });
+    let result = data(train(
+        &server,
+        "sweep: {seed: [1,2,3]}",
+        &["--wait", "--json"],
+    ));
+    let metrics = &result["metrics"];
+    assert_eq!(metrics[0]["run_ids"], json!(["run_1", "run_2"]));
+    assert_eq!(metrics[1]["run_ids"], json!(["run_3"]));
+}
+
+#[test]
 fn wait_keeps_nulls_in_free_form_recipe_lists() {
     let server = completed_server(|req| {
         let mut config = resolved_config(req);

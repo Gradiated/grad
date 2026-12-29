@@ -420,7 +420,9 @@ fn placeholder_only_create_waits_for_real_settings_before_pooling() {
         json!(["run_1", "run_2"])
     );
     assert_eq!(result["data"]["runs"][2]["metric_value"], 3.0);
-    assert!(result["warnings"].to_string().contains("study-003"));
+    assert!(result["warnings"]
+        .to_string()
+        .contains("study-003: no saved configuration"));
 }
 
 #[test]
@@ -624,7 +626,194 @@ fn sibling_decode_warnings_do_not_include_values_from_the_response() {
     let result = train(&server, "sweep: {seed: [1,2]}", &["--wait"], 4);
     let warnings = result["error"]["details"]["warnings"].to_string();
     assert!(warnings.contains("run_2") && warnings.contains("decode_error"));
+    assert!(warnings.contains("GET /v1/runs/run_2"));
     assert!(!result.to_string().contains("private-example-value"));
+}
+
+#[test]
+fn malformed_plan_names_the_endpoint_without_exposing_the_body() {
+    let server = MockServer::start(|r| match r.path() {
+        PLAN => Reply::json(
+            200,
+            json!({"resolved_config":{"lr":"private-example-value"}}),
+        ),
+        _ => reply(r),
+    });
+    let result = train(&server, SEEDS, &["--plan"], 1);
+    assert_eq!(server.count("POST", CREATE), 0);
+    assert_eq!(result["error"]["code"], "decode_error");
+    assert!(result["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("POST /v1/runs/plan"));
+    assert!(!result.to_string().contains("private-example-value"));
+}
+
+#[test]
+fn malformed_create_stops_submission_without_wait_and_keeps_the_retry_key() {
+    let server = MockServer::start(|r| match r.path() {
+        CREATE if r.json()["recipe"]["seed"] == 2 => Reply::json(
+            202,
+            json!({"status":"queued","cost_usd":null,"error":"private-example-value"}),
+        ),
+        _ => reply(r),
+    });
+    let result = train(&server, SEEDS, &[], 1);
+    assert_eq!(server.count("POST", CREATE), 2);
+    assert_eq!(result["error"]["code"], "decode_error");
+    assert!(result["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("POST /v1/runs"));
+    let details = &result["error"]["details"];
+    assert!(details["retry_key"].as_str().unwrap().starts_with("sweep-"));
+    assert_eq!(details["runs"][0]["run_id"], "run_1");
+    assert!(details["runs"][1]["run_id"].is_null());
+    assert!(!result.to_string().contains("private-example-value"));
+}
+
+#[test]
+fn terminal_replay_distinguishes_unreported_costs_from_zero() {
+    let server = MockServer::start(|r| {
+        if r.path() != CREATE {
+            return reply(r);
+        }
+        let seed = r.json()["recipe"]["seed"].as_i64().unwrap();
+        let mut run = json!({"id":format!("run_{seed}"),"status":"completed"});
+        match seed {
+            1 => run["cost_usd"] = Value::Null,
+            2 => run["cost_usd"] = json!(0.0),
+            _ => {}
+        }
+        Reply::json(200, run)
+    });
+    let result = train(&server, SEEDS, &["--wait"], 0);
+    let runs = &result["data"]["runs"];
+    assert_eq!(runs[0].get("cost_usd"), Some(&Value::Null));
+    assert_eq!(runs[1]["cost_usd"], 0.0);
+    assert_eq!(runs[2].get("cost_usd"), Some(&Value::Null));
+}
+
+#[test]
+fn latest_numeric_cost_wins_and_null_preserves_the_previous_observation() {
+    let server = MockServer::start(|r| {
+        if r.path() == CREATE {
+            let seed = &r.json()["recipe"]["seed"];
+            return Reply::json(
+                202,
+                json!({"id":format!("run_{seed}"),"status":"running","cost_usd":0.12}),
+            );
+        }
+        let Some(id) = r.path().strip_prefix("/v1/runs/run_") else {
+            return reply(r);
+        };
+        let cost = match id {
+            "1" => Value::Null,
+            "2" => json!(0.01),
+            _ => json!(0.0),
+        };
+        Reply::json(
+            200,
+            json!({"id":format!("run_{id}"),"status":"completed","cost_usd":cost}),
+        )
+    });
+    let result = train(&server, SEEDS, &["--wait"], 0);
+    let runs = &result["data"]["runs"];
+    assert_eq!(runs[0]["cost_usd"], 0.12);
+    assert_eq!(runs[1]["cost_usd"], 0.01);
+    assert_eq!(runs[2]["cost_usd"], 0.0);
+}
+
+#[test]
+fn interim_nulls_preserve_nested_recipe_settings_and_terminal_nulls_clear_them() {
+    let first = AtomicBool::new(true);
+    let server = MockServer::start(move |r| {
+        if r.path() == CREATE {
+            let seed = &r.json()["recipe"]["seed"];
+            return Reply::json(
+                202,
+                json!({
+                    "id":format!("run_{seed}"), "status":"queued",
+                    "resolved_config":{"seed":seed,"lr":0.001,"split":{"seed":7},
+                        "recipe_params":{"loss":{"beta":0.1}}}
+                }),
+            );
+        }
+        let Some(id) = r.path().strip_prefix("/v1/runs/run_") else {
+            return reply(r);
+        };
+        let interim = id == "1" && first.swap(false, Ordering::SeqCst);
+        let mut run = json!({
+            "id":format!("run_{id}"),"status":if interim {"running"} else {"completed"},
+            "eval_report":{"metric_name":"eval_loss","eval_loss":1.0}
+        });
+        if interim || id == "3" {
+            run["resolved_config"] = json!({"recipe_params":{"loss":{"beta":null}}});
+        }
+        Reply::json(200, run)
+    });
+    let result = train(&server, SEEDS, &["--wait"], 0);
+    let groups = &result["data"]["metrics"];
+    assert_eq!(groups[0]["run_ids"], json!(["run_1", "run_2"]));
+    assert_eq!(groups[1]["run_ids"], json!(["run_3"]));
+}
+
+#[test]
+fn checkpoint_evals_follow_names_across_reorders_and_null_slots() {
+    let server = MockServer::start(|r| {
+        if r.path() == CREATE {
+            let seed = r.json()["recipe"]["seed"].as_i64().unwrap();
+            let a = json!({"name":"a","dataset":"d","limit":10});
+            let b = json!({"name":"b","dataset":"d"});
+            let evals = if seed == 2 {
+                json!([b, a])
+            } else {
+                json!([a, b])
+            };
+            return Reply::json(
+                202,
+                json!({
+                    "id":format!("run_{seed}"), "status":"queued",
+                    "resolved_config":{"seed":seed,"lr":0.001,"split":{"seed":7},"checkpoint_evals":evals}
+                }),
+            );
+        }
+        let Some(id) = r.path().strip_prefix("/v1/runs/run_") else {
+            return reply(r);
+        };
+        let mut run = json!({"id":format!("run_{id}"),"status":"completed",
+            "eval_report":{"metric_name":"eval_loss","eval_loss":1.0}});
+        let a = json!({"name":"a","dataset":"d"});
+        let b = json!({"name":"b","dataset":"d"});
+        run["resolved_config"] = match id {
+            "1" => json!({"checkpoint_evals":[b,a]}),
+            "3" => json!({"checkpoint_evals":[{"name":"a","limit":null}, null]}),
+            "4" => json!({"checkpoint_evals":[{"name":"a","limit":null}, b]}),
+            "5" => json!({"checkpoint_evals":[{"name":"new","dataset":"d"}, b]}),
+            "6" => json!({"checkpoint_evals":[{"name":"new","dataset":"d","limit":10}, b]}),
+            // The old first item moved. Its old slot must not use it again.
+            "8" => json!({"checkpoint_evals":[null, a]}),
+            // A new list with an unknown entry cannot be reconstructed.
+            "9" => json!({"checkpoint_evals":[a, null, b]}),
+            _ => json!({}),
+        };
+        Reply::json(200, run)
+    });
+    let result = train(
+        &server,
+        "sweep: {seed: [1,2,3,4,5,6,7,8,9]}",
+        &["--wait"],
+        0,
+    );
+    let groups = &result["data"]["metrics"];
+    assert_eq!(groups[0]["run_ids"], json!(["run_1", "run_2", "run_8"]));
+    assert_eq!(groups[1]["run_ids"], json!(["run_3", "run_4"]));
+    assert_eq!(groups[2]["run_ids"], json!(["run_5"]));
+    assert_eq!(groups[3]["run_ids"], json!(["run_6"]));
+    assert_eq!(groups[4]["run_ids"], json!(["run_7"]));
+    assert_eq!(groups.as_array().unwrap().len(), 5);
+    assert_eq!(result["data"]["runs"][8]["metric_value"], 1.0);
+    assert!(result["warnings"].to_string().contains("study-009"));
 }
 
 #[test]

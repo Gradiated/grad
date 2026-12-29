@@ -1,6 +1,7 @@
 //! A sweep is a client-side batch of ordinary workspace runs. Finish all
 //! planning before the first create, and keep the exact requests for submission.
 mod report;
+mod settings;
 
 use super::{dataset_file, push_first_hint, trainfile, RunFile, TrainArgs};
 use crate::cli::{RunSpecArgs, TrainingCompute};
@@ -198,7 +199,11 @@ async fn snapshot(client: &Client, req: &PlanRunRequest) -> CliResult<DatasetSna
     if let Some(pin) = &req.dataset_snapshot {
         return Ok(pin.clone());
     }
-    let dataset = client.datasets().get(&req.dataset).await?;
+    let dataset = client
+        .datasets()
+        .get(&req.dataset)
+        .await
+        .map_err(|e| run_response_error(e, &req.name))?;
     if dataset.ready_version < 1 {
         return Err(CliError::usage(
             "This dataset has no readable version yet. Retry when the import completes.",
@@ -280,9 +285,14 @@ pub(super) async fn run(ctx: &Ctx, args: &TrainArgs, file: RunFile, grid: Value)
     let project = projects::submission(ctx, &client, args.spec.project.clone(), path).await?;
     let pin = snapshot(&client, first).await?;
     let model = match &first.recipe.model {
-        Some(reference) if reference.ends_with("@latest") => {
-            Some(client.artifacts().get(reference).await?.id)
-        }
+        Some(reference) if reference.ends_with("@latest") => Some(
+            client
+                .artifacts()
+                .get(reference)
+                .await
+                .map_err(|e| run_response_error(e, &first.name))?
+                .id,
+        ),
         other => other.clone(),
     };
     let mut warnings = BTreeMap::<String, Vec<String>>::new();
@@ -297,7 +307,7 @@ pub(super) async fn run(ctx: &Ctx, args: &TrainArgs, file: RunFile, grid: Value)
             .plan_with_raw_estimate(req)
             .await
             .map_err(|e| {
-                CliError::from(e).hint(format!(
+                run_response_error(e, &req.name).hint(format!(
                     "Could not plan {}. No runs were submitted.",
                     req.name
                 ))
@@ -325,7 +335,7 @@ pub(super) async fn run(ctx: &Ctx, args: &TrainArgs, file: RunFile, grid: Value)
             .iter()
             .any(|w| w.starts_with("Estimated training cost ("));
         if let Some(cap) = limit.filter(|&cap| !already_warned && cost.exceeds_share(cap)) {
-            let warning = if cost.usd <= cap {
+            let warning = if (cost.usd * 1e9).round() <= (cap * 1e9).round() {
                 "The token cost exceeds this run's budget share even though the displayed estimate fits. Training may stop early."
             } else {
                 "The estimate exceeds this run's share of the budget. Training may stop early."
@@ -404,23 +414,24 @@ async fn submit(
         let options = CreateOptions {
             idempotency_key: Some(format!("sweep-{prefix}-{i}")),
         };
-        let (run, raw) = client
+        let response = client
             .runs()
             .create_with_raw_config(req, &options)
             .await
             .map_err(|e| {
                 report.error(
                     &ctx.out,
-                    CliError::from(e).hint(format!("Submission stopped at {}. {hint}", req.name)),
+                    run_response_error(e, &req.name)
+                        .hint(format!("Submission stopped at {}. {hint}", req.name)),
                 )
             })?;
         ctx.out.line(format!(
             "{}  {}  {}",
             req.name,
-            sanitize_inline_text(&run.id),
-            sanitize_inline_text(run.status.as_str())
+            sanitize_inline_text(&response.run.id),
+            sanitize_inline_text(response.run.status.as_str())
         ));
-        if let Err(err) = report.runs[i].record(run, raw, req, &axes) {
+        if let Err(err) = report.runs[i].record(response, req, &axes) {
             return Err(report.error(&ctx.out, with_recovery(err)));
         }
     }
@@ -476,6 +487,23 @@ async fn submit(
     ctx.out.done(&report)
 }
 
+// Both the decoder's explanation and its body excerpt can contain server
+// values. Report the operation without the body, credentials or query string.
+fn run_response_error(error: grad_sdk::Error, name: &str) -> CliError {
+    match error {
+        grad_sdk::Error::Decode { method, url, .. } => {
+            let endpoint = url::Url::parse(&url)
+                .map(|url| format!("{method} {}", url.path()))
+                .unwrap_or(method);
+            CliError::general(
+                "decode_error",
+                format!("Could not decode the {endpoint} response for {name}."),
+            )
+        }
+        other => other.into(),
+    }
+}
+
 async fn poll_runs(
     client: &Client,
     report: &mut Report,
@@ -503,23 +531,17 @@ async fn poll_runs(
         let mut waiting = false;
         while let Some((i, result)) = responses.next().await {
             let result = match result {
-                Ok((run, raw)) => {
+                Ok(response) => {
                     errors[i] = 0;
-                    waiting |= !run.status.is_terminal();
-                    report.runs[i].record(run, raw, &trials[i].1, axes)
+                    waiting |= !response.run.status.is_terminal();
+                    report.runs[i].record(response, &trials[i].1, axes)
                 }
                 Err(e) if e.is_transient() && errors[i] < opts.max_transient_errors => {
                     errors[i] += 1;
                     waiting = true;
                     Ok(())
                 }
-                // Both the decoder's explanation and its body excerpt can
-                // contain server values. Keep them out of sweep diagnostics.
-                Err(grad_sdk::Error::Decode { .. }) => Err(CliError::general(
-                    "decode_error",
-                    format!("Invalid response body for {}.", trials[i].1.name),
-                )),
-                Err(e) => Err(e.into()),
+                Err(e) => Err(run_response_error(e, &trials[i].1.name)),
             };
             // After a permanent failure drain only the in-flight requests.
             if let Err(err) = result {

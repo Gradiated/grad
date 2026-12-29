@@ -1,10 +1,12 @@
 use super::super::compact_json;
+use super::settings;
 use crate::output::{num, opt, usd, CliError, CliResult, Out};
 use crate::tui::inline::sanitize_inline_text;
 use grad_sdk::{
     DatasetSnapshot, PlanRunRequest, PlanRunResponse, ResolvedRunConfig, Run, RunStatus,
+    RunWithRawConfig,
 };
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -141,67 +143,6 @@ fn summary_parameters(
     SummaryParameters { reported, fallback }
 }
 
-// Recipe parameters are arbitrary JSON. Inherit omitted object keys, but
-// preserve explicit nulls, empty objects and lists exactly as supplied.
-fn merge_recipe_params(latest: &mut Value, previous: &Value) {
-    if let (Value::Object(fields), Value::Object(old)) = (latest, previous) {
-        for (key, value) in old {
-            if let Some(new) = fields.get_mut(key) {
-                merge_recipe_params(new, value);
-            } else {
-                fields.insert(key.clone(), value.clone());
-            }
-        }
-    }
-}
-
-// Return false for a placeholder so the parent keeps the previous value
-// (including its absence). Never manufacture an artifact from an empty object.
-fn merge_settings(latest: &mut Value, previous: &Value, final_config: Option<&Value>) -> bool {
-    if let Value::Array(items) = latest {
-        // Keep array positions intact. A missing beta cannot shift its sibling.
-        let prior = previous.as_array().filter(|old| old.len() == items.len());
-        let typed = final_config
-            .and_then(Value::as_array)
-            .filter(|v| v.len() == items.len());
-        for (i, item) in items.iter_mut().enumerate() {
-            let old = prior.map_or(&Value::Null, |values| &values[i]);
-            if !merge_settings(item, old, typed.map(|v| &v[i])) {
-                if old.is_null() {
-                    return false;
-                }
-                item.clone_from(old);
-            }
-        }
-        return true;
-    }
-    let Some(fields) = latest.as_object_mut() else {
-        return !latest.is_null();
-    };
-    fields.retain(|key, field| {
-        let resolved = final_config.map(|config| &config[key]);
-        if field.is_null() {
-            return resolved.is_some_and(Value::is_null);
-        }
-        if key == "recipe_params" {
-            merge_recipe_params(field, &previous[key]);
-            return true;
-        }
-        // Optimizer and adapter options can be omitted but their members
-        // are non-nullable on the wire. In particular zero disables clipping.
-        let clearable = resolved.filter(|_| !matches!(key.as_str(), "optimizer" | "adapter"));
-        merge_settings(field, &previous[key], clearable)
-    });
-    if let Some(old) = previous.as_object() {
-        for (key, value) in old {
-            if !fields.contains_key(key) {
-                fields.insert(key.clone(), value.clone());
-            }
-        }
-    }
-    !fields.is_empty()
-}
-
 impl Trial {
     fn can_group_without_rate(&self) -> bool {
         let has_text = |key: &str| {
@@ -230,11 +171,15 @@ impl Trial {
 
     pub fn record(
         &mut self,
-        mut run: Run,
-        mut raw: Value,
+        response: RunWithRawConfig,
         req: &PlanRunRequest,
         axes: &BTreeSet<String>,
     ) -> CliResult {
+        let RunWithRawConfig {
+            mut run,
+            raw_config: mut raw,
+            reported_cost_usd,
+        } = response;
         if self.run_id.as_ref().is_some_and(|id| id != &run.id) {
             return Err(CliError::general(
                 "run_mismatch",
@@ -247,7 +192,7 @@ impl Trial {
         let resolved = std::mem::take(&mut run.resolved_config);
         let terminal = run.status.is_terminal();
         // Retain the run ID even if the server returned contradictory seeds.
-        self.record_status(run);
+        self.record_status(run, reported_cost_usd);
         if raw == self.saved {
             return Ok(());
         }
@@ -260,11 +205,11 @@ impl Trial {
             fields.remove("seed");
         }
         let final_config = terminal.then(|| json!(resolved));
-        if !merge_settings(&mut raw, &self.saved, final_config.as_ref()) || raw == self.saved {
+        if !settings::merge(&mut raw, &self.saved, final_config.as_ref()) || raw == self.saved {
             return Ok(());
         }
         self.summary = None;
-        let mut saved = ResolvedRunConfig::deserialize(&raw).map_err(|_| {
+        let (mut saved, complete_lists) = settings::decode(&raw).map_err(|_| {
             CliError::general(
                 "invalid_config",
                 format!("Could not read the saved configuration for {}.", self.name),
@@ -303,18 +248,18 @@ impl Trial {
             self.used_planned_seed |= saved.seed.is_some();
         }
         self.set_config(saved);
-        self.summary = Some(summary_parameters(&self.config, &self.saved, req, axes));
+        if complete_lists {
+            self.summary = Some(summary_parameters(&self.config, &self.saved, req, axes));
+        }
         Ok(())
     }
 
-    fn record_status(&mut self, run: Run) {
+    fn record_status(&mut self, run: Run, reported_cost_usd: Option<f64>) {
         self.run_id = Some(run.id);
         self.status = Some(run.status);
         self.error = run.error;
         self.artifact_id = run.artifact_id;
-        // A missing progress field decodes as zero. Cost is cumulative over
-        // attempts, so a partial response must not erase a reported charge.
-        self.cost_usd = Some(run.cost_usd.max(self.cost_usd.unwrap_or_default()));
+        self.cost_usd = reported_cost_usd.or(self.cost_usd);
         if let Some(report) = &run.eval_report {
             self.metric_name = Some(report.metric_name.clone());
             self.metric_value = match report.metric_name.as_str() {
@@ -398,6 +343,11 @@ impl Report {
                     "{}: no saved configuration was returned. Showing planned seeds. Group statistics require saved settings.", row.name
                 ));
                 continue;
+            }
+            if settings::incomplete_lists(&row.saved) {
+                out.warn(format!(
+                    "{}: the server returned an incomplete evaluation or logger list. This run is excluded from group statistics.", row.name
+                ));
             }
             if row.used_planned_seed {
                 out.warn(format!(

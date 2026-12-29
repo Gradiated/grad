@@ -1573,7 +1573,7 @@ async fn create_with_raw_config_preserves_field_presence_in_one_request() {
             }),
         )
     });
-    let (run, config) = client(&srv.url)
+    let response = client(&srv.url)
         .runs()
         .create_with_raw_config(
             &PlanRunRequest::new("d", "sft", RecipeSpec::new(RecipeKind::Sft)),
@@ -1584,9 +1584,13 @@ async fn create_with_raw_config_preserves_field_presence_in_one_request() {
         .await
         .unwrap();
     assert_eq!(srv.count("POST", "/v1/runs"), 1);
-    assert_eq!(run.id, "run_1");
-    assert_eq!(run.resolved_config.seed, Some(0));
-    assert_eq!(config, json!({"seed":0, "warmup":0, "future_field":true}));
+    assert_eq!(response.run.id, "run_1");
+    assert_eq!(response.run.resolved_config.seed, Some(0));
+    assert_eq!(
+        response.raw_config,
+        json!({"seed":0, "warmup":0, "future_field":true})
+    );
+    assert_eq!(response.reported_cost_usd, None);
 }
 
 #[tokio::test]
@@ -1595,14 +1599,15 @@ async fn get_with_raw_config_preserves_omissions_and_validates_the_run_id() {
         Reply::json(
             200,
             json!({
-                "id":"run_1","status":"completed","resolved_config":{"warmup":0.0}
+                "id":"run_1","status":"completed","cost_usd":0.0,"resolved_config":{"warmup":0.0}
             }),
         )
     });
     let c = client(&srv.url);
-    let (run, raw) = c.runs().get_with_raw_config("run_1").await.unwrap();
-    assert_eq!(run.status, RunStatus::Completed);
-    assert_eq!(raw, json!({"warmup":0.0}));
+    let response = c.runs().get_with_raw_config("run_1").await.unwrap();
+    assert_eq!(response.run.status, RunStatus::Completed);
+    assert_eq!(response.raw_config, json!({"warmup":0.0}));
+    assert_eq!(response.reported_cost_usd, Some(0.0));
     assert_eq!(srv.count("GET", "/v1/runs/run_1"), 1);
     assert!(c.runs().get_with_raw_config("..").await.is_err());
     assert_eq!(srv.requests().len(), 1);
@@ -1622,8 +1627,9 @@ async fn raw_config_keeps_null_placeholders_without_masking_invalid_fields() {
         )
     });
     let c = client(&srv.url);
-    let (run, raw) = c.runs().get_with_raw_config("run_1").await.unwrap();
-    assert_eq!(run.resolved_config.split.train_records, 12);
+    let response = c.runs().get_with_raw_config("run_1").await.unwrap();
+    assert_eq!(response.run.resolved_config.split.train_records, 12);
+    let raw = response.raw_config;
     assert_eq!(raw["split"].get("seed"), Some(&Value::Null));
     assert_eq!(raw["optimizer"].get("grad_clip"), Some(&Value::Null));
     assert!(matches!(
@@ -1648,7 +1654,12 @@ async fn raw_config_tolerates_partial_progress_and_nested_array_placeholders() {
         Reply::json(200, run)
     });
     let c = client(&srv.url);
-    let (run, raw) = c.runs().get_with_raw_config("config").await.unwrap();
+    let RunWithRawConfig {
+        run,
+        raw_config: raw,
+        reported_cost_usd,
+    } = c.runs().get_with_raw_config("config").await.unwrap();
+    assert_eq!(reported_cost_usd, None);
     assert_eq!(raw["checkpoint_evals"][0].get("name"), Some(&Value::Null));
     assert_eq!(raw["checkpoint_evals"].get(1), Some(&Value::Null));
     assert_eq!(
@@ -1659,13 +1670,36 @@ async fn raw_config_tolerates_partial_progress_and_nested_array_placeholders() {
         run.resolved_config.recipe_params["opaque"],
         json!([{"custom":null}])
     );
-    let (run, raw) = c.runs().get_with_raw_config("partial").await.unwrap();
-    assert_eq!(run.status, RunStatus::Queued);
-    assert!(raw.is_null());
+    let response = c.runs().get_with_raw_config("partial").await.unwrap();
+    assert_eq!(response.run.status, RunStatus::Queued);
+    assert!(response.raw_config.is_null());
     assert!(matches!(
         c.runs().get_with_raw_config("invalid").await,
         Err(Error::Decode { .. })
     ));
+}
+
+#[tokio::test]
+async fn raw_config_requires_a_usable_id_and_status_even_with_partial_progress() {
+    for mut body in [
+        json!({"status":"queued"}),
+        json!({"id":"run_1"}),
+        json!({"id":" ", "status":"queued"}),
+        json!({"id":"..", "status":"queued"}),
+        json!({"id":"run_1", "status":""}),
+        json!({"id":null, "status":"queued"}),
+        json!({"id":"run_1", "status":null}),
+    ] {
+        for partial in [false, true] {
+            if partial {
+                body["cost_usd"] = Value::Null;
+            }
+            let response = body.clone();
+            let srv = MockServer::start(move |_| Reply::json(200, response.clone()));
+            let result = client(&srv.url).runs().get_with_raw_config("run_1").await;
+            assert!(matches!(result, Err(Error::Decode { .. })), "{body}");
+        }
+    }
 }
 
 #[tokio::test]
@@ -1674,7 +1708,7 @@ async fn raw_config_decode_errors_include_transport_context() {
         Reply::json(
             202,
             json!({
-                "id":"run_1", "resolved_config":{"split":{"seed":"oops"}}
+                "id":"run_1", "status":"queued", "resolved_config":{"split":{"seed":"oops"}}
             }),
         )
     });

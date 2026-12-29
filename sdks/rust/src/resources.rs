@@ -1692,8 +1692,15 @@ fn finish_run(run: Run) -> Result<Run> {
     }
 }
 
-// Decode both views inside the transport to retain standard error context.
-struct RunWithRawConfig(Run, Value);
+/// A run with the wire values needed to interpret partial status responses.
+#[derive(Debug, Clone)]
+pub struct RunWithRawConfig {
+    pub run: Run,
+    /// Saved configuration before applying SDK defaults or removing placeholders.
+    pub raw_config: Value,
+    /// The reported cost, including an explicit zero. Omitted or null costs are unknown.
+    pub reported_cost_usd: Option<f64>,
+}
 
 // A partial status response can use null where the generated decoder
 // expects a required field. Treat those placeholders like omissions in
@@ -1721,6 +1728,19 @@ impl<'de> serde::Deserialize<'de> for RunWithRawConfig {
         deserializer: D,
     ) -> std::result::Result<Self, D::Error> {
         let mut response = Value::deserialize(deserializer)?;
+        // The generated model defaults missing fields to an empty ID and a
+        // queued status. Neither is evidence of an accepted, pollable run.
+        let id = response["id"].as_str().unwrap_or_default();
+        if id.trim().is_empty() || check_path_param("run id", id).is_err() {
+            return Err(serde::de::Error::custom("missing or invalid run id"));
+        }
+        if response["status"]
+            .as_str()
+            .is_none_or(|s| s.trim().is_empty())
+        {
+            return Err(serde::de::Error::custom("missing or invalid run status"));
+        }
+        let reported_cost_usd = response["cost_usd"].as_f64();
         let run = Run::deserialize(&response);
         let config = response
             .as_object_mut()
@@ -1730,13 +1750,10 @@ impl<'de> serde::Deserialize<'de> for RunWithRawConfig {
             Ok(run) => run,
             Err(err) => {
                 // Progress fields such as cost_usd can also be placeholders.
-                // Never turn a malformed identity or status into an SDK default.
                 let fields = response
                     .as_object_mut()
                     .ok_or_else(|| serde::de::Error::custom(err))?;
-                fields.retain(|key, value| {
-                    !value.is_null() || matches!(key.as_str(), "id" | "status")
-                });
+                fields.retain(|_, value| !value.is_null());
                 if !config.is_null() {
                     let mut typed = config.clone();
                     omit_config_placeholders(&mut typed);
@@ -1745,7 +1762,11 @@ impl<'de> serde::Deserialize<'de> for RunWithRawConfig {
                 Run::deserialize(&response).map_err(serde::de::Error::custom)?
             }
         };
-        Ok(Self(run, config))
+        Ok(Self {
+            run,
+            raw_config: config,
+            reported_cost_usd,
+        })
     }
 }
 
@@ -1850,9 +1871,8 @@ impl Runs<'_> {
         &self,
         req: &PlanRunRequest,
         opts: &CreateOptions,
-    ) -> Result<(Run, Value)> {
-        let RunWithRawConfig(run, config) = self.create_as(req, opts).await?;
-        Ok((run, config))
+    ) -> Result<RunWithRawConfig> {
+        self.create_as(req, opts).await
     }
 
     async fn create_as<T: DeserializeOwned>(
@@ -1891,9 +1911,8 @@ impl Runs<'_> {
 
     /// Fetch a run and the saved fields returned by this response, using the
     /// same representation as [`Self::create_with_raw_config`].
-    pub async fn get_with_raw_config(&self, id: &str) -> Result<(Run, Value)> {
-        let RunWithRawConfig(run, config) = self.get_as(id).await?;
-        Ok((run, config))
+    pub async fn get_with_raw_config(&self, id: &str) -> Result<RunWithRawConfig> {
+        self.get_as(id).await
     }
 
     async fn get_as<T: DeserializeOwned>(&self, id: &str) -> Result<T> {
