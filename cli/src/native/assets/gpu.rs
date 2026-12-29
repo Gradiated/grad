@@ -270,10 +270,9 @@ pub(in crate::native) async fn place(
                 continue;
             }
         }
-        // An unreadable GPU report isn't a measured shortfall. In that case
-        // keep runtime fitting instead of forcing an unrelated CPU-only budget.
-        let needs_split = host.is_none() && (report.is_some() || retry.is_some());
-        if needs_split && available > 0 {
+        // A missing full-offload report says nothing about a different
+        // split. Measure that independently, even if host RAM is unknown.
+        if host.is_none() {
             // Reserve the same VRAM margin as fits(), plus the adapter and
             // rounding allowance. A proposal alone isn't proof of a fit.
             let margins = expected
@@ -313,28 +312,27 @@ pub(in crate::native) async fn place(
                 return Ok(rejected);
             }
         }
-        if needs_split && available > 0 {
+        if host.is_none() && (available != 0 || retry.is_some()) {
+            // The generic GGUF estimate can miss a large KV cache. Use a
+            // measured CPU placement if neither GPU projection succeeded.
             let cpu = ["--fit", "off", "--n-gpu-layers", "0"];
-            if let Some(report) = project("none", &[], &cpu).await {
-                cmd.args(["--device", "none"]).args(cpu);
-                return Ok(Some(Placement {
-                    devices: "cpu".into(),
-                    slots,
-                    host: Some(report.host),
-                    retry: false,
-                }));
-            }
-        }
-        if needs_split {
-            return Err(CliError::general(memory::INSUFFICIENT,
-                "Insufficient GPU memory and no verified CPU split. Stop another model or reduce context or quantization."));
+            let Some(report) = project("none", &[], &cpu).await else {
+                return Err(CliError::general(memory::INSUFFICIENT,
+                    "Could not verify a GPU or CPU memory budget. Check the runtime or reduce context or quantization."));
+            };
+            cmd.args(["--device", "none"]).args(cpu);
+            return Ok(Some(Placement {
+                devices: "cpu".into(),
+                slots,
+                host: Some(report.host),
+                retry: false,
+            }));
         }
         if let Some(card) = remap {
             cmd.env("CUDA_VISIBLE_DEVICES", card);
         }
         cmd.args(["--device", selected]);
-        // A missing report is not evidence that every layer fits. Only
-        // pin a measured placement. A measured shortfall returned above.
+        // With unknown host RAM and no verified split, leave fitting on.
         if host.is_some() {
             cmd.args(full_offload);
         }
@@ -342,7 +340,7 @@ pub(in crate::native) async fn place(
             devices,
             slots,
             host,
-            retry: retry.is_none() && fits_host && rejected.is_none() && available > 0,
+            retry: retry.is_none() && fits_host && rejected.is_none(),
         }));
     }
 }
@@ -619,7 +617,7 @@ fn script(bin: &Path, name: &str, body: &str) -> PathBuf {
 }
 
 #[cfg(all(unix, test))]
-fn test_spec(dir: &Path, backend: &str, devices: &str) -> Spec {
+pub(in crate::native) fn test_spec(dir: &Path, backend: &str, devices: &str) -> Spec {
     let bin = dir.join(&RELEASES.engines[backend].sha256);
     fs::create_dir(&bin).unwrap();
     Spec {
@@ -867,7 +865,7 @@ async fn mixed_placement_reserves_only_the_verified_host_share() {
         "llama-fit-params",
         r#"
         case "$CUDA_VISIBLE_DEVICES $*" in
-            "2 "*"--n-gpu-layers all --device CUDA0 "*) echo "CUDA0 4096 16384 200"; echo "Host 200 0 0" ;;
+            "2 "*"--n-gpu-layers all --device CUDA0 "*) echo "${FULL:-CUDA0 4096 16384 200}"; echo "Host 200 0 0" ;;
             "2 "*"--fit-target 1642 --device CUDA0 "*) echo "-c 32768 -ngl 20" ;;
             "2 "*"--n-gpu-layers 20 --device CUDA0 "*) echo "$MIXED" ;;
             *"--device none "*) echo "$CPU" ;;
@@ -876,12 +874,19 @@ async fn mixed_placement_reserves_only_the_verified_host_share() {
     "#,
     );
     // Neither memory pool alone can hold this 4 GiB model and 16 GiB cache.
-    for retry in [None, Some((1, "CUDA1")), Some((4, "CUDA1"))] {
+    for (retry, available, full) in [
+        (None, 12 << 30, ""),
+        (None, 0, ""),
+        (None, 12 << 30, "invalid"),
+        (Some((1, "CUDA1")), 12 << 30, ""),
+        (Some((4, "CUDA1")), 12 << 30, ""),
+    ] {
         let mut cmd = tokio::process::Command::new(&spec.binary);
-        cmd.env("CUDA_VISIBLE_DEVICES", "5,2")
+        cmd.env("FULL", full)
+            .env("CUDA_VISIBLE_DEVICES", "5,2")
             .env("MIXED", "CUDA0 2560 10240 200\nHost 1536 6144 300")
             .env("CPU", "Host 4096 16384 300");
-        let plan = place(&mut cmd, &spec, 6 << 30, 12 << 30, 0, retry)
+        let plan = place(&mut cmd, &spec, 6 << 30, available, 0, retry)
             .await
             .unwrap()
             .unwrap();
@@ -969,7 +974,7 @@ async fn cached_gpu_build_only_takes_budgeted_cpu_checkpoints() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn malformed_fit_does_not_claim_more_devices() {
+async fn missing_gpu_report_uses_measured_cpu_budget_when_ram_is_known() {
     let dir = tempfile::tempdir().unwrap();
     let spec = test_spec(
         dir.path(),
@@ -994,6 +999,13 @@ CUDA1: B (8000 MiB, 6000 MiB free)'",
         );
         let mut cmd = tokio::process::Command::new(&spec.binary);
         let plan = place(&mut cmd, &spec, 5 << 30, 8 << 30, 0, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(plan.devices, "cpu");
+        assert!(!memory::fits(plan.host.unwrap().bytes, 8 << 30));
+        let mut cmd = tokio::process::Command::new(&spec.binary);
+        let plan = place(&mut cmd, &spec, 5 << 30, 0, 0, None)
             .await
             .unwrap()
             .unwrap();

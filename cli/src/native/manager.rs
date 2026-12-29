@@ -24,23 +24,24 @@ struct Pending {
     id: String,
     settings: plan::Settings,
     serving: bool,
+    gpu: bool,
 }
 
 impl Pending {
     fn new(spec: &Spec, revision: &Revision, serving: bool) -> Arc<Self> {
+        let gpu = assets::gpu::accelerated(spec) && spec.execution == Execution::LlamaCpp;
         Arc::new(Self {
             id: spec.model.clone(),
             serving,
+            gpu,
             settings: plan::Settings {
                 execution: spec.execution,
                 context: spec.context,
                 quant: spec.quant.clone(),
-                // GPU placement is still unknown. Queued loads recheck RAM
-                // under the startup lock after this worker has a projection.
-                estimated_bytes: if assets::gpu::accelerated(spec)
-                    && spec.execution == Execution::LlamaCpp
-                {
-                    0
+                // Charge at least the buffers required even at full offload.
+                // The startup lock serializes admission once the exact fit is known.
+                estimated_bytes: if gpu {
+                    memory::minimum_host(spec.base.as_ref().unwrap_or(&spec.model))
                 } else {
                     revision.reservation(spec)
                 },
@@ -71,11 +72,15 @@ struct Manager {
     public: Option<(u16, tokio::task::JoinHandle<()>)>,
 }
 impl Manager {
-    fn available(&self, pending_bytes: u64) -> u64 {
-        let mut reserved = memory::Reservation {
-            mapped: pending_bytes,
-            outstanding: 0,
-        };
+    fn available(&self, pending: Option<&Pending>) -> u64 {
+        let mut reserved = memory::Reservation::default();
+        if let Some(load) = pending {
+            if load.gpu {
+                reserved.outstanding = load.settings.estimated_bytes;
+            } else {
+                reserved.mapped = load.settings.estimated_bytes;
+            }
+        }
         for worker in self.workers.values() {
             let other = worker.reserved();
             reserved.mapped = reserved.mapped.saturating_add(other.mapped);
@@ -325,7 +330,7 @@ impl Manager {
                     loaded.insert(p.id.clone(), p.settings.clone());
                 }
                 return Ok(json!(Snapshot {
-                    available: m.available(pending.map_or(0, |p| p.settings.estimated_bytes)),
+                    available: m.available(pending.as_deref()),
                     loaded
                 }));
             }
@@ -395,7 +400,7 @@ impl Manager {
         if !replaced.is_empty()
             && !(assets::gpu::accelerated(&spec) && spec.execution == Execution::LlamaCpp)
         {
-            let available = m.available(0);
+            let available = m.available(None);
             if available != 0 {
                 let capacity = replaced.iter().fold(available, |bytes, key| {
                     bytes.saturating_add(m.workers[key].settings().estimated_bytes)
@@ -610,6 +615,21 @@ pub(super) async fn run() -> CliResult {
 }
 use std::future::IntoFuture;
 
+#[test]
+fn pending_gpu_load_reserves_host_buffers_for_the_base_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut spec = assets::gpu::test_spec(dir.path(), "cuda-x64", "");
+    spec.path = dir.path().join("model.gguf");
+    fs::write(&spec.path, "weights").unwrap();
+    spec.base = Some(spec.model);
+    spec.model = "trained".into();
+    let pending = Pending::new(&spec, &Revision::read(&spec).unwrap(), false);
+    assert_eq!(
+        pending.settings.estimated_bytes,
+        memory::minimum_host("qwen/qwen3.8-27b")
+    );
+}
+
 #[tokio::test]
 async fn plans_only_inherit_pending_settings_for_the_lifetime_of_a_load() {
     let state = Shared::default();
@@ -623,6 +643,7 @@ async fn plans_only_inherit_pending_settings_for_the_lifetime_of_a_load() {
             in_use: true,
         },
         serving: false,
+        gpu: false,
     });
     state.lock().await.pending = Arc::downgrade(&pending);
     let plan = || Manager::apply(state.clone(), Control::Plan);

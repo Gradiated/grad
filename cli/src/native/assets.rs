@@ -44,10 +44,12 @@ fn engine(execution: Execution, offline: bool) -> CliResult<&'static Asset> {
     let cached = |asset: &Asset| -> CliResult<bool> {
         Ok(root()?.join(&asset.sha256).join("llama-server").is_file())
     };
-    if execution == Execution::LlamaCpp {
+    // CompactCpu is calibrated with the preferred runtime in CPU mode.
+    // Reuse it for catalog and already-loaded profiles without a new download.
+    if matches!(execution, Execution::LlamaCpp | Execution::CompactCpu) {
         if let Some(key) = gpu::runtime() {
             let gpu = &RELEASES.engines[key];
-            if !offline || cached(gpu)? {
+            if (execution == Execution::LlamaCpp && !offline) || cached(gpu)? {
                 return Ok(gpu);
             }
         }

@@ -9,30 +9,53 @@ async fn device_allocation_failed(mut stderr: impl tokio::io::AsyncRead + Unpin)
     use tokio::io::AsyncReadExt;
     let mut buffer = [0; 8192];
     let mut tail = 0;
-    let mut failed = false;
     while let Ok(n) = stderr.read(&mut buffer[tail..]).await {
         if n == 0 {
             break;
         }
         let len = n + tail;
-        if !failed {
-            let text = String::from_utf8_lossy(&buffer[..len]).to_ascii_lowercase();
-            failed = text.lines().any(|line| {
-                line.contains("outofdevicememory")
-                    || ((line.contains("cuda") || line.contains("vulkan"))
-                        && (line.contains("out of memory")
-                            || line.contains("failed to allocate")
-                            || line.contains("allocation failed")))
-            });
+        let text = String::from_utf8_lossy(&buffer[..len]).to_ascii_lowercase();
+        if text.lines().any(|line| {
+            if [
+                "cuda_host",
+                "cudamallochost",
+                "cudahostalloc",
+                "pinned memory",
+                "cpu buffer",
+                "outofhostmemory",
+            ]
+            .iter()
+            .any(|host| line.contains(host))
+            {
+                return false;
+            }
+            line.contains("outofdevicememory")
+                || ((line.contains("cuda") || line.contains("vulkan"))
+                    && (line.contains("out of memory")
+                        || line.contains("failed to allocate")
+                        || line.contains("allocation failed")))
+        }) {
+            return true;
         }
         tail = len.min(256);
         buffer.copy_within(len - tail..len, 0);
     }
-    failed
+    false
 }
 
 #[tokio::test]
 async fn retry_only_device_allocation_failures() {
+    use tokio::io::AsyncWriteExt;
+    let (mut writer, reader) = tokio::io::duplex(128);
+    writer
+        .write_all(b"cudaMalloc failed: out of memory\n")
+        .await
+        .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), device_allocation_failed(reader))
+            .await
+            .unwrap()
+    );
     for line in [
         "cudaMalloc failed: out of memory",
         "vk::Device::allocateMemory: ErrorOutOfDeviceMemory",
@@ -42,6 +65,9 @@ async fn retry_only_device_allocation_failures() {
     }
     for line in [
         "CUDA0: GPU\nfailed to allocate CPU buffer",
+        "failed to allocate CUDA_Host buffer",
+        "cudaMallocHost failed: out of memory",
+        "ggml_backend_cuda_host_buffer_type_alloc_buffer: failed to allocate pinned memory",
         "invalid GGUF",
         "unknown option",
     ] {
@@ -339,7 +365,7 @@ impl Worker {
         // The GGUF revision already captured the adapter after the base file.
         let adapter = revision.files.get(1).map_or(0, |file| file.bytes);
         let headroom = async || match state {
-            Some(manager) => manager.lock().await.available(0),
+            Some(manager) => manager.lock().await.available(None),
             None => memory::available_memory(Default::default()),
         };
         let available = headroom().await;
@@ -373,10 +399,19 @@ impl Worker {
         };
         cmd.stderr(if retry { Stdio::piped() } else { Stdio::null() });
         let mut child = spawn(cmd, slots)?;
-        let mut diagnostics = child
-            .stderr
-            .take()
-            .map(|pipe| tokio::spawn(device_allocation_failed(pipe)));
+        let mut diagnostics = child.stderr.take().map(|mut pipe| {
+            // Signal as soon as the error appears. A helper may inherit stderr
+            // and keep it open after the worker exits.
+            let (send, receive) = tokio::sync::oneshot::channel();
+            tokio::spawn(async move {
+                let failed = device_allocation_failed(&mut pipe).await;
+                let _ = send.send(failed);
+                if failed {
+                    let _ = tokio::io::copy(&mut pipe, &mut tokio::io::sink()).await;
+                }
+            });
+            receive
+        });
         let startup = Duration::from_secs(180);
         let mut deadline = Instant::now() + startup;
         loop {

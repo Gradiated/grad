@@ -270,7 +270,7 @@ pub async fn prepare(
         None => state.execution(id, opts, usage, false)?,
     };
     let result = async {
-        let (mut binary, mut managed) = match execution {
+        let (binary, managed) = match execution {
             Execution::Mlx => (engine::mlx_binary()?, true),
             _ => assets::binary(execution, opts.offline)?,
         };
@@ -346,8 +346,11 @@ pub async fn prepare(
             if let Some(profile) =
                 calibration::lookup(model.pinned(), quant, context).filter(|p| *p != Execution::Mlx)
             {
-                execution = profile;
-                (binary, managed) = assets::binary(execution, opts.offline)?;
+                // All non-MLX trials share the same managed binary. Apply
+                // only the execution flags that were measured with it.
+                if binary == assets::binary(Execution::LlamaCpp, false)?.0 {
+                    execution = profile;
+                }
             }
         }
         if execution != Execution::Mlx {
