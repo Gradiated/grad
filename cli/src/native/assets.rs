@@ -71,16 +71,20 @@ pub(super) fn managed_runtime(spec: &Spec) -> Option<String> {
     }
 }
 
-fn engine(execution: Execution, offline: bool, active: Option<&str>) -> CliResult<&'static Asset> {
-    select_engine(execution, offline, active, gpu::runtime())
-}
-
 fn select_engine(
     execution: Execution,
     offline: bool,
     active: Option<&str>,
     runtime: Option<&str>,
+    supports_sm103: bool,
 ) -> CliResult<&'static Asset> {
+    // Pre-upgrade managers understand portable CUDA but cannot place an
+    // SM 10.3 executable, even when it is already in the cache.
+    let runtime = match runtime {
+        Some("cuda-sm103-x64") if !supports_sm103 => Some("cuda-x64"),
+        other => other,
+    };
+    let active = active.filter(|key| supports_sm103 || *key != "cuda-sm103-x64");
     let platform = platform(std::env::consts::OS, std::env::consts::ARCH).ok_or_else(|| {
         CliError::usage("No native runtime for this platform. Set GRAD_LLAMA_SERVER to an installed llama-server.")
     })?;
@@ -116,6 +120,9 @@ fn select_engine(
     if let Some(arch) = platform.strip_prefix("ubuntu-") {
         if cached_only && !cached(cpu)? {
             for backend in ["cuda", "vulkan", "cuda-sm103"] {
+                if backend == "cuda-sm103" && !supports_sm103 {
+                    continue;
+                }
                 let Some(fallback) = RELEASES.engines.get(&format!("{backend}-{arch}")) else {
                     continue;
                 };
@@ -168,15 +175,18 @@ fn warm_compact_profile_keeps_its_managed_runtime() {
     }
     let b300 = Some("cuda-sm103-x64");
     for offline in [true, false] {
-        let asset = select_engine(Execution::LlamaCpp, offline, Some("cuda-x64"), b300).unwrap();
+        let asset =
+            select_engine(Execution::LlamaCpp, offline, Some("cuda-x64"), b300, true).unwrap();
         assert_eq!(asset.sha256, RELEASES.engines["cuda-x64"].sha256);
     }
     for key in ["cuda-x64", "cuda-sm103-x64", "vulkan-x64"] {
-        let asset = select_engine(Execution::LlamaCpp, true, Some(key), Some(key)).unwrap();
+        let asset = select_engine(Execution::LlamaCpp, true, Some(key), Some(key), true).unwrap();
         assert_eq!(asset.sha256, RELEASES.engines[key].sha256);
     }
-    for active in [None, Some("custom")] {
-        let fresh = select_engine(Execution::LlamaCpp, false, active, b300).unwrap();
+    for active in [None, Some("custom"), Some("cuda-sm103-x64")] {
+        let legacy = select_engine(Execution::LlamaCpp, false, active, b300, false).unwrap();
+        assert_eq!(legacy.sha256, RELEASES.engines["cuda-x64"].sha256);
+        let fresh = select_engine(Execution::LlamaCpp, false, active, b300, true).unwrap();
         assert_eq!(fresh.sha256, RELEASES.engines["cuda-sm103-x64"].sha256);
     }
     let dir = tempfile::tempdir().unwrap();
@@ -186,7 +196,14 @@ fn warm_compact_profile_keeps_its_managed_runtime() {
         spec.execution = Execution::CompactCpu;
         let active = managed_runtime(&spec);
         for offline in [true, false] {
-            let asset = engine(spec.execution, offline, active.as_deref()).unwrap();
+            let asset = select_engine(
+                spec.execution,
+                offline,
+                active.as_deref(),
+                gpu::runtime(),
+                true,
+            )
+            .unwrap();
             assert_eq!(asset.sha256, RELEASES.engines[key].sha256);
         }
         spec.managed = false;
@@ -263,13 +280,6 @@ fn cuda_libraries(key: &str) -> Option<&'static Asset> {
         .map(|arch| &RELEASES.engines[&format!("cudart-{arch}")])
 }
 
-pub(super) fn runtime_installed(key: &str) -> bool {
-    RELEASES
-        .engines
-        .get(key)
-        .is_some_and(|asset| engine_path(asset).is_ok_and(|path| path.is_file()))
-}
-
 pub(super) async fn keep_runtime(
     execution: Execution,
     offline: bool,
@@ -277,11 +287,13 @@ pub(super) async fn keep_runtime(
     mode: Mode,
     id: &str,
     cpu_fits: bool,
+    supports_sm103: bool,
 ) -> CliResult<bool> {
     let Some(active) = RELEASES.engines.get(key) else {
         return Ok(false);
     };
-    if runtime_installed(key) {
+    let installed = |asset: &Asset| engine_path(asset).is_ok_and(|path| path.is_file());
+    if installed(active) {
         return Ok(true);
     }
     if !offline {
@@ -289,7 +301,7 @@ pub(super) async fn keep_runtime(
     }
     // Only switch to CPU when the host can take the full model. Another
     // compatible GPU build can still offload the weights.
-    let fallback = engine(execution, true, None)?;
+    let fallback = select_engine(execution, true, None, gpu::runtime(), supports_sm103)?;
     let fallback_path = engine_path(fallback)?;
     if fallback_path.is_file() && (cpu_fits || gpu::preferred(&fallback_path)) {
         return Ok(false);
@@ -306,7 +318,7 @@ pub(super) async fn keep_runtime(
         }
         result => result?,
     };
-    if runtime_installed(key) {
+    if installed(active) {
         return Ok(true);
     }
     if !active.archived().await {
@@ -318,15 +330,21 @@ pub(super) async fn keep_runtime(
     })
 }
 
+pub(super) fn preferred_binary() -> CliResult<PathBuf> {
+    Ok(binary(Execution::LlamaCpp, false, None, true)?.0)
+}
+
 pub(super) fn binary(
     execution: Execution,
     offline: bool,
     active: Option<&str>,
+    supports_sm103: bool,
 ) -> CliResult<(PathBuf, bool)> {
     if let Some(path) = std::env::var_os("GRAD_LLAMA_SERVER") {
         return Ok((fs::canonicalize(path)?, false));
     }
-    Ok((engine_path(engine(execution, offline, active)?)?, true))
+    let asset = select_engine(execution, offline, active, gpu::runtime(), supports_sm103)?;
+    Ok((engine_path(asset)?, true))
 }
 pub(super) fn engine_key(bin: &Path) -> Option<&'static str> {
     let dir = bin.parent()?;
@@ -356,7 +374,7 @@ pub(super) async fn install(
 ) -> CliResult<PathBuf> {
     let alternate = || {
         let visible = alternate_gpu?;
-        let candidate = select_engine(Execution::LlamaCpp, true, None, Some(visible)).ok()?;
+        let candidate = select_engine(Execution::LlamaCpp, true, None, Some(visible), true).ok()?;
         let path = engine_path(candidate).ok()?;
         (gpu::compatible(engine_key(&path)?, alternate_gpu) && path.is_file()).then_some(path)
     };

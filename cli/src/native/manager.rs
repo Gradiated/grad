@@ -389,6 +389,7 @@ impl Manager {
                     })
                     .unwrap_or_default();
                 return Ok(json!(Snapshot {
+                    supports_sm103: true,
                     available: m.available(reserved),
                     loaded
                 }));
@@ -787,6 +788,7 @@ async fn plans_only_inherit_pending_settings_for_the_lifetime_of_a_load() {
     let startup = state.lock().await.startup.clone();
     let guard = startup.lock().await;
     let snapshot = plan(None).await.unwrap();
+    assert_eq!(snapshot["supports_sm103"], true);
     assert_eq!(snapshot["loaded"]["reload"]["context"], 16384);
     assert_eq!(snapshot["loaded"]["reload"]["estimated_bytes"], 4096);
     assert_eq!(

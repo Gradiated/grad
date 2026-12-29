@@ -16,11 +16,14 @@ pub enum Usage {
     Agent,
     Serve,
     Pull,
+    Calibration,
 }
 
 #[derive(Serialize, Deserialize)]
 pub struct Snapshot {
     pub available: u64,
+    #[serde(default)]
+    pub(super) supports_sm103: bool,
     pub(super) loaded: BTreeMap<String, Settings>,
 }
 #[derive(Clone, Serialize, Deserialize)]
@@ -42,14 +45,16 @@ pub(super) struct Settings {
 
 pub async fn snapshot() -> Snapshot {
     // Initial recommendations are best effort and never start a daemon.
-    plan_snapshot(None)
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or_else(|| Snapshot {
-            available: memory::available_memory(Default::default()),
-            loaded: BTreeMap::new(),
-        })
+    let supports_sm103 = match plan_snapshot(None).await {
+        Ok(Some(state)) => return state,
+        Ok(None) => true, // A cold start uses this CLI's manager.
+        Err(_) => false,  // An unreadable plan cannot confirm protocol support.
+    };
+    Snapshot {
+        supports_sm103,
+        available: memory::available_memory(Default::default()),
+        loaded: BTreeMap::new(),
+    }
 }
 
 async fn plan_snapshot(wait_for: Option<String>) -> CliResult<Option<Snapshot>> {
@@ -76,7 +81,9 @@ impl Recommendation {
 fn context(usage: Usage, explicit: Option<u32>, running: Option<u32>) -> u32 {
     explicit.unwrap_or_else(|| match usage {
         Usage::Agent => running.unwrap_or_default().max(AGENT_CONTEXT),
-        Usage::Serve | Usage::Text | Usage::Pull => running.unwrap_or(TEXT_CONTEXT),
+        Usage::Serve | Usage::Text | Usage::Pull | Usage::Calibration => {
+            running.unwrap_or(TEXT_CONTEXT)
+        }
     })
 }
 fn preference(explicit: Option<Quantization>, active: Option<&str>) -> Quantization {
@@ -98,17 +105,6 @@ fn prefer_mlx_cache(quant: Option<Quantization>, cached: impl Fn(Execution, &str
 // Do not give up a usable GPU installer on an unknown host-memory reading.
 fn cpu_fallback_fits(bytes: u64, capacity: u64) -> bool {
     capacity != 0 && memory::fits(bytes, capacity)
-}
-
-fn has_cuda_worker(rows: &Value, id: &str) -> bool {
-    rows.as_array().is_some_and(|workers| {
-        workers.iter().any(|w| {
-            w["version"].as_str().or_else(|| w["model"].as_str()) == Some(id)
-                && w["device"]
-                    .as_str()
-                    .is_some_and(|device| device.starts_with("CUDA"))
-        })
-    })
 }
 
 impl Settings {
@@ -137,34 +133,26 @@ impl Settings {
         id: &str,
         cpu_fits: bool,
         visible: Option<&str>,
+        supports_sm103: bool,
     ) -> CliResult<Option<&str>> {
-        let key = match self.managed_runtime.as_deref() {
-            Some(key) => key,
-            // Legacy managers cannot accept load_sm103. Placement can be
-            // CPU even for a CUDA executable, so let the manager check an
-            // installed candidate against a pinned worker before switching.
-            None if self.execution == Execution::LlamaCpp && visible == Some("cuda-sm103-x64") => {
-                let portable = "cuda-x64";
-                if self.in_use && assets::runtime_installed(portable) {
-                    return Ok(Some(portable));
-                }
-                // Restore an evicted build online only for a known CUDA worker.
-                if !has_cuda_worker(&control(Control::List).await?, id) {
-                    return Ok(None);
-                }
-                if !offline {
-                    return Ok(Some(portable));
-                }
-                portable
-            }
-            None => return Ok(None),
+        let Some(key) = self.managed_runtime.as_deref() else {
+            return Ok(None);
         };
         // Waiting for an installer only helps if this request can use its build.
         if self.execution == Execution::LlamaCpp && !assets::gpu::compatible(key, visible) {
             return Ok(None);
         }
         let keep = self.in_use
-            || assets::keep_runtime(self.execution, offline, key, mode, id, cpu_fits).await?;
+            || assets::keep_runtime(
+                self.execution,
+                offline,
+                key,
+                mode,
+                id,
+                cpu_fits,
+                supports_sm103,
+            )
+            .await?;
         Ok(keep.then_some(key))
     }
 
@@ -182,6 +170,11 @@ impl Settings {
 }
 
 impl Snapshot {
+    // Pulls only prepare files and calibration starts its own private worker.
+    fn allows_sm103(&self, usage: Usage) -> bool {
+        self.supports_sm103 || matches!(usage, Usage::Pull | Usage::Calibration)
+    }
+
     // A replacement can reclaim its own worker, but no other model's budget.
     // The manager checks again after the old process has actually exited.
     fn capacity(&self, id: &str) -> u64 {
@@ -260,6 +253,8 @@ impl Snapshot {
 
     fn can_calibrate(&self, id: &str, usage: Usage, opts: &DownloadArgs) -> bool {
         usage == Usage::Text
+            // A private SM 10.3 measurement does not describe portable CUDA.
+            && (self.supports_sm103 || assets::gpu::runtime() != Some("cuda-sm103-x64"))
             && !self.loaded.contains_key(id)
             && matches!(opts.engine, None | Some(crate::cli::LocalEngine::Auto))
             && opts.device.is_none()
@@ -376,6 +371,7 @@ pub async fn prepare(
         None => state.execution(id, opts, usage, false)?,
     };
     let result = async {
+        let supports_sm103 = state.allows_sm103(usage);
         let current = state.runtime_worker(id, usage, opts)
             .filter(|s| s.execution == execution && s.compatible(plan.as_ref(), usage, opts));
         let choose_binary = async |cpu_fits: bool| -> CliResult<(PathBuf, bool)> {
@@ -384,11 +380,13 @@ pub async fn prepare(
             }
             let active = match current {
                 Some(worker) if std::env::var_os("GRAD_LLAMA_SERVER").is_none() => {
-                    worker.active_runtime(opts.offline, mode, id, cpu_fits, assets::gpu::runtime()).await?
+                    worker.active_runtime(
+                        opts.offline, mode, id, cpu_fits, assets::gpu::runtime(), supports_sm103,
+                    ).await?
                 }
                 _ => None,
             };
-            assets::binary(execution, opts.offline, active)
+            assets::binary(execution, opts.offline, active, supports_sm103)
         };
         let (context, precision) = state.settings(id, usage, opts);
         let check_cpu = opts.offline && usage != Usage::Pull && execution == Execution::LlamaCpp
@@ -505,7 +503,7 @@ pub async fn prepare(
             {
                 // All non-MLX trials share the same managed binary. Apply
                 // only the execution flags that were measured with it.
-                if binary == assets::binary(Execution::LlamaCpp, false, None)?.0 {
+                if binary == assets::preferred_binary()? {
                     execution = profile;
                 }
             }
@@ -541,17 +539,18 @@ pub async fn prepare(
 }
 
 #[test]
-fn legacy_cuda_placement_must_match_the_requested_model() {
-    let rows = json!([
-        {"model":"cpu","device":"auto"},
-        {"model":"gpu","device":"CUDA0,CUDA1"},
-        {"model":"alias","version":"alias@1","device":"CUDA0"},
-    ]);
-    assert!(has_cuda_worker(&rows, "gpu"));
-    assert!(has_cuda_worker(&rows, "alias@1"));
-    assert!(!has_cuda_worker(&rows, "alias@2"));
-    assert!(!has_cuda_worker(&rows, "cpu"));
-    assert!(!has_cuda_worker(&rows, "absent"));
+fn runtime_support_is_independent_of_loaded_workers() {
+    let legacy: Snapshot = serde_json::from_value(json!({"available": 1, "loaded": {}})).unwrap();
+    let current: Snapshot = serde_json::from_value(json!({
+        "available": 1, "loaded": {}, "supports_sm103": true
+    }))
+    .unwrap();
+    for usage in [Usage::Text, Usage::Serve, Usage::Agent] {
+        assert!(!legacy.allows_sm103(usage));
+        assert!(current.allows_sm103(usage));
+    }
+    assert!(legacy.allows_sm103(Usage::Pull));
+    assert!(legacy.allows_sm103(Usage::Calibration));
 }
 
 #[test]
@@ -622,15 +621,16 @@ async fn growing_agent_context_respects_cached_and_explicit_precision() {
                 "test",
                 true,
                 Some("cuda-sm103-x64"),
+                true,
             )
             .await
             .unwrap()
     }
-    #[cfg(unix)]
     assert_eq!(selected(&active, false).await, None);
     assert!(active.compatible(None, Usage::Text, &DownloadArgs::default()));
     assert!(!active.compatible(None, Usage::Agent, &DownloadArgs::default()));
     let mut snapshot = Snapshot {
+        supports_sm103: false,
         available: memory::estimate(id, q8, AGENT_CONTEXT) - active.estimated_bytes,
         loaded: BTreeMap::from([(id.into(), active)]),
     };
@@ -640,6 +640,8 @@ async fn growing_agent_context_respects_cached_and_explicit_precision() {
     let plan = snapshot.recommend(id, Usage::Agent, &opts).unwrap();
     assert_eq!((plan.quant, plan.fits), ("q4", Some(true)));
     assert!(!snapshot.loaded[id].compatible(Some(&plan), Usage::Agent, &opts));
+    assert!(!snapshot.allows_sm103(Usage::Agent));
+    assert!(snapshot.allows_sm103(Usage::Pull));
     snapshot.reuse_catalog(id, &plan, plan.execution).unwrap();
 
     let release: Value = serde_json::from_str(include_str!("releases.json")).unwrap();
@@ -653,32 +655,8 @@ async fn growing_agent_context_respects_cached_and_explicit_precision() {
     std::fs::write(&runtime, []).unwrap();
     assert_eq!(selected(&worker, true).await, Some("cuda-x64"));
     assert_eq!(selected(&worker, false).await, Some("cuda-x64"));
-    // A pinned legacy worker may have fallen back to CPU. The cached
-    // portable binary remains an attach candidate without a CUDA placement.
-    let mut legacy = snapshot.loaded[id].clone();
-    legacy.in_use = true;
-    assert_eq!(selected(&legacy, true).await, Some("cuda-x64"));
-    assert_eq!(selected(&legacy, false).await, Some("cuda-x64"));
-
     std::fs::remove_file(&runtime).unwrap();
     assert_eq!(selected(&worker, false).await, None);
-    #[cfg(unix)]
-    {
-        // Only a legacy manager needs the portable build restored online.
-        let path = socket().unwrap();
-        let listener = tokio::net::UnixListener::bind(&path).unwrap();
-        let app = axum::Router::new().route(
-            "/control",
-            axum::routing::post(|| async {
-                axum::Json(json!([{"model":"test","device":"CUDA0"}]))
-            }),
-        );
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        legacy.in_use = false;
-        assert_eq!(selected(&legacy, false).await, Some("cuda-x64"));
-        server.abort();
-        std::fs::remove_file(path).unwrap();
-    }
     // The installer can publish the executable and remove both archives
     // while an offline load is choosing its build.
     async fn assert_waits_for_gpu(
@@ -693,6 +671,7 @@ async fn growing_agent_context_respects_cached_and_explicit_precision() {
             "test",
             cpu_fits,
             Some("cuda-sm103-x64"),
+            true,
         );
         tokio::pin!(selection);
         tokio::select! {
@@ -712,7 +691,7 @@ async fn growing_agent_context_respects_cached_and_explicit_precision() {
             .unwrap();
         let hidden = tokio::time::timeout(
             std::time::Duration::from_secs(2),
-            worker.active_runtime(true, download::Mode::Plain, id, false, None),
+            worker.active_runtime(true, download::Mode::Plain, id, false, None, true),
         )
         .await
         .expect("masked GPU should not wait for an installer")
@@ -739,7 +718,7 @@ async fn growing_agent_context_respects_cached_and_explicit_precision() {
             .unwrap();
             path
         };
-        let (cpu, _) = assets::binary(Execution::Cpu, true, None).unwrap();
+        let (cpu, _) = assets::binary(Execution::Cpu, true, None, true).unwrap();
         let cpu_archive = archive(&release["engines"][assets::engine_key(&cpu).unwrap()]);
         // With a verified CPU archive, offline selection must finish while
         // the CUDA installer still holds the lock.
@@ -817,6 +796,7 @@ async fn growing_agent_context_respects_cached_and_explicit_precision() {
 
         // A GPU-resident model can be reusable and still exceed the CPU budget.
         let mut constrained = Snapshot {
+            supports_sm103: true,
             available: 1 << 30,
             loaded: snapshot.loaded.clone(),
         };
@@ -838,6 +818,35 @@ async fn growing_agent_context_respects_cached_and_explicit_precision() {
         worker.execution = Execution::CompactCpu;
         assert_eq!(selected(&worker, true).await, Some("cuda-x64"));
         assert_eq!(selected(&worker, false).await, None);
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            // Even a CPU-only load needs an executable understood by the daemon.
+            let sm103 = root()
+                .unwrap()
+                .join(
+                    release["engines"]["cuda-sm103-x64"]["sha256"]
+                        .as_str()
+                        .unwrap(),
+                )
+                .join("llama-server");
+            std::fs::create_dir(sm103.parent().unwrap()).unwrap();
+            std::fs::write(&sm103, []).unwrap();
+            let offline_cpu = |usage| {
+                assets::binary(Execution::Cpu, true, None, snapshot.allows_sm103(usage))
+                    .unwrap()
+                    .0
+            };
+            assert_ne!(offline_cpu(Usage::Text), sm103);
+            assert_eq!(offline_cpu(Usage::Pull), sm103);
+            // An unsupported cached executable must not displace a restorable
+            // compact CPU runtime from the legacy manager's own release.
+            let restored = worker
+                .active_runtime(true, download::Mode::Plain, id, true, None, false)
+                .await
+                .unwrap();
+            assert_eq!(restored, Some("cuda-x64"));
+            std::fs::remove_file(sm103).unwrap();
+        }
         std::fs::write(libs, b"incomplete").unwrap();
         assert_eq!(selected(&worker, true).await, None);
         std::fs::create_dir_all(cpu.parent().unwrap()).unwrap();
@@ -945,6 +954,7 @@ fn pinned_catalog_worker_uses_resolved_offline_execution() {
         in_use: true,
     };
     let snapshot = Snapshot {
+        supports_sm103: true,
         available: 1,
         loaded: BTreeMap::from([(id.into(), active)]),
     };
