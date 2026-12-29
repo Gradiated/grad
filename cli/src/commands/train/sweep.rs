@@ -139,7 +139,7 @@ fn minimum_nanos(usd: f64) -> f64 {
     }
 }
 
-fn estimate(plan: &PlanRunResponse, quoted: Option<f64>) -> Estimate {
+fn estimate(plan: &PlanRunResponse, quoted: Option<f64>, cloud: bool) -> Estimate {
     let costs = &plan.cost_breakdown;
     let token_cost = plan.estimated_tokens as f64 * plan.price_per_million_tokens / 1e6;
     let token_nanos = (token_cost * 1e9).round();
@@ -155,17 +155,23 @@ fn estimate(plan: &PlanRunResponse, quoted: Option<f64>) -> Estimate {
     // The billed quote takes precedence, including a zero. Cloud reprices
     // weighted tokens but can leave the teacher's catalog cost in the breakdown.
     if let Some(usd) = quoted {
-        // Only the legacy cent-rounded format needs a coarser comparison.
-        // Sub-cent quotes use the planner's six-decimal precision above.
-        let rounded_to_cents = usd > 0.0
+        // Cloud uses six decimals. Older standalone planners (e.g. the
+        // four-decimal v0.2 API) may send a coarser total without a breakdown.
+        // Test the rounding interval in nano-USD, including midpoint ties.
+        // A possible rounding loss can raise a warning, never lower a quote.
+        let quoted_nanos = (usd * 1e9).round();
+        let legacy_rounding = !cloud
+            && usd > 0.0
             && token_cost > usd
             && plan.teacher.is_none()
             && costs.train_usd == 0.0
             && costs.teacher_usd == 0.0
-            && (token_cost * 100.0).round() / 100.0 == usd;
+            && [1e7, 1e6, 1e5, 1e4]
+                .into_iter()
+                .any(|unit| quoted_nanos % unit == 0.0 && token_nanos - quoted_nanos <= unit / 2.0);
         return Estimate {
             usd,
-            minimum_nanos: if rounded_to_cents {
+            minimum_nanos: if legacy_rounding {
                 token_nanos
             } else {
                 precise(usd)
@@ -312,19 +318,20 @@ pub(super) async fn run(ctx: &Ctx, args: &TrainArgs, file: RunFile, grid: Value)
         if plan.labeling.is_some() || plan.cost_breakdown.eval_usd > 0.0 {
             return Err(CliError::usage("Sweeps do not support separate labeling or evaluation charges. Use an already labeled dataset."));
         }
-        let cost = estimate(&plan, quoted);
+        let cost = estimate(&plan, quoted, cloud);
         plan.estimated_cost_usd = cost.usd;
-        if limit.is_some_and(|cap| cost.exceeds_share(cap))
-            && !plan
-                .warnings
-                .iter()
-                .any(|w| w.starts_with("Estimated training cost ("))
-        {
+        let already_warned = plan
+            .warnings
+            .iter()
+            .any(|w| w.starts_with("Estimated training cost ("));
+        if let Some(cap) = limit.filter(|&cap| !already_warned && cost.exceeds_share(cap)) {
+            let warning = if cost.usd <= cap {
+                "The token cost exceeds this run's budget share even though the displayed estimate fits. Training may stop early."
+            } else {
+                "The estimate exceeds this run's share of the budget. Training may stop early."
+            };
             warnings
-                .entry(
-                    "The estimate exceeds this run's share of the budget. Training may stop early."
-                        .into(),
-                )
+                .entry(warning.into())
                 .or_default()
                 .push(req.name.clone());
         }
@@ -434,13 +441,7 @@ async fn submit(
                 let id = sanitize_inline_text(report.runs[i].run_id.as_deref().unwrap_or_default());
                 let code = sanitize_inline_text(&other.code);
                 let detail = other.human.map(|(text, _)| text).unwrap_or(other.message);
-                // Transport decode errors can contain a response body excerpt.
-                let message = sanitize_inline_text(
-                    detail
-                        .split(" (body starts with ")
-                        .next()
-                        .unwrap_or_default(),
-                );
+                let message = sanitize_inline_text(&detail);
                 let mut warning = format!("{name} ({id}) also failed ({code}): {message}");
                 if let Some(hint) = other.hint {
                     warning.push(' ');
@@ -512,6 +513,12 @@ async fn poll_runs(
                     waiting = true;
                     Ok(())
                 }
+                // Both the decoder's explanation and its body excerpt can
+                // contain server values. Keep them out of sweep diagnostics.
+                Err(grad_sdk::Error::Decode { .. }) => Err(CliError::general(
+                    "decode_error",
+                    format!("Invalid response body for {}.", trials[i].1.name),
+                )),
                 Err(e) => Err(e.into()),
             };
             // After a permanent failure drain only the in-flight requests.
@@ -536,7 +543,7 @@ mod tests {
     use super::*;
 
     fn exceeds_share(plan: &PlanRunResponse, cap: f64) -> bool {
-        estimate(plan, Some(plan.estimated_cost_usd)).exceeds_share(cap)
+        estimate(plan, Some(plan.estimated_cost_usd), false).exceeds_share(cap)
     }
 
     #[test]
@@ -556,7 +563,7 @@ mod tests {
         assert!(!exceeds_share(&plan, cap));
         plan.price_per_million_tokens = 0.166666667;
         assert!(exceeds_share(&plan, cap));
-        assert!(estimate(&plan, None).exceeds_share(cap));
+        assert!(estimate(&plan, None, false).exceeds_share(cap));
         plan.estimated_cost_usd = 0.167;
         plan.price_per_million_tokens = 0.167;
         assert!(exceeds_share(&plan, 0.1669996));
@@ -569,17 +576,32 @@ mod tests {
     }
 
     #[test]
-    fn a_subcent_quote_is_not_a_legacy_cent_estimate() {
+    fn cloud_uses_six_decimals_even_without_a_breakdown() {
         let mut plan = PlanRunResponse {
             estimated_tokens: 1_000_000,
             estimated_cost_usd: 0.1234,
             price_per_million_tokens: 0.123403,
             ..Default::default()
         };
-        assert!(!exceeds_share(&plan, 0.1234));
-        assert!(exceeds_share(&plan, 0.12339));
+        let cloud = estimate(&plan, Some(0.1234), true);
+        assert!(!cloud.exceeds_share(0.1234));
+        assert!(cloud.exceeds_share(0.12339));
         plan.price_per_million_tokens = 0.1234001;
-        assert!(exceeds_share(&plan, 0.1234));
+        assert!(estimate(&plan, Some(0.1234), true).exceeds_share(0.1234));
+    }
+
+    #[test]
+    fn older_planners_may_round_to_three_four_or_five_decimal_places() {
+        for (quote, token_cost) in [(0.123, 0.12349), (0.1234, 0.12345), (0.12345, 0.123454)] {
+            let plan = PlanRunResponse {
+                estimated_tokens: 1_000_000,
+                estimated_cost_usd: quote,
+                price_per_million_tokens: token_cost,
+                ..Default::default()
+            };
+            assert!(exceeds_share(&plan, quote), "{quote}");
+            assert!(!exceeds_share(&plan, token_cost), "{quote}");
+        }
     }
 
     #[test]
@@ -592,7 +614,7 @@ mod tests {
         };
         assert!(exceeds_share(&plan, 0.17));
         assert!(!exceeds_share(&plan, 0.1704));
-        assert_eq!(estimate(&plan, Some(0.17)).usd, 0.17);
+        assert_eq!(estimate(&plan, Some(0.17), false).usd, 0.17);
         plan.cost_breakdown.train_usd = 0.17;
         assert!(!exceeds_share(&plan, 0.17));
         plan.cost_breakdown.train_usd = 0.0;
@@ -609,13 +631,13 @@ mod tests {
             ..Default::default()
         };
         plan.cost_breakdown.train_usd = 0.166667;
-        let cost = estimate(&plan, None);
+        let cost = estimate(&plan, None, false);
         assert_eq!(cost.usd, 0.166667);
         assert!(cost.exceeds_share(cap));
         plan.price_per_million_tokens = 0.1666666;
-        assert!(!estimate(&plan, None).exceeds_share(cap));
+        assert!(!estimate(&plan, None, false).exceeds_share(cap));
         plan.price_per_million_tokens = 1.0;
-        assert!(!estimate(&plan, None).exceeds_share(cap));
+        assert!(!estimate(&plan, None, false).exceeds_share(cap));
     }
 
     #[test]
@@ -643,18 +665,18 @@ mod tests {
         let mut plan = PlanRunResponse::default();
         plan.cost_breakdown.train_usd = 0.1;
         plan.cost_breakdown.teacher_usd = 0.2;
-        let fallback = estimate(&plan, None);
+        let fallback = estimate(&plan, None, false);
         assert!(!fallback.exceeds_share(0.2999991));
         assert!(fallback.exceeds_share(0.2999989));
         // A quoted total has only one rounding error, even if the parts add up.
-        assert!(estimate(&plan, Some(0.3)).exceeds_share(0.2999991));
+        assert!(estimate(&plan, Some(0.3), false).exceeds_share(0.2999991));
         // A coincidental match between token cost and the sum of two
         // rounded parts is not an independent quote.
         plan.cost_breakdown.teacher_usd = 0.1;
         plan.estimated_tokens = 1_000_000;
         plan.price_per_million_tokens = 0.2;
-        assert!(!estimate(&plan, None).exceeds_share(0.1999991));
-        assert!(estimate(&plan, Some(0.2)).exceeds_share(0.1999991));
+        assert!(!estimate(&plan, None, false).exceeds_share(0.1999991));
+        assert!(estimate(&plan, Some(0.2), false).exceeds_share(0.1999991));
     }
 
     #[test]

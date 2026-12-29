@@ -1697,15 +1697,22 @@ struct RunWithRawConfig(Run, Value);
 
 // A partial status response can use null where the generated decoder
 // expects a required field. Treat those placeholders like omissions in
-// the typed view only. Keep arrays and free-form recipe parameters intact.
+// the typed view only. Leave free-form recipe parameters intact.
 fn omit_config_placeholders(value: &mut Value) {
-    if let Some(fields) = value.as_object_mut() {
-        fields.retain(|key, field| {
-            if key != "recipe_params" && field.is_object() {
+    match value {
+        Value::Object(fields) => fields.retain(|key, field| {
+            if !matches!(key.as_str(), "recipe_params" | "betas") {
                 omit_config_placeholders(field);
             }
             !field.is_null()
-        });
+        }),
+        // The raw view retains every slot. The typed lists of objects
+        // cannot represent a missing entry. Betas above are positional.
+        Value::Array(items) => items.retain_mut(|item| {
+            omit_config_placeholders(item);
+            !item.is_null()
+        }),
+        _ => {}
     }
 }
 
@@ -1716,17 +1723,27 @@ impl<'de> serde::Deserialize<'de> for RunWithRawConfig {
         let mut response = Value::deserialize(deserializer)?;
         let run = Run::deserialize(&response);
         let config = response
-            .get_mut("resolved_config")
-            .map(Value::take)
+            .as_object_mut()
+            .and_then(|fields| fields.remove("resolved_config"))
             .unwrap_or_default();
         let run = match run {
             Ok(run) => run,
-            Err(_) if config.is_object() => {
-                response["resolved_config"] = config.clone();
-                omit_config_placeholders(&mut response["resolved_config"]);
+            Err(err) => {
+                // Progress fields such as cost_usd can also be placeholders.
+                // Never turn a malformed identity or status into an SDK default.
+                let fields = response
+                    .as_object_mut()
+                    .ok_or_else(|| serde::de::Error::custom(err))?;
+                fields.retain(|key, value| {
+                    !value.is_null() || matches!(key.as_str(), "id" | "status")
+                });
+                if !config.is_null() {
+                    let mut typed = config.clone();
+                    omit_config_placeholders(&mut typed);
+                    response["resolved_config"] = typed;
+                }
                 Run::deserialize(&response).map_err(serde::de::Error::custom)?
             }
-            Err(err) => return Err(serde::de::Error::custom(err)),
         };
         Ok(Self(run, config))
     }

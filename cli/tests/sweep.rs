@@ -918,6 +918,24 @@ fn wait_labels_numeric_spellings_with_the_resolved_optimizer_value() {
 }
 
 #[test]
+fn wait_keeps_nulls_in_free_form_recipe_lists() {
+    let server = completed_server(|req| {
+        let mut config = resolved_config(req);
+        let variant = if req["recipe"]["seed"] == 3 { "b" } else { "a" };
+        config["recipe_params"] = json!({"custom":[null,variant]});
+        config
+    });
+    let result = data(train(
+        &server,
+        "sweep: {seed: [1,2,3]}",
+        &["--wait", "--json"],
+    ));
+    let metrics = &result["metrics"];
+    assert_eq!(metrics[0]["run_ids"], json!(["run_1", "run_2"]));
+    assert_eq!(metrics[1]["run_ids"], json!(["run_3"]));
+}
+
+#[test]
 fn wait_keeps_distinct_configs_separate_and_ignores_yaml_key_order() {
     let server = completed_server(resolved_config);
     let groups = "sweep:

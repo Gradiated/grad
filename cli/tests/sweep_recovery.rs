@@ -385,6 +385,45 @@ fn a_null_seed_in_a_poll_preserves_the_saved_training_seed() {
 }
 
 #[test]
+fn placeholder_only_create_waits_for_real_settings_before_pooling() {
+    let server = MockServer::start(|r| {
+        let empty = json!({"seed":null,"max_seq_len":null});
+        if r.path() == CREATE {
+            let seed = &r.json()["recipe"]["seed"];
+            return Reply::json(
+                202,
+                json!({
+                    "id":format!("run_{seed}"),"status":"queued","resolved_config":empty
+                }),
+            );
+        }
+        let Some(id) = r.path().strip_prefix("/v1/runs/run_") else {
+            return reply(r);
+        };
+        let seed: i64 = id.parse().unwrap();
+        let config = match seed {
+            3 => empty,
+            _ => json!({"seed":seed,"lr":0.001,"split":{"seed":7}}),
+        };
+        Reply::json(
+            200,
+            json!({
+                "id":format!("run_{id}"),"status":"completed","resolved_config":config,
+                "eval_report":{"metric_name":"eval_loss","eval_loss":seed}
+            }),
+        )
+    });
+    let result = train(&server, SEEDS, &["--wait"], 0);
+    assert_eq!(result["data"]["metrics"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        result["data"]["metrics"][0]["run_ids"],
+        json!(["run_1", "run_2"])
+    );
+    assert_eq!(result["data"]["runs"][2]["metric_value"], 3.0);
+    assert!(result["warnings"].to_string().contains("study-003"));
+}
+
+#[test]
 fn metadata_alone_never_confirms_equivalent_training_settings() {
     let server = MockServer::start(|r| {
         if r.path() == CREATE {
@@ -571,6 +610,24 @@ fn polling_preserves_a_sibling_seed_mismatch_hint_alongside_a_404() {
 }
 
 #[test]
+fn sibling_decode_warnings_do_not_include_values_from_the_response() {
+    let server = MockServer::start(|r| match r.path() {
+        "/v1/runs/run_1" => Reply::problem(404, "not_found", "Unavailable"),
+        "/v1/runs/run_2" => Reply::json(
+            200,
+            json!({
+                "id":"run_2","status":"running","resolved_config":{"lr":"private-example-value"}
+            }),
+        ),
+        _ => reply(r),
+    });
+    let result = train(&server, "sweep: {seed: [1,2]}", &["--wait"], 4);
+    let warnings = result["error"]["details"]["warnings"].to_string();
+    assert!(warnings.contains("run_2") && warnings.contains("decode_error"));
+    assert!(!result.to_string().contains("private-example-value"));
+}
+
+#[test]
 fn partial_polls_cannot_erase_the_saved_context_limit_or_starting_artifact() {
     let first = AtomicBool::new(true);
     let server = MockServer::start(move |r| {
@@ -579,10 +636,11 @@ fn partial_polls_cannot_erase_the_saved_context_limit_or_starting_artifact() {
             return Reply::json(
                 202,
                 json!({
-                    "id":format!("run_{seed}"),"status":"queued",
+                    "id":format!("run_{seed}"),"status":"running","cost_usd":0.012,
                     "resolved_config":{"seed":seed,"split":{"seed":7},"lr":0.0002,
                     "max_seq_len":4096,"base_artifact":{"id":"a_original"},
-                    "optimizer":{"grad_clip":0.5,"weight_decay":0.01}}
+                    "checkpoint_evals":[{"name":"quality","dataset":"d"},{"name":"other"}],
+                    "optimizer":{"grad_clip":0.5,"weight_decay":0.01,"betas":[0.9,0.95]}}
                 }),
             );
         }
@@ -593,9 +651,10 @@ fn partial_polls_cannot_erase_the_saved_context_limit_or_starting_artifact() {
             return Reply::json(
                 200,
                 json!({
-                    "id":"run_1","status":"queued","resolved_config":{
+                    "id":"run_1","status":"running","cost_usd":null,"resolved_config":{
                         "max_seq_len":null,"base_artifact":null,"split":{"seed":null},
-                        "optimizer":{"grad_clip":null,"weight_decay":0.01}}
+                        "checkpoint_evals":[{"name":null,"dataset":"d"},null],
+                        "optimizer":{"grad_clip":null,"weight_decay":0.01,"betas":[null,0.95]}}
                 }),
             );
         }
@@ -609,6 +668,7 @@ fn partial_polls_cannot_erase_the_saved_context_limit_or_starting_artifact() {
     });
     let result = train(&server, SEEDS, &["--wait"], 0);
     assert_eq!(server.count("GET", "/v1/runs/run_1"), 2);
+    assert_eq!(result["data"]["runs"][0]["cost_usd"], 0.012);
     assert_eq!(
         result["data"]["metrics"][0]["run_ids"],
         json!(["run_1", "run_2", "run_3"])
@@ -640,6 +700,7 @@ fn terminal_nulls_clear_optional_settings_but_preserve_seeds_and_required_fields
             "3" => config["checkpoint_evals"] = Value::Null,
             "4" => config["optimizer"] = json!({"grad_clip":null}),
             "5" => config = json!({"split":{"seed":null},"lr":null}),
+            "7" => config["optimizer"] = json!({"grad_clip":0}),
             _ => {}
         }
         Reply::json(
@@ -650,14 +711,41 @@ fn terminal_nulls_clear_optional_settings_but_preserve_seeds_and_required_fields
             }),
         )
     });
-    let result = train(&server, "sweep: {seed: [1,2,3,4,5,6]}", &["--wait"], 0);
+    let result = train(&server, "sweep: {seed: [1,2,3,4,5,6,7]}", &["--wait"], 0);
     let metrics = result["data"]["metrics"].as_array().unwrap();
     assert_eq!(metrics.len(), 5, "{metrics:?}");
-    for (i, group) in metrics[..4].iter().enumerate() {
+    for (i, group) in metrics[..3].iter().enumerate() {
         assert_eq!(group["run_ids"], json!([format!("run_{}", i + 1)]));
     }
-    assert_eq!(metrics[4]["run_ids"], json!(["run_5", "run_6"]));
+    assert_eq!(metrics[3]["run_ids"], json!(["run_4", "run_5", "run_6"]));
+    assert_eq!(metrics[4]["run_ids"], json!(["run_7"]));
     assert!(!result["warnings"].to_string().contains("omitted seed"));
+}
+
+#[test]
+fn null_artifact_fields_do_not_invent_a_starting_artifact() {
+    let server = MockServer::start(|r| {
+        let Some(id) = r.path().strip_prefix("/v1/runs/run_") else {
+            return reply(r);
+        };
+        let config = match id {
+            "1" => json!({"base_artifact":{"id":null}}),
+            "2" => json!({"base_artifact":null}),
+            _ => json!({}),
+        };
+        Reply::json(
+            200,
+            json!({
+                "id":format!("run_{id}"),"status":"completed","resolved_config":config,
+                "eval_report":{"metric_name":"eval_loss","eval_loss":1.0}
+            }),
+        )
+    });
+    let result = train(&server, SEEDS, &["--wait"], 0);
+    assert_eq!(
+        result["data"]["metrics"][0]["run_ids"],
+        json!(["run_1", "run_2", "run_3"])
+    );
 }
 
 #[test]

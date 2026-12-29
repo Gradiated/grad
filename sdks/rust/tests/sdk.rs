@@ -1634,6 +1634,41 @@ async fn raw_config_keeps_null_placeholders_without_masking_invalid_fields() {
 }
 
 #[tokio::test]
+async fn raw_config_tolerates_partial_progress_and_nested_array_placeholders() {
+    let srv = MockServer::start(|r| {
+        let mut run = json!({"id":"run_1","status":"queued","cost_usd":null,"current_step":null});
+        if r.path().ends_with("config") {
+            run["resolved_config"] = json!({
+                "checkpoint_evals":[{"name":null,"dataset":"d"},null],
+                "recipe_params":{"opaque":[{"custom":null}]}
+            });
+        } else if r.path().ends_with("invalid") {
+            run["status"] = Value::Null;
+        }
+        Reply::json(200, run)
+    });
+    let c = client(&srv.url);
+    let (run, raw) = c.runs().get_with_raw_config("config").await.unwrap();
+    assert_eq!(raw["checkpoint_evals"][0].get("name"), Some(&Value::Null));
+    assert_eq!(raw["checkpoint_evals"].get(1), Some(&Value::Null));
+    assert_eq!(
+        run.resolved_config.checkpoint_evals.unwrap()[0].dataset,
+        "d"
+    );
+    assert_eq!(
+        run.resolved_config.recipe_params["opaque"],
+        json!([{"custom":null}])
+    );
+    let (run, raw) = c.runs().get_with_raw_config("partial").await.unwrap();
+    assert_eq!(run.status, RunStatus::Queued);
+    assert!(raw.is_null());
+    assert!(matches!(
+        c.runs().get_with_raw_config("invalid").await,
+        Err(Error::Decode { .. })
+    ));
+}
+
+#[tokio::test]
 async fn raw_config_decode_errors_include_transport_context() {
     let srv = MockServer::start(|_| {
         Reply::json(

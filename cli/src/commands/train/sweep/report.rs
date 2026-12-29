@@ -141,22 +141,56 @@ fn summary_parameters(
     SummaryParameters { reported, fallback }
 }
 
-// Interim nulls are placeholders. At completion the typed response distinguishes
-// optional fields (absent or null) from required fields (a non-null default).
-// Use it only to classify nulls, never to fill in a missing setting.
-fn merge_settings(latest: &mut Value, previous: &Value, final_config: Option<&Value>) {
+// Recipe parameters are arbitrary JSON. Inherit omitted object keys, but
+// preserve explicit nulls, empty objects and lists exactly as supplied.
+fn merge_recipe_params(latest: &mut Value, previous: &Value) {
+    if let (Value::Object(fields), Value::Object(old)) = (latest, previous) {
+        for (key, value) in old {
+            if let Some(new) = fields.get_mut(key) {
+                merge_recipe_params(new, value);
+            } else {
+                fields.insert(key.clone(), value.clone());
+            }
+        }
+    }
+}
+
+// Return false for a placeholder so the parent keeps the previous value
+// (including its absence). Never manufacture an artifact from an empty object.
+fn merge_settings(latest: &mut Value, previous: &Value, final_config: Option<&Value>) -> bool {
+    if let Value::Array(items) = latest {
+        // Keep array positions intact. A missing beta cannot shift its sibling.
+        let prior = previous.as_array().filter(|old| old.len() == items.len());
+        let typed = final_config
+            .and_then(Value::as_array)
+            .filter(|v| v.len() == items.len());
+        for (i, item) in items.iter_mut().enumerate() {
+            let old = prior.map_or(&Value::Null, |values| &values[i]);
+            if !merge_settings(item, old, typed.map(|v| &v[i])) {
+                if old.is_null() {
+                    return false;
+                }
+                item.clone_from(old);
+            }
+        }
+        return true;
+    }
     let Some(fields) = latest.as_object_mut() else {
-        return;
+        return !latest.is_null();
     };
     fields.retain(|key, field| {
         let resolved = final_config.map(|config| &config[key]);
         if field.is_null() {
             return resolved.is_some_and(Value::is_null);
         }
-        if field.is_object() {
-            merge_settings(field, &previous[key], resolved);
+        if key == "recipe_params" {
+            merge_recipe_params(field, &previous[key]);
+            return true;
         }
-        true
+        // Optimizer and adapter options can be omitted but their members
+        // are non-nullable on the wire. In particular zero disables clipping.
+        let clearable = resolved.filter(|_| !matches!(key.as_str(), "optimizer" | "adapter"));
+        merge_settings(field, &previous[key], clearable)
     });
     if let Some(old) = previous.as_object() {
         for (key, value) in old {
@@ -165,6 +199,7 @@ fn merge_settings(latest: &mut Value, previous: &Value, final_config: Option<&Va
             }
         }
     }
+    !fields.is_empty()
 }
 
 impl Trial {
@@ -225,18 +260,14 @@ impl Trial {
             fields.remove("seed");
         }
         let final_config = terminal.then(|| json!(resolved));
-        merge_settings(&mut raw, &self.saved, final_config.as_ref());
-        if raw == self.saved || raw.as_object().is_some_and(|fields| fields.is_empty()) {
+        if !merge_settings(&mut raw, &self.saved, final_config.as_ref()) || raw == self.saved {
             return Ok(());
         }
         self.summary = None;
-        let mut saved = ResolvedRunConfig::deserialize(&raw).map_err(|e| {
+        let mut saved = ResolvedRunConfig::deserialize(&raw).map_err(|_| {
             CliError::general(
                 "invalid_config",
-                format!(
-                    "Could not read the saved configuration for {}: {e}",
-                    self.name
-                ),
+                format!("Could not read the saved configuration for {}.", self.name),
             )
         })?;
         self.saved = raw;
@@ -281,7 +312,9 @@ impl Trial {
         self.status = Some(run.status);
         self.error = run.error;
         self.artifact_id = run.artifact_id;
-        self.cost_usd = Some(run.cost_usd);
+        // A missing progress field decodes as zero. Cost is cumulative over
+        // attempts, so a partial response must not erase a reported charge.
+        self.cost_usd = Some(run.cost_usd.max(self.cost_usd.unwrap_or_default()));
         if let Some(report) = &run.eval_report {
             self.metric_name = Some(report.metric_name.clone());
             self.metric_value = match report.metric_name.as_str() {
