@@ -283,13 +283,26 @@ pub(super) async fn keep_runtime(
     if installed(active) {
         return Ok(true);
     }
-    // Prefer installed replacements over restoring an evicted build.
-    if !offline || engine(execution, true, None).is_ok_and(installed) {
+    if !offline {
         return Ok(false);
     }
-    // Installation removes its archives as it publishes the executable.
-    // Inspect both under the same lock before falling back to a CPU archive.
-    let _guard = acquire(&active.archive()?, mode, id).await?;
+    // Prefer installed replacements over restoring an evicted build.
+    let fallback = engine(execution, true, None)?;
+    if installed(fallback) {
+        return Ok(false);
+    }
+    // An installer removes archives as it publishes the executable. Only
+    // wait for it when we cannot restore another build independently.
+    let archive = active.archive()?;
+    let _guard = match cache::lock(&archive) {
+        Err(error) if error.code == "model_busy" => {
+            if fallback.sha256 != active.sha256 && fallback.archived().await {
+                return Ok(false);
+            }
+            acquire(&archive, mode, id).await?
+        }
+        result => result?,
+    };
     if installed(active) {
         return Ok(true);
     }

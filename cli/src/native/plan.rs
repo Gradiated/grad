@@ -523,9 +523,9 @@ async fn growing_agent_context_respects_cached_and_explicit_precision() {
     std::fs::remove_file(&runtime).unwrap();
     // An online installer can publish the executable and remove both archives
     // while an offline load is choosing its build.
-    {
-        let archive = runtime.parent().unwrap().with_extension("tgz");
-        let installer = assets::acquire(&archive, download::Mode::Plain, id)
+    let cuda_archive = runtime.parent().unwrap().with_extension("tgz");
+    if assets::supported() {
+        let installer = assets::acquire(&cuda_archive, download::Mode::Plain, id)
             .await
             .unwrap();
         let selection = selected(&worker, true);
@@ -561,6 +561,17 @@ async fn growing_agent_context_respects_cached_and_explicit_precision() {
         };
         let (cpu, _) = assets::binary(Execution::Cpu, true, None).unwrap();
         archive(&release["engines"][assets::engine_key(&cpu).unwrap()]);
+        // With a verified CPU archive, offline selection must finish while
+        // the CUDA installer still holds the lock.
+        let installer = assets::acquire(&cuda_archive, download::Mode::Plain, id)
+            .await
+            .unwrap();
+        let fallback =
+            tokio::time::timeout(std::time::Duration::from_secs(2), selected(&worker, true))
+                .await
+                .expect("offline selection waited despite a restorable CPU runtime");
+        assert_eq!(fallback, None);
+        drop(installer);
         assert_eq!(selected(&worker, true).await, None);
         archive(&release["engines"]["cuda-x64"]);
         assert_eq!(selected(&worker, true).await, None);
