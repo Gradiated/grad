@@ -126,36 +126,6 @@ impl Settings {
                 .is_none_or(|key| Some(key) == assets::engine_key(binary))
     }
 
-    async fn active_runtime(
-        &self,
-        offline: bool,
-        mode: download::Mode,
-        id: &str,
-        cpu_fits: bool,
-        visible: Option<&str>,
-        supports_sm103: bool,
-    ) -> CliResult<Option<&str>> {
-        let Some(key) = self.managed_runtime.as_deref() else {
-            return Ok(None);
-        };
-        // Waiting for an installer only helps if this request can use its build.
-        if self.execution == Execution::LlamaCpp && !assets::gpu::compatible(key, visible) {
-            return Ok(None);
-        }
-        let keep = self.in_use
-            || assets::keep_runtime(
-                self.execution,
-                offline,
-                key,
-                mode,
-                id,
-                cpu_fits,
-                supports_sm103,
-            )
-            .await?;
-        Ok(keep.then_some(key))
-    }
-
     fn compatible(&self, plan: Option<&Recommendation>, usage: Usage, opts: &DownloadArgs) -> bool {
         if let Some(plan) = plan {
             return self.context == plan.context && self.quant == plan.quant;
@@ -838,6 +808,23 @@ async fn growing_agent_context_respects_cached_and_explicit_precision() {
             };
             assert_ne!(offline_cpu(Usage::Text), sm103);
             assert_eq!(offline_cpu(Usage::Pull), sm103);
+            // With little host RAM, a visible cached GPU still beats restoring
+            // the older CUDA archive, even on a CPU-only test runner.
+            let mut gpu = worker.clone();
+            gpu.execution = Execution::LlamaCpp;
+            assert_eq!(
+                gpu.active_runtime(
+                    true,
+                    download::Mode::Plain,
+                    id,
+                    false,
+                    Some("cuda-sm103-x64"),
+                    true
+                )
+                .await
+                .unwrap(),
+                None
+            );
             // An unsupported cached executable must not displace a restorable
             // compact CPU runtime from the legacy manager's own release.
             let restored = worker

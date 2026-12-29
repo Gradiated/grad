@@ -280,54 +280,71 @@ fn cuda_libraries(key: &str) -> Option<&'static Asset> {
         .map(|arch| &RELEASES.engines[&format!("cudart-{arch}")])
 }
 
-pub(super) async fn keep_runtime(
-    execution: Execution,
-    offline: bool,
-    key: &str,
-    mode: Mode,
-    id: &str,
-    cpu_fits: bool,
-    supports_sm103: bool,
-) -> CliResult<bool> {
-    let Some(active) = RELEASES.engines.get(key) else {
-        return Ok(false);
-    };
-    let installed = |asset: &Asset| engine_path(asset).is_ok_and(|path| path.is_file());
-    if installed(active) {
-        return Ok(true);
-    }
-    if !offline {
-        return Ok(false);
-    }
-    // Only switch to CPU when the host can take the full model. Another
-    // compatible GPU build can still offload the weights.
-    let fallback = select_engine(execution, true, None, gpu::runtime(), supports_sm103)?;
-    let fallback_path = engine_path(fallback)?;
-    if fallback_path.is_file() && (cpu_fits || gpu::preferred(&fallback_path)) {
-        return Ok(false);
-    }
-    // An installer removes archives as it publishes the executable. Only
-    // wait for it when we cannot restore another build independently.
-    let archive = active.archive()?;
-    let _guard = match cache::lock(&archive) {
-        Err(error) if error.code == "model_busy" => {
-            if cpu_fits && fallback.sha256 != active.sha256 && fallback.archived().await {
-                return Ok(false);
-            }
-            acquire(&archive, mode, id).await?
+impl plan::Settings {
+    pub(super) async fn active_runtime(
+        &self,
+        offline: bool,
+        mode: Mode,
+        id: &str,
+        cpu_fits: bool,
+        visible: Option<&str>,
+        supports_sm103: bool,
+    ) -> CliResult<Option<&str>> {
+        let Some(key) = self.managed_runtime.as_deref() else {
+            return Ok(None);
+        };
+        // Waiting for an installer only helps if this request can use its build.
+        if self.execution == Execution::LlamaCpp && !gpu::compatible(key, visible) {
+            return Ok(None);
         }
-        result => result?,
-    };
-    if installed(active) {
-        return Ok(true);
+        if self.in_use {
+            return Ok(Some(key));
+        }
+        let Some(active) = RELEASES.engines.get(key) else {
+            return Ok(None);
+        };
+        let installed = |asset: &Asset| engine_path(asset).is_ok_and(|path| path.is_file());
+        if installed(active) {
+            return Ok(Some(key));
+        }
+        if !offline {
+            return Ok(None);
+        }
+        // Only switch to CPU when the host can take the full model. Another
+        // compatible GPU build can still offload the weights.
+        let fallback = select_engine(self.execution, true, None, visible, supports_sm103)?;
+        let fallback_path = engine_path(fallback)?;
+        if fallback_path.is_file()
+            && (cpu_fits
+                || engine_key(&fallback_path).is_some_and(|key| gpu::compatible(key, visible)))
+        {
+            return Ok(None);
+        }
+        // An installer removes archives as it publishes the executable. Only
+        // wait for it when we cannot restore another build independently.
+        let archive = active.archive()?;
+        let _guard = match cache::lock(&archive) {
+            Err(error) if error.code == "model_busy" => {
+                if cpu_fits && fallback.sha256 != active.sha256 && fallback.archived().await {
+                    return Ok(None);
+                }
+                acquire(&archive, mode, id).await?
+            }
+            result => result?,
+        };
+        if installed(active) {
+            return Ok(Some(key));
+        }
+        if !active.archived().await {
+            return Ok(None);
+        }
+        if let Some(libs) = cuda_libraries(key) {
+            if !libs.archived().await {
+                return Ok(None);
+            }
+        }
+        Ok(Some(key))
     }
-    if !active.archived().await {
-        return Ok(false);
-    }
-    Ok(match cuda_libraries(key) {
-        Some(libs) => libs.archived().await,
-        None => true,
-    })
 }
 
 pub(super) fn preferred_binary() -> CliResult<PathBuf> {

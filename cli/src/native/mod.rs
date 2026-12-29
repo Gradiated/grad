@@ -263,8 +263,13 @@ async fn send_control(mut http: reqwest::Client, op: Control) -> CliResult<Value
                 let Some(error) = v["error"].as_str() else {
                     return Ok(v);
                 };
-                if retried || !matches!(op, Control::Load { .. }) || v["code"] != MANAGER_DRAINING {
-                    return Err(err(error));
+                // Only a local 422 above can trigger protocol negotiation.
+                let code = v["code"]
+                    .as_str()
+                    .filter(|c| *c != SM103_UNSUPPORTED)
+                    .unwrap_or("native_runtime");
+                if retried || !matches!(op, Control::Load { .. }) || code != MANAGER_DRAINING {
+                    return Err(CliError::general(code, error));
                 }
             }
             Err(e) if e.is_connect() || e.is_request() => match op {

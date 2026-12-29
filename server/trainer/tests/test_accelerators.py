@@ -161,13 +161,22 @@ class AcceleratorTests(TorchCase):
         from grad_trainer.backends import lora_kernels, qwen_kernels, torch_common as tc
         from grad_trainer.backends.runtime import AdapterPrecision
 
-        device = torch.device("cuda")
-        model = SimpleNamespace(config=SimpleNamespace(model_type="qwen3"), dtype=torch.bfloat16)
+        device = torch.device("cuda:1")
+        model = SimpleNamespace(config=SimpleNamespace(model_type="qwen3_5"), dtype=torch.bfloat16)
         with (
-            patch.object(tc, "nvidia", return_value=True),
+            patch.object(torch.version, "hip", None),
+            patch.object(torch.cuda, "get_device_capability", return_value=(7, 5)) as capability,
             patch.object(lora_kernels, "install") as projections,
             patch.object(qwen_kernels, "install") as hybrid,
         ):
+            self.assertFalse(AdapterPrecision.configure(device, model, {}, sample_only=False).bf16)
+            capability.assert_called_once_with(device)
+            projections.assert_not_called()
+            hybrid.assert_not_called()
+            capability.return_value = (8, 0)
+            with patch.object(torch.version, "hip", "6.0"):
+                self.assertFalse(AdapterPrecision.configure(device, model, {}, sample_only=False).bf16)
+                capability.assert_called_once_with(device)
             self.assertFalse(AdapterPrecision.configure(device, None, {}, sample_only=True).bf16)
             self.assertFalse(AdapterPrecision.configure(device, model, {"train_multimodal_projector": True}, sample_only=False).bf16)
             model.is_loaded_in_4bit = True

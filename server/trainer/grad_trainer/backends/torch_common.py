@@ -57,6 +57,11 @@ def nvidia(device: torch.device) -> bool:
     return device.type == "cuda" and not torch.version.hip
 
 
+def native_cuda_bf16(device: torch.device) -> bool:
+    # PyTorch's BF16 support check includes emulation. Triton needs native support.
+    return nvidia(device) and torch.cuda.get_device_capability(device)[0] >= 8
+
+
 def pick_dtype(device: torch.device) -> torch.dtype:
     if device.type == "cuda" and torch.cuda.is_bf16_supported():
         return torch.bfloat16
@@ -964,8 +969,7 @@ def _frozen_linear(head: Any, h: torch.Tensor, softcap: float | None = None, tem
         if (
             h.dtype != torch.bfloat16 or head.weight.dtype != h.dtype or softcap or temperature != 1.0
             or not torch.is_autocast_enabled("cuda")
-            # PyTorch can emulate BF16 on older cards. The Triton kernel needs native support.
-            or torch.cuda.get_device_capability(h.device)[0] < 8
+            or not native_cuda_bf16(h.device)
         ):
             return False
         try:

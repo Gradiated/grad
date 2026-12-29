@@ -171,7 +171,10 @@ def warm(device: Any, runs: Sequence[Run] | None = None, *, hidden: int = 256) -
     from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5TextConfig
     from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5TextModel
 
-    dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
+    from .backends import torch_common as tc
+
+    dtype = tc.pick_dtype(device)
+    fused = dtype == torch.bfloat16 and tc.native_cuda_bf16(device)
     models: dict[Shape, Any] = {}
     for shape, rows, tokens, use_cache in passes() if runs is None else runs:
         if shape not in models:
@@ -191,7 +194,7 @@ def warm(device: Any, runs: Sequence[Run] | None = None, *, hidden: int = 256) -
                 linear_value_head_dim=value_dim,
             )
             model = Qwen3_5TextModel(config).to(device=device, dtype=dtype).train()
-            if device.type == "cuda":
+            if fused:
                 from .backends import qwen_kernels
 
                 qwen_kernels.install(model.requires_grad_(False))
@@ -199,23 +202,21 @@ def warm(device: Any, runs: Sequence[Run] | None = None, *, hidden: int = 256) -
         embeds = torch.randn(rows, tokens, hidden, device=device, dtype=dtype, requires_grad=True)
         mask = torch.ones(rows, tokens, device=device, dtype=torch.long)
         mask[1:, tokens // 2 :] = 0  # right padding, as collate_packed pads rows
-        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=fused):
             out = models[shape](inputs_embeds=embeds, attention_mask=mask, use_cache=use_cache)
         out.last_hidden_state.float().square().mean().backward()
         del embeds, mask, out
+    if fused:
+        # One frozen output chunk at the catalog's Qwen3.5 vocabulary
+        # warms both halves of fused cross-entropy, including the VJP.
+        head = torch.nn.Linear(hidden, 248320, bias=False, device=device, dtype=dtype).requires_grad_(False)
+        rows = tc._ce_rows(head, None)
+        h = torch.randn(rows, hidden, device=device, dtype=dtype, requires_grad=True)
+        targets = torch.arange(rows, device=device)
+        with tc.autocast(device):
+            loss, _ = tc.chunked_cross_entropy(head, h, targets)
+        loss.sum().backward()
     if device.type == "cuda":
-        from .backends import torch_common as tc
-
-        if tc.nvidia(device):
-            # One frozen output chunk at the catalog's Qwen3.5 vocabulary
-            # warms both halves of fused cross-entropy, including the VJP.
-            head = torch.nn.Linear(hidden, 248320, bias=False, device=device, dtype=dtype).requires_grad_(False)
-            rows = tc._ce_rows(head, None)
-            h = torch.randn(rows, hidden, device=device, dtype=dtype, requires_grad=True)
-            targets = torch.arange(rows, device=device)
-            with tc.autocast(device):
-                loss, _ = tc.chunked_cross_entropy(head, h, targets)
-            loss.sum().backward()
         torch.cuda.synchronize(device)
 
 

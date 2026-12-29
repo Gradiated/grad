@@ -673,6 +673,7 @@ async fn explicit_override_of_cached_engine_shares_served_worker_and_retunes_idl
     assert_eq!(serving["ok"], true, "{serving}");
     let served = result(&mut grad(&home), &["ps"])["data"][0]["model"].clone();
     std::fs::remove_file(&binary).unwrap();
+    assert_eq!(planned_runtime(&home).await, "ubuntu-x64");
     let original = pid();
     kill_worker(original);
     let response = reqwest::Client::builder()
@@ -738,7 +739,7 @@ fn manager_socket(home: &TempDir) -> String {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn loads_retry_idle_shutdown_but_respect_stop_all() {
     use axum::{routing::post, Json, Router};
-    for code in ["manager_draining", "native_runtime"] {
+    for code in ["manager_draining", "native_runtime", "insufficient_memory"] {
         let home = TempDir::new().unwrap();
         let _stop = StopWorkers(&home);
         let model = home.path().join("revision.gguf");
@@ -777,6 +778,7 @@ async fn loads_retry_idle_shutdown_but_respect_stop_all() {
             assert_eq!(response["data"]["text"], "fresh", "{response}");
         } else {
             assert_eq!(response["error"]["message"], "load rejected", "{response}");
+            assert_eq!(response["error"]["code"], code, "{response}");
         }
     }
 }

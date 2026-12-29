@@ -42,11 +42,11 @@ class AdapterPrecision:
     def configure(cls, device: torch.device, lm: Any, lora: dict[str, Any], *, sample_only: bool) -> AdapterPrecision:
         if (
             not sample_only
-            and tc.nvidia(device)
             and getattr(lm.config, "model_type", None) in ("qwen3", "qwen3_5")
             and not tc.is_quantized(lm)
             and lm.dtype == torch.bfloat16
             and not lora.get("train_multimodal_projector")
+            and tc.native_cuda_bf16(device)
         ):
             from . import lora_kernels, qwen_kernels
 
