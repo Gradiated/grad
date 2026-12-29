@@ -1709,7 +1709,12 @@ async fn raw_config_poll_carries_forward_only_missing_status_on_the_same_run() {
         let id = r.path().rsplit('/').next().unwrap();
         let mut run = json!({"id":id,"cost_usd":0.04});
         match id {
-            "null" => run["status"] = Value::Null,
+            "null" => {
+                run["status"] = Value::Null;
+                run["artifact_id"] = Value::Null;
+                run["error"] = Value::Null;
+                run["current_step"] = Value::Null;
+            }
             "blank" => run["status"] = json!(" "),
             "wrong_type" => run["status"] = json!(false),
             "mismatch" => run["id"] = json!("other"),
@@ -1727,6 +1732,8 @@ async fn raw_config_poll_carries_forward_only_missing_status_on_the_same_run() {
             .await
             .unwrap();
         assert_eq!(response.status_reported, id == "complete");
+        assert_eq!(response.artifact_id_reported, id == "null");
+        assert_eq!(response.error_reported, id == "null");
         assert_eq!(
             response.run.status,
             if id == "complete" {
@@ -1744,10 +1751,14 @@ async fn raw_config_poll_carries_forward_only_missing_status_on_the_same_run() {
         Err(Error::Decode { .. })
     ));
     for id in ["mismatch", "completed_mismatch"] {
-        assert!(matches!(
-            c.runs().poll_with_raw_config(id, &RunStatus::Running).await,
-            Err(error) if error.code() == "run_mismatch"
-        ));
+        let error = c
+            .runs()
+            .poll_with_raw_config(id, &RunStatus::Running)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "run_mismatch");
+        assert!(error.to_string().contains(id));
+        assert!(error.to_string().contains("other"));
     }
 }
 

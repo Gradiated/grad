@@ -491,7 +491,7 @@ async fn submit(
 // values. Report the operation without the body, credentials or query string.
 fn response_error(error: grad_sdk::Error, context: &str) -> CliError {
     match error {
-        grad_sdk::Error::RunMismatch => CliError::general(
+        grad_sdk::Error::RunMismatch { .. } => CliError::general(
             "run_mismatch",
             format!("The server returned a different run while polling {context}."),
         ),

@@ -1699,6 +1699,10 @@ pub struct RunWithRawConfig {
     pub run: Run,
     /// False only when a poll had to carry forward the last known status.
     pub status_reported: bool,
+    /// True if the response supplied `artifact_id`, including an explicit null.
+    pub artifact_id_reported: bool,
+    /// True if the response supplied `error`, including an explicit null.
+    pub error_reported: bool,
     /// Saved configuration before applying SDK defaults or removing placeholders.
     pub raw_config: Value,
     /// The reported cost, including an explicit zero. Omitted or null costs are unknown.
@@ -1757,6 +1761,8 @@ impl<'de> serde::Deserialize<'de> for RunPoll {
             Value::String(status) => !status.trim().is_empty(),
             _ => return Err(serde::de::Error::custom("invalid run status")),
         };
+        let artifact_id_reported = response.get("artifact_id").is_some();
+        let error_reported = response.get("error").is_some();
         let reported_cost_usd = response["cost_usd"].as_f64();
         let run = Run::deserialize(&response);
         let config = response
@@ -1782,6 +1788,8 @@ impl<'de> serde::Deserialize<'de> for RunPoll {
         Ok(Self(RunWithRawConfig {
             run,
             status_reported,
+            artifact_id_reported,
+            error_reported,
             raw_config: config,
             reported_cost_usd,
         }))
@@ -1943,7 +1951,10 @@ impl Runs<'_> {
     ) -> Result<RunWithRawConfig> {
         let RunPoll(mut response) = self.get_as(id).await?;
         if response.run.id != id {
-            return Err(Error::RunMismatch);
+            return Err(Error::RunMismatch {
+                expected: id.to_owned(),
+                actual: response.run.id,
+            });
         }
         if !response.status_reported {
             response.run.status.clone_from(previous);

@@ -2,6 +2,7 @@
 use grad_sdk::ResolvedRunConfig;
 use serde::Deserialize;
 use serde_json::Value;
+use std::collections::BTreeMap;
 
 // Inherit omitted object fields without interpreting lists. In recipe
 // parameters, only interim nulls can also stand for an earlier value.
@@ -45,56 +46,100 @@ fn matching_item(item: &Value, available: &[Option<&Value>]) -> Option<usize> {
     matches.next().is_none().then_some(first)
 }
 
-// A mixed list with holes can hide evaluations or rubric rules. Keep one
-// copy of the last known list while it is incomplete. Only an explicit
-// name can recover a hidden item, never a position or a shared dataset.
+// Keep the last shape of each evaluation, including unresolved rubric
+// slots. A later poll can recover a hidden rule by name, but cannot infer
+// the whole rubric just because the evaluation itself reappeared.
 #[derive(Default)]
-pub(super) struct EvalHistory(Value);
+pub(super) struct EvalHistory(BTreeMap<String, SavedEval>);
+
+#[derive(Default)]
+struct SavedEval {
+    latest: Value,
+    rules: BTreeMap<String, Value>,
+}
 
 impl EvalHistory {
     pub fn reconcile(&mut self, latest: &mut Value, previous: &Value, terminal: bool) {
-        if self.0.is_null() {
+        if self.0.is_empty() {
             if terminal || !incomplete_evals(latest) {
                 return;
             }
-            self.0.clone_from(&previous["checkpoint_evals"]);
+            self.remember(previous);
         }
-        if let Some(items) = latest.get_mut("checkpoint_evals") {
-            recover_named(items, &mut self.0, terminal);
+        if let Some(items) = latest
+            .get_mut("checkpoint_evals")
+            .and_then(Value::as_array_mut)
+        {
+            for item in items {
+                if let Some(saved) = item["name"].as_str().and_then(|name| self.0.get(name)) {
+                    saved.recover(item, terminal);
+                }
+            }
         }
         if terminal || !incomplete_evals(latest) {
-            self.0 = Value::Null;
+            self.0.clear();
+        } else {
+            self.remember(latest);
+        }
+    }
+
+    fn remember(&mut self, config: &Value) {
+        remember_named(&config["checkpoint_evals"], &mut self.0, |saved, item| {
+            if !compatible(item, &saved.latest) {
+                saved.rules.clear();
+            }
+            remember_named(&item["rubric"], &mut saved.rules, Value::clone_from);
+            // An incomplete rubric never rolls back a confirmed limit or version.
+            saved.latest.clone_from(item);
+        });
+    }
+}
+
+// A fully named list establishes membership even when some details are
+// missing. Only a hole can still refer to a name outside the current list.
+fn remember_named<T: Default>(
+    list: &Value,
+    saved: &mut BTreeMap<String, T>,
+    update: impl Fn(&mut T, &Value),
+) {
+    let Some(items) = list.as_array() else {
+        return;
+    };
+    if items.iter().all(|item| has_text(&item["name"])) {
+        saved.retain(|name, _| items.iter().any(|item| item["name"] == name.as_str()));
+    }
+    for item in items {
+        if let Some(name) = item["name"].as_str().filter(|s| !s.trim().is_empty()) {
+            update(saved.entry(name.to_owned()).or_default(), item);
         }
     }
 }
 
-fn recover_named(latest: &mut Value, history: &mut Value, terminal: bool) {
-    let (Some(items), Some(saved)) = (latest.as_array_mut(), history.as_array_mut()) else {
-        return;
-    };
-    for item in items.iter_mut().filter(|item| has_text(&item["name"])) {
-        let Some(old) = saved.iter_mut().find(|old| old["name"] == item["name"]) else {
-            continue;
-        };
-        if !compatible(item, old) {
-            old.clone_from(item);
-            continue;
+impl SavedEval {
+    fn recover(&self, item: &mut Value, terminal: bool) {
+        if !compatible(item, &self.latest) {
+            return;
         }
-        // A null limit on a reappearing evaluation is a placeholder until
-        // the final response, just as it is for a continuously visible one.
-        merge_object_fields(item, old, terminal);
-        if let (Some(rules), Some(prior)) = (item.get_mut("rubric"), old.get_mut("rubric")) {
-            recover_named(rules, prior, terminal);
-        }
-        if !item["rubric"].is_array() || complete_rubric(&item["rubric"]) {
-            old.clone_from(item);
+        merge_object_fields(item, &self.latest, terminal);
+        if let Some(rules) = item.get_mut("rubric").and_then(Value::as_array_mut) {
+            for rule in rules {
+                if let Some(old) = rule["name"].as_str().and_then(|name| self.rules.get(name)) {
+                    if compatible(rule, old) {
+                        merge_object_fields(rule, old, terminal);
+                    } else if !terminal && !complete_rule(rule) && complete_rule(old) {
+                        // A partial change of kind cannot replace a known rule.
+                        // Leave this slot unresolved until a later named update.
+                        *rule = Value::Null;
+                    }
+                }
+            }
         }
     }
 }
 
 // Match known entries first. A null can reuse the old slot only if that
 // entry has not moved elsewhere. One remaining entry is unambiguous.
-fn merge_list(items: &mut [Value], prior: &[Value], final_config: Option<&Value>) {
+fn merge_list(items: &mut [Value], prior: &[Value], confirmed: Option<&Value>) {
     let mut available: Vec<_> = prior.iter().map(Some).collect();
     // Reserve named matches before using weaker identifiers, regardless of
     // response order. Merge in wire order to keep the typed view aligned.
@@ -107,7 +152,7 @@ fn merge_list(items: &mut [Value], prior: &[Value], final_config: Option<&Value>
         }
     }
     // The SDK omits null objects. Only consume a typed entry for a non-null one.
-    let mut typed = final_config.and_then(Value::as_array).into_iter().flatten();
+    let mut typed = confirmed.and_then(Value::as_array).into_iter().flatten();
     for (item, old) in items.iter_mut().zip(matched) {
         if !item.is_null() && !merge(item, old.unwrap_or(&Value::Null), typed.next()) {
             *item = Value::Null;
@@ -133,36 +178,24 @@ fn merge_list(items: &mut [Value], prior: &[Value], final_config: Option<&Value>
 
 // Return false for a placeholder so the parent keeps the previous value
 // (including its absence). Never manufacture an artifact from an empty object.
-pub(super) fn merge(latest: &mut Value, previous: &Value, final_config: Option<&Value>) -> bool {
+pub(super) fn merge(latest: &mut Value, previous: &Value, confirmed: Option<&Value>) -> bool {
     if let Value::Array(items) = latest {
         let prior = previous.as_array().map(Vec::as_slice).unwrap_or_default();
-        merge_list(items, prior, final_config);
-        // A shorter or longer list of placeholders in a progress response
-        // supplies no new information. Keep the saved list, including its
-        // order. Without a saved list, retain the holes as incomplete.
-        if final_config.is_none()
-            && !prior.is_empty()
-            && !items.is_empty()
-            && items.iter().all(Value::is_null)
-        {
-            return false;
-        }
-        return true;
+        merge_list(items, prior, confirmed);
+        // An empty or all-null progress list cannot replace a saved list.
+        // Without prior data, retain any holes as incomplete.
+        return confirmed.is_some() || prior.is_empty() || items.iter().any(|item| !item.is_null());
     }
     let Some(fields) = latest.as_object_mut() else {
         return !latest.is_null();
     };
     fields.retain(|key, field| {
-        let resolved = final_config.map(|config| &config[key]);
+        let resolved = confirmed.map(|config| &config[key]);
         if field.is_null() {
-            // A pinned evaluation always includes its nullable limit.
-            if key == "limit" && previous.get(key).is_none() {
-                return true;
-            }
             return resolved.is_some_and(Value::is_null);
         }
         if key == "recipe_params" {
-            merge_object_fields(field, &previous[key], final_config.is_some());
+            merge_object_fields(field, &previous[key], confirmed.is_some());
             return true;
         }
         // Each optimizer beta has a fixed position. Keep a known sibling

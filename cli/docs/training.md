@@ -67,11 +67,13 @@ The summary groups completed runs by the resolved settings, including the split,
 
 A `null` summary value means the server did not provide a usable value for that setting. Grad uses the expanded request, including inherited settings, to keep different values in separate groups. It lists the contributing run IDs alongside incomplete or ambiguous summaries.
 
-Grad requires a run ID and status at submission. With `--wait`, a later poll that omits the status keeps the last known state and counts toward that run’s transient retry limit. Grad still records the cost, settings and artifact ID returned by the poll. A released artifact ID stays in the report even if the final response omits it.
+Grad requires a run ID and status at submission. With `--wait`, a later poll that omits the status keeps the last known state and counts toward that run’s transient retry limit. Grad still records the cost, settings and artifact ID returned by the poll. An omitted artifact ID preserves the last known ID. A response with a status and an explicit `artifact_id: null` clears it. An explicit `error: null` clears an earlier error even when the status is missing.
 
 Omitted fields and interim nulls preserve earlier settings. A final null clears optional settings such as `max_seq_len` or `reasoning_effort`. Nulls never erase saved seeds, optimizer or adapter values, or required fields. Grad keeps each reported optimizer beta until the server supplies a new number for that position. To disable gradient clipping, set `optimizer.grad_clip: 0`.
 
-Grad matches checkpoint evaluations by name first. It can recover a missing name when exactly one unmatched evaluation uses the reported dataset. An interim list of only nulls preserves the saved evaluations or rubric. If Grad cannot recover an evaluation’s name, dataset, version, limit or complete rubric, it shows the individual run with a warning and excludes it from group statistics. Logger settings do not affect grouping. Lists inside recipe parameters are complete values.
+Grad matches checkpoint evaluations by name first. It can recover a missing name when exactly one unmatched evaluation uses the reported dataset. An empty or all-null list in a progress update preserves the saved evaluations or rubric. Grad remembers changes to the evaluation limit and dataset version even while a rubric is incomplete. Only the submission response or a final status can confirm that `limit: null` means no limit.
+
+If Grad cannot recover an evaluation’s name, dataset, version, limit or complete rubric, it shows the individual run with a warning and excludes it from group statistics. Logger settings do not affect grouping. Lists inside recipe parameters are complete values.
 
 Grad fills missing seeds from the checked plan. If a replay has a different default split and no explicit training seed, the training seed follows the saved split.
 

@@ -1004,6 +1004,90 @@ fn incomplete_poll_keeps_pinned_evaluations_available_for_later_named_updates() 
         vec![hidden.clone(), clear.clone(), Value::Null],
         vec![hidden, clear],
     ];
+    let result = poll_evaluations(updates);
+    let metrics = &result["data"]["metrics"];
+    assert_eq!(
+        metrics[0]["run_ids"],
+        json!(["run_1", "run_2", "run_3", "run_4", "run_6", "run_8"])
+    );
+    assert_eq!(metrics[1]["run_ids"], json!(["run_5"]));
+    assert_eq!(metrics[2]["run_ids"], json!(["run_9"]));
+    assert_eq!(metrics.as_array().unwrap().len(), 3);
+    assert_eq!(result["warnings"].as_array().unwrap().len(), 1);
+    assert!(result["warnings"].to_string().contains("study-007"));
+    assert_eq!(result["data"]["runs"][6]["metric_value"], 7.0);
+}
+
+#[test]
+fn evaluation_updates_survive_an_incomplete_rubric_and_a_hidden_evaluation() {
+    let partial = json!([{"name":"a","limit":20,"rubric":[{"name":"quality"},null]},null]);
+    let hidden = json!([{"name":"b"},null,null]);
+    let restored = json!([{"name":"a","rubric":[{"name":"quality"}]},{"name":"b"}]);
+    let result = poll_evaluations([
+        vec![Value::Null],
+        vec![json!([{"name":"a","limit":20},{"name":"b"}])],
+        vec![partial.clone(), hidden.clone(), restored.clone()],
+        // A name alone cannot tell us whether the missing rule was removed.
+        vec![partial, hidden.clone(), json!([{"name":"a"},{"name":"b"}])],
+        vec![json!([{"name":"a","dataset_version":3,
+            "rubric":[{"name":"quality","validator":"json"}]},null])],
+        vec![
+            json!([{"name":"a","dataset_version":3,
+                "rubric":[{"name":"quality","validator":"json"},null]},null]),
+            hidden.clone(),
+            restored.clone(),
+        ],
+        // A replacement rule with no unidentified slots retires the old name.
+        vec![
+            json!([{"name":"a","rubric":[{"name":"new"}]},null]),
+            hidden,
+            restored,
+        ],
+    ]);
+    let metrics = &result["data"]["metrics"];
+    assert_eq!(metrics[0]["run_ids"], json!(["run_1"]));
+    assert_eq!(metrics[1]["run_ids"], json!(["run_2", "run_3"]));
+    assert_eq!(metrics[1]["mean"], 2.5);
+    assert_eq!(metrics[2]["run_ids"], json!(["run_5", "run_6"]));
+    assert_eq!(metrics.as_array().unwrap().len(), 3);
+    assert_eq!(result["warnings"].as_array().unwrap().len(), 2);
+    assert!(result["warnings"].to_string().contains("study-004"));
+    assert!(result["warnings"].to_string().contains("study-007"));
+    assert_eq!(result["data"]["runs"][3]["metric_value"], 4.0);
+}
+
+#[test]
+fn progress_placeholders_do_not_pin_limits_or_discard_saved_lists_and_rules() {
+    let new = json!([pinned_eval("new", "d", None)]);
+    let changed = json!([{"name":"a","rubric":[{"name":"quality","kind":"judge"},null]},null]);
+    let names = json!([{"name":"a","rubric":[{"name":"quality"}]},{"name":"b"}]);
+    let result = poll_evaluations([
+        vec![Value::Null],
+        vec![json!([]), Value::Null],
+        vec![json!([{"name":"a","rubric":[]},null]), Value::Null],
+        vec![new.clone(), Value::Null],
+        vec![new.clone(), new.clone()],
+        vec![new],
+        vec![changed.clone(), names.clone()],
+        vec![changed.clone(), json!([{"name":"b"},null,null]), names],
+        vec![changed, Value::Null],
+        vec![json!([])],
+    ]);
+    let metrics = &result["data"]["metrics"];
+    assert_eq!(
+        metrics[0]["run_ids"],
+        json!(["run_1", "run_2", "run_3", "run_7", "run_8"])
+    );
+    assert_eq!(metrics[1]["run_ids"], json!(["run_5", "run_6"]));
+    assert_eq!(metrics[2]["run_ids"], json!(["run_10"]));
+    assert_eq!(metrics.as_array().unwrap().len(), 3);
+    assert_eq!(result["warnings"].as_array().unwrap().len(), 2);
+    for name in ["study-004", "study-009"] {
+        assert!(result["warnings"].to_string().contains(name));
+    }
+}
+
+fn poll_evaluations<const N: usize>(updates: [Vec<Value>; N]) -> Value {
     let polls = updates.each_ref().map(|_| AtomicUsize::new(0));
     let server = MockServer::start(move |r| {
         if r.path() == CREATE {
@@ -1035,23 +1119,13 @@ fn incomplete_poll_keeps_pinned_evaluations_available_for_later_named_updates() 
         }
         Reply::json(200, run)
     });
-    let result = train(
+    let seeds: Vec<_> = (1..=N).collect();
+    train(
         &server,
-        "sweep: {seed: [1,2,3,4,5,6,7,8,9]}",
+        &format!("sweep: {{seed: {seeds:?}}}"),
         &["--wait"],
         0,
-    );
-    let metrics = &result["data"]["metrics"];
-    assert_eq!(
-        metrics[0]["run_ids"],
-        json!(["run_1", "run_2", "run_3", "run_4", "run_6", "run_8"])
-    );
-    assert_eq!(metrics[1]["run_ids"], json!(["run_5"]));
-    assert_eq!(metrics[2]["run_ids"], json!(["run_9"]));
-    assert_eq!(metrics.as_array().unwrap().len(), 3);
-    assert_eq!(result["warnings"].as_array().unwrap().len(), 1);
-    assert!(result["warnings"].to_string().contains("study-007"));
-    assert_eq!(result["data"]["runs"][6]["metric_value"], 7.0);
+    )
 }
 
 #[test]
@@ -1287,19 +1361,54 @@ fn missing_poll_status_preserves_progress_and_does_not_interrupt_siblings() {
 }
 
 #[test]
+fn explicit_artifact_nulls_remove_stale_references_but_omissions_keep_them() {
+    let first = AtomicBool::new(true);
+    let server = MockServer::start(move |r| match r.path() {
+        CREATE => {
+            let seed = &r.json()["recipe"]["seed"];
+            Reply::json(
+                202,
+                json!({"id":format!("run_{seed}"),"status":"running",
+                "artifact_id":format!("study@{seed}")}),
+            )
+        }
+        "/v1/runs/run_1" => Reply::json(
+            200,
+            json!({"id":"run_1","status":"failed","artifact_id":null}),
+        ),
+        "/v1/runs/run_2" if first.swap(false, Ordering::SeqCst) => Reply::json(
+            200,
+            json!({"id":"run_2","status":"running","artifact_id":null}),
+        ),
+        "/v1/runs/run_2" => Reply::json(200, json!({"id":"run_2","status":"cancelled"})),
+        "/v1/runs/run_3" => Reply::json(200, json!({"id":"run_3","status":"completed"})),
+        _ => reply(r),
+    });
+    let result = train(&server, SEEDS, &["--wait"], 7);
+    let runs = &result["error"]["details"]["runs"];
+    assert!(runs[0]["artifact_id"].is_null());
+    assert!(runs[1]["artifact_id"].is_null());
+    assert_eq!(runs[2]["artifact_id"], "study@3");
+}
+
+#[test]
 fn repeated_missing_status_respects_timeout_and_retains_running_state() {
     let server = MockServer::start(|r| match r.path() {
-        CREATE => Reply::json(
-            202,
-            json!({"id":"run_1","status":"running",
-            "artifact_id":"study@1","error":"retrying"}),
-        ),
+        CREATE => {
+            let seed = &r.json()["recipe"]["seed"];
+            Reply::json(
+                202,
+                json!({"id":format!("run_{seed}"),"status":"running",
+            "artifact_id":format!("study@{seed}"),"error":"retrying"}),
+            )
+        }
         "/v1/runs/run_1" => Reply::json(200, json!({"id":"run_1","status":null})),
+        "/v1/runs/run_2" => Reply::json(200, json!({"id":"run_2","error":null})),
         _ => reply(r),
     });
     let result = train(
         &server,
-        "sweep: {seed: [1]}",
+        "sweep: {seed: [1,2]}",
         &["--wait", "--timeout", "1"],
         1,
     );
@@ -1310,6 +1419,11 @@ fn repeated_missing_status_respects_timeout_and_retains_running_state() {
         "study@1"
     );
     assert_eq!(result["error"]["details"]["runs"][0]["error"], "retrying");
+    assert!(result["error"]["details"]["runs"][1]["error"].is_null());
+    assert_eq!(
+        result["error"]["details"]["runs"][1]["artifact_id"],
+        "study@2"
+    );
 }
 
 #[test]

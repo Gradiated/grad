@@ -3,7 +3,7 @@ use super::settings;
 use crate::output::{num, opt, usd, CliError, CliResult, Out};
 use crate::tui::inline::sanitize_inline_text;
 use grad_sdk::{
-    DatasetSnapshot, PlanRunRequest, PlanRunResponse, ResolvedRunConfig, Run, RunStatus,
+    DatasetSnapshot, PlanRunRequest, PlanRunResponse, ResolvedRunConfig, RunStatus,
     RunWithRawConfig,
 };
 use serde::Serialize;
@@ -173,21 +173,16 @@ impl Trial {
 
     pub fn record(
         &mut self,
-        response: RunWithRawConfig,
+        mut response: RunWithRawConfig,
         req: &PlanRunRequest,
         axes: &BTreeSet<String>,
     ) -> CliResult {
-        let RunWithRawConfig {
-            mut run,
-            raw_config: mut raw,
-            reported_cost_usd,
-            status_reported,
-            ..
-        } = response;
-        let resolved = std::mem::take(&mut run.resolved_config);
-        let terminal = run.status.is_terminal();
+        let initial = self.run_id.is_none();
+        let terminal = response.run.status.is_terminal();
+        let mut raw = response.raw_config.take();
+        let resolved = std::mem::take(&mut response.run.resolved_config);
         // Retain the run ID even if the server returned contradictory seeds.
-        self.record_status(run, reported_cost_usd, status_reported);
+        self.record_status(response);
         if raw == self.saved {
             return Ok(());
         }
@@ -202,8 +197,10 @@ impl Trial {
         if fields.get("seed").is_some_and(Value::is_null) {
             fields.remove("seed");
         }
-        let final_config = terminal.then(|| json!(resolved));
-        if !settings::merge(&mut raw, &self.saved, final_config.as_ref()) {
+        // Creation (including an idempotent replay) and the terminal poll
+        // can confirm nullable settings. Progress nulls are placeholders.
+        let confirmed = (initial || terminal).then(|| json!(resolved));
+        if !settings::merge(&mut raw, &self.saved, confirmed.as_ref()) {
             return Ok(());
         }
         self.eval_history.reconcile(&mut raw, &self.saved, terminal);
@@ -256,19 +253,23 @@ impl Trial {
         Ok(())
     }
 
-    fn record_status(&mut self, run: Run, reported_cost_usd: Option<f64>, status_reported: bool) {
+    fn record_status(&mut self, response: RunWithRawConfig) {
+        let run = response.run;
         self.run_id = Some(run.id);
         self.status = Some(run.status);
-        if status_reported || run.error.is_some() {
+        if response.status_reported || response.error_reported {
             self.error = run.error;
         }
-        // A released artifact can be observed before the terminal status.
-        if let Some(id) = run.artifact_id.filter(|id| !id.trim().is_empty()) {
-            self.artifact_id = Some(id);
+        match run.artifact_id {
+            Some(id) if !id.trim().is_empty() => self.artifact_id = Some(id),
+            None if response.status_reported && response.artifact_id_reported => {
+                self.artifact_id = None;
+            }
+            _ => {}
         }
         // The run's token count is cumulative across attempts at a fixed
         // price. A stale poll cannot reduce a previously reported cost.
-        if let Some(cost) = reported_cost_usd {
+        if let Some(cost) = response.reported_cost_usd {
             self.cost_usd = Some(self.cost_usd.map_or(cost, |previous| previous.max(cost)));
         }
         if let Some(report) = &run.eval_report {
