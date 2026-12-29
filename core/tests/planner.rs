@@ -641,13 +641,42 @@ fn preference_pairs_strip_a_repeated_prompt_before_estimation() {
         "rejected":[{"role":"user","content":"Q"},{"role":"assistant","content":"no"}]
     });
     let p = plan(&req, &[simple], 1).unwrap();
-    assert_eq!(p, plan(&req, &[repeated], 1).unwrap());
-    assert!(plan(
-        &req,
-        &[json!({"prompt":"Q","chosen":"yes","rejected":"yes"})],
-        1
-    )
-    .is_err());
+    assert_eq!(p, plan(&req, std::slice::from_ref(&repeated), 1).unwrap());
+    let implicit = json!({"chosen":repeated["chosen"],"rejected":repeated["rejected"]});
+    assert_eq!(p, plan(&req, &[implicit], 1).unwrap());
+
+    for identical in [
+        json!({"prompt":"Q","chosen":"yes","rejected":"yes"}),
+        json!({"chosen":repeated["chosen"],"rejected":repeated["chosen"]}),
+    ] {
+        let error = plan(&req, &[identical], 1).unwrap_err().to_string();
+        assert!(error.contains("are identical"), "{error}");
+    }
+}
+
+#[test]
+fn dpo_mixed_dataset_counts_only_valid_preference_pairs() {
+    let mut req = request(json!({"kind":"dpo"}));
+    req["split"] = json!({"eval_fraction":0});
+    let valid = json!({"prompt":"2+2?","chosen":"4","rejected":"3"});
+    let clean = plan(&req, std::slice::from_ref(&valid), 1).unwrap();
+    let records = [
+        valid,
+        json!({"prompt":"2+2?","chosen":"4","rejected":"4"}),
+        json!({"prompt":"2+2?","chosen":"4","rejected":"  "}),
+    ];
+    assert_eq!(plan(&req, &records[..2], 1).unwrap()["usable_records"], 1);
+    let mixed = plan(&req, &records, 1).unwrap();
+    assert_eq!(mixed["usable_records"], 1);
+    assert_eq!(mixed["estimated_steps"], clean["estimated_steps"]);
+    assert_eq!(mixed["estimated_tokens"], clean["estimated_tokens"]);
+    let warnings = mixed["warnings"].to_string();
+    assert!(warnings.contains("2 of 3 records"), "{warnings}");
+    assert!(warnings.contains("are identical"), "{warnings}");
+    assert!(
+        warnings.contains("non-empty 'rejected' response"),
+        "{warnings}"
+    );
 }
 
 #[test]

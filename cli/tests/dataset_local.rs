@@ -53,6 +53,44 @@ fn sft_validation_distinguishes_eligibility_from_tokenization() {
 }
 
 #[test]
+fn dpo_validation_explains_invalid_preference_responses() {
+    let home = TempDir::new().unwrap();
+    let path = home.path().join("preference.jsonl");
+    for (chosen, rejected, reason) in [
+        ("4", "4", "are identical"),
+        ("", "3", "non-empty 'chosen' response"),
+        ("4", "", "non-empty 'rejected' response"),
+    ] {
+        let row = json!({"prompt":"2+2?","chosen":chosen,"rejected":rejected});
+        std::fs::write(&path, row.to_string()).unwrap();
+        let output = command(&home, &["validate", "preference.jsonl", "--recipe", "dpo"]);
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(output.status.code(), Some(2), "{error}");
+        assert!(error.contains(reason), "{error}");
+    }
+}
+
+#[test]
+fn dpo_validation_accepts_distinct_tool_calls_without_text() {
+    let home = TempDir::new().unwrap();
+    let answer = |arguments| {
+        json!([{"role":"assistant","content":"","tool_calls":[{"id":"c1","type":"function",
+            "function":{"name":"calculate","arguments":arguments}}]}])
+    };
+    let row = json!({
+        "prompt":"2+2?",
+        "chosen":answer(r#"{"value":4}"#),
+        "rejected":answer(r#"{"value":3}"#)
+    });
+    std::fs::write(home.path().join("tools.jsonl"), row.to_string()).unwrap();
+    let result = data(
+        &home,
+        &["validate", "tools.jsonl", "--recipe", "dpo", "--json"],
+    );
+    assert_eq!(result["usable_records"], 1);
+}
+
+#[test]
 fn inspect_and_validate_do_not_print_record_values() {
     let home = TempDir::new().unwrap();
     let example = json!({"messages":[{"role":"user","content":"private fixture"},{"role":"assistant","content":"Hi"}]});

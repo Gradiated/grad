@@ -275,14 +275,25 @@ fn has_target(chat: &[Value]) -> bool {
 
 /// Full conversation preference pairs can include the prompt on both sides.
 fn pair(r: &Value) -> (Vec<Value>, Vec<Value>, Vec<Value>) {
-    let chosen = messages(&r["chosen"], "assistant");
-    let rejected = messages(&r["rejected"], "assistant");
+    let response = |value: &Value| match value.as_str() {
+        Some(text) if text.trim().is_empty() => Vec::new(),
+        _ => messages(value, "assistant"),
+    };
+    let chosen = response(&r["chosen"]);
+    let rejected = response(&r["rejected"]);
     let mut n = chosen
         .iter()
         .zip(&rejected)
         .take_while(|(a, b)| a == b)
         .count();
-    let Some(prompt) = r.get("prompt").or_else(|| r.get("messages")) else {
+    let prompt = r.get("prompt").or_else(|| r.get("messages"));
+    let identical = n == chosen.len() && n == rejected.len();
+    if identical || (prompt.is_some() && n == chosen.len().min(rejected.len())) {
+        while n > 0 && chosen[n - 1]["role"] == "assistant" {
+            n -= 1;
+        }
+    }
+    let Some(prompt) = prompt else {
         return (
             chosen[..n].to_vec(),
             chosen[n..].to_vec(),
@@ -290,11 +301,6 @@ fn pair(r: &Value) -> (Vec<Value>, Vec<Value>, Vec<Value>) {
         );
     };
     let mut prompt = messages(prompt, "user");
-    if n == chosen.len().min(rejected.len()) {
-        while n > 0 && chosen[n - 1]["role"] == "assistant" {
-            n -= 1;
-        }
-    }
     let prefix = &chosen[..n];
     if n > 0
         && n < chosen.len().min(rejected.len())
@@ -364,15 +370,24 @@ impl Counts {
         a: &[Value],
         b: &[Value],
         eval: bool,
-    ) -> Result<()> {
-        if prompt.is_empty() || a.is_empty() || b.is_empty() || a == b {
-            return Ok(());
+    ) -> Result<Option<&'static str>> {
+        if prompt.is_empty() {
+            return Ok(Some("record needs a prompt for its preference responses"));
+        }
+        if a.is_empty() {
+            return Ok(Some("record needs a non-empty 'chosen' response"));
+        }
+        if b.is_empty() {
+            return Ok(Some("record needs a non-empty 'rejected' response"));
+        }
+        if a == b {
+            return Ok(Some("chosen and rejected responses are identical"));
         }
         self.items += usize::from(!eval);
         for side in [a, b] {
             self.add(render.chat(&[prompt, side].concat(), &[])?, eval);
         }
-        Ok(())
+        Ok(None)
     }
 
     fn grpo(
@@ -536,8 +551,7 @@ pub(super) fn measure_rows(
                         || (r["chosen"].is_array() && r["rejected"].is_array()))
                 {
                     let (p, a, b) = pair(r);
-                    counts.preference(&render, &p, &a, &b, eval)?;
-                    None
+                    counts.preference(&render, &p, &a, &b, eval)?
                 } else if let Some(score) =
                     recipe.rubric.as_ref().and_then(|k| r["scores"][k].as_f64())
                 {
@@ -678,7 +692,7 @@ pub(super) fn measure_rows(
             if !group.rejected.is_empty() {
                 counts.usable += 1;
                 for loser in group.rejected {
-                    counts.preference(
+                    let _ = counts.preference(
                         &render,
                         array(&winner["input"]["messages"]),
                         array(&winner["output"]["turns"]),
