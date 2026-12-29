@@ -92,6 +92,28 @@ fn prefer_mlx_cache(quant: Option<Quantization>, cached: impl Fn(Execution, &str
     !available(Execution::LlamaCpp) && available(Execution::Mlx)
 }
 
+impl Settings {
+    fn active_runtime(&self) -> Option<&str> {
+        // Managers from before SM 10.3 support only sent a runtime for
+        // compact CPU workers. Their only CUDA build was the portable one.
+        self.managed_runtime
+            .as_deref()
+            .or_else(|| (self.execution == Execution::LlamaCpp).then_some("cuda-x64"))
+    }
+
+    fn compatible(&self, plan: Option<&Recommendation>, usage: Usage, opts: &DownloadArgs) -> bool {
+        if let Some(plan) = plan {
+            return self.context == plan.context && self.quant == plan.quant;
+        }
+        self.context == context(usage, opts.context, Some(self.context))
+            && match opts.quantization {
+                Some(Quantization::Q4) => matches!(self.quant.as_str(), "q4" | "q4_k_m"),
+                Some(Quantization::Q8) => matches!(self.quant.as_str(), "q8" | "q8_0"),
+                _ => true,
+            }
+    }
+}
+
 impl Snapshot {
     // A replacement can reclaim its own worker, but no other model's budget.
     // The manager checks again after the old process has actually exited.
@@ -277,8 +299,8 @@ pub async fn prepare(
     };
     let result = async {
         let active = state.loaded.get(id)
-            .filter(|s| s.execution == execution)
-            .and_then(|s| s.managed_runtime.as_deref());
+            .filter(|s| s.execution == execution && s.compatible(plan.as_ref(), usage, opts))
+            .and_then(Settings::active_runtime);
         let (binary, managed) = match execution {
             Execution::Mlx => (engine::mlx_binary()?, true),
             _ => assets::binary(execution, opts.offline, active)?,
@@ -444,6 +466,9 @@ fn growing_agent_context_respects_cached_and_explicit_precision() {
         estimated_bytes: memory::estimate(id, q8, TEXT_CONTEXT),
         in_use: false,
     };
+    assert_eq!(active.active_runtime(), Some("cuda-x64"));
+    assert!(active.compatible(None, Usage::Text, &DownloadArgs::default()));
+    assert!(!active.compatible(None, Usage::Agent, &DownloadArgs::default()));
     let mut snapshot = Snapshot {
         available: memory::estimate(id, q8, AGENT_CONTEXT) - active.estimated_bytes,
         loaded: BTreeMap::from([(id.into(), active)]),
@@ -451,6 +476,7 @@ fn growing_agent_context_respects_cached_and_explicit_precision() {
     let mut opts = DownloadArgs::default();
     let plan = snapshot.recommend(id, Usage::Agent, &opts).unwrap();
     assert_eq!((plan.quant, plan.fits), ("q4", Some(true)));
+    assert!(!snapshot.loaded[id].compatible(Some(&plan), Usage::Agent, &opts));
     snapshot.reuse_catalog(id, &plan, plan.execution).unwrap();
 
     let release: Value = serde_json::from_str(include_str!("releases.json")).unwrap();

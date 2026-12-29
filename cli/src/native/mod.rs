@@ -216,21 +216,21 @@ async fn control(op: Control) -> CliResult<Value> {
     let mut payload = serde_json::to_value(&op).map_err(err)?;
     if let Control::Load { spec, access, .. } = &op {
         // Earlier GPU-aware managers do not recognize the SM 10.3 release hash.
-        payload["op"] = json!(
-            if assets::engine_key(&spec.binary) == Some("cuda-sm103-x64") {
-                "load_sm103"
-            } else if assets::gpu::is_gpu_binary(&spec.binary) {
-                "load_gpu"
-            } else if matches!(access, Access::Serve { named: true, .. }) {
-                "load_named"
-            } else if spec.version.is_some() || spec.adapter.is_some() {
-                "load_adapter"
-            } else if spec.execution != Execution::LlamaCpp {
-                "load_planned"
-            } else {
-                "load"
-            }
-        );
+        payload["op"] = json!(if spec.managed
+            && assets::engine_key(&spec.binary) == Some("cuda-sm103-x64")
+        {
+            "load_sm103"
+        } else if assets::gpu::is_gpu_binary(&spec.binary) {
+            "load_gpu"
+        } else if matches!(access, Access::Serve { named: true, .. }) {
+            "load_named"
+        } else if spec.version.is_some() || spec.adapter.is_some() {
+            "load_adapter"
+        } else if spec.execution != Execution::LlamaCpp {
+            "load_planned"
+        } else {
+            "load"
+        });
     }
     let send = || http.post(format!("{BASE}/control")).json(&payload).send();
     // An idle manager may exit between the socket probe and the first request.
