@@ -310,6 +310,15 @@ class LoraEngine:
             model, lora = runtime.adapter.attach(
                 base, resolved, adapter, adapter_dir, checkpointing, sample_only=sample_only
             )
+        if (
+            not sample_only
+            and tc.nvidia(device)
+            and getattr(base.config, "model_type", None) == "qwen3_5"
+            and not getattr(base, "is_loaded_in_4bit", False)
+        ):
+            from .backends import qwen_conv
+
+            qwen_conv.install(base)
         engine = cls(
             runtime=runtime,
             resolved=resolved,

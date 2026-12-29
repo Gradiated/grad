@@ -59,13 +59,14 @@ Run = tuple[Shape, int, int, bool]
 def passes(shapes: Sequence[Shape] = SHAPES) -> list[Run]:
     """(head layout, rows, tokens per row, use_cache) to run, most costly first, so a warm-up stopped
     part way (a job arrived) has done what saves the most."""
-    runs = [(shape, 2, 512, use_cache) for shape in shapes for use_cache in (True, False)]
+    # The uncached batch must be large enough to exercise the training convolution.
+    runs = [(shape, 2, 512 if use_cache else 4096, use_cache) for shape in shapes for use_cache in (True, False)]
     runs += [(shapes[0], 1, tokens, False) for tokens in L2NORM_TOKENS]
     runs += [(shape, rows, 64, False) for shape in shapes for rows in ROWS if rows != 2]
     return runs
 
 #: Bump to rewarm every worker when the warm-up itself changes.
-VERSION = 1
+VERSION = 2
 
 _PACKAGES = ("torch", "triton", "fla-core", "transformers")
 _MODULES = ("torch", "triton", "fla", "transformers")  # what those packages import as
@@ -188,7 +189,12 @@ def warm(device: Any, runs: Sequence[Run] | None = None, *, hidden: int = 256) -
                 linear_key_head_dim=key_dim,
                 linear_value_head_dim=value_dim,
             )
-            models[shape] = Qwen3_5TextModel(config).to(device=device, dtype=dtype).train()
+            model = Qwen3_5TextModel(config).to(device=device, dtype=dtype).train()
+            if device.type == "cuda":
+                from .backends import qwen_conv
+
+                qwen_conv.install(model.requires_grad_(False))
+            models[shape] = model
         embeds = torch.randn(rows, tokens, hidden, device=device, dtype=dtype, requires_grad=True)
         mask = torch.ones(rows, tokens, device=device, dtype=torch.long)
         mask[1:, tokens // 2 :] = 0  # right padding, as collate_packed pads rows

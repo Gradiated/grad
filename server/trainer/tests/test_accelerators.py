@@ -38,6 +38,59 @@ class AcceleratorTests(TorchCase):
             self.assertEqual(resumed.params[key].device, param.device)
             self.assertTrue(torch.equal(resumed.params[key], param))
 
+    def test_qwen_conv_is_local_to_the_layer_and_preserves_cache_dispatch(self):
+        import sys
+        from types import SimpleNamespace
+
+        import torch
+        import torch.nn.functional as F
+        from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5GatedDeltaNet, Qwen3_5TextConfig
+
+        from grad_trainer.backends import qwen_conv
+
+        config = Qwen3_5TextConfig(
+            hidden_size=16, linear_num_key_heads=1, linear_num_value_heads=1,
+            linear_key_head_dim=8, linear_value_head_dim=8, num_hidden_layers=1,
+            layer_types=["linear_attention"],
+        )
+        layer = Qwen3_5GatedDeltaNet(config, 0).bfloat16().requires_grad_(False)
+        other = Qwen3_5GatedDeltaNet(config, 0)
+        function_name = "causal_conv1d_forward"
+        original = layer._kernel_funcs[function_name]
+        untouched = other._kernel_funcs[function_name]
+
+        def convolution(x, weight, bias):
+            self.assertEqual(x.shape, (2, 9, 24))
+            out = F.conv1d(x.transpose(1, 2), weight[:, None], bias, padding=3, groups=24)
+            return out[:, :, :9].transpose(1, 2), None
+
+        kernel = Mock(side_effect=convolution)
+        package = SimpleNamespace(causal_conv1d=kernel)
+        with patch("importlib.util.find_spec", return_value=None), patch.dict(
+            sys.modules, {"fla.modules.causal_conv1d": package}
+        ):
+            qwen_conv.install(layer)
+            qwen_conv.install(layer)
+        self.assertIs(other._kernel_funcs[function_name], untouched)
+        wrapper = layer._kernel_funcs[function_name]
+        self.assertIs(wrapper.original, original)
+        x = torch.randn(2, 9, 24, dtype=torch.bfloat16, requires_grad=True).transpose(1, 2)
+        expected = original(layer.conv1d, x, None, 0, activation="silu")
+        with patch.object(qwen_conv, "nvidia", return_value=True):
+            torch.testing.assert_close(wrapper(layer.conv1d, x, None, 0, activation="silu"), expected)
+            kernel.assert_not_called()
+        with patch.object(qwen_conv, "nvidia", return_value=True), patch.object(qwen_conv, "_MIN_ELEMENTS", 0):
+            actual = wrapper(layer.conv1d, x, None, 0, activation="silu")
+            torch.testing.assert_close(actual, expected)
+            for out in (actual, expected):
+                self.assertTrue(out.requires_grad)
+            torch.testing.assert_close(torch.autograd.grad(actual.sum(), x), torch.autograd.grad(expected.sum(), x))
+            cache = object()
+            with patch.object(original, "forward", return_value=expected) as fallback:
+                wrapper(layer.conv1d, x, cache, 0, activation="silu")
+                fallback.assert_called_once_with(layer.conv1d, x, cache, 0, activation="silu")
+        kernel.assert_called_once()
+
     def test_loss_diagnostics_stay_on_devices_without_fp64(self):
         import torch
         from grad_trainer import losses
