@@ -668,8 +668,26 @@ async fn explicit_override_of_cached_engine_shares_served_worker_and_retunes_idl
         assert!(!args().contains(flag));
     }
 
-    // The manager must retain the override's original cache identity even
-    // when the symlink and its target can no longer be resolved.
+    // Restart from the canonical executable after the cache symlink disappears.
+    let serving = result(grad(&home).env("GRAD_LLAMA_SERVER", &link), &serve);
+    assert_eq!(serving["ok"], true, "{serving}");
+    let served = result(&mut grad(&home), &["ps"])["data"][0]["model"].clone();
+    std::fs::remove_file(&binary).unwrap();
+    let original = pid();
+    kill_worker(original);
+    let response = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .unwrap()
+        .post(format!("http://127.0.0.1:{port}/v1/chat/completions"))
+        .json(&serde_json::json!({"model":served,"messages":[{"role":"user","content":"test"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert!(response.status().is_success(), "{response:?}");
+    assert_ne!(pid(), original);
+
+    // The replacement still reports the admitted build after eviction.
     std::fs::remove_dir_all(&dir).unwrap();
     use sha2::{Digest, Sha256};
     let root = home
@@ -683,6 +701,8 @@ async fn explicit_override_of_cached_engine_shares_served_worker_and_retunes_idl
     );
     let snapshot: Value = reqwest::Client::builder()
         .unix_socket(socket)
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .unwrap()
         .post("http://localhost/control")

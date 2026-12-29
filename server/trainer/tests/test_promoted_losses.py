@@ -171,7 +171,7 @@ class PromotedLossesTests(TorchCase):
 
         from grad_trainer.backends import torch_common as tc
         from grad_trainer.losses import KTO
-        from grad_trainer.multimodal import MediaItem
+        from grad_trainer.multimodal import MAX_AUDIO_PER_DATUM, MAX_IMAGES_PER_DATUM, MediaItem
 
         eng = engine()
         self.addCleanup(eng.close)
@@ -194,6 +194,23 @@ class PromotedLossesTests(TorchCase):
                 self.assertEqual(forward.call_count, 4)
                 self.assertAlmostEqual(result["loss"], split["loss"], places=6)
                 self.assertAlmostEqual(result["kl_ref"], split["kl_ref"], places=6)
+
+            # Even within the token budget, a full media batch needs to
+            # release the text graph before training the media encoder.
+            eng.micro_batch_tokens = 3 * max(len(d.tokens) for d in rows)
+            for item, count in (
+                (rows[1].media[0], MAX_IMAGES_PER_DATUM),
+                (MediaItem("audio", "audio/wav", b""), MAX_AUDIO_PER_DATUM),
+            ):
+                media_row = replace(rows[1], media=(item,) * count)
+                batch = [rows[0], media_row, media_row]
+                forward.reset_mock()
+                score = eng.forward_backward(batch, KTO(), backward=False)
+                self.assertEqual(forward.call_count, 2)
+                forward.reset_mock()
+                trained = eng.forward_backward(batch, KTO())
+                self.assertEqual(forward.call_count, 4)
+                self.assertAlmostEqual(score["loss"], trained["loss"], places=6)
 
     def test_kto_saved_forwards_restore_grad_mode_and_roll_back_on_abort(self) -> None:
         from dataclasses import replace

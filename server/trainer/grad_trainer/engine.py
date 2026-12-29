@@ -564,11 +564,14 @@ class LoraEngine:
             )
             if prepared.needs_batch_context and groups:
                 # A mixed batch can split solely to keep text on varlen attention.
-                # Retain both graphs only within a single padded batch's budget.
+                # Token counts don't bound encoder activations. During training,
+                # retain a text graph alongside at most one media datum, which
+                # has its own (smaller) image and audio limits.
+                media_rows = sum(bool(datums[i].media) for i in examples)
                 combined = (
                     self.varlen and len(groups) == 2
-                    and any(datums[i].media for i in examples)
-                    and any(not datums[i].media for i in examples)
+                    and 0 < media_rows < len(examples)
+                    and (not backward or media_rows == 1)
                     and len(examples) * max(len(datums[i].tokens) for i in examples) <= self.micro_batch_tokens
                 )
                 if len(groups) == 1 or combined:

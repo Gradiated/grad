@@ -50,6 +50,15 @@ impl Pending {
     }
 
     fn new(spec: &Spec, revision: &Revision, serving: bool) -> Arc<Self> {
+        Self::with_runtime(spec, revision, serving, assets::managed_runtime(spec))
+    }
+
+    fn with_runtime(
+        spec: &Spec,
+        revision: &Revision,
+        serving: bool,
+        managed_runtime: Option<String>,
+    ) -> Arc<Self> {
         // Reserve the minimum only while the fitter is still choosing a placement.
         let initial = assets::gpu::can_offload(spec).then(|| memory::HostProjection {
             bytes: memory::minimum_host(spec.base.as_ref().unwrap_or(&spec.model)),
@@ -61,7 +70,7 @@ impl Pending {
             serving,
             gpu: std::sync::Mutex::new(initial.map(|host| (0, host))),
             settings: plan::Settings {
-                managed_runtime: assets::managed_runtime(spec),
+                managed_runtime,
                 execution: spec.execution,
                 context: spec.context,
                 quant: spec.quant.clone(),
@@ -270,7 +279,13 @@ impl Manager {
         }
         let reservation = calibration::reserve_worker()?;
         let (spec, env) = (spec.clone(), env.clone());
-        let pending = Pending::new(&spec, &revision, serving);
+        // Recovery can still launch the resolved executable after its cache
+        // symlink is gone. Keep its identity throughout the restart.
+        let pending = if replacing {
+            Pending::new(&spec, &revision, serving)
+        } else {
+            Pending::with_runtime(&spec, &revision, serving, old.managed_runtime.clone())
+        };
         // Memory pressure can clear before the next request. Keep the endpoint
         // and its owners registered while the exited worker reserves no RAM.
         m.pending = Arc::downgrade(&pending);

@@ -246,7 +246,7 @@ impl Revision {
 }
 pub(in crate::native) struct Worker {
     revision: Revision,
-    managed_runtime: Option<String>,
+    pub(super) managed_runtime: Option<String>,
     projection: Option<memory::HostProjection>,
     pub(super) placement: Option<String>,
     pub(super) worker_env: BTreeMap<String, String>,
