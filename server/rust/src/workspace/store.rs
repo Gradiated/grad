@@ -97,21 +97,7 @@ impl Store {
         identity: Identity,
         work: impl FnOnce(&Connection) -> Result<Value> + Send + 'static,
     ) -> Result<(Value, bool)> {
-        self.transaction(move |db| {
-            let Some((key, digest)) = identity.0 else {
-                return Ok((work(db)?, false));
-            };
-            if let Some(value) = replay(db, &key, &digest)? {
-                return Ok((value, true));
-            }
-            let value = work(db)?;
-            db.execute(
-                "INSERT INTO requests VALUES(?,?,?)",
-                params![key, digest, value],
-            )?;
-            Ok((value, false))
-        })
-        .await
+        self.transaction(move |db| identity.write(db, work)).await
     }
 }
 
@@ -142,6 +128,27 @@ impl Identity {
         let mut digest = Sha256::new().chain_update(scope).chain_update([0]);
         serde_json::to_writer(&mut digest, body).map_err(|_| Problem::internal())?;
         Ok(Self(Some((key.to_owned(), hex::encode(digest.finalize())))))
+    }
+
+    // Called inside a Store transaction so the caller can also read the
+    // current state of a replayed resource before releasing the connection.
+    pub fn write(
+        self,
+        db: &Connection,
+        work: impl FnOnce(&Connection) -> Result<Value>,
+    ) -> Result<(Value, bool)> {
+        let Some((key, digest)) = self.0 else {
+            return Ok((work(db)?, false));
+        };
+        if let Some(value) = replay(db, &key, &digest)? {
+            return Ok((value, true));
+        }
+        let value = work(db)?;
+        db.execute(
+            "INSERT INTO requests VALUES(?,?,?)",
+            params![key, digest, value],
+        )?;
+        Ok((value, false))
     }
 }
 
