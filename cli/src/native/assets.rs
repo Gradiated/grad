@@ -58,17 +58,20 @@ fn engine(execution: Execution, offline: bool, compact: Option<&str>) -> CliResu
             return Ok(active);
         }
     }
+    // Older managers omit the runtime key. A compact profile should
+    // never initiate a GPU runtime download just to execute on the CPU.
+    let cached_only = offline || execution == Execution::CompactCpu;
     if matches!(execution, Execution::LlamaCpp | Execution::CompactCpu) {
         if let Some(key) = gpu::runtime() {
             let gpu = &RELEASES.engines[key];
-            if !offline || cached(gpu)? {
+            if !cached_only || cached(gpu)? {
                 return Ok(gpu);
             }
         }
     }
     // The planner forces CPU mode for an offline, non-preferred build.
     if let Some(arch) = platform.strip_prefix("ubuntu-") {
-        if offline && !cached(cpu)? {
+        if cached_only && !cached(cpu)? {
             for backend in ["cuda", "vulkan"] {
                 let fallback = &RELEASES.engines[&format!("{backend}-{arch}")];
                 if cached(fallback)? {

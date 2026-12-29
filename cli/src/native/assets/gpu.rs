@@ -112,6 +112,8 @@ pub(in crate::native) struct Placement {
     pub devices: String,
     pub slots: u32,
     pub host: Option<memory::HostProjection>,
+    // Adaptive fitting only. Bound spill until the worker has loaded the model.
+    pub spill_ceiling: Option<memory::HostProjection>,
     pub retry: bool,
 }
 
@@ -266,6 +268,7 @@ pub(in crate::native) async fn place(
                     devices,
                     slots,
                     host,
+                    spill_ceiling: None,
                     retry: false,
                 });
                 cards = dedicated;
@@ -303,6 +306,7 @@ pub(in crate::native) async fn place(
                     devices,
                     slots,
                     host: Some(host),
+                    spill_ceiling: None,
                     retry: false,
                 }));
             }
@@ -319,27 +323,35 @@ pub(in crate::native) async fn place(
         // If only the report is missing, keep runtime fitting on the selected
         // GPUs and use the CPU projection as a ceiling for possible spill.
         let mut budget = host;
-        let require_cpu = report.is_some() || retry.is_some();
-        if host.is_none() && (available > 0 || require_cpu) {
-            let cpu = ["--fit", "off", "--n-gpu-layers", "0"];
-            let ceiling = if available > 0 {
-                project("none", &[], &cpu).await
-            } else {
-                None
-            };
-            let Some(ceiling) = ceiling else {
+        let mut spill_ceiling = None;
+        if host.is_none() {
+            let require_cpu = report.is_some() || retry.is_some();
+            if available == 0 && require_cpu {
                 return Err(CliError::general(memory::INSUFFICIENT,
-                    "Could not verify a GPU or CPU memory budget. Stop another model or reduce context or quantization."));
-            };
-            budget = Some(ceiling.host);
-            if require_cpu {
-                cmd.args(["--device", "none"]).args(cpu);
-                return Ok(Some(Placement {
-                    devices: "cpu".into(),
-                    slots,
-                    host: budget,
-                    retry: false,
-                }));
+                    "The model exceeds GPU memory and available host memory is unknown. Check the host memory limit or reduce context or quantization."));
+            }
+            if available > 0 {
+                let cpu = ["--fit", "off", "--n-gpu-layers", "0"];
+                let Some(ceiling) = project("none", &[], &cpu).await else {
+                    return Err(CliError::general(memory::INSUFFICIENT,
+                        "Could not verify a GPU or CPU memory budget. Check the llama-fit-params runtime and model files."));
+                };
+                if require_cpu {
+                    cmd.args(["--device", "none"]).args(cpu);
+                    return Ok(Some(Placement {
+                        devices: "cpu".into(),
+                        slots,
+                        host: Some(ceiling.host),
+                        spill_ceiling: None,
+                        retry: false,
+                    }));
+                }
+                // Offloading to a shared heap still consumes host memory.
+                if expected.iter().any(|(id, _)| shares_ram(id, &diagnostics)) {
+                    budget = Some(ceiling.host);
+                } else {
+                    spill_ceiling = Some(ceiling.host);
+                }
             }
         }
         if let Some(card) = remap {
@@ -353,6 +365,7 @@ pub(in crate::native) async fn place(
             devices,
             slots,
             host: budget,
+            spill_ceiling,
             retry: retry.is_none() && available > 0 && fits_host && rejected.is_none(),
         }));
     }
@@ -1021,6 +1034,9 @@ async fn unknown_ram_never_authorizes_a_retry_or_unverified_spill() {
             .err()
             .unwrap();
         assert_eq!(err.code, memory::INSUFFICIENT);
+        if retry.is_none() {
+            assert!(err.message.contains("host memory is unknown"));
+        }
         assert_eq!(cmd.as_std().get_args().len(), 0);
     }
 }
@@ -1061,8 +1077,10 @@ CUDA1: B (8000 MiB, 6000 MiB free)'",
             ["--device", "CUDA0"]
         );
         assert!(!plan.retry);
-        assert!(!memory::fits(plan.host.unwrap().bytes, 8 << 30));
-        assert!(memory::fits(plan.host.unwrap().bytes, 24 << 30));
+        assert!(plan.host.is_none());
+        let ceiling = plan.spill_ceiling.unwrap();
+        assert!(!memory::fits(ceiling.bytes, 8 << 30));
+        assert!(memory::fits(ceiling.bytes, 24 << 30));
         let mut cmd = tokio::process::Command::new(&spec.binary);
         let plan = place(&mut cmd, &spec, 5 << 30, 0, 0, None)
             .await
@@ -1084,7 +1102,35 @@ CUDA1: B (8000 MiB, 6000 MiB free)'",
         .err()
         .unwrap();
     assert_eq!(error.code, memory::INSUFFICIENT);
+    assert!(error.message.contains("llama-fit-params"));
     assert_eq!(cmd.as_std().get_args().len(), 0);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn runtime_fitting_on_shared_memory_keeps_the_host_charge() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = test_spec(
+        dir.path(),
+        "vulkan-x64",
+        "echo 'Vulkan0: APU (8000 MiB, 7000 MiB free)'",
+    );
+    script(
+        spec.binary.parent().unwrap(),
+        "llama-fit-params",
+        r#"case "$*" in *"--device none "*) echo "Host 5000 200 100" ;; *) exit 1 ;; esac"#,
+    );
+    let mut cmd = tokio::process::Command::new(&spec.binary);
+    let plan = place(&mut cmd, &spec, 5 << 30, 12 << 30, 0, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(plan.spill_ceiling.is_none());
+    assert!(plan.host.unwrap().mapped >= 5000 << 20);
+    assert_eq!(
+        cmd.as_std().get_args().collect::<Vec<_>>(),
+        ["--device", "Vulkan0"]
+    );
 }
 
 #[test]

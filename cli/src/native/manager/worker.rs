@@ -16,16 +16,20 @@ async fn device_allocation_failed(mut stderr: impl tokio::io::AsyncRead + Unpin)
         let len = n + tail;
         let text = String::from_utf8_lossy(&buffer[..len]).to_ascii_lowercase();
         if text.lines().any(|line| {
-            if [
-                "_host",
-                "cudamallochost",
-                "cudahostalloc",
-                "pinned memory",
-                "cpu buffer",
-                "outofhostmemory",
-            ]
-            .iter()
-            .any(|host| line.contains(host))
+            let host_buffer = line.match_indices("_host").any(|(pos, _)| {
+                let name = line[..pos].trim_end_matches(|c: char| c.is_ascii_digit());
+                name.ends_with("cuda") || name.ends_with("vulkan")
+            });
+            if host_buffer
+                || [
+                    "cudamallochost",
+                    "cudahostalloc",
+                    "pinned memory",
+                    "cpu buffer",
+                    "outofhostmemory",
+                ]
+                .iter()
+                .any(|host| line.contains(host))
             {
                 return false;
             }
@@ -60,6 +64,7 @@ async fn retry_only_device_allocation_failures() {
         "cudaMalloc failed: out of memory",
         "vk::Device::allocateMemory: ErrorOutOfDeviceMemory",
         "failed to allocate CUDA0 buffer",
+        "failed to allocate CUDA0 buffer for /models/my_host_model.gguf",
     ] {
         assert!(device_allocation_failed(line.as_bytes()).await);
     }
@@ -68,6 +73,7 @@ async fn retry_only_device_allocation_failures() {
         "failed to allocate CUDA_Host buffer",
         "alloc_tensor_range: failed to allocate Vulkan_Host buffer of size 42",
         "failed to allocate Vulkan0_Host buffer",
+        "failed to allocate Vulkan12_Host buffer",
         "cudaMallocHost failed: out of memory",
         "ggml_backend_cuda_host_buffer_type_alloc_buffer: failed to allocate pinned memory",
         "invalid GGUF",
@@ -83,6 +89,83 @@ struct FileRevision {
     inode: u64,
     bytes: u64,
     changed: (i64, i64),
+}
+
+// Once the runtime has fitted the model, it unmaps offloaded ranges.
+// Measure the remaining mappings, including pages that aren't resident yet.
+// Keep the full spill ceiling if procfs is unavailable or unreadable.
+#[cfg(target_os = "linux")]
+impl FileRevision {
+    fn mapped_bytes(&self, maps: &str) -> Option<u64> {
+        let device = format!(
+            "{:02x}:{:02x}",
+            libc::major(self.device),
+            libc::minor(self.device)
+        );
+        let inode = self.inode.to_string();
+        let mut total = 0u64;
+        for line in maps.lines() {
+            let mut fields = line.split_ascii_whitespace();
+            let range = fields.next()?;
+            let dev = fields.nth(2)?;
+            let ino = fields.next()?;
+            if dev == device && ino == inode {
+                let (start, end) = range.split_once('-')?;
+                let start = u64::from_str_radix(start, 16).ok()?;
+                let end = u64::from_str_radix(end, 16).ok()?;
+                total = total.checked_add(end.checked_sub(start)?)?;
+            }
+        }
+        (!maps.is_empty()).then_some(total)
+    }
+
+    fn refine_spill(&self, maps: &str, adapter: u64, host: &mut memory::HostProjection) {
+        if let Some(mapped) = self.mapped_bytes(maps) {
+            // File size includes metadata. Never discount the adapter or
+            // more than the projected base weights.
+            let base = host.mapped.saturating_sub(adapter).min(self.bytes);
+            let released = base.saturating_sub(mapped);
+            host.mapped -= released;
+            host.bytes -= released;
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn adaptive_load_releases_only_unmapped_weights_after_startup() {
+    let weights = FileRevision {
+        device: libc::makedev(8, 1),
+        inode: 42,
+        bytes: 16 << 30,
+        changed: (0, 0),
+    };
+    let mut ceiling = memory::HostProjection {
+        bytes: 19 << 30,
+        mapped: 17 << 30,
+        shared: 0,
+    };
+    for bad in ["", "invalid", "0-x r--p 00000000 08:01 42"] {
+        weights.refine_spill(bad, 1 << 30, &mut ceiling);
+        assert_eq!(ceiling.bytes, 19 << 30);
+    }
+    weights.refine_spill(
+        "100000000-140000000 r--p 00000000 08:01 42 /weights file
+200000000-240000000 r--p 40000000 08:01 42 /weights file
+300000000-340000000 r--p 00000000 08:02 42 /other
+400000000-440000000 r--p 00000000 08:01 43 /other",
+        1 << 30,
+        &mut ceiling,
+    );
+    assert_eq!(ceiling.mapped, 3 << 30);
+    assert_eq!(ceiling.bytes, 5 << 30);
+    weights.refine_spill(
+        "1000-2000 r--p 00000000 08:02 42 /other",
+        1 << 30,
+        &mut ceiling,
+    );
+    assert_eq!(ceiling.mapped, 1 << 30);
+    assert_eq!(ceiling.bytes, 3 << 30);
 }
 
 #[derive(PartialEq, Eq)]
@@ -364,7 +447,8 @@ impl Worker {
         let available = headroom().await;
         let gpu = assets::gpu::place(&mut cmd, &spec, required, available, adapter, None).await?;
         let mut slots = gpu.as_ref().map_or(1, |p| p.slots);
-        let mut projection = gpu.as_ref().and_then(|p| p.host);
+        let spill_ceiling = gpu.as_ref().and_then(|p| p.spill_ceiling);
+        let mut projection = gpu.as_ref().and_then(|p| p.host).or(spill_ceiling);
         memory::check(projection.map_or(required, |host| host.bytes), available)?;
         let (mut placement, retry) = match gpu {
             Some(plan) => (Some(plan.devices), plan.retry),
@@ -479,6 +563,13 @@ impl Worker {
             return Err(err(
                 "Model file changed while loading. Retry with the updated file.",
             ));
+        }
+        #[cfg(target_os = "linux")]
+        if let (Some(mut host), Some(pid)) = (spill_ceiling, child.id()) {
+            if let Ok(maps) = fs::read_to_string(format!("/proc/{pid}/maps")) {
+                revision.files[0].refine_spill(&maps, adapter, &mut host);
+                projection = Some(host);
+            }
         }
         record(&spec.model, "loaded");
         Ok(Self {
