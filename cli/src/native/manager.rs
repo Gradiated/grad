@@ -110,6 +110,7 @@ struct Manager {
     startup: Arc<Mutex<()>>,
     pending: Weak<Pending>,
     cancel_loads: tokio::sync::watch::Sender<()>,
+    draining: bool,
     workers: BTreeMap<String, Worker>,
     public: Option<(u16, tokio::task::JoinHandle<()>)>,
 }
@@ -445,6 +446,9 @@ impl Manager {
         if cancellation.has_changed().unwrap_or(true) {
             return Err(startup_cancelled());
         }
+        if m.draining {
+            return Err(err("Local model manager is shutting down. Retry the load."));
+        }
         // Another request may have satisfied this load while we queued.
         m.check_alias(&id, access)?;
         let revision = Revision::read(&spec)?;
@@ -652,18 +656,38 @@ pub(super) async fn run() -> CliResult {
     let mut interval = tokio::time::interval(Duration::from_secs(3));
     let mut used = Instant::now();
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    let service = axum::serve(listener, app).into_future();
+    let (shutdown, idle) = tokio::sync::oneshot::channel();
+    let service = axum::serve(listener, app)
+        .with_graceful_shutdown(async {
+            let _ = idle.await;
+        })
+        .into_future();
     tokio::pin!(service);
     loop {
         tokio::select! {
-            _=terminate.recv()=>break,
-            result=&mut service=>{result?;break},
-            _=interval.tick()=>{
-                let Ok(mut m)=state.try_lock() else {continue};
-                m.workers.retain(|_,w|w.retain());
+            _ = terminate.recv() => break,
+            result = &mut service => { result?; break; }
+            _ = interval.tick() => {
+                let Ok(mut m) = state.try_lock() else { continue };
+                m.workers.retain(|_, w| w.retain());
                 m.close_unused();
-                if !m.workers.is_empty() || m.startup.try_lock().is_err(){used=Instant::now()}
-                if used.elapsed()>Duration::from_secs(15){break}
+                if !m.workers.is_empty() || m.startup.try_lock().is_err() {
+                    used = Instant::now();
+                }
+                if used.elapsed() > Duration::from_secs(15) {
+                    // Let accepted requests flush their replies, especially a
+                    // stop --all cancellation that would otherwise look like EOF.
+                    m.draining = true;
+                    drop(m);
+                    let _ = fs::remove_file(&path);
+                    drop(guard);
+                    let _ = shutdown.send(());
+                    // A client that stops reading must not keep the daemon alive.
+                    if let Ok(result) = tokio::time::timeout(Duration::from_secs(2), service).await {
+                        result?;
+                    }
+                    return Ok(());
+                }
             }
         }
     }
