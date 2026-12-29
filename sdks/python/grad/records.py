@@ -508,6 +508,8 @@ class Task:
             out["messages"] = self.messages
         if self.expected_output is not None:
             out["expected_output"] = self.expected_output
+        if self.max_turns is not None:
+            out["max_turns"] = self.max_turns
         if self.metadata or self.seed:
             out["metadata"] = {**self.metadata, **({"seed": self.seed} if self.seed else {})}
         return out

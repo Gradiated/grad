@@ -564,7 +564,7 @@ class RecordTests(unittest.TestCase):
         self.assertEqual((task.expected, task.max_turns, task.id), ("4", 3, "t1"))
         self.assertEqual(task.prompt_messages(), [{"role": "user", "content": "2+2?"}])
         self.assertEqual(Task.from_dict({"prompt": [{"role": "user", "content": "x"}]}).prompt_messages(), [{"role": "user", "content": "x"}])
-        self.assertEqual(task.to_dict(), {"prompt": "2+2?", "expected_output": "4", "metadata": {"m": 1, "seed": {"orders": {}}}})
+        self.assertEqual(task.to_dict(), {"prompt": "2+2?", "expected_output": "4", "max_turns": 3, "metadata": {"m": 1, "seed": {"orders": {}}}})
         self.assertEqual(Task(messages=[{"role": "user", "content": "y"}]).to_dict(), {"messages": [{"role": "user", "content": "y"}]})
 
     def test_coerce_record(self) -> None:

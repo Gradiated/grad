@@ -10,6 +10,7 @@ import tempfile
 import threading
 import time
 import unittest
+from dataclasses import replace
 from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
@@ -635,6 +636,24 @@ class EnvEvalClient(unittest.TestCase):
                 resumed.wait()
             self.assertEqual(rollouts.call_args.kwargs["max_turns"], 2)
             self.assertEqual(rollouts.call_args.kwargs["reasoning_effort"], "medium")
+
+    def test_per_task_max_turns_survives_eval_upload_and_resume(self) -> None:
+        tasks = [replace(TASKS[0], max_turns=1), replace(TASKS[1], max_turns=3)]
+        for resume in (False, True):
+            server = FakeEnvEvalServer()
+            client, _ = wire_env_eval_client(server)
+            policy = CalcPolicy()
+            ev = client.evals.create(env=calc_env(), tasks=tasks, models=[policy], idempotency_key="mixed-limits")
+            records = next(iter(server.datasets.values()))
+            self.assertEqual([record["max_turns"] for record in records], [1, 3])
+            if resume:
+                ev = client.evals.resume(ev.id, env=calc_env(), models=[policy])
+            ev.wait()
+            rows = sorted(server.outputs[ev.id].values(), key=lambda row: row["task_index"])
+            self.assertEqual(
+                [(row["trajectory"]["turns"], row["trajectory"]["finish_reason"], row["scores"]) for row in rows],
+                [(1, "max_turns", {"correct": 0.0}), (2, "done", {"correct": 1.0})],
+            )
 
     def test_confirmed_pin_survives_incomplete_refresh_but_rejects_conflict(self) -> None:
         server = FakeEnvEvalServer(datasets={"calc": [{"prompt": "1+1", "expected_output": "2"}]})
