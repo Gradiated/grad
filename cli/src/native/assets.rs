@@ -36,6 +36,7 @@ pub fn supported() -> bool {
         && (std::env::var_os("GRAD_LLAMA_SERVER").is_some()
             || platform(std::env::consts::OS, std::env::consts::ARCH).is_some())
 }
+#[cfg(unix)]
 pub(super) fn compact_runtime(spec: &Spec) -> Option<String> {
     if spec.managed && spec.execution == Execution::CompactCpu {
         return engine_key(&spec.binary).map(str::to_owned);

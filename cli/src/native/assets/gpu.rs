@@ -338,8 +338,12 @@ pub(in crate::native) async fn place(
             if available > 0 {
                 let cpu = ["--fit", "off", "--n-gpu-layers", "0"];
                 let Some(ceiling) = project("none", &[], &cpu).await else {
-                    return Err(CliError::general(memory::INSUFFICIENT,
-                        "Could not verify a GPU or CPU memory budget. Check the llama-fit-params runtime and model files."));
+                    if require_cpu {
+                        return Err(CliError::general(memory::INSUFFICIENT,
+                            "Insufficient GPU memory and no verified CPU fallback. Reduce context or quantization, or check llama-fit-params."));
+                    }
+                    return Err(CliError::general(memory::PROBE_FAILED,
+                        "The llama-fit-params runtime did not return a usable memory estimate. Check the runtime and model files, then retry."));
                 };
                 if require_cpu {
                     cmd.args(["--device", "none"]).args(cpu);
@@ -1106,7 +1110,7 @@ CUDA1: B (8000 MiB, 6000 MiB free)'",
         .await
         .err()
         .unwrap();
-    assert_eq!(error.code, memory::INSUFFICIENT);
+    assert_eq!(error.code, memory::PROBE_FAILED);
     assert!(error.message.contains("llama-fit-params"));
     assert_eq!(cmd.as_std().get_args().len(), 0);
 }

@@ -17,8 +17,13 @@ async fn device_allocation_failed(mut stderr: impl tokio::io::AsyncRead + Unpin)
         let text = String::from_utf8_lossy(&buffer[..len]).to_ascii_lowercase();
         if text.lines().any(|line| {
             let host_buffer = line.match_indices("_host").any(|(pos, _)| {
-                let name = line[..pos].trim_end_matches(|c: char| c.is_ascii_digit());
-                name.ends_with("cuda") || name.ends_with("vulkan")
+                let token = line[..pos]
+                    .rsplit(char::is_whitespace)
+                    .next()
+                    .unwrap_or_default();
+                let name = token.trim_end_matches(|c: char| c.is_ascii_digit());
+                !name.contains('/')
+                    && (name.ends_with("cuda") || name.ends_with("vulkan") || name.ends_with("vk"))
             });
             if host_buffer
                 || [
@@ -65,6 +70,7 @@ async fn retry_only_device_allocation_failures() {
         "vk::Device::allocateMemory: ErrorOutOfDeviceMemory",
         "failed to allocate CUDA0 buffer",
         "failed to allocate CUDA0 buffer for /models/my_host_model.gguf",
+        "failed to allocate Vulkan0 buffer for /models/vk_host.gguf",
     ] {
         assert!(device_allocation_failed(line.as_bytes()).await);
     }
@@ -74,6 +80,8 @@ async fn retry_only_device_allocation_failures() {
         "alloc_tensor_range: failed to allocate Vulkan_Host buffer of size 42",
         "failed to allocate Vulkan0_Host buffer",
         "failed to allocate Vulkan12_Host buffer",
+        "ggml_backend_vk_host_buffer_type_alloc_buffer: vulkan failed to allocate buffer",
+        "ggml_vk_host_malloc: Vulkan out of memory",
         "cudaMallocHost failed: out of memory",
         "ggml_backend_cuda_host_buffer_type_alloc_buffer: failed to allocate pinned memory",
         "invalid GGUF",

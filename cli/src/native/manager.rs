@@ -288,9 +288,13 @@ impl Manager {
                 if !replacing {
                     old.last_restart_failure = Some(Instant::now());
                 }
-                // Keep the listener for transient memory pressure or a failed
-                // load by another client. Queued requests still share the failure.
-                if error.code == memory::INSUFFICIENT || matches!(request, Recovery::Load { .. }) {
+                // Memory pressure and probe timeouts can clear on the next request.
+                // Keep the listener for those and failed loads by another client.
+                if matches!(
+                    error.code.as_str(),
+                    memory::INSUFFICIENT | memory::PROBE_FAILED
+                ) || matches!(request, Recovery::Load { .. })
+                {
                     return Err(error);
                 }
                 m.evict(id);

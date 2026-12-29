@@ -1,6 +1,8 @@
 //! Byte budgets used by both planning and final worker admission.
 use super::{CliError, CliResult};
 pub(super) const INSUFFICIENT: &str = "insufficient_memory";
+#[cfg(unix)]
+pub(super) const PROBE_FAILED: &str = "memory_probe_failed";
 pub(super) const CHECKPOINTS: u64 = 8;
 pub(super) const HOST_OVERHEAD: u64 = 512 << 20;
 
