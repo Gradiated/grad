@@ -38,6 +38,11 @@ pub fn supported() -> bool {
 }
 #[cfg(unix)]
 pub(super) fn managed_runtime(spec: &Spec) -> Option<String> {
+    // Distinguish a custom server from an older manager that omitted the
+    // runtime for every LlamaCpp worker. Never expose a user-supplied path.
+    if !spec.managed && spec.execution == Execution::LlamaCpp {
+        return Some("custom".into());
+    }
     if spec.managed && matches!(spec.execution, Execution::CompactCpu | Execution::LlamaCpp) {
         return engine_key(&spec.binary).map(str::to_owned);
     }
@@ -116,8 +121,10 @@ fn warm_compact_profile_keeps_its_managed_runtime() {
         let asset = select_engine(Execution::LlamaCpp, offline, Some("cuda-x64"), b300).unwrap();
         assert_eq!(asset.sha256, RELEASES.engines["cuda-x64"].sha256);
     }
-    let fresh = select_engine(Execution::LlamaCpp, false, None, b300).unwrap();
-    assert_eq!(fresh.sha256, RELEASES.engines["cuda-sm103-x64"].sha256);
+    for active in [None, Some("custom")] {
+        let fresh = select_engine(Execution::LlamaCpp, false, active, b300).unwrap();
+        assert_eq!(fresh.sha256, RELEASES.engines["cuda-sm103-x64"].sha256);
+    }
     let dir = tempfile::tempdir().unwrap();
     for key in ["ubuntu-x64", "cuda-x64", "cuda-sm103-x64", "vulkan-x64"] {
         let mut spec = gpu::test_spec(dir.path(), key, "");
@@ -130,6 +137,8 @@ fn warm_compact_profile_keeps_its_managed_runtime() {
         }
         spec.managed = false;
         assert!(managed_runtime(&spec).is_none());
+        spec.execution = Execution::LlamaCpp;
+        assert_eq!(managed_runtime(&spec).as_deref(), Some("custom"));
     }
 }
 
