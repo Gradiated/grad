@@ -9,6 +9,7 @@ import os
 import re
 import shutil
 import tempfile
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -501,8 +502,10 @@ class ImageGRPOTests(TorchCase):
                 prompts, media=media, num_samples=1, max_tokens=2, temperature=1., top_p=1., seed=7, prompt_logprobs=True,
             )
             rows = [_datum(p, s[0], m, advantage=1.) for p, s, m in zip(prompts, samples, media)]
-            for batch in (rows, rows[:1]):
+            masked_image = replace(rows[1], weights=np.zeros(len(rows[1].tokens), np.float32))
+            for batch in (rows, rows[:1], [rows[0], masked_image]):
                 policy = engine.forward_backward(batch, PPO())
+                self.assertEqual(policy["trained_tokens"], sum(np.count_nonzero(row.weights) for row in batch))
                 self.assertAlmostEqual(policy["ratio_mean"], 1., delta=0.02)
                 self.assertEqual(policy["clip_fraction"], 0.)
 

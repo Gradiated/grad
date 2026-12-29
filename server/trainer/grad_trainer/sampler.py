@@ -452,7 +452,7 @@ class HFSampler:
                                 use_cache=True,
                                 return_dict_in_generate=True,
                             )
-                            # Rollouts and policy updates use the same adapter precision.
+                            # Use this engine's precision for both sampling and scoring.
                             with e.precision.adapter_casts(e.model), e.precision.autocast():
                                 result, width = tc.generate(
                                     e.model,
