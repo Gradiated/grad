@@ -38,6 +38,241 @@ class AcceleratorTests(TorchCase):
             self.assertEqual(resumed.params[key].device, param.device)
             self.assertTrue(torch.equal(resumed.params[key], param))
 
+    def test_qwen_conv_is_local_to_the_layer_and_preserves_cache_dispatch(self):
+        import sys
+        from types import SimpleNamespace
+
+        import torch
+        import torch.nn.functional as F
+        from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5GatedDeltaNet, Qwen3_5TextConfig
+
+        from grad_trainer.backends import qwen_kernels
+
+        config = Qwen3_5TextConfig(
+            hidden_size=16, linear_num_key_heads=1, linear_num_value_heads=1,
+            linear_key_head_dim=8, linear_value_head_dim=8, num_hidden_layers=1,
+            layer_types=["linear_attention"],
+        )
+        layer = Qwen3_5GatedDeltaNet(config, 0).bfloat16().requires_grad_(False)
+        other = Qwen3_5GatedDeltaNet(config, 0)
+        function_name = "causal_conv1d_forward"
+        original = layer._kernel_funcs[function_name]
+        untouched = other._kernel_funcs[function_name]
+
+        def convolution(x, weight, bias):
+            self.assertEqual(x.shape, (2, 9, 24))
+            out = F.conv1d(x.transpose(1, 2), weight[:, None], bias, padding=3, groups=24)
+            return out[:, :, :9].transpose(1, 2), None
+
+        kernel = Mock(side_effect=convolution)
+        package = SimpleNamespace(causal_conv1d=kernel)
+        with patch("importlib.util.find_spec", return_value=None), patch.dict(
+            sys.modules, {"fla.modules.causal_conv1d": package}
+        ):
+            qwen_kernels.install(layer)
+            qwen_kernels.install(layer)
+        self.assertIs(other._kernel_funcs[function_name], untouched)
+        wrapper = layer._kernel_funcs[function_name]
+        self.assertIs(wrapper.original, original)
+        x = torch.randn(2, 9, 24, dtype=torch.bfloat16, requires_grad=True).transpose(1, 2)
+        expected = original(layer.conv1d, x, None, 0, activation="silu")
+        with patch.object(qwen_kernels, "nvidia", return_value=True):
+            torch.testing.assert_close(wrapper(layer.conv1d, x, None, 0, activation="silu"), expected)
+            kernel.assert_not_called()
+        with patch.object(qwen_kernels, "nvidia", return_value=True), patch.object(qwen_kernels, "_MIN_ELEMENTS", 0):
+            actual = wrapper(layer.conv1d, x, None, 0, activation="silu")
+            torch.testing.assert_close(actual, expected)
+            for out in (actual, expected):
+                self.assertTrue(out.requires_grad)
+            torch.testing.assert_close(torch.autograd.grad(actual.sum(), x), torch.autograd.grad(expected.sum(), x))
+            cache = object()
+            with patch.object(original, "forward", return_value=expected) as fallback:
+                wrapper(layer.conv1d, x, cache, 0, activation="silu")
+                fallback.assert_called_once_with(layer.conv1d, x, cache, 0, activation="silu")
+                for register in (layer.conv1d.register_forward_hook, layer.conv1d.register_full_backward_hook):
+                    with self.subTest(hook=register.__name__), register(lambda *_: None):
+                        fallback.reset_mock()
+                        wrapper(layer.conv1d, x, None, 0, activation="silu")
+                        fallback.assert_called_once_with(layer.conv1d, x, None, 0, activation="silu")
+                for key in ("cu_seqlens", "cu_seq_lens_q", "cu_seq_lens_k", "seq_idx", "position_ids"):
+                    kwargs = {key: torch.tensor([0, 4, 9])}
+                    wrapper(layer.conv1d, x, None, 0, activation="silu", **kwargs)
+                    fallback.assert_called_with(layer.conv1d, x, None, 0, activation="silu", **kwargs)
+                from peft import LoraConfig
+                from peft.tuners.lora.layer import Conv1d
+
+                with self.assertWarnsRegex(UserWarning, "groups"):
+                    adapted = Conv1d(layer.conv1d, "default", LoraConfig(), r=24)
+                wrapper(adapted, x, None, 0, activation="silu")
+                fallback.assert_called_with(adapted, x, None, 0, activation="silu")
+        kernel.assert_called_once()
+
+    def test_qwen_norms_only_fuse_bf16_training_and_preserve_parameters(self):
+        import sys
+        from types import SimpleNamespace
+
+        import torch
+        from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5RMSNorm, Qwen3_5RMSNormGated
+
+        from grad_trainer.backends import qwen_kernels
+
+        norm = Qwen3_5RMSNorm(8, eps=1e-5)
+        gated = Qwen3_5RMSNormGated(8, eps=1e-4)
+        model = torch.nn.ModuleList([norm, gated]).bfloat16().requires_grad_(False)
+        norm.weight.fill_(0.25)
+        params = dict(model.named_parameters())
+        x = torch.randn(4, 8, dtype=torch.bfloat16, requires_grad=True)
+        gate = torch.randn_like(x)
+        expected = norm(x), gated(x, gate)
+        rms = Mock(return_value=expected[0])
+        silu = Mock(return_value=expected[1])
+        with patch.dict(sys.modules, {
+            "fla.modules.norm.layernorm": SimpleNamespace(rms_norm=rms),
+            "fla.modules.norm.fused_norm_gate": SimpleNamespace(rms_norm_gated=silu),
+        }):
+            qwen_kernels.install(model)
+            qwen_kernels.install(model)
+        self.assertEqual(params, dict(model.named_parameters()))
+        with patch.object(qwen_kernels, "nvidia", return_value=True):
+            torch.testing.assert_close((norm(x), gated(x, gate)), expected)
+            with patch.object(torch, "is_autocast_enabled", return_value=True):
+                norm(x.float())
+                gated(x, gate.float())
+                rms.assert_not_called()
+                silu.assert_not_called()
+                with torch.no_grad():  # checkpointed first pass
+                    norm(x)
+                    gated(x, gate)
+                torch.testing.assert_close(rms.call_args.args[1], norm.weight.float() + 1)
+                self.assertEqual(rms.call_args.kwargs["eps"], norm.eps)
+                silu.assert_called_once_with(x, gate, gated.weight, None, eps=gated.variance_epsilon)
+                model.eval()  # frozen base without checkpointing
+                norm(x)
+                gated(x, gate)
+                with torch.no_grad():  # scoring
+                    norm(x)
+                    gated(x, gate)
+                self.assertEqual((rms.call_count, silu.call_count), (3, 3))
+
+    def test_bf16_policy_is_limited_to_validated_models(self):
+        from types import SimpleNamespace
+
+        import torch
+        from grad_trainer.backends import lora_kernels, qwen_kernels, torch_common as tc
+        from grad_trainer.backends.runtime import AdapterPrecision
+
+        device = torch.device("cuda:1")
+        model = SimpleNamespace(config=SimpleNamespace(model_type="qwen3_5"), dtype=torch.bfloat16)
+        with (
+            patch.object(torch.version, "hip", None),
+            patch.object(torch.cuda, "get_device_capability", return_value=(7, 5)) as capability,
+            patch.object(lora_kernels, "install") as projections,
+            patch.object(qwen_kernels, "install") as hybrid,
+        ):
+            self.assertFalse(AdapterPrecision.configure(device, model, {}, sample_only=False).bf16)
+            capability.assert_called_once_with(device)
+            projections.assert_not_called()
+            hybrid.assert_not_called()
+            capability.return_value = (8, 0)
+            with patch.object(torch.version, "hip", "6.0"):
+                self.assertFalse(AdapterPrecision.configure(device, model, {}, sample_only=False).bf16)
+                capability.assert_called_once_with(device)
+            self.assertFalse(AdapterPrecision.configure(device, None, {}, sample_only=True).bf16)
+            self.assertFalse(AdapterPrecision.configure(device, model, {"train_multimodal_projector": True}, sample_only=False).bf16)
+            model.is_loaded_in_4bit = True
+            self.assertFalse(AdapterPrecision.configure(device, model, {}, sample_only=False).bf16)
+            model.is_loaded_in_4bit = False
+            model.is_quantized = True
+            self.assertFalse(AdapterPrecision.configure(device, model, {}, sample_only=False).bf16)
+            model.is_quantized = False
+            model.config.model_type = "other"
+            self.assertFalse(AdapterPrecision.configure(device, model, {}, sample_only=False).bf16)
+            projections.assert_not_called()
+            model.config.model_type = "qwen3"
+            self.assertTrue(AdapterPrecision.configure(device, model, {}, sample_only=False).bf16)
+            projections.assert_called_once_with(model)
+            hybrid.assert_not_called()
+            model.config.model_type = "qwen3_5"
+            self.assertTrue(AdapterPrecision.configure(device, model, {}, sample_only=False).bf16)
+            hybrid.assert_called_once_with(model)
+
+    def test_adapter_projection_preserves_weights_and_respects_peft_dispatch(self):
+        import torch
+        from peft import LoraConfig
+        from peft.helpers import disable_input_dtype_casting
+        from peft.tuners.lora.layer import Linear
+
+        from grad_trainer.backends import lora_kernels, torch_common as tc
+
+        base = torch.nn.Linear(8, 12, bias=False).bfloat16().requires_grad_(False)
+        layer = Linear(base, "default", config=LoraConfig(r=4, lora_alpha=8), r=4, lora_alpha=8)
+        a, b = layer.lora_A["default"].float(), layer.lora_B["default"].float()
+        torch.nn.init.normal_(b.weight, std=0.1)
+        x = torch.randn(2, 5, 8, dtype=torch.bfloat16, requires_grad=True)
+        params = dict(layer.named_parameters())
+        with disable_input_dtype_casting(layer), torch.autocast("cpu", dtype=torch.bfloat16):
+            expected = layer(x)
+            lora_kernels.install(layer)
+            lora_kernels.install(layer)
+            with patch.object(tc, "nvidia", return_value=True), patch.object(torch, "addmm", wraps=torch.addmm) as mm:
+                actual = layer(x)
+                mm.assert_called_once()
+                self.assertEqual(params, dict(layer.named_parameters()))
+                torch.testing.assert_close(actual, expected, atol=0.016, rtol=0.016)
+                grads = [torch.autograd.grad(out.sum(), (x, a.weight, b.weight)) for out in (actual, expected)]
+                torch.testing.assert_close(*grads)
+                with b.register_forward_hook(lambda m, args, output: output * 0):
+                    torch.testing.assert_close(layer(x), base(x))
+                layer.enable_adapters(False)
+                torch.testing.assert_close(layer(x), base(x))
+                mm.assert_called_once()
+
+    def test_bf16_frozen_head_only_fuses_unmodified_logits(self):
+        import sys
+        from types import SimpleNamespace
+
+        import torch
+        import torch.nn.functional as F
+
+        from grad_trainer.backends import torch_common as tc
+
+        def ce(logits, targets, *, inplace_backward):
+            self.assertTrue(inplace_backward)
+            self.assertEqual(logits.dtype, torch.bfloat16)
+            return F.cross_entropy(logits.float(), targets, reduction="none"), None
+
+        head = torch.nn.Linear(8, 32, bias=False).bfloat16().requires_grad_(False)
+        x = torch.randn(7, 8, dtype=torch.bfloat16, requires_grad=True)
+        y = torch.arange(7)
+        logits = head(x).float()
+        expected = F.cross_entropy(logits, y, reduction="none")
+        kernel = Mock(side_effect=ce)
+        with patch.object(tc, "nvidia", return_value=True), patch.dict(
+            sys.modules, {"fla.modules.fused_cross_entropy": SimpleNamespace(cross_entropy_loss=kernel)}
+        ):
+            self.assertFalse(tc._frozen_linear(head, x))
+            with patch.object(torch, "is_autocast_enabled", return_value=True), patch.object(
+                torch.cuda, "get_device_capability", return_value=(7, 5)
+            ) as capability:
+                fallback, _ = tc.chunked_cross_entropy(head, x, y, chunk=4)
+                capability.assert_called_once_with(x.device)
+                kernel.assert_not_called()
+                torch.testing.assert_close(fallback, expected)
+
+                capability.return_value = (8, 0)
+                self.assertFalse(tc._frozen_linear(head, x, softcap=5.0))
+                self.assertFalse(tc._frozen_linear(head, x, temperature=0.5))
+                actual, right = tc.chunked_cross_entropy(head, x, y, chunk=4)
+                head.requires_grad_(True)
+                self.assertFalse(tc._frozen_linear(head, x))
+        self.assertEqual(kernel.call_count, 2)
+        torch.testing.assert_close(actual, expected)
+        torch.testing.assert_close(right, logits.argmax(-1) == y)
+        scales = torch.tensor([1., -1., 0., 0.5, 2., -2., 1.])
+        torch.testing.assert_close(
+            torch.autograd.grad(actual, x, scales)[0], torch.autograd.grad(expected, x, scales)[0],
+        )
+
     def test_loss_diagnostics_stay_on_devices_without_fp64(self):
         import torch
         from grad_trainer import losses

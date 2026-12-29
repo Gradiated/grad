@@ -79,6 +79,119 @@ def resolved(name: str):
 
 
 class PackingTests(TorchCase):
+    def test_gemma_text_packing_checks_the_selected_gpu_even_with_emulated_bf16(self):
+        import torch
+        from transformers import Gemma4ForConditionalGeneration
+
+        from grad_trainer.backends import torch_common as tc
+
+        gemma = resolved("gemma4")
+        device = torch.device("cuda:1")
+        with (
+            mock.patch.dict(os.environ, GRAD_TRAINER_VARLEN="1"),
+            mock.patch.object(torch.version, "hip", None),
+            mock.patch.object(torch.cuda, "is_bf16_supported", return_value=True),
+            mock.patch.object(torch.cuda, "get_device_capability", return_value=(7, 5)) as capability,
+            mock.patch.object(Gemma4ForConditionalGeneration, "from_pretrained") as load,
+        ):
+            tc.load_causal_lm(gemma, device, packed=True)
+            self.assertEqual(load.call_args.kwargs["dtype"], torch.bfloat16)
+            self.assertEqual(load.call_args.kwargs["attn_implementation"], {"text_config": "sdpa"})
+            capability.assert_called_once_with(device)
+
+            capability.return_value = (8, 0)
+            tc.load_causal_lm(gemma, device, packed=True)
+            self.assertEqual(load.call_args.kwargs["attn_implementation"], {"text_config": tc.VARLEN_ATTENTION})
+
+    def test_fp32_packed_attention_uses_sliding_sdpa_even_on_cuda(self):
+        import torch
+        from grad_trainer.backends import torch_common as tc
+
+        q = torch.randn(1, 2, 7, 8, requires_grad=True)
+        bounds = torch.tensor([0, 3, 7])
+        # Exercise the CUDA dispatch guard on CPU with FP32 projection outputs.
+        with mock.patch.object(torch.Tensor, "is_cuda", True):
+            out, _ = tc.varlen_attention(None, q, q, q, None, cu_seq_lens_q=bounds, sliding_window=2)
+        for start, end in ((0, 3), (3, 7)):
+            for i in range(start, end):
+                window = q[:, :, max(start, i - 1):i + 1]
+                expected = torch.nn.functional.scaled_dot_product_attention(q[:, :, i:i + 1], window, window)
+                torch.testing.assert_close(out[:, i], expected[:, :, 0])
+        out.sum().backward()
+        self.assertTrue(torch.isfinite(q.grad).all())
+
+
+    def test_trained_qwen_scores_with_the_same_precision_as_training(self):
+        import numpy as np
+        import torch
+        from peft.tuners.lora.layer import Linear
+
+        from grad_trainer.backends import torch_common as tc
+        from grad_trainer.engine import AdamW, LoraEngine, OpAborted
+        from grad_trainer.losses import CrossEntropy, Datum, PPO
+        from grad_trainer.multimodal import MediaItem
+
+        device = tc.pick_device()
+        model_id, template = ARCHS["qwen3_5"]
+        build("qwen3_5")
+        with mock.patch.dict(os.environ, GRAD_SAMPLER="hf"):
+            engine = LoraEngine.load(
+                model_id, {"kind": "lora", "rank": 4, "alpha": 8}, device=device, seed=3, template_revision=template,
+            )
+        self.addCleanup(engine.close)
+        adapter = next(layer for layer in engine.model.modules() if isinstance(layer, Linear))
+        rows = [Datum(tokens=np.arange(1, 33), weights=np.repeat([0., 1.], 16).astype(np.float32))]
+        # Exercise the same dispatch on CPU CI, using CPU autocast for projections.
+        if device.type == "cpu":
+            from grad_trainer.backends.runtime import AdapterPrecision
+
+            engine.precision = AdapterPrecision(device, bf16=True)
+            cast = mock.patch.object(tc, "autocast", side_effect=lambda _: torch.autocast("cpu", dtype=torch.bfloat16))
+            cast.start()
+            self.addCleanup(cast.stop)
+        elif not engine.precision.bf16:
+            self.skipTest("requires bf16 CUDA or CPU")
+        engine.forward_backward(rows, CrossEntropy())
+        engine.optim_step(AdamW(lr=0.01))
+        with self.assertRaises(OpAborted):
+            engine.forward_backward(rows, CrossEntropy(), abort=lambda: True)
+        self.assertTrue(adapter.cast_input_dtype_enabled)
+        _, metrics = engine.forward(rows)
+        self.assertTrue(adapter.cast_input_dtype_enabled)
+        assert metrics is not None
+        for backward in (False, True):
+            training = engine.forward_backward(rows, CrossEntropy(), backward=backward)
+            self.assertAlmostEqual(metrics["loss"], training["loss"], places=5)
+        self.assertTrue(adapter.cast_input_dtype_enabled)
+
+        # A filtered media row must still select the same precision as scoring.
+        dropped = Datum(
+            tokens=rows[0].tokens, weights=np.zeros(32, np.float32), media=(MediaItem("image", "image/png", b""),)
+        )
+        filtered = engine.forward_backward([*rows, dropped], CrossEntropy(), backward=False)
+        self.assertAlmostEqual(metrics["loss"], filtered["loss"], places=5)
+
+        prompt = rows[0].tokens[:12].tolist()
+        generate = tc.generate
+
+        def check_precision(*args, **kwargs):
+            self.assertFalse(adapter.cast_input_dtype_enabled)
+            self.assertTrue(torch.is_autocast_enabled(device.type))
+            return generate(*args, **kwargs)
+
+        with mock.patch.object(tc, "generate", side_effect=check_precision) as generate_call:
+            sample = engine.sample([prompt], num_samples=1, max_tokens=1, temperature=1., top_p=1., seed=7)[0][0]
+            generate_call.assert_called_once()
+        self.assertTrue(adapter.cast_input_dtype_enabled)
+        tokens = np.array(prompt + sample["tokens"])
+        weights = np.zeros(len(tokens), np.float32)
+        weights[-1] = 1.
+        rollout = Datum(
+            tokens=tokens, weights=weights, advantages=weights, sampling_logprobs=weights * sample["logprobs"][0]
+        )
+        policy = engine.forward_backward([rollout], PPO())
+        self.assertAlmostEqual(policy["ratio_mean"], 1., delta=0.02)
+
     def test_local_training_skips_hub_kernels_and_decoder_cache(self) -> None:
         import torch
         import transformers
@@ -167,14 +280,15 @@ class LoraTests(TorchCase):
     def test_reentrant_replay_is_limited_to_dense_cuda_text_lora(self) -> None:
         from grad_trainer.backends import torch_common as tc
 
-        for family, cuda, nf4, projector, expected in (
-            ("qwen3_5", True, False, False, True),
-            ("qwen3_5", False, False, False, False),
-            ("qwen3_5", True, True, False, False),
-            ("qwen3_5", True, False, True, False),
-            ("qwen3_5_moe", True, False, False, False),
+        for family, cuda, quantization, projector, expected in (
+            ("qwen3_5", True, None, False, True),
+            ("qwen3_5", False, None, False, False),
+            ("qwen3_5", True, "nf4", False, False),
+            ("qwen3_5", True, "other", False, False),
+            ("qwen3_5", True, None, True, False),
+            ("qwen3_5_moe", True, None, False, False),
         ):
-            model = mock.Mock(is_loaded_in_4bit=nf4)
+            model = mock.Mock(is_quantized=quantization == "other", is_loaded_in_4bit=quantization == "nf4")
             model.config.model_type = family
             with mock.patch.object(tc, "nvidia", return_value=cuda):
                 tc._enable_gradient_checkpointing(model, projector=projector)

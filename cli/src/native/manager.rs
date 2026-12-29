@@ -18,6 +18,10 @@ use tokio::{
 
 type Shared = Arc<Mutex<Manager>>;
 
+fn startup_cancelled() -> CliError {
+    err("Model startup cancelled by grad stop --all")
+}
+
 // The startup lock admits one pending load. Its settings disappear automatically
 // when the load finishes, fails, or the requesting connection goes away.
 struct Pending {
@@ -49,7 +53,24 @@ impl Pending {
         *self.gpu.lock().unwrap() = host.map(|h| (pid.unwrap_or_default(), h));
     }
 
-    fn new(spec: &Spec, revision: &Revision, serving: bool) -> Arc<Self> {
+    fn new(
+        spec: &Spec,
+        revision: &Revision,
+        serving: bool,
+        previous: Option<&Worker>,
+    ) -> Arc<Self> {
+        // A known release survives cache eviction. Retry detection on a
+        // custom executable, since its cache link may have been restored.
+        let managed_runtime = previous
+            .filter(|old| {
+                old.spec.binary == spec.binary
+                    && old.spec.execution == spec.execution
+                    && old.spec.managed == spec.managed
+            })
+            .and_then(|old| old.managed_runtime.as_deref())
+            .filter(|key| *key != "custom")
+            .map(str::to_owned)
+            .or_else(|| assets::managed_runtime(spec));
         // Reserve the minimum only while the fitter is still choosing a placement.
         let initial = assets::gpu::can_offload(spec).then(|| memory::HostProjection {
             bytes: memory::minimum_host(spec.base.as_ref().unwrap_or(&spec.model)),
@@ -61,7 +82,7 @@ impl Pending {
             serving,
             gpu: std::sync::Mutex::new(initial.map(|host| (0, host))),
             settings: plan::Settings {
-                compact_runtime: assets::compact_runtime(spec),
+                managed_runtime,
                 execution: spec.execution,
                 context: spec.context,
                 quant: spec.quant.clone(),
@@ -89,6 +110,7 @@ struct Manager {
     startup: Arc<Mutex<()>>,
     pending: Weak<Pending>,
     cancel_loads: tokio::sync::watch::Sender<()>,
+    draining: bool,
     workers: BTreeMap<String, Worker>,
     public: Option<(u16, tokio::task::JoinHandle<()>)>,
 }
@@ -280,7 +302,7 @@ impl Manager {
         }
         let reservation = calibration::reserve_worker()?;
         let (spec, env) = (spec.clone(), env.clone());
-        let pending = Pending::new(&spec, &revision, serving);
+        let pending = Pending::new(&spec, &revision, serving, Some(old));
         // Memory pressure can clear before the next request. Keep the endpoint
         // and its owners registered while the exited worker reserves no RAM.
         m.pending = Arc::downgrade(&pending);
@@ -346,7 +368,22 @@ impl Manager {
             _ => state.lock().await,
         };
         match op {
-            Control::Plan => {
+            Control::Plan { wait_for } => {
+                // Initial plans include pending reservations. An attach decision
+                // needs to know whether this particular launch actually succeeded.
+                if wait_for.is_some_and(|id| m.pending.upgrade().is_some_and(|p| p.id == id)) {
+                    let startup = m.startup.clone();
+                    let mut cancellation = m.cancel_loads.subscribe();
+                    drop(m);
+                    let _guard = tokio::select! {
+                        _ = cancellation.changed() => return Err(startup_cancelled()),
+                        guard = startup.lock() => guard,
+                    };
+                    m = state.lock().await;
+                    if cancellation.has_changed().unwrap_or(true) {
+                        return Err(startup_cancelled());
+                    }
+                }
                 let mut loaded: BTreeMap<_, _> = m
                     .workers
                     .iter()
@@ -362,6 +399,7 @@ impl Manager {
                     })
                     .unwrap_or_default();
                 return Ok(json!(Snapshot {
+                    supports_sm103: true,
                     available: m.available(reserved),
                     loaded
                 }));
@@ -415,10 +453,15 @@ impl Manager {
         let mut cancellation = m.cancel_loads.subscribe();
         drop(m);
         let _guard = startup.lock().await;
-        let cancelled = || err("Model startup cancelled by grad stop --all");
         let mut m = state.lock().await;
         if cancellation.has_changed().unwrap_or(true) {
-            return Err(cancelled());
+            return Err(startup_cancelled());
+        }
+        if m.draining {
+            return Err(CliError::general(
+                MANAGER_DRAINING,
+                "Local model manager is shutting down. Retry the load.",
+            ));
         }
         // Another request may have satisfied this load while we queued.
         m.check_alias(&id, access)?;
@@ -442,7 +485,12 @@ impl Manager {
         // between reaping the previous process and starting its successor.
         let reservation = calibration::reserve_worker()?;
         let socket = m.reserve_port(access)?;
-        let pending = Pending::new(&spec, &revision, matches!(access, Access::Serve { .. }));
+        let pending = Pending::new(
+            &spec,
+            &revision,
+            matches!(access, Access::Serve { .. }),
+            m.workers.get(&id),
+        );
 
         m.pending = Arc::downgrade(&pending);
         let previous: Vec<_> = replaced
@@ -466,12 +514,12 @@ impl Manager {
             error
         };
         let worker = tokio::select! {
-            _ = cancellation.changed() => return Err(cancelled()),
+            _ = cancellation.changed() => return Err(startup_cancelled()),
             result = Worker::spawn(spec, revision, worker_env, Some((state, &pending)), Some(reservation)) => result.map_err(reload_error)?,
         };
         let mut m = state.lock().await;
         if cancellation.has_changed().unwrap_or(true) {
-            return Err(cancelled());
+            return Err(startup_cancelled());
         }
         drop(pending);
         m.workers.insert(id.clone(), worker);
@@ -622,18 +670,39 @@ pub(super) async fn run() -> CliResult {
     let mut interval = tokio::time::interval(Duration::from_secs(3));
     let mut used = Instant::now();
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    let service = axum::serve(listener, app).into_future();
+    let (shutdown, idle) = tokio::sync::oneshot::channel();
+    let service = axum::serve(listener, app)
+        .with_graceful_shutdown(async {
+            let _ = idle.await;
+        })
+        .into_future();
     tokio::pin!(service);
     loop {
         tokio::select! {
-            _=terminate.recv()=>break,
-            result=&mut service=>{result?;break},
-            _=interval.tick()=>{
-                let Ok(mut m)=state.try_lock() else {continue};
-                m.workers.retain(|_,w|w.retain());
+            _ = terminate.recv() => break,
+            result = &mut service => { result?; break; }
+            _ = interval.tick() => {
+                let Ok(mut m) = state.try_lock() else { continue };
+                m.workers.retain(|_, w| w.retain());
                 m.close_unused();
-                if !m.workers.is_empty() || m.startup.try_lock().is_err(){used=Instant::now()}
-                if used.elapsed()>Duration::from_secs(15){break}
+                if !m.workers.is_empty() || m.startup.try_lock().is_err() {
+                    used = Instant::now();
+                }
+                if used.elapsed() > Duration::from_secs(15) {
+                    // Let accepted requests flush their replies, especially a
+                    // stop --all cancellation that would otherwise look like EOF.
+                    m.draining = true;
+                    let _ = fs::remove_file(&path);
+                    drop(guard);
+                    // A rejected load can now start a replacement immediately.
+                    drop(m);
+                    let _ = shutdown.send(());
+                    // A client that stops reading must not keep the daemon alive.
+                    if let Ok(result) = tokio::time::timeout(Duration::from_secs(2), service).await {
+                        result?;
+                    }
+                    return Ok(());
+                }
             }
         }
     }
@@ -653,7 +722,7 @@ fn pending_gpu_load_reserves_host_buffers_for_the_base_model() {
     fs::write(&spec.path, "weights").unwrap();
     spec.base = Some(spec.model);
     spec.model = "trained".into();
-    let pending = Pending::new(&spec, &Revision::read(&spec).unwrap(), false);
+    let pending = Pending::new(&spec, &Revision::read(&spec).unwrap(), false, None);
     let (settings, reserved) = pending.snapshot();
     let initial = memory::minimum_host("qwen/qwen3.8-27b");
     assert_eq!(settings.estimated_bytes, initial);
@@ -684,7 +753,7 @@ async fn failed_device_discovery_preserves_mapped_weights_and_pending_buffers() 
     spec.path = dir.path().join("model.gguf");
     fs::write(&spec.path, "weights").unwrap();
     let revision = Revision::read(&spec).unwrap();
-    let pending = Pending::new(&spec, &revision, false);
+    let pending = Pending::new(&spec, &revision, false, None);
     let mut cmd = tokio::process::Command::new(&spec.binary);
     let required = spec.estimated_bytes(revision.bytes);
     let plan = assets::gpu::place(&mut cmd, &spec, required, 16 << 30, 0, None)
@@ -707,7 +776,7 @@ async fn plans_only_inherit_pending_settings_for_the_lifetime_of_a_load() {
     let pending = Arc::new(Pending {
         id: "reload".into(),
         settings: plan::Settings {
-            compact_runtime: None,
+            managed_runtime: None,
             execution: Execution::default(),
             context: 16384,
             quant: "file".into(),
@@ -718,16 +787,49 @@ async fn plans_only_inherit_pending_settings_for_the_lifetime_of_a_load() {
         gpu: Default::default(),
     });
     state.lock().await.pending = Arc::downgrade(&pending);
-    let plan = || Manager::apply(state.clone(), Control::Plan);
-    let snapshot = plan().await.unwrap();
+    let plan = |wait_for: Option<&str>| {
+        Manager::apply(
+            state.clone(),
+            Control::Plan {
+                wait_for: wait_for.map(str::to_owned),
+            },
+        )
+    };
+    let startup = state.lock().await.startup.clone();
+    let guard = startup.lock().await;
+    let snapshot = plan(None).await.unwrap();
+    assert_eq!(snapshot["supports_sm103"], true);
     assert_eq!(snapshot["loaded"]["reload"]["context"], 16384);
     assert_eq!(snapshot["loaded"]["reload"]["estimated_bytes"], 4096);
     assert_eq!(
         Manager::apply(state.clone(), Control::List).await.unwrap(),
         json!([])
     );
+    assert_eq!(
+        plan(Some("other")).await.unwrap()["loaded"],
+        snapshot["loaded"]
+    );
+    // stop --all must cancel the attach even before startup releases its lock.
+    let queued = plan(Some("reload"));
+    tokio::pin!(queued);
+    assert!(futures_util::poll!(&mut queued).is_pending());
+    Manager::apply(state.clone(), Control::StopAll)
+        .await
+        .unwrap();
+    assert!(matches!(
+        futures_util::poll!(&mut queued),
+        std::task::Poll::Ready(Err(error)) if error.message.contains("cancelled")
+    ));
+
+    state.lock().await.pending = Arc::downgrade(&pending);
+    let attach = plan(Some("reload"));
+    tokio::pin!(attach);
+    assert!(futures_util::poll!(&mut attach).is_pending());
+    // A failed launch releases its reservation without publishing a worker.
     drop(pending);
-    assert_eq!(plan().await.unwrap()["loaded"], json!({}));
+    drop(guard);
+    assert_eq!(attach.await.unwrap()["loaded"], json!({}));
+    assert_eq!(plan(None).await.unwrap()["loaded"], json!({}));
 }
 
 #[tokio::test]

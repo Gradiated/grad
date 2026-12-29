@@ -478,6 +478,7 @@ fn offline_cpu_can_reuse_accelerated_builds_with_hidden_gpus() {
     for (backend, mask, device) in [
         ("cuda-x64", "CUDA_VISIBLE_DEVICES", "auto"),
         ("cuda-x64", "CUDA_VISIBLE_DEVICES", "cpu"),
+        ("cuda-sm103-x64", "CUDA_VISIBLE_DEVICES", "auto"),
         ("vulkan-x64", "HIP_VISIBLE_DEVICES", "auto"),
         ("vulkan-x64", "HIP_VISIBLE_DEVICES", "cpu"),
         ("vulkan-x64", "ROCR_VISIBLE_DEVICES", "cpu"),
@@ -570,8 +571,8 @@ fn cached_cuda_override_respects_the_served_workers_device_mask() {
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-#[test]
-fn explicit_override_of_cached_engine_shares_served_worker_and_retunes_idle_worker() {
+#[tokio::test]
+async fn explicit_override_of_cached_engine_shares_served_worker_and_retunes_idle_worker() {
     let home = TempDir::new().unwrap();
     let _stop = StopWorkers(&home);
     let release: Value = serde_json::from_str(include_str!("../src/native/releases.json")).unwrap();
@@ -589,7 +590,8 @@ fn explicit_override_of_cached_engine_shares_served_worker_and_retunes_idle_work
         .create(&dir)
         .unwrap();
     let binary = dir.join("llama-server");
-    std::fs::rename(fake_worker(&home), &binary).unwrap();
+    std::fs::rename(fake_worker(&home), dir.join("llama-server-b123")).unwrap();
+    std::os::unix::fs::symlink("llama-server-b123", &binary).unwrap();
     let link = home.path().join("custom");
     std::os::unix::fs::symlink(&binary, &link).unwrap();
     let model = home.path().join("override.gguf");
@@ -665,6 +667,146 @@ fn explicit_override_of_cached_engine_shares_served_worker_and_retunes_idle_work
     for flag in ["--ctx-checkpoints", "--threads", "--no-repack"] {
         assert!(!args().contains(flag));
     }
+
+    // Restart from the canonical executable after the cache symlink disappears.
+    let serving = result(grad(&home).env("GRAD_LLAMA_SERVER", &link), &serve);
+    assert_eq!(serving["ok"], true, "{serving}");
+    let served = result(&mut grad(&home), &["ps"])["data"][0]["model"].clone();
+    std::fs::remove_file(&binary).unwrap();
+    assert_eq!(planned_runtime(&home).await, "ubuntu-x64");
+    let original = pid();
+    kill_worker(original);
+    let response = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(200))
+        .build()
+        .unwrap()
+        .post(format!("http://127.0.0.1:{port}/v1/chat/completions"))
+        .json(&serde_json::json!({"model":served,"messages":[{"role":"user","content":"test"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert!(response.status().is_success(), "{response:?}");
+    assert_ne!(pid(), original);
+
+    // Reloading new weights changes the model but keeps the executable.
+    let restarted = pid();
+    kill_worker(restarted);
+    std::fs::write(&model, "updated weights").unwrap();
+    let reloaded = result(
+        grad(&home).env("GRAD_LLAMA_SERVER", dir.join("llama-server-b123")),
+        &serve,
+    );
+    assert_eq!(reloaded["ok"], true, "{reloaded}");
+    assert_ne!(pid(), restarted);
+
+    assert_eq!(planned_runtime(&home).await, "ubuntu-x64");
+
+    // A fresh worker launched without the cache link starts as custom.
+    // Restoring that link must let a later reload identify the build.
+    assert_eq!(result(&mut grad(&home), &["stop", "--all"])["ok"], true);
+    let serve_direct = || {
+        result(
+            grad(&home).env("GRAD_LLAMA_SERVER", dir.join("llama-server-b123")),
+            &serve,
+        )
+    };
+    assert_eq!(serve_direct()["ok"], true);
+    assert_eq!(planned_runtime(&home).await, "custom");
+    std::os::unix::fs::symlink("llama-server-b123", &binary).unwrap();
+    kill_worker(pid());
+    std::fs::write(&model, "restored weights").unwrap();
+    assert_eq!(serve_direct()["ok"], true);
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(planned_runtime(&home).await, "ubuntu-x64");
+}
+
+#[cfg(unix)]
+fn manager_socket(home: &TempDir) -> String {
+    use sha2::{Digest, Sha256};
+    let root = home
+        .path()
+        .join(".local/share/gradiated/local/inference-v2");
+    let hash = hex::encode(Sha256::digest(root.as_os_str().as_encoded_bytes()));
+    format!(
+        "/tmp/grad-{}-{}/manager.sock",
+        rustix::process::getuid().as_raw(),
+        &hash[..20]
+    )
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn loads_retry_idle_shutdown_but_respect_stop_all() {
+    use axum::{routing::post, Json, Router};
+    for code in ["manager_draining", "native_runtime", "insufficient_memory"] {
+        let home = TempDir::new().unwrap();
+        let _stop = StopWorkers(&home);
+        let model = home.path().join("revision.gguf");
+        std::fs::write(&model, "fresh").unwrap();
+        // Initialize the private socket directory without starting a daemon.
+        assert_eq!(result(&mut grad(&home), &["ps"])["ok"], true);
+        let path = manager_socket(&home);
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let app = Router::new().route(
+            "/control",
+            post(move |Json(op): Json<Value>| {
+                let path = path.clone();
+                async move {
+                    if op["op"] == "plan" {
+                        return Json(serde_json::json!({"available":0, "loaded":{}}));
+                    }
+                    assert_eq!(op["op"], "load");
+                    std::fs::remove_file(path).unwrap();
+                    Json(serde_json::json!({"error":"load rejected", "code":code}))
+                }
+            }),
+        );
+        let old = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let response = result(
+            grad(&home).env("GRAD_LLAMA_SERVER", fake_worker(&home)),
+            &[
+                "infer",
+                model.to_str().unwrap(),
+                "test",
+                "--local",
+                "--offline",
+            ],
+        );
+        old.abort();
+        if code == "manager_draining" {
+            assert_eq!(response["data"]["text"], "fresh", "{response}");
+        } else {
+            assert_eq!(response["error"]["message"], "load rejected", "{response}");
+            assert_eq!(response["error"]["code"], code, "{response}");
+        }
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+async fn planned_runtime(home: &TempDir) -> Value {
+    let snapshot: Value = reqwest::Client::builder()
+        .unix_socket(manager_socket(home))
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(200))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap()
+        .post("http://localhost/control")
+        .json(&serde_json::json!({"op":"plan"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let worker = snapshot["loaded"]
+        .as_object()
+        .unwrap()
+        .values()
+        .next()
+        .unwrap();
+    worker["compact_runtime"].clone()
 }
 
 #[cfg(unix)]
@@ -965,6 +1107,46 @@ fn oversized_gguf_replacement_preserves_the_idle_worker() {
         .unwrap()
         .contains("Insufficient memory"));
     assert_eq!(run(&["ps"]), warm);
+}
+
+#[cfg(unix)]
+#[test]
+fn warm_worker_blocks_calibration_and_preserves_gguf_validation() {
+    let home = TempDir::new().unwrap();
+    let _stop = StopWorkers(&home);
+    let worker = fake_worker(&home);
+    let model = home.path().join("revision.gguf");
+    std::fs::write(&model, "warm").unwrap();
+    let infer = || {
+        let mut cmd = grad(&home);
+        cmd.env("GRAD_LLAMA_SERVER", &worker).args([
+            "infer",
+            model.to_str().unwrap(),
+            "test",
+            "--local",
+            "--offline",
+        ]);
+        cmd
+    };
+    assert_eq!(result(&mut infer(), &[])["data"]["text"], "warm");
+    let calibration = result(&mut grad(&home), &["optimize", "qwen/qwen3.5-4b"]);
+    assert!(
+        calibration["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Stop local workers"),
+        "{calibration}"
+    );
+    std::fs::remove_file(model.as_path()).unwrap();
+    let output = infer().args(["--quantization", "q4"]).output().unwrap();
+    assert!(!output.status.success());
+    // Setup progress and the final error are separate JSON lines.
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    let invalid: Value = serde_json::from_str(stderr.lines().last().unwrap()).unwrap();
+    assert_eq!(
+        invalid["error"]["message"], "A GGUF file already specifies its quantization",
+        "{invalid}"
+    );
 }
 
 #[cfg(unix)]

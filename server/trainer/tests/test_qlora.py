@@ -109,6 +109,7 @@ class QLoRATests(TorchCase):
         with (
             patch.dict(os.environ, GRAD_MODEL_PATHS=json.dumps({QWEN_ID: str(base)})),
             patch.object(tc, "nvidia", return_value=True),
+            patch.object(tc, "native_cuda_bf16", return_value=False),  # NF4 emulation still runs on CPU.
         ):
             output = run_recipe("sft", CONFIG, RECORDS, self.tmpdir())
         self.assertEqual(output.manifest["adapter"]["quantization"], "nf4")

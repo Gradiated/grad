@@ -9,6 +9,7 @@ import os
 import re
 import shutil
 import tempfile
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -469,6 +470,44 @@ class ImageGRPOTests(TorchCase):
         self.assertEqual(m["optimizer_step"], 0.0)
         self.assertEqual(out.eval_report["final_train_reward"], 0.0)
         self.assertEqual((out.eval_report["attempted_steps"], out.eval_report["optimizer_updates"]), (1, 0))
+
+    def test_mixed_rollouts_keep_precision_when_image_groups_are_filtered(self) -> None:
+        import torch
+
+        from grad_trainer.backends import torch_common as tc
+        from grad_trainer.backends.runtime import AdapterPrecision
+        from grad_trainer.losses import PPO
+
+        with mock.patch.dict(os.environ, GRAD_SAMPLER="hf"):
+            engine = LoraEngine.load(MODEL, {"rank": 4, "alpha": 8}, device=torch.device("cpu"), seed=5)
+        self.addCleanup(engine.close)
+        engine.precision = AdapterPrecision(engine.device, bf16=True)
+        rendered = render_chat(
+            _image_record(0)["messages"], record_id="i", thinking="off", add_generation_prompt=True,
+            enable_thinking=False, template_revision=engine.template_revision,
+        )
+        image = tokenize_multimodal(rendered, engine.processor, engine.tokenizer)
+        text = engine.prompt_tokens([{"role": "user", "content": "Describe"}], thinking="off")
+        prompts, media = [text, image.input_ids.tolist()], [(), image.media]
+        def check_precision(*_: Any, **kwargs: Any) -> Any:
+            self.assertTrue(torch.is_autocast_enabled("cpu"))
+            return mock.DEFAULT
+
+        with (
+            mock.patch.object(tc, "autocast", side_effect=lambda _: torch.autocast("cpu", dtype=torch.bfloat16)),
+            mock.patch.object(tc, "generate", wraps=tc.generate, side_effect=check_precision),
+            mock.patch.object(tc, "packed_token_logprobs", wraps=tc.packed_token_logprobs, side_effect=check_precision),
+        ):
+            samples = engine.sample(
+                prompts, media=media, num_samples=1, max_tokens=2, temperature=1., top_p=1., seed=7, prompt_logprobs=True,
+            )
+            rows = [_datum(p, s[0], m, advantage=1.) for p, s, m in zip(prompts, samples, media)]
+            masked_image = replace(rows[1], weights=np.zeros(len(rows[1].tokens), np.float32))
+            for batch in (rows, rows[:1], [rows[0], masked_image]):
+                policy = engine.forward_backward(batch, PPO())
+                self.assertEqual(policy["trained_tokens"], sum(np.count_nonzero(row.weights) for row in batch))
+                self.assertAlmostEqual(policy["ratio_mean"], 1., delta=0.02)
+                self.assertEqual(policy["clip_fraction"], 0.)
 
     def test_engine_invariants_image_grpo_relies_on(self) -> None:
         """Sampler and forward agree before an update, sampling sees the update, the initial

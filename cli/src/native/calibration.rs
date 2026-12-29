@@ -33,12 +33,7 @@ pub(super) fn lookup(id: &str, q: &str, context: u32) -> Option<Execution> {
         Connection::open_with_flags(database().ok()?, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
     db.busy_timeout(Duration::ZERO).ok()?;
     let profile = read(&db, id, q, context)?;
-    if profile == Execution::CompactCpu
-        && !assets::binary(Execution::LlamaCpp, false, None)
-            .ok()?
-            .0
-            .is_file()
-    {
+    if profile == Execution::CompactCpu && !assets::preferred_binary().ok()?.is_file() {
         return None;
     }
     Some(profile)
@@ -144,7 +139,7 @@ pub async fn optimize(
     let id = model.pinned().to_owned();
     if matches!(model, ModelRef::Catalog(_)) {
         let state = snapshot().await;
-        let plan = state.recommend(&id, Usage::Text, &opts)?;
+        let plan = state.recommend(&id, Usage::Calibration, &opts)?;
         if !assets::variant(&id, plan.quant)?.1 {
             return Err(err(format!(
             "Run grad models pull {id} --engine llama-cpp --quantization {} before calibrating.",
@@ -160,8 +155,8 @@ pub async fn optimize(
             "Calibrate a catalog model or registered local version",
         ));
     }
-    let base = prepare(ctx, &model, &opts, Usage::Text).await?;
-    if base.binary != assets::binary(Execution::LlamaCpp, false, None)?.0 {
+    let base = prepare(ctx, &model, &opts, Usage::Calibration).await?;
+    if base.binary != assets::preferred_binary()? {
         return Err(err(format!(
             "The preferred runtime is missing. Run grad models pull {id} --engine llama-cpp before calibrating."
         )));
@@ -183,7 +178,7 @@ pub async fn optimize(
                     engine: Some(LocalEngine::Mlx),
                     ..opts
                 };
-                match prepare(ctx, &model, &mlx, Usage::Text).await {
+                match prepare(ctx, &model, &mlx, Usage::Calibration).await {
                     Ok(spec) => candidates.push(spec),
                     Err(e) => ctx.out.line(format!("Skipping MLX: {}", e.message)),
                 }

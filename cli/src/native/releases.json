@@ -15,6 +15,11 @@
       "bytes": 20244285,
       "sha256": "1dac5aace75d467695e7ce18b34a3e49c1b9fe6c2900bff3f03841aefdc7098a"
     },
+    "cudart-sm103-x64": {
+      "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13638/cudart-llama-b13638-bin-ubuntu-cuda-13.5-x64.tar.gz",
+      "bytes": 444079985,
+      "sha256": "5a3d82ba8ed7a76f06318cf8034de3f10d930c402185ee51676d735d92a92a43"
+    },
     "cudart-x64": {
       "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13638/cudart-llama-b13638-bin-ubuntu-cuda-12.8-x64.tar.gz",
       "bytes": 594373753,
@@ -24,6 +29,11 @@
       "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13638/cudart-llama-b13638-bin-ubuntu-cuda-13.5-arm64.tar.gz",
       "bytes": 559873938,
       "sha256": "6708fee030a03d0842472910643650a568e53b8eb99bebdfc50cdc0a52dc91e6"
+    },
+    "cuda-sm103-x64": {
+      "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13638/llama-b13638-bin-ubuntu-cuda-13.5-x64.tar.gz",
+      "bytes": 238982486,
+      "sha256": "bbb91d03620b3ebf75b773f80f3560d4d67707fba476d811e0eac8d68ce5d8f5"
     },
     "cuda-x64": {
       "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13638/llama-b13638-bin-ubuntu-cuda-12.8-x64.tar.gz",

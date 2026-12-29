@@ -106,19 +106,12 @@ impl<'a> Route<'a> {
                 operation(Connection::Cloud(cloud::client()?, auth, address)).await
             }
             Self::Local(model, opts) => {
-                let spec = native::prepare(ctx, &model, opts, usage).await?;
                 let access = native::Access::Session {
                     owner: std::process::id(),
                 };
-                native::with_worker(
-                    ctx,
-                    spec,
-                    access,
-                    operation(Connection::Local(
-                        native::client()?,
-                        model.pinned().to_owned(),
-                    )),
-                )
+                native::with_worker(ctx, &model, opts, usage, access, async |spec| {
+                    operation(Connection::Local(native::client()?, spec.model)).await
+                })
                 .await
             }
         }
