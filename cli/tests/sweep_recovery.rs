@@ -1193,13 +1193,18 @@ fn partial_rule_replacements_keep_their_own_fields_until_confirmed() {
             sensitive.clone(),
         ],
         vec![
-            partial,
+            partial.clone(),
             update(json!({"name":"quality","weight":2})),
             sensitive,
         ],
         vec![update(
             json!({"name":"quality","kind":"regex","pattern":"yes","flags":"i","weight":2}),
         )],
+        vec![
+            partial,
+            update(json!({"name":"quality","kind":null,"pattern":null})),
+            Value::Null,
+        ],
     ]);
     let metrics = &result["data"]["metrics"];
     assert_eq!(metrics[0]["run_ids"], json!(["run_1"]));
@@ -1211,8 +1216,9 @@ fn partial_rule_replacements_keep_their_own_fields_until_confirmed() {
     assert_eq!(metrics[3]["run_ids"], json!(["run_9"]));
     assert_eq!(metrics[4]["run_ids"], json!(["run_11", "run_12"]));
     assert_eq!(metrics.as_array().unwrap().len(), 5);
-    assert_eq!(result["warnings"].as_array().unwrap().len(), 1);
+    assert_eq!(result["warnings"].as_array().unwrap().len(), 2);
     assert!(result["warnings"].to_string().contains("study-006"));
+    assert!(result["warnings"].to_string().contains("study-013"));
     assert_eq!(result["data"]["runs"][5]["metric_value"], 6.0);
 }
 

@@ -493,7 +493,8 @@ class CloudTorchLiveTests(_LiveCase):
         sft = client.runs.create(dataset=ds, name="sql-helper", recipe=SFTRecipe(model=LLM), idempotency_key="live-sft-1").wait(timeout=600)
         self.assertEqual(sft.status, "completed")
         again = client.runs.create(dataset=ds, name="sql-helper", recipe=SFTRecipe(model=LLM), idempotency_key="live-sft-1")
-        self.assertEqual(again.id, sft.id, "the same key replays the first create instead of starting a run")
+        self.assertEqual(again.id, sft.id)
+        self.assertEqual(again.status, "completed", "replaying a create returns the run's current status")
         plan = client.runs.plan(dataset=ds, name="sql-helper-2", recipe=SFTRecipe(model=sft.artifact))
         self.assertEqual(plan.resolved_config["base_artifact"]["id"], sft.artifact.id)
 
