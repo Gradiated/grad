@@ -37,7 +37,7 @@ fn data(command: assert_cmd::assert::Assert) -> Value {
 
 fn resolved_config(req: &Value) -> Value {
     json!({
-        "name": req["name"], "recipe_kind": "sft", "dataset_version": 3,
+        "name": req["name"], "recipe_kind": "sft", "dataset":req["dataset"], "dataset_version": 3,
         "model":"test/tiny-qwen3", "batch_size":8, "rule_version":"auto@3",
         "seed": req["recipe"]["seed"], "split": req["split"],
         "schedule": req["recipe"]["schedule"].as_str().unwrap_or("linear"),
@@ -240,6 +240,127 @@ fn plan_previews_the_grid_on_one_snapshot_without_creating_runs() {
                 .iter()
                 .any(|r| r["parameters"] == json!({"seed":seed, "lr":lr})));
         }
+    }
+}
+
+#[test]
+fn retry_checks_saved_settings_before_rejecting_recalibrated_duplicates() {
+    let grid = "sweep: [{seed: 7, lr: auto}, {seed: 7, lr: 0.0002}]";
+    let changed = AtomicBool::new(false);
+    let server = MockServer::start(move |r| {
+        let req = r.json();
+        let first = req["recipe"]["lr"] == "auto";
+        let saved = resolved_config(&req);
+        if r.path() == PLAN && first && changed.load(Ordering::SeqCst) {
+            let mut current = saved.clone();
+            current["lr"] = json!(0.0002);
+            let mut plan = json!({"dataset_version":3, "resolved_config":current});
+            if r.header("idempotency-key")
+                .is_some_and(|k| k.starts_with("sweep-"))
+            {
+                plan["existing_run_config"] = saved;
+            }
+            return Reply::json(200, plan);
+        }
+        if r.path() == CREATE {
+            if !first && !changed.swap(true, Ordering::SeqCst) {
+                return Reply::problem(422, "validation_error", "Submission interrupted");
+            }
+            return Reply::json(
+                202,
+                json!({
+                    "id": if first {"original"} else {"remaining"}, "status":"queued",
+                    "resolved_config":saved
+                }),
+            );
+        }
+        reply(r)
+    });
+    let failed = train(&server, grid, &["--json"]).code(5);
+    let err: Value = serde_json::from_slice(&failed.get_output().stderr).unwrap();
+    let key = err["error"]["details"]["retry_key"].as_str().unwrap();
+    let result = data(train(&server, grid, &["--json", "--idempotency-key", key]));
+    assert_eq!(result["runs"][0]["run_id"], "original");
+    assert_eq!(result["runs"][1]["run_id"], "remaining");
+    let requests = server.requests();
+    let creates: Vec<_> = requests.iter().filter(|r| r.path() == CREATE).collect();
+    let plans: Vec<_> = requests.iter().filter(|r| r.path() == PLAN).collect();
+    assert_eq!((plans.len(), creates.len()), (4, 4));
+    for i in 0..2 {
+        for retry in [plans[i + 2], creates[i + 2]] {
+            assert_eq!(
+                retry.header("idempotency-key"),
+                creates[i].header("idempotency-key")
+            );
+            assert_eq!(retry.body, creates[i].body);
+        }
+    }
+}
+
+#[test]
+fn keyed_plans_reject_new_duplicates_but_allow_replaying_two_accepted_runs() {
+    let grid = "sweep: [{seed: 7, lr: auto}, {seed: 7, lr: 0.0002}]";
+    for accepted in 0..=2 {
+        let server = MockServer::start(move |r| {
+            if r.path() != PLAN {
+                return reply(r);
+            }
+            let req = r.json();
+            let first = req["recipe"]["lr"] == "auto";
+            let mut current = resolved_config(&req);
+            if accepted == 0 {
+                current["lr"] = json!(0.0002);
+            }
+            let mut plan = json!({"dataset_version":3, "resolved_config":current});
+            if accepted == 2 || (accepted == 1 && first) {
+                current["lr"] = json!(0.0002);
+                plan["existing_run_config"] = current;
+            }
+            Reply::json(200, plan)
+        });
+        let result = train(&server, grid, &["--json", "--idempotency-key", "study"]);
+        if accepted == 2 {
+            result.success();
+            assert_eq!(server.count("POST", CREATE), 2);
+        } else {
+            let failed = result.code(2);
+            assert!(
+                String::from_utf8_lossy(&failed.get_output().stderr).contains("same configuration")
+            );
+            assert_eq!(server.count("POST", CREATE), 0);
+        }
+    }
+}
+
+#[test]
+fn invalid_saved_settings_never_authorize_a_new_trial() {
+    for (field, invalid) in [
+        ("split", json!({})),
+        ("seed", json!(1)),
+        ("dataset_version", json!(4)),
+        ("lr", json!(0)),
+        ("name", json!("unrelated")),
+    ] {
+        let server = MockServer::start(move |r| {
+            if r.path() != PLAN {
+                return reply(r);
+            }
+            let current = resolved_config(&r.json());
+            let mut saved = current.clone();
+            saved[field] = invalid.clone();
+            Reply::json(
+                200,
+                json!({
+                    "dataset_version":3, "resolved_config":current, "existing_run_config":saved
+                }),
+            )
+        });
+        let grid = "sweep: {seed: [0, 1], split.seed: [0]}";
+        let failed = train(&server, grid, &["--json", "--idempotency-key", "study"]).code(2);
+        assert!(
+            String::from_utf8_lossy(&failed.get_output().stderr).contains("saved configuration")
+        );
+        assert_eq!(server.count("POST", CREATE), 0);
     }
 }
 

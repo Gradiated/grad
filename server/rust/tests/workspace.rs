@@ -501,6 +501,65 @@ async fn committed_uploads_replay_after_expiry_without_reparsing_the_file() {
 }
 
 #[tokio::test]
+async fn keyed_plan_reads_the_saved_run_without_reserving_a_slot() {
+    let dir = tempfile::tempdir().unwrap();
+    let api = Api::start(dir.path()).await;
+    json_response(
+        api.request(Method::POST, "datasets/tiny/records")
+            .json(&json!({"records":[{"prompt":"Hello","completion":"Hi!"}]})),
+    )
+    .await;
+    let req =
+        json!({"dataset":"tiny","name":"study","recipe":{"kind":"sft","model":"test/tiny-qwen3"}});
+    let keyed = |api: &Api, route: &str| {
+        api.request(Method::POST, route)
+            .header("idempotency-key", "trial")
+    };
+    let plan = json_response(keyed(&api, "runs/plan").json(&req)).await;
+    assert!(plan.get("existing_run_config").is_none());
+    assert_eq!(api.get("runs/counts").await["total"], 0);
+    let run = json_response(keyed(&api, "runs").json(&req)).await;
+    api.stop().await;
+
+    // Simulate an earlier calibration without changing the original request.
+    let db = rusqlite::Connection::open(dir.path().join("workspace.sqlite3")).unwrap();
+    db.execute(
+        "UPDATE runs SET body=json_set(body,'$.status','completed','$.resolved_config.lr',0.000123)",
+        [],
+    ).unwrap();
+    drop(db);
+    let api = Api::start(dir.path()).await;
+    let mut retry = json_response(keyed(&api, "runs/plan").json(&req)).await;
+    let saved = retry
+        .as_object_mut()
+        .unwrap()
+        .remove("existing_run_config")
+        .unwrap();
+    assert_eq!(saved["lr"], 0.000123);
+    assert_ne!(saved["lr"], retry["resolved_config"]["lr"]);
+    assert_eq!(
+        saved,
+        api.get(&format!("runs/{}", run["id"].as_str().unwrap()))
+            .await["resolved_config"]
+    );
+    assert_eq!(retry, plan);
+    let mut changed = req;
+    changed["name"] = json!("changed");
+    let conflict = keyed(&api, "runs/plan")
+        .json(&changed)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(conflict.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        conflict.json::<Value>().await.unwrap()["code"],
+        "idempotency_key_reused"
+    );
+    assert_eq!(api.get("runs/counts").await["total"], 1);
+    api.stop().await;
+}
+
+#[tokio::test]
 async fn cursors_and_replays_keep_the_original_snapshot() {
     let dir = tempfile::tempdir().unwrap();
     let api = Api::start(dir.path()).await;

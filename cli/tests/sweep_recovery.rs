@@ -195,6 +195,63 @@ fn retry_pins_the_sole_project_before_a_second_project_appears() {
 }
 
 #[test]
+fn retry_preserves_the_pinned_project_when_lookup_is_unavailable() {
+    for status in [404, 501] {
+        let interrupted = AtomicBool::new(false);
+        let server = MockServer::start(move |r| match r.path() {
+            "/v1/projects" if interrupted.load(Ordering::SeqCst) => {
+                Reply::problem(status, "unavailable", "No project lookup")
+            }
+            "/v1/projects" => {
+                Reply::json(200, json!({"projects":[{"id":"prj_a","name":"research"}]}))
+            }
+            PLAN if r.json()["project"] != "research" => {
+                Reply::problem(422, "validation_error", "Unknown project")
+            }
+            CREATE
+                if r.json()["recipe"]["seed"] == 2 && !interrupted.swap(true, Ordering::SeqCst) =>
+            {
+                Reply::problem(422, "validation_error", "Interrupted")
+            }
+            _ => reply(r),
+        });
+        let failed = train(&server, SEEDS, &[], 5);
+        let details = &failed["error"]["details"];
+        let key = details["retry_key"].as_str().unwrap();
+        let project = details["project"].as_str().unwrap();
+        assert_eq!(project, "research");
+        let invalid = train(
+            &server,
+            SEEDS,
+            &["--project", "missing", "--idempotency-key", key],
+            5,
+        );
+        assert!(invalid["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Unknown project"));
+        assert_eq!(server.count("POST", CREATE), 2);
+        let result = train(
+            &server,
+            SEEDS,
+            &["--project", project, "--idempotency-key", key],
+            0,
+        );
+        assert_eq!(result["data"]["project"], project);
+        let requests = server.requests();
+        let creates: Vec<_> = requests.iter().filter(|r| r.path() == CREATE).collect();
+        assert_eq!(creates.len(), 5);
+        for i in 0..2 {
+            assert_eq!(creates[i].body, creates[i + 2].body);
+            assert_eq!(
+                creates[i].header("idempotency-key"),
+                creates[i + 2].header("idempotency-key")
+            );
+        }
+    }
+}
+
+#[test]
 fn retry_can_keep_the_project_omitted_when_lookup_recovers() {
     let recovered = AtomicBool::new(false);
     let server = MockServer::start(move |r| {
@@ -405,6 +462,52 @@ fn plan_records_a_dataset_supplied_only_by_flag() {
     assert_eq!(server.count("POST", CREATE), 0);
 }
 
+fn artifact_plan(r: &Recorded, id: &str) -> Reply {
+    Reply::json(
+        200,
+        json!({
+            "dataset_version":3, "resolved_config":{
+                "seed":r.json()["recipe"]["seed"], "split":{"seed":7}, "base_artifact":{"id":id}
+            }
+        }),
+    )
+}
+
+#[test]
+fn keyed_plans_use_the_same_pinned_starting_artifact_as_creates() {
+    let server = MockServer::start(|r| match r.path() {
+        PLAN => artifact_plan(r, "base@1"),
+        _ => reply(r),
+    });
+    let result = train(
+        &server,
+        &format!("model: base@latest\n{SEEDS}"),
+        &["--idempotency-key", "study"],
+        0,
+    );
+    assert_eq!(result["data"]["model"], "base@1");
+    let requests = server.requests();
+    let plans: Vec<_> = requests.iter().filter(|r| r.path() == PLAN).collect();
+    let creates: Vec<_> = requests.iter().filter(|r| r.path() == CREATE).collect();
+    assert_eq!((plans.len(), creates.len()), (4, 3));
+    assert_eq!(plans[0].json()["recipe"]["model"], "base@latest");
+    assert!(!plans[0]
+        .header("idempotency-key")
+        .is_some_and(|key| key.starts_with("sweep-")));
+    for (plan, create) in plans[1..].iter().zip(creates) {
+        assert_eq!(plan.json()["recipe"]["model"], "base@1");
+        assert_eq!(plan.body, create.body);
+        assert_eq!(
+            plan.header("idempotency-key"),
+            create.header("idempotency-key")
+        );
+        assert!(plan
+            .header("idempotency-key")
+            .unwrap()
+            .starts_with("sweep-"));
+    }
+}
+
 #[test]
 fn retry_pins_the_original_dataset_and_model_if_both_advance() {
     const MODEL: &str = "base@2026-12-01-1";
@@ -419,9 +522,14 @@ fn retry_pins_the_original_dataset_and_model_if_both_advance() {
                     "id":"ds_demo", "name":"demo", "version":4, "ready_version":4
                 }),
             ),
-            LATEST => {
-                let id = if advanced { "base@2026-12-01-2" } else { MODEL };
-                Reply::json(200, json!({"id": id}))
+            LATEST => Reply::problem(403, "forbidden", "Missing artifacts:read"),
+            PLAN => {
+                let id = if advanced && r.json()["recipe"]["model"] == "base@latest" {
+                    "base@2026-12-01-2"
+                } else {
+                    MODEL
+                };
+                artifact_plan(r, id)
             }
             CREATE if !advanced && r.json()["recipe"]["seed"] == 2 => {
                 moved.store(true, Ordering::SeqCst);
@@ -458,14 +566,15 @@ fn retry_pins_the_original_dataset_and_model_if_both_advance() {
     let retry = train_file(&server, &pinned, &["--idempotency-key", key], 0);
     assert_eq!(retry["data"]["dataset"], "demo");
     assert_eq!(server.count("GET", "/v1/datasets/demo"), 1);
-    assert_eq!(server.count("GET", LATEST), 1);
+    assert_eq!(server.count("GET", LATEST), 0);
     let requests = server.requests();
     let creates: Vec<_> = requests.iter().filter(|r| r.path() == CREATE).collect();
     assert_eq!(creates.len(), 5);
-    for req in requests.iter().filter(|r| r.method == "POST") {
+    for (index, req) in requests.iter().filter(|r| r.method == "POST").enumerate() {
         assert_eq!(req.json()["dataset"], "demo");
         assert_eq!(&req.json()["dataset_snapshot"], snapshot);
-        assert_eq!(req.json()["recipe"]["model"], MODEL);
+        let expected = if index == 0 { "base@latest" } else { MODEL };
+        assert_eq!(req.json()["recipe"]["model"], expected);
     }
     for i in 0..2 {
         assert_eq!(creates[i].body, creates[i + 2].body);
@@ -473,6 +582,45 @@ fn retry_pins_the_original_dataset_and_model_if_both_advance() {
             creates[i].header("idempotency-key"),
             creates[i + 2].header("idempotency-key")
         );
+    }
+}
+
+#[test]
+fn missing_invalid_or_changed_starting_artifacts_stop_before_submission() {
+    for (trial, base) in [
+        (1, Value::Null),
+        (1, json!({})),
+        (1, json!({"id":"base@latest"})),
+        (1, json!({"id":"base@"})),
+        (1, json!({"id":"base@1@2"})),
+        (1, json!({"id":"other@1"})),
+        (2, Value::Null),
+        (2, json!({"id":"base@2"})),
+    ] {
+        let server = MockServer::start(move |r| {
+            if r.path() != PLAN {
+                return reply(r);
+            }
+            let seed = r.json()["recipe"]["seed"].as_u64().unwrap() as usize;
+            let artifact = if seed == trial {
+                base.clone()
+            } else {
+                json!({"id":"base@1"})
+            };
+            Reply::json(
+                200,
+                json!({
+                    "dataset_version":3, "resolved_config":{"seed":seed, "base_artifact":artifact}
+                }),
+            )
+        });
+        let result = train(&server, &format!("model: base@latest\n{SEEDS}"), &[], 2);
+        assert_eq!(server.count("POST", PLAN), trial);
+        assert_eq!(server.count("POST", CREATE), 0);
+        assert!(result["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("starting artifact"));
     }
 }
 
@@ -817,31 +965,16 @@ fn sibling_decode_warnings_do_not_include_values_from_the_response() {
 }
 
 #[test]
-fn lookup_decode_errors_identify_the_resource_before_planning() {
-    for (endpoint, resource) in [
-        ("/v1/datasets/demo", "dataset"),
-        ("/v1/artifacts/base%40latest", "model"),
-    ] {
-        let server = MockServer::start(move |r| {
-            if r.path() == endpoint {
-                return Reply::json(200, json!({"id":{"bad":"private-example-value"}}));
-            }
-            reply(r)
-        });
-        let result = train(
-            &server,
-            &format!("model: base@latest\n{SEEDS}"),
-            &["--plan"],
-            1,
-        );
-        assert_eq!(server.count("POST", PLAN), 0);
-        let message = result["error"]["message"].as_str().unwrap();
-        assert!(
-            message.contains(endpoint) && message.contains(resource),
-            "{message}"
-        );
-        assert!(!message.contains("study-001") && !message.contains("private-example-value"));
-    }
+fn lookup_decode_errors_identify_the_dataset_before_planning() {
+    let server = MockServer::start(|r| match r.path() {
+        "/v1/datasets/demo" => Reply::json(200, json!({"id":{"bad":"private-example-value"}})),
+        _ => reply(r),
+    });
+    let result = train(&server, SEEDS, &["--plan"], 1);
+    assert_eq!(server.count("POST", PLAN), 0);
+    let message = result["error"]["message"].as_str().unwrap();
+    assert!(message.contains("/v1/datasets/demo") && message.contains("dataset lookup"));
+    assert!(!message.contains("study-001") && !message.contains("private-example-value"));
 }
 
 #[test]

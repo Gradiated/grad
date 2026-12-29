@@ -1050,7 +1050,7 @@
     {
       "name": "grad_runs_plan",
       "title": "Dry-run a training recipe at zero cost",
-      "description": "Dry-run a training recipe at zero cost",
+      "description": "Planning never reserves an idempotency key. With the key and exact request body of a previous POST /v1/runs, the response also includes existing_run_config. Reusing an accepted key with a different body returns 422.",
       "operationId": "planRun",
       "cli": "grad train --plan",
       "method": "post",

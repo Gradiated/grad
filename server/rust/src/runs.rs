@@ -2,13 +2,14 @@ use std::future::Future;
 use std::{convert::Infallible, time::Duration};
 
 use axum::{
-    extract::{Path, Query, RawQuery, State},
+    body::Bytes,
+    extract::{Path, Query, RawQuery, Request, State},
     http::{header, HeaderMap, StatusCode},
     response::{
         sse::{Event, KeepAlive, Sse},
         IntoResponse, Response,
     },
-    Extension, Json,
+    Extension, Json, RequestExt,
 };
 use grad_store::{DatasetRecords, Store, StoreError};
 use serde::Deserialize;
@@ -341,10 +342,26 @@ pub(super) async fn resolve(
 pub(super) async fn plan(
     State(state): State<AppState>,
     Extension(user): Extension<Principal>,
-    Json(request): Json<Value>,
-) -> Result<Json<Value>> {
+    RawQuery(query): RawQuery,
+    req: Request,
+) -> axum::response::Result<Json<Value>> {
+    // Keep the exact create body for replay while preserving the JSON
+    // extractor's content type checks and the route's request size limit.
+    let (parts, body) = req.into_parts();
+    let raw: Bytes = Request::from_parts(parts.clone(), body).extract().await?;
+    let key = idempotency(&parts.headers)?.map(str::to_owned);
+    let Json(request) = Request::from_parts(parts, raw.clone().into())
+        .extract()
+        .await?;
     let ws = user.require("runs:read")?;
+    let existing = match key {
+        Some(key) => replay(&state, ws, &key, &run_digest(query, &raw), &raw).await?,
+        None => None,
+    };
     let (_, mut plan, _) = resolve(&state, ws, request, Execution::Managed).await?;
+    if let Some(mut run) = existing {
+        plan["existing_run_config"] = run["resolved_config"].take();
+    }
     if let Some(loggers) = plan["resolved_config"]
         .get_mut("loggers")
         .and_then(Value::as_array_mut)
@@ -361,27 +378,31 @@ pub(super) async fn plan(
     Ok(Json(plan))
 }
 
-pub(super) async fn create(
-    State(state): State<AppState>,
-    Extension(user): Extension<Principal>,
-    RawQuery(query): RawQuery,
-    headers: HeaderMap,
-    raw: axum::body::Bytes,
-) -> Result<(StatusCode, HeaderMap, Json<Value>)> {
-    let ws = user.require("runs:write")?;
-    let key = idempotency(&headers)?;
+fn run_digest(query: Option<String>, raw: &[u8]) -> String {
     // Match the request hashes already persisted by the previous server, including
     // query and original JSON bytes, not a reserialized or resolved training plan.
     let suffix = query
         .filter(|q| !q.is_empty())
         .map(|q| format!("?{q}"))
         .unwrap_or_default();
-    let digest = hex::encode(
+    hex::encode(
         Sha256::new()
             .chain_update(format!("POST /v1/runs{suffix}\n"))
-            .chain_update(&raw)
+            .chain_update(raw)
             .finalize(),
-    );
+    )
+}
+
+pub(super) async fn create(
+    State(state): State<AppState>,
+    Extension(user): Extension<Principal>,
+    RawQuery(query): RawQuery,
+    headers: HeaderMap,
+    raw: Bytes,
+) -> Result<(StatusCode, HeaderMap, Json<Value>)> {
+    let ws = user.require("runs:write")?;
+    let key = idempotency(&headers)?;
+    let digest = run_digest(query, &raw);
     let accepted = |run, replayed| {
         let headers = crate::common::replay_headers(replayed);
         (StatusCode::ACCEPTED, headers, Resource::Run.json(run))

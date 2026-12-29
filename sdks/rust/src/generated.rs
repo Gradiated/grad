@@ -2325,6 +2325,9 @@ pub struct PlanRunRequest {
 #[serde(default)]
 pub struct PlanRunResponse {
     pub resolved_config: ResolvedRunConfig,
+    /// Saved settings when the same Idempotency-Key and request body already created a run. The resolved_config and estimates still describe a new run.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub existing_run_config: Option<ResolvedRunConfig>,
     /// The dataset version the run would pin.
     pub dataset_version: i64,
     /// Records eligible for the recipe. For SFT, this counts records with a trained target before truncation. Warnings identify uncertain estimates. The trainer checks the actual tokenized context.

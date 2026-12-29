@@ -20,8 +20,7 @@ use crate::{enc, Client};
 /// Scores per `POST /v1/evals/{id}/scores` (the server takes up to 10,000).
 const SCORES_PER_REQUEST: usize = 1000;
 
-/// Options of the calls that create a job ([`Runs::create`], [`Evals::create`],
-/// [`Datasets::score`], [`Artifacts::create_import`]).
+/// Options for job creation and checking for an existing run during planning.
 #[derive(Debug, Clone, Default)]
 pub struct CreateOptions {
     /// Your own key, to retry the call (even from another process) without
@@ -1699,6 +1698,7 @@ pub struct PlanWithRawFields {
     pub plan: PlanRunResponse,
     pub estimated_cost_usd: Option<f64>,
     pub split_seed: Option<i64>,
+    pub existing_split_seed: Option<i64>,
 }
 
 impl<'de> serde::Deserialize<'de> for PlanWithRawFields {
@@ -1710,6 +1710,7 @@ impl<'de> serde::Deserialize<'de> for PlanWithRawFields {
             plan: PlanRunResponse::deserialize(&response).map_err(serde::de::Error::custom)?,
             estimated_cost_usd: response["estimated_cost_usd"].as_f64(),
             split_seed: response["resolved_config"]["split"]["seed"].as_i64(),
+            existing_split_seed: response["existing_run_config"]["split"]["seed"].as_i64(),
         })
     }
 }
@@ -1881,9 +1882,21 @@ impl Runs<'_> {
         get(self.c, Req::post("/v1/runs/plan").json(body(req)?)).await
     }
 
-    /// Plan a run and distinguish explicit zeroes from omitted cost and split seed fields.
-    pub async fn plan_with_raw_fields(&self, req: &PlanRunRequest) -> Result<PlanWithRawFields> {
-        get(self.c, Req::post("/v1/runs/plan").json(body(req)?)).await
+    /// Plan without reserving the key. Use the same options and body as
+    /// [`Self::create`] to check for a previously accepted run. Keep explicit
+    /// zeroes distinct from omitted cost and split seed fields.
+    pub async fn plan_with_raw_fields(
+        &self,
+        req: &PlanRunRequest,
+        opts: &CreateOptions,
+    ) -> Result<PlanWithRawFields> {
+        get(
+            self.c,
+            Req::post("/v1/runs/plan")
+                .key(opts.idempotency_key.as_deref())
+                .json(body(req)?),
+        )
+        .await
     }
 
     /// Create and enqueue a run. Pass your own `idempotency_key` to retry the

@@ -1701,6 +1701,8 @@ export interface PlanRunRequest {
 
 export interface PlanRunResponse {
   resolvedConfig: ResolvedRunConfig;
+  /** Saved settings when the same Idempotency-Key and request body already created a run. The resolved_config and estimates still describe a new run. */
+  existingRunConfig?: ResolvedRunConfig | undefined;
   /** The dataset version the run would pin. */
   datasetVersion: number;
   /** Records eligible for the recipe. For SFT, this counts records with a trained target before truncation. Warnings identify uncertain estimates. The trainer checks the actual tokenized context. */

@@ -753,6 +753,7 @@ async fn dataset_push_retries(api: &Api, storage: &std::path::Path, sha: &str) {
 // has since become available or a different replica accepts the retry.
 async fn run_retries(api: &Api, db: &tokio_postgres::Client) {
     let path = "/v1/runs?request=one";
+    let preview = "/v1/runs/plan?request=one";
     let key = "run-retry";
     let body = r#"{ "dataset": "train", "name": "retry", "recipe": { "kind":"sft", "model":"  Test/Tiny-Qwen3  " } }"#;
     let request = |path: &str, body: &str| {
@@ -761,6 +762,16 @@ async fn run_retries(api: &Api, db: &tokio_postgres::Client) {
             .header("content-type", "application/json")
             .body(body.to_owned())
     };
+    let before = api.get("/v1/runs/counts").await["total"].as_u64().unwrap();
+    let initial = data(request(preview, body), 200).await;
+    assert!(initial.get("existing_run_config").is_none());
+    assert_eq!(api.get("/v1/runs/counts").await["total"], before);
+    for invalid in [
+        api.request(Method::POST, preview).body(body),
+        request(preview, "{"),
+    ] {
+        assert_eq!(data(invalid, 422).await["code"], "validation_error");
+    }
     let (a, b) = tokio::join!(request(path, body).send(), request(path, body).send());
     let (a, b) = (a.unwrap(), b.unwrap());
     assert_eq!(a.status(), 202);
@@ -778,6 +789,14 @@ async fn run_retries(api: &Api, db: &tokio_postgres::Client) {
     let plan = api
         .post("/v1/runs/plan", &serde_json::from_str(body).unwrap(), 200)
         .await;
+    assert_eq!(plan, initial);
+    // Whitespace and query strings are part of the create fingerprint.
+    for mismatch in [
+        request(preview, &format!("{body} ")),
+        request("/v1/runs/plan?request=two", body),
+    ] {
+        assert_eq!(data(mismatch, 422).await["code"], "idempotency_key_reused");
+    }
     let dataset = api.get("/v1/datasets/train").await;
     let native_hash = hex::encode(Sha256::digest(
         json!([dataset["id"], version, plan["resolved_config"], null]).to_string(),
@@ -924,7 +943,24 @@ async fn run_retries(api: &Api, db: &tokio_postgres::Client) {
     )
     .await
     .unwrap();
-    assert_eq!(data(request(path, body), 202).await["id"], id);
+    let existing = data(request(path, body), 202).await;
+    assert_eq!(existing["id"], id);
+    // Replanning a retry must keep today's quote and surface the original
+    // public settings separately, even after the calibration rule changed.
+    let mut recovery = data(request(preview, body), 200).await;
+    let saved = recovery
+        .as_object_mut()
+        .unwrap()
+        .remove("existing_run_config")
+        .unwrap();
+    assert_eq!(saved, existing["resolved_config"]);
+    assert_eq!(saved["rule_version"], "auto@2");
+    assert_eq!(recovery["resolved_config"]["rule_version"], "auto@3");
+    let fresh = api
+        .post("/v1/runs/plan", &serde_json::from_str(body).unwrap(), 200)
+        .await;
+    assert_eq!(recovery, fresh);
+    assert_eq!(api.get("/v1/runs/counts").await["total"], before + 1);
     assert_eq!(
         data(request("/v1/runs?request=two", body), 422).await["code"],
         "idempotency_key_reused"

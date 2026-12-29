@@ -22,7 +22,7 @@ fn amount(value: f64) -> String {
 pub(super) struct Report {
     dataset: String,
     dataset_snapshot: DatasetSnapshot,
-    model: Option<String>,
+    pub(super) model: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     project: Option<String>,
     run_count: usize,
@@ -44,6 +44,8 @@ pub(super) struct Trial {
     training_seed: i64,
     #[serde(skip)]
     planned_seed: Option<i64>,
+    #[serde(skip)]
+    accepted: bool,
     #[serde(skip)]
     planned_split_seed: i64,
     #[serde(skip)]
@@ -313,23 +315,28 @@ impl Report {
         parameters: Value,
         plan: PlanRunResponse,
     ) -> CliResult {
+        let accepted = plan.existing_run_config.is_some();
+        let config = plan.existing_run_config.unwrap_or(plan.resolved_config);
         let mut trial = Trial {
             name: req.name.clone(),
             parameters,
             estimated_cost_usd: plan.estimated_cost_usd,
-            planned_seed: plan.resolved_config.seed,
-            planned_split_seed: plan.resolved_config.split.seed,
+            accepted,
+            planned_seed: config.seed,
+            planned_split_seed: config.split.seed,
             max_cost_usd: req.max_cost_usd,
             ..Default::default()
         };
-        trial.set_config(plan.resolved_config);
-        if let Some(row) = self
-            .runs
-            .iter()
-            .find(|r| r.config == trial.config && r.training_seed == trial.training_seed)
-        {
+        trial.set_config(config);
+        // Two existing runs can be replayed safely even if their saved
+        // settings coincide. Never create a new duplicate of either one.
+        if let Some(row) = self.runs.iter().find(|r| {
+            !(r.accepted && accepted)
+                && r.config == trial.config
+                && r.training_seed == trial.training_seed
+        }) {
             return Err(CliError::usage(format!(
-                "{} resolves to the same configuration as {}. Remove the duplicate. No runs were submitted.",
+                "{} resolves to the same configuration as {}. No runs were submitted. Remove duplicates before a new sweep. On retry, keep the original trials in order.",
                 req.name, row.name
             )));
         }

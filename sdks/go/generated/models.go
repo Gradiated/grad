@@ -3598,6 +3598,8 @@ type PlanRunRequest struct {
 // PlanRunResponse is generated from the OpenAPI schema.
 type PlanRunResponse struct {
 	ResolvedConfig ResolvedRunConfig `json:"resolved_config"`
+	// ExistingRunConfig Saved settings when the same Idempotency-Key and request body already created a run. The resolved_config and estimates still describe a new run.
+	ExistingRunConfig *ResolvedRunConfig `json:"existing_run_config,omitempty"`
 	// DatasetVersion The dataset version the run would pin.
 	DatasetVersion int `json:"dataset_version"`
 	// UsableRecords Records eligible for the recipe. For SFT, this counts records with a trained target before truncation. Warnings identify uncertain estimates. The trainer checks the actual tokenized context.

@@ -1565,7 +1565,11 @@ async fn plan_with_raw_fields_distinguishes_zero_from_missing_values() {
         ("legacy", None, None),
     ] {
         let req = PlanRunRequest::new("d", name, RecipeSpec::new(RecipeKind::Sft));
-        let response = c.runs().plan_with_raw_fields(&req).await.unwrap();
+        let response = c
+            .runs()
+            .plan_with_raw_fields(&req, &CreateOptions::default())
+            .await
+            .unwrap();
         assert_eq!(response.estimated_cost_usd, cost);
         assert_eq!(response.split_seed, seed);
         assert_eq!(response.plan, c.runs().plan(&req).await.unwrap());

@@ -2229,6 +2229,9 @@ components:
       properties:
         resolved_config:
           $ref: "#/components/schemas/ResolvedRunConfig"
+        existing_run_config:
+          $ref: "#/components/schemas/ResolvedRunConfig"
+          description: Saved settings when the same Idempotency-Key and request body already created a run. The resolved_config and estimates still describe a new run.
         dataset_version:
           type: integer
           minimum: 0
@@ -14799,6 +14802,7 @@ paths:
     post:
       operationId: planRun
       summary: Dry-run a training recipe at zero cost
+      description: Planning never reserves an idempotency key. With the key and exact request body of a previous POST /v1/runs, the response also includes existing_run_config. Reusing an accepted key with a different body returns 422.
       tags: &a3
         - Runs
       parameters:

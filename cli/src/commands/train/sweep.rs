@@ -10,7 +10,8 @@ use crate::output::{self, CliError, CliResult};
 use crate::tui::inline::sanitize_inline_text;
 use futures_util::{stream::FuturesUnordered, StreamExt};
 use grad_sdk::{
-    Client, CreateOptions, DatasetSnapshot, PlanRunRequest, PlanRunResponse, RunStatus, WaitOptions,
+    Client, CreateOptions, DatasetSnapshot, PlanRunRequest, PlanRunResponse, PlanWithRawFields,
+    RunStatus, WaitOptions,
 };
 use report::Report;
 use serde_json::{json, Value};
@@ -215,6 +216,101 @@ async fn snapshot(client: &Client, req: &PlanRunRequest) -> CliResult<DatasetSna
     })
 }
 
+// Planning already resolves aliases with runs:read. Do not require a separate
+// artifacts:read grant, or let a later plan silently switch starting weights.
+fn planned_artifact(reference: &str, plan: &PlanRunResponse) -> CliResult<String> {
+    let pinned = plan.resolved_config.base_artifact.as_ref().filter(|base| {
+        let Some((name, version)) = base.id.split_once('@') else {
+            return false;
+        };
+        !name.is_empty()
+            && (reference == base.id || reference.strip_suffix("@latest") == Some(name))
+            && !version.is_empty()
+            && version != "latest"
+            && version
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    });
+    pinned.map(|base| base.id.clone()).ok_or_else(|| {
+        CliError::usage(
+            "The server did not pin the requested starting artifact. No runs were submitted.",
+        )
+    })
+}
+
+// Keep the slot stable even when defaults change between attempts. Planning
+// can check a previously accepted request without reserving the key.
+fn trial_options(key: &str, index: usize) -> CreateOptions {
+    let prefix = grad_sdk::sha256_hex(key.as_bytes());
+    CreateOptions {
+        idempotency_key: Some(format!("sweep-{prefix}-{index}")),
+    }
+}
+
+async fn plan_trial(
+    client: &Client,
+    req: &mut PlanRunRequest,
+    options: &CreateOptions,
+) -> CliResult<PlanWithRawFields> {
+    let failure = |e| {
+        response_error(e, &req.name).hint(format!(
+            "Could not plan {}. No runs were submitted.",
+            req.name
+        ))
+    };
+    // The creation request uses the pinned ID. Resolve a moving alias
+    // before comparing the exact request bytes with an earlier submission.
+    if options.idempotency_key.is_some() {
+        if let Some(alias) = req
+            .recipe
+            .model
+            .as_deref()
+            .filter(|s| s.ends_with("@latest"))
+        {
+            let initial = client.runs().plan(req).await.map_err(failure)?;
+            req.recipe.model = Some(planned_artifact(alias, &initial)?);
+        }
+    }
+    let response = client
+        .runs()
+        .plan_with_raw_fields(req, options)
+        .await
+        .map_err(failure)?;
+    if let Some(reference) = req.recipe.model.as_deref().filter(|s| s.contains('@')) {
+        req.recipe.model = Some(planned_artifact(reference, &response.plan)?);
+    }
+    if let Some(saved) = &response.plan.existing_run_config {
+        // Generated defaults (especially split seed zero) must not turn a
+        // partial response into evidence that a new trial is distinct.
+        let current = &response.plan.resolved_config;
+        if options.idempotency_key.is_none()
+            || saved.name != req.name
+            || saved.dataset != req.dataset
+            || saved.dataset_version != response.plan.dataset_version
+            || saved.recipe_kind != req.recipe.kind
+            || saved.model.is_empty()
+            || saved.epochs <= 0
+            || saved.batch_size <= 0
+            || saved.lr <= 0.0
+            || (req.recipe.seed.is_some() && saved.seed != req.recipe.seed)
+            || response.existing_split_seed.is_none()
+            || req
+                .split
+                .as_ref()
+                .and_then(|s| s.seed)
+                .is_some_and(|seed| seed != saved.split.seed)
+            || saved.base_artifact.as_ref().map(|b| &b.id)
+                != current.base_artifact.as_ref().map(|b| &b.id)
+        {
+            return Err(CliError::usage(format!(
+                "Could not verify the saved configuration for {}. No runs were submitted.",
+                req.name
+            )));
+        }
+    }
+    Ok(response)
+}
+
 // A run's idempotency hash includes the project name. Resolve it once for
 // the whole batch, even when the server could infer a sole project today.
 enum SweepProject {
@@ -334,42 +430,49 @@ pub(super) async fn run(ctx: &Ctx, args: &TrainArgs, file: RunFile, grid: Value)
     let project = if args.omit_project {
         SweepProject::Omitted
     } else {
-        let selected = projects::submission(ctx, &client, args.spec.project.clone(), path).await?;
+        let selected =
+            match projects::submission(ctx, &client, args.spec.project.clone(), path).await {
+                // A retry can pin a project originally discovered from grad.toml
+                // even when an older replica cannot list projects. Never drop it.
+                Err(e)
+                    if args.idempotency_key.is_some()
+                        && args.spec.project.is_some()
+                        && matches!(e.status, Some(404 | 501)) =>
+                {
+                    ctx.out.warn(
+                        "Project lookup is unavailable. Checking --project with the run planner.",
+                    );
+                    args.spec.project.clone()
+                }
+                result => result?,
+            };
         SweepProject::resolve(&client, selected).await?
     };
     let pin = snapshot(&client, first).await?;
-    let model = match &first.recipe.model {
-        Some(reference) if reference.ends_with("@latest") => Some(
-            client
-                .artifacts()
-                .get(reference)
-                .await
-                .map_err(|e| response_error(e, "the model lookup"))?
-                .id,
-        ),
-        other => other.clone(),
-    };
     let mut warnings = BTreeMap::<String, Vec<String>>::new();
     let mut report = Report::new(
         first.dataset.clone(),
         pin.clone(),
-        model.clone(),
+        first.recipe.model.clone(),
         project.name(),
         total,
     );
-    for (parameters, req) in &mut trials {
+    // The first submission into an empty workspace will name a project
+    // that does not exist yet, so its plan cannot match a previous create.
+    let key = args
+        .idempotency_key
+        .as_deref()
+        .filter(|_| !matches!(project, SweepProject::EmptyWorkspace));
+    for (i, (parameters, req)) in trials.iter_mut().enumerate() {
         if let SweepProject::Named(name) = &project {
             req.project = Some(name.clone());
         }
-        req.recipe.model = model.clone();
+        req.recipe.model.clone_from(&report.model);
         req.dataset_snapshot = Some(pin.clone());
         req.max_cost_usd = limit;
-        let response = client.runs().plan_with_raw_fields(req).await.map_err(|e| {
-            response_error(e, &req.name).hint(format!(
-                "Could not plan {}. No runs were submitted.",
-                req.name
-            ))
-        })?;
+        let options = key.map(|key| trial_options(key, i)).unwrap_or_default();
+        let response = plan_trial(&client, req, &options).await?;
+        report.model.clone_from(&req.recipe.model);
         let mut plan = response.plan;
         if plan.dataset_version != pin.version
             || (req.recipe.seed.is_some() && req.recipe.seed != plan.resolved_config.seed)
@@ -478,14 +581,9 @@ async fn submit(
         };
         err.hint(advice)
     };
-    // Keep the index stable across retries. A changed request for an existing
-    // slot must hit the server's conflict check instead of becoming a new job.
-    let prefix = grad_sdk::sha256_hex(key.as_bytes());
     let axes = report.axes();
     for (i, (_, req)) in trials.iter().enumerate() {
-        let options = CreateOptions {
-            idempotency_key: Some(format!("sweep-{prefix}-{i}")),
-        };
+        let options = trial_options(&key, i);
         let response = client
             .runs()
             .create_with_raw_config(req, &options)

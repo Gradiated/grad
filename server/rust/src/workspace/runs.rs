@@ -105,10 +105,19 @@ fn resolve(db: &Connection, mut req: Value) -> Result<(Value, Value)> {
     Ok((data, plan))
 }
 
-async fn plan(State(s): State<Workspace>, Json(req): Json<Value>) -> Result<Json<Value>> {
+async fn plan(
+    State(s): State<Workspace>,
+    headers: HeaderMap,
+    Json(req): Json<Value>,
+) -> Result<Json<Value>> {
+    let existing = s.db.replay(&Identity::new(&headers, "run", &req)?).await?;
     s.db.transaction(move |db| {
         select_project(db, req.get("project"))?;
-        Ok(Json(resolve(db, req)?.1))
+        let (_, mut plan) = resolve(db, req)?;
+        if let Some(cached) = existing {
+            plan["existing_run_config"] = current_run(db, &cached)?["resolved_config"].take();
+        }
+        Ok(Json(plan))
     })
     .await
 }
@@ -127,6 +136,11 @@ async fn create(
     ))
 }
 
+// The cached create response predates progress and artifacts.
+fn current_run(db: &Connection, cached: &Value) -> Result<Value> {
+    find(db, cached["id"].as_str().ok_or_else(Problem::internal)?)
+}
+
 async fn submit(
     db: &store::Store,
     wake: Arc<Notify>,
@@ -136,9 +150,7 @@ async fn submit(
     db.transaction(move |db| {
         let (mut run, replayed) = identity.write(db, |db| enqueue(db, req))?;
         if replayed {
-            // The cached create response predates progress and artifacts.
-            let id = run["id"].as_str().ok_or_else(Problem::internal)?;
-            run = find(db, id)?;
+            run = current_run(db, &run)?;
         }
         // The blocking task outlives a disconnected client. The worker takes
         // the same connection lock, so it only sees committed work.
