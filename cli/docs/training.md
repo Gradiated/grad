@@ -29,6 +29,42 @@ printf '%s\n' '{"id":"RUN_ID","max_points":200}' |
 
 Use `grad runs view RUN_ID --no-open` to print the console URL. To publish a version without promoting it, run `grad deploy RUN_ID --no-promote`. Use `grad deploy --help` for the version, smoke state, wait and promotion options.
 
+## Hyperparameter sweeps
+
+Use a named workspace dataset. A mapping under `sweep` tries every combination of its lists. A sequence of mappings lets you pick pairs or define small grids separately. For example, save this as `study.yaml`.
+
+```yaml
+name: study
+dataset: support
+recipe: sft
+model: qwen/qwen3.5-0.8b
+split: {seed: 7}
+sweep:
+  - {adapter.rank: 8, lr: [0.0001, 0.0002]}
+  - {adapter.rank: 16, lr: 0.0002}
+```
+
+Multiply the list lengths within each row and add the rows. Here rank 8 has two rates and rank 16 has one. With three training seeds the total is **(2 + 1) × 3 = 9**.
+
+```sh
+grad train -f study.yaml --seeds 42,123,999 --count
+grad train -f study.yaml --seeds 42,123,999 --count --json
+grad train -f study.yaml --seeds 42,123,999 --plan --max-cost-usd 9
+grad train -f study.yaml --seeds 42,123,999 --max-cost-usd 9 --idempotency-key study-v1 --wait
+```
+
+- `--count` expands locally. Add `--json` to inspect `data.run_count` and `data.runs[].parameters`. The workspace validates the recipe and data during planning.
+- `--plan` checks each run on one dataset snapshot without starting training. Submission repeats this check before the first create. Pin `dataset_snapshot` in the YAML to reuse a version across separate commands.
+- `--max-cost-usd` or YAML `max_cost_usd` is the total training limit. Each run gets an equal share rounded down to whole nano-USD. A run can stop at its own cap. Unused budget stays unspent. Cloud requires a positive limit.
+- `--wait` submits all runs before waiting. `--timeout` applies to the whole wait. Failed runs produce a nonzero exit. With `--json`, inspect `error.details.runs` after a partial submission or wait failure. To retry, use the same key, file, flags and dataset version. Changing an existing request under the same key can cause a conflict. Use a fresh key for a new experiment.
+- Run names use the base name plus `-001`, `-002` and so on, in YAML order with the last list varying fastest. Use a base name up to 60 characters and at most 100 distinct runs.
+
+Use `--seeds` on its own or alongside a sweep, or set a `seed` axis in the YAML. Training seeds vary example order independently of `split.seed`, which controls held-out records. If the training seed is omitted it defaults to the split seed. The summary groups completed runs by the other swept settings and reports the selection metric's mean and sample standard deviation when available.
+
+Supported axes are `seed`, `split.seed`, `lr` (alias `learning_rate`), `lr_scale`, `epochs`, `batch_size`, `warmup`, `schedule`, `adapter.rank`, `adapter.alpha`, `optimizer.weight_decay`, `optimizer.grad_clip`, `beta`, `temperature`, `group_size` and `kl_coef`. Recipe restrictions still apply. Sweep one learning-rate field at a time.
+
+Use the local workspace profile for local queueing. Direct file training, registered workers, router and decision recipes, separately billed checkpoint evaluations and labeling, and `--progress-jsonl` are unavailable for sweeps.
+
 ## Choose a local training device
 
 Preview a direct run with a local JSONL file. The plan shows the CPU or GPU model and reports total GPU memory when available. Run the same command without `--plan` to train.

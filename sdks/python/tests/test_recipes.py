@@ -42,6 +42,7 @@ class RecipeTests(unittest.TestCase):
 
     def test_only_set_fields_are_sent(self) -> None:
         self.assertEqual(SFTRecipe().to_spec(), {"kind": "sft"})
+        self.assertEqual(SFTRecipe(seed=0).to_spec(), {"kind": "sft", "seed": 0})
         spec = SFTRecipe(model="qwen/qwen3-8b", lr=1e-4, lr_scale=2.0, batch_size=64, epochs=2, schedule="cosine", warmup=0.1, train_on="all_assistant", thinking="off", preserve_thinking=True, reduction="per_token", select="last", checkpoint_ttl_days=7).to_spec()
         self.assert_contract(spec)
         self.assertEqual(spec["thinking"], "off")

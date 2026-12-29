@@ -2478,6 +2478,9 @@ pub struct RecipeSpec {
     pub kind: RecipeKind,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// Controls training randomness such as example order. Defaults to split.seed. Setting it leaves the train/eval split unchanged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seed: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub adapter: Option<AdapterSpec>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2620,7 +2623,7 @@ pub struct RecipeSpec {
 
 impl RecipeSpec {
     /// Every property name in the schema.
-    pub const FIELDS: &'static [&'static str] = &["kind", "model", "adapter", "lr", "lr_scale", "batch_size", "epochs", "schedule", "warmup", "train_on", "thinking", "preserve_thinking", "reasoning_effort", "reduction", "select", "checkpoint_ttl_days", "beta", "candidates", "models", "max_quality_drop", "score_range", "context_text", "num_tokens", "temp", "teacher", "rollout", "optimizer", "eval_every", "loss", "pool", "matryoshka_dims", "query_prefix", "doc_prefix", "questions", "max_seq_len", "rubric", "pricing", "fallback", "max_new_tokens", "slot_token", "validator", "validator_pattern", "system_prompt", "group_size", "max_tokens", "temperature", "advantage", "kl_coef", "clip_low", "clip_high", "skip_zero_var", "max_steps", "evals", "loggers"];
+    pub const FIELDS: &'static [&'static str] = &["kind", "model", "seed", "adapter", "lr", "lr_scale", "batch_size", "epochs", "schedule", "warmup", "train_on", "thinking", "preserve_thinking", "reasoning_effort", "reduction", "select", "checkpoint_ttl_days", "beta", "candidates", "models", "max_quality_drop", "score_range", "context_text", "num_tokens", "temp", "teacher", "rollout", "optimizer", "eval_every", "loss", "pool", "matryoshka_dims", "query_prefix", "doc_prefix", "questions", "max_seq_len", "rubric", "pricing", "fallback", "max_new_tokens", "slot_token", "validator", "validator_pattern", "system_prompt", "group_size", "max_tokens", "temperature", "advantage", "kl_coef", "clip_low", "clip_high", "skip_zero_var", "max_steps", "evals", "loggers"];
 }
 
 string_enum! {
@@ -2843,6 +2846,9 @@ pub struct ResolvedRunConfig {
     pub recipe_kind: RecipeKind,
     /// The base model trained.
     pub model: String,
+    /// Explicit training seed. When absent, training uses the resolved split seed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seed: Option<i64>,
     /// The pinned chat template (`qwen3@3`); evals of the run's checkpoints use it too.
     pub template_revision: String,
     pub adapter: ResolvedRunConfigAdapter,

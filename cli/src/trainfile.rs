@@ -15,6 +15,8 @@
 //! Every other top-level key is a recipe parameter. Unknown keys are errors so
 //! a typo (`lerning_rate`) never trains silently with the default.
 
+pub mod sweep;
+
 use grad_sdk::{
     recipes, AdapterSpec, EvalRubricItem, LoggerSpec, LossSpec, OptimizerSpec, PlanRunRequest,
     PoolingSpec, RecipeEval, RecipeSpec, RolloutSpec, Run, SplitSpec,
@@ -132,6 +134,7 @@ const RUN_KEYS: &[&str] = &[
     "name",
     "recipe",
     "split",
+    "sweep",
     "max_cost_usd",
     "context",
 ];
@@ -144,6 +147,7 @@ pub struct RunFile {
     pub name: Option<String>,
     pub recipe: Option<String>,
     pub split: Option<Value>,
+    pub sweep: Option<Value>,
     pub max_cost_usd: Option<f64>,
     pub params: Map<String, Value>,
 }
@@ -258,6 +262,7 @@ pub fn parse_str(path: &Path, raw: &str) -> CliResult<RunFile> {
                 }
             },
             "split" => rf.split = Some(val),
+            "sweep" => rf.sweep = Some(val),
             "max_cost_usd" => {
                 rf.max_cost_usd = Some(val.as_f64().ok_or_else(|| {
                     CliError::usage(format!("{}: max_cost_usd must be a number", path.display()))
@@ -367,6 +372,11 @@ pub fn set_path(params: &mut Map<String, Value>, path: &str, val: Value) {
 
 /// Assemble a typed request; field types are checked by the SDK model.
 pub fn build_request(rf: RunFile) -> CliResult<PlanRunRequest> {
+    if rf.sweep.is_some() {
+        return Err(CliError::usage(
+            "Expand the sweep before building a single run",
+        ));
+    }
     let dataset = rf
         .dataset
         .ok_or_else(|| CliError::usage("missing --dataset (or `dataset:` in the run file)"))?;

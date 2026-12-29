@@ -21,6 +21,7 @@ const input = (over: Partial<ScoreInput> = {}): ScoreInput => ({
 describe("recipes", () => {
   it("builds every recipe with only the fields that were set", async () => {
     expect(await spec(recipes.sft())).toEqual({ kind: "sft" });
+    expect(await spec(recipes.sft({ seed: 0 }))).toEqual({ kind: "sft", seed: 0 });
     expect(
       await spec(
         recipes.sft({

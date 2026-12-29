@@ -3,6 +3,7 @@
 mod examples;
 mod input;
 mod inspection;
+mod sweep;
 
 use grad_sdk::{
     Artifact, ArtifactFormat, AttemptKind, CheckpointUpdate, Client, CreateOptions,
@@ -29,8 +30,8 @@ use crate::trainfile::{self, RunFile};
 use crate::tui;
 use crate::tui::inline::{kv_lines, sanitize_inline_text, Paint, Spinner};
 
-/// Merge `-f FILE` with flags (flags win) into a typed request.
-pub fn build_request(a: &RunSpecArgs) -> CliResult<PlanRunRequest> {
+/// Merge `-f FILE` with flags before resolving one or more requests.
+fn run_file(a: &RunSpecArgs) -> CliResult<RunFile> {
     let mut rf = match &a.file {
         Some(p) => trainfile::parse(p)?,
         None => RunFile::default(),
@@ -207,7 +208,13 @@ pub fn build_request(a: &RunSpecArgs) -> CliResult<PlanRunRequest> {
         }
         rf.split = Some(split);
     }
-    trainfile::build_request(rf)
+    sweep::merge_axes(a, &mut rf)?;
+    Ok(rf)
+}
+
+#[cfg(test)]
+fn build_request(a: &RunSpecArgs) -> CliResult<PlanRunRequest> {
+    trainfile::build_request(run_file(a)?)
 }
 
 /// A local file passed as `--dataset`, which takes a pushed dataset's name.
@@ -717,14 +724,24 @@ async fn plan(
 
 pub async fn train(ctx: &Ctx, a: TrainArgs) -> CliResult {
     use crate::cli::TrainingCompute;
-    if a.compute() == Some(TrainingCompute::Cloud)
+    if !a.count
+        && a.compute() == Some(TrainingCompute::Cloud)
         && !super::cloud_endpoint(ctx.client_sync()?.base_url())
     {
         return Err(CliError::usage(
             "The selected endpoint is not Grad Cloud. Select a Cloud profile with --profile.",
         ));
     }
-    let mut req = build_request(&a.spec)?;
+    let mut file = run_file(&a.spec)?;
+    if let Some(grid) = file.sweep.take() {
+        return sweep::run(ctx, &a, file, grid).await;
+    }
+    if a.count {
+        return Err(CliError::usage(
+            "--count requires a sweep in the run file or --seeds.",
+        ));
+    }
+    let mut req = trainfile::build_request(file)?;
     let worker = match a.compute() {
         Some(TrainingCompute::Worker(name)) => Some(name.to_owned()),
         _ => None,
@@ -2187,7 +2204,11 @@ const METRIC_HEADERS: [&str; 7] = [
 pub async fn runs(ctx: &Ctx, action: RunsCmd) -> CliResult {
     match action {
         RunsCmd::Plan(spec) => {
-            let req = build_request(&spec)?;
+            let mut file = run_file(&spec)?;
+            if let Some(grid) = file.sweep.take() {
+                return sweep::run(ctx, &TrainArgs::plan(*spec), file, grid).await;
+            }
+            let req = trainfile::build_request(file)?;
             return plan(ctx, *spec, req, false, None).await;
         }
         RunsCmd::Create(args) => return train(ctx, *args).await,

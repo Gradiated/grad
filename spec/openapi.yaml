@@ -2371,6 +2371,11 @@ components:
         model:
           type: string
           description: The base model trained.
+        seed:
+          type: integer
+          minimum: 0
+          maximum: 9007199254740991
+          description: Explicit training seed. When absent, training uses the resolved split seed.
         template_revision:
           type: string
           description: The pinned chat template (`qwen3@3`); evals of the run's checkpoints use it too.
@@ -2991,6 +2996,11 @@ components:
           type: string
           minLength: 1
           maxLength: 160
+        seed:
+          type: integer
+          minimum: 0
+          maximum: 9007199254740991
+          description: Controls training randomness such as example order. Defaults to split.seed. Setting it leaves the train/eval split unchanged.
         adapter:
           $ref: "#/components/schemas/AdapterSpec"
         lr:

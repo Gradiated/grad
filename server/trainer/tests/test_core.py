@@ -153,6 +153,14 @@ class MetricsTests(unittest.TestCase):
 
 
 class ConfigTests(unittest.TestCase):
+    def test_training_seed_defaults_to_split_seed_but_can_vary_independently(self) -> None:
+        config = {"split": {"seed": 75}}
+        original = parse_train_spec("sft", config)
+        seeded = parse_train_spec("sft", {**config, "seed": 0})
+        self.assertEqual(original.seed, 75)
+        self.assertEqual(seeded.seed, 0)
+        self.assertEqual(seeded.split, original.split)
+
     def test_defaults_and_auto_lr(self) -> None:
         spec = parse_train_spec("dpo", {"model": "qwen/qwen3.5-9b"})
         self.assertAlmostEqual(spec.lr, 2e-5)

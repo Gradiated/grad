@@ -139,6 +139,8 @@ export class Context {
 /** Options every recipe accepts (each language's casing of the documented names). */
 export interface CommonRecipeOptions {
   model?: ModelRef;
+  /** Training seed. Defaults to the split seed. */
+  seed?: number;
   adapter?: AdapterSpec;
   lr?: number | "auto";
   lrScale?: number;
@@ -205,7 +207,7 @@ export const loggers = {
 };
 
 const COMMON_KEYS = [
-  "model", "adapter", "lr", "lrScale", "optimizer", "batchSize", "epochs", "schedule", "warmup", "trainOn", "thinking",
+  "model", "seed", "adapter", "lr", "lrScale", "optimizer", "batchSize", "epochs", "schedule", "warmup", "trainOn", "thinking",
   "preserveThinking", "reasoningEffort", "reduction", "select", "checkpointTtlDays", "evalEvery", "evals", "loggers",
 ] as const;
 

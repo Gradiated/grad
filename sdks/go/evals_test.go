@@ -245,6 +245,7 @@ func TestRecipesSendOnlyUserSetFields(t *testing.T) {
 		want   string
 	}{
 		{grad.SFTRecipe{}, `{"kind":"sft"}`},
+		{grad.SFTRecipe{Common: grad.Common{Seed: grad.Int(0)}}, `{"kind":"sft","seed":0}`},
 		{grad.SFTRecipe{Common: grad.Common{Model: "qwen/qwen3-8b"}, MergeOnExport: true}, `{"kind":"sft","model":"qwen/qwen3-8b","adapter":{"kind":"lora","merge_on_export":true}}`},
 		{grad.SFTRecipe{Common: grad.Common{Adapter: grad.LoRA{Rank: 16}, LR: 1e-4, LRScale: 2, Epochs: 2, Schedule: "cosine", Warmup: 0.1, TrainOn: "all_assistant", Thinking: "off", PreserveThinking: true, Reduction: "per_token", Select: "last", CheckpointTTLDays: 7}, MergeOnExport: true},
 			`{"kind":"sft","adapter":{"kind":"lora","rank":16,"merge_on_export":true},"lr":0.0001,"lr_scale":2,"epochs":2,"schedule":"cosine","warmup":0.1,"train_on":"all_assistant","thinking":"off","preserve_thinking":true,"reduction":"per_token","select":"last","checkpoint_ttl_days":7}`},
