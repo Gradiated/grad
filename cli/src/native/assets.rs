@@ -246,6 +246,13 @@ fn engine_path(asset: &Asset) -> CliResult<PathBuf> {
     Ok(root()?.join(&asset.sha256).join("llama-server"))
 }
 
+pub(super) fn runtime_cached(key: &str) -> bool {
+    RELEASES
+        .engines
+        .get(key)
+        .is_some_and(|asset| engine_path(asset).is_ok_and(|path| path.is_file()))
+}
+
 pub(super) fn binary(
     execution: Execution,
     offline: bool,

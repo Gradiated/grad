@@ -195,6 +195,39 @@ class PromotedLossesTests(TorchCase):
                 self.assertAlmostEqual(result["loss"], split["loss"], places=6)
                 self.assertAlmostEqual(result["kl_ref"], split["kl_ref"], places=6)
 
+    def test_kto_saved_forwards_restore_grad_mode_and_roll_back_on_abort(self) -> None:
+        from dataclasses import replace
+        from unittest import mock
+
+        import torch
+        from grad_trainer.engine import OpAborted
+        from grad_trainer.losses import KTO
+        from grad_trainer.multimodal import MediaItem
+        from test_engine import grads
+
+        eng = engine()
+        self.addCleanup(eng.close)
+        rows, _ = _ref_datums(eng, shifts=(0.2, -0.1), advantages=(1., -1.))
+        eng.micro_batch_tokens = 2 * max(len(d.tokens) for d in rows)
+        with torch.no_grad():
+            eng.forward_backward(rows, KTO())
+            self.assertFalse(torch.is_grad_enabled())
+        before = grads(eng)
+        self.assertTrue(any(g is not None and g.abs().sum() > 0 for g in before.values()))
+
+        rows[1] = replace(rows[1], media=(MediaItem("image", "image/png", b""),))
+        eng.varlen = True
+        # The call starts with cleared gradients. Cancel as soon as the first
+        # backward produces a gradient, before the second saved group runs.
+        def cancelled():
+            return any(p.grad is not None for p in eng.params.values())
+
+        with mock.patch("grad_trainer.engine.build_mm_inputs", return_value={}), self.assertRaises(OpAborted):
+            eng.forward_backward(rows, KTO(), abort=cancelled)
+        self.assertEqual(eng.pending_calls, 1)
+        for name, grad in grads(eng).items():
+            torch.testing.assert_close(grad, before[name])
+
     def test_kto_matches_hand_computed_loss_gradients_and_batch_z_ref_across_micro_batches(self) -> None:
         import numpy as np
 

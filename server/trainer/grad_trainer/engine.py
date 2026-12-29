@@ -495,10 +495,9 @@ class LoraEngine:
                     device=self.device,
                 )
                 batch = replace(batch, mm_inputs=mm_inputs)
-            with torch.set_grad_enabled(grad):
-                with self.precision.autocast():
-                    out = tc.packed_token_logprobs(self.lm, batch, temperature, compute_entropy=compute_entropy)
-                yield out
+            with torch.set_grad_enabled(grad), self.precision.autocast():
+                out = tc.packed_token_logprobs(self.lm, batch, temperature, compute_entropy=compute_entropy)
+            yield out
 
     def _micro(
         self,
@@ -553,7 +552,12 @@ class LoraEngine:
         scalars: dict[str, float] = {}
         maxima: dict[str, float] = {}
         batch_context: dict[str, Any] | None = None
-        with self.precision.adapter_casts(self.model), tc.accumulate_gradients(self.params) if backward else contextlib.nullcontext():
+        with (
+            torch.set_grad_enabled(backward),
+            self.precision.adapter_casts(self.model),
+            tc.accumulate_gradients(self.params) if backward else contextlib.nullcontext(),
+        ):
+            saved = None
             outputs = self._run_groups(
                 datums, examples, groups, prepared.arrays, grad=backward, abort=abort,
                 temperature=temperature, compute_entropy=needs_entropy,
@@ -580,6 +584,10 @@ class LoraEngine:
                     loss.accumulate_context(state, out.logprobs, out.values, out.segment)  # type: ignore[attr-defined]
                 batch_context = loss.finalize_context(state)  # type: ignore[attr-defined]
             for out in outputs:
+                # Streaming checks cancellation before each forward. Saved
+                # forwards have already run, so check again before backward.
+                if saved is not None and abort is not None and abort():
+                    raise OpAborted()
                 if segment_aware:
                     value = loss.terms(out.logprobs, out.values, segment=out.segment, context=batch_context)  # type: ignore[call-arg]
                 else:

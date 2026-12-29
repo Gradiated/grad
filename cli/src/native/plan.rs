@@ -93,12 +93,15 @@ fn prefer_mlx_cache(quant: Option<Quantization>, cached: impl Fn(Execution, &str
 }
 
 impl Settings {
-    fn active_runtime(&self) -> Option<&str> {
+    fn active_runtime(&self, offline: bool) -> Option<&str> {
         // Managers from before SM 10.3 support only sent a runtime for
         // compact CPU workers. Their only CUDA build was the portable one.
         self.managed_runtime
             .as_deref()
             .or_else(|| (self.execution == Execution::LlamaCpp).then_some("cuda-x64"))
+            // An idle worker can be replaced by an installed build if its
+            // original cache entry is gone and we cannot download it.
+            .filter(|key| self.in_use || !offline || assets::runtime_cached(key))
     }
 
     fn compatible(&self, plan: Option<&Recommendation>, usage: Usage, opts: &DownloadArgs) -> bool {
@@ -300,7 +303,7 @@ pub async fn prepare(
     let result = async {
         let active = state.loaded.get(id)
             .filter(|s| s.execution == execution && s.compatible(plan.as_ref(), usage, opts))
-            .and_then(Settings::active_runtime);
+            .and_then(|s| s.active_runtime(opts.offline));
         let (binary, managed) = match execution {
             Execution::Mlx => (engine::mlx_binary()?, true),
             _ => assets::binary(execution, opts.offline, active)?,
@@ -466,7 +469,7 @@ fn growing_agent_context_respects_cached_and_explicit_precision() {
         estimated_bytes: memory::estimate(id, q8, TEXT_CONTEXT),
         in_use: false,
     };
-    assert_eq!(active.active_runtime(), Some("cuda-x64"));
+    assert_eq!(active.active_runtime(false), Some("cuda-x64"));
     assert!(active.compatible(None, Usage::Text, &DownloadArgs::default()));
     assert!(!active.compatible(None, Usage::Agent, &DownloadArgs::default()));
     let mut snapshot = Snapshot {
@@ -480,6 +483,21 @@ fn growing_agent_context_respects_cached_and_explicit_precision() {
     snapshot.reuse_catalog(id, &plan, plan.execution).unwrap();
 
     let release: Value = serde_json::from_str(include_str!("releases.json")).unwrap();
+    let mut worker = snapshot.loaded[id].clone();
+    worker.managed_runtime = Some("cuda-x64".into());
+    let runtime = root()
+        .unwrap()
+        .join(release["engines"]["cuda-x64"]["sha256"].as_str().unwrap())
+        .join("llama-server");
+    std::fs::create_dir(runtime.parent().unwrap()).unwrap();
+    std::fs::write(&runtime, []).unwrap();
+    assert_eq!(worker.active_runtime(true), Some("cuda-x64"));
+    std::fs::remove_file(runtime).unwrap();
+    assert_eq!(worker.active_runtime(true), None);
+    assert_eq!(worker.active_runtime(false), Some("cuda-x64"));
+    worker.in_use = true;
+    assert_eq!(worker.active_runtime(true), Some("cuda-x64"));
+
     let weights = root().unwrap().join("weights");
     std::fs::create_dir(&weights).unwrap();
     let cache = |q: &str| {
