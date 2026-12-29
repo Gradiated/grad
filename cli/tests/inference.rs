@@ -699,8 +699,29 @@ async fn explicit_override_of_cached_engine_shares_served_worker_and_retunes_idl
     assert_eq!(reloaded["ok"], true, "{reloaded}");
     assert_ne!(pid(), restarted);
 
-    // The replacement still reports the admitted build after eviction.
+    assert_eq!(planned_runtime(&home).await, "ubuntu-x64");
+
+    // A fresh worker launched without the cache link starts as custom.
+    // Restoring that link must let a later reload identify the build.
+    assert_eq!(result(&mut grad(&home), &["stop", "--all"])["ok"], true);
+    let serve_direct = || {
+        result(
+            grad(&home).env("GRAD_LLAMA_SERVER", dir.join("llama-server-b123")),
+            &serve,
+        )
+    };
+    assert_eq!(serve_direct()["ok"], true);
+    assert_eq!(planned_runtime(&home).await, "custom");
+    std::os::unix::fs::symlink("llama-server-b123", &binary).unwrap();
+    kill_worker(pid());
+    std::fs::write(&model, "restored weights").unwrap();
+    assert_eq!(serve_direct()["ok"], true);
     std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(planned_runtime(&home).await, "ubuntu-x64");
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+async fn planned_runtime(home: &TempDir) -> Value {
     use sha2::{Digest, Sha256};
     let root = home
         .path()
@@ -732,7 +753,7 @@ async fn explicit_override_of_cached_engine_shares_served_worker_and_retunes_idl
         .values()
         .next()
         .unwrap();
-    assert_eq!(worker["compact_runtime"], "ubuntu-x64");
+    worker["compact_runtime"].clone()
 }
 
 #[cfg(unix)]

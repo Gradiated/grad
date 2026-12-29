@@ -266,29 +266,40 @@ fn cuda_libraries(key: &str) -> Option<&'static Asset> {
         .map(|arch| &RELEASES.engines[&format!("cudart-{arch}")])
 }
 
-pub(super) async fn keep_runtime(execution: Execution, offline: bool, key: &str) -> bool {
+pub(super) async fn keep_runtime(
+    execution: Execution,
+    offline: bool,
+    key: &str,
+    mode: Mode,
+    id: &str,
+) -> CliResult<bool> {
     if !offline && execution != Execution::CompactCpu {
-        return true;
+        return Ok(true);
     }
     let Some(active) = RELEASES.engines.get(key) else {
-        return false;
+        return Ok(false);
     };
     let installed = |asset: &Asset| engine_path(asset).is_ok_and(|path| path.is_file());
     if installed(active) {
-        return true;
+        return Ok(true);
     }
-    // Prefer installed replacements. Without one, only override the CPU
-    // fallback if the complete active build can be restored offline.
+    // Prefer installed replacements over restoring an evicted build.
     if !offline || engine(execution, true, None).is_ok_and(installed) {
-        return false;
+        return Ok(false);
+    }
+    // Installation removes its archives as it publishes the executable.
+    // Inspect both under the same lock before falling back to a CPU archive.
+    let _guard = acquire(&active.archive()?, mode, id).await?;
+    if installed(active) {
+        return Ok(true);
     }
     if !active.archived().await {
-        return false;
+        return Ok(false);
     }
-    match cuda_libraries(key) {
+    Ok(match cuda_libraries(key) {
         Some(libs) => libs.archived().await,
         None => true,
-    }
+    })
 }
 
 pub(super) fn binary(

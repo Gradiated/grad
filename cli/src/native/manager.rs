@@ -55,18 +55,18 @@ impl Pending {
         serving: bool,
         previous: Option<&Worker>,
     ) -> Arc<Self> {
-        // A reload can change weights or launch settings after the cache
-        // symlink disappears. Runtime identity belongs to the executable.
-        let managed_runtime = match previous {
-            Some(old)
-                if old.spec.binary == spec.binary
+        // A known release survives cache eviction. Retry detection on a
+        // custom executable, since its cache link may have been restored.
+        let managed_runtime = previous
+            .filter(|old| {
+                old.spec.binary == spec.binary
                     && old.spec.execution == spec.execution
-                    && old.spec.managed == spec.managed =>
-            {
-                old.managed_runtime.clone()
-            }
-            _ => assets::managed_runtime(spec),
-        };
+                    && old.spec.managed == spec.managed
+            })
+            .and_then(|old| old.managed_runtime.as_deref())
+            .filter(|key| *key != "custom")
+            .map(str::to_owned)
+            .or_else(|| assets::managed_runtime(spec));
         // Reserve the minimum only while the fitter is still choosing a placement.
         let initial = assets::gpu::can_offload(spec).then(|| memory::HostProjection {
             bytes: memory::minimum_host(spec.base.as_ref().unwrap_or(&spec.model)),
