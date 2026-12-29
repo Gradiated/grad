@@ -553,8 +553,11 @@ fn wait_keeps_a_missing_implicit_rate_out_of_the_known_group() {
         "sweep: {seed: [1, 2, 3]}",
         &["--wait", "--json"],
     ));
-    assert_eq!(report["metrics"].as_array().unwrap().len(), 1);
+    assert_eq!(report["metrics"].as_array().unwrap().len(), 2);
     assert_eq!(report["metrics"][0]["run_ids"], json!(["run_1", "run_3"]));
+    assert_eq!(report["metrics"][0]["parameters"], json!({"lr":0.0001}));
+    assert_eq!(report["metrics"][1]["run_ids"], json!(["run_2"]));
+    assert_eq!(report["metrics"][1]["parameters"], json!({"lr":null}));
     assert_eq!(report["runs"][1]["metric_value"], 2.0);
 }
 
@@ -729,7 +732,12 @@ fn wait_keeps_requested_rates_and_scales_but_never_infers_missing_saved_rates() 
   - {seed: [3, 4], lr_scale: 1}
   - {seed: [5, 6], lr_scale: 2}";
     let report = data(train(&server, grid, &["--wait", "--json"]));
-    assert_eq!(report["metrics"], json!([]));
+    let groups = report["metrics"].as_array().unwrap();
+    assert_eq!(groups.len(), 3);
+    for (group, mean) in groups.iter().zip([1.5, 3.5, 5.5]) {
+        assert_eq!(group["parameters"], json!({"lr":null}));
+        assert_eq!(group["mean"], mean);
+    }
     assert_eq!(report["runs"].as_array().unwrap().len(), 6);
     for (i, row) in report["runs"].as_array().unwrap().iter().enumerate() {
         assert_eq!(row["metric_value"], (i + 1) as f64);
@@ -739,6 +747,66 @@ fn wait_keeps_requested_rates_and_scales_but_never_infers_missing_saved_rates() 
             Some(if i < 4 { 1.0 } else { 2.0 })
         );
     }
+}
+
+#[test]
+fn seed_study_with_a_saved_split_reports_an_unknown_rate_once() {
+    let server = completed_server(|req| json!({"seed":req["recipe"]["seed"],"split":{"seed":7}}));
+    let out = train(
+        &server,
+        "sweep: {seed: [1,2,3,4,5,6]}",
+        &["--wait", "--json"],
+    )
+    .success();
+    let result: Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+    let metrics = result["data"]["metrics"].as_array().unwrap();
+    assert_eq!(metrics.len(), 1);
+    assert_eq!(metrics[0]["parameters"], json!({"lr":null}));
+    assert_eq!(metrics[0]["count"], 6);
+    assert_eq!(metrics[0]["mean"], 3.5);
+    assert_eq!(result["warnings"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn unknown_rate_groups_keep_different_saved_calibrations_separate() {
+    let server = completed_server(|req| {
+        let seed = req["recipe"]["seed"].as_i64().unwrap();
+        json!({"seed":seed,"split":{"seed":7},"rule_version":if seed <= 2 {"auto@2"} else {"auto@3"}})
+    });
+    let result = data(train(
+        &server,
+        "sweep: {seed: [1,2,3,4]}",
+        &["--wait", "--json"],
+    ));
+    let groups = result["metrics"].as_array().unwrap();
+    assert_eq!(groups.len(), 2);
+    assert_eq!(groups[0]["run_ids"], json!(["run_1", "run_2"]));
+    assert_eq!(groups[1]["run_ids"], json!(["run_3", "run_4"]));
+    assert!(groups
+        .iter()
+        .all(|group| group["parameters"] == json!({"lr":null})));
+}
+
+#[test]
+fn a_sweep_without_seed_groups_never_warns_about_missing_rates() {
+    let server = MockServer::start(|r| {
+        if r.path() != CREATE {
+            return reply(r);
+        }
+        let epochs = r.json()["recipe"]["epochs"].as_i64().unwrap();
+        Reply::json(
+            202,
+            json!({
+                "id":format!("run_{epochs}"),"status":"completed",
+                "resolved_config":{"epochs":epochs,"split":{"seed":7}},
+                "eval_report":{"metric_name":"eval_loss","eval_loss":1.0}
+            }),
+        )
+    });
+    let out = train(&server, "sweep: {epochs: [1,2]}", &["--wait", "--json"]).success();
+    let result: Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+    assert_eq!(result["data"]["metrics"], json!([]));
+    assert!(!result["warnings"].to_string().contains("learning rate"));
 }
 
 #[test]

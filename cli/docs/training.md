@@ -67,9 +67,11 @@ A `null` summary value means the server did not provide a usable value for that 
 
 With `--wait`, Grad combines saved settings from submission and subsequent status checks. A later missing or null seed preserves the saved seed. Grad fills missing seeds from the checked plan. If a replay has a different default split and no explicit training seed, the training seed follows the saved split.
 
-Automatic learning rates can change between attempts. Grad needs a positive learning rate from the saved configuration to group a result. If that rate never arrives, Grad warns and keeps the individual result in `runs` but excludes it from group statistics.
+If the saved learning rate is missing, Grad can still summarize runs with a confirmed split seed. These groups show `lr: null` and stay separate from groups with a known rate. Grad compares the requested learning rate and multiplier, the saved calibration information and the other settings. Actual rates in an unknown-rate group can differ. If both the rate and split seed are missing, the result stays in `runs` only.
 
-A saved seed that conflicts with an explicit request stops further submissions. If a status check fails permanently, Grad collects the other responses in that polling round up to the timeout and returns the first error with partial results. Inspect the accepted run and resolve any seed mismatch before retrying. Reusing the same key replays the conflicting run.
+A saved seed that conflicts with an explicit request stops further submissions. Inspect the accepted run and resolve any seed mismatch before retrying. Reusing the same key replays the conflicting run.
+
+Grad checks up to five runs at a time. If a status check fails permanently, Grad stops starting new checks and collects responses already in flight until the timeout. If multiple checks fail, Grad reports the earliest failed trial in sweep order among the responses it received. Other submitted runs continue on the server.
 
 ### Retrying a sweep
 

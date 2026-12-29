@@ -7,7 +7,7 @@ use crate::cli::{RunSpecArgs, TrainingCompute};
 use crate::commands::{cloud_endpoint, on_interrupt, positive, projects, Ctx};
 use crate::output::{self, CliError, CliResult};
 use crate::tui::inline::sanitize_inline_text;
-use futures_util::{stream, StreamExt};
+use futures_util::{stream::FuturesUnordered, StreamExt};
 use grad_sdk::{
     Client, CreateOptions, DatasetSnapshot, PlanRunRequest, PlanRunResponse, RunStatus, WaitOptions,
 };
@@ -142,36 +142,36 @@ fn minimum_nanos(usd: f64) -> f64 {
 fn estimate(plan: &PlanRunResponse, quoted: Option<f64>) -> Estimate {
     let costs = &plan.cost_breakdown;
     let token_cost = plan.estimated_tokens as f64 * plan.price_per_million_tokens / 1e6;
-    let parts = costs.train_usd + costs.teacher_usd;
     let token_nanos = (token_cost * 1e9).round();
-    let Some(usd) = quoted else {
-        // The breakdown components are rounded independently.
-        return if parts > 0.0 {
-            Estimate {
-                usd: parts,
-                minimum_nanos: minimum_nanos(costs.train_usd) + minimum_nanos(costs.teacher_usd),
-            }
+    // Both the planner and Cloud round to six decimals. Only refine a price
+    // when token billing reproduces that amount at the same precision.
+    let precise = |usd: f64| {
+        if usd > 0.0 && (token_cost * 1e6).round() / 1e6 == usd {
+            token_nanos
         } else {
-            Estimate {
-                usd: token_cost,
-                minimum_nanos: token_nanos,
-            }
-        };
+            minimum_nanos(usd)
+        }
     };
     // The billed quote takes precedence, including a zero. Cloud reprices
     // weighted tokens but can leave the teacher's catalog cost in the breakdown.
-    // Use finer token precision only when it reproduces the quote. Legacy
-    // planners without a breakdown may round as coarsely as cents.
-    let matches = (token_cost * 1e6).round() / 1e6 == usd
-        || (parts == 0.0
-            && plan.teacher.is_none()
-            && [1e2, 1e3, 1e4, 1e5]
-                .into_iter()
-                .any(|scale| (token_cost * scale).round() / scale == usd));
-    let minimum_nanos = if usd > 0.0 && token_cost > 0.0 && matches {
-        token_nanos
+    if let Some(usd) = quoted {
+        return Estimate {
+            usd,
+            minimum_nanos: precise(usd),
+        };
+    }
+    let usd = costs.train_usd + costs.teacher_usd;
+    if usd == 0.0 {
+        return Estimate {
+            usd: token_cost,
+            minimum_nanos: token_nanos,
+        };
+    }
+    // Weighted tokens cannot disambiguate two independently rounded components.
+    let minimum_nanos = if plan.teacher.is_none() && costs.teacher_usd == 0.0 {
+        precise(costs.train_usd)
     } else {
-        minimum_nanos(usd)
+        minimum_nanos(costs.train_usd) + minimum_nanos(costs.teacher_usd)
     };
     Estimate { usd, minimum_nanos }
 }
@@ -408,14 +408,13 @@ async fn submit(
 
     if args.wait {
         let timeout = Duration::from_secs(args.timeout.unwrap_or(86_400));
-        // Keep the first error even if the deadline expires while draining
-        // the other responses in the same round.
+        // Keep errors already observed if the deadline interrupts the drain.
         let mut failure = None;
         let polling = poll_runs(client, &mut report, &trials, &axes, &mut failure);
         let timed_out = tokio::time::timeout(timeout, polling).await.is_err();
         report.aggregate(&ctx.out);
         report.print_results(&ctx.out);
-        if let Some(err) = failure {
+        if let Some((_, err)) = failure {
             return Err(report.error(&ctx.out, with_recovery(err)));
         }
         if timed_out {
@@ -448,7 +447,7 @@ async fn poll_runs(
     report: &mut Report,
     trials: &[(Value, PlanRunRequest)],
     axes: &BTreeSet<String>,
-    failure: &mut Option<CliError>,
+    failure: &mut Option<(usize, CliError)>,
 ) {
     // Poll in bounded rounds so a slow run cannot hide completed siblings.
     // Record each response immediately, including when the overall wait expires.
@@ -463,9 +462,10 @@ async fn poll_runs(
             .filter(|(_, row)| !row.status.as_ref().is_some_and(RunStatus::is_terminal))
             .filter_map(|(i, row)| Some((i, row.run_id.clone()?)))
             .collect();
-        let mut responses = stream::iter(pending)
-            .map(|(i, id)| async move { (i, client.runs().get_with_raw_config(&id).await) })
-            .buffer_unordered(5);
+        let mut requests = pending
+            .into_iter()
+            .map(|(i, id)| async move { (i, client.runs().get_with_raw_config(&id).await) });
+        let mut responses: FuturesUnordered<_> = requests.by_ref().take(5).collect();
         let mut waiting = false;
         while let Some((i, result)) = responses.next().await {
             let result = match result {
@@ -477,12 +477,20 @@ async fn poll_runs(
                 Err(e) if e.is_transient() && errors[i] < opts.max_transient_errors => {
                     errors[i] += 1;
                     waiting = true;
-                    continue;
+                    Ok(())
                 }
                 Err(e) => Err(e.into()),
             };
+            // After a permanent failure drain only the in-flight requests.
+            // Pick the earliest failed trial in sweep order, regardless of latency.
             if let Err(err) = result {
-                failure.get_or_insert(err);
+                if failure.as_ref().is_none_or(|(index, _)| i < *index) {
+                    *failure = Some((i, err));
+                }
+            } else if failure.is_none() {
+                if let Some(next) = requests.next() {
+                    responses.push(next);
+                }
             }
         }
         if failure.is_some() || !waiting {
@@ -524,7 +532,28 @@ mod tests {
         assert!(exceeds_share(&plan, 0.1669996));
         plan.estimated_cost_usd = 0.17;
         plan.price_per_million_tokens = 0.1666;
-        assert!(!exceeds_share(&plan, cap));
+        assert!(exceeds_share(&plan, cap));
+        plan.price_per_million_tokens = 0.166;
+        assert!(exceeds_share(&plan, 0.168));
+        assert!(!exceeds_share(&plan, 0.17));
+    }
+
+    #[test]
+    fn unquoted_training_only_breakdown_uses_matching_token_precision() {
+        let cap = per_run_limit(1.0, 6).unwrap();
+        let mut plan = PlanRunResponse {
+            estimated_tokens: 1_000_000,
+            price_per_million_tokens: 0.1666669,
+            ..Default::default()
+        };
+        plan.cost_breakdown.train_usd = 0.166667;
+        let cost = estimate(&plan, None);
+        assert_eq!(cost.usd, 0.166667);
+        assert!(cost.exceeds_share(cap));
+        plan.price_per_million_tokens = 0.1666666;
+        assert!(!estimate(&plan, None).exceeds_share(cap));
+        plan.price_per_million_tokens = 1.0;
+        assert!(!estimate(&plan, None).exceeds_share(cap));
     }
 
     #[test]

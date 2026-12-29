@@ -123,16 +123,26 @@ fn summary_parameters(
             };
         }
     }
+    if config.lr <= 0.0 {
+        // Even a seed-only study can use automatic calibration. Keep the
+        // request, calibration and evidence of the split in the comparison
+        // key, without presenting any of them as a measured rate.
+        reported["lr"] = Value::Null;
+        fallback["lr"] = json!([
+            req.recipe.lr,
+            req.recipe.lr_scale,
+            raw["rule_version"],
+            raw["lr_source"],
+            raw["split"]["seed"]
+        ]);
+    }
     SummaryParameters { reported, fallback }
 }
 
-// A queued response and a poll can each contain only part of the same
-// immutable configuration. Keep known fields when a poll omits or nulls them.
 // Borrow the last good response until the merged configuration decodes.
+// Omission preserves a value. An explicit null may clear a nullable setting.
 fn fill_missing(latest: &mut Value, previous: &Value) {
-    if latest.is_null() {
-        latest.clone_from(previous);
-    } else if let (Value::Object(fields), Value::Object(old)) = (latest, previous) {
+    if let (Value::Object(fields), Value::Object(old)) = (latest, previous) {
         for (key, value) in old {
             if let Some(new) = fields.get_mut(key) {
                 fill_missing(new, value);
@@ -180,6 +190,11 @@ impl Trial {
         }
         self.summary = None;
         if !self.saved.is_null() {
+            // A null training seed means unspecified. It cannot reset the
+            // seed already assigned to this run.
+            if raw["seed"].is_null() && self.saved["seed"].is_i64() {
+                raw["seed"] = self.saved["seed"].clone();
+            }
             fill_missing(&mut raw, &self.saved);
             saved = ResolvedRunConfig::deserialize(&raw).map_err(|e| {
                 CliError::general(
@@ -358,6 +373,8 @@ impl Report {
     pub fn aggregate(&mut self, out: &Out) {
         let mut groups = BTreeMap::new();
         let mut seen = BTreeSet::new();
+        let mut unknown_rate = false;
+        let mut unverified = 0;
         for row in &self.runs {
             let (Some(RunStatus::Completed), Some(id), Some(metric), Some(value), Some(params)) = (
                 &row.status,
@@ -368,15 +385,6 @@ impl Report {
             ) else {
                 continue;
             };
-            // The planner requires a positive rate. A replay may have a different
-            // auto rate even for the same request, so never infer it from the plan.
-            if row.config.lr <= 0.0 {
-                out.warn(format!(
-                    "{}: no usable learning rate was saved. Excluding this result from group statistics.",
-                    row.name
-                ));
-                continue;
-            }
             let Some(group) = self.runs.iter().position(|r| {
                 r.config == row.config
                     && r.summary == row.summary
@@ -384,6 +392,15 @@ impl Report {
             }) else {
                 continue;
             };
+            if row.config.lr <= 0.0 {
+                // A name and training seed alone don't establish a comparison
+                // group. Require the saved split before using a partial config.
+                if !row.saved["split"]["seed"].is_i64() {
+                    unverified += 1;
+                    continue;
+                }
+                unknown_rate = true;
+            }
             if !seen.insert((metric, group, row.training_seed)) {
                 out.warn(format!(
                     "{} repeats training seed {} for the same saved settings. Only the first result for this seed contributes to the summary.",
@@ -397,6 +414,14 @@ impl Report {
             ids.push(id.clone());
             values.push(value);
         }
+        if unverified > 0 {
+            out.warn(format!(
+                "Results excluded from group statistics because both the saved learning rate and split seed were missing: {unverified}."
+            ));
+        }
+        if unknown_rate {
+            out.warn("Some saved learning rates are unavailable. Groups with lr=null use the saved split and matching requested settings. Actual rates may differ.");
+        }
         // Recalibration can distinguish even seed-only groups. Compare only
         // groups that actually contributed a metric.
         let mut rates = groups.keys().map(|(_, i)| self.runs[*i].config.lr);
@@ -406,7 +431,7 @@ impl Report {
         self.metrics = groups
             .into_iter()
             .map(|((metric, group), (mut parameters, run_ids, values))| {
-                if show_rate {
+                if show_rate && self.runs[group].config.lr > 0.0 {
                     parameters["lr"] = json!(self.runs[group].config.lr);
                 }
                 let count = values.len();

@@ -397,7 +397,6 @@ fn metadata_alone_never_confirms_equivalent_training_settings() {
         let seed: i64 = id.parse().unwrap();
         let mut config = json!({"name":format!("study-{seed}"),"seed":seed});
         if seed == 3 {
-            config["split"] = json!({"seed":7});
             config["rule_version"] = json!("auto@3");
         }
         Reply::json(
@@ -439,7 +438,7 @@ fn conflicting_poll_server(last_delay: Duration) -> MockServer {
             status: 200,
             headers: vec![("content-type".into(), "application/json".into())],
             chunks: vec![(
-                if seed == 6 {
+                if seed == 5 {
                     last_delay
                 } else {
                     Duration::from_millis(100)
@@ -451,7 +450,7 @@ fn conflicting_poll_server(last_delay: Duration) -> MockServer {
 }
 
 #[test]
-fn a_bad_poll_keeps_the_other_results_in_the_same_round() {
+fn a_bad_poll_drains_in_flight_requests_without_starting_more() {
     let server = conflicting_poll_server(Duration::from_millis(100));
     let result = train(&server, "sweep: {seed: [1,2,3,4,5,6]}", &["--wait"], 1);
     let error = &result["error"];
@@ -459,10 +458,37 @@ fn a_bad_poll_keeps_the_other_results_in_the_same_round() {
     let details = &error["details"];
     assert_eq!(
         details["metrics"][0]["run_ids"],
-        json!(["run_2", "run_3", "run_4", "run_5", "run_6"])
+        json!(["run_2", "run_3", "run_4", "run_5"])
     );
-    assert_eq!(details["metrics"][0]["mean"], 4.0);
-    assert_eq!(details["runs"][5]["status"], "completed");
+    assert_eq!(details["metrics"][0]["mean"], 3.5);
+    assert_eq!(details["runs"][5]["status"], "queued");
+    assert_eq!(server.count("GET", "/v1/runs/run_6"), 0);
+}
+
+#[test]
+fn revoked_credentials_stop_a_large_sweep_after_the_in_flight_requests() {
+    let server = MockServer::start(|r| {
+        if r.path().starts_with("/v1/runs/run_") {
+            return Reply::problem(401, "unauthorized", "Access revoked");
+        }
+        reply(r)
+    });
+    let grid = format!("sweep: {{seed: {}}}", json!((1..=100).collect::<Vec<_>>()));
+    let result = train(&server, &grid, &["--wait"], 3);
+    assert_eq!(
+        result["error"]["details"]["runs"].as_array().unwrap().len(),
+        100
+    );
+    assert_eq!(server.count("POST", CREATE), 100);
+    let requests = server.requests();
+    let polls: Vec<_> = requests
+        .iter()
+        .filter(|r| r.path().starts_with("/v1/runs/run_"))
+        .collect();
+    assert_eq!(polls.len(), 5);
+    for seed in 1..=5 {
+        assert_eq!(server.count("GET", &format!("/v1/runs/run_{seed}")), 1);
+    }
 }
 
 #[test]
@@ -479,10 +505,69 @@ fn a_slow_sibling_cannot_mask_the_poll_error_at_the_deadline() {
     let details = &error["details"];
     assert_eq!(
         details["metrics"][0]["run_ids"],
-        json!(["run_2", "run_3", "run_4", "run_5"])
+        json!(["run_2", "run_3", "run_4"])
     );
+    assert_eq!(details["runs"][4]["status"], "queued");
     assert_eq!(details["runs"][5]["status"], "queued");
-    assert_eq!(server.count("GET", "/v1/runs/run_6"), 1);
+    assert_eq!(server.count("GET", "/v1/runs/run_5"), 1);
+    assert_eq!(server.count("GET", "/v1/runs/run_6"), 0);
+}
+
+#[test]
+fn polling_reports_the_earliest_failed_trial_in_sweep_order() {
+    let server = MockServer::start(|r| match r.path() {
+        "/v1/runs/run_1" => Reply::Stream {
+            status: 200,
+            headers: vec![("content-type".into(), "application/json".into())],
+            chunks: vec![(
+                Duration::from_millis(100),
+                serde_json::to_vec(&json!({
+                    "id":"run_1","status":"completed","resolved_config":{"seed":9}
+                }))
+                .unwrap(),
+            )],
+        },
+        "/v1/runs/run_2" => Reply::problem(404, "not_found", "Run unavailable"),
+        _ => reply(r),
+    });
+    let result = train(&server, "sweep: {seed: [1,2]}", &["--wait"], 1);
+    assert_eq!(result["error"]["code"], "seed_mismatch");
+    assert!(result["error"]["hint"].as_str().unwrap().contains("run_1"));
+}
+
+#[test]
+fn explicit_null_clears_an_optional_setting_without_erasing_the_saved_seed() {
+    let server = MockServer::start(|r| {
+        if r.path() == CREATE {
+            let seed = r.json()["recipe"]["seed"].as_i64().unwrap();
+            return Reply::json(
+                202,
+                json!({
+                    "id":format!("run_{seed}"),"status":"queued",
+                    "resolved_config":{"seed":seed,"split":{"seed":7},"lr":0.0002,"label_eval_id":"original"}
+                }),
+            );
+        }
+        let Some(id) = r.path().strip_prefix("/v1/runs/run_") else {
+            return reply(r);
+        };
+        let mut settings = json!({"seed":null});
+        if id == "1" {
+            settings["label_eval_id"] = Value::Null;
+        }
+        Reply::json(
+            200,
+            json!({
+                "id":format!("run_{id}"),"status":"completed","resolved_config":settings,
+                "eval_report":{"metric_name":"eval_loss","eval_loss":1.0}
+            }),
+        )
+    });
+    let result = train(&server, SEEDS, &["--wait"], 0);
+    let metrics = &result["data"]["metrics"];
+    assert_eq!(metrics[0]["run_ids"], json!(["run_1"]));
+    assert_eq!(metrics[1]["run_ids"], json!(["run_2", "run_3"]));
+    assert!(!result["warnings"].to_string().contains("omitted seed"));
 }
 
 #[test]
