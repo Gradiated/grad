@@ -242,7 +242,15 @@ class AcceleratorTests(TorchCase):
             sys.modules, {"fla.modules.fused_cross_entropy": SimpleNamespace(cross_entropy_loss=kernel)}
         ):
             self.assertFalse(tc._frozen_linear(head, x))
-            with patch.object(torch, "is_autocast_enabled", return_value=True):
+            with patch.object(torch, "is_autocast_enabled", return_value=True), patch.object(
+                torch.cuda, "get_device_capability", return_value=(7, 5)
+            ) as capability:
+                fallback, _ = tc.chunked_cross_entropy(head, x, y, chunk=4)
+                capability.assert_called_once_with(x.device)
+                kernel.assert_not_called()
+                torch.testing.assert_close(fallback, expected)
+
+                capability.return_value = (8, 0)
                 self.assertFalse(tc._frozen_linear(head, x, softcap=5.0))
                 self.assertFalse(tc._frozen_linear(head, x, temperature=0.5))
                 actual, right = tc.chunked_cross_entropy(head, x, y, chunk=4)

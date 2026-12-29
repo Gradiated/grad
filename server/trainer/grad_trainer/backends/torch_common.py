@@ -964,6 +964,8 @@ def _frozen_linear(head: Any, h: torch.Tensor, softcap: float | None = None, tem
         if (
             h.dtype != torch.bfloat16 or head.weight.dtype != h.dtype or softcap or temperature != 1.0
             or not torch.is_autocast_enabled("cuda")
+            # PyTorch can emulate BF16 on older cards. The Triton kernel needs native support.
+            or torch.cuda.get_device_capability(h.device)[0] < 8
         ):
             return False
         try:

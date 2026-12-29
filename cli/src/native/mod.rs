@@ -212,6 +212,7 @@ enum Control {
         owner: u32,
     },
 }
+const SM103_UNSUPPORTED: &str = "sm103_unsupported";
 const MANAGER_DRAINING: &str = "manager_draining";
 
 async fn control(op: Control) -> CliResult<Value> {
@@ -251,7 +252,12 @@ async fn send_control(mut http: reqwest::Client, op: Control) -> CliResult<Value
                     && matches!(op, Control::Load { .. })
                     && payload["op"] != "load"
                 {
-                    return Err(err("A previous Grad manager is active. Stop its models and let the manager exit, then retry."));
+                    let code = if payload["op"] == "load_sm103" {
+                        SM103_UNSUPPORTED
+                    } else {
+                        "native_runtime"
+                    };
+                    return Err(CliError::general(code, "A previous Grad manager is active. Stop its models and let the manager exit, then retry."));
                 }
                 let v: Value = response.json().await.map_err(err)?;
                 let Some(error) = v["error"].as_str() else {
@@ -342,22 +348,95 @@ impl Access {
     }
 }
 
+async fn load_worker(
+    http: reqwest::Client,
+    mut spec: Spec,
+    access: Access,
+    replan: impl std::future::Future<Output = CliResult<Spec>>,
+) -> CliResult<Spec> {
+    let submit = async |spec: &Spec| {
+        send_control(
+            http.clone(),
+            Control::Load {
+                worker_env: assets::worker_env(spec)?,
+                spec: spec.clone(),
+                access,
+            },
+        )
+        .await
+    };
+    if let Err(error) = submit(&spec).await {
+        // An older manager may have won startup during downloads. A 422
+        // rejects the opcode before admission, so it is safe to replan once.
+        if error.code != SM103_UNSUPPORTED {
+            return Err(error);
+        }
+        spec = replan.await?;
+        submit(&spec).await?;
+    }
+    Ok(spec)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn load_replans_when_an_older_manager_wins_startup() {
+    use axum::{http::StatusCode, routing::post, Json, Router};
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let socket = dir.path().join("manager.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let (tx, mut requests) = tokio::sync::mpsc::unbounded_channel();
+    let app = Router::new().route(
+        "/control",
+        post(move |Json(op): Json<Value>| {
+            let status = if op["op"] == "load_sm103" {
+                StatusCode::UNPROCESSABLE_ENTITY
+            } else {
+                StatusCode::OK
+            };
+            tx.send(op).unwrap();
+            async move { (status, Json(Value::Null)) }
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let spec = |key| {
+        let mut spec = assets::gpu::test_spec(dir.path(), key, "");
+        spec.execution = Execution::CompactCpu;
+        spec
+    };
+    let admitted = load_worker(
+        client_at(&socket).unwrap(),
+        spec("cuda-sm103-x64"),
+        Access::Session { owner: 42 },
+        async { Ok(spec("cuda-x64")) },
+    )
+    .await
+    .unwrap();
+    server.abort();
+    let first = requests.recv().await.unwrap();
+    let retry = requests.recv().await.unwrap();
+    assert_eq!(first["op"], "load_sm103");
+    assert_eq!(retry["op"], "load_gpu");
+    assert_eq!(retry["access"], first["access"]);
+    assert_eq!(retry["spec"]["binary"], json!(admitted.binary));
+    assert_eq!(assets::engine_key(&admitted.binary), Some("cuda-x64"));
+}
+
 /// Keep ownership scoped to the operation, including errors and Ctrl+C.
 /// The manager also reaps dead PIDs when a client exits without releasing.
 pub async fn with_worker<T>(
     ctx: &Ctx,
-    spec: Spec,
+    source: &ModelRef,
+    opts: &crate::cli::DownloadArgs,
+    usage: Usage,
     access: Access,
-    task: impl std::future::Future<Output = CliResult<T>>,
+    task: impl AsyncFnOnce(Spec) -> CliResult<T>,
 ) -> CliResult<T> {
+    let plan = || prepare(ctx, source, opts, usage);
+    let spec = plan().await?;
     start().await?;
+    let spec = load_worker(client()?, spec, access, plan()).await?;
     let model = spec.model.clone();
-    control(Control::Load {
-        worker_env: assets::worker_env(&spec)?,
-        spec,
-        access,
-    })
-    .await?;
+    let task = task(spec);
     #[cfg(unix)]
     let result = {
         let mut shutdown = ctx.shutdown.subscribe();
