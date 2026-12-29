@@ -631,6 +631,34 @@ fn sibling_decode_warnings_do_not_include_values_from_the_response() {
 }
 
 #[test]
+fn lookup_decode_errors_identify_the_resource_before_planning() {
+    for (endpoint, resource) in [
+        ("/v1/datasets/demo", "dataset"),
+        ("/v1/artifacts/base%40latest", "model"),
+    ] {
+        let server = MockServer::start(move |r| {
+            if r.path() == endpoint {
+                return Reply::json(200, json!({"id":{"bad":"private-example-value"}}));
+            }
+            reply(r)
+        });
+        let result = train(
+            &server,
+            &format!("model: base@latest\n{SEEDS}"),
+            &["--plan"],
+            1,
+        );
+        assert_eq!(server.count("POST", PLAN), 0);
+        let message = result["error"]["message"].as_str().unwrap();
+        assert!(
+            message.contains(endpoint) && message.contains(resource),
+            "{message}"
+        );
+        assert!(!message.contains("study-001") && !message.contains("private-example-value"));
+    }
+}
+
+#[test]
 fn malformed_plan_names_the_endpoint_without_exposing_the_body() {
     let server = MockServer::start(|r| match r.path() {
         PLAN => Reply::json(
@@ -695,7 +723,7 @@ fn terminal_replay_distinguishes_unreported_costs_from_zero() {
 }
 
 #[test]
-fn latest_numeric_cost_wins_and_null_preserves_the_previous_observation() {
+fn cumulative_cost_survives_null_and_stale_observations() {
     let server = MockServer::start(|r| {
         if r.path() == CREATE {
             let seed = &r.json()["recipe"]["seed"];
@@ -710,18 +738,20 @@ fn latest_numeric_cost_wins_and_null_preserves_the_previous_observation() {
         let cost = match id {
             "1" => Value::Null,
             "2" => json!(0.01),
-            _ => json!(0.0),
+            "3" => json!(0.0),
+            _ => json!(0.2),
         };
         Reply::json(
             200,
             json!({"id":format!("run_{id}"),"status":"completed","cost_usd":cost}),
         )
     });
-    let result = train(&server, SEEDS, &["--wait"], 0);
+    let result = train(&server, "sweep: {seed: [1,2,3,4]}", &["--wait"], 0);
     let runs = &result["data"]["runs"];
     assert_eq!(runs[0]["cost_usd"], 0.12);
-    assert_eq!(runs[1]["cost_usd"], 0.01);
-    assert_eq!(runs[2]["cost_usd"], 0.0);
+    assert_eq!(runs[1]["cost_usd"], 0.12);
+    assert_eq!(runs[2]["cost_usd"], 0.12);
+    assert_eq!(runs[3]["cost_usd"], 0.2);
 }
 
 #[test]
@@ -756,6 +786,99 @@ fn interim_nulls_preserve_nested_recipe_settings_and_terminal_nulls_clear_them()
     let groups = &result["data"]["metrics"];
     assert_eq!(groups[0]["run_ids"], json!(["run_1", "run_2"]));
     assert_eq!(groups[1]["run_ids"], json!(["run_3"]));
+}
+
+#[test]
+fn named_evals_claim_their_slots_before_unnamed_evals_on_the_same_dataset() {
+    let result = poll_settings(
+        json!({"checkpoint_evals":[
+            {"name":"a","dataset":"d","limit":10},
+            {"name":"b","dataset":"d","limit":20}
+        ]}),
+        vec![
+            json!({}),
+            json!({"checkpoint_evals":[{"name":"a"},{"dataset":"d"}]}),
+            json!({"checkpoint_evals":[{"dataset":"d","name":null},{"name":"b"}]}),
+            json!({"checkpoint_evals":[{"dataset":"d"},{"dataset":"d"}]}),
+        ],
+    );
+    let groups = &result["data"]["metrics"];
+    assert_eq!(groups[0]["run_ids"], json!(["run_1", "run_2", "run_3"]));
+    assert_eq!(groups.as_array().unwrap().len(), 1);
+    assert_eq!(result["data"]["runs"][3]["metric_value"], 4.0);
+    assert!(result["warnings"].to_string().contains("study-004"));
+}
+
+#[test]
+fn only_unidentified_evaluations_and_rubrics_exclude_runs() {
+    let result = poll_settings(
+        json!({}),
+        vec![
+            json!({}),
+            json!({"checkpoint_evals":[null]}),
+            json!({"checkpoint_evals":[{"name":"quality","rubric":[{"kind":"regex"}]}]}),
+            json!({"loggers":[{"project":"demo"}]}),
+            json!({"loggers":[null]}),
+        ],
+    );
+    let groups = &result["data"]["metrics"];
+    assert_eq!(groups.as_array().unwrap().len(), 1);
+    assert_eq!(groups[0]["run_ids"], json!(["run_1", "run_4", "run_5"]));
+    assert_eq!(result["warnings"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn partial_beta_pairs_keep_omitted_slots_and_use_new_numbers() {
+    let result = poll_settings(
+        json!({"optimizer":{"betas":[0.9,0.95]}}),
+        vec![
+            json!({}),
+            json!({"optimizer":{"betas":[null]}}),
+            json!({"optimizer":{"betas":[0.9]}}),
+            json!({"optimizer":{"betas":[0.8]}}),
+            json!({"optimizer":{"betas":[0.8,0.95]}}),
+        ],
+    );
+    let groups = &result["data"]["metrics"];
+    assert_eq!(groups[0]["run_ids"], json!(["run_1", "run_2", "run_3"]));
+    assert_eq!(groups[1]["run_ids"], json!(["run_4", "run_5"]));
+}
+
+// Each seed starts with the same settings, then receives one final update.
+fn poll_settings(saved: Value, updates: Vec<Value>) -> Value {
+    let seeds: Vec<_> = (1..=updates.len()).collect();
+    let server = MockServer::start(move |r| {
+        if r.path() == CREATE {
+            let seed = &r.json()["recipe"]["seed"];
+            let mut config = saved.clone();
+            config["seed"] = seed.clone();
+            config["lr"] = json!(0.001);
+            config["split"] = json!({"seed":7});
+            return Reply::json(
+                202,
+                json!({
+                    "id":format!("run_{seed}"),"status":"queued","resolved_config":config
+                }),
+            );
+        }
+        let Some(id) = r.path().strip_prefix("/v1/runs/run_") else {
+            return reply(r);
+        };
+        let seed: usize = id.parse().unwrap();
+        Reply::json(
+            200,
+            json!({
+                "id":format!("run_{id}"),"status":"completed","resolved_config":updates[seed-1],
+                "eval_report":{"metric_name":"eval_loss","eval_loss":seed}
+            }),
+        )
+    });
+    train(
+        &server,
+        &format!("sweep: {{seed: {seeds:?}}}"),
+        &["--wait"],
+        0,
+    )
 }
 
 #[test]
@@ -1017,6 +1140,51 @@ fn polling_rejects_another_runs_settings_before_overwriting_the_accepted_run() {
     assert_eq!(error["details"]["metrics"], json!([]));
     assert_eq!(error["details"]["runs"][0]["run_id"], "run_1");
     assert_eq!(error["details"]["runs"][0]["status"], "queued");
+}
+
+#[test]
+fn missing_poll_status_preserves_progress_and_does_not_interrupt_siblings() {
+    let first = AtomicBool::new(true);
+    let server = MockServer::start(move |r| match r.path() {
+        "/v1/runs/run_1" if first.swap(false, Ordering::SeqCst) => Reply::json(
+            200,
+            json!({"id":"run_1","cost_usd":0.04,"resolved_config":{"lr":0.0004}}),
+        ),
+        path if path.starts_with("/v1/runs/run_") => Reply::json(
+            200,
+            json!({
+                "id":path.rsplit('/').next().unwrap(),"status":"completed",
+                "eval_report":{"metric_name":"eval_loss","eval_loss":1.0}
+            }),
+        ),
+        _ => reply(r),
+    });
+    let result = train(&server, SEEDS, &["--wait"], 0);
+    assert_eq!(server.count("GET", "/v1/runs/run_1"), 2);
+    assert_eq!(server.count("GET", "/v1/runs/run_2"), 1);
+    assert_eq!(result["data"]["runs"][0]["cost_usd"], 0.04);
+    assert_eq!(result["data"]["metrics"][0]["run_ids"], json!(["run_1"]));
+    assert_eq!(
+        result["data"]["metrics"][1]["run_ids"],
+        json!(["run_2", "run_3"])
+    );
+}
+
+#[test]
+fn repeated_missing_status_respects_timeout_and_retains_running_state() {
+    let server = MockServer::start(|r| match r.path() {
+        CREATE => Reply::json(202, json!({"id":"run_1","status":"running"})),
+        "/v1/runs/run_1" => Reply::json(200, json!({"id":"run_1","status":null})),
+        _ => reply(r),
+    });
+    let result = train(
+        &server,
+        "sweep: {seed: [1]}",
+        &["--wait", "--timeout", "1"],
+        1,
+    );
+    assert_eq!(result["error"]["code"], "timeout");
+    assert_eq!(result["error"]["details"]["runs"][0]["status"], "running");
 }
 
 #[test]

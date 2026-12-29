@@ -1694,8 +1694,11 @@ fn finish_run(run: Run) -> Result<Run> {
 
 /// A run with the wire values needed to interpret partial status responses.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct RunWithRawConfig {
     pub run: Run,
+    /// False only when a poll had to carry forward the last known status.
+    pub status_reported: bool,
     /// Saved configuration before applying SDK defaults or removing placeholders.
     pub raw_config: Value,
     /// The reported cost, including an explicit zero. Omitted or null costs are unknown.
@@ -1727,6 +1730,21 @@ impl<'de> serde::Deserialize<'de> for RunWithRawConfig {
     fn deserialize<D: serde::Deserializer<'de>>(
         deserializer: D,
     ) -> std::result::Result<Self, D::Error> {
+        let RunPoll(response) = RunPoll::deserialize(deserializer)?;
+        if !response.status_reported {
+            return Err(serde::de::Error::custom("missing or invalid run status"));
+        }
+        Ok(response)
+    }
+}
+
+// Only the polling path has a previous status to use for a partial response.
+struct RunPoll(RunWithRawConfig);
+
+impl<'de> serde::Deserialize<'de> for RunPoll {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
         let mut response = Value::deserialize(deserializer)?;
         // The generated model defaults missing fields to an empty ID and a
         // queued status. Neither is evidence of an accepted, pollable run.
@@ -1734,12 +1752,11 @@ impl<'de> serde::Deserialize<'de> for RunWithRawConfig {
         if id.trim().is_empty() || check_path_param("run id", id).is_err() {
             return Err(serde::de::Error::custom("missing or invalid run id"));
         }
-        if response["status"]
-            .as_str()
-            .is_none_or(|s| s.trim().is_empty())
-        {
-            return Err(serde::de::Error::custom("missing or invalid run status"));
-        }
+        let status_reported = match &response["status"] {
+            Value::Null => false,
+            Value::String(status) => !status.trim().is_empty(),
+            _ => return Err(serde::de::Error::custom("invalid run status")),
+        };
         let reported_cost_usd = response["cost_usd"].as_f64();
         let run = Run::deserialize(&response);
         let config = response
@@ -1762,11 +1779,12 @@ impl<'de> serde::Deserialize<'de> for RunWithRawConfig {
                 Run::deserialize(&response).map_err(serde::de::Error::custom)?
             }
         };
-        Ok(Self {
+        Ok(Self(RunWithRawConfig {
             run,
+            status_reported,
             raw_config: config,
             reported_cost_usd,
-        })
+        }))
     }
 }
 
@@ -1913,6 +1931,31 @@ impl Runs<'_> {
     /// same representation as [`Self::create_with_raw_config`].
     pub async fn get_with_raw_config(&self, id: &str) -> Result<RunWithRawConfig> {
         self.get_as(id).await
+    }
+
+    /// Poll an already accepted run. Missing, null or blank status fields
+    /// preserve `previous` and set `status_reported` to false. Callers should
+    /// bound consecutive incomplete polls just as they bound transient errors.
+    pub async fn poll_with_raw_config(
+        &self,
+        id: &str,
+        previous: &RunStatus,
+    ) -> Result<RunWithRawConfig> {
+        let RunPoll(mut response) = self.get_as(id).await?;
+        if !response.status_reported {
+            if response.run.id != id {
+                return Err(Error::Decode {
+                    method: "GET".into(),
+                    url: self
+                        .c
+                        .t()
+                        .shown_url(&Req::get(format!("/v1/runs/{}", seg(id)))),
+                    message: "partial response for a different run".into(),
+                });
+            }
+            response.run.status.clone_from(previous);
+        }
+        Ok(response)
     }
 
     async fn get_as<T: DeserializeOwned>(&self, id: &str) -> Result<T> {

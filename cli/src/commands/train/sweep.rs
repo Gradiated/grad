@@ -203,7 +203,7 @@ async fn snapshot(client: &Client, req: &PlanRunRequest) -> CliResult<DatasetSna
         .datasets()
         .get(&req.dataset)
         .await
-        .map_err(|e| run_response_error(e, &req.name))?;
+        .map_err(|e| response_error(e, "the dataset lookup"))?;
     if dataset.ready_version < 1 {
         return Err(CliError::usage(
             "This dataset has no readable version yet. Retry when the import completes.",
@@ -290,7 +290,7 @@ pub(super) async fn run(ctx: &Ctx, args: &TrainArgs, file: RunFile, grid: Value)
                 .artifacts()
                 .get(reference)
                 .await
-                .map_err(|e| run_response_error(e, &first.name))?
+                .map_err(|e| response_error(e, "the model lookup"))?
                 .id,
         ),
         other => other.clone(),
@@ -307,7 +307,7 @@ pub(super) async fn run(ctx: &Ctx, args: &TrainArgs, file: RunFile, grid: Value)
             .plan_with_raw_estimate(req)
             .await
             .map_err(|e| {
-                run_response_error(e, &req.name).hint(format!(
+                response_error(e, &req.name).hint(format!(
                     "Could not plan {}. No runs were submitted.",
                     req.name
                 ))
@@ -421,7 +421,7 @@ async fn submit(
             .map_err(|e| {
                 report.error(
                     &ctx.out,
-                    run_response_error(e, &req.name)
+                    response_error(e, &req.name)
                         .hint(format!("Submission stopped at {}. {hint}", req.name)),
                 )
             })?;
@@ -489,7 +489,7 @@ async fn submit(
 
 // Both the decoder's explanation and its body excerpt can contain server
 // values. Report the operation without the body, credentials or query string.
-fn run_response_error(error: grad_sdk::Error, name: &str) -> CliError {
+fn response_error(error: grad_sdk::Error, context: &str) -> CliError {
     match error {
         grad_sdk::Error::Decode { method, url, .. } => {
             let endpoint = url::Url::parse(&url)
@@ -497,7 +497,7 @@ fn run_response_error(error: grad_sdk::Error, name: &str) -> CliError {
                 .unwrap_or(method);
             CliError::general(
                 "decode_error",
-                format!("Could not decode the {endpoint} response for {name}."),
+                format!("Could not decode the {endpoint} response for {context}."),
             )
         }
         other => other.into(),
@@ -522,26 +522,43 @@ async fn poll_runs(
             .iter()
             .enumerate()
             .filter(|(_, row)| !row.status.as_ref().is_some_and(RunStatus::is_terminal))
-            .filter_map(|(i, row)| Some((i, row.run_id.clone()?)))
+            .filter_map(|(i, row)| Some((i, row.run_id.clone()?, row.status.clone()?)))
             .collect();
-        let mut requests = pending
-            .into_iter()
-            .map(|(i, id)| async move { (i, client.runs().get_with_raw_config(&id).await) });
+        let mut requests = pending.into_iter().map(|(i, id, status)| async move {
+            (i, client.runs().poll_with_raw_config(&id, &status).await)
+        });
         let mut responses: FuturesUnordered<_> = requests.by_ref().take(5).collect();
         let mut waiting = false;
         while let Some((i, result)) = responses.next().await {
             let result = match result {
                 Ok(response) => {
-                    errors[i] = 0;
+                    // A partial poll can still supply cost and saved settings.
+                    // Only a reported status resets the per-run retry count.
+                    if response.status_reported {
+                        errors[i] = 0;
+                    } else {
+                        errors[i] += 1;
+                    }
                     waiting |= !response.run.status.is_terminal();
-                    report.runs[i].record(response, &trials[i].1, axes)
+                    let recorded = report.runs[i].record(response, &trials[i].1, axes);
+                    if recorded.is_ok() && errors[i] > opts.max_transient_errors {
+                        Err(CliError::general(
+                            "missing_status",
+                            format!(
+                                "The server repeatedly omitted the status of {}.",
+                                trials[i].1.name
+                            ),
+                        ))
+                    } else {
+                        recorded
+                    }
                 }
                 Err(e) if e.is_transient() && errors[i] < opts.max_transient_errors => {
                     errors[i] += 1;
                     waiting = true;
                     Ok(())
                 }
-                Err(e) => Err(run_response_error(e, &trials[i].1.name)),
+                Err(e) => Err(response_error(e, &trials[i].1.name)),
             };
             // After a permanent failure drain only the in-flight requests.
             if let Err(err) = result {

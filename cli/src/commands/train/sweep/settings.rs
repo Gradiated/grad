@@ -21,33 +21,45 @@ fn merge_recipe_params(latest: &mut Value, previous: &Value, terminal: bool) {
     }
 }
 
-// Evals and rubric entries have names. An unnamed partial eval or logger
-// can still be identified by a unique dataset or kind, respectively.
-fn matching_item(item: &Value, prior: &[Value]) -> Option<usize> {
+fn has_text(value: &Value) -> bool {
+    value.as_str().is_some_and(|s| !s.trim().is_empty())
+}
+
+// An unnamed partial entry can still be identified by a unique remaining
+// dataset (evaluation) or kind (rubric entry).
+fn matching_item(item: &Value, available: &[Option<&Value>]) -> Option<usize> {
     let identity = ["name", "dataset", "kind"]
         .into_iter()
-        .find(|&key| item[key].as_str().is_some_and(|s| !s.is_empty()))?;
-    let mut matches = prior.iter().enumerate().filter(|(_, old)| {
-        old[identity] == item[identity]
-            && ["dataset", "kind"]
-                .iter()
-                .all(|&key| old[key].is_null() || item[key].is_null() || old[key] == item[key])
+        .find(|&key| has_text(&item[key]))?;
+    let mut matches = available.iter().enumerate().filter_map(|(index, slot)| {
+        let old = (*slot)?;
+        let compatible = ["dataset", "kind"]
+            .iter()
+            .all(|&key| old[key].is_null() || item[key].is_null() || old[key] == item[key]);
+        (old[identity] == item[identity] && compatible).then_some(index)
     });
-    let (first, _) = matches.next()?;
+    let first = matches.next()?;
     matches.next().is_none().then_some(first)
 }
 
 // Match known entries first. A null can reuse the old slot only if that
 // entry has not moved elsewhere. One remaining entry is unambiguous.
-fn merge_list(items: &mut [Value], prior: &[Value], final_config: Option<&Value>) -> bool {
+fn merge_list(items: &mut [Value], prior: &[Value], final_config: Option<&Value>) {
     let mut available: Vec<_> = prior.iter().map(Some).collect();
+    // Reserve named matches before using weaker identifiers, regardless of
+    // response order. Merge in wire order to keep the typed view aligned.
+    let mut matched = vec![None; items.len()];
+    for named in [true, false] {
+        for (item, slot) in items.iter().zip(&mut matched) {
+            if has_text(&item["name"]) == named {
+                *slot = matching_item(item, &available).and_then(|i| available[i].take());
+            }
+        }
+    }
     // The SDK omits null objects. Only consume a typed entry for a non-null one.
     let mut typed = final_config.and_then(Value::as_array).into_iter().flatten();
-    for item in items.iter_mut().filter(|item| !item.is_null()) {
-        let old = matching_item(item, prior)
-            .and_then(|i| available[i].take())
-            .unwrap_or(&Value::Null);
-        if !merge(item, old, typed.next()) {
+    for (item, old) in items.iter_mut().zip(matched) {
+        if !item.is_null() && !merge(item, old.unwrap_or(&Value::Null), typed.next()) {
             *item = Value::Null;
         }
     }
@@ -67,7 +79,6 @@ fn merge_list(items: &mut [Value], prior: &[Value], final_config: Option<&Value>
             item.clone_from(old);
         }
     }
-    items.is_empty() || items.iter().any(|item| !item.is_null())
 }
 
 // Return false for a placeholder so the parent keeps the previous value
@@ -75,7 +86,9 @@ fn merge_list(items: &mut [Value], prior: &[Value], final_config: Option<&Value>
 pub(super) fn merge(latest: &mut Value, previous: &Value, final_config: Option<&Value>) -> bool {
     if let Value::Array(items) = latest {
         let prior = previous.as_array().map(Vec::as_slice).unwrap_or_default();
-        return merge_list(items, prior, final_config);
+        merge_list(items, prior, final_config);
+        // Even a list of only unresolved slots is evidence of missing data.
+        return true;
     }
     let Some(fields) = latest.as_object_mut() else {
         return !latest.is_null();
@@ -93,6 +106,10 @@ pub(super) fn merge(latest: &mut Value, previous: &Value, final_config: Option<&
         // in the comparison key even when the other slot is still unknown.
         if key == "betas" {
             if let Some(betas) = field.as_array_mut() {
+                // An omitted trailing slot is equivalent to an explicit null.
+                if betas.len() < 2 {
+                    betas.resize(2, Value::Null);
+                }
                 for (i, beta) in betas.iter_mut().enumerate() {
                     if beta.is_null() {
                         beta.clone_from(&previous[key][i]);
@@ -117,25 +134,24 @@ pub(super) fn merge(latest: &mut Value, previous: &Value, final_config: Option<&
         || previous.as_object().is_some_and(|old| !old.is_empty())
 }
 
-pub(super) fn incomplete_lists(raw: &Value) -> bool {
-    fn missing(list: &Value) -> bool {
-        list.as_array().is_some_and(|items| {
-            items
-                .iter()
-                .any(|item| item.is_null() || missing(&item["rubric"]))
-        })
+pub(super) fn incomplete_evals(raw: &Value) -> bool {
+    fn entries(list: &Value) -> impl Iterator<Item = &Value> {
+        list.as_array().into_iter().flatten()
     }
-    missing(&raw["checkpoint_evals"]) || missing(&raw["loggers"])
+    entries(&raw["checkpoint_evals"]).any(|eval| {
+        !has_text(&eval["name"])
+            || entries(&eval["rubric"])
+                .any(|rule| !has_text(&rule["name"]) || !has_text(&rule["kind"]))
+    })
 }
 
 // Keep unresolved list slots in the raw view for subsequent polls. We can
 // still read seeds and other settings, but cannot compare this run yet.
 pub(super) fn decode(raw: &Value) -> Result<(ResolvedRunConfig, bool), serde_json::Error> {
-    if !incomplete_lists(raw) {
+    if !incomplete_evals(raw) {
         return Ok((ResolvedRunConfig::deserialize(raw)?, true));
     }
     let mut partial = raw.clone();
     partial["checkpoint_evals"] = Value::Null;
-    partial["loggers"] = Value::Null;
     Ok((ResolvedRunConfig::deserialize(&partial)?, false))
 }

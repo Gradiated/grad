@@ -1658,6 +1658,7 @@ async fn raw_config_tolerates_partial_progress_and_nested_array_placeholders() {
         run,
         raw_config: raw,
         reported_cost_usd,
+        ..
     } = c.runs().get_with_raw_config("config").await.unwrap();
     assert_eq!(reported_cost_usd, None);
     assert_eq!(raw["checkpoint_evals"][0].get("name"), Some(&Value::Null));
@@ -1699,6 +1700,47 @@ async fn raw_config_requires_a_usable_id_and_status_even_with_partial_progress()
             let result = client(&srv.url).runs().get_with_raw_config("run_1").await;
             assert!(matches!(result, Err(Error::Decode { .. })), "{body}");
         }
+    }
+}
+
+#[tokio::test]
+async fn raw_config_poll_carries_forward_only_missing_status_on_the_same_run() {
+    let srv = MockServer::start(|r| {
+        let id = r.path().rsplit('/').next().unwrap();
+        let mut run = json!({"id":id,"cost_usd":0.04});
+        match id {
+            "null" => run["status"] = Value::Null,
+            "blank" => run["status"] = json!(" "),
+            "wrong_type" => run["status"] = json!(false),
+            "mismatch" => run["id"] = json!("other"),
+            "complete" => run["status"] = json!("completed"),
+            _ => {}
+        }
+        Reply::json(200, run)
+    });
+    let c = client(&srv.url);
+    for id in ["missing", "null", "blank", "complete"] {
+        let response = c
+            .runs()
+            .poll_with_raw_config(id, &RunStatus::Running)
+            .await
+            .unwrap();
+        assert_eq!(response.status_reported, id == "complete");
+        assert_eq!(
+            response.run.status,
+            if id == "complete" {
+                RunStatus::Completed
+            } else {
+                RunStatus::Running
+            }
+        );
+        assert_eq!(response.reported_cost_usd, Some(0.04));
+    }
+    for id in ["wrong_type", "mismatch"] {
+        assert!(matches!(
+            c.runs().poll_with_raw_config(id, &RunStatus::Running).await,
+            Err(Error::Decode { .. })
+        ));
     }
 }
 

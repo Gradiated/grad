@@ -179,6 +179,7 @@ impl Trial {
             mut run,
             raw_config: mut raw,
             reported_cost_usd,
+            ..
         } = response;
         if self.run_id.as_ref().is_some_and(|id| id != &run.id) {
             return Err(CliError::general(
@@ -199,6 +200,9 @@ impl Trial {
         let Some(fields) = raw.as_object_mut().filter(|fields| !fields.is_empty()) else {
             return Ok(());
         };
+        // Loggers do not affect training or metric selection. Ignore partial
+        // logger entries just as set_config ignores complete ones.
+        fields.remove("loggers");
         // The training seed is fixed once assigned, even if a final response
         // serializes the optional seed as null.
         if fields.get("seed").is_some_and(Value::is_null) {
@@ -209,7 +213,7 @@ impl Trial {
             return Ok(());
         }
         self.summary = None;
-        let (mut saved, complete_lists) = settings::decode(&raw).map_err(|_| {
+        let (mut saved, complete_evals) = settings::decode(&raw).map_err(|_| {
             CliError::general(
                 "invalid_config",
                 format!("Could not read the saved configuration for {}.", self.name),
@@ -248,7 +252,7 @@ impl Trial {
             self.used_planned_seed |= saved.seed.is_some();
         }
         self.set_config(saved);
-        if complete_lists {
+        if complete_evals {
             self.summary = Some(summary_parameters(&self.config, &self.saved, req, axes));
         }
         Ok(())
@@ -259,7 +263,11 @@ impl Trial {
         self.status = Some(run.status);
         self.error = run.error;
         self.artifact_id = run.artifact_id;
-        self.cost_usd = reported_cost_usd.or(self.cost_usd);
+        // The run's token count is cumulative across attempts at a fixed
+        // price. A stale poll cannot reduce a previously reported cost.
+        if let Some(cost) = reported_cost_usd {
+            self.cost_usd = Some(self.cost_usd.map_or(cost, |previous| previous.max(cost)));
+        }
         if let Some(report) = &run.eval_report {
             self.metric_name = Some(report.metric_name.clone());
             self.metric_value = match report.metric_name.as_str() {
@@ -344,9 +352,9 @@ impl Report {
                 ));
                 continue;
             }
-            if settings::incomplete_lists(&row.saved) {
+            if settings::incomplete_evals(&row.saved) {
                 out.warn(format!(
-                    "{}: the server returned an incomplete evaluation or logger list. This run is excluded from group statistics.", row.name
+                    "{}: the server returned an incomplete checkpoint evaluation or rubric. This run is excluded from group statistics.", row.name
                 ));
             }
             if row.used_planned_seed {
