@@ -1724,6 +1724,17 @@ sys.exit(worker.serve_forever())
         worker.run_once()
         self.assertIn("Unsupported recipe kind", srv.bodies("complete")[0]["error"])
 
+    def test_checkpoint_conflict_rearms_warning_without_counting_a_save(self) -> None:
+        srv = self.server(jobs=[train_job()], fail_next={"checkpoints": [422, 409, 422]})
+        labels = _CheckpointLabels()
+        runner = StubRunner(steps=4, checkpoint_at=(1, 2, 3))
+        self.assertEqual(self.worker(srv, runner, telemetry=labels).run_once()["status"], "completed")
+        warnings = [e["message"] for e in srv.bodies("events") if e.get("type") == "warning"]
+        self.assertEqual(len(warnings), 2)
+        self.assertIn("checkpoint at step 1 was not saved", warnings[0])
+        self.assertIn("checkpoint at step 3 was not saved", warnings[1])
+        self.assertEqual((labels.reasons, labels.conflicts, labels.failed), ([], ["periodic"], ["periodic"] * 2))
+
     def test_checkpoint_conflict_is_ignored(self) -> None:
         srv = self.server(jobs=[train_job()], checkpoint_status=409)
         result = self.worker(srv).run_once()

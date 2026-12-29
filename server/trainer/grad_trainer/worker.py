@@ -595,7 +595,7 @@ class _JobState:
     step_seconds: float | None = None
     checkpoint_started: float | None = None
     checkpoint_seconds: float | None = None
-    checkpoint_failures: int = 0  # in a row
+    checkpoint_warning_sent: bool = False
     pending_checkpoint: _PendingCheckpoint | None = None
     # Setup up to the first training step (telemetry.setup_step seconds), reported once.
     setup: dict[str, float] | None = None
@@ -1887,8 +1887,8 @@ class TrainerWorker:
             if not retained:
                 self.telemetry.observe_checkpoint(None, reason=reason, ok=False)
             _log_traceback(f"checkpoint step {step} failed", step=step, reason=reason)
-            state.checkpoint_failures += 1
-            if state.checkpoint_failures == 1:
+            if not state.checkpoint_warning_sent:
+                state.checkpoint_warning_sent = True
                 if retained:
                     message = (
                         f"Checkpoint at step {step} is unavailable ({exc}). The worker will retry only if "
@@ -1990,6 +1990,8 @@ class TrainerWorker:
                 # A registration conflict can follow a lost acknowledgement.
                 # A rejected upload ticket, however, never reached registration.
                 if registering and isinstance(exc, ServerError) and exc.status == 409:
+                    # A conflict is ambiguous. Warn again on the next definite failure.
+                    state.checkpoint_warning_sent = False
                     self.telemetry.observe_checkpoint(None, reason=reason, ok=None)
                     _log(f"checkpoint step {step} ignored: {exc}", "warn", step=step, reason=reason)
                 else:
@@ -2007,7 +2009,7 @@ class TrainerWorker:
             else:
                 # Registered: nothing from here on can count it as a lost save.
                 clear_pending()
-                state.checkpoint_failures = 0
+                state.checkpoint_warning_sent = False
                 took = time.monotonic() - started
                 try:
                     self.telemetry.observe_checkpoint(took, reason=reason, ok=True)
