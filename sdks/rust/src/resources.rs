@@ -1692,6 +1692,24 @@ fn finish_run(run: Run) -> Result<Run> {
     }
 }
 
+// Decode both views inside the transport so malformed runs get the same
+// request URL and response context as a regular create.
+struct RunWithRawConfig(Run, Value);
+
+impl<'de> serde::Deserialize<'de> for RunWithRawConfig {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        let mut response = Value::deserialize(deserializer)?;
+        let run = Run::deserialize(&response).map_err(serde::de::Error::custom)?;
+        let config = response
+            .get_mut("resolved_config")
+            .map(Value::take)
+            .unwrap_or_default();
+        Ok(Self(run, config))
+    }
+}
+
 impl Runs<'_> {
     /// Save a hashed recovery archive in the run owner’s workspace.
     pub async fn save_device_checkpoint(
@@ -1768,18 +1786,7 @@ impl Runs<'_> {
         req: &PlanRunRequest,
         opts: &CreateOptions,
     ) -> Result<(Run, Value)> {
-        let mut response: Value = self.create_as(req, opts).await?;
-        let run = serde::Deserialize::deserialize(&response).map_err(|e: serde_json::Error| {
-            Error::Decode {
-                method: "POST".into(),
-                url: "/v1/runs".into(),
-                message: e.to_string(),
-            }
-        })?;
-        let config = response
-            .get_mut("resolved_config")
-            .map(Value::take)
-            .unwrap_or_default();
+        let RunWithRawConfig(run, config) = self.create_as(req, opts).await?;
         Ok((run, config))
     }
 

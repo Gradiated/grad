@@ -117,14 +117,26 @@ fn per_run_limit(total: f64, count: usize) -> CliResult<f64> {
 }
 
 fn exceeds_share(plan: &PlanRunResponse, cap: f64) -> bool {
-    // Both planners compare token cost at nano-USD precision before rounding
-    // the displayed estimate. Older servers may only supply the estimate.
-    let cost = if plan.estimated_tokens > 0 && plan.price_per_million_tokens > 0.0 {
-        plan.estimated_tokens as f64 * plan.price_per_million_tokens / 1e6
+    // Current planners already weight teacher tokens by the price ratio.
+    // Use that finer precision only when it agrees with the billed total.
+    let token_cost = plan.estimated_tokens as f64 * plan.price_per_million_tokens / 1e6;
+    let mut total = plan.estimated_cost_usd;
+    if total == 0.0 {
+        total = plan.cost_breakdown.train_usd + plan.cost_breakdown.teacher_usd;
+    }
+    let limit = (cap * 1e9).round();
+    if token_cost > 0.0 && (total == 0.0 || (token_cost * 1e6).round() / 1e6 == total) {
+        return (token_cost * 1e9).round() > limit;
+    }
+    // A six-decimal estimate alone can be rounded up by half a micro-USD.
+    // Warn only for a definite excess. Server warnings always pass through.
+    let nanos = (total * 1e9).round();
+    let tolerance = if (total * 1e6).round() / 1e6 == total {
+        500.0
     } else {
-        plan.estimated_cost_usd
+        0.0
     };
-    (cost * 1e9).round() > (cap * 1e9).round()
+    nanos - tolerance > limit
 }
 
 async fn snapshot(client: &Client, req: &PlanRunRequest) -> CliResult<DatasetSnapshot> {
@@ -318,6 +330,7 @@ async fn submit(
     // Keep the index stable across retries. A changed request for an existing
     // slot must hit the server's conflict check instead of becoming a new job.
     let prefix = grad_sdk::sha256_hex(key.as_bytes());
+    let axes = report.axes();
     for (i, (_, req)) in trials.iter().enumerate() {
         let options = CreateOptions {
             idempotency_key: Some(format!("sweep-{prefix}-{i}")),
@@ -328,6 +341,7 @@ async fn submit(
             .await
             .map_err(|e| {
                 report.error(
+                    &ctx.out,
                     CliError::from(e).hint(format!("Submission stopped at {}. {hint}", req.name)),
                 )
             })?;
@@ -337,8 +351,8 @@ async fn submit(
             sanitize_inline_text(&run.id),
             sanitize_inline_text(run.status.as_str())
         ));
-        if let Err(err) = report.runs[i].submitted(run, raw, req, &ctx.out) {
-            return Err(report.error(err.hint(hint)));
+        if let Err(err) = report.runs[i].submitted(run, raw, req, &axes, &ctx.out) {
+            return Err(report.error(&ctx.out, err));
         }
     }
 
@@ -350,10 +364,11 @@ async fn submit(
         match outcome {
             Err(_) => {
                 return Err(report.error(
+                    &ctx.out,
                     CliError::general("timeout", "Timed out waiting for sweep results.").hint(hint),
                 ))
             }
-            Ok(Err(err)) => return Err(report.error(err.hint(hint))),
+            Ok(Err(err)) => return Err(report.error(&ctx.out, err.hint(hint))),
             Ok(Ok(())) => {}
         }
         if report
@@ -361,11 +376,14 @@ async fn submit(
             .iter()
             .any(|r| r.status != Some(RunStatus::Completed))
         {
-            return Err(report.error(CliError::new(
-                output::EXIT_RUN_FAILED,
-                "sweep_failed",
-                "One or more sweep runs did not complete.",
-            )));
+            return Err(report.error(
+                &ctx.out,
+                CliError::new(
+                    output::EXIT_RUN_FAILED,
+                    "sweep_failed",
+                    "One or more sweep runs did not complete.",
+                ),
+            ));
         }
     }
     ctx.out.done(&report)
@@ -416,19 +434,45 @@ mod tests {
     use super::*;
 
     #[test]
-    fn budget_fallback_uses_token_cost_when_available() {
+    fn budget_fallback_respects_rounded_totals_and_exact_token_costs() {
         let cap = per_run_limit(1.0, 6).unwrap();
         let mut plan = PlanRunResponse {
-            estimated_cost_usd: 0.167,
+            estimated_cost_usd: 0.166667,
             ..Default::default()
         };
-        assert!(exceeds_share(&plan, 0.1669996));
+        assert!(!exceeds_share(&plan, cap));
+        assert!(exceeds_share(&plan, 0.166666499));
+        plan.estimated_cost_usd = 0.166666667;
+        assert!(exceeds_share(&plan, cap));
         plan.estimated_cost_usd = 0.166667;
         plan.estimated_tokens = 1_000_000;
         plan.price_per_million_tokens = 0.166666666;
         assert!(!exceeds_share(&plan, cap));
         plan.price_per_million_tokens = 0.166666667;
         assert!(exceeds_share(&plan, cap));
+        plan.estimated_cost_usd = 0.167;
+        plan.price_per_million_tokens = 0.167;
+        assert!(exceeds_share(&plan, 0.1669996));
+    }
+
+    #[test]
+    fn distillation_uses_the_total_without_double_charging_weighted_tokens() {
+        let mut plan = PlanRunResponse {
+            estimated_cost_usd: 5.5,
+            estimated_tokens: 1_000_000,
+            price_per_million_tokens: 1.0,
+            teacher: Some(Default::default()),
+            ..Default::default()
+        };
+        plan.cost_breakdown.train_usd = 0.5;
+        plan.cost_breakdown.teacher_usd = 5.0;
+        assert!(exceeds_share(&plan, 2.0));
+        plan.estimated_cost_usd = 0.0;
+        assert!(exceeds_share(&plan, 2.0));
+        plan.estimated_cost_usd = 5.5;
+        plan.estimated_tokens = 5_500_000;
+        assert!(!exceeds_share(&plan, 5.5));
+        assert!(exceeds_share(&plan, 5.499999999));
     }
 
     #[test]

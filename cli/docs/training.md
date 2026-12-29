@@ -56,14 +56,16 @@ grad train -f study.yaml --seeds 42,123,999 --max-cost-usd 9 --idempotency-key s
 - `--count` expands locally and checks that explicit file paths exist. You can count before uploading a local dataset. Sweeps reject `hf://` URLs even with `--count`. Import the dataset with `grad datasets import hf` and use its workspace name. Add `--json` to inspect `data.run_count` and `data.runs[].parameters`. Planning and submission require a named workspace dataset.
 - `--plan` checks each run on one dataset snapshot without starting training. Submission repeats this check before the first create. If two rows resolve to the same settings and seed after defaults or rounding, Grad rejects the sweep before submission.
 - `--max-cost-usd` or YAML `max_cost_usd` is the total training limit. Each run gets an equal share rounded down to whole nano-USD. A run can stop at its own cap. Unused budget stays unspent. Cloud requires a positive limit. The reported `cost_usd` includes the entire last step, even when billing stops at the cap.
-- `--wait` submits all runs before waiting. `--timeout` applies to the whole wait. Failed runs produce a nonzero exit. With `--json`, inspect `error.details.runs` for the latest known states and `error.details.metrics` for completed results.
+- `--wait` submits all runs before waiting. `--timeout` applies to the whole wait. Failed runs produce a nonzero exit. With `--json`, inspect `error.details.runs` for the latest known states, `error.details.metrics` for completed results and `error.details.warnings` for any warnings.
 - Run names use the base name plus `-001`, `-002` and so on, in YAML order with the last list varying fastest. Use a base name up to 60 characters and at most 100 distinct runs.
 
 Use `--seeds` on its own or alongside a sweep, or set a `seed` axis in the YAML. Training seeds vary example order independently of `split.seed`, which controls held-out records. If the training seed is omitted it defaults to the split seed. Swept fields override base YAML values. A conflicting command-line override is an error.
 
 The summary groups completed runs by the resolved settings, including the split, and reports the selection metric's mean and sample standard deviation across training seeds. Each group shows the resolved values of the swept fields, including defaults. For `lr: auto` or `lr_scale`, the summary shows the actual learning rate as `lr`. In JSON, `data.metrics[].run_ids` lists the runs that contributed to each summary. Each run's `parameters` keeps the original sweep values.
 
-A `null` summary value means the server did not provide a usable value for that setting. Grad keeps runs with different requested values in separate groups and lists the contributing run IDs alongside incomplete or ambiguous summaries. When a server omits seed information or the entire saved configuration, Grad warns and uses the checked plan for the missing information. A conflicting training or split seed stops further submissions.
+A `null` summary value means the server did not provide a usable value for that setting. Grad uses the expanded request, including inherited settings, to keep different values in separate groups. It lists the contributing run IDs alongside incomplete or ambiguous summaries.
+
+If the server omits a seed, Grad uses the checked plan to fill in the missing seed. If the entire saved configuration is missing, Grad warns and keeps the individual result in `runs` but excludes it from group statistics. A conflicting training or split seed stops further submissions. Inspect the accepted run and resolve the mismatch before retrying. Reusing the same key replays the conflicting run.
 
 ### Retrying a sweep
 

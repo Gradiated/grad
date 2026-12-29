@@ -1567,6 +1567,40 @@ async fn create_with_raw_config_preserves_field_presence_in_one_request() {
 }
 
 #[tokio::test]
+async fn raw_config_decode_errors_include_transport_context() {
+    let srv = MockServer::start(|_| {
+        Reply::json(
+            202,
+            json!({
+                "id":"run_1", "resolved_config":{"split":{"seed":"oops"}}
+            }),
+        )
+    });
+    let err = client(&srv.url)
+        .runs()
+        .create_with_raw_config(
+            &PlanRunRequest::new("d", "sft", RecipeSpec::new(RecipeKind::Sft)),
+            &CreateOptions::default(),
+        )
+        .await
+        .unwrap_err();
+    let Error::Decode {
+        method,
+        url,
+        message,
+    } = err
+    else {
+        panic!("{err}")
+    };
+    assert_eq!(method, "POST");
+    assert_eq!(url, format!("{}/v1/runs", srv.url));
+    assert!(
+        message.contains("body starts with") && message.contains("run_1"),
+        "{message}"
+    );
+}
+
+#[tokio::test]
 async fn create_returns_the_plan_warnings() {
     let dup = "run support-sft is already running (run_abc); this starts a second one.";
     let srv = MockServer::start(move |r| match (r.method.as_str(), r.path()) {

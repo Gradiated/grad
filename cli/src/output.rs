@@ -550,6 +550,20 @@ impl Out {
         self.warning(s.into(), None);
     }
 
+    /// Include ordinary warnings in partial results without consuming one-time notices.
+    pub(crate) fn pending_warnings(&self) -> Vec<String> {
+        self.warnings
+            .lock()
+            .map(|warnings| {
+                warnings
+                    .iter()
+                    .filter(|w| w.notice.is_none())
+                    .map(|w| w.message.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// JSON warnings are only visible if the command succeeds. Defer
     /// the marker until the envelope has been written.
     pub fn warn_once(&self, source: &Path, marker: PathBuf, message: String) {

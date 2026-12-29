@@ -444,18 +444,86 @@ fn wait_identifies_the_runs_when_the_server_omits_swept_fields() {
 }
 
 #[test]
-fn wait_keeps_checked_seeds_and_groups_when_create_returns_no_config() {
+fn wait_keeps_checked_seeds_but_omits_unverified_runs_from_aggregates() {
     let server = completed_server(|_| json!({}));
-    let summary = data(train(&server, GRID, &["--wait", "--json"]));
+    let out = train(&server, GRID, &["--wait", "--json"]).success();
+    let result: Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+    let summary = &result["data"];
+    assert!(result["warnings"]
+        .to_string()
+        .contains("saved configuration"));
     for r in summary["runs"].as_array().unwrap() {
         assert_eq!(r["training_seed"], r["parameters"]["seed"]);
         assert_eq!(r["split_seed"], 7);
+        assert!(r["metric_value"].is_number());
     }
-    let metrics = summary["metrics"].as_array().unwrap();
-    assert_eq!(metrics.len(), 2);
-    assert_eq!(metrics[0]["parameters"]["lr"], 0.0001);
-    assert_eq!(metrics[1]["parameters"]["lr"], 0.0002);
-    assert!(metrics.iter().all(|m| m["count"] == 2));
+    assert_eq!(summary["metrics"], json!([]));
+}
+
+#[test]
+fn wait_never_pools_an_unverified_replay_with_verified_runs() {
+    let server = completed_server(|req| {
+        if req["recipe"]["seed"] == 1 {
+            json!({})
+        } else {
+            resolved_config(req)
+        }
+    });
+    let report = data(train(
+        &server,
+        "sweep: {seed: [1, 2, 3]}",
+        &["--wait", "--json", "--idempotency-key", "retry"],
+    ));
+    assert_eq!(report["metrics"].as_array().unwrap().len(), 1);
+    assert_eq!(report["metrics"][0]["run_ids"], json!(["run_2", "run_3"]));
+    assert_eq!(report["metrics"][0]["mean"], 2.5);
+}
+
+#[test]
+fn wait_marks_a_missing_implicit_rate_alongside_known_rates() {
+    let server = completed_server(|req| {
+        let mut config = resolved_config(req);
+        if config["seed"] == 2 {
+            config.as_object_mut().unwrap().remove("lr");
+        }
+        config
+    });
+    let report = data(train(
+        &server,
+        "sweep: {seed: [1, 2, 3]}",
+        &["--wait", "--json"],
+    ));
+    assert_eq!(report["metrics"][0]["parameters"], json!({"lr":0.0001}));
+    assert_eq!(report["metrics"][1]["parameters"], json!({"lr":null}));
+}
+
+#[test]
+fn missing_fields_use_the_expanded_request_and_plan_seed() {
+    let server = MockServer::start(|r| {
+        let req = r.json();
+        let seed = req["recipe"]["seed"].as_i64().unwrap_or(42);
+        match r.path() {
+            PLAN => Reply::json(
+                200,
+                json!({"dataset_version":3, "resolved_config":{"warmup":0.1, "seed":seed, "split":{"seed":7}}}),
+            ),
+            CREATE => Reply::json(
+                202,
+                json!({
+                    "id":format!("run_{seed}"), "status":"completed",
+                    "resolved_config":{"split":{"seed":7}},
+                    "eval_report":{"metric_name":"eval_loss","eval_loss":seed}
+                }),
+            ),
+            _ => reply(r),
+        }
+    });
+    let grid = "warmup: 0.1\nsweep: [{warmup: 0.1}, {seed: 2}]";
+    let report = data(train(&server, grid, &["--wait", "--json"]));
+    assert_eq!(report["runs"][0]["training_seed"], 42);
+    assert_eq!(report["runs"][1]["training_seed"], 2);
+    assert_eq!(report["metrics"][0]["run_ids"], json!(["run_42", "run_2"]));
+    assert_eq!(report["metrics"][0]["parameters"], json!({"warmup":null}));
 }
 
 #[test]
@@ -501,6 +569,11 @@ fn contradictory_saved_seeds_stop_further_creates_and_preserve_the_run_id() {
         let out = train(&server, GRID, &["--json"]).code(1);
         let result: Value = serde_json::from_slice(&out.get_output().stderr).unwrap();
         assert_eq!(result["error"]["code"], "seed_mismatch");
+        let hint = result["error"]["hint"].as_str().unwrap();
+        assert!(
+            hint.contains("run_1") && !hint.contains("Retry with"),
+            "{hint}"
+        );
         assert_eq!(result["error"]["details"]["runs"][0]["run_id"], "run_1");
         assert_eq!(server.count("POST", CREATE), 1);
     }
@@ -543,7 +616,7 @@ fn wait_ignores_rates_on_failed_runs_and_runs_without_a_metric() {
             json!({
                 "id":format!("run_{seed}"),
                 "status":if seed == 3 {"failed"} else {"completed"},
-                "resolved_config":{"seed":seed,"lr":if seed <= 2 {0.0001} else {0.0002},"split":{"seed":7}},
+                "resolved_config":{"lr":if seed <= 2 {0.0001} else {0.0002},"split":{"seed":7}},
                 "eval_report":if seed == 4 {Value::Null} else {json!({"metric_name":"eval_loss","eval_loss":seed})}
             }),
         )
@@ -556,6 +629,9 @@ fn wait_ignores_rates_on_failed_runs_and_runs_without_a_metric() {
     .code(7);
     let result: Value = serde_json::from_slice(&out.get_output().stderr).unwrap();
     let group = &result["error"]["details"]["metrics"][0];
+    assert!(result["error"]["details"]["warnings"]
+        .to_string()
+        .contains("omitted seed"));
     assert_eq!(group["parameters"], json!({}));
     assert_eq!(group["run_ids"], json!(["run_1", "run_2"]));
 }

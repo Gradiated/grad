@@ -68,6 +68,23 @@ fn reply(r: &Recorded) -> Reply {
 }
 
 #[test]
+fn omitted_training_seed_defaults_to_the_saved_split_when_the_plan_also_omits_it() {
+    let server = MockServer::start(|r| match r.path() {
+        CREATE => Reply::json(
+            202,
+            json!({
+                "id":"run_1", "status":"completed", "resolved_config":{"split":{"seed":9}}
+            }),
+        ),
+        _ => reply(r),
+    });
+    let result = train(&server, "sweep: {epochs: [1]}", &[], 0);
+    let trial = &result["data"]["runs"][0];
+    assert_eq!(trial["split_seed"], 9);
+    assert_eq!(trial["training_seed"], 9);
+}
+
+#[test]
 fn ignored_split_seed_stops_the_sweep_before_any_create() {
     // Different training seeds keep both plans distinct even when the server
     // returns the same split seed for both.
