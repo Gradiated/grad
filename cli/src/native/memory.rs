@@ -48,6 +48,16 @@ fn context_cost_uses_only_attention_layers() {
 pub fn fits(required: u64, available: u64) -> bool {
     available == 0 || required <= available.saturating_mul(9) / 10
 }
+// A zero reading means unknown. A retry after device allocation failed may
+// move weights and cache to the host, so it needs positive evidence of room.
+pub(super) fn require_retry_budget(available: u64) -> CliResult {
+    if available == 0 {
+        return Err(CliError::general(INSUFFICIENT,
+            "Cannot verify available host memory after GPU allocation failed. Reduce context or quantization."));
+    }
+    Ok(())
+}
+
 pub fn check(required: u64, available: u64) -> CliResult {
     if fits(required, available) {
         Ok(())
@@ -64,6 +74,21 @@ pub(super) struct HostProjection {
 }
 
 impl HostProjection {
+    // Pending workers have no PID before spawn or between attempts.
+    pub(super) fn reserved_for(self, pid: u32) -> Reservation {
+        if pid != 0 && cfg!(target_os = "linux") {
+            if let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) {
+                let driver = if self.shared > 0 {
+                    resident_gpu_memory(pid)
+                } else {
+                    0
+                };
+                return self.reserve(&status, driver);
+            }
+        }
+        self.reserve("", 0)
+    }
+
     // Linux already deducts resident anonymous pages from MemAvailable. Keep
     // file-backed weights reserved even when the kernel could reclaim them.
     pub(super) fn reserve(self, status: &str, driver: u64) -> Reservation {

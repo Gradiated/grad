@@ -32,7 +32,11 @@ pub(super) fn lookup(id: &str, q: &str, context: u32) -> Option<Execution> {
     let db =
         Connection::open_with_flags(database().ok()?, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
     db.busy_timeout(Duration::ZERO).ok()?;
-    read(&db, id, q, context)
+    let profile = read(&db, id, q, context)?;
+    if profile == Execution::CompactCpu && !assets::binary(profile, false).ok()?.0.is_file() {
+        return None;
+    }
+    Some(profile)
 }
 
 fn read(db: &Connection, id: &str, q: &str, context: u32) -> Option<Execution> {

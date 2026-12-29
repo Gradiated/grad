@@ -17,7 +17,7 @@ async fn device_allocation_failed(mut stderr: impl tokio::io::AsyncRead + Unpin)
         let text = String::from_utf8_lossy(&buffer[..len]).to_ascii_lowercase();
         if text.lines().any(|line| {
             if [
-                "cuda_host",
+                "_host",
                 "cudamallochost",
                 "cudahostalloc",
                 "pinned memory",
@@ -66,6 +66,8 @@ async fn retry_only_device_allocation_failures() {
     for line in [
         "CUDA0: GPU\nfailed to allocate CPU buffer",
         "failed to allocate CUDA_Host buffer",
+        "alloc_tensor_range: failed to allocate Vulkan_Host buffer of size 42",
+        "failed to allocate Vulkan0_Host buffer",
         "cudaMallocHost failed: out of memory",
         "ggml_backend_cuda_host_buffer_type_alloc_buffer: failed to allocate pinned memory",
         "invalid GGUF",
@@ -244,17 +246,7 @@ impl Worker {
                 outstanding: 0,
             };
         };
-        if cfg!(target_os = "linux") {
-            if let Ok(status) = fs::read_to_string(format!("/proc/{pid}/status")) {
-                let driver = if host.shared > 0 {
-                    memory::resident_gpu_memory(pid)
-                } else {
-                    0
-                };
-                return host.reserve(&status, driver);
-            }
-        }
-        host.reserve("", 0)
+        host.reserved_for(pid)
     }
     pub(super) fn matches(
         &self,
@@ -346,7 +338,7 @@ impl Worker {
         spec: Spec,
         revision: Revision,
         worker_env: BTreeMap<String, String>,
-        state: Option<&Shared>,
+        state: Option<(&Shared, &Pending)>,
         reservation: Option<fs::File>,
     ) -> CliResult<Self> {
         let mut weights = Vec::new();
@@ -365,7 +357,7 @@ impl Worker {
         // The GGUF revision already captured the adapter after the base file.
         let adapter = revision.files.get(1).map_or(0, |file| file.bytes);
         let headroom = async || match state {
-            Some(manager) => manager.lock().await.available(None),
+            Some((manager, _)) => manager.lock().await.available(None),
             None => memory::available_memory(Default::default()),
         };
         let available = headroom().await;
@@ -376,6 +368,11 @@ impl Worker {
         let (mut placement, retry) = match gpu {
             Some(plan) => (Some(plan.devices), plan.retry),
             None => (None, false),
+        };
+        let set_pending_pid = |pid: Option<u32>| {
+            if let Some(slot) = state.and_then(|(_, load)| load.gpu_pid.as_ref()) {
+                slot.store(pid.unwrap_or_default(), Ordering::Relaxed);
+            }
         };
         let spawn = |mut cmd: tokio::process::Command, slots: u32| -> CliResult<Child> {
             if spec.execution != Execution::Mlx {
@@ -395,7 +392,9 @@ impl Worker {
                 .map(fs::File::try_clone)
                 .transpose()?;
             launch::bind_lifetime(&mut cmd, shared);
-            Ok(cmd.spawn()?)
+            let child = cmd.spawn()?;
+            set_pending_pid(child.id());
+            Ok(child)
         };
         cmd.stderr(if retry { Stdio::piped() } else { Stdio::null() });
         let mut child = spawn(cmd, slots)?;
@@ -417,6 +416,7 @@ impl Worker {
         loop {
             if let Some(exit) = child.try_wait()? {
                 use std::os::unix::process::ExitStatusExt;
+                set_pending_pid(None);
                 let retry = match diagnostics.take() {
                     Some(reader) if !exit.success() && exit.signal() != Some(libc::SIGBUS) => {
                         matches!(
@@ -441,10 +441,9 @@ impl Worker {
                     .await?;
                     if let Some(plan) = plan {
                         projection = plan.host;
-                        memory::check(
-                            projection.map_or(required, |host| host.bytes),
-                            headroom().await,
-                        )?;
+                        let available = headroom().await;
+                        memory::require_retry_budget(available)?;
+                        memory::check(projection.map_or(required, |host| host.bytes), available)?;
                         if path.try_exists()? {
                             fs::remove_file(&path)?;
                         }

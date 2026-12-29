@@ -8,7 +8,10 @@ use self::worker::{Revision, Worker};
 use super::*;
 use std::{
     collections::BTreeMap,
-    sync::{Arc, Weak},
+    sync::{
+        atomic::{AtomicU32, Ordering},
+        Arc, Weak,
+    },
     time::Instant,
 };
 use tokio::{
@@ -24,16 +27,32 @@ struct Pending {
     id: String,
     settings: plan::Settings,
     serving: bool,
-    gpu: bool,
+    gpu_pid: Option<AtomicU32>,
 }
 
 impl Pending {
+    fn reserved(&self) -> memory::Reservation {
+        let bytes = self.settings.estimated_bytes;
+        match &self.gpu_pid {
+            Some(pid) => memory::HostProjection {
+                bytes,
+                mapped: 0,
+                shared: 0,
+            }
+            .reserved_for(pid.load(Ordering::Relaxed)),
+            None => memory::Reservation {
+                mapped: bytes,
+                outstanding: 0,
+            },
+        }
+    }
+
     fn new(spec: &Spec, revision: &Revision, serving: bool) -> Arc<Self> {
         let gpu = assets::gpu::accelerated(spec) && spec.execution == Execution::LlamaCpp;
         Arc::new(Self {
             id: spec.model.clone(),
             serving,
-            gpu,
+            gpu_pid: gpu.then(AtomicU32::default),
             settings: plan::Settings {
                 execution: spec.execution,
                 context: spec.context,
@@ -73,14 +92,7 @@ struct Manager {
 }
 impl Manager {
     fn available(&self, pending: Option<&Pending>) -> u64 {
-        let mut reserved = memory::Reservation::default();
-        if let Some(load) = pending {
-            if load.gpu {
-                reserved.outstanding = load.settings.estimated_bytes;
-            } else {
-                reserved.mapped = load.settings.estimated_bytes;
-            }
-        }
+        let mut reserved = pending.map(Pending::reserved).unwrap_or_default();
         for worker in self.workers.values() {
             let other = worker.reserved();
             reserved.mapped = reserved.mapped.saturating_add(other.mapped);
@@ -264,7 +276,7 @@ impl Manager {
         drop(m);
         let result = tokio::select! {
             _ = lifetime.changed() => return Err(stopped()),
-            result = Worker::spawn(spec, revision, env, Some(state), Some(reservation)) => result,
+            result = Worker::spawn(spec, revision, env, Some((state, &pending)), Some(reservation)) => result,
         };
         let mut m = state.lock().await;
         drop(lifetime);
@@ -437,7 +449,7 @@ impl Manager {
         };
         let worker = tokio::select! {
             _ = cancellation.changed() => return Err(cancelled()),
-            result = Worker::spawn(spec, revision, worker_env, Some(state), Some(reservation)) => result.map_err(reload_error)?,
+            result = Worker::spawn(spec, revision, worker_env, Some((state, &pending)), Some(reservation)) => result.map_err(reload_error)?,
         };
         let mut m = state.lock().await;
         if cancellation.has_changed().unwrap_or(true) {
@@ -628,6 +640,17 @@ fn pending_gpu_load_reserves_host_buffers_for_the_base_model() {
         pending.settings.estimated_bytes,
         memory::minimum_host("qwen/qwen3.8-27b")
     );
+    let initial = pending.reserved().outstanding;
+    assert_eq!(initial, pending.settings.estimated_bytes);
+    #[cfg(target_os = "linux")]
+    if fs::read_to_string("/proc/self/status").is_ok_and(|s| s.contains("RssAnon:")) {
+        pending
+            .gpu_pid
+            .as_ref()
+            .unwrap()
+            .store(std::process::id(), Ordering::Relaxed);
+        assert!(pending.reserved().outstanding < initial);
+    }
 }
 
 #[tokio::test]
@@ -643,7 +666,7 @@ async fn plans_only_inherit_pending_settings_for_the_lifetime_of_a_load() {
             in_use: true,
         },
         serving: false,
-        gpu: false,
+        gpu_pid: None,
     });
     state.lock().await.pending = Arc::downgrade(&pending);
     let plan = || Manager::apply(state.clone(), Control::Plan);

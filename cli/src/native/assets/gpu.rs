@@ -129,6 +129,9 @@ pub(in crate::native) async fn place(
     if !accelerated(spec) || spec.execution != Execution::LlamaCpp {
         return Ok(None);
     }
+    if retry.is_some() {
+        memory::require_retry_budget(available)?;
+    }
     let id = spec.base.as_ref().unwrap_or(&spec.model);
     if !memory::fits(memory::minimum_host(id), available) {
         return Ok(None); // the full host estimate will fail too
@@ -312,35 +315,41 @@ pub(in crate::native) async fn place(
                 return Ok(rejected);
             }
         }
-        if host.is_none() && (available != 0 || retry.is_some()) {
-            // The generic GGUF estimate can miss a large KV cache. Use a
-            // measured CPU placement if neither GPU projection succeeded.
+        // A measured shortfall or a failed launch needs a verified fallback.
+        // If only the report is missing, keep runtime fitting on the selected
+        // GPUs and use the CPU projection as a ceiling for possible spill.
+        let mut budget = host;
+        if host.is_none() {
             let cpu = ["--fit", "off", "--n-gpu-layers", "0"];
-            let Some(report) = project("none", &[], &cpu).await else {
-                return Err(CliError::general(memory::INSUFFICIENT,
-                    "Could not verify a GPU or CPU memory budget. Check the runtime or reduce context or quantization."));
-            };
-            cmd.args(["--device", "none"]).args(cpu);
-            return Ok(Some(Placement {
-                devices: "cpu".into(),
-                slots,
-                host: Some(report.host),
-                retry: false,
-            }));
+            if available > 0 {
+                budget = project("none", &[], &cpu).await.map(|p| p.host);
+            }
+            if report.is_some() || retry.is_some() {
+                let Some(host) = budget else {
+                    return Err(CliError::general(memory::INSUFFICIENT,
+                        "Insufficient GPU memory and no verified CPU split. Stop another model or reduce context or quantization."));
+                };
+                cmd.args(["--device", "none"]).args(cpu);
+                return Ok(Some(Placement {
+                    devices: "cpu".into(),
+                    slots,
+                    host: Some(host),
+                    retry: false,
+                }));
+            }
         }
         if let Some(card) = remap {
             cmd.env("CUDA_VISIBLE_DEVICES", card);
         }
         cmd.args(["--device", selected]);
-        // With unknown host RAM and no verified split, leave fitting on.
         if host.is_some() {
             cmd.args(full_offload);
         }
         return Ok(Some(Placement {
             devices,
             slots,
-            host,
-            retry: retry.is_none() && fits_host && rejected.is_none(),
+            host: budget,
+            retry: retry.is_none() && available > 0 && fits_host && rejected.is_none(),
         }));
     }
 }
@@ -974,6 +983,46 @@ async fn cached_gpu_build_only_takes_budgeted_cpu_checkpoints() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn unknown_ram_never_authorizes_a_retry_or_unverified_spill() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = test_spec(
+        dir.path(),
+        "cuda-x64",
+        "echo 'CUDA0: GPU (8000 MiB, 7000 MiB free)'",
+    );
+    script(
+        spec.binary.parent().unwrap(),
+        "llama-fit-params",
+        r#"
+        case "$*" in
+            *"--n-gpu-layers all "*) echo "CUDA0 $MODEL 1000 200"; echo "Host 200 0 0" ;;
+            *"--device none "*) echo "Host 5000 1000 200" ;;
+            *) exit 1 ;;
+        esac
+    "#,
+    );
+    let mut cmd = tokio::process::Command::new(&spec.binary);
+    cmd.env("MODEL", "3000");
+    let plan = place(&mut cmd, &spec, 5 << 30, 0, 0, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!plan.retry);
+    assert!(cmd.as_std().get_args().any(|a| a == "all"));
+    for retry in [None, Some((1, "CUDA0")), Some((4, "CUDA0"))] {
+        let mut cmd = tokio::process::Command::new(&spec.binary);
+        cmd.env("MODEL", "7000");
+        let err = place(&mut cmd, &spec, 5 << 30, 0, 0, retry)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(err.code, memory::INSUFFICIENT);
+        assert_eq!(cmd.as_std().get_args().len(), 0);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn missing_gpu_report_uses_measured_cpu_budget_when_ram_is_known() {
     let dir = tempfile::tempdir().unwrap();
     let spec = test_spec(
@@ -1002,7 +1051,12 @@ CUDA1: B (8000 MiB, 6000 MiB free)'",
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(plan.devices, "cpu");
+        assert_eq!(plan.devices, "CUDA0");
+        assert_eq!(
+            cmd.as_std().get_args().collect::<Vec<_>>(),
+            ["--device", "CUDA0"]
+        );
+        assert!(!plan.retry);
         assert!(!memory::fits(plan.host.unwrap().bytes, 8 << 30));
         let mut cmd = tokio::process::Command::new(&spec.binary);
         let plan = place(&mut cmd, &spec, 5 << 30, 0, 0, None)
