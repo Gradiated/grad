@@ -228,12 +228,16 @@ func (m *DeployedModel) Versions(ctx context.Context) ([]ModelVersion, error) {
 		return nil, err
 	}
 	var out struct {
-		Data []ModelVersion `json:"data"`
+		Data []cloudModelVersion `json:"data"`
 	}
 	if err := m.get(ctx, m.modelPath(id)+"/versions", &out); err != nil {
 		return nil, err
 	}
-	return out.Data, nil
+	versions := make([]ModelVersion, len(out.Data))
+	for i, item := range out.Data {
+		versions[i] = item.version()
+	}
+	return versions, nil
 }
 
 func (m *DeployedModel) forget() {

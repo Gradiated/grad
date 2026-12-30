@@ -2,7 +2,6 @@ package grad
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -47,21 +46,18 @@ type ModelVersion struct {
 	} `json:"qualification,omitempty"`
 }
 
-// UnmarshalJSON accepts the workspace API's model field and preserves the
-// existing Task field and its JSON representation for SDK callers.
-func (v *ModelVersion) UnmarshalJSON(data []byte) error {
-	type version ModelVersion
-	wire := struct {
-		*version
-		Model string `json:"model"`
-	}{version: (*version)(v)}
-	if err := json.Unmarshal(data, &wire); err != nil {
-		return err
+// Cloud calls this field model. Keep the public Task field and its JSON tag
+// unchanged for SDK callers, including structs that embed ModelVersion.
+type cloudModelVersion struct {
+	ModelVersion
+	Model string `json:"model"`
+}
+
+func (v cloudModelVersion) version() ModelVersion {
+	if v.Model != "" {
+		v.Task = v.Model
 	}
-	if wire.Model != "" {
-		v.Task = wire.Model
-	}
-	return nil
+	return v.ModelVersion
 }
 
 // Deployment is a deployed version. Status is "serving" (promoted), "available" (tested, not
@@ -169,10 +165,11 @@ func (c *Client) Deploy(ctx context.Context, ref string, opts *DeployOptions) (*
 	created, outcome := false, ""
 	for {
 		status := 0
-		version = ModelVersion{}
-		if err := call("POST", base+"/versions", body, &version, func(info generated.ResponseInfo) { status = info.StatusCode }, 0); err != nil {
+		var published cloudModelVersion
+		if err := call("POST", base+"/versions", body, &published, func(info generated.ResponseInfo) { status = info.StatusCode }, 0); err != nil {
 			return nil, err
 		}
+		version = published.version()
 		created, outcome = status == http.StatusCreated, ""
 		if version.Qualification != nil {
 			outcome = version.Qualification.Outcome

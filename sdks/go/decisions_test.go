@@ -471,6 +471,19 @@ func TestDecisionMetadataErrors(t *testing.T) {
 	}
 }
 
+func TestEmbeddedModelVersionDecodesCallerFields(t *testing.T) {
+	var record struct {
+		grad.ModelVersion
+		Owner string `json:"owner"`
+	}
+	if err := json.Unmarshal([]byte(`{"task":"support","name":"v2","owner":"team"}`), &record); err != nil {
+		t.Fatal(err)
+	}
+	if record.Task != "support" || record.Name != "v2" || record.Owner != "team" {
+		t.Fatalf("decoded record: %+v", record)
+	}
+}
+
 func checkEmbeddingContract(t *testing.T, shape json.RawMessage, fingerprint string) {
 	t.Helper()
 	var adapter map[string]any
