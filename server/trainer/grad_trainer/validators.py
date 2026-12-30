@@ -287,7 +287,7 @@ def _inside_choice_code(prefix: str, suffix: str) -> bool:
     return bool(span_width)
 
 
-def _echoed_options(text: str, suffix: str) -> bool:
+def _echoed_options(text: str, standalone_directive: bool) -> bool:
     """Distinguish a list of options from a leading answer that mentions another choice."""
     labels = _OPTION_MARKER_RE.finditer(text)
     first = next(labels, None)
@@ -297,7 +297,7 @@ def _echoed_options(text: str, suffix: str) -> bool:
     # Inside a Markdown quotation, require independent evidence of a list.
     prefix, _, last_line = text.rstrip().rpartition("\n")
     last_line = last_line.strip().lower()
-    if last_line == _CHOICE_DIRECTIVE and not _inside_choice_code(prefix, suffix):
+    if standalone_directive:
         return True
     intro = last_line.removesuffix(_CHOICE_DIRECTIVE)
     # A colon may belong to a wrapped option ("Dear\nSir:"). Look through
@@ -341,15 +341,31 @@ def _echoed_options(text: str, suffix: str) -> bool:
             if first[1] == "A" and not initials:
                 if not quoted_directive:
                     return True
-                # Only the first B can immediately follow a one-word option A.
+                # Two parallel one-word options support a flattened list.
+                # A short opener alone also occurs in prose ("Per B. Smith").
                 if (
                     not seen_second
                     and intro.rstrip() in ("example:", "example：")
                     and len(text[first.end():pos].split(None, 1)) == 1
+                    and len(text[marker.end():line_end].split(None, 1)) == 1
                 ):
                     return True
             seen_second = True
     return False
+
+
+def _explained_choice(suffix: str) -> re.Match[str] | None:
+    """Accept one explained choice, excluding a repeated list of options."""
+    leading = _LEADING_CHOICE_RE.match(suffix)
+    if not leading or not suffix[leading.end():leading.end() + 1].isspace():
+        return None
+    # Option labels can have emphasis around the letter or its punctuation.
+    rest = suffix[leading.end():].replace("*", "").replace("_", "")
+    for marker in _OPTION_MARKER_RE.finditer(rest):
+        if marker[2] == "." and re.match(r"[A-Z]\.", rest[marker.end():marker.end() + 2]):
+            continue  # Initials such as D.C. are part of the explanation.
+        return None
+    return leading
 
 
 def choice_matches(output: str, reference: str | None) -> bool:
@@ -381,22 +397,14 @@ def choice_matches(output: str, reference: str | None) -> bool:
         # A leading choice may be the first option of an echoed question.
         prefix, tail = text[:example_start], text[example_end:]
         suffix = tail.lstrip(""" \t\r\n)*.'"`~’”!?""")
+        before, _, line = prefix.rstrip().rpartition("\n")
+        directive = line.strip().lower() == _CHOICE_DIRECTIVE
+        quoted = directive and _inside_choice_code(before, tail)
         bare = _BARE_CHOICE_RE.fullmatch(suffix)
-        # A reply on a fresh line after the benchmark instruction can start
-        # with "C. Earth". Another option marker makes it a possible list.
-        if (
-            bare is None
-            and "\n" in tail[:len(tail) - len(suffix)]
-            and prefix.rstrip().rpartition("\n")[2].strip().lower() == _CHOICE_DIRECTIVE
-        ):
-            leading = _LEADING_CHOICE_RE.match(suffix)
-            if (
-                leading
-                and suffix[leading.end():leading.end() + 1].isspace()
-                and not _OPTION_MARKER_RE.search(suffix, leading.end())
-            ):
-                bare = leading
-        if bare is None and not _echoed_options(prefix, tail):
+        # A fresh line after an unquoted instruction can start with "C. Earth".
+        if bare is None and directive and not quoted and "\n" in tail[:len(tail) - len(suffix)]:
+            bare = _explained_choice(suffix)
+        if bare is None and not _echoed_options(prefix, directive and not quoted):
             bare = _LEADING_CHOICE_RE.match(text)
     else:
         bare = _BARE_CHOICE_RE.fullmatch(text) or _LEADING_CHOICE_RE.match(text)
