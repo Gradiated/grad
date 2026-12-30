@@ -887,6 +887,12 @@ jobs:
           scripts/test-release-plan
           python3 scripts/test_release_notes.py
 
+      - name: Check CLI package layout and checksum handling
+        run: |
+          python3 -m venv .packaging
+          .packaging/bin/pip install wheel==0.46.3
+          .packaging/bin/python scripts/cli-packages/test_build.py
+
   secrets:
     name: Secret Scan
     runs-on: ubuntu-latest
