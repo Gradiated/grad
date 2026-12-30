@@ -352,12 +352,14 @@ def _echoed_options(text: str, standalone_directive: bool) -> bool:
             if first[1] == "A" and not initials:
                 if not quoted_directive:
                     return True
-                # "A. Mercury B. The Moon." still lists two options. A
-                # preposition before an initial instead suggests a name.
-                if intro.rstrip() in ("example:", "example：") and not re.search(
-                    r"\b(?:per|by|with|from|to)\Z", text[max(0, pos - 6):pos], re.I
-                ):
-                    return True
+                # Before a quoted example require independent evidence of
+                # a list. A compact first item and an unbroken second one
+                # distinguish "To B. From" from "I cite B. Smith" in prose.
+                if not seen_second and intro.rstrip() in ("example:", "example："):
+                    left = text[first.end():pos].split(None, 1)
+                    right = text[marker.end():line_end].strip()
+                    if len(left) == 1 and right and "," not in right:
+                        return True
             seen_second = True
     return False
 
@@ -369,14 +371,25 @@ def _explained_choice(suffix: str) -> re.Match[str] | None:
         return None
     # Option labels can have emphasis around the letter or its punctuation.
     rest = suffix[leading.end():].replace("*", "").replace("_", "")
+    ends_in_label = _option_mention(rest, len(rest.rstrip(".!? ")))
     for marker in _OPTION_MARKER_RE.finditer(rest):
         pos = _option_start(marker)
-        if pos and rest[pos - 1] in ";\r\n":
-            return None
-        if _option_mention(rest, pos):
-            continue
+        boundary = pos > 0 and rest[pos - 1] in ";\r\n"
+        sequential = ord(marker[1]) == ord(leading[1]) + 1
         if marker[2] == "." and re.match(r"[A-Z]\.", rest[marker.end():marker.end() + 2]):
-            continue  # Initials such as D.C. are part of the explanation.
+            # A wrapped abbreviation like "Washington,\nD.C." is not
+            # another item. A sequential label like "A. Canada\nB.U.S." is.
+            if not (boundary and sequential):
+                continue
+            prior = pos
+            while prior and rest[prior - 1].isspace():
+                prior -= 1
+            if prior and rest[prior - 1] == ",":
+                continue
+        # Parallel endings ("fastest option B. cheapest option") give
+        # stronger evidence of a list than a single mention of option B.
+        if not boundary and _option_mention(rest, pos) and not (sequential and ends_in_label):
+            continue
         return None
     return leading
 
@@ -416,7 +429,9 @@ def choice_matches(output: str, reference: str | None) -> bool:
         # The directive can be quoted while the actual answer is outside
         # its closing fence. Check the boundary at the answer itself.
         start = len(text) - len(suffix)
-        inside = quoted and _inside_choice_code(text[:start], suffix)
+        # A closing fence must occupy a complete line of its own.
+        line_start = text.rfind("\n", 0, start) + 1
+        inside = quoted and _inside_choice_code(text[:line_start], suffix)
         bare = None if inside else _BARE_CHOICE_RE.fullmatch(suffix)
         if bare is None and directive and not inside and "\n" in text[example_end:start]:
             bare = _explained_choice(suffix)
