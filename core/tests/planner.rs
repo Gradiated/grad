@@ -685,6 +685,35 @@ fn preference_pairs_strip_a_repeated_prompt_before_estimation() {
 }
 
 #[test]
+fn dpo_counts_a_trajectory_group_only_when_a_pair_survives() {
+    let mut req = request(json!({"kind":"dpo"}));
+    req["split"] = json!({"eval_fraction":0});
+    let mut rows = vec![trajectory("chosen", "Two"), trajectory("rejected", "Two")];
+    let error = plan(&req, &rows, 1).unwrap_err().to_string();
+    assert!(error.contains("are identical"), "{error}");
+
+    rows.push(json!({"prompt":"2+2?","chosen":"4","rejected":"3"}));
+    let mixed = plan(&req, &rows, 1).unwrap();
+    assert_eq!(mixed["usable_records"], 1);
+    assert!(mixed["warnings"].to_string().contains("2 of 3 records"));
+    let saved = grad_core::plan_with_rule(&req, &rows, 1, Some("auto@2")).unwrap();
+    assert_eq!(saved["usable_records"], 2);
+
+    rows.push(trajectory("rejected", "One"));
+    let partial = plan(&req, &rows, 1).unwrap();
+    assert_eq!(partial["usable_records"], 2);
+    assert!(partial["warnings"].to_string().contains("1 of 4 records"));
+    rows.remove(1);
+    let clean = plan(&req, &rows, 1).unwrap();
+    assert_eq!(partial["estimated_tokens"], clean["estimated_tokens"]);
+    assert_eq!(partial["estimated_steps"], clean["estimated_steps"]);
+
+    rows[2]["input"]["messages"][0]["content"] = json!("Another question");
+    let error = plan(&req, &rows, 1).unwrap_err().to_string();
+    assert!(error.contains("different prompts"), "{error}");
+}
+
+#[test]
 fn dpo_mixed_dataset_counts_only_valid_preference_pairs() {
     let mut req = request(json!({"kind":"dpo"}));
     req["split"] = json!({"eval_fraction":0});

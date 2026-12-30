@@ -689,26 +689,43 @@ pub(super) fn measure_rows(
             counts.usable += 1;
         }
     }
+    // A usable trajectory group counts once, but skip warnings count source rows.
+    let mut paired_rows = 0;
     for ((id, eval), group) in groups {
+        let mut reason = "trajectory group needs one chosen and at least one rejected side";
         if let [winner] = group.chosen.as_slice() {
-            if !group.rejected.is_empty() {
-                counts.usable += 1;
-                for loser in group.rejected {
-                    let _ = counts.preference(
-                        &render,
-                        array(&winner["input"]["messages"]),
-                        array(&winner["output"]["turns"]),
-                        array(&loser["output"]["turns"]),
-                        eval,
-                    )?;
+            let mut valid = 0;
+            for loser in &group.rejected {
+                if recipe.dpo_v5 && winner["input"]["messages"] != loser["input"]["messages"] {
+                    return Err(invalid(format!(
+                        "Preference group '{id}' has different prompts on each side."
+                    )));
                 }
-                continue;
+                match counts.preference(
+                    &render,
+                    array(&winner["input"]["messages"]),
+                    array(&winner["output"]["turns"]),
+                    array(&loser["output"]["turns"]),
+                    eval,
+                )? {
+                    Some(skipped) if recipe.dpo_v5 => reason = skipped,
+                    _ => valid += 1,
+                }
+            }
+            if valid > 0 {
+                counts.usable += 1;
+                paired_rows += valid;
+                if valid == group.rejected.len() {
+                    continue;
+                }
             }
         }
         if examples.len() < 3 {
             examples.push(format!("'{id}'"));
         }
-        reasons.push("trajectory group has only a chosen or only a rejected side");
+        if reasons.len() < 3 && !reasons.contains(&reason) {
+            reasons.push(reason);
+        }
     }
     if uncertain.usable > 0 {
         let longest = counts.longest.max(uncertain.longest);
@@ -764,7 +781,7 @@ pub(super) fn measure_rows(
     if !examples.is_empty() {
         warnings.push(format!(
             "{} of {} records cannot be used by '{}' and will be skipped ({}); for example {}.",
-            records.len() - counts.usable,
+            records.len() - counts.usable - paired_rows,
             records.len(),
             recipe.kind,
             reasons.join("; "),
