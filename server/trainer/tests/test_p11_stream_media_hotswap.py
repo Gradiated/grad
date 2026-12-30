@@ -166,8 +166,7 @@ class ContextAndVllmDefaultTests(unittest.TestCase):
         # 32 examples of 2048 tokens (65536 total) must pack into 4 micro-batches of <=16384, not one 65536-token row.
         datums = [Datum(tokens=np.ones(2048, dtype=np.int64)) for _ in range(32)]
         masks = [np.ones(2048, dtype=bool) for _ in range(32)]
-        _, has_media, groups = eng._plan_micro(datums, masks)
-        self.assertFalse(has_media)
+        _, groups = eng._plan_micro(datums, masks)
         self.assertEqual(len(groups), 4)
         for group in groups:
             total = sum(len(datums[i].tokens) for row in group for i in row)
@@ -176,9 +175,59 @@ class ContextAndVllmDefaultTests(unittest.TestCase):
         # A single 65536-token sequence exceeds micro_batch_tokens and lands alone while shorter examples stay packed to <=16384.
         mixed = [Datum(tokens=np.ones(65536, dtype=np.int64))] + [Datum(tokens=np.ones(2048, dtype=np.int64)) for _ in range(10)]
         mixed_masks = [np.ones(len(d.tokens), dtype=bool) for d in mixed]
-        _, _, mixed_groups = eng._plan_micro(mixed, mixed_masks)
+        _, mixed_groups = eng._plan_micro(mixed, mixed_masks)
         group_totals = sorted(sum(len(mixed[i].tokens) for row in g for i in row) for g in mixed_groups)
         self.assertEqual(group_totals, [4096, 16384, 65536])
+
+    def test_masked_media_keeps_text_packing(self) -> None:
+        import numpy as np
+
+        from grad_trainer.engine import Datum, LoraEngine
+        from grad_trainer.multimodal import MediaItem
+
+        eng = object.__new__(LoraEngine)
+        eng.max_len = eng.micro_batch_tokens = 128
+        eng.varlen = True
+        tokens = np.arange(16)
+        text = Datum(tokens=tokens)
+        image = Datum(tokens=tokens, media=(MediaItem("image", "image/png", b""),))
+        masks = [np.ones(16, bool)] * 4 + [np.zeros(16, bool)] * 2
+        for paired in (False, True):
+            examples, groups = eng._plan_micro([text] * 4 + [image, image], masks, paired=paired)
+            self.assertEqual(list(examples), [0, 1, 2, 3])
+            self.assertEqual(len(groups), 1)
+            self.assertEqual(sum(groups[0], []), [0, 1, 2, 3])
+
+        # Scoring still needs the image, but it must not change text packing.
+        batch = [text, image, text, text]
+        examples, scored = eng._plan_micro(batch, masks[:4])
+        _, trained = eng._plan_micro(batch, [masks[0], masks[-1], masks[0], masks[0]])
+        self.assertEqual(trained, [[[0, 2, 3]]])
+        self.assertEqual(scored, trained + [[[1]]])
+        # Exercise collation on CPU, stopping just before the attention kernels.
+        from grad_trainer.backends.runtime import AdapterPrecision
+
+        eng.device, eng.pad_id = torch.device("cpu"), 0
+        eng.precision = AdapterPrecision(eng.device)
+        eng.processor = eng.lm = None
+        with (
+            mock.patch("grad_trainer.engine.build_mm_inputs", return_value={}) as build_media,
+            mock.patch("grad_trainer.engine.tc.packed_token_logprobs", side_effect=lambda lm, b, *a, **kw: b),
+        ):
+            packed, padded = eng._run_groups(batch, examples, scored, {}, grad=False, abort=None)
+        self.assertEqual(packed.cu_seqlens.tolist(), [0, 16, 32, 48])
+        self.assertIsNone(padded.cu_seqlens)
+        build_media.assert_called_once()
+        self.assertEqual(build_media.call_args.args[3], [image.media])
+
+        _, paired_groups = eng._plan_micro(batch, masks[:4], paired=True)
+        self.assertEqual(paired_groups, [[[0], [1]], [[2, 3]]])
+        pairs = [text] * 4 + [image, text] + [text] * 4
+        _, paired_groups = eng._plan_micro(pairs, [masks[0]] * len(pairs), paired=True)
+        self.assertEqual(paired_groups, [[[0, 1], [2, 3]], [[4], [5]], [[6, 7], [8, 9]]])
+        eng.varlen = False
+        _, padded_groups = eng._plan_micro(batch, masks[:4])
+        self.assertEqual(padded_groups, [[[0], [1], [2], [3]]])
 
     def test_vllm_kv_capacity_retry_helper_and_effective_sample_limit(self) -> None:
         from grad_trainer._vllm_worker import _is_kv_capacity_error, _next_retry_max_model_len

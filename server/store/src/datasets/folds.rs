@@ -359,12 +359,27 @@ pub(super) async fn supersede_covered(tx: &Transaction<'_>, dataset: &str) -> Re
              ready_at=CASE WHEN v.version=d.ready_version THEN coalesce(v.ready_at,now()) ELSE v.ready_at END
            FROM grad_datasets d WHERE d.id=$1 AND v.dataset_id=$1 AND v.state='pending'
              AND v.version<=greatest(d.ready_version,(SELECT coalesce(max(version),0) FROM grad_dataset_versions
-               WHERE dataset_id=$1 AND state='ready')) RETURNING v.version,v.state)
+               WHERE dataset_id=$1 AND state='ready')) RETURNING v.version,v.state,d.ready_version),
+         released AS (
+           -- A reset dropped these rows. Allow a fresh import, preserving
+           -- older keyed pushes whose only retry evidence is the digest.
+           UPDATE grad_dataset_parts p SET push_sha256=NULL FROM changed c
+           WHERE c.state='superseded' AND p.dataset_id=$1 AND p.version=c.version
+             AND p.push_sha256 IS NOT NULL
+             -- Older inline imports used the owning job ID as the append key.
+             AND (p.idempotency_key IS NULL OR p.request_hash IS NOT NULL OR EXISTS (
+                 SELECT FROM grad_jobs i WHERE i.id=p.idempotency_key AND i.kind='import'
+                   AND i.payload->'source'->>'kind'='upload' AND i.payload->>'dataset_id'=p.dataset_id
+                   AND i.payload->>'dataset_version'=p.version::text))
+             AND EXISTS (SELECT FROM grad_dataset_parts r WHERE r.dataset_id=$1 AND r.resets
+                         AND r.version>p.version AND r.version<=c.ready_version))
          UPDATE grad_jobs j SET status='failed',updated_at=now(),
             last_error='Import version superseded before publication. Check the latest dataset version.'
-         FROM changed c JOIN grad_dataset_parts p ON p.dataset_id=$1 AND p.version=c.version
-         WHERE c.state='superseded' AND j.id=p.job_id AND j.kind='import' AND j.status='completed'
-           AND j.payload->>'dataset_id'=$1 AND j.payload->>'dataset_version'=c.version::text",
+         -- Inline imports may share a push's version without owning a part.
+         WHERE EXISTS (SELECT FROM changed WHERE state='superseded')
+           AND j.workspace_id=(SELECT workspace_id FROM grad_datasets WHERE id=$1)
+           AND j.kind='import' AND j.status='completed' AND j.payload->>'dataset_id'=$1
+           AND j.payload->>'dataset_version' IN (SELECT version::text FROM changed WHERE state='superseded')",
         &[&dataset],
     ).await?;
     Ok(())
@@ -993,7 +1008,16 @@ impl Store {
                 "failed"
             }
             ("abandoned", ..) => {
-                let next = if attempt < job.try_get::<_, i32>(1)? {
+                let untouched = req["reason"] == "compute_reclaimed" && req["unstarted"] == true;
+                if untouched {
+                    // Preserve the retry budget without reusing the lease's attempt number.
+                    tx.execute(
+                        "UPDATE grad_jobs SET max_attempts=max_attempts+1 WHERE id=$1",
+                        &[&id],
+                    )
+                    .await?;
+                }
+                let next = if untouched || attempt < job.try_get::<_, i32>(1)? {
                     "queued"
                 } else {
                     "failed"
@@ -1324,8 +1348,9 @@ async fn commit_fold(
     .await?;
     crate::imports::publish_benchmark(tx, &input.dataset_id, published, input.version).await?;
     tx.execute(
-        "UPDATE grad_datasets SET ready_version=greatest(ready_version,$2),
-           record_count=$3 WHERE id=$1",
+        "UPDATE grad_datasets d SET ready_version=greatest(d.ready_version,$2),
+           record_count=$3, updated_at=now(), metadata=d.metadata || coalesce(v.import_metadata,'{}')
+         FROM grad_dataset_versions v WHERE d.id=$1 AND v.dataset_id=d.id AND v.version=$2",
         &[&input.dataset_id, &input.version, &records],
     )
     .await?;

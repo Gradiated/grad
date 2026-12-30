@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Gradiated Training & Serving API
-  version: 0.10.0
+  version: 0.13.0
   description: |
     On Gradiated Cloud, authenticate user requests to /v1 with an Authorization
     bearer header containing a grad_ API key or a grada_ OAuth access token for
@@ -15,6 +15,11 @@ info:
     receive HTTP 401. Run grad login again to replace an old user session.
     Self-hosted API keys and internal service authentication are unchanged.
 components:
+  securitySchemes:
+    RegisteredWorker:
+      type: http
+      scheme: bearer
+      description: A revocable gradwr_ credential scoped to one registered training machine.
   schemas:
     IdempotencyKey:
       type: string
@@ -225,6 +230,15 @@ components:
     WhoamiResponse:
       type: object
       properties:
+        device_checkpoint_upload:
+          type: boolean
+          description: This identity can save recovery checkpoints through the device run API.
+        device_model_upload:
+          type: boolean
+          description: This identity can save trained LoRA bundles through the device run API.
+        execution_identity:
+          type: string
+          description: Opaque binding of the authenticated principal and workspace for reporting device runs. Never a credential.
         workspace_id:
           type: string
           minLength: 1
@@ -315,7 +329,12 @@ components:
         - id
         - name
       additionalProperties: {}
-      description: "A version of a served model (the Cloud API's version record: status, adapter, qualification, contract)."
+      description: >-
+        A version of a served model. For artifact-backed LoRA publication,
+        adapter.source.artifact_id is the immutable NAME@VERSION and
+        adapter.source.sha256 is the lowercase hexadecimal SHA-256 of that
+        Grad bundle. Clients must verify both before sending inference input.
+        Older servers without these fields cannot be used for automatic chat.
     PublishModelVersion:
       type: object
       properties:
@@ -560,7 +579,7 @@ components:
         metadata:
           type: object
           additionalProperties: {}
-          description: Keys merged into the dataset's metadata.
+          description: Keys merged into the dataset's metadata. A custom rubric must be a nonempty list of valid evaluation rubric items.
       additionalProperties: false
     DatasetRecord:
       type: object
@@ -1189,6 +1208,7 @@ components:
           type: string
           enum:
             - json
+            - json_fenced
             - non_empty
             - exact_match
             - final_number
@@ -1617,6 +1637,9 @@ components:
     CreateUploadRequest:
       type: object
       properties:
+        execution_identity:
+          type: string
+          description: Reject a device upload before issuing a ticket if the active account or workspace changed.
         purpose:
           type: string
           enum:
@@ -1824,6 +1847,10 @@ components:
     CreateImportRequest:
       type: object
       properties:
+        metadata:
+          type: object
+          additionalProperties: {}
+          description: Fields merged on success. A new key can update metadata on a completed upload without adding rows. Replaying the same key leaves metadata unchanged. Grad reserves view and benchmark. Custom rubrics must be valid evaluation rubrics.
         source:
           $ref: "#/components/schemas/ImportSource"
         connector:
@@ -2324,7 +2351,7 @@ components:
       properties:
         rule_version:
           type: string
-          description: Version of the automatic defaults. New plans with image records use `auto@4` for dimension-aware image estimates. Without images, SFT uses `auto@3` and other recipes use `auto@2`. Resumed runs keep their original rule.
+          description: Version of the automatic defaults. New DPO plans use `auto@5` to exclude blank preference responses and use dimension-aware image estimates. Other new image plans use `auto@4`. Without images, SFT uses `auto@3` and other recipes use `auto@2`. Resumed runs keep their original rule.
         dataset:
           type: string
           minLength: 1
@@ -3199,6 +3226,7 @@ components:
             - choice
             - json
             - json_valid
+            - json_fenced
             - non_empty
             - regex
           description: "GRPORecipe: built-in deterministic reward validator (default 'exact_match'; 'math' aliases
@@ -3502,9 +3530,164 @@ components:
           type: integer
           default: 42
       additionalProperties: false
+    DeviceCheckpointRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        execution_identity:
+          type: string
+        step:
+          type: integer
+          minimum: 1
+        run_id:
+          type: string
+          pattern: ^run_[0-9a-f]{24}$
+        upload_id:
+          type: string
+          pattern: ^[0-9a-f]{64}$
+      required: [execution_identity, run_id, upload_id, step]
+    DeviceModelRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        execution_identity:
+          type: string
+        run_id:
+          type: string
+          pattern: ^run_[0-9a-f]{24}$
+        upload_id:
+          type: string
+          pattern: ^[0-9a-f]{64}$
+      required: [execution_identity, run_id, upload_id]
+    DeviceMetric:
+      type: object
+      additionalProperties: false
+      properties:
+        step:
+          type: integer
+          minimum: 0
+        tokens:
+          type: integer
+          minimum: 0
+        loss:
+          type: number
+        lr:
+          type: number
+        eval_loss:
+          type: number
+        tokens_per_sec:
+          type: number
+      required: [step, tokens, loss]
+    TrainingInputRequest:
+      type: object
+      additionalProperties: false
+      required: [sha256, commit]
+      properties:
+        sha256:
+          type: string
+          pattern: ^[0-9a-f]{64}$
+          description: Digest of the validated UTF-8 JSONL snapshot.
+        commit:
+          type: boolean
+          description: If absent in this workspace, consume the existing staged upload with this digest.
+    TrainingInputResult:
+      type: object
+      required: [upload_required]
+      properties:
+        upload_required:
+          type: boolean
+        dataset:
+          $ref: "#/components/schemas/Dataset"
+    WorkerRegistration:
+      type: object
+      additionalProperties: false
+      required: [name, token_sha256]
+      properties:
+        name:
+          type: string
+        token_sha256:
+          type: string
+          pattern: ^[0-9a-f]{64}$
+    RegisteredWorker:
+      type: object
+      required: [id, name, workspace_id, created_at]
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        workspace_id:
+          type: string
+        created_at:
+          type: string
+        last_seen_at:
+          type: [string, "null"]
+        active_run_id:
+          type: [string, "null"]
+          description: The training run with an unexpired lease on this registration, when listed.
+    WorkerList:
+      type: object
+      required: [data]
+      properties:
+        data:
+          type: array
+          items:
+            $ref: "#/components/schemas/RegisteredWorker"
+    DeviceRunReport:
+      type: object
+      additionalProperties: false
+      properties:
+        run_id:
+          type: string
+          pattern: ^run_[0-9a-f]{24}$
+        execution_identity:
+          type: string
+        project:
+          type: string
+        dataset_sha256:
+          type: string
+          pattern: ^[0-9a-f]{64}$
+        config:
+          $ref: "#/components/schemas/ResolvedRunConfig"
+        total_steps:
+          type: integer
+          minimum: 1
+        status:
+          type: string
+          enum: [running, completed, failed, cancelled]
+        offset:
+          type: integer
+          minimum: 0
+          description: Number of metrics already acknowledged for this execution.
+        metrics:
+          type: array
+          maxItems: 128
+          items:
+            $ref: "#/components/schemas/DeviceMetric"
+      required: [run_id, execution_identity, dataset_sha256, config, total_steps, status, offset, metrics]
+    DeviceRunAck:
+      type: object
+      properties:
+        offset:
+          type: integer
+          minimum: 0
+        cancel_requested:
+          type: boolean
+        project_id:
+          type: string
+      required: [offset, cancel_requested, project_id]
     Run:
       type: object
       properties:
+        compute:
+          type: string
+          description: Execution origin. Local for a device reporting progress.
+        cancel_requested:
+          type: boolean
+          description: The device has been asked to cancel and has not confirmed yet.
+        dataset_sha256:
+          type: string
+          description: Digest of the local input snapshot, when reported.
         project_id:
           type: string
           minLength: 1
@@ -6781,6 +6964,10 @@ components:
         attempt:
           type: integer
           minimum: 1
+        tokens_processed:
+          type: integer
+          minimum: 0
+          description: Cumulative tokens for this attempt when replaying an earlier metric. The metric retains its original token count.
         metric:
           $ref: "#/components/schemas/MetricPointInput"
       required:
@@ -6880,6 +7067,10 @@ components:
         attempt:
           type: integer
           minimum: 1
+        tokens_processed:
+          type: integer
+          minimum: 0
+          description: Cumulative processed tokens for this attempt at registration, excluding work restored from an earlier attempt.
         step:
           type: integer
           minimum: 0
@@ -7793,6 +7984,9 @@ components:
             - oom
           description: "Abandoned attempts: compute_reclaimed (SIGTERM or a cloud termination notice; counts toward the server's
             separate MAX_PREEMPTIONS cap), worker_error (default) or oom (both count toward max_attempts)."
+        unstarted:
+          type: boolean
+          description: A training, import or dataset fold claim returned with compute_reclaimed before setup began. No retry or preemption is charged.
         upload_id:
           type: string
           minLength: 1
@@ -13175,7 +13369,7 @@ paths:
                 $ref: "#/components/schemas/Problem"
     delete:
       operationId: deleteDataset
-      summary: Delete a dataset and its versions (409 while referenced by runs, evals, sources, or active imports)
+      summary: Delete a dataset and its versions, preserving finished run and evaluation history (409 while in use)
       tags: *a1
       parameters:
         - schema:
@@ -14071,7 +14265,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/Problem"
         "410":
-          description: Local workspace returns dataset_deleted when the original dataset was deleted. Use a new key for a new write.
+          description: Replaying a dataset import after deleting its dataset returns dataset_deleted. Use a new key for a new write.
           content:
             application/problem+json:
               schema:
@@ -14815,6 +15009,536 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/RunProject"
+        "400":
+          description: Malformed request.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "401":
+          description: Authentication required.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "403":
+          description: Insufficient scope.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "404":
+          description: Resource not found.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "409":
+          description: Conflict.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          description: Validation failed.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "500":
+          description: Internal error.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "503":
+          description: Dependency unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+  /v1/training-inputs:
+    post:
+      operationId: stageTrainingInput
+      summary: Resolve a file-backed training input in the active workspace. Always train on version 1. Requires datasets:write.
+      tags: *a3
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TrainingInputRequest"
+      responses:
+        "200":
+          description: Existing or newly created dataset, or an instruction to stage the JSONL file.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TrainingInputResult"
+        "400":
+          description: Malformed request.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "401":
+          description: Authentication required.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "403":
+          description: Insufficient scope.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "404":
+          description: Resource not found.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "409":
+          description: Conflict.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          description: Validation failed.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "500":
+          description: Internal error.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "503":
+          description: Dependency unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+  /v1/workers:
+    post:
+      operationId: registerWorker
+      summary: Register a private training machine for this account and workspace. Requires runs:write.
+      tags: *a3
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/WorkerRegistration"
+      responses:
+        "200":
+          description: Training worker registered.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RegisteredWorker"
+        "400":
+          description: Malformed request.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "401":
+          description: Authentication required.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "403":
+          description: Insufficient scope.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "404":
+          description: Resource not found.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "409":
+          description: Conflict.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          description: Validation failed.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "500":
+          description: Internal error.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "503":
+          description: Dependency unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+    get:
+      operationId: listWorkers
+      summary: List your active registrations. Requires runs:read.
+      tags: *a3
+      responses:
+        "200":
+          description: Your private training machines.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WorkerList"
+        "400":
+          description: Malformed request.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "401":
+          description: Authentication required.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "403":
+          description: Insufficient scope.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "404":
+          description: Resource not found.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "409":
+          description: Conflict.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          description: Validation failed.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "500":
+          description: Internal error.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "503":
+          description: Dependency unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+  /v1/workers/{id}:
+    delete:
+      operationId: revokeWorker
+      summary: Revoke a registration and cancel its unfinished runs. Requires runs:write.
+      tags: *a3
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "204":
+          description: Registration revoked.
+        "400":
+          description: Malformed request.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "401":
+          description: Authentication required.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "403":
+          description: Insufficient scope.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "404":
+          description: Resource not found.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "409":
+          description: Conflict.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          description: Validation failed.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "500":
+          description: Internal error.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "503":
+          description: Dependency unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+  /v1/workers/{id}/runs:
+    post:
+      operationId: createWorkerRun
+      summary: Enqueue a catalog SFT run on your registered machine. No managed training charges or automatic fallback.
+      tags: *a3
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PlanRunRequest"
+      responses:
+        "202":
+          description: Enqueued training run.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Run"
+        "400":
+          description: Malformed request.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "401":
+          description: Authentication required.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "403":
+          description: Insufficient scope.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "404":
+          description: Resource not found.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "409":
+          description: Conflict.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          description: Validation failed.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "500":
+          description: Internal error.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "503":
+          description: Dependency unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+  /v1/device-runs:
+    post:
+      operationId: reportDeviceRun
+      summary: Report a local SFT execution. Never enqueues or bills training. Requires runs:write.
+      tags: *a3
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DeviceRunReport"
+      responses:
+        "200":
+          description: Durable acknowledgement and desired cancellation state for this attempt.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeviceRunAck"
+        "400":
+          description: Malformed request.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "401":
+          description: Authentication required.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "403":
+          description: Insufficient scope.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "404":
+          description: Resource not found.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "409":
+          description: Conflict.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          description: Validation failed.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "500":
+          description: Internal error.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "503":
+          description: Dependency unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+  /v1/device-runs/checkpoint:
+    post:
+      operationId: saveDeviceCheckpoint
+      summary: Back up a complete recovery snapshot from a local run. Requires runs:write and artifacts:write.
+      tags: *a3
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DeviceCheckpointRequest"
+      responses:
+        "200":
+          description: Verified recovery checkpoint.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Checkpoint"
+        "400":
+          description: Malformed request.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "401":
+          description: Authentication required.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "403":
+          description: Insufficient scope.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "404":
+          description: Resource not found.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "409":
+          description: Conflict.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "410":
+          description: The checkpoint for this step expired. Keep the local copy and stop retrying this step.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          description: Validation failed.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "500":
+          description: Internal error.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "503":
+          description: Dependency unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+  /v1/device-runs/model:
+    post:
+      operationId: saveDeviceModel
+      summary: Validate and save the completed local LoRA through the workspace artifact importer. Requires runs:write and artifacts:write.
+      tags: *a3
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DeviceModelRequest"
+      responses:
+        "202":
+          description: Existing or new validation job for this run.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ArtifactImport"
         "400":
           description: Malformed request.
           content:
@@ -16022,13 +16746,13 @@ paths:
       tags: &a5
         - TrainerJobs
       x-internal: true
-      requestBody:
+      requestBody: &workerClaimRequestbody
         required: true
         content:
           application/json:
             schema:
               $ref: "#/components/schemas/ClaimJobRequest"
-      responses:
+      responses: &workerClaimResponses
         "200":
           description: Claimed job, or null when idle.
           content:
@@ -16089,7 +16813,7 @@ paths:
       summary: Renew the job lease; reports whether the worker should stop
       tags: *a5
       x-internal: true
-      parameters:
+      parameters: &workerHeartbeatParameters
         - schema:
             type: string
             minLength: 1
@@ -16097,13 +16821,13 @@ paths:
           required: true
           name: id
           in: path
-      requestBody:
+      requestBody: &workerHeartbeatRequestbody
         required: true
         content:
           application/json:
             schema:
               $ref: "#/components/schemas/TrainerHeartbeatRequest"
-      responses:
+      responses: &workerHeartbeatResponses
         "200":
           description: Lease renewed.
           content:
@@ -16164,7 +16888,7 @@ paths:
       summary: Report a train job's phase, or a log or warning line
       tags: *a5
       x-internal: true
-      parameters:
+      parameters: &workerEventsParameters
         - schema:
             type: string
             minLength: 1
@@ -16172,13 +16896,13 @@ paths:
           required: true
           name: id
           in: path
-      requestBody:
+      requestBody: &workerEventsRequestbody
         required: true
         content:
           application/json:
             schema:
               $ref: "#/components/schemas/ReportTrainerEventRequest"
-      responses:
+      responses: &workerEventsResponses
         "204":
           description: Stored (a replay is stored once).
         "400":
@@ -16235,7 +16959,7 @@ paths:
       summary: Report one training step's metrics
       tags: *a5
       x-internal: true
-      parameters:
+      parameters: &workerProgressParameters
         - schema:
             type: string
             minLength: 1
@@ -16243,13 +16967,13 @@ paths:
           required: true
           name: id
           in: path
-      requestBody:
+      requestBody: &workerProgressRequestbody
         required: true
         content:
           application/json:
             schema:
               $ref: "#/components/schemas/ReportTrainerProgressRequest"
-      responses:
+      responses: &workerProgressResponses
         "200":
           description: Stop flag and server-side cost.
           content:
@@ -16310,7 +17034,7 @@ paths:
       summary: Get an upload URL for a checkpoint or artifact bundle, or an import's dataset part
       tags: *a5
       x-internal: true
-      parameters:
+      parameters: &workerUploadsParameters
         - schema:
             type: string
             minLength: 1
@@ -16318,13 +17042,13 @@ paths:
           required: true
           name: id
           in: path
-      requestBody:
+      requestBody: &workerUploadsRequestbody
         required: true
         content:
           application/json:
             schema:
               $ref: "#/components/schemas/TrainerUploadRequest"
-      responses:
+      responses: &workerUploadsResponses
         "201":
           description: Upload ticket.
           content:
@@ -16385,7 +17109,7 @@ paths:
       summary: Register an uploaded checkpoint bundle
       tags: *a5
       x-internal: true
-      parameters:
+      parameters: &workerCheckpointsParameters
         - schema:
             type: string
             minLength: 1
@@ -16393,13 +17117,13 @@ paths:
           required: true
           name: id
           in: path
-      requestBody:
+      requestBody: &workerCheckpointsRequestbody
         required: true
         content:
           application/json:
             schema:
               $ref: "#/components/schemas/RegisterTrainerCheckpointRequest"
-      responses:
+      responses: &workerCheckpointsResponses
         "200":
           description: Existing identical checkpoint.
           content:
@@ -16766,7 +17490,7 @@ paths:
       summary: "Finish a job attempt: publish its artifact, bill it, release the lease"
       tags: *a5
       x-internal: true
-      parameters:
+      parameters: &workerCompleteParameters
         - schema:
             type: string
             minLength: 1
@@ -16774,13 +17498,13 @@ paths:
           required: true
           name: id
           in: path
-      requestBody:
+      requestBody: &workerCompleteRequestbody
         required: true
         content:
           application/json:
             schema:
               $ref: "#/components/schemas/CompleteTrainerJobRequest"
-      responses:
+      responses: &workerCompleteResponses
         "200":
           description: Final job state.
           content:
@@ -16842,7 +17566,7 @@ paths:
         its input base and delta, signed again
       tags: *a5
       x-internal: true
-      parameters:
+      parameters: &workerDatasetParameters
         - schema:
             type: string
             minLength: 1
@@ -16856,7 +17580,7 @@ paths:
           required: true
           name: attempt
           in: query
-      responses:
+      responses: &workerDatasetResponses
         "200":
           description: Presigned URLs of the version's segments; the worker merges them by id (docs/DATASET_STORAGE.md).
           content:
@@ -16911,6 +17635,96 @@ paths:
             application/problem+json:
               schema:
                 $ref: "#/components/schemas/Problem"
+  /v1/workers/trainer-jobs/claim:
+    post:
+      operationId: registeredWorkerClaim
+      summary: Claim training assigned to the registered machine or withdraw availability
+      description: >-
+        Set worker_id to the id returned by registration, optionally followed by a hyphen
+        and 1–32 ASCII alphanumeric characters to identify a worker process.
+        Other IDs receive 403 worker_host_mismatch.
+      tags: *a5
+      x-internal: true
+      security:
+        - RegisteredWorker: []
+      requestBody: *workerClaimRequestbody
+      responses: *workerClaimResponses
+  /v1/workers/trainer-jobs/{id}/heartbeat:
+    post:
+      operationId: registeredWorkerHeartbeat
+      summary: Renew the assigned training lease and check for cancellation
+      tags: *a5
+      x-internal: true
+      security:
+        - RegisteredWorker: []
+      parameters: *workerHeartbeatParameters
+      requestBody: *workerHeartbeatRequestbody
+      responses: *workerHeartbeatResponses
+  /v1/workers/trainer-jobs/{id}/events:
+    post:
+      operationId: registeredWorkerEvents
+      summary: Report an assigned training event
+      tags: *a5
+      x-internal: true
+      security:
+        - RegisteredWorker: []
+      parameters: *workerEventsParameters
+      requestBody: *workerEventsRequestbody
+      responses: *workerEventsResponses
+  /v1/workers/trainer-jobs/{id}/progress:
+    post:
+      operationId: registeredWorkerProgress
+      summary: Report metrics for the assigned run
+      tags: *a5
+      x-internal: true
+      security:
+        - RegisteredWorker: []
+      parameters: *workerProgressParameters
+      requestBody: *workerProgressRequestbody
+      responses: *workerProgressResponses
+  /v1/workers/trainer-jobs/{id}/uploads:
+    post:
+      operationId: registeredWorkerUploads
+      summary: Get a signed upload URL for a checkpoint or trained model
+      tags: *a5
+      x-internal: true
+      security:
+        - RegisteredWorker: []
+      parameters: *workerUploadsParameters
+      requestBody: *workerUploadsRequestbody
+      responses: *workerUploadsResponses
+  /v1/workers/trainer-jobs/{id}/checkpoints:
+    post:
+      operationId: registeredWorkerCheckpoints
+      summary: Register an uploaded training checkpoint
+      tags: *a5
+      x-internal: true
+      security:
+        - RegisteredWorker: []
+      parameters: *workerCheckpointsParameters
+      requestBody: *workerCheckpointsRequestbody
+      responses: *workerCheckpointsResponses
+  /v1/workers/trainer-jobs/{id}/complete:
+    post:
+      operationId: registeredWorkerComplete
+      summary: Finish the assigned training attempt
+      tags: *a5
+      x-internal: true
+      security:
+        - RegisteredWorker: []
+      parameters: *workerCompleteParameters
+      requestBody: *workerCompleteRequestbody
+      responses: *workerCompleteResponses
+  /v1/workers/trainer-jobs/{id}/dataset:
+    get:
+      operationId: registeredWorkerDataset
+      summary: Fetch the pinned input read plan for the assigned attempt
+      tags: *a5
+      x-internal: true
+      security:
+        - RegisteredWorker: []
+      parameters: *workerDatasetParameters
+      responses: *workerDatasetResponses
   /v1/artifacts:
     get:
       operationId: listArtifacts
@@ -17108,6 +17922,75 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ArtifactDownloadUrl"
+        "400":
+          description: Malformed request.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "401":
+          description: Authentication required.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "403":
+          description: Insufficient scope.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "404":
+          description: Resource not found.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "409":
+          description: Conflict.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          description: Validation failed.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "500":
+          description: Internal error.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "503":
+          description: Dependency unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+  /v1/device-checkpoints/{id}/download:
+    get:
+      operationId: downloadDeviceCheckpoint
+      summary: Download your own local recovery state. Verify X-Artifact-Sha256.
+      tags: *a6
+      parameters:
+        - schema:
+            type: string
+            minLength: 1
+            maxLength: 200
+          required: true
+          name: id
+          in: path
+      responses:
+        "200":
+          description: Recovery bundle for a local training run.
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
         "400":
           description: Malformed request.
           content:

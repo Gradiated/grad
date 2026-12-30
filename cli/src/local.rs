@@ -45,6 +45,40 @@ fn root() -> CliResult<PathBuf> {
     Ok(data_dir()?.join("workspace"))
 }
 
+/// Read just the schema of a stopped workspace. Never initialize or migrate it.
+pub(crate) fn check_database() -> CliResult {
+    let path = root()?.join("workspace.sqlite3");
+    if !path.try_exists()? {
+        return Ok(());
+    }
+    if !path.is_file() {
+        return Err(CliError::usage(format!(
+            "Expected a SQLite file at {}.",
+            path.display()
+        )));
+    }
+    let check = || -> rusqlite::Result<()> {
+        let db = rusqlite::Connection::open_with_flags(
+            &path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        db.busy_timeout(std::time::Duration::from_millis(250))?;
+        db.query_row("SELECT count(*) FROM sqlite_schema", [], |_| Ok(()))
+    };
+    check().map_err(|e| match e.sqlite_error_code() {
+        Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked) => {
+            CliError::general(
+                "workspace_busy",
+                format!(
+                    "The local database at {} is busy. Retry shortly.",
+                    path.display()
+                ),
+            )
+        }
+        _ => CliError::usage(format!("Cannot read {} ({e}).", path.display())),
+    })
+}
+
 fn available_port(previous: Option<&Profile>) -> CliResult<u16> {
     let pinned = std::env::var("GRAD_PORT")
         .ok()
@@ -101,7 +135,7 @@ fn server_binary() -> CliResult<PathBuf> {
 /// Actual startup is lazy, when the command asks for an SDK client.
 pub(crate) fn uses_workspace(cmd: &Command) -> bool {
     if let Some(args) = cmd.training_submission() {
-        return !args.cloud && !args.direct;
+        return args.compute().is_none();
     }
     matches!(
         cmd,
@@ -300,6 +334,27 @@ pub(crate) async fn stop(ctx: &Ctx, force: bool) -> CliResult {
     ctx.out.done(&json!({"running":false}))
 }
 
+pub(crate) fn private_dir(dir: &std::path::Path) -> CliResult {
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.recursive(true).create(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = dir.symlink_metadata()?;
+        if !meta.is_dir() || meta.permissions().mode() & 0o077 != 0 {
+            return Err(CliError::usage(
+                "Grad credentials require a private directory (0700)",
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::uses_workspace;
@@ -330,8 +385,24 @@ mod tests {
             let implicit = Cli::try_parse_from(args).unwrap();
             assert!(uses_workspace(&implicit.command));
             let cloud = Cli::try_parse_from(args.iter().copied().chain(["--cloud"])).unwrap();
-            assert!(cloud.command.training_submission().unwrap().cloud);
+            assert_eq!(
+                cloud.command.training_submission().unwrap().compute(),
+                Some(crate::cli::TrainingCompute::Cloud)
+            );
             assert!(!uses_workspace(&cloud.command));
+            let machine =
+                Cli::try_parse_from(args.iter().copied().chain(["--compute", "lab"])).unwrap();
+            assert!(!uses_workspace(&machine.command));
+            assert_eq!(
+                machine.command.training_submission().unwrap().compute(),
+                Some(crate::cli::TrainingCompute::Worker("lab"))
+            );
+            assert!(Cli::try_parse_from(args.iter().copied().chain([
+                "--compute",
+                "lab",
+                "--local"
+            ]))
+            .is_err());
         }
     }
 }

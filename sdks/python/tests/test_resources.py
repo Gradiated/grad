@@ -201,7 +201,13 @@ class DatasetTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "train.jsonl"
             path.write_text('{"messages":[{"role":"user","content":"q"},{"role":"assistant","content":"a"}]}\n')
-            ds = client.datasets.push("from-file", str(path))
+            for _ in range(2):
+                ds = client.datasets.push("from-file", str(path), metadata={"source_name": "demo"}, idempotency_key="retry-42")
+        imports = [r for r in sender.sent if r.path.endswith("/imports")]
+        self.assertEqual([r.header("Idempotency-Key") for r in imports], ["retry-42", "retry-42"])
+        for request in imports:
+            self.assertEqual(request.json["metadata"], {"source_name": "demo"})
+        self.assertNotEqual(sender.sent[0].header("Idempotency-Key"), "retry-42")
         self.assertEqual(ds.record_count, 1)
         upload = sender.sent[0].json
         self.assertEqual(upload["purpose"], "dataset_import")
@@ -232,6 +238,8 @@ class DatasetTests(unittest.TestCase):
             imp = grad.Dataset.from_api({**DATASET, "name": "d"}, client).import_file(path, connector="langfuse")
             self.assertEqual(sender.sent[2].json["source"]["format"], "parquet")
             self.assertEqual(sender.sent[2].json["connector"], "langfuse")
+            self.assertTrue(sender.sent[2].header("Idempotency-Key"))
+            self.assertNotIn("metadata", sender.sent[2].json)
             with self.assertRaises(grad.ImportFailedError) as ctx:
                 imp.wait()
             self.assertIn("offline mode", str(ctx.exception))
@@ -962,6 +970,18 @@ class EvalTests(unittest.TestCase):
         with self.assertRaises(TypeError):
             client.evals.plan(models=["m"], dataset="d", max_cost_usd=1)  # type: ignore[call-arg]
 
+    def test_local_scorer_sample_uses_eval_dataset_version(self) -> None:
+        for version in (2, None):
+            with self.subTest(version=version):
+                client, sender, _ = make_client({
+                    "GET /v1/datasets/support/records": json_reply(fixture("python-dataset-records-page.json")),
+                    "POST /v1/evals": json_reply(fixture("python-eval-queued.json"), 202),
+                })
+                client.evals.create(models=["m"], dataset="support", dataset_version=version, rubric=self.rubric())
+                sample, create = sender.sent
+                self.assertEqual(sample.query.get("version"), ["2"] if version else None)
+                self.assertEqual(create.json.get("dataset_version"), version)
+
     def test_create_dry_runs_local_scorers_first(self) -> None:
         def broken(traj: grad.Trajectory) -> float:
             return traj.metadata["missing"]  # type: ignore[no-any-return]
@@ -1057,7 +1077,17 @@ class EvalTests(unittest.TestCase):
             client.evals.wait(eid)
         self.assertIn("503", str(ctx.exception))
         self.assertEqual(ctx.exception.eval.status, "failed")
+        self.assertEqual(ctx.exception.code, "eval_failed")
         self.assertEqual(client.evals.wait(eid, raise_on_failure=False).status, "failed")
+        cancelled = {**completed, "status": "cancelled"}
+        client, _, _ = make_client({f"GET /v1/evals/{eid}": json_reply(cancelled)})
+        ev = grad.Eval.from_api({**completed, "status": "running"}, client)
+        with self.assertRaises(grad.EvalFailedError) as ctx:
+            ev.wait()
+        self.assertIn("ended cancelled", str(ctx.exception))
+        self.assertEqual(ctx.exception.code, "eval_cancelled")
+        self.assertEqual(ev.status, "cancelled")
+        self.assertEqual(client.evals.wait(eid, raise_on_failure=False).status, "cancelled")
         queued = fixture("python-eval-queued.json")
         client, _, _ = make_client(
             {

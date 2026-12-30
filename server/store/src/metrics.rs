@@ -21,9 +21,8 @@ pub const JOB_ERROR_CODES: [&str; 5] = [
 ];
 
 /// (kind, terminal statuses, error codes) for every series a kind can reach,
-/// exported at 0 before its first job finishes. Only train and eval jobs are
-/// cancelled or preempted, only artifact imports carry an artifact's code,
-/// and trainers never count failed attempts.
+/// exported at 0 before its first job finishes. Only train and eval jobs can
+/// be cancelled. Imports and syncs also have a preemption budget.
 pub const REACHABLE_OUTCOMES: [(&str, &[&str], &[&str]); 6] = [
     (
         "train",
@@ -46,6 +45,7 @@ pub const REACHABLE_OUTCOMES: [(&str, &[&str], &[&str]); 6] = [
         &["completed", "failed"],
         &[
             "attempts_exhausted",
+            "preemptions_exhausted",
             "invalid_artifact",
             "source_unavailable",
             "job_error",
@@ -54,7 +54,7 @@ pub const REACHABLE_OUTCOMES: [(&str, &[&str], &[&str]); 6] = [
     (
         "sync",
         &["completed", "failed"],
-        &["attempts_exhausted", "job_error"],
+        &["attempts_exhausted", "preemptions_exhausted", "job_error"],
     ),
     (
         "dataset",
@@ -521,6 +521,8 @@ impl Store {
                 SELECT e.payload->>'phase' AS phase FROM grad_job_events e WHERE e.job_id=j.id AND e.type='phase' ORDER BY e.seq DESC LIMIT 1
             ) p ON j.status='queued'
             WHERE (j.status IN ('queued','running','awaiting_outputs','awaiting_scores') OR j.worker_id IS NOT NULL)
+              -- The autoscaler must never provision compute for another machine.
+              AND coalesce(j.payload->>'executor','local') NOT IN ('registered','device')
               -- Match remote lease recovery before counting queued jobs or sizing GPUs.
               -- Local claims can fail an expired run sooner based on its attempt number.
               AND NOT (j.status='running' AND j.lease_expires_at IS NOT NULL AND j.lease_expires_at<=now()
@@ -556,7 +558,8 @@ impl Store {
         SELECT kind,'worker',NULL,count(DISTINCT worker_id),0,
             (max(EXTRACT(epoch FROM now()-coalesce(billed_at,updated_at))) FILTER (WHERE status='running'))::float8,
             array_agg(id || ':' || attempt),NULL::float8
-            FROM grad_jobs WHERE worker_id IS NOT NULL AND lease_expires_at>now() GROUP BY kind",
+            FROM grad_jobs WHERE worker_id IS NOT NULL AND lease_expires_at>now()
+            AND coalesce(payload->>'executor','local') NOT IN ('registered','device') GROUP BY kind",
             &[(&self.limits.running(),Type::JSONB),(&by_workspace,Type::BOOL),(&self.policy.max_preemptions,Type::INT4)])).await?;
         let mut leased = BTreeMap::new();
         for row in rows {

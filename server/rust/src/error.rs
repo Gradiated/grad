@@ -158,6 +158,7 @@ impl From<StoreError> for Problem {
             ),
             StoreError::ProjectRequired => Self::invalid("This workspace has multiple projects. Set the project field to a project name or pass --project NAME in the CLI."),
             StoreError::InvalidFilter => Self::invalid("Invalid list filter."),
+            StoreError::InvalidTokenCount => Self::invalid("Expected a non-negative integer for tokens_processed."),
             StoreError::NotFound => Self::new(
                 StatusCode::NOT_FOUND,
                 "not_found",
@@ -180,12 +181,30 @@ impl From<StoreError> for Problem {
                 StatusCode::UNPROCESSABLE_ENTITY, "dataset_preview_too_large", "Dataset preview unavailable",
                 "This version exceeds the preview limit of 100,000 input rows or 32 MiB of stored parts.",
             ),
+            StoreError::DatasetDeleted => Self::new(
+                StatusCode::GONE,
+                "dataset_deleted",
+                "Dataset deleted",
+                "The original dataset was deleted. Use a new idempotency key for a new write.",
+            ),
             StoreError::DatasetBusy => Self::new(
                 StatusCode::CONFLICT,
                 "dataset_busy",
                 "Dataset is being published",
                 "A dataset version is being published. Retry this write after publication.",
             ).retry_after(Some(5)),
+            StoreError::CheckpointExpired => Self::new(
+                StatusCode::GONE,
+                "checkpoint_expired",
+                "Checkpoint expired",
+                "The recovery checkpoint for this step expired and cannot be reactivated.",
+            ),
+            StoreError::CheckpointExists => Self::new(
+                StatusCode::CONFLICT,
+                "checkpoint_exists",
+                "Checkpoint already saved",
+                "This optimizer step already has a recovery checkpoint.",
+            ),
             StoreError::Conflict => Self::new(
                 StatusCode::CONFLICT,
                 "conflict",
@@ -278,4 +297,15 @@ pub(crate) async fn envelope(req: Request, next: Next) -> Response {
             .or_insert(HeaderValue::from_static(value));
     }
     res
+}
+
+#[test]
+fn invalid_usage_and_unreadable_records_have_distinct_responses() {
+    let usage = Problem::from(StoreError::InvalidTokenCount);
+    assert_eq!(usage.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(usage.detail().contains("tokens_processed"));
+
+    let record = Problem::from(StoreError::InvalidRecord);
+    assert_eq!(record.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(record.code(), "internal_error");
 }

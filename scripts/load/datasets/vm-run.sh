@@ -73,7 +73,7 @@ case "$COMMIT" in
 esac
 SHA=$(git -C "$SRC" rev-parse --short HEAD)
 log "grad $SHA"
-(cd "$SRC" && cargo build --locked --release --bin grad-server)
+(cd "$SRC" && cargo build --locked --release -p grad-server --bin grad-server)
 export GRAD_TEST_NATIVE_SERVER="${CARGO_TARGET_DIR:-$SRC/target}/release/grad-server"
 if [ ! -x "$DATA_DIR/venv/bin/python" ]; then uv venv -q -p 3.13 "$DATA_DIR/venv"; fi
 uv pip install -q -p "$DATA_DIR/venv/bin/python" -r "$SRC/server/trainer/requirements-cpu.lock"

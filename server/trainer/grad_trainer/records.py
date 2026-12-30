@@ -197,23 +197,20 @@ def coerce_messages(value: Any, default_role: str = "user", depth: int = 0) -> l
 
 
 def coerce_scores(raw: Any) -> dict[str, float]:
-    """``{name: number}``, ``[{name, value}]`` or aggregated ``{name: {avg}}`` → ``{name: float}``."""
+    """``{name: value}``, ``[{name, value}]`` or aggregated ``{name: {avg}}`` → ``{name: float}``.
+    Values convert as in ``score_value``: true / false become 1.0 / 0.0."""
     out: dict[str, float] = {}
     if isinstance(raw, list):
         for item in raw:
-            if isinstance(item, dict) and item.get("name"):
-                val = item.get("value")
-                if isinstance(val, (int, float)) and not isinstance(val, bool) and (num := score_value(val)) is not None:
-                    out[str(item["name"])] = num
+            if isinstance(item, dict) and item.get("name") and (num := score_value(item.get("value"))) is not None:
+                out[str(item["name"])] = num
         return out
     if not isinstance(raw, dict):
         return out
     for k, v in raw.items():
-        if isinstance(v, (int, float)) and not isinstance(v, bool) and (num := score_value(v)) is not None:
+        value = v.get("avg") if isinstance(v, dict) else v
+        if (num := score_value(value)) is not None:
             out[str(k)] = num
-        elif isinstance(v, dict) and isinstance(v.get("avg"), (int, float)) and not isinstance(v.get("avg"), bool):
-            if (num := score_value(v["avg"])) is not None:
-                out[str(k)] = num
     return out
 
 

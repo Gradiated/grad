@@ -338,11 +338,11 @@ const RunRow = ({ run, now, picked, full, onPick }: { run: Run; now: number; pic
           )}
         </div>
       </td>
-      <td className="clip" title={`${run.recipeKind} on ${runModelId(run)} with ${run.datasetName} v${run.datasetVersion}`}>
+      <td className="clip" title={run.datasetSha256 ?? `${run.recipeKind} on ${runModelId(run)} with ${run.datasetName} v${run.datasetVersion}`}>
         <div className="cell-main">
           <span className="title mono">{runModelId(run)}</span>
           <span className="sub">
-            {run.recipeKind} · {run.datasetName} v{run.datasetVersion}
+            {run.recipeKind} · {run.compute && `${run.compute} · `}{run.datasetSha256 ? `input ${run.datasetSha256.slice(0, 8)}` : `${run.datasetName} v${run.datasetVersion}`}
           </span>
         </div>
       </td>

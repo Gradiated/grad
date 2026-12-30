@@ -9,6 +9,7 @@ pub mod evals;
 pub mod internal;
 mod limits;
 mod maintenance;
+mod retention;
 pub use maintenance::{JobPolicy, Sweep};
 mod media;
 pub mod metrics;
@@ -34,11 +35,13 @@ mod blobs;
 mod connection;
 mod datasets;
 pub mod db;
+pub mod device;
 mod events;
 mod jobs;
 mod migrations;
 mod page;
 mod projects;
+mod registered;
 mod runs;
 
 pub use datasets::{encode_export, DatasetRecords};
@@ -74,14 +77,22 @@ pub enum StoreError {
     ProjectRequired,
     #[error("invalid run list filter")]
     InvalidFilter,
+    #[error("expected a non-negative integer for tokens_processed")]
+    InvalidTokenCount,
     #[error("the requested resource does not exist")]
     NotFound,
+    #[error("a recovery checkpoint already exists for this step")]
+    CheckpointExists,
+    #[error("the recovery checkpoint for this step has expired")]
+    CheckpointExpired,
     #[error("workspace queue limit reached ({limit})")]
     QueueLimit { limit: i32 },
     #[error("the dataset changed while the provider sync ran")]
     SourceDatasetChanged,
     #[error("the source no longer owns this sync")]
     SourceRemoved,
+    #[error("the original dataset was deleted")]
+    DatasetDeleted,
     #[error("dataset publication is pending")]
     DatasetBusy,
     #[error("dataset exceeds preview limits")]
@@ -130,6 +141,7 @@ pub struct Store {
 }
 
 pub struct WorkspaceKey {
+    pub id: String,
     pub name: String,
     pub workspace_id: String,
     pub scopes: Vec<String>,
@@ -281,11 +293,12 @@ impl Store {
 
     pub async fn key_by_hash(&self, hex_sha256: &str) -> Result<Option<WorkspaceKey>, StoreError> {
         let row = self.db().await?.query_opt(
-            "SELECT name, workspace_id, scopes FROM grad_api_keys WHERE key_hash = $1 AND revoked_at IS NULL",
+            "SELECT id, name, workspace_id, scopes FROM grad_api_keys WHERE key_hash = $1 AND revoked_at IS NULL",
             &[&hex_sha256],
         ).await?;
         row.map(|row| {
             Ok(WorkspaceKey {
+                id: row.try_get("id")?,
                 name: row.try_get("name")?,
                 workspace_id: row.try_get("workspace_id")?,
                 scopes: serde_json::from_value(row.try_get("scopes")?)

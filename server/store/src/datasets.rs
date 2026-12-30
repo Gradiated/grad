@@ -6,6 +6,96 @@ use crate::{blobs::hash, segments, workspace_key};
 use crate::{new_id, text, RunQuery, Store, StoreError};
 use serde_json::{json, Value};
 
+/// A content match can still carry new metadata. Only a key replay
+/// must leave the dataset untouched.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WriteOutcome {
+    Created,
+    Duplicate,
+    PendingDuplicate(i32),
+    Replay,
+}
+
+/// Pin a new consumer's input until commit. If deletion won the race, the
+/// locking read sees the missing row before we publish a job or check its FK.
+pub(crate) async fn lock_input(
+    tx: &Transaction<'_>,
+    workspace: &str,
+    dataset: &str,
+) -> Result<(), StoreError> {
+    tx.query_opt(
+        "SELECT id FROM grad_datasets WHERE workspace_id=$1 AND id=$2 FOR KEY SHARE",
+        &[&workspace, &dataset],
+    )
+    .await?
+    .ok_or(StoreError::NotFound)?;
+    Ok(())
+}
+
+/// Serialize with fold publication. A later fold must not restore older
+/// values for fields that have already been edited on the live dataset.
+pub(crate) async fn merge_metadata(
+    tx: &Transaction<'_>,
+    id: &str,
+    fields: &Value,
+) -> Result<(Value, Value), StoreError> {
+    let row = tx
+        .query_opt(
+            "UPDATE grad_datasets SET metadata=metadata || $2::jsonb, updated_at=now() WHERE id=$1
+             RETURNING metadata,to_jsonb(updated_at),version>ready_version",
+            &[&id, fields],
+        )
+        .await?
+        .ok_or(StoreError::NotFound)?;
+    if row.try_get::<_, bool>(2)? {
+        supersede_pending_fields(tx, id, 0, fields).await?;
+    }
+    Ok((row.try_get(0)?, row.try_get(1)?))
+}
+
+/// A later request can target an earlier version when the rows already exist.
+/// Keep its edits from being undone by versions still waiting to publish.
+pub(crate) async fn supersede_pending_fields(
+    tx: &Transaction<'_>,
+    id: &str,
+    after: i32,
+    fields: &Value,
+) -> Result<(), StoreError> {
+    tx.execute(
+        "UPDATE grad_dataset_versions SET import_metadata=import_metadata - edits.keys
+         FROM (SELECT ARRAY(SELECT jsonb_object_keys($2::jsonb)) AS keys) edits
+         WHERE dataset_id=$1 AND state='pending' AND version>$3 AND import_metadata ?| edits.keys",
+        &[&id, fields, &after],
+    )
+    .await?;
+    if let Some(rubric) = fields.get("rubric") {
+        pending_benchmark_rubric(tx, id, after, Some(rubric)).await?;
+    }
+    Ok(())
+}
+
+// A benchmark generates its default rubric at publication. Carry forward
+// a newer edit, or clear its staged override when a later benchmark wins.
+// Ordinary file imports keep their own rubrics.
+pub(crate) async fn pending_benchmark_rubric(
+    tx: &Transaction<'_>,
+    id: &str,
+    after: i32,
+    rubric: Option<&Value>,
+) -> Result<(), StoreError> {
+    let patch = rubric.map_or_else(|| json!({}), |r| json!({"rubric":r}));
+    tx.execute(
+        "UPDATE grad_dataset_versions v SET import_metadata=(coalesce(import_metadata,'{}') - 'benchmark' - 'rubric') || $2::jsonb
+         WHERE v.dataset_id=$1 AND v.state='pending' AND v.version>$3 AND EXISTS (
+            SELECT FROM grad_dataset_parts p JOIN grad_jobs j ON j.id=p.job_id
+            WHERE p.dataset_id=v.dataset_id AND p.version=v.version
+              AND j.kind='import' AND j.payload->'source'->>'benchmark' IS NOT NULL
+         )",
+        &[&id,&patch,&after],
+    ).await?;
+    Ok(())
+}
+
 pub struct DatasetRecords {
     pub id: String,
     pub name: String,
@@ -157,7 +247,7 @@ impl Store {
             .0)
     }
 
-    async fn append_batch(
+    pub(crate) async fn append_batch(
         &self,
         tx: &Transaction<'_>,
         workspace: &str,
@@ -165,22 +255,23 @@ impl Store {
         records: &[Value],
         (idempotency_key, request_hash): (Option<&str>, Option<&str>),
         push: bool,
-    ) -> Result<(Value, bool), StoreError> {
+    ) -> Result<(Value, WriteOutcome), StoreError> {
         let row=tx.query_opt("SELECT version,ready_version,metadata ? 'view' FROM grad_datasets WHERE workspace_id=$1 AND id=$2 FOR UPDATE",
             &[&workspace,&id]).await?.ok_or(StoreError::NotFound)?;
         let current: i32 = row.try_get(0)?;
+        let ready: i32 = row.try_get(1)?;
         let mut data = records.to_vec();
         let fingerprint = hash(serde_json::to_vec(&data).map_err(|_| StoreError::InvalidRecord)?);
         let previous = tx
             .query(
-                "SELECT push_sha256,idempotency_key,request_hash FROM grad_dataset_parts WHERE dataset_id=$1
+                "SELECT push_sha256,idempotency_key,request_hash,version FROM grad_dataset_parts WHERE dataset_id=$1
             AND (idempotency_key=$2 OR push_sha256=$3)",
                 &[&id, &idempotency_key, &fingerprint],
             )
             .await?;
-        let mut replayed = false;
+        let mut outcome = WriteOutcome::Duplicate;
         if previous.is_empty() {
-            let ready = row.try_get::<_, i32>(1)?;
+            outcome = WriteOutcome::Created;
             // Each accepted write can pin its own version. Bound the outstanding
             // queue rather than silently skipping versions promised to callers.
             if current.saturating_sub(ready) >= 32 && push {
@@ -268,6 +359,7 @@ impl Store {
                 }
                 tx.control("RELEASE SAVEPOINT enqueue_append").await?;
             }
+            crate::maintenance::protect_blob(tx, &key).await?;
             self.objects()?.put(&key, bytes).await?;
         } else if let Some(hit) = previous.iter().find(|r| {
             idempotency_key.is_some()
@@ -288,13 +380,19 @@ impl Store {
                     StoreError::Conflict
                 });
             }
-            replayed = true;
+            outcome = WriteOutcome::Replay;
+        } else {
+            // With no key match, the unique push digest identifies the part.
+            let version: i32 = previous[0].try_get("version")?;
+            if version > ready {
+                outcome = WriteOutcome::PendingDuplicate(version);
+            }
         }
         let result = tx
             .query_one(&format!("{DATASET} AND id=$1"), &[&id])
             .await?
             .try_get(0)?;
-        Ok((result, replayed))
+        Ok((result, outcome))
     }
 
     pub(crate) async fn load_parts(
@@ -479,32 +577,6 @@ impl Store {
             records,
         }))
     }
-
-    pub async fn save_import(&self, workspace: &str, import: &Value) -> Result<(), StoreError> {
-        let dataset = self
-            .dataset(workspace, text(import, "dataset")?)
-            .await?
-            .ok_or(StoreError::NotFound)?;
-        let mut payload = import.clone();
-        payload["dataset_id"] = dataset["id"].clone();
-        // The server imported it inline: it is finished as it is created.
-        let saved = self.db().await?.query(
-            &format!("INSERT INTO grad_jobs (id,workspace_id,kind,status,attempt,max_attempts,payload,created_at,updated_at,finished_at)
-             VALUES ($1,$2,'import',$3,1,1,$4,now(),now(),now()) ON CONFLICT (id) DO NOTHING{}", crate::outcomes::returning()),
-            &[&text(import,"id")?, &workspace,&text(import,"status")?,&payload]
-        ).await?;
-        crate::outcomes::Finished::read(&saved, crate::outcomes::Failure::JobError)?.record();
-        Ok(())
-    }
-
-    pub async fn import(&self, workspace: &str, id: &str) -> Result<Option<Value>, StoreError> {
-        // Only serve the public projection of this store's own synchronous imports.
-        let row = self.db().await?.query_opt(
-            "SELECT payload - 'dataset_id' FROM grad_jobs WHERE workspace_id=$1 AND id=$2 AND kind='import'
-             AND payload->>'id'=id AND payload->>'workspace_id'=workspace_id", &[&workspace,&id]
-        ).await?;
-        Ok(row.map(|row| row.try_get(0)).transpose()?)
-    }
 }
 
 fn records_sha(rows: &[Value]) -> String {
@@ -616,16 +688,16 @@ impl Store {
             return Ok(false);
         };
         let id: &str = row.try_get(0)?;
-        if tx.query_opt("SELECT id FROM grad_jobs WHERE kind IN ('dataset','import') AND status IN ('queued','running') AND payload->>'dataset_id'=$1 LIMIT 1",&[&id]).await?.is_some(){return Err(StoreError::Conflict);}
-        tx.execute("DELETE FROM grad_datasets WHERE id=$1", &[&id])
-            .await
-            .map_err(|e| {
-                if e.code().is_some_and(|s| s.code() == "23503") {
-                    StoreError::Conflict
-                } else {
-                    e.into()
-                }
-            })?;
+        // Manual deletion waits for source edits. The cleanup worker skips them.
+        // Recheck consumers after the wait in case a sync just queued an import.
+        tx.query(
+            "SELECT id FROM grad_sources WHERE workspace_id=$1 AND dataset_id=$2 FOR UPDATE",
+            &[&ws, &id],
+        )
+        .await?;
+        if !Self::remove_dataset(&tx, ws, id, None).await? {
+            return Err(StoreError::Conflict);
+        }
         tx.commit().await?;
         Ok(true)
     }
@@ -853,6 +925,58 @@ impl Store {
         Ok(Some(row.try_get(1)?))
     }
 
+    /// Input snapshots are created as a single first version. Never append
+    /// into a colliding name, even if an ordinary push raced this request.
+    pub async fn training_input(
+        &self,
+        ws: &str,
+        digest: &str,
+        records: Option<&[Value]>,
+    ) -> Result<Option<Value>, StoreError> {
+        if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(StoreError::InvalidRecord);
+        }
+        let name = format!("input-{}", &digest[..48]);
+        let key = format!("input-{digest}");
+        let mut client = self.db().await?;
+        let tx = client.transaction().await?;
+        if let Some(records) = records {
+            let id = new_id("ds");
+            let inserted = tx
+                .execute(
+                    "INSERT INTO grad_datasets(id,workspace_id,name,metadata,created_at,updated_at)
+                VALUES($1,$2,$3,$4,now(),now()) ON CONFLICT(workspace_id,name) DO NOTHING",
+                    &[&id, &ws, &name, &json!({"input_sha256":digest})],
+                )
+                .await?;
+            if inserted == 1 {
+                let (dataset, _) = self
+                    .append_batch(&tx, ws, &id, records, (Some(&key), Some(digest)), true)
+                    .await?;
+                tx.commit().await?;
+                return Ok(Some(dataset));
+            }
+        }
+        // Verify the original committed part. A user-editable dataset name
+        // or metadata field alone is never evidence of identical contents.
+        let row = tx
+            .query_opt(
+                &format!(
+                    "SELECT ({DATASET} AND j.id=d.id), EXISTS(
+            SELECT 1 FROM grad_dataset_parts p WHERE p.dataset_id=d.id AND p.version=1
+            AND p.idempotency_key=$3 AND p.request_hash=$4)
+            FROM grad_datasets d WHERE d.workspace_id=$1 AND d.name=$2"
+                ),
+                &[&ws, &name, &key, &digest],
+            )
+            .await?;
+        match row {
+            Some(row) if row.try_get::<_, bool>(1)? => Ok(Some(row.try_get(0)?)),
+            Some(_) => Err(StoreError::Conflict),
+            None => Ok(None),
+        }
+    }
+
     pub async fn push_batch(
         &self,
         ws: &str,
@@ -866,11 +990,14 @@ impl Store {
         let id:String=tx.query_one("INSERT INTO grad_datasets AS d(id,workspace_id,name,metadata,created_at,updated_at)
             VALUES($1,$2,$3,$4,now(),now()) ON CONFLICT(workspace_id,name) DO UPDATE SET name=EXCLUDED.name RETURNING id",
             &[&new_id("ds"),&ws,&name,&metadata]).await?.try_get(0)?;
-        let (mut result, replayed) = self
+        let (mut result, outcome) = self
             .append_batch(&tx, ws, &id, records, identity, true)
             .await?;
+        let replayed = outcome == WriteOutcome::Replay;
         if !replayed && metadata.as_object().is_some_and(|m| !m.is_empty()) {
-            result["metadata"]=tx.query_one("UPDATE grad_datasets SET metadata=metadata || $2 WHERE id=$1 RETURNING metadata", &[&id,&metadata]).await?.try_get(0)?;
+            let (fields, updated) = merge_metadata(&tx, &id, &metadata).await?;
+            result["metadata"] = fields;
+            result["updated_at"] = updated;
         }
         tx.commit().await?;
         Ok((result, replayed))
@@ -883,6 +1010,15 @@ impl Store {
         format: &str,
         include_raw: bool,
     ) -> Result<Value, StoreError> {
+        self.db()
+            .await?
+            .query_opt(
+                "SELECT id FROM grad_datasets WHERE workspace_id=$1 AND id=$2",
+                &[&ws, &ds.id],
+            )
+            .await?
+            .ok_or(StoreError::NotFound)?;
+
         let rows = ds.records.len();
         let data = encode_export(ds.records, format, include_raw).await?;
         let id = new_id("djob");
@@ -891,9 +1027,28 @@ impl Store {
             "version":ds.version,"format":format,"include_raw":include_raw},
             "result":{"files":[{"key":key,"rows":rows,"bytes":data.len()}]}});
         self.objects()?.put(&key, data).await?;
-        let saved = self.db().await?.query(&format!("INSERT INTO grad_jobs(id,workspace_id,kind,status,attempt,max_attempts,payload,created_at,updated_at,finished_at)
+
+        // Lock only for publication. If the dataset expired during upload,
+        // enqueue this job's unique object instead of publishing a stale export.
+        let mut client = self.db().await?;
+        let tx = client.transaction().await?;
+        match lock_input(&tx, ws, &ds.id).await {
+            Ok(()) => (),
+            Err(StoreError::NotFound) => {
+                tx.execute("INSERT INTO grad_content_cleanup(key) VALUES ($1)", &[&key])
+                    .await?;
+                tx.commit().await?;
+                return Err(StoreError::NotFound);
+            }
+            Err(error) => return Err(error),
+        }
+
+        let saved = tx.query(&format!("INSERT INTO grad_jobs(id,workspace_id,kind,status,attempt,max_attempts,payload,created_at,updated_at,finished_at)
             VALUES($1,$2,'dataset','completed',1,1,$3,now(),now(),now()){}", crate::outcomes::returning()),&[&id,&ws,&payload]).await?;
-        crate::outcomes::Finished::read(&saved, crate::outcomes::Failure::JobError)?.record();
+        let finished = crate::outcomes::Finished::read(&saved, crate::outcomes::Failure::JobError)?;
+        tx.commit().await?;
+        drop(client);
+        finished.record();
         self.export(ws, &ds.name, &id)
             .await?
             .ok_or(StoreError::NotFound)

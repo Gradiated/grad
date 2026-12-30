@@ -1,6 +1,6 @@
 SELECT jsonb_build_object(
     'id',j.id, 'project_id',j.project_id, 'workspace_id',j.workspace_id, 'name',r.name,
-    'dataset_id',r.dataset_id, 'dataset_name',r.dataset_name, 'dataset_version',r.dataset_version,
+    'dataset_id',coalesce(r.dataset_id,r.deleted_dataset_id,'local:'||(j.payload->>'input')), 'dataset_name',r.dataset_name, 'dataset_version',r.dataset_version,
     'recipe_kind',r.recipe_kind, 'status',j.status,
     'resolved_config', (r.resolved_config - 'max_seq_len') ||
       CASE WHEN r.resolved_config ? 'loggers' THEN
@@ -17,7 +17,7 @@ SELECT jsonb_build_object(
       THEN r.eval_report || jsonb_build_object('checkpoint_evals',r.checkpoint_evals) ELSE r.eval_report END,
     'checkpoint_evals',r.checkpoint_evals, 'artifact_id',r.artifact_id, 'error',j.last_error,
     'created_at',j.created_at, 'updated_at',j.updated_at, 'finished_at',j.finished_at
-)
+) || CASE WHEN j.payload->>'executor'='device' THEN jsonb_build_object('compute','local','dataset_sha256',j.payload->>'input','cancel_requested',j.status='running' AND (j.payload->>'cancel')::bool) WHEN j.payload->>'executor'='registered' THEN jsonb_build_object('compute',j.payload->>'compute') ELSE '{}'::jsonb END
 FROM grad_jobs j JOIN grad_runs r USING (id)
 LEFT JOIN LATERAL (
     SELECT payload,created_at FROM grad_job_events WHERE job_id=j.id AND type='phase' ORDER BY seq DESC LIMIT 1

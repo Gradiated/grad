@@ -32,6 +32,10 @@ pub struct Recipe {
     #[serde(skip)]
     pub sft_v3: bool,
     #[serde(skip)]
+    pub dpo_v5: bool,
+    #[serde(skip)]
+    pub validate_dpo_rows: bool,
+    #[serde(skip)]
     pub image_grid: bool,
     pub kind: String,
     pub model: Option<String>,
@@ -671,6 +675,7 @@ impl Recipe {
                 "final_number",
                 "choice",
                 "json",
+                "json_fenced",
                 "non_empty",
                 "regex",
             ],

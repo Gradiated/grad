@@ -18,6 +18,14 @@ pub(super) fn lock(path: &Path) -> CliResult<fs::File> {
     Ok(f)
 }
 pub(in crate::native) async fn acquire(path: &Path, mode: Mode, id: &str) -> CliResult<fs::File> {
+    wait_for(mode, id, || lock(path)).await
+}
+
+pub(super) async fn wait_for<T>(
+    mode: Mode,
+    id: &str,
+    attempt: impl Fn() -> CliResult<T>,
+) -> CliResult<T> {
     let started = Instant::now();
     let mut waiting = false;
     let timeout = std::env::var("GRAD_MODEL_LOCK_TIMEOUT_SECONDS")
@@ -34,7 +42,7 @@ pub(in crate::native) async fn acquire(path: &Path, mode: Mode, id: &str) -> Cli
         })
         .transpose()?;
     loop {
-        match lock(path) {
+        match attempt() {
             Err(e) if e.code == "model_busy" && timeout.is_none_or(|t| started.elapsed() < t) => {
                 if !waiting {
                     event(mode, "waiting", id, "lock", 0, 0);
@@ -93,6 +101,49 @@ pub(in crate::native) fn signature(p: &Path) -> CliResult<String> {
         m.ctime_nsec()
     ))
 }
+pub(super) async fn cached_verified(asset: &Asset, path: &Path) -> CliResult<bool> {
+    if !path
+        .metadata()
+        .is_ok_and(|m| m.is_file() && m.len() == asset.bytes)
+    {
+        return Ok(false);
+    }
+    let stamp = path.with_extension("verified");
+    let sig = signature(path)?;
+    if fs::read_to_string(&stamp).ok().as_ref() == Some(&sig) {
+        return Ok(signature(path)? == sig);
+    }
+    let asset = asset.clone();
+    let file = path.to_owned();
+    let valid = tokio::task::spawn_blocking(move || verified(&file, &asset))
+        .await
+        .map_err(err)??;
+    if valid && signature(path)? == sig {
+        let _ = fs::write(stamp, sig);
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cached_archive_requires_matching_content_after_replacement() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("runtime.tgz");
+    let asset = Asset {
+        url: String::new(),
+        bytes: 4,
+        sha256: hex::encode(Sha256::digest(b"good")),
+    };
+    fs::write(&path, b"good").unwrap();
+    assert!(cached_verified(&asset, &path).await.unwrap());
+    assert!(path.with_extension("verified").is_file());
+    let replacement = dir.path().join("other");
+    fs::write(&replacement, b"oops").unwrap();
+    fs::rename(replacement, &path).unwrap();
+    assert!(!cached_verified(&asset, &path).await.unwrap());
+}
+
 pub(super) async fn fetch(
     asset: &Asset,
     path: &Path,
@@ -109,29 +160,9 @@ pub(super) async fn fetch(
         done = 0
     }
     let report = |k: &str, n| event(mode, k, id, component, n, total);
-    if path.metadata().is_ok_and(|m| m.len() == total) {
-        let p = path.to_owned();
-        let a = asset.sha256.clone();
-        let stamp = path.with_extension("verified");
-        let sig = signature(path)?;
-        let valid = fs::read_to_string(&stamp).ok().as_ref() == Some(&sig)
-            || tokio::task::spawn_blocking(move || {
-                verified(
-                    &p,
-                    &Asset {
-                        sha256: a,
-                        bytes: total,
-                        url: String::new(),
-                    },
-                )
-            })
-            .await
-            .map_err(err)??;
-        if valid && signature(path)? == sig {
-            let _ = fs::write(stamp, sig);
-            report("cached", total);
-            return Ok(());
-        }
+    if cached_verified(asset, path).await? {
+        report("cached", total);
+        return Ok(());
     }
     if options.offline {
         return Err(CliError::general(

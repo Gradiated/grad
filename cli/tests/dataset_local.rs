@@ -53,6 +53,117 @@ fn sft_validation_distinguishes_eligibility_from_tokenization() {
 }
 
 #[test]
+fn dpo_validation_explains_invalid_preference_responses() {
+    let home = TempDir::new().unwrap();
+    let path = home.path().join("preference.jsonl");
+    for (chosen, rejected, reason) in [
+        ("4", "4", "are identical"),
+        ("", "3", "non-empty 'chosen' response"),
+        ("4", "", "non-empty 'rejected' response"),
+    ] {
+        let row = json!({"prompt":"2+2?","chosen":chosen,"rejected":rejected});
+        std::fs::write(&path, row.to_string()).unwrap();
+        let output = command(&home, &["validate", "preference.jsonl", "--recipe", "dpo"]);
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(output.status.code(), Some(2), "{error}");
+        assert!(error.contains(reason), "{error}");
+    }
+}
+
+#[test]
+fn dpo_validation_uses_the_same_integer_text_as_local_training() {
+    let home = TempDir::new().unwrap();
+    let path = home.path().join("pairs.jsonl");
+    let args = ["validate", "pairs.jsonl", "--recipe", "dpo", "--json"];
+    let source = r#"{"prompt":"Q","chosen":[{"role":"assistant","content":[{"type":"text","text":18446744073709551617}]}],"rejected":[{"role":"assistant","content":[{"type":"text","text":"OTHER"}]}]}"#;
+    std::fs::write(&path, source).unwrap();
+    assert_eq!(data(&home, &args)["usable_records"], 1);
+    let preview = ["preview", "pairs.jsonl", "--recipe", "dpo", "--json"];
+    for (number, other) in [
+        ("18446744073709551617", "18446744073709551616"),
+        ("1e20", "100000000000000000000"),
+    ] {
+        let distinct = source
+            .replace("18446744073709551617", number)
+            .replace("OTHER", other);
+        std::fs::write(&path, distinct).unwrap();
+        assert_eq!(data(&home, &args)["usable_records"], 1);
+        assert!(
+            data(&home, &preview)["examples"][0]["estimated_tokens"]
+                .as_u64()
+                .unwrap()
+                > 0
+        );
+    }
+    std::fs::write(&path, source.replace("OTHER", "18446744073709551617")).unwrap();
+    let output = command(&home, &args);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("identical"));
+}
+
+#[test]
+fn dpo_validation_counts_source_rows_and_explains_mixed_datasets() {
+    let home = TempDir::new().unwrap();
+    let path = home.path().join("pairs.jsonl");
+    let args = ["validate", "pairs.jsonl", "--recipe", "dpo", "--json"];
+    let side = |role: &str| {
+        json!({
+            "schema":"grad.trajectory/1", "group_id":"pair", "role":role,
+            "input":{"messages":[{"role":"user","content":"private question"}]},
+            "output":{"turns":[{"role":"assistant","content":role}]}
+        })
+    };
+    let group = format!("{}\n{}\n", side("chosen"), side("rejected"));
+    std::fs::write(&path, &group).unwrap();
+    assert_eq!(data(&home, &args)["usable_records"], 2);
+
+    for index in 0..2 {
+        let mut rows = [side("chosen"), side("rejected")];
+        rows[index]["output"]["turns"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"role":"tool","tool_call_id":"call_1","content":"private result"}));
+        std::fs::write(&path, format!("{}\n{}\n", rows[0], rows[1])).unwrap();
+        let output = command(&home, &args);
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(output.status.code(), Some(2), "{error}");
+        assert!(error.contains("assistant turns"), "{error}");
+        assert!(!error.contains("private result"));
+    }
+
+    let invalid =
+        json!({"id":"bad-row","prompt":"private question","chosen":"same","rejected":"same"});
+    std::fs::write(path, format!("{group}{invalid}\n")).unwrap();
+    let output = command(&home, &args);
+    assert_eq!(output.status.code(), Some(2));
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(error.contains("Only 2 of 3"), "{error}");
+    assert!(error.contains("are identical"), "{error}");
+    assert!(error.contains("bad-row"), "{error}");
+    assert!(!error.contains("private question"));
+}
+
+#[test]
+fn dpo_validation_accepts_distinct_tool_calls_without_text() {
+    let home = TempDir::new().unwrap();
+    let answer = |arguments| {
+        json!([{"role":"assistant","content":"","tool_calls":[{"id":"c1","type":"function",
+            "function":{"name":"calculate","arguments":arguments}}]}])
+    };
+    let row = json!({
+        "prompt":"2+2?",
+        "chosen":answer(r#"{"value":4}"#),
+        "rejected":answer(r#"{"value":3}"#)
+    });
+    std::fs::write(home.path().join("tools.jsonl"), row.to_string()).unwrap();
+    let result = data(
+        &home,
+        &["validate", "tools.jsonl", "--recipe", "dpo", "--json"],
+    );
+    assert_eq!(result["usable_records"], 1);
+}
+
+#[test]
 fn inspect_and_validate_do_not_print_record_values() {
     let home = TempDir::new().unwrap();
     let example = json!({"messages":[{"role":"user","content":"private fixture"},{"role":"assistant","content":"Hi"}]});

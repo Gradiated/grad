@@ -186,18 +186,63 @@ def extract_pairs(records: Iterable[dict[str, Any]]) -> tuple[list[Pair], int]:
     return pairs, dropped[0]
 
 
-def iter_pairs(records: Iterable[dict[str, Any]], dropped: list[int]) -> Iterator[Pair]:
-    """``extract_pairs`` as it reads: a record with its own chosen/rejected (or a correction)
-    is yielded at once, so a caller that encodes each pair never holds the dataset's messages;
-    trajectory sides are grouped and yielded at the end. ``dropped[0]`` counts dropped rows."""
+def _has_text(value: object) -> bool:
+    # Match Rust's trim, which excludes the ASCII information separators from whitespace.
+    return isinstance(value, str) and not all(
+        ch.isspace() and not "\x1c" <= ch <= "\x1f" for ch in value
+    )
+
+
+def _normalize_preference_text(turns: list[dict[str, Any]]) -> None:
+    """Normalize non-string parts with the planner's version-independent ASCII escapes."""
+    # as_messages copies the turn, but its content list still belongs to the source.
+    for turn in turns:
+        content = turn.get("content")
+        if isinstance(content, list):
+            turn["content"] = [
+                {**part, "text": ascii(part["text"])}
+                if isinstance(part, dict) and "text" in part and not isinstance(part["text"], str)
+                else part
+                for part in content
+            ]
+
+
+def _blank_response(turns: list[dict[str, Any]]) -> bool:
+    # Match the planner on the completion, after stripping any shared prompt.
+    for turn in turns:
+        if turn.get("tool_calls") or _has_text(turn.get("reasoning_content")) or _has_text(turn.get("reasoning")):
+            return False
+        content = turn.get("content")
+        if _has_text(content) or (isinstance(content, list) and any(
+            isinstance(part, dict) and (part.get("type") == "image_url" or _has_text(part.get("text")))
+            for part in content
+        )):
+            return False
+    return True
+
+
+def iter_pairs(
+    records: Iterable[dict[str, Any]], dropped: list[int], *, rule_version: str = "auto@1"
+) -> Iterator[Pair]:
+    """Stream direct pairs and group trajectories, counting dropped rows in ``dropped[0]``.
+
+    The DPO rule recorded in the plan decides whether blank responses are eligible.
+    """
     groups: dict[str, dict[str, list[dict[str, Any]]]] = {}
+    dpo_v5 = rule_version == "auto@5"
 
     def valid(pair: Pair) -> Pair | None:
-        prompt, chosen, rejected, _ = pair
+        prompt, chosen, rejected, rid = pair
+        # A blank side disqualifies the pair even if the other side still
+        # contains a full conversation. Saved rules keep the old validation order.
+        if dpo_v5 and (_blank_response(chosen) or _blank_response(rejected)):
+            dropped[0] += 1
+            return None
+        chosen, rejected = _completion(chosen), _completion(rejected)
         if not prompt or not chosen or not rejected or chosen == rejected:
             dropped[0] += 1
             return None
-        return pair
+        return prompt, chosen, rejected, rid
 
     for index, rec in enumerate(records):
         rid = record_id(rec, index)
@@ -205,19 +250,25 @@ def iter_pairs(records: Iterable[dict[str, Any]], dropped: list[int]) -> Iterato
         if rec.get("schema") == TRAJECTORY_SCHEMA and role in ("chosen", "rejected") and group is not None:
             groups.setdefault(str(group), {"chosen": [], "rejected": []})[role].append(rec)
             continue
-        if rec.get("chosen") is None or rec.get("rejected") is None:
+        chosen_raw, rejected_raw = rec.get("chosen"), rec.get("rejected")
+        if chosen_raw is None or rejected_raw is None:
             dropped[0] += 1
             continue
-        chosen = as_messages(rec["chosen"], "assistant")
-        rejected = as_messages(rec["rejected"], "assistant")
-        if rec.get("prompt") is not None:
-            prompt, chosen, rejected = _strip_shared_prefix(as_messages(rec["prompt"], "user"), chosen, rejected)
-        elif rec.get("messages"):
-            prompt, chosen, rejected = _strip_shared_prefix(as_messages(rec["messages"], "user"), chosen, rejected)
+        chosen = as_messages(chosen_raw, "assistant")
+        rejected = as_messages(rejected_raw, "assistant")
+        if dpo_v5:
+            _normalize_preference_text(chosen)
+            _normalize_preference_text(rejected)
+        if rec.get("prompt") is not None or rec.get("messages"):
+            history = rec["prompt"] if rec.get("prompt") is not None else rec["messages"]
+            prompt = as_messages(history, "user")
+            if dpo_v5:
+                _normalize_preference_text(prompt)
+            prompt, chosen, rejected = _strip_shared_prefix(prompt, chosen, rejected)
         else:
             shared = common_prefix(chosen, rejected)
             prompt, chosen, rejected = chosen[:shared], chosen[shared:], rejected[shared:]
-        if (pair := valid((prompt, _completion(chosen), _completion(rejected), rid))) is not None:
+        if (pair := valid((prompt, chosen, rejected, rid))) is not None:
             yield pair
 
     for group_id, sides in sorted(groups.items()):
@@ -225,11 +276,17 @@ def iter_pairs(records: Iterable[dict[str, Any]], dropped: list[int]) -> Iterato
             dropped[0] += len(sides["chosen"]) + len(sides["rejected"])
             continue
         prompt, chosen = trajectory_messages(sides["chosen"][0])
+        if dpo_v5:
+            _normalize_preference_text(prompt)
+            _normalize_preference_text(chosen)
         for rej in sides["rejected"]:
             rej_prompt, rejected = trajectory_messages(rej)
+            if dpo_v5:
+                _normalize_preference_text(rej_prompt)
+                _normalize_preference_text(rejected)
             if rej_prompt != prompt:
                 raise RecipeDataError(f"Preference group '{group_id}' has different prompts on each side.")
-            if (pair := valid((prompt, _completion(chosen), _completion(rejected), group_id))) is not None:
+            if (pair := valid((prompt, chosen, rejected, group_id))) is not None:
                 yield pair
 
 

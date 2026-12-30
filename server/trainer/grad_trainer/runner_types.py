@@ -54,6 +54,10 @@ class RunCallbacks:
         None
     )
     on_phase: Callable[[str, int], None] | None = None
+    # Called between serialized saves, before writing the next snapshot.
+    before_checkpoint_write: Callable[[], None] | None = None
+    # A direct export can overlap an upload until there is a backup to free.
+    has_pending_checkpoint: Callable[[], bool] | None = None
 
 
 @dataclass(frozen=True)

@@ -450,6 +450,19 @@ def load_tasks(path: str | Path) -> list[Task]:
     return tasks
 
 
+# Reserved dataset wire key. Plain metadata.max_turns belongs to the grader.
+_TASK_MAX_TURNS = "_grad_task_max_turns"
+
+
+def _decode_task_metadata(value: Any) -> tuple[dict[str, Any], int | None]:
+    """Separate the SDK turn limit from grader metadata without altering the stored row."""
+    metadata = dict(value or {})
+    limit = metadata.pop(_TASK_MAX_TURNS, None)
+    if isinstance(limit, int) and not isinstance(limit, bool) and limit > 0:
+        return metadata, limit
+    return metadata, None
+
+
 @dataclass
 class Task:
     """A prompt to attempt, for evaluations and environment rollouts.
@@ -471,11 +484,10 @@ class Task:
         """Build a task from a dispatched task payload or a dataset record."""
         prompt = data.get("prompt")
         messages = data.get("messages")
-        max_turns = data.get("max_turns")
-        metadata = dict(data.get("metadata") or {})
+        metadata, limit = _decode_task_metadata(data.get("metadata"))
+        max_turns = data.get("max_turns", limit)
         seed = data.get("seed")
-        # Task.to_dict stores fixtures in metadata on the dataset wire. Keep
-        # the column intact for graders that read the original record.
+        # Keep seed available to graders that read the original metadata.
         if "seed" not in data and isinstance(metadata.get("seed"), Mapping):
             seed = metadata["seed"]
         return cls(
@@ -508,8 +520,13 @@ class Task:
             out["messages"] = self.messages
         if self.expected_output is not None:
             out["expected_output"] = self.expected_output
-        if self.metadata or self.seed:
-            out["metadata"] = {**self.metadata, **({"seed": self.seed} if self.seed else {})}
+        metadata = self.metadata.copy()
+        if self.seed:
+            metadata["seed"] = self.seed
+        if self.max_turns is not None:
+            metadata[_TASK_MAX_TURNS] = self.max_turns
+        if metadata:
+            out["metadata"] = metadata
         return out
 
 

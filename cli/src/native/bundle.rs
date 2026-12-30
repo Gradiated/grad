@@ -14,12 +14,27 @@ pub(super) struct Prepared {
     pub base: Option<String>,
 }
 
+impl Prepared {
+    pub(super) fn estimated_bytes(&self, id: &str, context: u32) -> CliResult<u64> {
+        let mut bytes = self.path.metadata()?.len();
+        if let Some(adapter) = &self.adapter {
+            bytes = bytes.saturating_add(adapter.metadata()?.len());
+        }
+        Ok(memory::estimate(
+            self.base.as_deref().unwrap_or(id),
+            bytes,
+            context,
+        ))
+    }
+}
+
 pub(super) async fn convert(
     ctx: &Ctx,
     model: &ModelRef,
     opts: &DownloadArgs,
     preference: Quantization,
     binary: &Path,
+    alternate_gpu: Option<&str>,
 ) -> CliResult<Prepared> {
     let id = model.id();
     let (path, expected) = match model {
@@ -48,7 +63,7 @@ pub(super) async fn convert(
             return Err(CliError::usage("Preparation may download the converter, runtime and full base weights. Run grad models pull without a cap first, or use --offline with cached weights and cached or installed conversion tools."));
         }
         let converter = assets::converter(mode, id, opts).await?;
-        assets::install(binary, mode, id, opts).await?;
+        let binary = assets::install(binary, mode, id, opts, alternate_gpu).await?;
         if mode == download::Mode::Json {
             eprintln!(
                 "{}",
@@ -206,4 +221,76 @@ async fn bundle_verification_rejects_replaced_weights() {
     fs::write(&next, b"other").unwrap();
     fs::rename(next, &bundle).unwrap();
     assert!(identity(&bundle, Some(&id), cache.path()).await.is_err());
+}
+
+/// Stage a workspace artifact separately from user-owned training output.
+/// Downloads are content addressed. A clock-based workspace version alone is
+/// ambiguous across servers, so local sessions pin the verified digest.
+pub async fn fetch(
+    ctx: &Ctx,
+    client: &grad_sdk::Client,
+    artifact: &grad_sdk::Artifact,
+    capped: bool,
+    pull: bool,
+) -> CliResult<library::Artifact> {
+    let digest = &artifact.sha256;
+    if digest.len() != 64
+        || !digest.bytes().all(|b| b.is_ascii_hexdigit())
+        || artifact.size_bytes <= 0
+    {
+        return Err(err("Invalid workspace model metadata"));
+    }
+    let size = artifact.size_bytes as u64;
+    let dir = root()?.join("downloads");
+    fs::create_dir_all(&dir)?;
+    let path = dir.join(format!("{digest}.grad.tar.gz"));
+    let mode = download::mode(ctx);
+    let _guard = assets::acquire(&path, mode, &artifact.id).await?;
+    // Only the digest-indexed library owns reusable copies. Queued
+    // workspace files belong to the run and may be removed independently.
+    let id = format!("{}@{digest}", artifact.name);
+    let cached = library::list()?
+        .into_iter()
+        .find(|row| row.id == id && row.size_bytes == size);
+    let mut verified = None;
+    if let Some(row) = cached {
+        if identity(&row.path, Some(digest), &dir).await.is_ok() {
+            if !pull {
+                return Ok(row);
+            }
+            verified = Some(row.path);
+        }
+    }
+    let need_download = verified.is_none()
+        && (!path.is_file() || identity(&path, Some(digest), &dir).await.is_err());
+    if need_download {
+        if capped {
+            return Err(CliError::usage(
+                "Pull this workspace bundle without a download cap first.",
+            ));
+        }
+        let pending = tempfile::tempdir_in(&dir)?;
+        let tmp = pending.path().join("model.grad.tar.gz");
+        assets::event(mode, "started", &artifact.id, "artifact", 0, size);
+        let got = client
+            .artifacts()
+            .download(&artifact.id, &grad_sdk::DownloadOptions::archive(&tmp))
+            .await?;
+        if got.sha256 != *digest || got.size_bytes != size {
+            return Err(err(
+                "Downloaded bundle differs from the selected workspace version",
+            ));
+        }
+        fs::rename(tmp, &path)?;
+        assets::event(mode, "completed", &artifact.id, "artifact", size, size);
+    }
+    let path = verified.unwrap_or(path);
+    let id = library::cache(
+        &artifact.name,
+        &artifact.base_model,
+        &json!({
+            "artifact":path,"format":artifact.format,"run_id":artifact.run_id,"sha256":digest
+        }),
+    )?;
+    library::resolve(&id)
 }

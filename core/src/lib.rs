@@ -5,7 +5,9 @@ pub use catalog::Catalog;
 mod decision;
 mod distill;
 mod media;
+mod observation;
 pub use media::{record_has_images, ImageEstimate};
+pub use observation::{device_config, same_report_float};
 mod records;
 mod render;
 mod request;
@@ -13,6 +15,7 @@ mod router;
 mod schedule;
 mod validation;
 
+pub use records::prepare_dpo_snapshot;
 use request::Request;
 pub use request::{MIN_INFONCE_TEMP, RECIPE_KINDS};
 use serde_json::{json, Value};
@@ -86,6 +89,14 @@ pub fn plan(request: &Value, records: &[Value], dataset_version: u64) -> Result<
     CATALOG.plan(request, records, dataset_version)
 }
 
+/// For local dataset validation, count the source rows in each DPO group
+/// and report any skipped examples before computing a training schedule.
+pub fn plan_for_validation(request: &Value, records: &[Value]) -> Result<Value> {
+    let mut req = training_request(request, None)?;
+    req.recipe.validate_dpo_rows = req.recipe.dpo_v5;
+    CATALOG.plan_inner(req, records, 1, None, None)
+}
+
 pub fn plan_with_rule(
     request: &Value,
     records: &[Value],
@@ -149,6 +160,7 @@ impl Catalog {
         let mut req =
             Request::parse(&json!({"recipe":recipe,"dataset":"preview","name":"preview"}))?;
         req.recipe.sft_v3 = req.recipe.kind == "sft";
+        req.recipe.dpo_v5 = req.recipe.kind == "dpo";
         let model = self.model_for(&req)?;
         req.recipe.image_grid = media::validate(record, &req.recipe, model)?;
         let recipe = &req.recipe;
@@ -281,7 +293,11 @@ impl Catalog {
             }
             images
         };
-        req.recipe.image_grid = has_images && matches!(saved_rule, None | Some("auto@4"));
+        req.recipe.image_grid = has_images
+            && matches!(
+                saved_rule,
+                None | Some("auto@4" | schedule::DPO_RULE_VERSION)
+            );
         if saved_rule == Some("auto@4") && !has_images {
             return Err(invalid(format!(
                 "Unsupported saved {} rule 'auto@4' without image records",
@@ -458,7 +474,7 @@ fn training_request(request: &Value, saved_rule: Option<&str>) -> Result<Request
     let mut req = Request::parse(request)?;
     req.recipe.sft_v3 = match (req.recipe.kind.as_str(), saved_rule) {
         ("sft", Some("auto@3")) => true,
-        (_, Some("auto@2")) => false,
+        ("dpo", Some(schedule::DPO_RULE_VERSION)) | (_, Some("auto@2")) => false,
         (kind, None | Some("auto@4")) => kind == "sft",
         (kind, Some(rule)) => {
             return Err(invalid(format!(
@@ -467,6 +483,8 @@ fn training_request(request: &Value, saved_rule: Option<&str>) -> Result<Request
             )))
         }
     };
+    req.recipe.dpo_v5 =
+        req.recipe.kind == "dpo" && matches!(saved_rule, None | Some(schedule::DPO_RULE_VERSION));
     if req.recipe.off_policy() {
         return Err(unsupported(
             "Off-policy distillation requires an inference endpoint and labeling eval",

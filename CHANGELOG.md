@@ -7,9 +7,72 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
-- Chat with, serve and pin locally trained models by name.
-- Preview SFT memory, stream large datasets and calibrate local PyTorch training.
-- Train experimental MLX adapters with a 4-bit or 8-bit frozen base.
+## [0.13.0] - 2026-12-29
+
+- Speed up B300 startup and large Qwen3.5 LoRA batches ([#340](https://github.com/Gradiated/grad/pull/340))
+- Improve local training setup, model handoff and concurrent Metal serving ([#349](https://github.com/Gradiated/grad/pull/349))
+- Place local inference on available Linux GPUs and improve private worker recovery ([#332](https://github.com/Gradiated/grad/pull/332))
+- Enforce cloud workspace retention and preserve saved model artifacts ([#329](https://github.com/Gradiated/grad/pull/329))
+- Honor pinned eval samples and preserve file import retry keys and metadata across SDKs ([#330](https://github.com/Gradiated/grad/pull/330))
+
+### Changed
+
+- Prepare dependencies ahead of time with `grad doctor --prepare-training mlx` or `torch`.
+- Managed Apple Silicon serving can run up to four requests concurrently.
+- Local training highlights memory fit and shows how to chat with or serve the finished model.
+- Local listings group versions by name. Use `grad models search NAME --local` for full IDs.
+- `grad ps` shows request counts and reports Metal layer placement when available.
+
+### Fixed
+
+- Python evals now dry-run local scorers on the pinned dataset version.
+- File imports honor retry keys and support dataset metadata in all four SDKs. Upgrade the server first. Rust callers can add `..Default::default()` to existing `ImportFileOptions` and `CreateImportRequest` literals.
+
+## [0.12.1] - 2026-12-28
+
+- Recover interrupted local runs and show what private workers are training ([#324](https://github.com/Gradiated/grad/pull/324))
+- Keep tool calls when importing OpenTelemetry traces ([#309](https://github.com/Gradiated/grad/pull/309))
+
+### Fixed
+
+- CUDA and ROCm training reuse Python 3.12 when its development headers are installed. Otherwise online training downloads a managed Python. Offline training and calibration keep using the installed interpreter. For offline setup, install Python 3.12 with headers or run `uv python install 3.12` and cache the training dependencies before disconnecting.
+- Training workers replay up to 64 buffered steps after a connection outage.
+- Managed training checks for hidden or missing GPUs before downloading CUDA or ROCm dependencies.
+- `grad doctor` detects unreadable local workspace databases and suggests recovery steps.
+- Private workers report duplicate starts and warn before queuing on a machine that has never polled.
+- Failed runs now suggest recovery commands for the machine that ran them.
+
+## [0.12.0] - 2026-12-27
+
+### Upgrading
+
+**Breaking change for registered training machines.** A registered worker on 0.11.0 cannot claim jobs from a 0.12.0 server, and a 0.12.0 worker cannot claim jobs from a 0.11.0 server. A version mismatch can look like a rejected registration. Upgrading a server during training can interrupt active jobs. ([#322](https://github.com/Gradiated/grad/pull/322))
+
+1. On each registered machine, run `grad worker drain NAME` and wait for the current job to finish and the worker to exit.
+2. Upgrade the worker CLI to 0.12.0 while the worker is stopped.
+   - If you self-host, upgrade all server replicas to 0.12.0 before restarting workers. Route `/v1/workers` and its subpaths to the workspace API over HTTPS. Keep `/v1/trainer-jobs/` private for platform workers.
+   - If you use Grad Cloud, wait until the service supports registered workers before starting the new CLI worker. Grad handles the server upgrade.
+3. Restart each worker using its original `grad worker start` command and environment. Preserve `--device` and `--detach` if used. Omitting `--device` can select a different GPU.
+
+## [0.11.0] - 2026-12-27
+
+### Upgrading
+
+- Before submitting managed Cloud training, set a positive `--max-cost-usd` or `max_cost_usd` in the run file, including in scripts. Preview costs with `--plan`. ([#318](https://github.com/Gradiated/grad/pull/318))
+- Run `grad login` again to enable workspace reporting for new local text SFT runs. Grad shares progress and settings, saves LoRA models for the workspace and backs up recovery checkpoints for your account when permitted. Training examples stay on the device. ([#319](https://github.com/Gradiated/grad/pull/319))
+
+### Local and private compute
+
+- Choose `--compute local` or `--compute cloud` per command. Use saved model versions with `grad chat`, `grad infer` or local `grad serve`.
+- Register a training machine with `grad worker start --name lab --detach` and submit with `grad train --compute lab`. Grad stages the input in the workspace. The machine connects outbound and jobs wait for it without falling back to paid compute. ([#320](https://github.com/Gradiated/grad/pull/320))
+- Follow or cancel local runs from another machine. Use `grad runs sync` after working offline and `grad checkpoints restore` to resume with the original input.
+- Preview a local file without uploading it, import earlier standalone runs with `grad runs import`, and find workspace versions with `grad models list`.
+- Preview memory use, calibrate local PyTorch training, stream large datasets, and train experimental MLX adapters on a 4-bit or 8-bit frozen base. These changes were prepared for 0.10.1 and first ship here. ([#314](https://github.com/Gradiated/grad/pull/314))
+
+### SDK and validation
+
+- Python now raises `EvalFailedError` when a cancelled evaluation is awaited. ([#317](https://github.com/Gradiated/grad/pull/317))
+- Python and GRPO `json` scores reject non-finite numbers, unpaired surrogates, non-JSON whitespace and nesting beyond 127 levels. GRPO ignores leading `<think>` blocks. Use `json_fenced` for Markdown blocks and put the closing fence on its own line. ([#282](https://github.com/Gradiated/grad/pull/282))
 
 ## [0.10.0] - 2026-12-24
 

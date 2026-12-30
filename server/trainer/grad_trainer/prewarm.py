@@ -57,15 +57,16 @@ Run = tuple[Shape, int, int, bool]
 
 
 def passes(shapes: Sequence[Shape] = SHAPES) -> list[Run]:
-    """(head layout, rows, tokens per row, use_cache) to run, most costly first, so a warm-up stopped
+    """(head layout, rows, tokens per row, use_cache) to run, head layouts first, so a warm-up stopped
     part way (a job arrived) has done what saves the most."""
-    runs = [(shape, 2, 512, use_cache) for shape in shapes for use_cache in (True, False)]
+    # The uncached batch must be large enough to exercise the training convolution.
+    runs = [(shape, 2, 512 if use_cache else 4096, use_cache) for shape in shapes for use_cache in (True, False)]
     runs += [(shapes[0], 1, tokens, False) for tokens in L2NORM_TOKENS]
     runs += [(shape, rows, 64, False) for shape in shapes for rows in ROWS if rows != 2]
     return runs
 
 #: Bump to rewarm every worker when the warm-up itself changes.
-VERSION = 1
+VERSION = 4
 
 _PACKAGES = ("torch", "triton", "fla-core", "transformers")
 _MODULES = ("torch", "triton", "fla", "transformers")  # what those packages import as
@@ -139,7 +140,8 @@ def marker_name(gpu_name: str, versions: Mapping[str, str | None] | None = None)
     if versions is None:
         versions = {name: _version(name) for name in _PACKAGES}
     key = json.dumps(
-        {"version": VERSION, "gpu": gpu_name, "packages": dict(versions), "passes": passes()},
+        {"version": VERSION, "gpu": gpu_name, "packages": dict(versions), "passes": passes(),
+         "causal_conv1d": importlib.util.find_spec("causal_conv1d") is not None},
         sort_keys=True,
     )
     return f"grad-prewarm-{hashlib.sha256(key.encode()).hexdigest()[:16]}.done"
@@ -169,7 +171,10 @@ def warm(device: Any, runs: Sequence[Run] | None = None, *, hidden: int = 256) -
     from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5TextConfig
     from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5TextModel
 
-    dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
+    from .backends import torch_common as tc
+
+    dtype = tc.pick_dtype(device)
+    fused = dtype == torch.bfloat16 and tc.native_cuda_bf16(device)
     models: dict[Shape, Any] = {}
     for shape, rows, tokens, use_cache in passes() if runs is None else runs:
         if shape not in models:
@@ -188,13 +193,29 @@ def warm(device: Any, runs: Sequence[Run] | None = None, *, hidden: int = 256) -
                 linear_key_head_dim=key_dim,
                 linear_value_head_dim=value_dim,
             )
-            models[shape] = Qwen3_5TextModel(config).to(device=device, dtype=dtype).train()
+            model = Qwen3_5TextModel(config).to(device=device, dtype=dtype).train()
+            if fused:
+                from .backends import qwen_kernels
+
+                qwen_kernels.install(model.requires_grad_(False))
+            models[shape] = model
         embeds = torch.randn(rows, tokens, hidden, device=device, dtype=dtype, requires_grad=True)
         mask = torch.ones(rows, tokens, device=device, dtype=torch.long)
         mask[1:, tokens // 2 :] = 0  # right padding, as collate_packed pads rows
-        out = models[shape](inputs_embeds=embeds, attention_mask=mask, use_cache=use_cache)
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=fused):
+            out = models[shape](inputs_embeds=embeds, attention_mask=mask, use_cache=use_cache)
         out.last_hidden_state.float().square().mean().backward()
         del embeds, mask, out
+    if fused:
+        # One frozen output chunk at the catalog's Qwen3.5 vocabulary
+        # warms both halves of fused cross-entropy, including the VJP.
+        head = torch.nn.Linear(hidden, 248320, bias=False, device=device, dtype=dtype).requires_grad_(False)
+        rows = tc._ce_rows(head, None)
+        h = torch.randn(rows, hidden, device=device, dtype=dtype, requires_grad=True)
+        targets = torch.arange(rows, device=device)
+        with tc.autocast(device):
+            loss, _ = tc.chunked_cross_entropy(head, h, targets)
+        loss.sum().backward()
     if device.type == "cuda":
         torch.cuda.synchronize(device)
 
@@ -298,7 +319,8 @@ class Prewarm:
 
     @classmethod
     def start(
-        cls, gpu_name: str, env: Mapping[str, str] | None = None, *, device: str | None = None
+        cls, gpu_name: str, env: Mapping[str, str] | None = None, *,
+        device: str | None = None, compute_fd: int | None = None,
     ) -> "Prewarm | None":
         """Starts the warm-up on ``device`` (the worker's CUDA target) if this worker needs one
         (see ``needed``)."""
@@ -318,9 +340,11 @@ class Prewarm:
             ],
             env=child_env,
             stdin=subprocess.DEVNULL,
+            # Keep the shared GPU reserved even if the driver delays exit after SIGKILL.
+            pass_fds=() if compute_fd is None else (compute_fd,),
             start_new_session=True,  # a terminal's Ctrl-C reaches the worker, which stops it
         )
-        logs.log("info", "prewarming GPU kernels in the background while waiting for a job", pid=process.pid)
+        logs.log("info", "prewarming GPU kernels in the background", pid=process.pid)
         return cls(process)
 
     def alive(self) -> bool:

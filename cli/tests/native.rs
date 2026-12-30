@@ -82,6 +82,8 @@ fn assert_preflight_error(home: &TempDir, args: &[&str], message: &str) {
     fs::set_permissions(&uv, fs::Permissions::from_mode(0o700)).unwrap();
     let output = grad(home)
         .env_remove("GRAD_TRAINER_PYTHON")
+        .env("CUDA_VISIBLE_DEVICES", "-1")
+        .env("HIP_VISIBLE_DEVICES", "")
         .env("PATH", home.path())
         .env("GRAD_SERVER_BIN", "/bin/sh")
         .arg("--json")
@@ -107,10 +109,10 @@ fn assert_preflight_error(home: &TempDir, args: &[&str], message: &str) {
 #[test]
 fn rejects_bad_devices_before_fetching_data_or_installing_a_runtime() {
     let home = tempfile::tempdir().unwrap();
-    let mut invalid = vec!["bogus", "cpu:0", "mps:0", "cuda:-1", "rocm:", "xpu:0"];
-    if cfg!(target_os = "macos") {
-        invalid.extend(["cuda:99", "cuda", "rocm:0", "rocm"]);
-    } else {
+    let mut invalid = vec![
+        "bogus", "cpu:0", "mps:0", "cuda:-1", "rocm:", "xpu:0", "cuda:99", "cuda", "rocm:0", "rocm",
+    ];
+    if !cfg!(target_os = "macos") {
         invalid.push("mps");
     }
     let train = [
@@ -214,6 +216,16 @@ else:
             cli.arg("--qlora");
         }
         let output = cli.output().unwrap();
+        if !output.status.success() && matches!(locks, "gpu" | "gpu,nf4" | "rocm") {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let expected = if locks == "rocm" {
+                "No AMD GPU is visible"
+            } else {
+                "No NVIDIA GPU is visible"
+            };
+            assert!(stderr.contains(expected), "{device}: {stderr}");
+            continue;
+        }
         assert!(
             output.status.success(),
             "{device}: {}",
@@ -255,7 +267,9 @@ fn direct_plan_supports_the_local_alias_and_rejects_nf4_on_cpu() {
     );
     let human = String::from_utf8_lossy(&plan.stdout);
     assert!(
-        human.contains("cpu") && human.contains("Cloud estimate"),
+        human.contains("cpu")
+            && human.contains("no Grad charges")
+            && !human.contains("Cloud estimate"),
         "{human}"
     );
     let linked = grad(&home)
@@ -273,6 +287,97 @@ fn direct_plan_supports_the_local_alias_and_rejects_nf4_on_cpu() {
         "{}",
         String::from_utf8_lossy(&nf4.stderr)
     );
+}
+
+#[test]
+fn direct_dpo_plan_uses_the_numbers_written_to_the_snapshot() {
+    use serde_json::{json, Value};
+
+    let home = tempfile::tempdir().unwrap();
+    let turn = |v: Value| json!({"role":"assistant","content":[{"type":"text","text":v}]});
+    let a = turn(json!([1e20]));
+    let b = turn(json!("[100000000000000000000]"));
+    let direct = json!({"chosen":[a,a],"rejected":[b,b]});
+    let side = |role: &str, output: Value| {
+        json!({
+            "schema":"grad.trajectory/1","group_id":"pair","role":role,
+            "input":{"messages":[{"role":"user","content":"Q"}]},
+            "output":{"turns":[output]}
+        })
+    };
+    let chosen = side("chosen", a);
+    let rejected = side("rejected", b);
+    fs::write(
+        home.path().join("train.jsonl"),
+        format!("{direct}\n{chosen}\n{rejected}\n"),
+    )
+    .unwrap();
+    let plan = || {
+        grad(&home)
+            .args([
+                "train",
+                "--local",
+                "--device",
+                "cpu",
+                "--plan",
+                "--recipe",
+                "dpo",
+                "--model",
+                "test/tiny-qwen3",
+                "--name",
+                "tiny",
+                "--dataset",
+                "train.jsonl",
+                "--eval-fraction",
+                "0",
+                "--json",
+            ])
+            .output()
+            .unwrap()
+    };
+    let output = plan();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    // The promptless row is skipped. The trajectory responses differ because
+    // the serialized float renders as [1e+20], not as an integer.
+    assert_eq!(result["data"]["usable_records"], 1);
+
+    // Insert the original number token directly. Going through json! first
+    // would already turn it into the very float this test distinguishes.
+    let digits = "18446744073709551617";
+    let raw = json!({"prompt":"private prompt","chosen":[turn(json!(["TOKEN"]))],
+        "rejected":[turn(json!(format!("[{digits}]")))]});
+    let source = raw.to_string().replace("\"TOKEN\"", digits);
+    fs::write(home.path().join("train.jsonl"), source).unwrap();
+    let output = plan();
+    assert!(!output.status.success());
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert!(err.contains("are identical"), "{err}");
+    assert!(!err.contains("private prompt") && !err.contains(digits));
+
+    // An unpaired trajectory is skipped without preventing the valid row
+    // from training, even if its response contains a wide integer.
+    let orphan = side("chosen", turn(json!("TOKEN")))
+        .to_string()
+        .replace("\"TOKEN\"", digits);
+    let valid = json!({"prompt":"Q","chosen":"yes","rejected":"no"});
+    fs::write(
+        home.path().join("train.jsonl"),
+        format!("{valid}\n{orphan}\n"),
+    )
+    .unwrap();
+    let output = plan();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["data"]["usable_records"], 1);
 }
 
 #[test]

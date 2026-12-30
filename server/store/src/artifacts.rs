@@ -28,7 +28,7 @@ pub(crate) fn serving_copy_key(
 }
 
 impl crate::Objects {
-    async fn verify_release(
+    pub(crate) async fn verify_release(
         &self,
         key: &str,
         sha: &[u8; 32],
@@ -255,7 +255,7 @@ pub(crate) async fn register_import(
     let version = format!("{day}-{seq}");
     let id = format!("{name}@{version}");
     tx.execute("INSERT INTO grad_artifacts(id,workspace_id,kind,name,version,version_day,version_seq,base_model,recipe_kind,format,
-        storage_key,sha256,size_bytes,manifest,created_at) VALUES($1,$2,'release',$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,now())",
-        &[&id,&ws,&name,&version,&day,&seq,&model,&recipe,&format,&key,&sha,&size,&manifest]).await?;
+        storage_key,sha256,size_bytes,manifest,run_id,created_at) VALUES($1,$2,'release',$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,now())",
+        &[&id,&ws,&name,&version,&day,&seq,&model,&recipe,&format,&key,&sha,&size,&manifest,&artifact["provenance"]["run_id"].as_str()]).await?;
     Ok(id)
 }

@@ -151,7 +151,11 @@ pub async fn login(ctx: &Ctx, args: LoginArgs) -> CliResult {
     }
 }
 
-async fn verify_bearer(base_url: &str, token: &str, label: &str) -> CliResult<()> {
+async fn verify_bearer(
+    base_url: &str,
+    token: &str,
+    label: &str,
+) -> CliResult<Option<grad_sdk::WhoamiResponse>> {
     let builder = Client::builder()
         .ignore_env(true)
         .ignore_config_file(true)
@@ -165,7 +169,12 @@ async fn verify_bearer(base_url: &str, token: &str, label: &str) -> CliResult<()
     };
     let client = builder.build()?;
     match client.models().list().await {
-        Ok(_) => Ok(()),
+        Ok(_) => Ok(
+            tokio::time::timeout(std::time::Duration::from_secs(3), client.whoami())
+                .await
+                .ok()
+                .and_then(Result::ok),
+        ),
         Err(e @ (SdkError::Authentication(_) | SdkError::PermissionDenied(_))) => {
             let mut err = CliError::from(e);
             err.exit = EXIT_AUTH;
@@ -206,11 +215,12 @@ async fn login_api_key(
             "the API key contains spaces or control characters",
         ));
     }
-    let mut verified = false;
-    if !args.no_verify {
-        verify_bearer(&base_url, &key, "API key").await?;
-        verified = true;
-    }
+    let verified = !args.no_verify;
+    let owner = if verified {
+        verify_bearer(&base_url, &key, "API key").await?
+    } else {
+        None
+    };
     let lock_target = path.clone();
     let _lock = tokio::task::spawn_blocking(move || ConfigFile::lock(&lock_target))
         .await
@@ -220,22 +230,13 @@ async fn login_api_key(
                 format!("could not acquire OAuth config lock: {}", e),
             )
         })??;
-    let mut file = ConfigFile::load(&path)?;
+    let file = ConfigFile::load(&path)?;
     let mut profile = file.profiles.get(&name).cloned().unwrap_or(existing);
     profile.base_url = Some(base_url.clone());
     profile.clear_oauth();
     profile.api_key = Some(key.clone());
-    file.profiles.insert(name.clone(), profile);
-    if name == DEFAULT_PROFILE {
-        file.default_profile = None;
-    }
-    let selected_cloud = super::inference::target::login(&mut file, &name, &base_url);
-    file.save(&path)?;
-    if selected_cloud {
-        ctx.out
-            .line("Inference target: cloud (use grad target local to switch back)");
-    }
-    tighten_config_dir(&path);
+    crate::direct::tracking::bind_login(ctx, &mut profile, owner);
+    save_login(ctx, &path, file, &name, profile)?;
     let out = &ctx.out;
     out.line(format!(
         "✓ Logged in to {} as profile '{}' (key {}{})",
@@ -326,11 +327,12 @@ async fn login_oauth(
         }
     };
 
-    let mut verified = false;
-    if !args.no_verify {
-        verify_bearer(&base_url, &outcome.tokens.access_token, "OAuth token").await?;
-        verified = true;
-    }
+    let verified = !args.no_verify;
+    let owner = if verified {
+        verify_bearer(&base_url, &outcome.tokens.access_token, "OAuth token").await?
+    } else {
+        None
+    };
 
     let saved_scope = granted_scope(&outcome.scope, outcome.tokens.scope.as_deref()).to_owned();
     let masked_token = mask(&outcome.tokens.access_token);
@@ -349,7 +351,7 @@ async fn login_oauth(
                 format!("could not acquire OAuth config lock: {}", e),
             )
         })??;
-    let mut file = ConfigFile::load(&path)?;
+    let file = ConfigFile::load(&path)?;
     let mut profile = file.profiles.get(&name).cloned().unwrap_or(existing);
     profile.base_url = Some(base_url.clone());
     profile.api_key = None;
@@ -381,17 +383,8 @@ async fn login_oauth(
             profile.extra[crate::oauth::OAUTH_SESSION_ID_KEY].clone(),
         );
     }
-    file.profiles.insert(name.clone(), profile);
-    if name == DEFAULT_PROFILE {
-        file.default_profile = None;
-    }
-    let selected_cloud = super::inference::target::login(&mut file, &name, &base_url);
-    file.save(&path)?;
-    if selected_cloud {
-        ctx.out
-            .line("Inference target: cloud (use grad target local to switch back)");
-    }
-    tighten_config_dir(&path);
+    crate::direct::tracking::bind_login(ctx, &mut profile, owner);
+    save_login(ctx, &path, file, &name, profile)?;
 
     let out = &ctx.out;
     out.line(format!(
@@ -426,6 +419,26 @@ async fn login_oauth(
         "has_refresh_token": has_refresh,
         "scope": saved_scope,
     }))
+}
+
+fn save_login(
+    ctx: &Ctx,
+    path: &Path,
+    mut file: ConfigFile,
+    name: &str,
+    profile: Profile,
+) -> CliResult {
+    file.profiles.insert(name.to_owned(), profile);
+    if name == DEFAULT_PROFILE {
+        file.default_profile = None;
+    }
+    file.save(path)?;
+    tighten_config_dir(path);
+    if super::inference::target::defaults_to_cloud(&file, name) {
+        ctx.out
+            .line("Inference defaults to cloud. Use --local to run on this machine.");
+    }
+    Ok(())
 }
 
 pub async fn logout(ctx: &Ctx) -> CliResult {

@@ -17,7 +17,9 @@ git clone https://github.com/Gradiated/grad && cd grad
 mise install
 pnpm -C server/ui install --frozen-lockfile
 pnpm -C server/ui exec vite build
-cargo build --locked --bin grad --bin grad-server --bin grad-test-stack
+# Separate builds keep the CLI's JSON parsing features out of the server.
+cargo build --locked -p grad-cli --bin grad
+cargo build --locked -p grad-server -p grad-test-stack --bin grad-server --bin grad-test-stack
 ```
 
 If you want to run the live SDK, CLI, or Web UI browser tests, also install the reference worker's Python dependencies (`jsonschema`, `pyarrow`, and `duckdb`) using the mise-managed Python:

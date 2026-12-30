@@ -33,6 +33,43 @@ pub(super) fn canonical(id: &str) -> CliResult<String> {
     Ok(id)
 }
 
+fn show_library(ctx: &Ctx, artifacts: &[crate::native::library::Artifact]) {
+    if ctx.out.json || artifacts.is_empty() {
+        return;
+    }
+    let mut groups = BTreeMap::new();
+    for a in artifacts {
+        let (chosen, count) = groups.entry(&a.name).or_insert((a, 0));
+        *count += 1;
+        if a.selected {
+            *chosen = a;
+        }
+    }
+    ctx.out.line("\nTrained models");
+    for (name, (a, count)) in groups {
+        let version = a.id.split_once('@').map(|(_, v)| v).unwrap_or(&a.id);
+        let short = if version.len() == 64 && version.bytes().all(|b| b.is_ascii_hexdigit()) {
+            &version[..10]
+        } else {
+            version
+        };
+        let status = if a.size_bytes == 0 {
+            "missing"
+        } else if a.selected {
+            "selected"
+        } else {
+            "no selection"
+        };
+        let label = if count == 1 { "version" } else { "versions" };
+        ctx.out.line(format!(
+            "{name}  {}  {count} {label}  {short} · {status}",
+            a.base_model
+        ));
+    }
+    ctx.out
+        .line("Full version IDs: grad models search NAME --local");
+}
+
 pub(super) async fn inspect(
     ctx: &Ctx,
     target: Target,
@@ -48,6 +85,15 @@ pub(super) async fn inspect(
                 a.id, a.format, a.base_model, a.size_bytes
             ));
             return ctx.out.done(&a);
+        }
+    }
+    if target == Target::Cloud {
+        if let Some(raw) = id.as_deref().filter(|s| !s.contains('/')) {
+            let config = grad_sdk::ConfigFile::load(&super::auth::config_path()?)?;
+            let (_, client) = super::cloud::access(ctx, &config)?;
+            return ctx
+                .out
+                .done(&super::workspace::show(ctx, &client, raw).await?);
         }
     }
     let id = id.as_deref().map(canonical).transpose()?;
@@ -103,7 +149,11 @@ pub(super) async fn inspect(
         }));
     }
     if target == Target::Local && id.is_none() && recipe.is_none() {
-        for a in crate::native::library::list()? {
+        let artifacts = crate::native::library::list()?;
+        if query.is_none() {
+            show_library(ctx, &artifacts);
+        }
+        for a in artifacts {
             if query
                 .as_ref()
                 .is_some_and(|q| !a.id.contains(&q.to_ascii_lowercase()))
@@ -117,10 +167,12 @@ pub(super) async fn inspect(
             } else {
                 ""
             };
-            ctx.out.line(format!(
-                "{}  {}  {}  {status}",
-                a.id, a.format, a.base_model
-            ));
+            if query.is_some() {
+                ctx.out.line(format!(
+                    "{}  {}  {}  {status}",
+                    a.id, a.format, a.base_model
+                ));
+            }
             let mut item = serde_json::to_value(&a).map_err(crate::native::err)?;
             item["target"] = "local".into();
             item["cached_locally"] = (a.size_bytes > 0).into();
@@ -135,6 +187,64 @@ pub(super) async fn inspect(
     } else {
         ctx.out.done(&rows)
     }
+}
+
+// Keep the training catalog's existing fields and order. The extra rows
+// describe validated text artifacts, never deployment aliases or manifests.
+pub(in crate::commands) async fn saved(
+    ctx: &Ctx,
+    c: &grad_sdk::Client,
+    rows: &mut Vec<serde_json::Value>,
+) -> CliResult {
+    let standalone = crate::local::selected(&ctx.global)?;
+    let workspace = crate::direct::tracking::workspace(c);
+    if !standalone && workspace.is_none() {
+        return Ok(());
+    }
+    let local = match crate::native::library::list() {
+        Ok(local) => local,
+        Err(e) if standalone => return Err(e),
+        Err(_) => {
+            ctx.out
+                .warn("Could not check which workspace models are cached locally.");
+            Vec::new()
+        }
+    };
+    if standalone {
+        show_library(ctx, &local);
+        for a in local {
+            rows.push(serde_json::json!({"id":a.id,"base_model":a.base_model,"format":a.format,"sha256":a.sha256,"cached_locally":a.size_bytes>0,"target":"local"}));
+        }
+    } else {
+        let versions = match c.artifacts().list_all(&Default::default()).await {
+            Ok(versions) => versions,
+            Err(e) if e.status() == 403 => return Ok(()),
+            Err(_) => {
+                ctx.out
+                    .warn("Could not list saved models. Use grad artifacts list to retry.");
+                return Ok(());
+            }
+        };
+        for a in versions {
+            if Some(&a.workspace_id) != workspace.as_ref()
+                || !matches!(
+                    a.format,
+                    grad_sdk::ArtifactFormat::PeftLora
+                        | grad_sdk::ArtifactFormat::MergedSafetensors
+                )
+            {
+                continue;
+            }
+            let cached = local
+                .iter()
+                .any(|b| b.sha256 == a.sha256 && b.size_bytes > 0);
+            let suffix = if cached { " · cached" } else { "" };
+            ctx.out
+                .line(format!("{}  {}  workspace{suffix}", a.id, a.base_model));
+            rows.push(serde_json::json!({"id":a.id,"base_model":a.base_model,"format":a.format,"sha256":a.sha256,"cached_locally":cached,"workspace_id":a.workspace_id,"run_id":a.run_id}));
+        }
+    }
+    Ok(())
 }
 
 #[test]

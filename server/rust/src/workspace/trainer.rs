@@ -29,7 +29,7 @@ pub async fn supervise(root: &Path) -> io::Result<()> {
     let mode = if job["config"]["adapter"]["quantization"] == "nf4" {
         Runtime::Nf4
     } else {
-        Runtime::Standard
+        Runtime::Training
     };
     let cache = root
         .parent()

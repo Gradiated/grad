@@ -1059,6 +1059,9 @@ if req["action"] == "train":
         "estimated_steps": 5, "min_gpu_memory_gb": 16,
         "device": {"id": req["device"], "name": "Example GPU", "memory_gib": 24}
     }))
+elif req["action"] == "prepare_training":
+    assert req == {"action":"prepare_training","engine":"torch"}
+    print(json.dumps({"id":"mps","name":"Apple Metal","engine":"torch"}))
 elif req["action"] == "device":
     print(json.dumps({"id":"cuda:1", "name":"Example GPU", "memory_gib":24}))
 elif req["action"] == "serve":
@@ -1123,6 +1126,24 @@ fn native_runtime_handles_local_bundles_and_reports_launch_failures() {
 
 #[cfg(unix)]
 #[test]
+fn doctor_can_prepare_training_without_a_model_or_login() {
+    let sb = Sandbox::new("doctor-prepare");
+    let r = run(
+        native_command(&sb, None),
+        &["doctor", "--prepare-training", "torch", "--json"],
+    );
+    expect(&r, 0);
+    let response: serde_json::Value = serde_json::from_str(&r.stdout).unwrap();
+    assert_eq!(response["data"]["id"], "mps");
+    assert_eq!(response["data"]["engine"], "torch");
+    expect(
+        &run(sb.grad(None), &["doctor", "--prepare-training", "unknown"]),
+        2,
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn direct_plan_shows_the_selected_gpu() {
     let sb = Sandbox::new("direct-gpu");
     std::fs::write(
@@ -1130,8 +1151,11 @@ fn direct_plan_shows_the_selected_gpu() {
         r#"{"messages":[{"role":"user","content":"hey"},{"role":"assistant","content":"hello"}]}"#,
     )
     .unwrap();
+    // A fake Python supplies the GPU independently of host device nodes.
+    let mut cmd = native_command(&sb, None);
+    cmd.env("GRAD_TRAINER_PYTHON", sb.path("uv"));
     let r = run(
-        native_command(&sb, None),
+        cmd,
         &[
             "train",
             "--direct",
@@ -2054,6 +2078,10 @@ fn cancel_and_resume_by_name_never_pick_one_of_several_runs() {
                 run_obj("run_old", "dup", "running"),
                 run_obj("run_done", "dup", "completed"),
                 run_obj("run_solo", "solo", "running"),
+                {"id":"run_private","name":"private","status":"failed","compute":"lab"},
+                run_obj("run_cloud1", "private", "stopped_budget"),
+                {"id":"run_local","name":"mixed","status":"failed","compute":"local"},
+                run_obj("run_cloud2", "mixed", "failed"),
                 run_obj("run_s1", "stopped", "stopped_budget"),
                 run_obj("run_s2", "stopped", "cancelled"),
             ], "next_cursor": null}),
@@ -2103,6 +2131,32 @@ fn cancel_and_resume_by_name_never_pick_one_of_several_runs() {
         "{}",
         r.stderr
     );
+    expect(
+        &run(sb.grad(u), &["runs", "resume", "stopped", "--latest"]),
+        0,
+    );
+    assert!(srv.last("POST", "/v1/runs/run_s1/resume").is_some());
+    for (name, newest, older, hint) in [
+        ("private", "run_private", "run_cloud1", "--compute lab"),
+        ("mixed", "run_local", "run_cloud2", "--resume RUN_DIR"),
+    ] {
+        let ambiguous = run(sb.grad(u), &["runs", "resume", name]);
+        expect(&ambiguous, 5);
+        assert!(ambiguous.stderr.contains(newest) && ambiguous.stderr.contains(older));
+        let latest = run(
+            sb.grad(u),
+            &["runs", "resume", name, "--latest", "--max-cost-usd", "5"],
+        );
+        expect(&latest, 2);
+        assert!(
+            latest.stderr.contains(newest) && latest.stderr.contains(hint),
+            "{}",
+            latest.stderr
+        );
+        for id in [newest, older] {
+            assert!(srv.last("POST", &format!("/v1/runs/{id}/resume")).is_none());
+        }
+    }
     let r = run(sb.grad(u), &["runs", "resume", "run_s2"]);
     expect(&r, 0);
     assert!(r.stdout.contains("next attempt"), "{}", r.stdout);
@@ -6438,6 +6492,7 @@ fn checkpoints_update_and_console_url_and_sampled_usage() {
 
 #[test]
 fn doctor_checks_health_models_permissions_and_failures() {
+    use std::fs;
     let sb = Sandbox::new("doctor");
     let srv = MockServer::start(|req: &Recorded| match (req.method.as_str(), req.path()) {
         ("GET", "/health/ready") => {
@@ -6514,6 +6569,50 @@ fn doctor_checks_health_models_permissions_and_failures() {
         "{}",
         srv_check
     );
+
+    let db = sb
+        .dir
+        .join("data/gradiated/local/workspace/workspace.sqlite3");
+    assert!(!db.exists(), "doctor should not create a workspace");
+    fs::create_dir_all(db.parent().unwrap()).unwrap();
+    fs::write(&db, b"not a database").unwrap();
+    let broken = run(sb.grad(None), &["doctor", "--json"]);
+    expect(&broken, 1);
+    let diagnostics = broken.err_json();
+    let local = diagnostics["error"]["details"]["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "local")
+        .unwrap();
+    assert_eq!(local["status"], "fail");
+    assert!(local["detail"]
+        .as_str()
+        .unwrap()
+        .contains("workspace.sqlite3"));
+    assert!(local["hint"].as_str().unwrap().contains("back up"));
+    assert_eq!(fs::read(&db).unwrap(), b"not a database");
+    fs::remove_file(&db).unwrap();
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch("CREATE TABLE sample(id INTEGER)")
+        .unwrap();
+
+    let lock = rusqlite::Connection::open(&db).unwrap();
+    lock.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    let busy = run(sb.grad(None), &["doctor", "--json"]);
+    expect(&busy, 0);
+    let diagnostics = busy.json();
+    let local = diagnostics["data"]["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "local")
+        .unwrap();
+    assert_eq!(local["status"], "warn");
+    assert!(local["detail"].as_str().unwrap().contains("busy"));
+    assert!(!local["hint"].as_str().unwrap().contains("restor"));
+    drop(lock);
 
     // 2. Permissive 0644 config file triggers a warning in both `grad doctor` and `grad config show`.
     #[cfg(unix)]
@@ -8923,4 +9022,42 @@ fn workspace_project_discovery() {
         script(&["run", "--project", "override", "repo/nested/a.py"]),
         "override"
     );
+}
+
+#[test]
+fn trained_model_download_is_bound_to_the_resolved_metadata() {
+    let sb = Sandbox::new("workspace-download");
+    let srv = MockServer::start(move |r| match r.path() {
+        "/v1/artifacts/support%40v1" => Reply::json(
+            200,
+            json!({"id":"support@v1","workspace_id":"alpha","name":"support","version":"v1","sha256":"b".repeat(64),"format":"peft_lora","size_bytes":7}),
+        ),
+        "/v1/artifacts/support%40v1/download" => Reply::bytes(
+            200,
+            vec![("x-artifact-sha256", mock::sha256_hex(b"changed"))],
+            b"changed".to_vec(),
+        ),
+        _ => handler(r),
+    });
+    let args = ["models", "pull", "support@v1"];
+    let result = run(
+        sb.grad(Some(&srv.url)),
+        &["models", "pull", "support@v1", "--offline"],
+    );
+    assert_ne!(result.code, 0);
+    assert!(srv.requests().is_empty());
+    let result = run(sb.grad(Some(&srv.url)), &args);
+    assert_ne!(result.code, 0);
+    assert!(
+        result.stderr.contains("differs from the selected"),
+        "{}",
+        result.stderr
+    );
+    assert_eq!(srv.requests().len(), 2);
+    assert!(!sb
+        .path(&format!(
+            "data/gradiated/local/inference-v2/downloads/{}.grad.tar.gz",
+            "b".repeat(64)
+        ))
+        .exists());
 }

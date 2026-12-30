@@ -16,6 +16,7 @@ fn fingerprint() -> &'static str {
         hash.update(include_bytes!("launch.rs"));
         hash.update(include_bytes!("engine.rs"));
         hash.update(b"short-prefill-v1");
+        hash.update(assets::gpu::runtime().unwrap_or("cpu"));
         hash.update(serde_json::to_vec(&*HARDWARE).expect("hardware descriptor"));
         hex::encode(hash.finalize())
     });
@@ -31,7 +32,11 @@ pub(super) fn lookup(id: &str, q: &str, context: u32) -> Option<Execution> {
     let db =
         Connection::open_with_flags(database().ok()?, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
     db.busy_timeout(Duration::ZERO).ok()?;
-    read(&db, id, q, context)
+    let profile = read(&db, id, q, context)?;
+    if profile == Execution::CompactCpu && !assets::preferred_binary().ok()?.is_file() {
+        return None;
+    }
+    Some(profile)
 }
 
 fn read(db: &Connection, id: &str, q: &str, context: u32) -> Option<Execution> {
@@ -76,13 +81,17 @@ fn save(
 
 // Normal workers share the reservation for their lifetime. Calibration holds
 // it exclusively across all trials, including gaps between measurements.
+pub fn reservation_path() -> CliResult<PathBuf> {
+    Ok(database()?.with_extension("lock"))
+}
+
 #[cfg(unix)]
 fn reservation() -> CliResult<fs::File> {
     Ok(fs::File::options()
         .create(true)
         .read(true)
         .append(true)
-        .open(database()?.with_extension("lock"))?)
+        .open(reservation_path()?)?)
 }
 
 #[cfg(unix)]
@@ -96,8 +105,12 @@ fn lock_error(error: fs::TryLockError, busy: &str) -> CliError {
 #[cfg(unix)]
 pub fn reserve_worker() -> CliResult<fs::File> {
     let file = reservation()?;
-    file.try_lock_shared()
-        .map_err(|e| lock_error(e, "Calibration is in progress. Retry after it finishes."))?;
+    file.try_lock_shared().map_err(|e| {
+        lock_error(
+            e,
+            "Calibration or a private training job is in progress. Retry after it finishes.",
+        )
+    })?;
     Ok(file)
 }
 
@@ -126,7 +139,7 @@ pub async fn optimize(
     let id = model.pinned().to_owned();
     if matches!(model, ModelRef::Catalog(_)) {
         let state = snapshot().await;
-        let plan = state.recommend(&id, Usage::Text, &opts)?;
+        let plan = state.recommend(&id, Usage::Calibration, &opts)?;
         if !assets::variant(&id, plan.quant)?.1 {
             return Err(err(format!(
             "Run grad models pull {id} --engine llama-cpp --quantization {} before calibrating.",
@@ -142,7 +155,12 @@ pub async fn optimize(
             "Calibrate a catalog model or registered local version",
         ));
     }
-    let base = prepare(ctx, &model, &opts, Usage::Text).await?;
+    let base = prepare(ctx, &model, &opts, Usage::Calibration).await?;
+    if base.binary != assets::preferred_binary()? {
+        return Err(err(format!(
+            "The preferred runtime is missing. Run grad models pull {id} --engine llama-cpp before calibrating."
+        )));
+    }
     let precision = base.quant.clone();
     let window = base.context;
     let mut candidates = vec![base.clone()];
@@ -160,7 +178,7 @@ pub async fn optimize(
                     engine: Some(LocalEngine::Mlx),
                     ..opts
                 };
-                match prepare(ctx, &model, &mlx, Usage::Text).await {
+                match prepare(ctx, &model, &mlx, Usage::Calibration).await {
                     Ok(spec) => candidates.push(spec),
                     Err(e) => ctx.out.line(format!("Skipping MLX: {}", e.message)),
                 }

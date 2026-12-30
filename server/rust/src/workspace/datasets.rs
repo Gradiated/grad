@@ -269,6 +269,19 @@ async fn versions(
     .await
 }
 
+fn merge_metadata(data: &mut Value, metadata: Value) -> Result<()> {
+    if let Value::Object(fields) = metadata {
+        if !fields.is_empty() {
+            data["metadata"]
+                .as_object_mut()
+                .ok_or_else(Problem::internal)?
+                .extend(fields);
+            data["updated_at"] = store::now().into();
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn append(
     db: &Connection,
     name: &str,
@@ -278,12 +291,7 @@ pub(super) fn append(
 ) -> Result<Value> {
     insert(db, name, json!({}))?;
     let mut data = dataset(db, name)?;
-    if let Value::Object(fields) = metadata {
-        data["metadata"]
-            .as_object_mut()
-            .ok_or_else(Problem::internal)?
-            .extend(fields);
-    }
+    merge_metadata(&mut data, metadata)?;
     let digest = hex::encode(Sha256::digest(
         serde_json::to_vec(&rows).map_err(|_| Problem::internal())?,
     ));
@@ -359,6 +367,7 @@ async fn push(
         _ => return Err(Problem::invalid("Expected dataset records or an upload.")),
     };
     s.db.write(identity, move |db| {
+        datasets::validate_dataset_rubric(&req.metadata)?;
         append(db, &name, req.metadata.into(), rows, None)
     })
     .await
@@ -372,14 +381,31 @@ async fn import(
     Json(body): Json<Value>,
 ) -> Result<(StatusCode, HeaderMap, Json<Value>)> {
     common::check_slug(&name)?;
-    let identity = Identity::new(&headers, &format!("import:{name}"), &body)?;
-    if let Some(job) = s.db.replay(&identity).await? {
+    let scope = format!("import:{name}");
+    let mut canonical = body.clone();
+    canonical.sort_all_objects();
+    let identity = Identity::new(&headers, &scope, &canonical)?;
+    let replay = match s.db.replay(&identity).await {
+        // Existing workspaces hashed the request in its original key order.
+        Err(err) if err.code() == "idempotency_key_reused" => {
+            s.db.replay(&Identity::new(&headers, &scope, &body)?)
+                .await?
+        }
+        result => result?,
+    };
+    if let Some(job) = replay {
         return Ok((
             StatusCode::ACCEPTED,
             common::replay_headers(true),
             Json(job),
         ));
     }
+    let metadata = body.get("metadata").cloned().unwrap_or_else(|| json!({}));
+    datasets::validate_import_metadata(
+        metadata
+            .as_object()
+            .ok_or_else(|| Problem::invalid("Expected dataset metadata to be an object."))?,
+    )?;
     let source = &body["source"];
     if source["kind"] != "upload" || !matches!(body["connector"].as_str(), None | Some("auto")) {
         return Err(Problem::unsupported(
@@ -408,12 +434,18 @@ async fn import(
                 )
                 .optional()?;
             if let Some(job) = existing {
+                let mut data = dataset(db, &name)?;
+                merge_metadata(&mut data, metadata)?;
+                db.execute(
+                    "UPDATE datasets SET body=? WHERE name=?",
+                    params![data, name],
+                )?;
                 return Ok(job);
             }
             let id = store::id("imp");
             let now = store::now();
             let count = rows.len();
-            let data = append(db, &name, json!({}), rows, Some(&id))?;
+            let data = append(db, &name, metadata, rows, Some(&id))?;
             let job = json!({
                 "id":id,"workspace_id":"local","dataset":name,"dataset_id":data["id"],
                 "status":"completed","source":body["source"],"connector":"auto",

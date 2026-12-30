@@ -865,7 +865,7 @@ pub fn prompt_eligibility(command: &Command) -> PromptEligibility {
         | Command::Completion { .. }
         | Command::Docs { .. }
         | Command::InternalTelemetrySend => PromptEligibility::Skip,
-        Command::Train(_) | Command::Deploy(_) | Command::Eval(_) | Command::Doctor => {
+        Command::Train(_) | Command::Deploy(_) | Command::Eval(_) | Command::Doctor { .. } => {
             PromptEligibility::Milestone
         }
         _ => PromptEligibility::Normal,

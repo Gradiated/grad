@@ -894,7 +894,7 @@
           "metadata": {
             "type": "object",
             "additionalProperties": {},
-            "description": "Keys merged into the dataset's metadata."
+            "description": "Keys merged into the dataset's metadata. A custom rubric must be a nonempty list of valid evaluation rubric items."
           }
         },
         "required": [
@@ -1706,6 +1706,7 @@
                           "type": "string",
                           "enum": [
                             "json",
+                            "json_fenced",
                             "non_empty",
                             "exact_match",
                             "final_number",
@@ -1780,6 +1781,7 @@
                   "choice",
                   "json",
                   "json_valid",
+                  "json_fenced",
                   "non_empty",
                   "regex"
                 ],
@@ -1906,6 +1908,7 @@
                             "type": "string",
                             "enum": [
                               "json",
+                              "json_fenced",
                               "non_empty",
                               "exact_match",
                               "final_number",
@@ -2798,6 +2801,7 @@
                           "type": "string",
                           "enum": [
                             "json",
+                            "json_fenced",
                             "non_empty",
                             "exact_match",
                             "final_number",
@@ -2872,6 +2876,7 @@
                   "choice",
                   "json",
                   "json_valid",
+                  "json_fenced",
                   "non_empty",
                   "regex"
                 ],
@@ -2998,6 +3003,7 @@
                             "type": "string",
                             "enum": [
                               "json",
+                              "json_fenced",
                               "non_empty",
                               "exact_match",
                               "final_number",
@@ -4225,6 +4231,7 @@
                   "type": "string",
                   "enum": [
                     "json",
+                    "json_fenced",
                     "non_empty",
                     "exact_match",
                     "final_number",
@@ -4571,6 +4578,7 @@
                   "type": "string",
                   "enum": [
                     "json",
+                    "json_fenced",
                     "non_empty",
                     "exact_match",
                     "final_number",

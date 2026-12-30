@@ -23,9 +23,13 @@ async fn prepare(ctx: &Ctx, args: &mut Value, dir: &Path) -> CliResult<Runtime> 
             ctx,
             &json!({
                 "action": "fetch", "dataset": dataset, "path": path,
-                "device": args["device"], "qlora": args["qlora"],
+                "device": args["device"], "qlora": args["qlora"], "offline": args["offline"],
             }),
-            Runtime::Standard,
+            if args["plan"] == true {
+                Runtime::Standard
+            } else {
+                Runtime::Training
+            },
         )
         .await?;
         path
@@ -60,15 +64,12 @@ async fn prepare(ctx: &Ctx, args: &mut Value, dir: &Path) -> CliResult<Runtime> 
     let snapshot = dir.join(if sft { "records.jsonl" } else { "records.json" });
     let mut writer = BufWriter::new(File::create_new(&snapshot)?);
     let plan = if sft {
-        for row in crate::commands::data::rows(&path)? {
-            let (_, row) = row?;
-            serde_json::to_writer(&mut writer, &row).map_err(std::io::Error::other)?;
-            writer.write_all(b"\n")?;
-        }
-        writer.flush()?;
+        crate::commands::data::snapshot(&path, &mut writer)?;
         grad_core::plan_sft_snapshot(&request, &snapshot, saved_rule.as_deref())
     } else {
-        let records = crate::commands::data::read_records(&path)?;
+        let dpo_snapshot = request["recipe"]["kind"] == "dpo"
+            && matches!(saved_rule.as_deref(), None | Some("auto@5"));
+        let records = crate::commands::data::read_records(&path, dpo_snapshot)?;
         if args["plan"] != true {
             serde_json::to_writer(&mut writer, &records).map_err(std::io::Error::other)?;
             writer.flush()?;
@@ -96,7 +97,7 @@ async fn prepare(ctx: &Ctx, args: &mut Value, dir: &Path) -> CliResult<Runtime> 
     Ok(if args["engine"] == "mlx" && args["plan"] != true {
         Runtime::Mlx
     } else if args["plan"] != true {
-        Runtime::Standard
+        Runtime::Training
     } else if remote {
         // Fetch already installed the runtime. Check the real accelerator.
         Runtime::Probe
@@ -129,7 +130,7 @@ pub async fn calibrate(ctx: &Ctx, model: &str) -> CliResult {
     ctx.out.line(format!(
         "Calibrating {model} with synthetic examples. No runs or adapters will be saved."
     ));
-    let Some(data) = invoke(ctx, &args, Runtime::Standard).await? else {
+    let Some(data) = invoke(ctx, &args, Runtime::Training).await? else {
         return Ok(());
     };
     ctx.out.line(format!(
@@ -160,15 +161,89 @@ pub(super) async fn run(ctx: &Ctx, mut request: Value) -> CliResult {
     } else {
         None
     };
-    let Some(mut data) = invoke(ctx, &request, mode).await? else {
+    let started = std::time::Instant::now();
+    if request["plan"] != true {
+        let engine = if mode == Runtime::Mlx {
+            "MLX"
+        } else {
+            "PyTorch"
+        };
+        ctx.out.note(format!(
+            "Preparing {engine} · checking Python and packages…"
+        ));
+    }
+    let Some(mut data) = super::tracking::execute(ctx, &mut request, mode).await? else {
         return Ok(());
     };
     if let Some(config) = data.get("resolved_config") {
         show_plan(ctx, &data, config);
         return ctx.out.done(&data);
     }
-    publish(ctx, &request["resolved"]["resolved_config"], &mut data);
-    print_result(ctx, &data)
+    let config = &request["resolved"]["resolved_config"];
+    publish(config, &mut data);
+    if ctx.out.json {
+        return print_result(ctx, &data);
+    }
+    if config["recipe_kind"] == "sft" {
+        let name = config["name"].as_str().unwrap_or("model");
+        ctx.out.line(format!(
+            "\n✓ Trained {name} · {:.1}s including setup and export",
+            started.elapsed().as_secs_f64()
+        ));
+        if let Some(summary) = evaluation(&data["evaluation"]) {
+            ctx.out.line(summary);
+        }
+    }
+    print_result(ctx, &data)?;
+    let lines = if let Some(version) = data["version"].as_str() {
+        ctx.out.line(format!("Saved {version}"));
+        crate::commands::local_model::for_version(version)
+    } else if config["model"]
+        .as_str()
+        .is_some_and(|s| s.starts_with("test/"))
+        && data["format"] == "peft_lora"
+    {
+        data["artifact"]
+            .as_str()
+            .map(|path| crate::commands::local_model::demo(Path::new(path)))
+    } else {
+        None
+    };
+    if let Some(lines) = lines {
+        ctx.out.line("");
+        for line in lines {
+            ctx.out.line(line);
+        }
+    }
+    Ok(())
+}
+
+fn evaluation(report: &Value) -> Option<String> {
+    let count = report["eval_examples"].as_u64()?;
+    if count == 0 {
+        return Some("No held-out examples. Test the model on new prompts before using it.".into());
+    }
+    let mut fields = vec![format!(
+        "Held out · {count} example{}",
+        if count == 1 { "" } else { "s" }
+    )];
+    if let Some(loss) = report["eval_loss"].as_f64() {
+        fields.push(format!("loss {}", crate::output::num(loss)));
+    }
+    if let Some(acc) = report["eval_token_accuracy"].as_f64() {
+        fields.push(format!("token accuracy {}", crate::output::pct(acc)));
+    }
+    Some(fields.join(" · "))
+}
+
+#[test]
+fn distinguishes_unevaluated_runs_from_zero_accuracy() {
+    assert!(evaluation(&Value::Null).is_none());
+    assert!(evaluation(&json!({"eval_examples":0}))
+        .unwrap()
+        .contains("No held-out"));
+    let summary = evaluation(&json!({"eval_examples":8,"eval_token_accuracy":0.0})).unwrap();
+    assert!(summary.contains("8 examples") && summary.contains("token accuracy 0"));
 }
 
 fn show_plan(ctx: &Ctx, data: &Value, config: &Value) {
@@ -224,14 +299,22 @@ fn show_plan(ctx: &Ctx, data: &Value, config: &Value) {
                 ),
             ));
         }
-        rows.push((
-            "memory estimate",
-            format!(
-                "~{} GiB · {}",
-                local["estimated_gib"],
-                local["fit"].as_str().unwrap_or_default()
+        let budget = local["available_gib"]
+            .as_f64()
+            .or_else(|| device["memory_gib"].as_f64())
+            .map(|v| format!(" of {v:.1} GiB scheduling budget"))
+            .unwrap_or_default();
+        rows.insert(
+            1,
+            (
+                "memory",
+                format!(
+                    "~{} GiB{budget} · {}",
+                    local["estimated_gib"],
+                    local["fit"].as_str().unwrap_or("unknown")
+                ),
             ),
-        ));
+        );
         if let Some(peak) = local["previous_peak_rss_gib"].as_f64() {
             rows.push(("previous peak RSS", format!("{peak:.2} GiB")));
         }
@@ -245,7 +328,10 @@ fn show_plan(ctx: &Ctx, data: &Value, config: &Value) {
             ));
         }
     }
-    if let Some(memory) = device["memory_gib"].as_f64() {
+    if let Some(memory) = device["memory_gib"]
+        .as_f64()
+        .filter(|_| data.get("local_plan").is_none())
+    {
         rows.push(("GPU memory", format!("{memory:.1} GiB scheduling budget")));
         if let Some(needed) = data["min_gpu_memory_gb"].as_f64() {
             rows.push(("estimated minimum", format!("{needed} GiB")));
@@ -253,28 +339,19 @@ fn show_plan(ctx: &Ctx, data: &Value, config: &Value) {
     }
     if config["adapter"]["quantization"] == "nf4" {
         rows.push(("adapter", "QLoRA · NF4".into()));
-    } else if let (Some(seconds), Some(cost)) = (
-        data["estimated_duration_s"].as_i64(),
-        data["estimated_cost_usd"].as_f64(),
-    ) {
-        rows.push((
-            "Cloud estimate",
-            format!(
-                "~{} · ~{}",
-                crate::commands::train::fmt_duration(seconds),
-                crate::output::usd(cost)
-            ),
-        ));
     }
+    rows.push(("cost", "Local · no Grad charges".into()));
     out.kv(&rows);
     if let Some(warnings) = data["warnings"].as_array() {
         for warning in warnings.iter().filter_map(|w| w.as_str()) {
-            out.line(warning);
+            if !warning.starts_with("Cost and duration estimates are for Cloud.") {
+                out.line(warning);
+            }
         }
     }
 }
 
-fn publish(ctx: &Ctx, config: &Value, data: &mut Value) {
+fn publish(config: &Value, data: &mut Value) {
     let Some(base) = config["model"].as_str() else {
         return;
     };
@@ -300,16 +377,6 @@ fn publish(ctx: &Ctx, config: &Value, data: &mut Value) {
     };
     data["version"] = json!(id);
     data["model"] = json!(name);
-    ctx.out.line(format!("Saved {id}"));
-    let chosen = crate::native::library::resolve(name).ok();
-    let target = if chosen.is_some_and(|a| a.id == id) {
-        name
-    } else {
-        &id
-    };
-    ctx.out.line(format!(
-        "Try grad chat {target} --local or grad serve {target}"
-    ));
 }
 
 #[test]

@@ -1154,9 +1154,9 @@ mod tests {
             failures: [(("train".into(), "sft".into(), "job_error".into()), 3)].into(),
         });
         // Train: 9 recipes, 5 statuses and 3 codes. Eval: 3 and 3.
-        // Import: 2 and 4. Sync and dataset: 2 and 2. Trainer: 2 and 1.
+        // Import: 2 and 5. Sync: 2 and 3. Dataset: 2 and 2. Trainer: 2 and 1.
         assert_eq!(outcomes.durations.len(), 9 * 5 + 3 + 2 * 4);
-        assert_eq!(outcomes.failures.len(), 9 * 3 + 3 + 4 + 2 + 2 + 1);
+        assert_eq!(outcomes.failures.len(), 9 * 3 + 3 + 5 + 3 + 2 + 1);
         let mut body = String::new();
         job_metrics(&mut body, &outcomes);
         for line in [
@@ -1165,6 +1165,8 @@ mod tests {
             r#"grad_job_duration_seconds_bucket{kind="sync",recipe_kind="none",status="failed",le="+Inf"} 0"#,
             r#"grad_job_failures_total{kind="train",recipe_kind="sft",error_code="job_error"} 3"#,
             r#"grad_job_failures_total{kind="eval",recipe_kind="none",error_code="attempts_exhausted"} 0"#,
+            r#"grad_job_failures_total{kind="import",recipe_kind="none",error_code="preemptions_exhausted"} 0"#,
+            r#"grad_job_failures_total{kind="sync",recipe_kind="none",error_code="preemptions_exhausted"} 0"#,
             // The TypeScript server's help, word for word.
             "# HELP grad_job_failures_total Jobs that ended failed, by kind, recipe and error code \
              (attempts_exhausted, preemptions_exhausted, invalid_artifact, source_unavailable, job_error).",

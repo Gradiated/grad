@@ -583,6 +583,8 @@ type CreateEnvironmentRequest struct {
 
 // CreateImportRequest is generated from the OpenAPI schema.
 type CreateImportRequest struct {
+	// Metadata Fields merged on success. A new key can update metadata on a completed upload without adding rows. Replaying the same key leaves metadata unchanged. Grad reserves view and benchmark. Custom rubrics must be valid evaluation rubrics.
+	Metadata  map[string]any                `json:"metadata,omitempty"`
 	Source    ImportSource                  `json:"source"`
 	Connector *CreateImportRequestConnector `json:"connector,omitempty"`
 }
@@ -689,6 +691,8 @@ type CreateTrainerRequest struct {
 
 // CreateUploadRequest is generated from the OpenAPI schema.
 type CreateUploadRequest struct {
+	// ExecutionIdentity Reject a device upload before issuing a ticket if the active account or workspace changed.
+	ExecutionIdentity *string `json:"execution_identity,omitempty"`
 	// Purpose dataset_import (needs datasets:write), artifact_import (artifacts:write), or environment_bundle (runs:write).
 	Purpose   CreateUploadRequestPurpose `json:"purpose"`
 	Filename  string                     `json:"filename"`
@@ -1431,7 +1435,7 @@ func (m *DeployedModel) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// DeployedModelVersion A version of a served model (the Cloud API's version record: status, adapter, qualification, contract).
+// DeployedModelVersion A version of a served model. For artifact-backed LoRA publication, adapter.source.artifact_id is the immutable NAME@VERSION and adapter.source.sha256 is the lowercase hexadecimal SHA-256 of that Grad bundle. Clients must verify both before sending inference input. Older servers without these fields cannot be used for automatic chat.
 type DeployedModelVersion struct {
 	ID   string `json:"id"`
 	Name string `json:"name"`
@@ -1558,6 +1562,63 @@ func (m *DeploymentPlaygroundCredential) UnmarshalJSON(data []byte) error {
 	m.AdditionalProperties = extra
 	return nil
 }
+
+// DeviceCheckpointRequest is generated from the OpenAPI schema.
+type DeviceCheckpointRequest struct {
+	ExecutionIdentity string `json:"execution_identity"`
+	Step              int    `json:"step"`
+	RunID             string `json:"run_id"`
+	UploadID          string `json:"upload_id"`
+}
+
+// DeviceMetric is generated from the OpenAPI schema.
+type DeviceMetric struct {
+	Step         int      `json:"step"`
+	Tokens       int      `json:"tokens"`
+	Loss         float64  `json:"loss"`
+	LR           *float64 `json:"lr,omitempty"`
+	EvalLoss     *float64 `json:"eval_loss,omitempty"`
+	TokensPerSec *float64 `json:"tokens_per_sec,omitempty"`
+}
+
+// DeviceModelRequest is generated from the OpenAPI schema.
+type DeviceModelRequest struct {
+	ExecutionIdentity string `json:"execution_identity"`
+	RunID             string `json:"run_id"`
+	UploadID          string `json:"upload_id"`
+}
+
+// DeviceRunAck is generated from the OpenAPI schema.
+type DeviceRunAck struct {
+	Offset          int    `json:"offset"`
+	CancelRequested bool   `json:"cancel_requested"`
+	ProjectID       string `json:"project_id"`
+}
+
+// DeviceRunReport is generated from the OpenAPI schema.
+type DeviceRunReport struct {
+	RunID             string                `json:"run_id"`
+	ExecutionIdentity string                `json:"execution_identity"`
+	Project           *string               `json:"project,omitempty"`
+	DatasetSHA256     string                `json:"dataset_sha256"`
+	Config            ResolvedRunConfig     `json:"config"`
+	TotalSteps        int                   `json:"total_steps"`
+	Status            DeviceRunReportStatus `json:"status"`
+	// Offset Number of metrics already acknowledged for this execution.
+	Offset  int            `json:"offset"`
+	Metrics []DeviceMetric `json:"metrics"`
+}
+
+// DeviceRunReportStatus is an enumeration of allowed values.
+type DeviceRunReportStatus string
+
+// Values of DeviceRunReportStatus.
+const (
+	DeviceRunReportStatusRunning   DeviceRunReportStatus = "running"
+	DeviceRunReportStatusCompleted DeviceRunReportStatus = "completed"
+	DeviceRunReportStatusFailed    DeviceRunReportStatus = "failed"
+	DeviceRunReportStatusCancelled DeviceRunReportStatus = "cancelled"
+)
 
 // DroLoss `scale * sum(w * (-r * A + 0.5 * beta * (logprob - sampling_logprob)^2))` with `r = exp(logprob - sampling_logprob)`: direct reward optimization with quadratic log-prob regularization strictly masked by `w`. Reads `weights`, `sampling_logprobs` and `advantages`.
 type DroLoss struct {
@@ -2049,6 +2110,7 @@ type EvalRubricItemValidator string
 // Values of EvalRubricItemValidator.
 const (
 	EvalRubricItemValidatorJSON            EvalRubricItemValidator = "json"
+	EvalRubricItemValidatorJSONFenced      EvalRubricItemValidator = "json_fenced"
 	EvalRubricItemValidatorNonEmpty        EvalRubricItemValidator = "non_empty"
 	EvalRubricItemValidatorExactMatch      EvalRubricItemValidator = "exact_match"
 	EvalRubricItemValidatorFinalNumber     EvalRubricItemValidator = "final_number"
@@ -3691,7 +3753,7 @@ type PushDatasetRequest struct {
 	// UploadID Staged JSONL or gzipped JSONL uploaded via `POST /v1/uploads` (`purpose: "dataset_import"`). Commits all records atomically as one dataset version; mutually exclusive with `records`.
 	UploadID *string            `json:"upload_id,omitempty"`
 	Format   *PushDatasetFormat `json:"format,omitempty"`
-	// Metadata Keys merged into the dataset's metadata.
+	// Metadata Keys merged into the dataset's metadata. A custom rubric must be a nonempty list of valid evaluation rubric items.
 	Metadata map[string]any `json:"metadata,omitempty"`
 }
 
@@ -3917,9 +3979,21 @@ const (
 	RecipeSpecValidatorChoice          RecipeSpecValidator = "choice"
 	RecipeSpecValidatorJSON            RecipeSpecValidator = "json"
 	RecipeSpecValidatorJSONValid       RecipeSpecValidator = "json_valid"
+	RecipeSpecValidatorJSONFenced      RecipeSpecValidator = "json_fenced"
 	RecipeSpecValidatorNonEmpty        RecipeSpecValidator = "non_empty"
 	RecipeSpecValidatorRegex           RecipeSpecValidator = "regex"
 )
+
+// RegisteredWorker is generated from the OpenAPI schema.
+type RegisteredWorker struct {
+	ID          string  `json:"id"`
+	Name        string  `json:"name"`
+	WorkspaceID string  `json:"workspace_id"`
+	CreatedAt   string  `json:"created_at"`
+	LastSeenAt  *string `json:"last_seen_at,omitempty"`
+	// ActiveRunID The training run with an unexpired lease on this registration, when listed.
+	ActiveRunID *string `json:"active_run_id,omitempty"`
+}
 
 // RenderDatasetRequest is generated from the OpenAPI schema.
 type RenderDatasetRequest struct {
@@ -4009,7 +4083,7 @@ type RenderedDatum struct {
 
 // ResolvedRunConfig is generated from the OpenAPI schema.
 type ResolvedRunConfig struct {
-	// RuleVersion Version of the automatic defaults. New plans with image records use `auto@4` for dimension-aware image estimates. Without images, SFT uses `auto@3` and other recipes use `auto@2`. Resumed runs keep their original rule.
+	// RuleVersion Version of the automatic defaults. New DPO plans use `auto@5` to exclude blank preference responses and use dimension-aware image estimates. Other new image plans use `auto@4`. Without images, SFT uses `auto@3` and other recipes use `auto@2`. Resumed runs keep their original rule.
 	RuleVersion string `json:"rule_version"`
 	Dataset     string `json:"dataset"`
 	// DatasetVersion The pinned dataset version.
@@ -4706,6 +4780,12 @@ type RouterSplitCounts struct {
 
 // Run is generated from the OpenAPI schema.
 type Run struct {
+	// Compute Execution origin. Local for a device reporting progress.
+	Compute *string `json:"compute,omitempty"`
+	// CancelRequested The device has been asked to cancel and has not confirmed yet.
+	CancelRequested *bool `json:"cancel_requested,omitempty"`
+	// DatasetSHA256 Digest of the local input snapshot, when reported.
+	DatasetSHA256 *string `json:"dataset_sha256,omitempty"`
 	// ProjectID Project containing this run in its workspace.
 	ProjectID *string `json:"project_id,omitempty"`
 	// ID Run id (`run_` and 24 hex characters).
@@ -6056,6 +6136,20 @@ type TrainerUtilization struct {
 	ReadyS  float64 `json:"ready_s"`
 }
 
+// TrainingInputRequest is generated from the OpenAPI schema.
+type TrainingInputRequest struct {
+	// SHA256 Digest of the validated UTF-8 JSONL snapshot.
+	SHA256 string `json:"sha256"`
+	// Commit If absent in this workspace, consume the existing staged upload with this digest.
+	Commit bool `json:"commit"`
+}
+
+// TrainingInputResult is generated from the OpenAPI schema.
+type TrainingInputResult struct {
+	UploadRequired bool     `json:"upload_required"`
+	Dataset        *Dataset `json:"dataset,omitempty"`
+}
+
 // TrajectoryInput is generated from the OpenAPI schema.
 type TrajectoryInput struct {
 	Messages []ChatMessage    `json:"messages,omitzero"`
@@ -6340,6 +6434,12 @@ const (
 
 // WhoamiResponse is generated from the OpenAPI schema.
 type WhoamiResponse struct {
+	// DeviceCheckpointUpload This identity can save recovery checkpoints through the device run API.
+	DeviceCheckpointUpload *bool `json:"device_checkpoint_upload,omitempty"`
+	// DeviceModelUpload This identity can save trained LoRA bundles through the device run API.
+	DeviceModelUpload *bool `json:"device_model_upload,omitempty"`
+	// ExecutionIdentity Opaque binding of the authenticated principal and workspace for reporting device runs. Never a credential.
+	ExecutionIdentity *string `json:"execution_identity,omitempty"`
 	// WorkspaceID Authenticated workspace id.
 	WorkspaceID string `json:"workspace_id"`
 	// WorkspaceName Workspace display name when available, else null.
@@ -6349,4 +6449,15 @@ type WhoamiResponse struct {
 	DeploymentMode DeploymentMode `json:"deployment_mode"`
 	// ConsoleURL The web console's runs page for this workspace when GRAD_CONSOLE_URL is configured; null otherwise. `grad ui` opens it on Gradiated Cloud.
 	ConsoleURL *string `json:"console_url,omitempty"`
+}
+
+// WorkerList is generated from the OpenAPI schema.
+type WorkerList struct {
+	Data []RegisteredWorker `json:"data"`
+}
+
+// WorkerRegistration is generated from the OpenAPI schema.
+type WorkerRegistration struct {
+	Name        string `json:"name"`
+	TokenSHA256 string `json:"token_sha256"`
 }

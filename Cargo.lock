@@ -1785,7 +1785,7 @@ checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
 
 [[package]]
 name = "grad-cli"
-version = "0.10.0"
+version = "0.13.0"
 dependencies = [
  "assert_cmd",
  "async-stream",
@@ -1801,6 +1801,7 @@ dependencies = [
  "grad-runtime",
  "grad-sdk",
  "hex",
+ "libc",
  "ratatui",
  "regex",
  "reqwest",
@@ -1824,7 +1825,7 @@ dependencies = [
 
 [[package]]
 name = "grad-core"
-version = "0.10.0"
+version = "0.13.0"
 dependencies = [
  "base64 0.22.1",
  "imagesize",
@@ -1837,11 +1838,12 @@ dependencies = [
 
 [[package]]
 name = "grad-runtime"
-version = "0.10.0"
+version = "0.13.0"
 dependencies = [
  "flate2",
  "hex",
  "reqwest",
+ "rustix",
  "sha2 0.10.9",
  "tar",
  "tempfile",
@@ -1849,7 +1851,7 @@ dependencies = [
 
 [[package]]
 name = "grad-sdk"
-version = "0.10.0"
+version = "0.13.0"
 dependencies = [
  "flate2",
  "futures-core",
@@ -1871,7 +1873,7 @@ dependencies = [
 
 [[package]]
 name = "grad-server"
-version = "0.10.0"
+version = "0.13.0"
 dependencies = [
  "aes-gcm",
  "async-stream",
@@ -1919,7 +1921,7 @@ dependencies = [
 
 [[package]]
 name = "grad-store"
-version = "0.10.0"
+version = "0.13.0"
 dependencies = [
  "arrow-array",
  "aws-credential-types",
@@ -1929,6 +1931,7 @@ dependencies = [
  "deadpool-postgres",
  "flate2",
  "futures-util",
+ "grad-core",
  "hex",
  "http",
  "md-5 0.10.6",
@@ -1937,6 +1940,7 @@ dependencies = [
  "percent-encoding",
  "redis",
  "reqwest",
+ "roxmltree",
  "rustls",
  "serde",
  "serde_json",
@@ -3615,6 +3619,15 @@ dependencies = [
  "libc",
  "untrusted",
  "windows-sys 0.52.0",
+]
+
+[[package]]
+name = "roxmltree"
+version = "0.21.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4a9cd7b33b8883867a277a43930e18c9ba8a6e0c4950fddc95e4bab50609787a"
+dependencies = [
+ "memchr",
 ]
 
 [[package]]

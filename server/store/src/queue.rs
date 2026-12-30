@@ -32,6 +32,30 @@ const LEASE: &str =
     "j.id=$1 AND j.worker_id=$2 AND j.worker_key=$3 AND j.attempt=$4 AND j.lease_expires_at>now()";
 const ACTIVE: &str = "j.status='running'";
 
+/// Older workers can omit the cumulative token count for the current attempt.
+pub fn reported_tokens(request: &Value) -> Result<Option<i64>, StoreError> {
+    request
+        .get("tokens_processed")
+        .map(|value| {
+            value
+                .as_i64()
+                .filter(|n| *n >= 0)
+                .ok_or(StoreError::InvalidTokenCount)
+        })
+        .transpose()
+}
+
+async fn record_reported_usage(
+    tx: &Transaction<'_>,
+    id: &str,
+    request: &Value,
+) -> Result<(), StoreError> {
+    if let Some(tokens) = reported_tokens(request)? {
+        crate::jobs::record_training_usage(tx, id, tokens).await?;
+    }
+    Ok(())
+}
+
 async fn fence(tx: &Transaction<'_>, id: &str, request: &Value) -> Result<(), StoreError> {
     let sql = format!("SELECT 1 FROM grad_jobs j WHERE {LEASE} AND {ACTIVE} FOR UPDATE");
     tx.query_opt(
@@ -144,7 +168,11 @@ impl Store {
                 id
             }
             None => {
-                let Some(id) = self.candidate(&tx, pool).await? else {
+                let candidate = match key.strip_prefix("registered:") {
+                    Some(worker_id) => crate::registered::candidate(&tx, worker_id).await?,
+                    None => self.candidate(&tx, pool).await?,
+                };
+                let Some(id) = candidate else {
                     outcomes::commit(tx, done).await?;
                     return Ok(None);
                 };
@@ -305,19 +333,7 @@ impl Store {
             .await?
             .ok_or(StoreError::Conflict)?
             .try_get(0)?;
-        if let Some(tokens) = request.get("tokens_processed") {
-            let tokens = tokens
-                .as_i64()
-                .filter(|n| *n >= 0)
-                .ok_or(StoreError::InvalidRecord)?;
-            tx.execute(
-                "UPDATE grad_runs SET attempt_tokens=greatest(attempt_tokens,$2) WHERE id=$1",
-                &[&id, &tokens],
-            )
-            .await?;
-            tx.execute(include_str!("training_usage.sql"), &[&id, &tokens])
-                .await?;
-        }
+        record_reported_usage(&tx, id, request).await?;
         tx.execute(
             "UPDATE grad_runs SET billed_tokens=billed_tokens+attempt_tokens,attempt_tokens=0 WHERE id=$1",
             &[&id],
@@ -380,9 +396,9 @@ impl Store {
         let mut client = self.db().await?;
         let tx = client.transaction().await?;
         let row=tx.query_opt("SELECT j.status,r.max_cost_usd,(r.billed_tokens+r.attempt_tokens)*r.price_per_million_tokens/1000000,
-            r.resolved_config->>'label_eval_id' IS NULL OR EXISTS(
-                SELECT FROM grad_jobs e WHERE e.id=r.resolved_config->>'label_eval_id' AND e.status='completed' AND e.workspace_id=j.workspace_id)
-          FROM grad_jobs j JOIN grad_runs r USING(id) WHERE j.workspace_id=$1 AND j.id=$2 FOR UPDATE",&[&ws,&id]).await?.ok_or(StoreError::NotFound)?;
+            NOT j.input_expired AND (r.resolved_config->>'label_eval_id' IS NULL OR EXISTS(
+                SELECT FROM grad_jobs e JOIN grad_evals labels USING(id) WHERE e.id=r.resolved_config->>'label_eval_id' AND e.status='completed' AND e.workspace_id=j.workspace_id AND NOT labels.outputs_expired FOR SHARE OF labels))
+          FROM grad_jobs j JOIN grad_runs r USING(id) WHERE j.workspace_id=$1 AND j.id=$2 AND coalesce(j.payload->>'executor','local')='local' FOR UPDATE",&[&ws,&id]).await?.ok_or(StoreError::NotFound)?;
         let status: &str = row.get(0);
         if !matches!(status, "running" | "queued") {
             let cap = budget.or(row.get(1));
@@ -423,6 +439,7 @@ impl Store {
         let tx = client.transaction().await?;
         fence(&tx, &claim.id, req).await?;
         let recipe = text(&claim.config, "recipe_kind")?;
+        record_reported_usage(&tx, &claim.id, req).await?;
         let row=tx.query_opt("INSERT INTO grad_artifacts (workspace_id,id,kind,run_id,attempt,step,eval_score,base_model,recipe_kind,format,
             storage_key,sha256,size_bytes,manifest,created_at,expires_at)
             VALUES($1,$2,'checkpoint',$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,now(),now()+make_interval(days => $14))
@@ -491,6 +508,11 @@ impl Store {
             Finished::read(&cancelled, Failure::JobError)?
         } else {
             let reason = match request["reason"].as_str() {
+                Some("compute_reclaimed")
+                    if request["status"] == "abandoned" && request["unstarted"] == true =>
+                {
+                    Interruption::Unstarted
+                }
                 Some("compute_reclaimed") => Interruption::Reclaimed,
                 Some("oom") => Interruption::OutOfMemory,
                 Some("worker_error") | None => Interruption::WorkerError,
@@ -506,7 +528,7 @@ impl Store {
     /// Avoid provisioning the local ML environment just to browse the dashboard.
     pub async fn needs_worker(&self) -> Result<bool, StoreError> {
         Ok(self.db().await?.query_one("SELECT EXISTS(SELECT 1 FROM grad_jobs WHERE kind IN ('train','trainer','import','dataset')
-            AND waiting_on IS NULL AND (status='queued' OR (status='running' AND lease_expires_at<=now()))
+            AND payload->>'executor' IS DISTINCT FROM 'registered' AND waiting_on IS NULL AND (status='queued' OR (status='running' AND lease_expires_at<=now()))
             AND (kind<>'dataset' OR (payload->>'op'='fold' AND (payload->>'retry_at' IS NULL
               OR (payload->>'retry_at')::timestamptz<=now()) AND (status='queued' OR attempt<max_attempts))))",&[]).await?.get(0))
     }
@@ -514,6 +536,7 @@ impl Store {
 
 #[derive(Clone, Copy)]
 enum Interruption {
+    Unstarted,
     Reclaimed,
     WorkerError,
     Preparation,
@@ -529,7 +552,9 @@ async fn interrupt(
     id: &str,
     reason: Interruption,
 ) -> Result<Finished, StoreError> {
+    let unstarted = matches!(reason, Interruption::Unstarted);
     let (reason, description) = match reason {
+        Interruption::Unstarted => ("compute_reclaimed", "Worker shut down before setup"),
         Interruption::Reclaimed => ("compute_reclaimed", "Compute was reclaimed"),
         Interruption::WorkerError => ("worker_error", "The worker stopped unexpectedly"),
         Interruption::Preparation => ("worker_error", "Unable to prepare the job for the worker"),
@@ -541,7 +566,7 @@ async fn interrupt(
           (SELECT max(step) FROM grad_artifacts WHERE kind='checkpoint' AND run_id=j.id
             AND expired_at IS NULL AND (expires_at IS NULL OR expires_at>now())),
           EXISTS(SELECT FROM grad_artifacts WHERE kind='checkpoint' AND run_id=j.id AND attempt=j.attempt
-            AND expired_at IS NULL AND (expires_at IS NULL OR expires_at>now()))
+            AND expired_at IS NULL AND (expires_at IS NULL OR expires_at>now())), r.attempt_tokens
          FROM grad_jobs j JOIN grad_runs r USING(id) WHERE j.id=$1", &[&id]).await?;
     let attempt: i32 = row.try_get(0)?;
     let max_attempts: i32 = row.try_get(1)?;
@@ -550,7 +575,13 @@ async fn interrupt(
     let step: i32 = row.try_get(4)?;
     let resume: Option<i32> = row.try_get(5)?;
     if reason == "compute_reclaimed" {
-        reclaims = if row.try_get(6)? { 0 } else { reclaims + 1 };
+        // Preserve the rolling limit across untouched claims. Older workers
+        // and attempts with actual usage still count, even before step one.
+        if row.try_get(6)? {
+            reclaims = 0;
+        } else if !unstarted || row.try_get::<_, i64>(7)? > 0 {
+            reclaims += 1;
+        }
     } else {
         failures += 1;
     }

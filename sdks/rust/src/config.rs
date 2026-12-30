@@ -147,7 +147,7 @@ impl ConfigFile {
                 }
                 serde_json::from_str(&raw).map_err(|e| {
                     Error::Config(format!(
-                        "config file {} is not valid JSON ({}); fix it or run `grad login` again",
+                        "config file {} is not valid JSON ({}). Repair it or move it aside before running `grad login` again",
                         path.display(),
                         e
                     ))

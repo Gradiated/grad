@@ -1,6 +1,7 @@
 //! `grad train` and `grad runs`.
 
 mod examples;
+mod input;
 mod inspection;
 
 use grad_sdk::{
@@ -221,7 +222,7 @@ fn dataset_file(
     ctx: &Ctx,
     request: &PlanRunRequest,
     run_file: Option<&std::path::Path>,
-    may_prompt: bool,
+    inspect_only: bool,
 ) -> CliResult<Option<DatasetFile>> {
     // A snapshot always names server data, even if a local file has the same name.
     if request.dataset_snapshot.is_some() {
@@ -245,12 +246,11 @@ fn dataset_file(
         )));
     }
     let name = dataset_name_for(&path);
-    let interactive = may_prompt
-        && !ctx.global.is_non_interactive()
+    let interactive = !ctx.global.is_non_interactive()
         && std::io::stdin().is_terminal()
         && std::io::stderr().is_terminal();
     match name {
-        Some(name) if interactive => Ok(Some(DatasetFile { path, name })),
+        Some(name) if interactive || inspect_only => Ok(Some(DatasetFile { path, name })),
         name => Err(CliError::usage(push_first_hint(
             &ctx.global,
             &path,
@@ -303,13 +303,25 @@ fn run_file_dataset(run_file: &std::path::Path, dataset: &str) -> String {
     dataset.to_owned()
 }
 
+async fn confirmed() -> CliResult<bool> {
+    // A detached thread keeps Ctrl-C working: the signal handler can end the
+    // command, and exiting the process does not wait for this read.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let mut answer = String::new();
+        let _ = tx.send(std::io::stdin().read_line(&mut answer).map(|_| answer));
+    });
+    let answer = rx.await.map_err(std::io::Error::other)??;
+    Ok(matches!(answer.trim(), "y" | "Y" | "yes"))
+}
+
 /// Ask, push, wait until the new version is ready, and return its name.
 async fn push_dataset_file(
     ctx: &Ctx,
     c: &Client,
     file: DatasetFile,
     run_file: Option<&std::path::Path>,
-) -> CliResult<String> {
+) -> CliResult<grad_sdk::Dataset> {
     let DatasetFile { path, name } = file;
     let target = match c.datasets().get(&name).await {
         Ok(_) => "adds a version to the existing dataset",
@@ -324,15 +336,7 @@ async fn push_dataset_file(
         name,
         target
     )?;
-    // A detached thread keeps Ctrl-C working: the signal handler can end the
-    // command, and exiting the process does not wait for this read.
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    std::thread::spawn(move || {
-        let mut answer = String::new();
-        let _ = tx.send(std::io::stdin().read_line(&mut answer).map(|_| answer));
-    });
-    let answer = rx.await.map_err(std::io::Error::other)??;
-    if !matches!(answer.trim(), "y" | "Y" | "yes") {
+    if !confirmed().await? {
         return Err(CliError::usage(push_first_hint(
             &ctx.global,
             &path,
@@ -355,7 +359,7 @@ async fn push_dataset_file(
         ),
         None => format!("Next time, pass `--dataset {name}` to skip the push."),
     });
-    Ok(name)
+    Ok(d)
 }
 
 /// The file's stem as a dataset name: lowercase letters, digits, dots,
@@ -629,42 +633,135 @@ fn format_recipe_params(params: &std::collections::BTreeMap<String, Value>) -> S
         .join(", ")
 }
 
-async fn plan(ctx: &Ctx, spec: RunSpecArgs, from_flag: bool) -> CliResult {
-    let mut req = build_request(&spec)?;
+// A file has no server snapshot yet. Even asking the server to resolve it
+// by stem could estimate a different dataset with the same name.
+fn plan_file(
+    ctx: &Ctx,
+    req: &PlanRunRequest,
+    file: DatasetFile,
+    worker: Option<&str>,
+) -> CliResult {
+    let size = file.path.metadata()?.len();
+    let local = ctx.workspace && crate::local::selected(&ctx.global)?;
+    let (compute, destination) = if local {
+        ("local", "local workspace".to_owned())
+    } else {
+        let c = ctx.client_sync()?;
+        let url = c.base_url().trim_end_matches('/');
+        let compute = if super::cloud_endpoint(url) {
+            "cloud"
+        } else {
+            "server"
+        };
+        (compute, url.to_owned())
+    };
+    if !local
+        && req.recipe.kind == RecipeKind::Sft
+        && !req.recipe.model.as_deref().is_some_and(|s| s.contains('@'))
+    {
+        let mut snapshot = input::Snapshot::prepare(req, &file.path)?;
+        if worker.is_some() {
+            snapshot.plan["estimated_cost_usd"] = json!(0.0);
+        }
+        return snapshot.preview(ctx, req, &destination, worker.unwrap_or(compute), size);
+    }
+    let count = super::data::rows(&file.path)?.try_fold(0_u64, |n, row| row.map(|_| n + 1))?;
+    if count == 0 {
+        return Err(CliError::usage("The file contains no records"));
+    }
+    ctx.out.line(format!(
+        "{} records · {} · destination {}",
+        count,
+        bytes(size as i64),
+        sanitize_inline_text(&destination)
+    ));
+    ctx.out.line(
+        "File validated locally. Push the dataset first for a full estimate. Nothing uploaded.",
+    );
+    ctx.out.done(&json!({
+        "compute": compute, "name":req.name, "records":count,
+        "input":{"bytes":size, "destination":destination, "uploaded":false},
+        "estimated_cost_usd":null, "max_cost_usd":req.max_cost_usd, "requires_snapshot":true
+    }))
+}
+
+async fn plan(
+    ctx: &Ctx,
+    spec: RunSpecArgs,
+    mut req: PlanRunRequest,
+    from_flag: bool,
+    worker: Option<&str>,
+) -> CliResult {
     let run_file = spec.file.as_deref().filter(|_| spec.dataset.is_none());
-    let file = dataset_file(ctx, &req, run_file, true)?;
+    if let Some(file) = dataset_file(ctx, &req, run_file, true)? {
+        return plan_file(ctx, &req, file, worker);
+    }
     let c = ctx.client().await?;
     req.project = super::projects::submission(ctx, &c, spec.project, spec.file.as_deref()).await?;
-    if let Some(file) = file {
-        req.dataset = push_dataset_file(ctx, &c, file, run_file).await?;
-    }
     let out = &ctx.out;
     let spinner = Spinner::start(
         out,
         ctx.global.plain,
         format!("Planning {}", sanitize_inline_text(&req.name)),
     );
-    let plan = c.runs().plan(&req).await?;
+    let mut plan = c.runs().plan(&req).await?;
+    if worker.is_some() {
+        plan.estimated_cost_usd = 0.0;
+        plan.price_per_million_tokens = 0.0;
+        plan.cost_breakdown = Default::default();
+    }
     spinner.finish();
     print_plan(out, ctx.global.plain, &req, &plan, from_flag);
     out.done(&plan)
 }
 
 pub async fn train(ctx: &Ctx, a: TrainArgs) -> CliResult {
-    if a.cloud
-        && ctx.client_sync()?.base_url().trim_end_matches('/') != grad_sdk::config::DEFAULT_BASE_URL
+    use crate::cli::TrainingCompute;
+    if a.compute() == Some(TrainingCompute::Cloud)
+        && !super::cloud_endpoint(ctx.client_sync()?.base_url())
     {
         return Err(CliError::usage(
             "The selected endpoint is not Grad Cloud. Select a Cloud profile with --profile.",
         ));
     }
-    if a.direct {
+    let mut req = build_request(&a.spec)?;
+    let worker = match a.compute() {
+        Some(TrainingCompute::Worker(name)) => Some(name.to_owned()),
+        _ => None,
+    };
+    if let Some(name) = &worker {
+        super::worker::validate_name(name)?;
+        if req.recipe.kind != RecipeKind::Sft || req.max_cost_usd.is_some() {
+            return Err(CliError::usage(
+                "Private machines accept SFT without --max-cost-usd.",
+            ));
+        }
+        ctx.out.note(format!(
+            "Compute {name} · no managed training charge. Your provider may charge for hardware."
+        ));
+    }
+    // A standalone file can run directly. Named datasets and pinned snapshots
+    // stay on the queue, as do explicitly selected workspace profiles.
+    let direct = match a.compute() {
+        Some(TrainingCompute::Local) => true,
+        Some(TrainingCompute::Cloud | TrainingCompute::Worker(_)) => false,
+        None => {
+            ctx.global.profile.is_none()
+                && a.validate_mode(true).is_ok()
+                && req.max_cost_usd.is_none()
+                && req.dataset_snapshot.is_none()
+                && (looks_like_file(&req.dataset) || req.dataset.starts_with("hf://"))
+                && crate::local::selected(&ctx.global)?
+        }
+    };
+    a.validate_mode(direct)?;
+    if direct {
         if a.engine.is_some() && !matches!(a.device.as_deref(), None | Some("auto" | "mps")) {
             return Err(CliError::usage(
                 "Use --device mps or auto for MLX training.",
             ));
         }
-        let request = build_request(&a.spec)?;
+        let request = req;
         if request.dataset_snapshot.is_some() {
             return Err(CliError::usage("Use a workspace for the pinned dataset or override it with --dataset FILE for direct training."));
         }
@@ -688,17 +785,71 @@ pub async fn train(ctx: &Ctx, a: TrainArgs) -> CliResult {
         ).await;
     }
     if a.plan {
-        return plan(ctx, a.spec, true).await;
+        return plan(ctx, a.spec, req, true, worker.as_deref()).await;
     }
-    let mut req = build_request(&a.spec)?;
     let run_file = a.spec.file.as_deref().filter(|_| a.spec.dataset.is_none());
-    let file = dataset_file(ctx, &req, run_file, !a.progress_jsonl)?;
+    let explicit_remote = worker.is_some() || a.compute() == Some(TrainingCompute::Cloud);
+    let stage = req.recipe.kind == RecipeKind::Sft
+        && (explicit_remote || !crate::local::selected(&ctx.global)?);
+    let file = dataset_file(ctx, &req, run_file, stage && explicit_remote)?;
+    if a.progress_jsonl && !stage {
+        if let Some(input) = &file {
+            return Err(CliError::usage(push_first_hint(
+                &ctx.global,
+                &input.path,
+                Some(&input.name),
+                run_file,
+            )));
+        }
+    }
     let c = ctx.client().await?;
+    let cloud = super::cloud_endpoint(c.base_url());
+    if !cloud && a.compute() == Some(TrainingCompute::Cloud) {
+        return Err(CliError::usage(
+            "The selected endpoint changed. Retry with --profile.",
+        ));
+    }
+    let worker = match worker {
+        Some(name) => {
+            let machine = super::worker::lookup(&c, &name).await?;
+            if machine.last_seen_at.is_none() {
+                ctx.out.warn(format!(
+                    "{name} has not polled for work yet. The run will queue until the worker is ready. Check `grad worker list` for updates."
+                ));
+            }
+            Some(machine)
+        }
+        None => None,
+    };
+    if cloud
+        && worker.is_none()
+        && !req
+            .max_cost_usd
+            .is_some_and(|cap| cap.is_finite() && cap > 0.0)
+    {
+        return Err(CliError::usage("Set --max-cost-usd to a positive spending limit before starting Cloud training. Use --plan to preview the run."));
+    }
     req.project =
         super::projects::submission(ctx, &c, a.spec.project, a.spec.file.as_deref()).await?;
     let pushed = file.is_some();
     if let Some(file) = file {
-        req.dataset = push_dataset_file(ctx, &c, file, run_file).await?;
+        let (name, snapshot) = if stage {
+            let estimate = input::estimate_request(&c, &req).await?;
+            input::Snapshot::prepare(&estimate, &file.path)?
+                .stage(ctx, &c, explicit_remote, req.max_cost_usd, worker.is_some())
+                .await?
+        } else {
+            let d = push_dataset_file(ctx, &c, file, run_file).await?;
+            (
+                d.name,
+                grad_sdk::DatasetSnapshot {
+                    id: d.id,
+                    version: d.version,
+                },
+            )
+        };
+        req.dataset = name;
+        req.dataset_snapshot = Some(snapshot);
     }
     let out = &ctx.out;
     let will_use_tui =
@@ -730,15 +881,13 @@ pub async fn train(ctx: &Ctx, a: TrainArgs) -> CliResult {
     } else {
         None
     };
-    let run = c
-        .runs()
-        .create(
-            &req,
-            &CreateOptions {
-                idempotency_key: a.idempotency_key.clone(),
-            },
-        )
-        .await?;
+    let opts = CreateOptions {
+        idempotency_key: a.idempotency_key.clone(),
+    };
+    let run = match worker {
+        Some(worker) => c.runs().create_on_worker(&worker.id, &req, &opts).await?,
+        None => c.runs().create(&req, &opts).await?,
+    };
     if let Some(s) = spinner {
         s.finish();
     }
@@ -760,7 +909,7 @@ pub async fn train(ctx: &Ctx, a: TrainArgs) -> CliResult {
         ctx,
         &c,
         &run,
-        Duration::from_secs(a.timeout),
+        Duration::from_secs(a.timeout.unwrap_or(86_400)),
         a.progress_jsonl,
     )
     .await
@@ -984,6 +1133,43 @@ impl Live {
     }
 }
 
+// Only workspace queue runs support the resume endpoint.
+fn resume_guidance(run: &Run) -> Option<String> {
+    match run.compute.as_deref()? {
+        "cloud" => None,
+        "local" => Some("On the training machine, repeat the original command and add --resume RUN_DIR. Keep --compute local or --local if already present, otherwise add --local.".into()),
+        name => Some(format!(
+            "Private runs cannot be resumed manually. Check `grad worker list` and start a new run with `grad train --compute {name}` and the original training options."
+        )),
+    }
+}
+
+fn failure_hint(run: &Run) -> String {
+    let id = &run.id;
+    let (detail, action) = match run.status {
+        RunStatus::StoppedBudget => (
+            format!("The run hit its cost cap ({} spent).", usd(run.cost_usd)),
+            format!("Raise it and continue: grad runs resume {id} --max-cost-usd <USD>"),
+        ),
+        RunStatus::StoppedBalance => (
+            format!(
+                "The workspace ran out of balance ({} spent).",
+                usd(run.cost_usd)
+            ),
+            format!("Top up, then continue: grad runs resume {id}"),
+        ),
+        RunStatus::Cancelled => {
+            return resume_guidance(run)
+                .unwrap_or_else(|| format!("Resume it with: grad runs resume {id}"))
+        }
+        _ => (
+            format!("Inspect it with `grad runs get {id}`."),
+            format!("Resume from the last checkpoint with `grad runs resume {id}`."),
+        ),
+    };
+    format!("{detail} {}", resume_guidance(run).unwrap_or(action))
+}
+
 /// Follow a run until it finishes: the full-screen view on a terminal, metric
 /// lines otherwise. Returns the terminal run and earliest observed held-out eval loss.
 async fn follow_run(
@@ -1029,23 +1215,7 @@ async fn follow_run(
         Ok(r) => Ok(r),
         Err(SdkError::RunFailed(r)) => {
             let mut err = CliError::from(SdkError::RunFailed(r.clone()));
-            err.hint = Some(match r.status {
-                RunStatus::StoppedBudget => format!(
-                    "The run hit its cost cap ({} spent). Raise it and continue: grad runs resume {} --max-cost-usd <USD>",
-                    usd(r.cost_usd),
-                    r.id
-                ),
-                RunStatus::StoppedBalance => format!(
-                    "The workspace ran out of balance ({} spent). Top up, then continue: grad runs resume {}",
-                    usd(r.cost_usd),
-                    r.id
-                ),
-                RunStatus::Cancelled => format!("Resume it with: grad runs resume {}", r.id),
-                _ => format!(
-                    "Inspect it with `grad runs get {}`; resume from the last checkpoint with `grad runs resume {}`",
-                    r.id, r.id
-                ),
-            });
+            err.hint = Some(failure_hint(&r));
             Err(err)
         }
         Err(e) => Err(e.into()),
@@ -1174,6 +1344,35 @@ async fn follow_and_report(
             return Err(err);
         }
     };
+    let mut finished = finished;
+    if finished
+        .compute
+        .as_deref()
+        .is_some_and(|v| !matches!(v, "local" | "cloud"))
+        && finished.artifact_id.is_none()
+    {
+        // Private adapters are validated by a trusted import worker after training.
+        ctx.out
+            .note("Training complete · waiting for workspace model validation");
+        let synced = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let fresh = c.runs().get(&finished.id).await.ok()?;
+                if fresh.artifact_id.is_some() {
+                    return Some(fresh);
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        })
+        .await;
+        if let Ok(Some(run)) = synced {
+            finished = run;
+        } else {
+            ctx.out.warn(format!(
+                "Model not yet available. Check grad runs get {} and grad artifacts list-imports.",
+                finished.id
+            ));
+        }
+    }
     let artifact = match &finished.artifact_id {
         Some(id) => c.artifacts().get(id).await.ok(),
         None => None,
@@ -1184,13 +1383,7 @@ async fn follow_and_report(
         }));
         return Ok(());
     }
-    print_finished(
-        &ctx.out,
-        ctx.global.plain,
-        &finished,
-        artifact.as_ref(),
-        initial_eval_loss,
-    );
+    print_finished(ctx, &finished, artifact.as_ref(), initial_eval_loss);
     ctx.out
         .done(&json!({ "run": finished, "artifact": artifact }))
 }
@@ -1272,7 +1465,8 @@ fn extra_eval_report_details(report: &EvalReport) -> ExtraReportDetails {
         match v {
             Value::Null => {}
             Value::Number(n)
-                if matches!(k.as_str(), "truncated" | "dropped_records")
+                if (matches!(k.as_str(), "truncated" | "dropped_records")
+                    || k.starts_with("skipped_"))
                     && n.as_i64() == Some(0) => {}
             Value::Object(inner) => {
                 let rows: Vec<_> = inner
@@ -1510,12 +1704,13 @@ fn format_finished_next(run: &Run, artifact: Option<&Artifact>, paint: Paint) ->
 }
 
 fn print_finished(
-    out: &Out,
-    plain: bool,
+    ctx: &Ctx,
     run: &Run,
     artifact: Option<&Artifact>,
     initial_eval_loss: Option<(i64, f64)>,
 ) {
+    let out = &ctx.out;
+    let plain = ctx.global.plain;
     if out.json {
         return;
     }
@@ -1527,6 +1722,26 @@ fn print_finished(
     }
     if structured_recipe {
         inspection::write_results(out, run);
+    }
+    if ctx.workspace && crate::local::selected(&ctx.global).unwrap_or(false) {
+        let next = artifact.and_then(|a| super::local_model::for_version(&a.reference()));
+        out.line("");
+        if let Some(lines) = next {
+            for line in lines {
+                out.line(line);
+            }
+        } else if let Some(a) = artifact.filter(|a| a.format != ArtifactFormat::Reference) {
+            out.line(format!(
+                "  Download grad --profile local artifacts download {} --output {}",
+                super::deploy::shell_quote(&a.reference()),
+                super::deploy::shell_quote(&format!("./{}", a.name))
+            ));
+        }
+        out.line(format!(
+            "  Inspect  grad --profile local runs get {}",
+            run.id
+        ));
+        return;
     }
     for line in format_finished_next(run, artifact, paint) {
         out.line(line);
@@ -1894,8 +2109,15 @@ fn unified_rows(items: &[UnifiedListItem]) -> Vec<Vec<String>> {
             UnifiedListItem::Managed(r) => vec![
                 r.id.clone(),
                 r.name.clone(),
-                r.recipe_kind.to_string(),
-                r.status.to_string(),
+                r.compute.as_ref().map_or_else(
+                    || r.recipe_kind.to_string(),
+                    |name| format!("{} · {name}", r.recipe_kind),
+                ),
+                if r.cancel_requested == Some(true) {
+                    "cancelling".into()
+                } else {
+                    r.status.to_string()
+                },
                 format!("{}/{}", r.current_step, r.total_steps),
                 usd(r.cost_usd),
                 when(&r.created_at),
@@ -1980,7 +2202,10 @@ const METRIC_HEADERS: [&str; 7] = [
 
 pub async fn runs(ctx: &Ctx, action: RunsCmd) -> CliResult {
     match action {
-        RunsCmd::Plan(spec) => return plan(ctx, *spec, false).await,
+        RunsCmd::Plan(spec) => {
+            let req = build_request(&spec)?;
+            return plan(ctx, *spec, req, false, None).await;
+        }
         RunsCmd::Create(args) => return train(ctx, *args).await,
         _ => {}
     }
@@ -1988,6 +2213,37 @@ pub async fn runs(ctx: &Ctx, action: RunsCmd) -> CliResult {
     let out = &ctx.out;
     match action {
         RunsCmd::Plan(_) | RunsCmd::Create(_) => unreachable!(),
+        RunsCmd::Import {
+            directory,
+            project,
+            yes,
+        } => crate::direct::tracking::historical(ctx, &c, &directory, project, yes).await,
+        RunsCmd::Sync {
+            run_id,
+            dataset_sha256,
+            discard_unsynced_metrics,
+        } => {
+            use crate::direct::tracking::{sync, Replay};
+            let replay = match run_id.as_deref() {
+                Some(id) => Replay::Run {
+                    id,
+                    digest: dataset_sha256.as_deref(),
+                    discard: discard_unsynced_metrics,
+                },
+                None => Replay::All,
+            };
+            let results = sync(ctx, &c, replay).await?;
+            let count = results.len();
+            for run in &results {
+                if let Some(id) = run["model_import_id"].as_str() {
+                    out.line(format!(
+                        "Check model validation with grad artifacts get-import {id}"
+                    ));
+                }
+            }
+            out.line(format!("Delivered {count} pending local run(s)."));
+            out.done(&serde_json::json!({"delivered":count,"runs":results}))
+        }
         RunsCmd::List {
             project,
             all_projects,
@@ -1997,6 +2253,7 @@ pub async fn runs(ctx: &Ctx, action: RunsCmd) -> CliResult {
             search,
             page: p,
         } => {
+            crate::direct::tracking::retry(ctx, &c).await;
             let explicit = project.is_some();
             let selected = if all_projects {
                 None
@@ -2314,7 +2571,14 @@ pub async fn runs(ctx: &Ctx, action: RunsCmd) -> CliResult {
                         ));
                     }
                     let r = c.runs().cancel(&r.id).await?;
-                    out.line(format!("✓ Run {} is {}", r.id, r.status));
+                    if r.cancel_requested == Some(true) && r.status.as_str() == "running" {
+                        out.line(format!(
+                            "Cancellation requested for {}. Waiting for the device.",
+                            r.id
+                        ));
+                    } else {
+                        out.line(format!("✓ Run {} is {}", r.id, r.status));
+                    }
                     out.done(&r)
                 }
                 ResolvedTarget::Trainer(t) => {
@@ -2332,9 +2596,18 @@ pub async fn runs(ctx: &Ctx, action: RunsCmd) -> CliResult {
         } => {
             let cap = positive(max_cost_usd, "--max-cost-usd")?;
             let r = resolve_run_to_change(&c, &run, latest, "resume", |r| {
+                // Resolve by status before checking the executor. Skipping a
+                // local or private match could resume an older paid run.
                 r.status.is_terminal() && r.status != RunStatus::Completed
             })
             .await?;
+            if let Some(hint) = resume_guidance(&r) {
+                return Err(CliError::usage(format!(
+                    "Run {} cannot be resumed with `grad runs resume`.",
+                    r.id
+                ))
+                .hint(hint));
+            }
             let r = c.runs().resume(&r.id, cap).await?;
             // The next claim starts a new attempt; `attempt` is still the last one.
             if !progress_jsonl {
@@ -2391,6 +2664,16 @@ pub async fn checkpoints(ctx: &Ctx, action: CheckpointsCmd) -> CliResult {
     let c = ctx.client().await?;
     let out = &ctx.out;
     match action {
+        CheckpointsCmd::Restore { checkpoint, output } => {
+            if output.try_exists()? {
+                return Err(CliError::usage(
+                    "Choose a new directory for the checkpoint.",
+                ));
+            }
+            let saved = c.checkpoints().restore(&checkpoint, &output).await?;
+            out.line(format!("Restored {checkpoint}. Repeat the original local training command with --resume {} and the same dataset.", output.display()));
+            out.done(&json!({"checkpoint":checkpoint,"directory":output,"sha256":saved.sha256,"requires_dataset":true}))
+        }
         CheckpointsCmd::View { checkpoint, open } => {
             crate::commands::ui::view_checkpoint(ctx, &c, &checkpoint, &open).await
         }
@@ -2617,6 +2900,26 @@ mod tests {
             .collect(),
         );
         assert_eq!(eval_metrics_cell(&m), format!("eval_loss={}", num(0.5)));
+    }
+
+    #[test]
+    fn resume_guidance_matches_the_executor() {
+        let mut run = Run::default();
+        assert_eq!(resume_guidance(&run), None);
+        run.compute = Some("cloud".into());
+        assert_eq!(resume_guidance(&run), None);
+        run.compute = Some("local".into());
+        let hint = resume_guidance(&run).unwrap();
+        assert!(hint.contains("add --resume RUN_DIR"));
+        assert!(hint.contains("Keep --compute local or --local"));
+        run.compute = Some("lab".into());
+        assert!(resume_guidance(&run).unwrap().contains("--compute lab"));
+        run.status = RunStatus::StoppedBudget;
+        let hint = failure_hint(&run);
+        assert!(hint.contains("cost cap") && hint.contains("--compute lab"));
+        assert!(!hint.contains("grad runs resume"));
+        run.status = RunStatus::Failed;
+        assert!(failure_hint(&run).contains("grad runs get"));
     }
 
     #[test]

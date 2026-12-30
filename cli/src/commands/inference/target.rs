@@ -1,6 +1,6 @@
 //! Resolve inference independently of the workspace API and training queue.
-use super::{auth, CliError, CliResult, Ctx, TargetArgs};
-use crate::cli::InferenceTarget;
+use super::{auth, CliError, CliResult, ComputeArgs, Ctx};
+use crate::cli::Compute;
 use grad_sdk::{
     config::{self, DEFAULT_BASE_URL, DEFAULT_PROFILE},
     ConfigFile,
@@ -39,14 +39,14 @@ pub(super) struct Selection {
     source: &'static str,
 }
 
-fn key_present(ctx: &Ctx) -> bool {
+pub(super) fn key_present(ctx: &Ctx) -> bool {
     ctx.global.api_key.is_some()
         || [config::ENV_API_KEY, config::ENV_API_KEY_ALT]
             .iter()
             .any(|k| std::env::var(k).is_ok_and(|v| !v.trim().is_empty()))
 }
 
-fn explicit_endpoint(ctx: &Ctx) -> bool {
+pub(super) fn explicit_endpoint(ctx: &Ctx) -> bool {
     ctx.global.base_url.is_some()
         || std::env::var(config::ENV_BASE_URL).is_ok_and(|u| !u.trim().is_empty())
 }
@@ -74,20 +74,19 @@ pub(super) fn cloud_context(ctx: &Ctx, file: &ConfigFile) -> Ctx {
 }
 
 fn endpoint(url: &str) -> Target {
-    if config::normalize_base_url(url) == DEFAULT_BASE_URL {
+    if crate::commands::cloud_endpoint(url) {
         Target::Cloud
     } else {
         Target::Server
     }
 }
 
-fn resolve(ctx: &Ctx, args: &TargetArgs, file: &ConfigFile) -> CliResult<Selection> {
+fn resolve(ctx: &Ctx, args: &ComputeArgs, file: &ConfigFile) -> CliResult<Selection> {
     let selected = |target, source| Ok(Selection { target, source });
-    if args.local {
-        return selected(Target::Local, "flag");
-    }
-    if args.cloud {
-        return selected(Target::Cloud, "flag");
+    match args.selected() {
+        Some(Compute::Local) => return selected(Target::Local, "flag"),
+        Some(Compute::Cloud) => return selected(Target::Cloud, "flag"),
+        None => (),
     }
     if ctx.global.profile.as_deref() == Some("local")
         && !explicit_endpoint(ctx)
@@ -123,11 +122,8 @@ fn resolve(ctx: &Ctx, args: &TargetArgs, file: &ConfigFile) -> CliResult<Selecti
     }
     let default = file.default_profile.as_deref().unwrap_or(DEFAULT_PROFILE);
     if default != "local" {
-        if let Some(p) = file.profiles.get(default) {
-            let t = endpoint(p.base_url.as_deref().unwrap_or(DEFAULT_BASE_URL));
-            if t == Target::Server || inference_access(p) {
-                return selected(t, "login");
-            }
+        if let Some(target) = login_target(file, default) {
+            return selected(target, "login");
         }
     }
     if key_present(ctx) {
@@ -136,7 +132,7 @@ fn resolve(ctx: &Ctx, args: &TargetArgs, file: &ConfigFile) -> CliResult<Selecti
     selected(Target::Local, "default")
 }
 
-pub(super) fn current(ctx: &Ctx, args: &TargetArgs) -> CliResult<Target> {
+pub(super) fn current(ctx: &Ctx, args: &ComputeArgs) -> CliResult<Target> {
     Ok(resolve(ctx, args, &ConfigFile::load(&auth::config_path()?)?)?.target)
 }
 
@@ -152,16 +148,17 @@ fn inference_access(profile: &grad_sdk::config::Profile) -> bool {
         || (profile.has_credentials() && crate::oauth::has_inference_grant(profile))
 }
 
-pub(crate) fn login(file: &mut ConfigFile, name: &str, url: &str) -> bool {
-    if name != DEFAULT_PROFILE
-        || endpoint(url) != Target::Cloud
-        || file.extra.contains_key(SETTING)
-        || !file.profiles.get(name).is_some_and(inference_access)
-    {
-        return false;
-    }
-    save(file, Target::Cloud);
-    true
+fn login_target(file: &ConfigFile, name: &str) -> Option<Target> {
+    let p = file.profiles.get(name)?;
+    let target = endpoint(p.base_url.as_deref().unwrap_or(DEFAULT_BASE_URL));
+    (target == Target::Server || inference_access(p)).then_some(target)
+}
+
+pub(crate) fn defaults_to_cloud(file: &ConfigFile, name: &str) -> bool {
+    name != "local"
+        && name == file.default_profile.as_deref().unwrap_or(DEFAULT_PROFILE)
+        && !file.extra.contains_key(SETTING)
+        && login_target(file, name) == Some(Target::Cloud)
 }
 
 pub(crate) fn logout(file: &mut ConfigFile, name: &str) {
@@ -172,21 +169,21 @@ pub(crate) fn logout(file: &mut ConfigFile, name: &str) {
     }
 }
 
-pub fn command(ctx: &Ctx, selected: Option<InferenceTarget>) -> CliResult {
+pub fn command(ctx: &Ctx, selected: Option<Compute>) -> CliResult {
     let path = auth::config_path()?;
     let _lock = selected.map(|_| ConfigFile::lock(&path)).transpose()?;
     let mut file = ConfigFile::load(&path)?;
     if let Some(t) = selected {
         let target = match t {
-            InferenceTarget::Local => Target::Local,
-            InferenceTarget::Cloud => {
+            Compute::Local => Target::Local,
+            Compute::Cloud => {
                 super::cloud::check_login(ctx, &file)?;
                 Target::Cloud
             }
         };
         save(&mut file, target);
     }
-    let selection = resolve(ctx, &TargetArgs::default(), &file)?;
+    let selection = resolve(ctx, &ComputeArgs::default(), &file)?;
     if selected.is_some() {
         file.save(&path)?
     }
@@ -196,4 +193,21 @@ pub fn command(ctx: &Ctx, selected: Option<InferenceTarget>) -> CliResult {
         selection.source
     ));
     ctx.out.done(&serde_json::json!({"target":selection.target,"source":selection.source,"saved":file.extra.get(SETTING)}))
+}
+
+#[test]
+fn cloud_login_notice_follows_the_selected_default_profile() {
+    let mut file = ConfigFile::default();
+    for name in ["work", "local", DEFAULT_PROFILE] {
+        file.profiles.entry(name.into()).or_default().api_key = Some("test".into());
+    }
+    assert!(defaults_to_cloud(&file, DEFAULT_PROFILE));
+    file.default_profile = Some("work".into());
+    assert!(defaults_to_cloud(&file, "work"));
+    assert!(!defaults_to_cloud(&file, DEFAULT_PROFILE));
+    file.default_profile = Some("local".into());
+    assert!(!defaults_to_cloud(&file, "local"));
+    file.default_profile = Some("work".into());
+    save(&mut file, Target::Local);
+    assert!(!defaults_to_cloud(&file, "work"));
 }

@@ -198,10 +198,11 @@ pub(super) async fn launch(mut cmd: Command) -> CliResult<Server> {
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
             if let Some(code) = child.try_wait()? {
-                return Err(CliError::general(
-                    "workspace_start",
-                    format!("Workspace exited ({code}). Check {}.", path.display()),
-                ));
+                let message = match check_database() {
+                    Ok(()) => format!("Workspace exited ({code}). Check {}.", path.display()),
+                    Err(e) => format!("{} Run `grad doctor` for recovery guidance.", e.message),
+                };
+                return Err(CliError::general("workspace_start", message));
             }
             if let Some(active) = running().unwrap_or(None).filter(|s| s.pid == child.id()) {
                 if active.ready().await {

@@ -10,6 +10,7 @@ import json
 import math
 import re
 from collections.abc import Callable
+from decimal import MAX_EMAX, MIN_EMIN, Context, Decimal, DecimalException, localcontext
 from typing import Any
 
 from .errors import RecipeConfigError
@@ -21,6 +22,7 @@ GRPO_VALIDATORS: tuple[str, ...] = (
     "final_number",
     "choice",
     "json",
+    "json_fenced",
     "non_empty",
     "regex",
 )
@@ -29,7 +31,7 @@ VALIDATOR_ALIASES: dict[str, str] = {
     "json_valid": "json",
 }
 ANSWER_VALIDATORS = frozenset({"choice", "math_equivalence", "final_number"})
-PROMPT_ONLY_VALIDATORS: frozenset[str] = frozenset({"json", "non_empty", "regex"})
+PROMPT_ONLY_VALIDATORS: frozenset[str] = frozenset({"json", "json_fenced", "non_empty", "regex"})
 MAX_REGEX_PATTERN_LENGTH = 256
 _MAX_SCORED_CHARS = 16_384
 _ABS_TOL = 1e-9
@@ -37,14 +39,45 @@ _REL_TOL = 1e-6
 _MAX_MATH_DEPTH = 48
 _MAX_SHORTHAND_CHARS = 4096  # evals reject longer answers; here they get only digit shorthand
 
-_NUMBER_RE = re.compile(r"(?<!\d)-?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)")
+_NUMBER_RE = re.compile(r"(?<!\d)-?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?")
 # The possessive *+ repeats match the same text as plain ones here, without cubic backtracking
 # over a long run of asterisks or spaces after "Answer".
-_CHOICE_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"(?:[Aa]nswer|ANSWER)(?:\s+is)?\**+\s*+[:：]?\**+\s*+(?:\(([A-Pa-p])\)|\**([A-HJ-P]|I(?!\s+[a-z]|['’]))\b)"),
-    re.compile(r"^\s*\(?([A-Pa-p])[).:\s]*$"),
-    re.compile(r"^\s*\(?([A-P])[).:]"),
+_LABELED_CHOICE_RE = re.compile(
+    r"""
+    (?P<example>
+        # Keep conclusions like "In this example, the answer is C".
+        (?i:
+            \b(?:for|as\s++an)\s++example\b | \be\.g\.
+          | \bexample\b(?:[ \t]*+[:：]|[ \t]++(?:is|was|of)\b)
+          | (?m:^[ \t]*+example\b)
+        )
+        [\s(:：,*]*+
+        # A fenced answer can have a language tag on the opening line.
+        (?:(?:`{3,}+|~{3,}+)(?:[\w+.-]++[ \t]*+\r?\n)?[\s*]*+)?
+        (?i:the\s++)?
+    )?
+    # A directional opener can touch the cue. A straight quote after a
+    # word can instead close a phrase such as "for example".
+    (?:(?P<label_quote>[‘“]|(?<!\w)['"`])(?(example)[\s*]*+|[ \t*]*+)(?i:the[ \t]++)?)?
+    \b(?i:(?P<final>final\s++)?answer\b(?:\s++is\b)?)
+    \**+\s*+[:：]?\**+\s*+
+    (?:(?P<quote>['"`‘“])\s*+(?:(?i:answer)\s*+[:：]\s*+)?)?  # Final answer is "C" or "Answer: C".
+    (?:
+        (?P<bold>\*\*)?\((?P<parenthesized>[A-Pa-p])\)(?(bold)\*\*)
+      | \**+(?P<bare>
+            [A-HJ-P]
+          | I(?!\s++[a-z]|['’][a-z])               # Exclude "I think" and "I'm".
+          | [a-p]
+        )\b
+    )
+    """,
+    re.VERBOSE,
 )
+_BARE_CHOICE_RE = re.compile(r"\(?([A-Pa-p])[).:\s]*")
+_LEADING_CHOICE_RE = re.compile(r"\(?([A-P])[).:]")
+_CHOICE_QUOTES = {"'": "'", '"': '"', "`": "`", "‘": "’", "“": "”"}
+_OPTION_MARKER_RE = re.compile(r"(?:^|[\s;])\(?([A-P])([).:])")
+_CHOICE_DIRECTIVE = "answer with the letter of the correct option,"
 _BOXED_RE = re.compile(r"\\(?:boxed|fbox)\b")
 _BRACE_TOKEN_RE = re.compile(r"\\.|[{}]", re.DOTALL)
 _ANSWER_LINE_RE = re.compile(
@@ -57,6 +90,7 @@ _UNWRAP_CMD_RE = re.compile(
 _SIZING_CMD_RE = re.compile(
     r"\\(?:displaystyle|textstyle|scriptstyle|left|right|bigl|bigr|Bigl|Bigr|bigg|Bigg|quad|qquad)\b"
 )
+_COMPACT_PAIR_RE = re.compile(r"^[(\[\s]*-?\d{1,3},\d{3}[\s)\]]+$")
 _THOUSANDS_RE = re.compile(r"(?<![\d.])([1-9]\d{0,2}(?:,\d{3})+)(?!\d)")
 _MIXED_FRAC_RE = re.compile(r"(^|[\s(\[{+\-*/=,])(\d+)\s*\\frac\{(\d+)\}\{(\d+)\}")
 _LATEX_CMD_RE = re.compile(r"\\[A-Za-z]+")
@@ -78,7 +112,11 @@ _LATEX_IDENT_RE = re.compile(r"\\([A-Za-z]+)")
 _ALPHA_RUN_RE = re.compile(r"[A-Za-z]+")
 
 
-def answer_text(reply: str, *, in_reasoning: bool = False) -> str | None:
+# Unicode White_Space, as used by Rust str::trim (Python also strips U+001C–U+001F).
+JSON_WHITESPACE = " \t\n\r\v\f\x85\xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000"
+
+
+def answer_text(reply: str, *, in_reasoning: bool = False, whitespace: str | None = None) -> str | None:
     """Skip leading reasoning blocks, returning None if generation stopped inside one.
 
     Qwen3.5+ can open the first block in the prompt. Scan by offset to avoid
@@ -87,7 +125,7 @@ def answer_text(reply: str, *, in_reasoning: bool = False) -> str | None:
     start = 0
     while True:
         after_block = start > 0
-        while start < len(reply) and reply[start].isspace():
+        while start < len(reply) and (reply[start].isspace() if whitespace is None else reply[start] in whitespace):
             start += 1
         if not in_reasoning and not reply.startswith("<think>", start):
             return reply[start:] if after_block else reply
@@ -111,6 +149,69 @@ def answer_reference(ref: str) -> str | None:
     return answer_text(ref, in_reasoning=partial)
 
 
+_JSON_FENCE_OPEN_RE = re.compile(r"^```(?:[ \t]*json)?[ \t]*\r?\n", re.IGNORECASE | re.ASCII)
+_MAX_JSON_DEPTH = 127
+
+
+def _json_members(pairs: list[tuple[str, Any]]) -> list[Any]:
+    # Keep every key and value, including overwritten members, at one container level.
+    return [item for pair in pairs for item in pair]
+
+
+def _check_json_number(token: str) -> None:
+    # Validate the range without retaining a float per element of a large numeric array.
+    if not math.isfinite(float(token)):
+        raise ValueError("JSON number out of range")
+
+
+def _parses_as_json(text: str) -> bool:
+    """Check serde_json's depth, finite number and Unicode constraints."""
+    try:
+        parsed = json.loads(
+            text, object_pairs_hook=_json_members, parse_int=_check_json_number,
+            parse_float=_check_json_number, parse_constant=_check_json_number,
+        )
+    except (ValueError, RecursionError):
+        return False
+
+    # One iterator per container, including a synthetic root for scalar inputs.
+    stack = [iter((parsed,))]
+    while stack:
+        for node in stack[-1]:
+            if isinstance(node, list):
+                if len(stack) > _MAX_JSON_DEPTH:
+                    return False
+                stack.append(iter(node))
+                break
+            if isinstance(node, str) and re.search(r"[\ud800-\udfff]", node):
+                return False
+        else:
+            stack.pop()
+    return True
+
+
+def json_fenced_valid(output: str) -> bool:
+    """Return True if output is valid JSON or a single ```/```json fenced block of valid JSON.
+
+    Leading ``<think>...</think>`` blocks are ignored. The closing fence must be on its own line.
+    """
+    unwrapped = answer_text(output, whitespace=JSON_WHITESPACE)
+    if unwrapped is None:
+        return False
+    text = unwrapped.strip(JSON_WHITESPACE)
+    if not text:
+        return False
+    if text.startswith("```"):
+        match = _JSON_FENCE_OPEN_RE.match(text)
+        if match is None or not text.endswith("```"):
+            return False
+        body = text[match.end() : -3].rstrip(" \t")
+        if not body.endswith("\n"):
+            return False
+        text = body.strip(JSON_WHITESPACE)
+    return _parses_as_json(text)
+
+
 def normalize_validator(name: str | None) -> str:
     """Resolve a GRPO validator name (including aliases) or raise ``RecipeConfigError``."""
     raw = "exact_match" if name is None else str(name).strip().lower()
@@ -122,41 +223,263 @@ def normalize_validator(name: str | None) -> str:
     return canonical
 
 
-def _last_number(text: str) -> float | None:
+def _last_number(text: str) -> Decimal | None:
     tail = text.rsplit("####", 1)[-1]
     matches = _NUMBER_RE.findall(tail)
     if not matches:
         return None
-    try:
-        val = float(matches[-1].replace(",", ""))
-    except ValueError:  # pragma: no cover - regex guarantees float syntax
-        return None
-    return val if math.isfinite(val) else None
+    # Keep tiny exponents and long integers distinct instead of rounding through float.
+    return Decimal(matches[-1].replace(",", ""))
 
 
 def final_number_matches(output: str, reference: str | None) -> bool:
     """GSM8K-style: the final number (after ``####`` when present) matches ``reference``."""
     if reference is None:
         return False
-    want = _last_number(reference)
-    got = _last_number(output)
-    return want is not None and got is not None and abs(want - got) < 1e-6
+    # Matching numbers can straddle a power of ten. Allow a carry and the
+    # six-place tolerance beyond the input digits, independent of caller settings.
+    precision = max(len(output), len(reference)) + 8
+    try:
+        with localcontext(Context(prec=precision, Emin=MIN_EMIN, Emax=MAX_EMAX)):
+            want = _last_number(reference)
+            got = _last_number(output)
+            if want is None or got is None:
+                return False
+            if want == got:
+                return True
+            # Keep the absolute cap for ordinary answers. Below one, scale it down
+            # so zero or an answer off by an order of magnitude cannot earn credit.
+            return abs(want - got) < Decimal("1e-6") * min(1, abs(want))
+    except DecimalException:  # Exponent outside the decimal arithmetic range.
+        return False
+
+
+def _lowercase_choice(match: re.Match[str]) -> bool:
+    """A lowercase word like 'a' needs a line ending or a matching closing quote."""
+    text = match.string
+    end = match.end()
+    while end < len(text) and text[end] in " \t*.!?":
+        end += 1
+    # A quote before the label may close an earlier phrase. A bare answer
+    # at line end is still valid unless a quote was opened after the label.
+    if not match.group("quote") and (end == len(text) or text[end] in "\r\n"):
+        return True
+    opening = match.group("quote") or match.group("label_quote")
+    return bool(opening and text.startswith(_CHOICE_QUOTES[opening], end) and not text[end + 1:end + 2].isalnum())
+
+
+def _inside_choice_code(prefix: str, suffix: str) -> bool:
+    """Check for a code span or fence surrounding a standalone directive."""
+    fence = ""
+    paragraph_start = offset = 0
+    for raw in prefix.splitlines(keepends=True):
+        offset += len(raw)
+        line = raw.strip()
+        if fence:
+            if line.startswith(fence) and not line.strip(fence[0]):
+                fence = ""
+                paragraph_start = offset
+        elif not line:
+            paragraph_start = offset
+        elif opener := re.match(r"`{3,}|~{3,}", line):
+            # A backtick fence cannot have backticks in its info string.
+            # In particular, a self-contained code span doesn't open a fence.
+            if line[0] == "~" or "`" not in line[opener.end():]:
+                fence = opener[0]
+    if fence:
+        return True
+
+    # A span ends at the next run of its own width. Backslashes and runs of
+    # other widths are literal inside it, even if the sample uses backticks.
+    closing = re.match(r"""[ \t)*.'"`’”!?]++""", suffix)
+    if not closing or "`" not in closing[0]:
+        return False
+    prefix = prefix[paragraph_start:]
+    # Index the last possible closer so unmatched runs don't hide a later span.
+    last_run = {len(run[0]): run.start() for run in re.finditer(r"`+", prefix + "\n" + closing[0])}
+    span_width = 0
+    for run in re.finditer(r"`+", prefix):
+        width = len(run[0])
+        if span_width:
+            if width == span_width:
+                span_width = 0
+            continue
+        # Outside a span an odd number of backslashes escapes the first tick.
+        pos = run.start()
+        while pos and prefix[pos - 1] == "\\":
+            pos -= 1
+        width -= (run.start() - pos) % 2
+        if last_run.get(width, -1) > run.start():
+            span_width = width
+    return bool(span_width)
+
+
+def _option_start(marker: re.Match[str]) -> int:
+    """Return the boundary before a label, skipping indentation and a possible parenthesis."""
+    pos = marker.start(1)
+    while pos and marker.string[pos - 1] in "( \t":
+        pos -= 1
+    return pos
+
+
+def _option_mention(text: str, pos: int) -> bool:
+    # "option B." is prose even if B is emphasized.
+    return bool(re.search(r"\b(?:option|choice)$", text[max(0, pos - 7):pos], re.I))
+
+
+def _echoed_options(text: str, standalone_directive: bool) -> bool:
+    """Distinguish a list of options from a leading answer that mentions another choice."""
+    labels = _OPTION_MARKER_RE.finditer(text)
+    first = next(labels, None)
+    if first is None or first.start() != 0:
+        return False
+    # A standalone benchmark directive can follow a single copied option.
+    # Inside a Markdown quotation, require independent evidence of a list.
+    prefix, _, last_line = text.rstrip().rpartition("\n")
+    last_line = last_line.strip().lower()
+    if standalone_directive:
+        return True
+    intro = last_line.removesuffix(_CHOICE_DIRECTIVE)
+    # A colon may belong to a wrapped option ("Dear\nSir:"). Look through
+    # closing Markdown for sentence punctuation, excluding abbreviated titles.
+    quoted_directive = False
+    if prefix and intro != last_line and intro.rstrip().endswith((":", "：")):
+        prior = prefix.rstrip(""" \t\r\n*_~`'"’”)""")
+        quoted_directive = prior.endswith((".", "!", "?")) and not re.search(r"\b(?:Dr|Mr|Mrs|Ms|Prof)\.$", prior)
+        # A reference such as "with C. Smith" can also end an explanation.
+        if not quoted_directive and re.search(r"\b(?:directions|instructions|prompt)\b", intro):
+            quoted_directive = bool(re.search(r"\b(?:with|by|from|to) [A-Z]\. [A-Z]\w+$", prior))
+    inline_directive = intro[-1:].isspace() and not quoted_directive
+    line_end = text.find("\n")
+    second = ord(first[1]) + 1
+    seen_second = False
+    for marker in labels:
+        pos = _option_start(marker)
+        if pos and text[pos - 1] in ";\r\n":
+            return True
+        # Only infer a flattened list from markers on the first line.
+        # Initials in later explanatory prose should not erase a choice.
+        if line_end != -1 and marker.start(1) > line_end:
+            continue
+        if marker[2] != first[2]:
+            continue
+        if _option_mention(text, pos):
+            continue
+        tail = text[marker.end():marker.end() + 4]
+        initials = marker[2] == "." and re.match(r"[A-Z]\.", tail)
+        # An option can wrap before the directive. Ambiguous initials like
+        # "B.C." need the directive on the same line as the markers.
+        if inline_directive and ord(marker[1]) == second and (not initials or not prefix):
+            return True
+        if initials and not re.match(r"[A-Z]\.", tail[2:]):
+            continue
+        if seen_second and ord(marker[1]) == second + 1:
+            return True
+        if ord(marker[1]) == second:
+            if first[1] == "A" and not initials:
+                if not quoted_directive:
+                    return True
+                # A quoted instruction is weak evidence. Look for parallel
+                # labels ("New York B. Los Angeles"), excluding attributions
+                # such as "By B. Smith" and "I agree with B. Smith".
+                if not seen_second and intro.rstrip() in ("example:", "example："):
+                    left = text[first.end():pos].strip()
+                    right = text[marker.end():line_end].strip()
+                    if (
+                        right and "," not in right and left.lower() not in ("by", "per")
+                        and len(left.split()) in (1, len(right.split()))
+                    ):
+                        return True
+            seen_second = True
+    return False
+
+
+def _explained_choice(suffix: str) -> re.Match[str] | None:
+    """Accept one explained choice, excluding a repeated list of options."""
+    leading = _LEADING_CHOICE_RE.match(suffix)
+    if not leading or not suffix[leading.end():leading.end() + 1].isspace():
+        return None
+    # Option labels can have emphasis around the letter or its punctuation.
+    rest = suffix[leading.end():].replace("*", "").replace("_", "")
+    word = re.compile(r"\s*(\S+)")
+    first_word = word.match(rest)
+    ends_in_label = _option_mention(rest, len(rest.rstrip(".!? ")))
+    previous = ord(leading[1])
+    for marker in _OPTION_MARKER_RE.finditer(rest):
+        pos = _option_start(marker)
+        boundary = pos > 0 and rest[pos - 1] in ";\r\n"
+        sequential = ord(marker[1]) == previous + 1
+        if marker[2] == "." and re.match(r"[A-Z]\.", rest[marker.end():marker.end() + 2]):
+            # A wrapped abbreviation like "Washington,\nD.C." is not
+            # another item. A sequential label like "A. Canada\nB.U.S." is.
+            if not (boundary and sequential):
+                continue
+            prior = pos
+            while prior and rest[prior - 1].isspace():
+                prior -= 1
+            if prior and rest[prior - 1] == "," and previous == ord(leading[1]):
+                # Allow one line-wrapped abbreviation, not a series of
+                # consecutive labels like "A. Canada, B.U.S., C.U.K.".
+                previous = ord(marker[1])
+                continue
+        if not boundary and _option_mention(rest, pos):
+            # A mention can end a sentence. Infer two parallel phrases
+            # only if they share an opening word and a label at the end.
+            if not (sequential and ends_in_label):
+                continue
+            next_word = word.match(rest, marker.end())
+            if not first_word or not next_word or first_word[1] != next_word[1]:
+                continue
+        return None
+    return leading
 
 
 def choice_matches(output: str, reference: str | None) -> bool:
-    """Multiple choice: the chosen letter (``Answer: C``, ``(C)``, ``C.``) matches ``reference``."""
+    """Match ``reference`` against a choice, preferring the last explicit final answer."""
     if reference is None:
         return False
     want = reference.strip().upper()
     if not want:
         return False
-    for pattern in _CHOICE_PATTERNS:
-        m = pattern.search(output)
-        if m:
-            letter = m.group(1) or m.group(2)
-            if letter:
-                return letter.upper() == want
-    return False
+    text = output.strip().replace("\r\n", "\n").replace("\r", "\n")
+    first = final = None
+    example_start = example_end = 0
+    for match in _LABELED_CHOICE_RE.finditer(text):
+        bare_letter = match.group("bare")
+        if bare_letter and bare_letter.islower() and not _lowercase_choice(match):
+            continue
+        if match.group("example"):
+            example_start, example_end = match.span()
+            continue
+        letter = match.group("parenthesized") or bare_letter
+        if match.group("final"):
+            final = letter
+        elif first is None:
+            first = letter
+    chosen = final or first
+    if chosen is not None:
+        return chosen.upper() == want
+    if example_end:
+        # A leading choice may be the first option of an echoed question.
+        prefix, tail = text[:example_start], text[example_end:]
+        suffix = tail.lstrip(""" \t\r\n)*.'"`~’”!?""")
+        before, _, line = prefix.rstrip().rpartition("\n")
+        directive = line.strip().lower() == _CHOICE_DIRECTIVE
+        quoted = directive and _inside_choice_code(before, tail)
+        # The directive can be quoted while the actual answer is outside
+        # its closing fence. Check the boundary at the answer itself.
+        start = len(text) - len(suffix)
+        # A closing fence must occupy a complete line of its own.
+        line_start = text.rfind("\n", 0, start) + 1
+        inside = quoted and _inside_choice_code(text[:line_start], suffix)
+        bare = None if inside else _BARE_CHOICE_RE.fullmatch(suffix)
+        if bare is None and directive and not inside and "\n" in text[example_end:start]:
+            bare = _explained_choice(suffix)
+        if bare is None and not _echoed_options(prefix, directive and not quoted):
+            bare = _LEADING_CHOICE_RE.match(text)
+    else:
+        bare = _BARE_CHOICE_RE.fullmatch(text) or _LEADING_CHOICE_RE.match(text)
+    return bare is not None and bare.group(1).upper() == want
 
 
 def _read_brace_group(text: str, start: int) -> tuple[str, int] | None:
@@ -377,7 +700,10 @@ def _normalize_math(raw: str) -> str:
     s = re.sub(r"\\div\b", "/", s)
     s = s.replace("\\%", "%")
     s = _MIXED_FRAC_RE.sub(r"\1(\2+\\frac{\3}{\4})", s)
-    s = _THOUSANDS_RE.sub(lambda m: m.group(0).replace(",", ""), s)
+    # Preserve commas in compact pairs like "(1,100)", as the SDK grader does.
+    is_compact_pair = bool(_COMPACT_PAIR_RE.match(s)) and s[0] in "([" and s[-1] in ")]"
+    if not is_compact_pair:
+        s = _THOUSANDS_RE.sub(lambda m: m.group(0).replace(",", ""), s)
     return s.strip()
 
 
@@ -636,14 +962,9 @@ def build_validator(name: str | None, pattern: str | None = None) -> tuple[str, 
     if canonical == "contains":
         return canonical, lambda output, ref: 1.0 if ref is not None and ref.strip() and ref.strip() in output else 0.0
     if canonical == "json":
-        def _json_valid(output: str, _ref: str | None) -> float:
-            try:
-                json.loads(output.strip())
-            except ValueError:
-                return 0.0
-            return 1.0
-
-        return canonical, _json_valid
+        return canonical, lambda output, _ref: 1.0 if _parses_as_json(answer_text(output, whitespace=JSON_WHITESPACE) or "") else 0.0
+    if canonical == "json_fenced":
+        return canonical, lambda output, _ref: 1.0 if json_fenced_valid(output) else 0.0
     if canonical == "non_empty":
         return canonical, lambda output, _ref: 1.0 if output.strip() else 0.0
     if canonical == "final_number":

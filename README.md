@@ -273,7 +273,7 @@ grad projects move run_123 default-project
 
 Moving a run requires `runs:write`. Grad resolves the destination name during the move without a separate lookup. With `--json`, the result includes the stored name in `data.project`.
 
-Grad migrates existing runs to an ordinary project named **default-project**. In an empty workspace, the first run without a selection creates **default-project**. If you create a named project first, that is the only project. When only one project exists, Grad selects it automatically. Otherwise, choose a project before launching. With no selection, `grad runs list` shows all projects. Grad filters by project before pagination. If the folder or environment names a project missing from this workspace, listing warns and shows all runs. Explicit filters and submissions still require a matching project. If the server cannot filter an implicit selection, listing warns and shows all runs. Plans and submissions preserve that selection during rolling upgrades. Only for a server known to predate projects, set `GRAD_ALLOW_LEGACY_PROJECTS=1` to allow plans and submissions without the implicit project if the lookup returns 404 or 501. An explicit `--project` still requires project support. Direct `grad train --local` records the selected name in `plan.json` without contacting a server.
+Grad migrates existing runs to an ordinary project named **default-project**. In an empty workspace, the first run without a selection creates **default-project**. If you create a named project first, that is the only project. When only one project exists, Grad selects it automatically. Otherwise, choose a project before launching. With no selection, `grad runs list` shows all projects. Grad filters by project before pagination. If the folder or environment names a project missing from this workspace, listing warns and shows all runs. Explicit filters and submissions still require a matching project. If the server cannot filter an implicit selection, listing warns and shows all runs. Plans and submissions preserve that selection during rolling upgrades. Only for a server known to predate projects, set `GRAD_ALLOW_LEGACY_PROJECTS=1` to allow plans and submissions without the implicit project if the lookup returns 404 or 501. An explicit `--project` still requires project support. Direct `grad train --local` records the selected name in `plan.json`. Signed-in text runs also report it with their progress.
 
 For rolling upgrades, schedule migration 0043 during low traffic. It locks the jobs and artifacts tables while backfilling existing rows. Migration 0044 builds the jobs index online. Migration 0046 converts existing names to slugs and preserves project IDs. Existing slugs take precedence, with collisions suffixed `-2`, `-3`, etc. Apply 0046 and upgrade the server before distributing slug-only clients. Run `grad projects list` after the migration, then update older `grad.toml` links and `GRAD_PROJECT` values. A stale selection warns and shows all runs when listing. Submissions require the new slug. If a create response was lost, check the list and use `grad projects link NAME` instead of repeating creation. Drain servers running migrations 0043–0045 before applying 0046 because it renames the artifact column and removes project creation keys. Upgrade every API writer before exposing project creation. Older writers can only submit to single-project workspaces. Once a workspace has multiple projects, keep all writers on a project-aware version.
 
@@ -321,11 +321,97 @@ grad infer qwen/qwen3.5-0.8b "What is two plus two?" --local
 echo "What is two plus two?" | grad infer qwen/qwen3.5-0.8b --local --offline --json
 ```
 
-A fresh install runs locally. The first local call downloads a pinned llama.cpp build and verified GGUF weights. Physical Apple Silicon Macs default to Metal. Grad uses CPU on virtual Macs that advertise a paravirtual GPU. The managed Linux x86-64 and arm64 builds use CPU. Set `GRAD_LLAMA_SERVER` to an installed `llama-server` for other builds. These native builds run catalog models without Python. On other platforms, plain `grad infer` and `grad models pull` fall back to the Python runtime where supported. On Intel Macs, set `GRAD_TRAINER_PYTHON` to a compatible environment for that fallback. Pause with Ctrl+C and repeat to resume. To download ahead of time, run `grad models pull qwen/qwen3.5-0.8b`. Use `--max-download-gb 2` to limit uncached model files to 2 GB. Runtime dependencies are separate. Use `grad models remove MODEL` or `grad models prune` to preview cleanup, then repeat with `--yes` to apply.
+A fresh install runs locally. The first local call downloads a pinned llama.cpp build and verified GGUF weights. Physical Apple Silicon Macs default to Metal. Grad uses CPU on virtual Macs that advertise a paravirtual GPU. Set `GRAD_LLAMA_SERVER` to an installed `llama-server` for other builds. These native builds run catalog models without Python. On other platforms, plain `grad infer` and `grad models pull` fall back to the Python runtime where supported. On Intel Macs, set `GRAD_TRAINER_PYTHON` to a compatible environment for that fallback. Pause with Ctrl+C and repeat to resume. To download ahead of time, run `grad models pull qwen/qwen3.5-0.8b`. Use `--max-download-gb 2` to limit uncached model files to 2 GB. Runtime dependencies are separate. Use `grad models remove MODEL` or `grad models prune` to preview cleanup, then repeat with `--yes` to apply.
+
+On Linux x86-64 and arm64, Grad selects CUDA for a visible NVIDIA GPU or Vulkan for an AMD render device. Install a compatible driver first. The first NVIDIA download includes about 680–850 MB of runtime files. On x86-64 hosts with only B300 SXM6 cards (PCI ID 3182) and driver 580 or newer, Grad selects a build with precompiled kernels when it can identify the hardware through sysfs. Use `--device cpu` to skip GPU acceleration, or `GRAD_LLAMA_SERVER` to supply your own build. Set `CUDA_VISIBLE_DEVICES` before starting a model to restrict NVIDIA cards. Vulkan uses `GGML_VK_VISIBLE_DEVICES`. Grad skips automatic Vulkan selection when a CUDA, HIP or ROCm visibility mask is set because the device numbers can differ. If the GPU is unavailable offline, Grad can reuse a cached GPU build in CPU mode.
+
+The first request on a new NVIDIA GPU can take a minute or more while the driver compiles kernels. Grad keeps the managed inference cache separate from training so switching workloads can reuse those kernels. Set `CUDA_CACHE_PATH` before starting the model to choose another cache directory. Grad also respects `CUDA_CACHE_MAXSIZE` and `CUDA_CACHE_DISABLE`.
+
+Grad reuses a warm model. For a new load it checks free GPU memory and prefers the smallest set of visible cards that fits the estimated weights, context and overhead. If the estimate exceeds available VRAM, the runtime can offload part of the model to CPU. When a base model fits comfortably on one CUDA card and the host has enough memory, Grad serves up to four requests concurrently. Each request keeps its full context window. Additional requests queue. `grad ps` shows device numbers relative to the visibility mask of the shell that loaded the model. When Grad assigns a single CUDA card, the worker may see it as `CUDA0`.
 
 `cached_locally` indicates that the pinned files are present at the expected sizes. Pull and inference verify changed files before use. Concurrent pulls and inference for the same model wait for the active operation. Set `GRAD_MODEL_LOCK_TIMEOUT_SECONDS` to bound the wait, or use `0` to fail immediately if busy.
 
-`grad target` shows where inference runs. Signing in with `grad login` selects Cloud only when the login grants inference access and no target is saved. Training-only logins leave the target unchanged. A saved local target survives login and logout. A Cloud API key also selects Cloud when no target is saved. Cloud requests send the prompt to Gradiated and can incur charges. Use `grad target local` or `grad target cloud` to switch persistently, or pass `--local` or `--cloud` to override once. These settings apply to inference. Unflagged `grad models list` and `grad models get` query the training server. Use `--local` or `--cloud` for the inference catalog, or `grad capabilities` for the active inference target.
+`grad target` shows where inference runs. With no saved preference, Grad uses Cloud when your login grants inference access. Signing in does not save a target. Training-only logins leave the target unchanged. A saved local target survives login and logout. A Cloud API key also selects Cloud when no target is saved. Cloud requests send the prompt to Gradiated and can incur charges. Use `grad target local` or `grad target cloud` to switch persistently, or pass `--local` or `--cloud` to override once. These settings apply to inference. Unflagged `grad models list` and `grad models get` query the training server. Use `--local` or `--cloud` for the inference catalog, or `grad capabilities` for the active inference target.
+
+### Train on a private machine
+
+On a Linux or macOS training machine, sign in and start a worker.
+
+```sh
+grad login --device
+grad worker start --name lab-gpu --detach
+```
+
+A private worker can start compiling GPU kernels during the first model download while it holds the compute lock. Set `GRAD_KERNEL_PREWARM=0` to disable this. If a temporary connection failure interrupts a checkpoint upload, the worker keeps one packed checkpoint for the current attempt. A newer successful save replaces it. Otherwise the worker retries it once after the final model uploads, with a ten-second network budget. If packing the final model runs out of disk space, Grad drops the pending backup and tries packing again. If the worker exits first, recovery starts from the last checkpoint the server confirmed.
+
+Grad keeps the worker’s Python environment in its data directory. To use a larger disk, set `UV_CACHE_DIR=/mnt/fast/uv` and `GRAD_WORKER_ENV_DIR=/mnt/fast/grad-workers` before starting the worker. Separate directories on the same filesystem let uv link packages while keeping the worker usable after `uv cache clean`.
+
+Set `HF_HUB_CACHE` to choose where the worker caches model weights. Workers respect `HF_HOME`, `HF_ENDPOINT` and the host’s proxy and CA settings. The CLI leaves `HF_TOKEN` out of the worker environment. Hugging Face can still use a saved login under `HF_HOME` on `https://huggingface.co`. Set `HF_HUB_DISABLE_IMPLICIT_TOKEN=1` to disable that behavior. Workers default to anonymous access on custom mirrors. Only set `HF_HUB_DISABLE_IMPLICIT_TOKEN=0` for a trusted HTTPS mirror that needs your saved login.
+
+Upgrades can leave older Python environments on disk because running workers may still use them. To reclaim space, drain all workers sharing the directory and wait for them to exit. You can then remove Grad’s generated environment directories under `GRAD_WORKER_ENV_DIR` (by default `~/.local/share/gradiated/local/runtime/workers`, or under `$XDG_DATA_HOME/gradiated/local/runtime/workers`). The next start recreates missing environments and may need network access.
+
+From another machine signed into the same account and workspace, submit text LoRA training. The name binds to a specific registration. If the machine goes offline the run waits for it. Grad never moves it to paid compute. Your hosting provider may charge for the machine.
+
+```sh
+grad compute list
+grad train --compute lab-gpu --name support --recipe sft --model qwen/qwen3.5-0.8b --dataset ./support.jsonl --wait
+grad worker list
+```
+
+While a worker is training, `grad compute list` and `grad worker list` show its active run and the command to watch it. Otherwise they show the last poll.
+
+Choosing a registered machine authorizes saving the input file to the workspace. Check the destination and file size with `--plan`. A worker needs outbound HTTPS access to the API, signed storage URLs, and the sources of any uncached dependencies and base weights. No inbound port or connection between the two machines is required. Loopback HTTP is supported for development. The worker polls with a separate revocable training credential. Run it under a dedicated OS account on a machine you trust with the training data.
+
+With `--detach`, the CLI waits for the worker to authenticate. Interrupting the wait leaves the worker running. Omit `--detach` to tie the worker to the foreground command.
+
+A private worker reserves this user's local runtime before claiming work. A conflicting Grad training, calibration or inference session keeps the assignment queued. Other users, containers and applications can still use the same GPU. Dedicate the GPU to your worker where possible.
+
+Run `grad worker drain lab-gpu` on the worker machine to stop after the current job. Restart with the original start command. Run `grad worker revoke lab-gpu` from either machine to invalidate its credential and cancel unfinished jobs. Revocation cannot erase downloaded data on that machine. Signing out of the submitting CLI leaves the worker registered.
+
+The worker accepts catalog SFT without external integrations or a managed spending cap. The workspace validates the uploaded adapter before attaching its version to the run. Use the resulting version with `grad chat` or `grad serve`. Serving always runs on the machine invoking it.
+
+### Choose compute for one command
+
+Use `--compute local` or `--compute cloud` with `grad train`, `grad runs create`, `grad chat`, `grad infer` or `grad launch`. The shorter `--local` and `--cloud` flags still work. Choose one selector. `--device` chooses hardware on this machine. A standalone installation can train directly from a file. Named datasets use the workspace queue.
+
+After a verified `grad login` to a server supporting device reports, new local text SFT runs share settings, an input fingerprint, status and numeric metrics with that workspace. With artifact write access, Grad also saves the completed LoRA for workspace members. The training file stays here. Check `grad train --compute local --plan --json` for the destination in `data.sharing`. Existing profiles need a fresh login to activate sharing. Old runs stay on disk.
+
+To add a completed standalone text SFT adapter to a workspace, run `grad runs import .grad/runs/RUN_ID` in the training directory. This previews the workspace, settings and model size. Repeat with `--yes` to send the model, settings, input fingerprint and numeric metrics. Training examples and old optimizer checkpoints stay on this machine. A retry uses the same workspace run ID. Use `grad runs sync` for interrupted uploads from signed-in training.
+
+After signing in, `grad models list` includes saved workspace versions alongside the base catalog. A cached version is available on this machine. Use `grad models get NAME@VERSION` to inspect it or `grad models list --local` for this machine's library.
+
+Use `grad runs watch RUN_ID` on a second machine signed into the same workspace. The owner can request cancellation with `grad runs cancel RUN_ID`. If disconnected, training continues locally and cancellation stays pending. Grad retries progress on reconnect during training or when you run `grad runs list` on the training machine. Run `grad runs sync` on the training machine to wait for pending transfers. Keep the original `.grad/runs` folder until delivery completes. If the drive disconnects, reconnect it at the same path and run `grad runs sync` again. The workspace validates the uploaded model before assigning its version. Check `grad runs get RUN_ID` for the resulting `artifact_id`. Signing into a different workspace never redirects a pending report.
+
+To retry just one pending run, use `grad runs sync RUN_ID`. If an interrupted run has no checkpoint or saved dataset fingerprint, use `grad runs sync RUN_ID --dataset-sha256 SHA256`. Supply the original 64-character fingerprint from an independent backup of `records.sha256`. The hash of the raw input file can differ. Grad compares the fingerprint with the restored run before uploading. If you cannot verify it, leave the run pending.
+
+If the last row of `metrics.jsonl` is incomplete, restore the original log and retry sync. Older runs may lack the original log length. In that case Grad asks you to verify the log because an interrupted restore can look like a crash during training. If the machine lost power while the run still showed as running, restore the run directory before syncing so Grad can verify the outcome.
+
+For a completed, failed or cancelled run with permanently damaged metrics, use `grad runs sync RUN_ID --discard-unsynced-metrics`. Keep the original run directory and model bundle in place for a completed run or pending historical import. You can combine this with `--dataset-sha256 SHA256` when you have the run directory and an independent fingerprint. Grad preserves workspace metrics, recovers readable rows and retries pending model and checkpoint uploads.
+
+If Grad reports `Workspace metric history is incomplete`, it cannot identify which rows were already synced. At this point Grad has yet to save a recovery selection. Restore the complete original `metrics.jsonl` and run plain `grad runs sync` to keep those rows. Only for this error, if the log is permanently damaged, move it to a private backup and repeat the discard command. **This skips every remaining local metric, including readable rows.**
+
+Before sending recovered metrics, Grad saves a private copy of the selected numeric rows. If interrupted, run `grad runs sync` to finish that selection. Moving or editing `metrics.jsonl` has no effect on a saved selection. If Grad can no longer verify that selection against workspace history, keep the recovery receipt and finish on the machine that synced the run if possible. If a checkpoint upload fails, repair the archive and run `grad runs sync` to retry the upload.
+
+Cloud training requires a positive `--max-cost-usd` or `max_cost_usd` in the run file. Update unattended scripts before upgrading. Preview a run with `--plan`. For a text SFT file the preview validates the rows on device and shows transfer bytes, a fingerprint and a catalog estimate. The server enforces the spending limit. An explicit `--compute cloud` authorizes saving the input as a workspace dataset. An implicit remote file submission asks first. To keep the examples here, use `--compute local`.
+
+```sh
+grad train --compute cloud --dataset ./support.jsonl --name support --recipe sft --model qwen/qwen3.5-0.8b --plan
+grad train --compute cloud --dataset ./support.jsonl --name support --recipe sft --model qwen/qwen3.5-0.8b --max-cost-usd 2
+```
+
+Grad reuses the first verified version of the same input in that workspace. Changing the records produces a new snapshot. Named datasets keep their usual versioning. Use the same `--idempotency-key` to retry a submission without starting another run.
+
+Use the version returned by the workspace when you need the exact result. For example, replace the example ID with one from `grad artifacts list`.
+
+```sh
+grad models get support@2026-12-01-1 --cloud
+grad chat support@2026-12-01-1 --cloud
+grad serve support@2026-12-01-1 --detach
+```
+
+Cloud chat and inference qualify a supported LoRA as a workspace serving version. This requires publication and inference permissions and uses standard inference pricing. Production traffic stays on the existing version. Use `grad deploy` to change it. Local serving downloads and verifies the bundle before preparing it. Use the resulting local digest version for offline work. Local files always require local compute.
+
+When you set a profile, API key or endpoint explicitly (including through environment variables), a missing workspace version is an error. To use a standalone version with the same name, run `grad chat support@latest --local --offline`. Among downloaded copies the latest pull wins. Local training results and explicit pins take precedence.
 
 ### Tune local inference
 
@@ -350,9 +436,13 @@ grad infer qwen/qwen3.5-0.8b "What is two plus two?" --local --engine mlx --offl
 grad serve qwen/qwen3.5-0.8b --engine mlx --detach
 ```
 
-From a source checkout with Xcode 26 and the Metal toolchain, build the CLI with `cargo build --locked --bin grad`, run `bash cli/mlx/build.sh`, then copy `target/grad-mlx/{grad-mlx,mlx.metallib}` beside `target/debug/grad`. Run `python3 tests/native/inference.py --mlx` for the isolated end-to-end test. Manually triggering CI also exercises MLX on the macOS runner.
+From a source checkout with Xcode 26 and the Metal toolchain, build the CLI with `cargo build --locked -p grad-cli --bin grad`, run `bash cli/mlx/build.sh`, then copy `target/grad-mlx/{grad-mlx,mlx.metallib}` beside `target/debug/grad`. Run `python3 tests/native/inference.py --mlx` for the isolated end-to-end test. Manually triggering CI also exercises MLX on the macOS runner.
+
+Training sets up dependencies automatically. To do this ahead of time, run `grad doctor --prepare-training mlx` or `grad doctor --prepare-training torch`. This checks the selected device with a small operation and downloads no model weights. Plain `grad doctor` keeps its lightweight checks.
 
 For text SFT, add `--engine mlx` to `grad train --local` on Apple Silicon with macOS 15 or newer. This uses the managed Python training environment with MLX, a Qwen3.5 base (0.8B, 2B, 4B or 9B) and PEFT LoRA export. The base keeps its original precision by default. Add `--mlx-bits 4` or `--mlx-bits 8` to quantize the frozen weights during loading. This still requires the source model. Resume with the same engine and precision. The default trainer remains PyTorch. Use it for media, other recipes, merged exports or continuing from an existing adapter.
+
+For a 4-bit run, keep a held-out split and check actual responses to unseen prompts. If accuracy drops, compare against native MLX with the same split. When memory requires 4-bit weights, try separate runs with `--lr-scale 0.5` and `--lr-scale 1.5`, changing only the run name and learning rate. Choose using validation results and check the winner on fresh examples. Token accuracy alone can hide a model that always answers with the same label.
 
 ### Chat, serve and launch coding agents
 
@@ -405,7 +495,11 @@ grad ps
 grad stop support
 ```
 
-A name follows the newest successful version with a nonempty bundle on disk. Explicit pins and saved chats never fall back to another version. Copy the full version ID from the listing into `grad models use VERSION` to pin it. Use `grad models use support@latest` to follow new runs again. Saved chats retain their exact version. A running endpoint keeps its original version when you switch the name for new sessions. Use `grad stop support` to stop the named endpoint or `grad stop VERSION` for one specific worker. Use the same name or version with `grad launch codex --model support --local` or `grad optimize support`.
+`grad ps` shows active and queued requests. On Apple Silicon the bundled llama.cpp worker reports how many layers loaded on Metal when its startup log contains placement information.
+
+On Apple Silicon, managed llama.cpp workers can run up to four requests concurrently for known Qwen models. Grad budgets a full context and recurrent state for each slot. Unknown models or limited memory keep a single slot. Check `grad ps` during a batch to see active and queued requests.
+
+A name follows the newest successful version with a nonempty bundle on disk. Explicit pins and saved chats never fall back to another version. Run `grad models search support --local` for full version IDs, or `grad models list --local --json` for every version. Copy the full version ID into `grad models use VERSION` to pin it. Use `grad models use support@latest` to follow new runs again. Saved chats retain their exact version. A running endpoint keeps its original version when you switch the name for new sessions. Use `grad stop support` to stop the named endpoint or `grad stop VERSION` for one specific worker. Use the same name or version with `grad launch codex --model support --local` or `grad optimize support`.
 
 Grad prepares weights on first use, or ahead of time with `grad models pull support`. The managed converter runs locally. A compatible LoRA uses a small adapter file with the exact catalog base in the shared GGUF cache. Other bundles can require full-precision weights, substantial RAM and temporary disk for merging and quantization. Trained versions use llama.cpp. Use `--offline` once the required files and runtime are cached. If the managed converter is missing offline, Grad can merge with the original training weights and an installed `convert_hf_to_gguf.py` and `llama-quantize`. Preview removal with `grad models remove support` and add `--yes` to delete prepared copies while retaining the original run and shared base.
 
@@ -415,13 +509,13 @@ Plain `grad serve BUNDLE.grad.tar.gz` preserves the Python server and its `local
 
 Install the Grad release. The Rust CLI includes the training planner and Python trainer sources. Grad reuses uv when available. On Linux and macOS (x86-64 or arm64), it downloads a checksum-verified copy if needed, then caches Python and the dependencies for the selected device. A direct run needs no login, Docker, Node.js or Grad server.
 
-Use `grad train --local` (also available as `--direct`) with `--plan` to see the selected device, record counts, steps and Cloud estimates. Add `--json` to read `data.device`. Grad detects one local device automatically. Pin it with `--device cpu`, `--device mps`, `--device cuda:0` or `--device rocm:0`. The flag overrides `GRAD_TRAINER_DEVICE` and fails if the device is unavailable. GPU indices follow the runtime's visible device order. Use the same selection when starting the run.
+Use `grad train --local` (also available as `--direct`) with `--plan` to see device selection, estimated memory fit, record counts and steps. Add `--json` for `data.device` and Cloud estimates. Grad detects one local device automatically. Pin it with `--device cpu`, `--device mps`, `--device cuda:0` or `--device rocm:0`. The flag overrides `GRAD_TRAINER_DEVICE` and fails if the device is unavailable. GPU indices follow the runtime's visible device order. Use the same selection when starting the run.
 
 For direct SFT, `--plan` also shows estimated memory, sequence length, truncation and the micro-batch choice. Treat memory and time estimates as guidance. The effective batch stays fixed as Grad varies how many tokens it processes at once. Override the PyTorch budget with `--micro-batch-tokens 1024`. One long example can exceed that budget. Grad streams JSONL through a temporary snapshot and spills large token caches to temporary disk. Leave space for the input snapshot, encoded examples and checkpoint.
 
 Once the PyTorch runtime and original model weights are installed, run `grad optimize qwen/qwen3.5-0.8b --training` on an idle machine. It uses synthetic text, a zero learning rate and no network. The selected token budget applies to matching short local SFT workloads (batch up to four and estimated length up to 256). Explicit overrides take priority. Successful runs also inform duration estimates for similar batches and lengths. The local measurements database stores hashed settings and numbers only. Read `data.local_plan` and `data.local_data` with `--json`.
 
-For SFT on a supported CUDA GPU, add `--qlora` to train a LoRA adapter on a frozen 4-bit NF4 base. This requires the CUDA dependencies and a compatible model. For Cloud, use `grad train --cloud` with a registered dataset and a Cloud login. Cloud assigns hardware automatically and estimates duration and cost. Switching targets does not upload a local file. Import it explicitly into the destination workspace first.
+For SFT on a supported CUDA GPU, add `--qlora` to train a LoRA adapter on a frozen 4-bit NF4 base. This requires the CUDA dependencies and a compatible model. For Cloud, use `grad train --cloud` with a registered dataset and a Cloud login. Cloud assigns hardware automatically and estimates duration and cost. Explicit remote SFT submissions can stage a local file in the selected workspace. Use `--plan` to preview the transfer.
 
 Try a full training and export cycle with a tiny randomly initialized test model. Its outputs only check the pipeline.
 
@@ -434,7 +528,9 @@ grad train --local --dataset demo.jsonl --recipe sft --name demo --model test/ti
 grad train --local --dataset demo.jsonl --recipe sft --name demo --model test/tiny-qwen3 --export peft_dir
 ```
 
-Pass a JSONL file of Grad records or `hf://owner/dataset@revision` for the default configuration's train split. Records must fit in memory. Server-side labeling, checkpoint eval jobs and Cloud budgets require a queued run. The plan reports Cloud estimates for comparison. Direct training incurs no Grad charges.
+Signed-in local text SFT also saves recovery checkpoints when your account has artifact upload access. If you signed in before checkpoint backup was added, run `grad login` once to refresh permissions. While offline, Grad keeps up to three pending recovery steps per run. Once the run ends, Grad keeps the newest verified workspace checkpoint. If you repair a newer backup, the previous checkpoint returns to its original expiry unless you changed its retention. Leave space for those snapshots and the next save. Use `grad runs sync` to finish transfers. If a previously uploaded step has expired, Grad skips that step and prints the directory containing the retained local recovery files. On another machine signed into the same account, run `grad runs checkpoints RUN_ID`, then `grad checkpoints restore CHECKPOINT_ID --output ./resume`. Repeat the original local training command with `--resume ./resume`, the same input records, settings and engine. This starts a new run. Only the original account can restore the optimizer state. Other members can use the validated final model.
+
+Pass a JSONL file of Grad records or `hf://owner/dataset@revision` for the default configuration's train split. Records must fit in memory. Server-side labeling, checkpoint eval jobs and Cloud budgets require a queued run. The JSON plan includes Cloud estimates for comparison. Direct training incurs no Grad charges.
 
 The trainer prints the run directory before starting. After an interruption, repeat the same command with `--resume .grad/runs/<run-id>`. Grad checks the resolved configuration and ordered records, then starts a new run from the latest complete checkpoint. The original run stays intact. A successful export of the canonical bundle releases the new run's optimizer checkpoint.
 
@@ -471,7 +567,16 @@ Existing PostgreSQL workspaces stay in their original directory. See the [upgrad
 
 Save a run with `grad runs get NAME --yaml > replay.yaml`. New exports pin the dataset ID and version so `grad train -f replay.yaml` uses the original rows after an append. Use `--dataset NAME` to explicitly choose the latest version. Older files without a snapshot still resolve by name. A dataset referenced by any run, including a failed or completed run, is protected from deletion. Local workspaces currently retain that history indefinitely. Export a copy with `grad datasets download NAME --output backup.jsonl` before moving to another workspace.
 
-For a source build, build the dashboard with `pnpm -C server/ui install --frozen-lockfile` and `pnpm -C server/ui exec vite build`, then run `cargo build --bin grad --bin grad-server`. A CLI-only installation needs a matching `grad-server` beside it or `GRAD_SERVER_BIN` set to its path for the workspace API.
+To build from source, build the dashboard first. Compile the CLI and server separately so each uses the same JSON parsing settings as its release binary.
+
+```bash
+pnpm -C server/ui install --frozen-lockfile
+pnpm -C server/ui exec vite build
+cargo build --locked -p grad-cli --bin grad
+cargo build --locked -p grad-server --bin grad-server
+```
+
+A CLI-only installation needs a matching `grad-server` beside it or `GRAD_SERVER_BIN` set to its path for the workspace API.
 
 ## Self-hosting
 
@@ -489,7 +594,7 @@ Read through the [self-hosting guide](https://gradiated.com/docs/training/self-h
 | TypeScript | `npm install @gradiated/grad` ([npm](https://www.npmjs.com/package/@gradiated/grad)) | [`sdks/typescript/README.md`](sdks/typescript/README.md) |
 | Go | `go get github.com/Gradiated/grad/sdks/go@latest` ([pkg.go.dev](https://pkg.go.dev/github.com/Gradiated/grad/sdks/go)) | [`sdks/go/README.md`](sdks/go/README.md) |
 | Rust | `cargo add grad-sdk` ([crates.io](https://crates.io/crates/grad-sdk)) | [`sdks/rust/README.md`](sdks/rust/README.md) |
-| CLI | `brew install gradiated/tap/grad`, `cargo install --locked grad-cli@0.10.0`, or [GitHub Releases](https://github.com/Gradiated/grad/releases) | [CLI reference](https://gradiated.com/docs/reference/cli/) |
+| CLI | `brew install gradiated/tap/grad`, `cargo install --locked grad-cli@0.13.0`, or [GitHub Releases](https://github.com/Gradiated/grad/releases) | [CLI reference](https://gradiated.com/docs/reference/cli/) |
 
 The CLI is designed to be agent friendly, all commands support `--json` for scripts and running `--help` on any command will explain how to use it. The docs are also built in at `grad docs list`.
 

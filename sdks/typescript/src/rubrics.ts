@@ -17,7 +17,7 @@ export type ScoreFn = (output: string | null, input: ScoreInput) => number | boo
 
 /** A check the server runs itself (no code leaves your machine). */
 export interface BuiltinValidator {
-  readonly builtin: "json" | "non_empty" | "exact_match" | "math_equivalence" | "ifeval" | "regex";
+  readonly builtin: "json" | "json_fenced" | "non_empty" | "exact_match" | "math_equivalence" | "ifeval" | "regex";
   readonly pattern?: string;
   readonly flags?: string;
 }
@@ -40,10 +40,12 @@ const expectedText = (value: unknown): string | undefined => {
   return undefined;
 };
 
-/** Built-in validators. `json`, `nonEmpty`, `exactMatch` and `regex` run on the server; `numericMatch` runs locally. */
+/** Built-in validators. `json`, `jsonFenced`, `nonEmpty`, `exactMatch` and `regex` run on the server; `numericMatch` runs locally. */
 export const validators = {
   /** Output parses as JSON. */
   json: (): BuiltinValidator => ({ builtin: "json" }),
+  /** Output is JSON, bare or in a single ```json fenced block with nothing around it. */
+  jsonFenced: (): BuiltinValidator => ({ builtin: "json_fenced" }),
   /** Output is not blank. */
   nonEmpty: (): BuiltinValidator => ({ builtin: "non_empty" }),
   /** Output equals the record's expected output (trimmed). */

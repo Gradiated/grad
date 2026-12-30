@@ -76,11 +76,6 @@ impl Store {
                  timing::columns("grad_jobs")),
                 &[&id,&worker,&key,&seconds],
             ).await?;
-            tx.execute(
-                "UPDATE grad_trainers SET parked_at=NULL WHERE id=$1",
-                &[&id],
-            )
-            .await?;
             let timed = Timed::claim(&claimed)?;
             (id, timed)
         };
@@ -149,7 +144,7 @@ impl Store {
             .map(|_| int(request, "max_seq_len"))
             .transpose()?;
         tx.execute(
-            "UPDATE grad_trainers SET ready_attempt=$2,info=$3,ready_at=coalesce(ready_at,now()),
+            "UPDATE grad_trainers SET parked_at=NULL,ready_attempt=$2,info=$3,ready_at=coalesce(ready_at,now()),
             max_seq_len=least(max_seq_len,$4) WHERE id=$1",
             &[&id, &int(request, "attempt")?, &info, &limit],
         )
@@ -163,21 +158,67 @@ impl Store {
         let tx = client.transaction().await?;
         let ws = leased(&tx, id, request).await?;
         let t = lock(&tx, &ws, id).await?;
-        let error = match request["status"].as_str() {
-            Some("completed") if !t["close_seq"].is_null() && !pending(&tx, id).await? => None,
-            Some("failed" | "abandoned") => Some(
-                request["error"]
-                    .as_str()
-                    .unwrap_or("The trainer worker stopped without saving state."),
-            ),
-            _ => return Err(StoreError::Conflict),
+        // A shutdown can overtake a claim. Before ready, with no operation
+        // taken on this attempt, the previous saved state is still current.
+        // Once work starts only a checkpointed park can safely requeue it.
+        let untouched = request["status"] == "abandoned"
+            && request["reason"] == "compute_reclaimed"
+            && t["ready_attempt"] != t["attempt"]
+            && tx
+                .query_opt(
+                    "SELECT 1 FROM grad_trainer_ops WHERE trainer_id=$1 AND attempt=$2 LIMIT 1",
+                    &[&id, &int(request, "attempt")?],
+                )
+                .await?
+                .is_none();
+        let closing = !t["close_seq"].is_null();
+        if untouched {
+            ops::expire(&tx, id).await?;
+        }
+        let busy = pending(&tx, id).await?;
+        let closed = closing && !busy;
+        let status = if untouched && !closed {
+            // Keep parked_at through loading. If the waking request expired,
+            // return to idle. A new session still needs its first ready reply.
+            let status = if !busy && !t["parked_at"].is_null() {
+                "parked"
+            } else {
+                "queued"
+            };
+            tx.execute(
+                "UPDATE grad_jobs SET status=$2,worker_id=NULL,worker_key=NULL,
+                    lease_expires_at=NULL,updated_at=now() WHERE id=$1",
+                &[&id, &status],
+            )
+            .await?;
+            tx.commit().await?;
+            status
+        } else {
+            let error = match request["status"].as_str() {
+                Some("completed") if closed => None,
+                Some("abandoned") if untouched && closed => None,
+                Some("failed" | "abandoned") => Some(
+                    request["error"]
+                        .as_str()
+                        .unwrap_or("The trainer worker stopped without saving state."),
+                ),
+                _ => return Err(StoreError::Conflict),
+            };
+            let done = finish(&tx, id, error).await?;
+            outcomes::commit(tx, done).await?;
+            if error.is_none() {
+                "completed"
+            } else {
+                "failed"
+            }
         };
-        let done = finish(&tx, id, error).await?;
-        outcomes::commit(tx, done).await?;
         drop(client);
+        if untouched {
+            self.notify(id).await;
+        }
         let trainer = self.trainer(&ws, id).await?;
         Ok(
-            json!({"job_id":id,"kind":"trainer","status":if error.is_none(){"completed"}else{"failed"},"trainer":trainer,"run":null,"artifact":null,"import":null,"eval":null}),
+            json!({"job_id":id,"kind":"trainer","status":status,"trainer":trainer,"run":null,"artifact":null,"import":null,"eval":null}),
         )
     }
 

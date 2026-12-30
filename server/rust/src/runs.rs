@@ -117,10 +117,37 @@ pub(super) async fn cancel(
     Extension(user): Extension<Principal>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>> {
+    let ws = user.require("runs:write")?;
+    if state
+        .store
+        .request_device_cancel(ws, &id, &user.execution_identity())
+        .await?
+    {
+        return Ok(Resource::Run.json(
+            state
+                .store
+                .run(ws, &id)
+                .await?
+                .ok_or_else(|| missing(&id))?,
+        ));
+    }
+    if state
+        .store
+        .run(ws, &id)
+        .await?
+        .is_some_and(|r| r["compute"] == "local" && r["status"] == "running")
+    {
+        return Err(Problem::new(
+            StatusCode::FORBIDDEN,
+            "execution_owner_required",
+            "Forbidden",
+            "Sign in as the account or API key that started this local run to cancel it.",
+        ));
+    }
     Ok(Resource::Run.json(
         state
             .store
-            .cancel_run(user.require("runs:write")?, &id)
+            .cancel_owned_run(ws, &id, Some(&user.execution_identity()))
             .await?
             .ok_or_else(|| missing(&id))?,
     ))
@@ -173,12 +200,23 @@ impl DatasetSnapshot {
 
 // Plan outside the HTTP reactor. Creation must pin this exact dataset version,
 // even when another upload finishes while the CPU-bound planner is running.
-async fn resolve(
+pub(super) enum Execution {
+    Managed,
+    Private,
+    Replay((u64, String)),
+}
+
+pub(super) async fn resolve(
     state: &AppState,
     ws: &str,
     mut request: Value,
-    legacy: Option<(u64, String)>,
+    execution: Execution,
 ) -> Result<(DatasetRecords, Value, Option<Labeling>)> {
+    let private = matches!(execution, Execution::Private);
+    let legacy = match execution {
+        Execution::Replay(version) => Some(version),
+        _ => None,
+    };
     check_managed_adapter(&request["recipe"]["adapter"])?;
     let pin = DatasetSnapshot::take(&mut request)?;
     let name = request["dataset"]
@@ -267,7 +305,12 @@ async fn resolve(
         ));
     }
     // Billing estimates are not part of a legacy run's resolved identity.
-    if !replay {
+    if private {
+        plan["price_per_million_tokens"] = Value::from(0.0);
+        plan["estimated_cost_usd"] = Value::from(0.0);
+        plan["cost_breakdown"] =
+            serde_json::json!({"train_usd":0.0,"teacher_usd":0.0,"eval_usd":0.0});
+    } else if !replay {
         state.billing.prices().await?.training(&mut plan, budget)?;
         if let Some(labels) = &labels {
             labels.add_cost(&mut plan)?;
@@ -283,11 +326,11 @@ async fn resolve(
     if let Some(specs) = evals {
         checkpoint_evals(state, ws, &mut plan, specs).await?;
     }
-    if let Some(notice) = &state.local_notice {
+    if let Some(notice) = state.local_notice.as_deref().filter(|_| !private) {
         let warnings = plan["warnings"]
             .as_array_mut()
             .ok_or_else(Problem::internal)?;
-        warnings.insert(0, Value::from(notice.as_ref()));
+        warnings.insert(0, Value::from(notice));
     }
     if let Some(project) = project {
         plan["project_id"] = project.into();
@@ -301,7 +344,7 @@ pub(super) async fn plan(
     Json(request): Json<Value>,
 ) -> Result<Json<Value>> {
     let ws = user.require("runs:read")?;
-    let (_, mut plan, _) = resolve(&state, ws, request, None).await?;
+    let (_, mut plan, _) = resolve(&state, ws, request, Execution::Managed).await?;
     if let Some(loggers) = plan["resolved_config"]
         .get_mut("loggers")
         .and_then(Value::as_array_mut)
@@ -390,19 +433,18 @@ async fn replay(
     let budget = request["max_cost_usd"].as_f64();
     // The pinned fields match. A server outage during verification does not
     // establish a conflict, and the caller must be able to retry the same key.
-    let (dataset, plan, labels) =
-        resolve(state, ws, request, Some(versions))
-            .await
-            .map_err(|error| {
-                if error.status.is_client_error()
-                    && !matches!(error.status.as_u16(), 408 | 425 | 429)
-                    && error.retry_after_seconds().is_none()
-                {
-                    conflict()
-                } else {
-                    error
-                }
-            })?;
+    let (dataset, plan, labels) = resolve(state, ws, request, Execution::Replay(versions))
+        .await
+        .map_err(|error| {
+            if error.status.is_client_error()
+                && !matches!(error.status.as_u16(), 408 | 425 | 429)
+                && error.retry_after_seconds().is_none()
+            {
+                conflict()
+            } else {
+                error
+            }
+        })?;
     let legacy =
         Store::resolved_run_hash(&dataset, &plan, budget, labels.as_ref().map(Labeling::spec));
     Ok(state.store.replay_run(ws, key, &legacy).await?)
@@ -415,7 +457,7 @@ async fn submit(
     identity: (Option<&str>, Option<&str>),
 ) -> Result<(Value, bool)> {
     let budget = request["max_cost_usd"].as_f64();
-    let (dataset, plan, labels) = resolve(state, ws, request, None).await?;
+    let (dataset, plan, labels) = resolve(state, ws, request, Execution::Managed).await?;
     let eval = plan["cost_breakdown"]["eval_usd"]
         .as_f64()
         .unwrap_or_default();

@@ -25,12 +25,29 @@ pub struct Claim {
 }
 
 impl Claim {
-    async fn lock(&self, tx: &Transaction<'_>) -> Result<(), StoreError> {
-        tx.query_opt("SELECT id FROM grad_jobs WHERE id=$1 AND workspace_id=$2 AND worker_id=$3 AND attempt=$4
+    async fn lock(&self, tx: &Transaction<'_>) -> Result<Option<String>, StoreError> {
+        let row = tx.query_opt("SELECT payload->>'owner' FROM grad_jobs WHERE id=$1 AND workspace_id=$2 AND worker_id=$3 AND attempt=$4
             AND status='running' AND lease_expires_at>now() FOR UPDATE",
             &[&self.id,&self.workspace_id,&self.worker_id,&self.attempt]).await?.ok_or(StoreError::Conflict)?;
-        Ok(())
+        Ok(row.try_get(0)?)
     }
+}
+
+/// The caller holds the job lock. Late or repeated reports must neither
+/// lower the attempt's token count nor bill the same work a second time.
+pub(super) async fn record_training_usage(
+    tx: &Transaction<'_>,
+    id: &str,
+    tokens: i64,
+) -> Result<(), StoreError> {
+    tx.execute(
+        "UPDATE grad_runs SET attempt_tokens=greatest(attempt_tokens,$2) WHERE id=$1",
+        &[&id, &tokens],
+    )
+    .await?;
+    tx.execute(include_str!("training_usage.sql"), &[&id, &tokens])
+        .await?;
+    Ok(())
 }
 
 impl Store {
@@ -218,6 +235,17 @@ impl Store {
         let project = plan["project_id"].as_str();
         let mut client = self.db().await?;
         let tx = client.transaction().await?;
+        if let Some(worker) = plan["assignment"].as_str() {
+            let owner = text(plan, "owner")?;
+            let row=tx.query_opt("SELECT name FROM grad_registered_workers WHERE id=$1 AND workspace_id=$2 AND owner=$3 AND revoked_at IS NULL FOR SHARE",&[&worker,&workspace,&owner]).await?.ok_or(StoreError::NotFound)?;
+            payload["executor"] = json!("registered");
+            payload["assignment"] = json!(worker);
+            payload["owner"] = json!(owner);
+            payload["compute"] = json!(row.try_get::<_, String>(0)?);
+            if kind != "sft" || price != 0.0 || labels.is_some() || max_cost_usd.is_some() {
+                return Err(StoreError::InvalidRecord);
+            }
+        }
         let id = new_id("run");
         let inserted = tx.execute(
             "INSERT INTO grad_jobs(id,workspace_id,kind,status,max_attempts,payload,idempotency_key,request_hash,created_at,updated_at,min_gpu_memory_gb,project_id)
@@ -235,6 +263,7 @@ impl Store {
             return Ok((run, true));
         }
         {
+            crate::datasets::lock_input(&tx, workspace, &dataset.id).await?;
             let mut config = config.clone();
             if let Some(spec) = labels {
                 let (label_id, _) = self
@@ -247,7 +276,8 @@ impl Store {
                 .await?;
                 config["label_eval_id"] = json!(label_id);
             }
-            self.check_admission(&tx, workspace, "train").await?;
+            self.check_queue(&tx, workspace, "train", payload["owner"].as_str())
+                .await?;
             let created = tx.execute(
                 "INSERT INTO grad_runs (id,name,dataset_id,dataset_name,dataset_version,recipe_kind,resolved_config,max_cost_usd,price_per_million_tokens,total_steps,price_version)
                  SELECT $1,$2,id,name,$4,$5,$6,$7,$8,$9,$11 FROM grad_datasets WHERE id=$3 AND workspace_id=$10 AND ready_version >= $4",
@@ -293,13 +323,21 @@ impl Store {
     }
 
     pub async fn cancel_run(&self, workspace: &str, id: &str) -> Result<Option<Value>, StoreError> {
+        self.cancel_owned_run(workspace, id, None).await
+    }
+    pub async fn cancel_owned_run(
+        &self,
+        workspace: &str,
+        id: &str,
+        owner: Option<&str>,
+    ) -> Result<Option<Value>, StoreError> {
         let mut client = self.db().await?;
         let tx = client.transaction().await?;
         let changed = tx.query(
             &format!("UPDATE grad_jobs SET status='cancelled',waiting_on=NULL,finished_at=now(),updated_at=now()
              WHERE workspace_id=$1 AND id=$2 AND kind='train' AND status IN ('queued','running')
-             AND coalesce(payload->>'executor','local')='local'{}", outcomes::returning()),
-            &[&workspace,&id]).await?;
+             AND (coalesce(payload->>'executor','local')='local' OR (payload->>'executor'='registered' AND payload->>'owner'=$3)){}", outcomes::returning()),
+            &[&workspace,&id,&owner]).await?;
         if !changed.is_empty() {
             crate::checkpoints::pin(&tx, id).await?;
         }
@@ -449,14 +487,21 @@ impl Store {
         let mut client = self.db().await?;
         let tx = client.transaction().await?;
         claim.lock(&tx).await?;
-        event(
-            &tx,
-            &claim.id,
-            claim.attempt,
-            "phase",
-            "training",
-            step,
-            &json!({"phase":"training"}),
+        // A first metric implies training unless it arrived late, after export began.
+        tx.execute(
+            "INSERT INTO grad_job_events(job_id,attempt,type,key,step,payload,created_at)
+             SELECT $1,$2,'phase','training',$3,$4,now()
+             WHERE COALESCE((
+                 SELECT payload->>'phase' FROM grad_job_events
+                 WHERE job_id=$1 AND attempt=$2 AND type='phase' ORDER BY seq DESC LIMIT 1
+             ), '') NOT IN ('uploading','completing')
+             ON CONFLICT (job_id,attempt,type,key) DO NOTHING",
+            &[
+                &claim.id,
+                &claim.attempt,
+                &step,
+                &json!({"phase":"training"}),
+            ],
         )
         .await?;
         let seq = event(
@@ -495,18 +540,12 @@ impl Store {
     /// The same job lock and high-water mark fence both paths, including retries.
     pub async fn flush_training_usage(&self, claim: &Claim, tokens: i64) -> Result<(), StoreError> {
         if tokens < 0 {
-            return Err(StoreError::InvalidRecord);
+            return Err(StoreError::InvalidTokenCount);
         }
         let mut client = self.db().await?;
         let tx = client.transaction().await?;
         claim.lock(&tx).await?;
-        tx.execute(
-            "UPDATE grad_runs SET attempt_tokens=greatest(attempt_tokens,$2) WHERE id=$1",
-            &[&claim.id, &tokens],
-        )
-        .await?;
-        tx.execute(include_str!("training_usage.sql"), &[&claim.id, &tokens])
-            .await?;
+        record_training_usage(&tx, &claim.id, tokens).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -568,6 +607,40 @@ impl Store {
         }
     }
 
+    /// Private workers supply untrusted bytes. Queue validation atomically
+    /// with the terminal transition, so a crash cannot lose the result.
+    pub async fn complete_private(
+        &self,
+        claim: &Claim,
+        upload: &str,
+        key: &str,
+        bytes: u64,
+    ) -> Result<(), StoreError> {
+        let mut payload = crate::device::result_payload(
+            &claim.id,
+            text(&claim.config, "name")?,
+            text(&claim.config, "model")?,
+            upload,
+            key,
+            bytes,
+        );
+        let mut client = self.db().await?;
+        let tx = client.transaction().await?;
+        let owner = claim.lock(&tx).await?.ok_or(StoreError::Conflict)?;
+        // Managed importers validate the bytes, but the queue slot
+        // belongs to the submitting owner, just like the original job.
+        payload["private_owner"] = json!(owner);
+        // This is the validation phase of an already admitted job. A
+        // queued successor must never block completion of its predecessor.
+        self.insert_import(&tx, &claim.workspace_id, &payload, None)
+            .await?;
+        let done = finish_attempt(&tx, claim, "completed", None).await?;
+        outcomes::commit(tx, done).await?;
+        drop(client);
+        self.notify(&claim.id).await;
+        Ok(())
+    }
+
     async fn finish(
         &self,
         claim: &Claim,
@@ -620,11 +693,7 @@ impl Store {
             )
             .await?;
         }
-        tx.execute("UPDATE grad_runs SET billed_tokens=billed_tokens+attempt_tokens,attempt_tokens=0 WHERE id=$1",&[&claim.id]).await?;
-        let done = tx.query(&format!("UPDATE grad_jobs SET status=$2,finished_at=now(),updated_at=now(),worker_id=NULL,lease_expires_at=NULL,last_error=$3 WHERE id=$1{}",
-            outcomes::returning()), &[&claim.id,&status,&error]).await?;
-        let done = Finished::read(&done, Failure::JobError)?;
-        crate::checkpoints::pin(&tx, &claim.id).await?;
+        let done = finish_attempt(&tx, claim, status, error).await?;
         if let Some((staged, _, _)) =
             bundle.filter(|_| !matches!(self.objects(), Ok(crate::Objects::S3(_))))
         {
@@ -635,4 +704,18 @@ impl Store {
         self.notify(&claim.id).await;
         Ok(())
     }
+}
+
+async fn finish_attempt(
+    tx: &Transaction<'_>,
+    claim: &Claim,
+    status: &str,
+    error: Option<&str>,
+) -> Result<Finished, StoreError> {
+    tx.execute("UPDATE grad_runs SET billed_tokens=billed_tokens+attempt_tokens,attempt_tokens=0 WHERE id=$1",&[&claim.id]).await?;
+    let done = tx.query(&format!("UPDATE grad_jobs SET status=$2,finished_at=now(),updated_at=now(),worker_id=NULL,lease_expires_at=NULL,last_error=$3 WHERE id=$1{}",
+            outcomes::returning()), &[&claim.id,&status,&error]).await?;
+    let done = Finished::read(&done, Failure::JobError)?;
+    crate::checkpoints::pin(tx, &claim.id).await?;
+    Ok(done)
 }

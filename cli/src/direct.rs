@@ -7,9 +7,29 @@ use std::path::Path;
 use std::process::Stdio;
 use tokio::io::AsyncWriteExt;
 
+pub(crate) mod tracking;
 mod training;
 #[cfg(unix)]
 pub use training::calibrate;
+
+pub(crate) async fn prepare_training(ctx: &Ctx, engine: &str) -> CliResult {
+    let mode = if engine == "mlx" {
+        Runtime::Mlx
+    } else {
+        Runtime::Training
+    };
+    ctx.out.note(format!("Preparing {engine} training · first use may download Python and packages. No model weights required."));
+    let request = json!({"action":"prepare_training","engine":engine});
+    let data = invoke(ctx, &request, mode)
+        .await?
+        .ok_or_else(|| CliError::usage("No training device returned"))?;
+    ctx.out.line(format!(
+        "✓ {engine} ready on {} · {}",
+        data["id"].as_str().unwrap_or_default(),
+        data["name"].as_str().unwrap_or_default()
+    ));
+    ctx.out.done(&data)
+}
 
 async fn invoke(ctx: &Ctx, request: &Value, mode: Runtime) -> CliResult<Option<Value>> {
     invoke_runtime(ctx, request, mode, None).await
@@ -25,30 +45,97 @@ pub(crate) async fn export_for_inference(
     Ok(())
 }
 
+#[cfg(unix)]
+pub(crate) async fn next_signal(
+    shutdown: &mut tokio::sync::broadcast::Receiver<rustix::process::Signal>,
+) -> Option<rustix::process::Signal> {
+    use tokio::sync::broadcast::error::RecvError;
+    loop {
+        match shutdown.recv().await {
+            Ok(signal) => return Some(signal),
+            // Lagged advances the receiver to the oldest retained signal.
+            Err(RecvError::Lagged(_)) => continue,
+            Err(RecvError::Closed) => return None,
+        }
+    }
+}
+
+#[cfg(unix)]
+fn signal_error(signal: rustix::process::Signal, silent: bool) -> CliError {
+    use rustix::process::Signal;
+    let exit = 128 + signal.as_raw();
+    if silent {
+        CliError::silent_exit(exit)
+    } else if signal == Signal::INT {
+        CliError::interrupted("interrupted")
+    } else {
+        CliError::new(exit, "terminated", "terminated")
+    }
+}
+
+// Runtime installation and GPU interpreter discovery can block on disk or a subprocess.
+pub(crate) async fn trainer_command(
+    ctx: &Ctx,
+    device: Option<&str>,
+    mode: Runtime,
+    offline: bool,
+    foreground: bool,
+) -> CliResult<std::process::Command> {
+    let cache = crate::local::data_dir()?.join("runtime");
+    let device = device.map(str::to_owned);
+    let setup = std::sync::Arc::new(grad_runtime::Setup::default());
+    let task = setup.clone();
+    #[cfg(unix)]
+    let mut shutdown = ctx.shutdown.subscribe();
+    let prepare =
+        tokio::task::spawn_blocking(move || task.command(&cache, device.as_deref(), mode, offline));
+    #[cfg(unix)]
+    let result = {
+        tokio::pin!(prepare);
+        tokio::select! {
+            biased;
+            Some(signal) = next_signal(&mut shutdown) => {
+                setup.cancel();
+                let _ = prepare.await;
+                return Err(signal_error(signal, foreground && !ctx.out.json));
+            }
+            result = &mut prepare => result,
+        }
+    };
+    #[cfg(not(unix))]
+    let result = prepare.await;
+    result
+        .map_err(std::io::Error::other)?
+        .map_err(|error| match error.kind() {
+            std::io::ErrorKind::InvalidInput | std::io::ErrorKind::Unsupported => {
+                CliError::usage(error.to_string())
+            }
+            _ => error.into(),
+        })
+}
+
 pub(crate) async fn invoke_runtime(
     ctx: &Ctx,
     request: &Value,
     mode: Runtime,
     progress: Option<crate::download::Mode>,
 ) -> CliResult<Option<Value>> {
-    let cache = crate::local::data_dir()?.join("runtime");
     let mode = if request["qlora"] == true {
         Runtime::Nf4
     } else {
         mode
     };
-    let mut cmd = grad_runtime::command_with_offline(
-        &cache,
+    let foreground = request["action"] == "serve";
+    let mut cmd = trainer_command(
+        ctx,
         request["device"].as_str(),
         mode,
         request["offline"] == true,
+        foreground,
     )
-    .map_err(|error| match error.kind() {
-        std::io::ErrorKind::InvalidInput | std::io::ErrorKind::Unsupported => {
-            CliError::usage(error.to_string())
-        }
-        _ => error.into(),
-    })?;
+    .await?;
+    cmd.env_remove("GRAD_API_KEY")
+        .env_remove("GRADIATED_API_KEY");
     cmd.env(
         "GRAD_DEV_MODELS",
         std::env::var("GRAD_DEV_MODELS").unwrap_or_else(|_| "1".into()),
@@ -72,7 +159,6 @@ pub(crate) async fn invoke_runtime(
         cmd.stderr(Stdio::piped())
             .env("HF_HUB_DISABLE_TELEMETRY", "1");
     }
-    let foreground = request["action"] == "serve";
     if !foreground {
         cmd.stdout(Stdio::piped());
     }
@@ -108,13 +194,13 @@ pub(crate) async fn invoke_runtime(
     let (sent, result) = runtime.await?;
     #[cfg(unix)]
     let (sent, result) = {
-        use rustix::process::{kill_process, kill_process_group, Signal};
+        use rustix::process::{kill_process, kill_process_group};
         tokio::pin!(runtime);
         let mut interrupted = None;
         let result = loop {
             tokio::select! {
                 result = &mut runtime => break result?,
-                Ok(signal) = shutdown.recv() => {
+                Some(signal) = next_signal(&mut shutdown) => {
                     // uv forwards signals itself. Signalling its entire group sends
                     // two interrupts, which the worker treats as a forced exit.
                     if std::env::var_os("GRAD_TRAINER_PYTHON").is_none() {
@@ -130,13 +216,7 @@ pub(crate) async fn invoke_runtime(
             if let Some(task) = events {
                 let _ = task.await;
             }
-            return Err(if foreground && !ctx.out.json {
-                CliError::silent_exit(if signal == Signal::INT { 130 } else { 143 })
-            } else if signal == Signal::INT {
-                CliError::interrupted("interrupted")
-            } else {
-                CliError::new(143, "terminated", "terminated")
-            });
+            return Err(signal_error(signal, foreground && !ctx.out.json));
         }
         result
     };
@@ -250,4 +330,16 @@ fn print_result(ctx: &Ctx, data: &Value) -> CliResult {
         }
     }
     out.done(data)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn setup_receives_shutdown_after_a_signal_burst() {
+    use rustix::process::Signal;
+    let (tx, mut rx) = tokio::sync::broadcast::channel(1);
+    tx.send(Signal::INT).unwrap();
+    tx.send(Signal::TERM).unwrap();
+    assert_eq!(next_signal(&mut rx).await, Some(Signal::TERM));
+    drop(tx);
+    assert_eq!(next_signal(&mut rx).await, None);
 }

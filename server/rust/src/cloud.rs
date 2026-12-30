@@ -51,6 +51,24 @@ fn token(headers: &HeaderMap) -> Result<gradiated_auth::Classified<'_>> {
     }
 }
 impl Cloud {
+    pub(crate) async fn retention_days(
+        &self,
+        workspace: &str,
+    ) -> std::result::Result<Option<i32>, grad_store::StoreError> {
+        let row = self
+            .db
+            .auth_query_opt(
+                format!(
+                    "SELECT {}.grad_retention_days_v1($1::text::uuid)::integer",
+                    self.schema
+                ),
+                [workspace.to_owned()],
+            )
+            .await?
+            .ok_or(grad_store::StoreError::InvalidRecord)?;
+        Ok(row.try_get(0)?)
+    }
+
     pub(crate) fn read(
         get: &impl Fn(&str) -> Option<String>,
     ) -> std::result::Result<Self, ServerError> {

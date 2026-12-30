@@ -489,6 +489,9 @@ pub struct CreateEnvironmentRequest {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CreateImportRequest {
+    /// Fields merged on success. A new key can update metadata on a completed upload without adding rows. Replaying the same key leaves metadata unchanged. Grad reserves view and benchmark. Custom rubrics must be valid evaluation rubrics.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<BTreeMap<String, Value>>,
     pub source: ImportSource,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub connector: Option<CreateImportRequestConnector>,
@@ -1016,6 +1019,76 @@ string_enum! {
     }
 }
 
+/// Generated from the OpenAPI schema `DeviceCheckpointRequest`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DeviceCheckpointRequest {
+    pub execution_identity: String,
+    pub step: i64,
+    pub run_id: String,
+    pub upload_id: String,
+}
+
+/// Generated from the OpenAPI schema `DeviceMetric`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DeviceMetric {
+    pub step: i64,
+    pub tokens: i64,
+    pub loss: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lr: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub eval_loss: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tokens_per_sec: Option<f64>,
+}
+
+/// Generated from the OpenAPI schema `DeviceModelRequest`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DeviceModelRequest {
+    pub execution_identity: String,
+    pub run_id: String,
+    pub upload_id: String,
+}
+
+/// Generated from the OpenAPI schema `DeviceRunAck`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DeviceRunAck {
+    pub offset: i64,
+    pub cancel_requested: bool,
+    pub project_id: String,
+}
+
+/// Generated from the OpenAPI schema `DeviceRunReport`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DeviceRunReport {
+    pub run_id: String,
+    pub execution_identity: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    pub dataset_sha256: String,
+    pub config: ResolvedRunConfig,
+    pub total_steps: i64,
+    pub status: DeviceRunReportStatus,
+    /// Number of metrics already acknowledged for this execution.
+    pub offset: i64,
+    pub metrics: Vec<DeviceMetric>,
+}
+
+string_enum! {
+    /// Allowed values of `DeviceRunReportStatus`.
+    DeviceRunReportStatus {
+        Running => "running",
+        Completed => "completed",
+        Failed => "failed",
+        Cancelled => "cancelled",
+    }
+}
+
 /// Generated from the OpenAPI schema `EmbeddingExample`.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -1501,6 +1574,7 @@ string_enum! {
     /// Allowed values of `EvalRubricItemValidator`.
     EvalRubricItemValidator {
         Json => "json",
+        JsonFenced => "json_fenced",
         NonEmpty => "non_empty",
         ExactMatch => "exact_match",
         FinalNumber => "final_number",
@@ -2634,9 +2708,25 @@ string_enum! {
         Choice => "choice",
         Json => "json",
         JsonValid => "json_valid",
+        JsonFenced => "json_fenced",
         NonEmpty => "non_empty",
         Regex => "regex",
     }
+}
+
+/// Generated from the OpenAPI schema `RegisteredWorker`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RegisteredWorker {
+    pub id: String,
+    pub name: String,
+    pub workspace_id: String,
+    pub created_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_seen_at: Option<String>,
+    /// The training run with an unexpired lease on this registration, when listed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_run_id: Option<String>,
 }
 
 /// Generated from the OpenAPI schema `RenderDatasetRequest`.
@@ -2744,7 +2834,7 @@ pub struct RenderedDatum {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ResolvedRunConfig {
-    /// Version of the automatic defaults. New plans with image records use `auto@4` for dimension-aware image estimates. Without images, SFT uses `auto@3` and other recipes use `auto@2`. Resumed runs keep their original rule.
+    /// Version of the automatic defaults. New DPO plans use `auto@5` to exclude blank preference responses and use dimension-aware image estimates. Other new image plans use `auto@4`. Without images, SFT uses `auto@3` and other recipes use `auto@2`. Resumed runs keep their original rule.
     pub rule_version: String,
     pub dataset: String,
     /// The pinned dataset version.
@@ -3232,6 +3322,15 @@ pub struct RouterSplitCounts {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Run {
+    /// Execution origin. Local for a device reporting progress.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compute: Option<String>,
+    /// The device has been asked to cancel and has not confirmed yet.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cancel_requested: Option<bool>,
+    /// Digest of the local input snapshot, when reported.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dataset_sha256: Option<String>,
     /// Project containing this run in its workspace.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub project_id: Option<String>,
@@ -4140,6 +4239,25 @@ pub struct TrainerUtilization {
     pub ready_s: f64,
 }
 
+/// Generated from the OpenAPI schema `TrainingInputRequest`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TrainingInputRequest {
+    /// Digest of the validated UTF-8 JSONL snapshot.
+    pub sha256: String,
+    /// If absent in this workspace, consume the existing staged upload with this digest.
+    pub commit: bool,
+}
+
+/// Generated from the OpenAPI schema `TrainingInputResult`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TrainingInputResult {
+    pub upload_required: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dataset: Option<Dataset>,
+}
+
 /// Generated from the OpenAPI schema `TrajectoryInput`.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -4323,6 +4441,15 @@ pub struct UsageSummary {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WhoamiResponse {
+    /// This identity can save recovery checkpoints through the device run API.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_checkpoint_upload: Option<bool>,
+    /// This identity can save trained LoRA bundles through the device run API.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_model_upload: Option<bool>,
+    /// Opaque binding of the authenticated principal and workspace for reporting device runs. Never a credential.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub execution_identity: Option<String>,
     /// Authenticated workspace id.
     pub workspace_id: String,
     /// Workspace display name when available, else null.
@@ -4333,6 +4460,21 @@ pub struct WhoamiResponse {
     /// The web console's runs page for this workspace when GRAD_CONSOLE_URL is configured; null otherwise. `grad ui` opens it on Gradiated Cloud.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub console_url: Option<String>,
+}
+
+/// Generated from the OpenAPI schema `WorkerList`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WorkerList {
+    pub data: Vec<RegisteredWorker>,
+}
+
+/// Generated from the OpenAPI schema `WorkerRegistration`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WorkerRegistration {
+    pub name: String,
+    pub token_sha256: String,
 }
 
 /// Largest `limit` accepted by `list_api_keys` (the server clamps larger values).

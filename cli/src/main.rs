@@ -71,11 +71,23 @@ async fn dispatch(cli: Cli, ctx: &Ctx) -> CliResult {
         Command::Stop { model, all } => native::status(ctx, model, all).await,
         Command::Logs { model } => native::logs(ctx, model),
         Command::Serve {
+            target,
             bundle,
             port,
             detach,
             download,
-        } => inference::serve(ctx, bundle, port, detach, download).await,
+        } => {
+            if target.selected() == Some(cli::Compute::Cloud) {
+                return Err(CliError::usage(
+                    "grad serve runs locally. Use grad deploy for managed hosting.",
+                ));
+            }
+            inference::serve(ctx, bundle, port, detach, download).await
+        }
+        Command::Compute {
+            action: cli::ComputeCmd::List,
+        } => commands::worker::compute(ctx).await,
+        Command::Worker { action } => commands::worker::run(ctx, action).await,
         Command::Train(a) => train::train(ctx, *a).await,
         Command::Runs { action } => train::runs(ctx, action).await,
         Command::Eval(a) => eval::eval(ctx, *a).await,
@@ -90,7 +102,12 @@ async fn dispatch(cli: Cli, ctx: &Ctx) -> CliResult {
         Command::Sources { action } => sources::sources(ctx, action).await,
         Command::Ui(a) if a.stop => local::stop(ctx, a.force).await,
         Command::Ui(a) => ui::ui(ctx, a).await,
-        Command::Doctor => doctor::doctor(ctx).await,
+        Command::Doctor {
+            prepare_training: Some(engine),
+        } => direct::prepare_training(ctx, &engine).await,
+        Command::Doctor {
+            prepare_training: None,
+        } => doctor::doctor(ctx).await,
         Command::Proxy(a) => proxy::proxy(ctx, a).await,
         Command::Telemetry { action } => telemetry::run_command(ctx, action),
         Command::Feedback(a) => feedback::feedback(ctx, a).await,
@@ -261,7 +278,7 @@ async fn main_cli(argv: Vec<String>) -> ExitCode {
     if cli
         .command
         .training_submission()
-        .is_some_and(|args| args.cloud)
+        .is_some_and(|args| args.compute() == Some(cli::TrainingCompute::Cloud))
         && global.profile.is_none()
     {
         // Preserve environment-only authentication on machines without a saved login.
@@ -339,6 +356,19 @@ async fn run_command(cli: Cli, ctx: &Ctx) -> CliResult {
     }
 }
 
+#[cfg(unix)]
+fn hangup_ignored() -> std::io::Result<bool> {
+    let mut action = std::mem::MaybeUninit::<libc::sigaction>::uninit();
+    // SAFETY: a null new action only queries the disposition. The OS writes
+    // the previous action to our buffer on success.
+    unsafe {
+        if libc::sigaction(libc::SIGHUP, std::ptr::null(), action.as_mut_ptr()) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(action.assume_init().sa_sigaction == libc::SIG_IGN)
+    }
+}
+
 // Register before dispatch, including before the first child can start. Most
 // commands can be cancelled immediately. Native runtimes must drain first.
 #[cfg(unix)]
@@ -348,6 +378,14 @@ async fn run_command(cli: Cli, ctx: &Ctx) -> CliResult {
 
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut terminate = signal(SignalKind::terminate())?;
+    // Worker installers run in their own process group and cannot see
+    // the terminal's hangup. Respect nohup before Tokio replaces SIG_IGN.
+    let mut hangup = match &cli.command {
+        Command::Worker {
+            action: cli::WorkerCmd::Start { .. },
+        } if !hangup_ignored()? => Some(signal(SignalKind::hangup())?),
+        _ => None,
+    };
     let command = dispatch(cli, ctx);
     tokio::pin!(command);
     loop {
@@ -355,13 +393,20 @@ async fn run_command(cli: Cli, ctx: &Ctx) -> CliResult {
             result = &mut command => return result,
             _ = interrupt.recv() => Signal::INT,
             _ = terminate.recv() => Signal::TERM,
+            _ = async {
+                if let Some(hangup) = &mut hangup {
+                    hangup.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => Signal::HUP,
         };
         if signal == Signal::INT && ctx.child_handles_interrupt() {
             continue;
         }
         if ctx.shutdown.send(signal).is_err() {
-            if signal == Signal::TERM {
-                return Err(CliError::silent_exit(143));
+            if signal != Signal::INT {
+                return Err(CliError::silent_exit(128 + signal.as_raw()));
             }
             let msg = commands::interrupt_message().unwrap_or_else(|| "interrupted".into());
             return Err(CliError::interrupted(msg));

@@ -60,7 +60,7 @@ pub(super) fn score_request(name: &str, mut body: Value) -> Result<Value> {
     Ok(body)
 }
 
-fn rubric(items: &mut [Value]) -> Result<()> {
+pub(crate) fn rubric(items: &mut [Value]) -> Result<()> {
     if !(1..=32).contains(&items.len()) {
         return Err(Problem::invalid("Provide 1 to 32 rubric items."));
     }
@@ -111,6 +111,7 @@ fn rubric(items: &mut [Value]) -> Result<()> {
                 if matches!(
                     text(item, "validator"),
                     "json"
+                        | "json_fenced"
                         | "non_empty"
                         | "exact_match"
                         | "final_number"
@@ -619,7 +620,7 @@ pub(crate) async fn prepare(
         };
         let other = state
             .store
-            .eval_by_id(ws, text(base, "id"))
+            .eval_by_id(ws, text(base, "id"), Some(dataset_id))
             .await
             .map_err(|e| match e {
                 grad_store::StoreError::NotFound => mismatch(),
@@ -627,7 +628,6 @@ pub(crate) async fn prepare(
             })?;
         if other["status"] != "completed"
             || other["mode"] != mode
-            || other["task_source"]["dataset"] != dataset_name
             || other["task_source"]["version"] != version
             || !array(&other["models"]).contains(&base["model"])
             || comparable(&other["rubric"]) != comparable(&json!(items))

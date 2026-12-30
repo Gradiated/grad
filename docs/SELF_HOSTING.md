@@ -48,6 +48,8 @@ New filesystem transfers use encrypted, signed links. Treat the entire URL as se
 
 ## Container deployments
 
+Before a rolling upgrade, pause file imports and wait for pending dataset versions to become readable. Resume file imports and start sending import metadata after **all Grad server replicas** finish upgrading. An older replica can skip pending metadata or report success for an inline import whose rows a reset discarded.
+
 Compose remains available for testing the images and exercising presigned S3 transfers against SeaweedFS. Use the deployment files directly. Set `GRAD_AUTH_MODE=api_key`, `GRAD_ADMIN_API_KEY_HASH` (SHA-256 hex of your `GRADIATED_API_KEY`), `GRAD_TRAINER_API_KEY`, `GRAD_SECRETS_KEY` (32 random bytes, base64 encoded), `GRAD_S3_ACCESS_KEY`, `GRAD_S3_SECRET_KEY` and a URL-safe `GRAD_POSTGRES_PASSWORD` in your environment. Keep these values outside version control and reuse them when restarting.
 
 ```bash
@@ -227,7 +229,13 @@ the compatibility, template and drain checks on rollback.
 
 ### Worker authentication
 
-Workers authenticate `/v1/trainer-jobs/*` requests using `GRAD_WORKER_TOKEN`, `GRAD_WORKER_TOKEN_FILE` (re-read automatically on rotation), or `TRAINER_API_KEY`. Configure `GRAD_WORKER_AUTH` as a comma-separated list of modes tried in order:
+For machines registered with `grad worker start`, route `/v1/workers` and its subpaths to the workspace API over HTTPS. Keep the platform's `/v1/trainer-jobs/` endpoints on the private network.
+
+Registered workers use `/v1/workers/trainer-jobs/` for training assigned to their registration. Upgrade the server and worker CLI together and restart registered workers. The 0.11.0 worker uses the old private path and cannot claim jobs from the updated server.
+
+For laptop reports, recovery and remote file submissions, also allow `/v1/device-runs`, `/v1/device-checkpoints` and `/v1/training-inputs` and their subpaths alongside the existing workspace routes. The worker needs outbound access to signed storage URLs. For local blob storage, also route the ticket endpoints `/uploads/`, `/objects/` and `/downloads/` under the configured public URL.
+
+Platform workers authenticate `/v1/trainer-jobs/*` requests using `GRAD_WORKER_TOKEN`, `GRAD_WORKER_TOKEN_FILE` (re-read automatically on rotation), or `TRAINER_API_KEY`. Configure `GRAD_WORKER_AUTH` as a comma-separated list of modes tried in order:
 
 | Mode | How it works | Recommended for |
 | --- | --- | --- |
@@ -415,7 +423,7 @@ kubectl -n grad create secret generic grad \
 ### 2. Install the chart
 
 ```bash
-GRAD_VERSION=0.10.0
+GRAD_VERSION=0.13.0
 helm upgrade --install grad oci://registry-1.docker.io/gradiated/grad --version "$GRAD_VERSION" \
   --namespace grad \
   --set secrets.create=false --set secrets.existingSecret=grad \
@@ -550,6 +558,29 @@ helm upgrade grad --namespace grad --reuse-values \
 Any job active at snapshot time resumes automatically from its latest checkpoint after its old lease expires, with no duplicate billing.
 
 ## Retention
+
+Managed Cloud checks the workspace retention period through the product auth
+reader. A missing policy or failed lookup never enables expiration. A configured
+period (7–365 days) applies to inactive datasets after their latest update or
+job completion, per-example evaluation outputs after completion and expiring
+intermediate checkpoints. Released models and best and final checkpoints are
+excluded. Deleting a dataset detaches finished jobs and preserves run history.
+Cleanup of unreferenced objects is asynchronous. Versioned storage can retain
+noncurrent versions independently. Self-hosted servers do not poll Cloud.
+
+If a local file disappears, verify the original volume is mounted at
+`GRAD_STORAGE_DIR`. Grad retries each missing primary file every five minutes
+for `ORPHAN_BLOB_DAYS` (seven days by default). After that, the orphan scan
+takes over. It removes unreferenced files older than that threshold on the
+next pass that sees them, including after a remount. An unavailable storage
+root keeps retries pending. A missing file alone does not confirm physical
+deletion.
+
+After switching to S3, keep the original `GRAD_STORAGE_DIR` mounted and writable
+until legacy local dataset parts are gone. Their layout is outside the orphan
+scan, so missing legacy files stay queued for retry until removed by Grad.
+To match the hash in the log to a row in `grad_content_cleanup`, compare it with
+`encode(sha256(convert_to(key, 'UTF8')), 'hex')` in PostgreSQL.
 
 - **Run checkpoints:** active runs retain their last 3 checkpoints plus their best by eval score. Kept checkpoints expire after `checkpoint_ttl_days` (default 30), while every completed run's best and final checkpoints are retained permanently.
 - **Trainer checkpoints:** expire according to `ttl_s` / `checkpoint_ttl_s` (`PATCH /v1/checkpoints/{id}` updates TTL or makes them permanent).

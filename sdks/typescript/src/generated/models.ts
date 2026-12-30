@@ -342,6 +342,8 @@ export interface CreateEnvironmentRequest {
 }
 
 export interface CreateImportRequest {
+  /** Fields merged on success. A new key can update metadata on a completed upload without adding rows. Replaying the same key leaves metadata unchanged. Grad reserves view and benchmark. Custom rubrics must be valid evaluation rubrics. */
+  metadata?: Record<string, unknown> | undefined;
   source: ImportSource;
   connector?: "auto" | "grad_trajectories" | "openai_chat" | "gradiated" | "otel" | "langfuse" | "posthog" | "braintrust" | "langsmith" | undefined;
 }
@@ -417,6 +419,8 @@ export interface CreateTrainerRequest {
 }
 
 export interface CreateUploadRequest {
+  /** Reject a device upload before issuing a ticket if the active account or workspace changed. */
+  executionIdentity?: string | undefined;
   /** dataset_import (needs datasets:write), artifact_import (artifacts:write), or environment_bundle (runs:write). */
   purpose: "dataset_import" | "artifact_import" | "environment_bundle";
   filename: string;
@@ -706,7 +710,7 @@ export interface DeployedModel {
   [key: string]: unknown;
 }
 
-/** A version of a served model (the Cloud API's version record: status, adapter, qualification, contract). */
+/** A version of a served model. For artifact-backed LoRA publication, adapter.source.artifact_id is the immutable NAME@VERSION and adapter.source.sha256 is the lowercase hexadecimal SHA-256 of that Grad bundle. Clients must verify both before sending inference input. Older servers without these fields cannot be used for automatic chat. */
 export interface DeployedModelVersion {
   id: string;
   name: string;
@@ -737,6 +741,47 @@ export interface DeploymentPlaygroundCredential {
   /** ISO-8601 expiry timestamp of the key. */
   expiresAt: string;
   [key: string]: unknown;
+}
+
+export interface DeviceCheckpointRequest {
+  executionIdentity: string;
+  step: number;
+  runId: string;
+  uploadId: string;
+}
+
+export interface DeviceMetric {
+  step: number;
+  tokens: number;
+  loss: number;
+  lr?: number | undefined;
+  evalLoss?: number | undefined;
+  tokensPerSec?: number | undefined;
+}
+
+export interface DeviceModelRequest {
+  executionIdentity: string;
+  runId: string;
+  uploadId: string;
+}
+
+export interface DeviceRunAck {
+  offset: number;
+  cancelRequested: boolean;
+  projectId: string;
+}
+
+export interface DeviceRunReport {
+  runId: string;
+  executionIdentity: string;
+  project?: string | undefined;
+  datasetSha256: string;
+  config: ResolvedRunConfig;
+  totalSteps: number;
+  status: "running" | "completed" | "failed" | "cancelled";
+  /** Number of metrics already acknowledged for this execution. */
+  offset: number;
+  metrics: Array<DeviceMetric>;
 }
 
 /** `scale * sum(w * (-r * A + 0.5 * beta * (logprob - sampling_logprob)^2))` with `r = exp(logprob - sampling_logprob)`: direct reward optimization with quadratic log-prob regularization strictly masked by `w`. Reads `weights`, `sampling_logprobs` and `advantages`. */
@@ -1033,7 +1078,7 @@ export interface EvalRubricItem {
   weight?: number | undefined;
   pattern?: string | undefined;
   flags?: string | undefined;
-  validator?: "json" | "non_empty" | "exact_match" | "final_number" | "choice" | "math_equivalence" | "ifeval" | undefined;
+  validator?: "json" | "json_fenced" | "non_empty" | "exact_match" | "final_number" | "choice" | "math_equivalence" | "ifeval" | undefined;
   model?: string | undefined;
   prompt?: string | undefined;
   /** Code scorers always run in the SDK process (`local`); the eval waits in `awaiting_scores` until the SDK posts their scores. */
@@ -1769,7 +1814,7 @@ export interface PushDatasetRequest {
   /** Staged JSONL or gzipped JSONL uploaded via `POST /v1/uploads` (`purpose: "dataset_import"`). Commits all records atomically as one dataset version; mutually exclusive with `records`. */
   uploadId?: string | undefined;
   format?: PushDatasetFormat | undefined;
-  /** Keys merged into the dataset's metadata. */
+  /** Keys merged into the dataset's metadata. A custom rubric must be a nonempty list of valid evaluation rubric items. */
   metadata?: Record<string, unknown> | undefined;
 }
 
@@ -1862,7 +1907,7 @@ export interface RecipeSpec {
   /** CartridgeRecipe: a reserved token that marks where the cartridge goes (default: the first reserved token that tokenizes atomically). */
   slotToken?: string | undefined;
   /** GRPORecipe: built-in deterministic reward validator (default 'exact_match'; 'math' aliases 'math_equivalence', 'json_valid' aliases 'json'). */
-  validator?: "exact_match" | "contains" | "math" | "math_equivalence" | "final_number" | "choice" | "json" | "json_valid" | "non_empty" | "regex" | undefined;
+  validator?: "exact_match" | "contains" | "math" | "math_equivalence" | "final_number" | "choice" | "json" | "json_valid" | "json_fenced" | "non_empty" | "regex" | undefined;
   /** GRPORecipe: regular expression pattern used when validator is 'regex'. */
   validatorPattern?: string | undefined;
   /** GRPORecipe: optional system prompt prepended to every prompt before rollout generation. */
@@ -1889,6 +1934,16 @@ export interface RecipeSpec {
   evals?: Array<RecipeEval> | undefined;
   /** Experiment trackers that receive the run's metrics. A tracker that fails is reported and dropped; it never fails the run. */
   loggers?: Array<LoggerSpec> | undefined;
+}
+
+export interface RegisteredWorker {
+  id: string;
+  name: string;
+  workspaceId: string;
+  createdAt: string;
+  lastSeenAt?: string | null | undefined;
+  /** The training run with an unexpired lease on this registration, when listed. */
+  activeRunId?: string | null | undefined;
 }
 
 export interface RenderDatasetRequest {
@@ -1933,7 +1988,7 @@ export interface RenderedDatum {
 }
 
 export interface ResolvedRunConfig {
-  /** Version of the automatic defaults. New plans with image records use `auto@4` for dimension-aware image estimates. Without images, SFT uses `auto@3` and other recipes use `auto@2`. Resumed runs keep their original rule. */
+  /** Version of the automatic defaults. New DPO plans use `auto@5` to exclude blank preference responses and use dimension-aware image estimates. Other new image plans use `auto@4`. Without images, SFT uses `auto@3` and other recipes use `auto@2`. Resumed runs keep their original rule. */
   ruleVersion: string;
   dataset: string;
   /** The pinned dataset version. */
@@ -2206,6 +2261,12 @@ export interface RouterSplitCounts {
 }
 
 export interface Run {
+  /** Execution origin. Local for a device reporting progress. */
+  compute?: string | undefined;
+  /** The device has been asked to cancel and has not confirmed yet. */
+  cancelRequested?: boolean | undefined;
+  /** Digest of the local input snapshot, when reported. */
+  datasetSha256?: string | undefined;
   /** Project containing this run in its workspace. */
   projectId?: string | undefined;
   /** Run id (`run_` and 24 hex characters). */
@@ -2970,6 +3031,18 @@ export interface TrainerUsage {
   sampledTokens?: number | undefined;
 }
 
+export interface TrainingInputRequest {
+  /** Digest of the validated UTF-8 JSONL snapshot. */
+  sha256: string;
+  /** If absent in this workspace, consume the existing staged upload with this digest. */
+  commit: boolean;
+}
+
+export interface TrainingInputResult {
+  uploadRequired: boolean;
+  dataset?: Dataset | undefined;
+}
+
 export interface TrajectoryInput {
   messages?: Array<ChatMessage> | undefined;
   tools?: Array<Record<string, unknown>> | undefined;
@@ -3137,6 +3210,12 @@ export interface WarningEvent {
 }
 
 export interface WhoamiResponse {
+  /** This identity can save recovery checkpoints through the device run API. */
+  deviceCheckpointUpload?: boolean | undefined;
+  /** This identity can save trained LoRA bundles through the device run API. */
+  deviceModelUpload?: boolean | undefined;
+  /** Opaque binding of the authenticated principal and workspace for reporting device runs. Never a credential. */
+  executionIdentity?: string | undefined;
   /** Authenticated workspace id. */
   workspaceId: string;
   /** Workspace display name when available, else null. */
@@ -3146,4 +3225,13 @@ export interface WhoamiResponse {
   deploymentMode: DeploymentMode;
   /** The web console's runs page for this workspace when GRAD_CONSOLE_URL is configured; null otherwise. `grad ui` opens it on Gradiated Cloud. */
   consoleUrl?: string | null | undefined;
+}
+
+export interface WorkerList {
+  data: Array<RegisteredWorker>;
+}
+
+export interface WorkerRegistration {
+  name: string;
+  tokenSha256: string;
 }

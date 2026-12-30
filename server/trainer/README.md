@@ -53,8 +53,11 @@ summary = import_runner.run(source, connector, emit_batch=post_records, workdir=
   examples (prompt groups, questions, trajectories) from the records first, so they peak near
   the raw size.
 
-- `RunOutput.tokens_processed` counts tokens metered during this call; metrics carry the
-  run's cumulative `tokens` and `cost_usd` (a resume continues the checkpoint's meter).
+- `RunOutput.tokens_processed`, step metrics and checkpoint registrations report
+  cumulative usage for the current attempt. The server records only the increase
+  over prior reports in the same attempt. Saving a checkpoint commits that usage
+  even if a progress report is still in flight. Checkpoint metadata includes the
+  full run total in `tokens_total`. A resumed attempt reports only new work.
   Training tokens are tokenizer tokens of every training sequence forwarded (DPO counts
   chosen + rejected; the cartridge teacher's prompts and answers are metered once per call).
   Held-out evaluation is not metered.
@@ -68,6 +71,13 @@ summary = import_runner.run(source, connector, emit_batch=post_records, workdir=
   stopped on, counts as the emergency one. A checkpoint whose registration the worker had
   already started when the notice landed keeps its periodic label, and the run is still
   handed back on it.
+  If a progress request stalls during shutdown, the worker prioritizes saving the
+  checkpoint and returning the job to the queue. The last step can be missing from
+  Grad or tracker charts even though the checkpoint and token count include it.
+  After a transient upload failure, the worker can retain one packed checkpoint.
+  A newer save takes priority. If a backup is still pending after the final model
+  uploads, the worker allows one extra attempt of up to 10 seconds before reporting
+  completion. Large backups may exceed that window.
 - The final artifact is `bundles.bundle_directory(out.artifact_dir, path, manifest=out.manifest, eval_report=out.eval_report)`.
   `bundle_directory` stamps `format_version` and `created_by`, and raises `ValueError` when the
   manifest or the format's config file breaks its schema; the worker then fails the job.
@@ -97,7 +107,9 @@ it at once, and imports and dataset folds leave it running. A stopped prewarm st
 worker is idle, keeping what it had compiled. A marker in `TRITON_CACHE_DIR` ends it for good on
 that cache. Keep the cache on a volume that outlives the container (the
 image's `/home/grad/.cache/huggingface/triton`, the Helm chart's model cache). `GRAD_KERNEL_PREWARM=0` turns
-it off. Local workers (`grad train --local`) never prewarm.
+it off. Private workers (`grad worker start`) warm kernels only while a training job holds
+the GPU reservation. If interrupted, they try again during the next job's downloads until
+the completion marker exists. Local workers (`grad train --local`) never prewarm.
 
 A training step that hasn't finished in 10 times the run's step time (at least 30 min) is hung (a
 wedged GPU, a stuck read): the worker hands the attempt back with a warning event and exits with
@@ -158,9 +170,11 @@ Multimodal checkpoints train their language model only: LoRA goes to the modules
 `get_decoder()` (`exclude_modules` keeps the vision and audio towers out), so the adapter's keys
 are the served checkpoint's (`model.language_model.layers.*`). MoE experts are 3-D parameters,
 not Linear modules, so LoRA on Qwen3.6-35B-A3B / Gemma 4 26B-A4B reaches attention, the shared
-expert (Qwen) and the dense MLP (Gemma). On CPU, and with `GRAD_TRAINER_VARLEN=0`, every model
-trains padded rows. On CUDA, linear attention runs fla-core's kernels (the GPU image ships them;
-CPU runs transformers' PyTorch version, which is correct and slower).
+expert (Qwen) and the dense MLP (Gemma).
+
+Packed attention requires an NVIDIA GPU with compute capability 8.0 or newer. Other devices
+use padded rows, as does any run with `GRAD_TRAINER_VARLEN=0`. For linear attention, the CUDA
+image includes fla-core kernels. CPU runs the PyTorch implementation from Transformers.
 
 ### GPU memory and throughput
 

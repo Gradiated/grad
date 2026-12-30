@@ -14,6 +14,46 @@
       "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13638/llama-b13638-bin-ubuntu-arm64.tar.gz",
       "bytes": 20244285,
       "sha256": "1dac5aace75d467695e7ce18b34a3e49c1b9fe6c2900bff3f03841aefdc7098a"
+    },
+    "cudart-sm103-x64": {
+      "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13638/cudart-llama-b13638-bin-ubuntu-cuda-13.5-x64.tar.gz",
+      "bytes": 444079985,
+      "sha256": "5a3d82ba8ed7a76f06318cf8034de3f10d930c402185ee51676d735d92a92a43"
+    },
+    "cudart-x64": {
+      "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13638/cudart-llama-b13638-bin-ubuntu-cuda-12.8-x64.tar.gz",
+      "bytes": 594373753,
+      "sha256": "c0866f334021f2a8c39e9bccd79946ca3657b97d5f3c712b0da4f54efd58b751"
+    },
+    "cudart-arm64": {
+      "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13638/cudart-llama-b13638-bin-ubuntu-cuda-13.5-arm64.tar.gz",
+      "bytes": 559873938,
+      "sha256": "6708fee030a03d0842472910643650a568e53b8eb99bebdfc50cdc0a52dc91e6"
+    },
+    "cuda-sm103-x64": {
+      "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13638/llama-b13638-bin-ubuntu-cuda-13.5-x64.tar.gz",
+      "bytes": 238982486,
+      "sha256": "bbb91d03620b3ebf75b773f80f3560d4d67707fba476d811e0eac8d68ce5d8f5"
+    },
+    "cuda-x64": {
+      "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13638/llama-b13638-bin-ubuntu-cuda-12.8-x64.tar.gz",
+      "bytes": 255050836,
+      "sha256": "731fc12e9d2a0ec4e093776199873b2fab71f63f67a8da2c449eb01be0be9d3f"
+    },
+    "cuda-arm64": {
+      "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13638/llama-b13638-bin-ubuntu-cuda-13.5-arm64.tar.gz",
+      "bytes": 234020242,
+      "sha256": "c28f10ef3799721cfc1214f2f9b49e550d012417a4616d8b8847084882aa860c"
+    },
+    "vulkan-arm64": {
+      "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13638/llama-b13638-bin-ubuntu-vulkan-arm64.tar.gz",
+      "bytes": 24925654,
+      "sha256": "eee926fc11d1ca41446ff7be91ed1aabf872b8d7d5ab72085a4e0c582c5c8b55"
+    },
+    "vulkan-x64": {
+      "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13638/llama-b13638-bin-ubuntu-vulkan-x64.tar.gz",
+      "bytes": 29499624,
+      "sha256": "e5cccb60b9e434a8a45cd838684c584ea2aa761d6d855e194241283645d9095d"
     }
   },
   "models": {

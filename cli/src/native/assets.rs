@@ -2,6 +2,7 @@
 use super::*;
 use crate::{cli::DownloadArgs, download::Mode};
 mod cache;
+pub(super) mod gpu;
 pub(super) mod mlx;
 use cache::fetch;
 pub(super) use cache::{acquire, event, signature};
@@ -12,7 +13,7 @@ struct Catalog {
     engines: BTreeMap<String, Asset>,
     models: BTreeMap<String, BTreeMap<String, Asset>>,
 }
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct Asset {
     url: String,
     bytes: u64,
@@ -35,10 +36,188 @@ pub fn supported() -> bool {
         && (std::env::var_os("GRAD_LLAMA_SERVER").is_some()
             || platform(std::env::consts::OS, std::env::consts::ARCH).is_some())
 }
-fn engine() -> CliResult<&'static Asset> {
-    let key=platform(std::env::consts::OS,std::env::consts::ARCH).ok_or_else(||CliError::usage("No native runtime for this platform. Set GRAD_LLAMA_SERVER to an installed llama-server."))?;
-    Ok(&RELEASES.engines[key])
+#[cfg(unix)]
+fn matches_cached_binary(binary: &Path, cached: &Path) -> bool {
+    if binary == cached {
+        return true;
+    }
+    // Resolve the executable itself (it can be a symlink). If a live worker
+    // outlasted its cache entry, resolve the longest surviving prefix.
+    for prefix in cached.ancestors() {
+        match prefix.canonicalize() {
+            Ok(path) => return path.join(cached.strip_prefix(prefix).unwrap()) == binary,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return false,
+        }
+    }
+    false
 }
+
+#[cfg(unix)]
+pub(super) fn managed_runtime(spec: &Spec) -> Option<String> {
+    // Distinguish a custom server from an older manager that omitted the
+    // runtime for every LlamaCpp worker. Never expose a user-supplied path.
+    match spec.execution {
+        Execution::LlamaCpp => {
+            let key = engine_key(&spec.binary).filter(|key| {
+                spec.managed
+                    || engine_path(&RELEASES.engines[*key])
+                        .is_ok_and(|path| matches_cached_binary(&spec.binary, &path))
+            });
+            Some(key.unwrap_or("custom").to_owned())
+        }
+        Execution::CompactCpu if spec.managed => engine_key(&spec.binary).map(str::to_owned),
+        _ => None,
+    }
+}
+
+fn select_engine(
+    execution: Execution,
+    offline: bool,
+    active: Option<&str>,
+    runtime: Option<&str>,
+    supports_sm103: bool,
+) -> CliResult<&'static Asset> {
+    // Pre-upgrade managers understand portable CUDA but cannot place an
+    // SM 10.3 executable, even when it is already in the cache.
+    let runtime = match runtime {
+        Some("cuda-sm103-x64") if !supports_sm103 => Some("cuda-x64"),
+        other => other,
+    };
+    let active = active.filter(|key| supports_sm103 || *key != "cuda-sm103-x64");
+    let platform = platform(std::env::consts::OS, std::env::consts::ARCH).ok_or_else(|| {
+        CliError::usage("No native runtime for this platform. Set GRAD_LLAMA_SERVER to an installed llama-server.")
+    })?;
+    let cpu = &RELEASES.engines[platform];
+    let cached = |asset: &Asset| engine_path(asset).map(|p| p.is_file());
+    // A warm CPU profile can outlive a change in GPU visibility. Resolve
+    // its original build through our own release pins, never a supplied path.
+    if execution == Execution::CompactCpu {
+        if let Some(active) = active.and_then(|key| RELEASES.engines.get(key)) {
+            return Ok(active);
+        }
+    }
+    // Older managers omit the runtime key. A compact profile should
+    // never initiate a GPU runtime download just to execute on the CPU.
+    let cached_only = offline || execution == Execution::CompactCpu;
+    if matches!(execution, Execution::LlamaCpp | Execution::CompactCpu) {
+        if let Some(key) = runtime {
+            // Reuse a live worker started offline on the portable CUDA build.
+            if let Some(active) = active.filter(|build| gpu::compatible(build, runtime)) {
+                return Ok(&RELEASES.engines[active]);
+            }
+            let gpu = &RELEASES.engines[key];
+            if !cached_only || cached(gpu)? {
+                return Ok(gpu);
+            }
+            // Offline upgrades keep using the previously installed CUDA runtime.
+            if key == "cuda-sm103-x64" && cached(&RELEASES.engines["cuda-x64"])? {
+                return Ok(&RELEASES.engines["cuda-x64"]);
+            }
+        }
+    }
+    // The planner forces CPU mode for an offline, non-preferred build.
+    if let Some(arch) = platform.strip_prefix("ubuntu-") {
+        if cached_only && !cached(cpu)? {
+            for backend in ["cuda", "vulkan", "cuda-sm103"] {
+                if backend == "cuda-sm103" && !supports_sm103 {
+                    continue;
+                }
+                let Some(fallback) = RELEASES.engines.get(&format!("{backend}-{arch}")) else {
+                    continue;
+                };
+                if cached(fallback)? {
+                    return Ok(fallback);
+                }
+            }
+        }
+    }
+    Ok(cpu)
+}
+#[cfg(unix)]
+#[test]
+fn linked_cache_matches_a_running_binary_even_after_eviction() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("sha");
+    fs::create_dir(&dir).unwrap();
+    let alias = temp.path().join("linked-data");
+    std::os::unix::fs::symlink(temp.path(), &alias).unwrap();
+    let cached = dir.join("llama-server");
+    let linked = alias.join("sha/llama-server");
+    let versioned = dir.join("llama-server-b123");
+    fs::write(&versioned, []).unwrap();
+    std::os::unix::fs::symlink("llama-server-b123", &cached).unwrap();
+    assert!(matches_cached_binary(
+        &versioned.canonicalize().unwrap(),
+        &linked
+    ));
+
+    fs::remove_file(&cached).unwrap();
+    fs::rename(versioned, &cached).unwrap();
+    let binary = cached.canonicalize().unwrap();
+    assert!(matches_cached_binary(&binary, &linked));
+    fs::remove_file(cached).unwrap();
+    assert!(matches_cached_binary(&binary, &linked));
+    fs::remove_dir(dir).unwrap();
+    assert!(matches_cached_binary(&binary, &linked));
+    assert!(!matches_cached_binary(
+        &binary,
+        &alias.join("other/llama-server")
+    ));
+    assert!(!matches_cached_binary(&binary, &alias.join("sha/other")));
+}
+
+#[cfg(unix)]
+#[test]
+fn warm_compact_profile_keeps_its_managed_runtime() {
+    if platform(std::env::consts::OS, std::env::consts::ARCH).is_none() {
+        return;
+    }
+    let b300 = Some("cuda-sm103-x64");
+    for offline in [true, false] {
+        let asset =
+            select_engine(Execution::LlamaCpp, offline, Some("cuda-x64"), b300, true).unwrap();
+        assert_eq!(asset.sha256, RELEASES.engines["cuda-x64"].sha256);
+    }
+    for key in ["cuda-x64", "cuda-sm103-x64", "vulkan-x64"] {
+        let asset = select_engine(Execution::LlamaCpp, true, Some(key), Some(key), true).unwrap();
+        assert_eq!(asset.sha256, RELEASES.engines[key].sha256);
+    }
+    for active in [None, Some("custom"), Some("cuda-sm103-x64")] {
+        let legacy = select_engine(Execution::LlamaCpp, false, active, b300, false).unwrap();
+        assert_eq!(legacy.sha256, RELEASES.engines["cuda-x64"].sha256);
+        let fresh = select_engine(Execution::LlamaCpp, false, active, b300, true).unwrap();
+        assert_eq!(fresh.sha256, RELEASES.engines["cuda-sm103-x64"].sha256);
+    }
+    let dir = tempfile::tempdir().unwrap();
+    for key in ["ubuntu-x64", "cuda-x64", "cuda-sm103-x64", "vulkan-x64"] {
+        let mut spec = gpu::test_spec(dir.path(), key, "");
+        assert_eq!(managed_runtime(&spec).as_deref(), Some(key));
+        spec.execution = Execution::CompactCpu;
+        let active = managed_runtime(&spec);
+        for offline in [true, false] {
+            let asset = select_engine(
+                spec.execution,
+                offline,
+                active.as_deref(),
+                gpu::runtime(),
+                true,
+            )
+            .unwrap();
+            assert_eq!(asset.sha256, RELEASES.engines[key].sha256);
+        }
+        spec.managed = false;
+        assert!(managed_runtime(&spec).is_none());
+        spec.execution = Execution::LlamaCpp;
+        assert_eq!(managed_runtime(&spec).as_deref(), Some("custom"));
+        spec.binary = root()
+            .unwrap()
+            .join(&RELEASES.engines[key].sha256)
+            .join("llama-server");
+        assert_eq!(managed_runtime(&spec).as_deref(), Some(key));
+    }
+}
+
 fn weights() -> CliResult<PathBuf> {
     Ok(root()?.join("weights"))
 }
@@ -46,6 +225,17 @@ fn file(asset: &Asset) -> CliResult<PathBuf> {
     Ok(weights()?.join(format!("{}.gguf", asset.sha256)))
 }
 impl Asset {
+    fn archive(&self) -> CliResult<PathBuf> {
+        Ok(root()?.join(format!("{}.tgz", self.sha256)))
+    }
+
+    async fn archived(&self) -> bool {
+        let Ok(path) = self.archive() else {
+            return false;
+        };
+        cache::cached_verified(self, &path).await.unwrap_or(false)
+    }
+
     fn cached(&self) -> bool {
         file(self).is_ok_and(|p| p.metadata().is_ok_and(|m| m.len() == self.bytes))
     }
@@ -81,21 +271,177 @@ pub fn variants(id: &str) -> Value {
     }
     result
 }
-pub(super) fn binary() -> CliResult<(PathBuf, bool)> {
+fn engine_path(asset: &Asset) -> CliResult<PathBuf> {
+    Ok(root()?.join(&asset.sha256).join("llama-server"))
+}
+
+fn cuda_libraries(key: &str) -> Option<&'static Asset> {
+    key.strip_prefix("cuda-")
+        .map(|arch| &RELEASES.engines[&format!("cudart-{arch}")])
+}
+
+impl plan::Settings {
+    pub(super) async fn active_runtime(
+        &self,
+        offline: bool,
+        mode: Mode,
+        id: &str,
+        cpu_fits: bool,
+        visible: Option<&str>,
+        supports_sm103: bool,
+    ) -> CliResult<Option<&str>> {
+        let Some(key) = self.managed_runtime.as_deref() else {
+            return Ok(None);
+        };
+        // Waiting for an installer only helps if this request can use its build.
+        if self.execution == Execution::LlamaCpp && !gpu::compatible(key, visible) {
+            return Ok(None);
+        }
+        if self.in_use {
+            return Ok(Some(key));
+        }
+        let Some(active) = RELEASES.engines.get(key) else {
+            return Ok(None);
+        };
+        let installed = |asset: &Asset| engine_path(asset).is_ok_and(|path| path.is_file());
+        if installed(active) {
+            return Ok(Some(key));
+        }
+        if !offline {
+            return Ok(None);
+        }
+        // Only switch to CPU when the host can take the full model. Another
+        // compatible GPU build can still offload the weights.
+        let fallback = select_engine(self.execution, true, None, visible, supports_sm103)?;
+        let fallback_path = engine_path(fallback)?;
+        if fallback_path.is_file()
+            && (cpu_fits
+                || engine_key(&fallback_path).is_some_and(|key| gpu::compatible(key, visible)))
+        {
+            return Ok(None);
+        }
+        // An installer removes archives as it publishes the executable. Only
+        // wait for it when we cannot restore another build independently.
+        let archive = active.archive()?;
+        let _guard = match cache::lock(&archive) {
+            Err(error) if error.code == "model_busy" => {
+                if cpu_fits && fallback.sha256 != active.sha256 && fallback.archived().await {
+                    return Ok(None);
+                }
+                acquire(&archive, mode, id).await?
+            }
+            result => result?,
+        };
+        if installed(active) {
+            return Ok(Some(key));
+        }
+        if !active.archived().await {
+            return Ok(None);
+        }
+        if let Some(libs) = cuda_libraries(key) {
+            if !libs.archived().await {
+                return Ok(None);
+            }
+        }
+        Ok(Some(key))
+    }
+}
+
+pub(super) fn preferred_binary() -> CliResult<PathBuf> {
+    Ok(binary(Execution::LlamaCpp, false, None, true)?.0)
+}
+
+pub(super) fn binary(
+    execution: Execution,
+    offline: bool,
+    active: Option<&str>,
+    supports_sm103: bool,
+) -> CliResult<(PathBuf, bool)> {
     if let Some(path) = std::env::var_os("GRAD_LLAMA_SERVER") {
         return Ok((fs::canonicalize(path)?, false));
     }
-    Ok((root()?.join(&engine()?.sha256).join("llama-server"), true))
+    let asset = select_engine(execution, offline, active, gpu::runtime(), supports_sm103)?;
+    Ok((engine_path(asset)?, true))
 }
-pub(super) async fn install(bin: &Path, mode: Mode, id: &str, opts: &DownloadArgs) -> CliResult {
-    if bin.is_file() {
-        return Ok(());
+pub(super) fn engine_key(bin: &Path) -> Option<&'static str> {
+    let dir = bin.parent()?;
+    RELEASES
+        .engines
+        .iter()
+        .find(|(_, a)| dir.ends_with(&a.sha256))
+        .map(|(key, _)| key.as_str())
+}
+// Match the exporter's check before substituting a cached quantizer.
+fn executable(path: &Path) -> bool {
+    #[cfg(unix)]
+    if rustix::fs::access(path, rustix::fs::Access::EXEC_OK).is_err() {
+        return false;
     }
-    let a = engine()?;
-    let archive = root()?.join(format!("{}.tgz", a.sha256));
-    let _guard = acquire(&archive, mode, id).await?;
+    path.is_file()
+}
+
+// Conversion can use a compatible build published while waiting for the
+// installer. Serving always requires the exact binary selected by the planner.
+pub(super) async fn install(
+    bin: &Path,
+    mode: Mode,
+    id: &str,
+    opts: &DownloadArgs,
+    alternate_gpu: Option<&str>,
+) -> CliResult<PathBuf> {
+    let alternate = || {
+        let visible = alternate_gpu?;
+        let candidate = select_engine(Execution::LlamaCpp, true, None, Some(visible), true).ok()?;
+        let path = engine_path(candidate).ok()?;
+        (gpu::compatible(engine_key(&path)?, alternate_gpu) && path.is_file()).then_some(path)
+    };
+    match install_runtime(bin, mode, id, opts, alternate).await {
+        // A compatible adapter needs no quantizer. For a merged model the
+        // exporter can still find one on PATH if neither build supplies it.
+        Err(error)
+            if opts.offline
+                && matches!(error.code.as_str(), "offline_cache_miss" | "model_busy") =>
+        {
+            alternate().ok_or(error)
+        }
+        result => result,
+    }
+}
+
+async fn install_runtime(
+    bin: &Path,
+    mode: Mode,
+    id: &str,
+    opts: &DownloadArgs,
+    alternate: impl Fn() -> Option<PathBuf>,
+) -> CliResult<PathBuf> {
     if bin.is_file() {
-        return Ok(());
+        return Ok(bin.to_owned());
+    }
+    let dest = bin.parent().ok_or_else(|| err("Invalid runtime path"))?;
+    let key = engine_key(bin)
+        .ok_or_else(|| err("Missing custom llama-server. Check GRAD_LLAMA_SERVER."))?;
+    let a = &RELEASES.engines[key];
+    let archive = a.archive()?;
+    enum Runtime {
+        Ready(PathBuf),
+        Install(fs::File),
+    }
+    let guard = cache::wait_for(mode, id, || {
+        if let Some(path) =
+            alternate().filter(|path| executable(&path.with_file_name("llama-quantize")))
+        {
+            return Ok(Runtime::Ready(path));
+        }
+        cache::lock(&archive).map(Runtime::Install)
+    })
+    .await?;
+    let _guard = match guard {
+        Runtime::Install(lock) => lock,
+        Runtime::Ready(ready) => return Ok(ready),
+    };
+    if bin.is_file() {
+        return Ok(bin.to_owned());
     }
     fetch(a, &archive, mode, id, "runtime", opts).await?;
     let dir = tempfile::tempdir_in(root()?)?;
@@ -106,16 +452,22 @@ pub(super) async fn install(bin: &Path, mode: Mode, id: &str, opts: &DownloadArg
         .map(|d| d.path())
         .find(|d| d.join("llama-server").is_file())
         .ok_or_else(|| err("Invalid runtime archive"))?;
-    fs::rename(vendor, bin.parent().unwrap())?;
+    if let Some(libs) = cuda_libraries(key) {
+        let path = libs.archive()?;
+        fetch(libs, &path, mode, id, "CUDA libraries", opts).await?;
+        gpu::unpack_libraries(&path, &vendor)?;
+        let _ = fs::remove_file(path);
+    }
+    fs::rename(vendor, dest)?;
     let _ = fs::remove_file(archive);
-    Ok(())
+    Ok(bin.to_owned())
 }
 
 // Capture settings per worker so a long-lived manager never inherits the
 // caller's entire environment or freezes device selection at daemon startup.
-pub(super) fn worker_env() -> CliResult<BTreeMap<String, String>> {
+pub(super) fn worker_env(spec: &Spec) -> CliResult<BTreeMap<String, String>> {
     let mut vars = BTreeMap::new();
-    if std::env::var_os("GRAD_LLAMA_SERVER").is_none() {
+    if spec.managed && !gpu::accelerated(spec) {
         return Ok(vars);
     }
     for (name, value) in std::env::vars_os() {
@@ -125,21 +477,79 @@ pub(super) fn worker_env() -> CliResult<BTreeMap<String, String>> {
         if matches!(
             name.as_str(),
             "CUDA_VISIBLE_DEVICES"
-                | "HIP_VISIBLE_DEVICES"
-                | "ROCR_VISIBLE_DEVICES"
+                | "CUDA_DEVICE_ORDER"
+                | "CUDA_CACHE_PATH"
+                | "CUDA_CACHE_MAXSIZE"
+                | "CUDA_CACHE_DISABLE"
                 | "LD_LIBRARY_PATH"
-                | "DYLD_LIBRARY_PATH"
-                | "HSA_OVERRIDE_GFX_VERSION"
-        ) || name.starts_with("GGML_")
+                | "GGML_VK_VISIBLE_DEVICES"
+                | "VK_DRIVER_FILES"
+                | "VK_ICD_FILENAMES"
+        ) || (!spec.managed
+            && (matches!(
+                name.as_str(),
+                "HIP_VISIBLE_DEVICES"
+                    | "ROCR_VISIBLE_DEVICES"
+                    | "DYLD_LIBRARY_PATH"
+                    | "HSA_OVERRIDE_GFX_VERSION"
+            ) || name.starts_with("GGML_")))
         {
-            let value = value.into_string().map_err(|_| {
-                CliError::usage(format!("{name} must be UTF-8 for a custom llama-server"))
-            })?;
+            let Ok(value) = value.into_string() else {
+                // Managed builds include their libraries. Never drop a device mask.
+                if spec.managed && name == "LD_LIBRARY_PATH" {
+                    continue;
+                }
+                return Err(CliError::usage(format!(
+                    "{name} must be UTF-8 for llama-server"
+                )));
+            };
             vars.insert(name, value);
         }
     }
+    if spec.managed
+        && spec.execution == Execution::LlamaCpp
+        && engine_key(&spec.binary).is_some_and(|key| key.starts_with("cuda-"))
+    {
+        inference_cache(&mut vars, &root()?);
+    }
     Ok(vars)
 }
+
+// Training can evict the entire inference JIT cache on the same host.
+// Respect an explicit cache policy and tolerate read-only installations.
+fn inference_cache(vars: &mut BTreeMap<String, String>, root: &Path) {
+    if vars.contains_key("CUDA_CACHE_PATH")
+        || vars.get("CUDA_CACHE_DISABLE").is_some_and(|v| v == "1")
+    {
+        return;
+    }
+    let dir = root.join("cuda-cache");
+    let Some(path) = dir.to_str() else { return };
+    if fs::create_dir_all(&dir).is_ok() {
+        vars.insert("CUDA_CACHE_PATH".into(), path.into());
+    }
+}
+
+#[test]
+fn inference_cache_is_optional_and_respects_cuda_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut vars = BTreeMap::new();
+    inference_cache(&mut vars, dir.path());
+    let path = PathBuf::from(&vars["CUDA_CACHE_PATH"]);
+    assert!(path.is_dir());
+    inference_cache(&mut vars, &dir.path().join("other"));
+    assert_eq!(Path::new(&vars["CUDA_CACHE_PATH"]), path);
+    vars.clear();
+    vars.insert("CUDA_CACHE_DISABLE".into(), "1".into());
+    inference_cache(&mut vars, dir.path());
+    assert!(!vars.contains_key("CUDA_CACHE_PATH"));
+    vars.clear();
+    let file = dir.path().join("file");
+    fs::write(&file, "").unwrap();
+    inference_cache(&mut vars, &file);
+    assert!(vars.is_empty());
+}
+
 pub fn cleanup(model: Option<&str>, yes: bool) -> CliResult<Vec<PathBuf>> {
     let mut removed = mlx::cleanup(model, yes)?;
     if !weights()?.is_dir() {

@@ -44,26 +44,20 @@ pub async fn serve(
     if port == 0 {
         return Err(CliError::usage("Specify a nonzero port"));
     }
-    let source = model_ref(raw)?;
+    let source = workspace::local_model(ctx, raw, &download).await?;
     let model = source.id();
-    let spec = native::prepare(ctx, &source, &download, Usage::Serve).await?;
     let access = native::Access::Serve {
         port,
         named: model != source.pinned(),
         owner: (!detach).then(std::process::id),
     };
-    let execution = spec.execution;
-    let quant = spec.quant.clone();
-    let context = spec.context;
-    let version = spec.version.clone();
-    let base = spec.base.clone();
-    let serve = async {
+    let serve = async |spec: native::Spec| {
         let endpoint = format!("http://127.0.0.1:{port}");
         ctx.out
-            .line(format!("Serving {model} ({quant}) on {endpoint}/v1"));
+            .line(format!("Serving {model} ({}) on {endpoint}/v1", spec.quant));
         ctx.out.done(&json!({
-            "model":model,"version":version,"base_model":base, "endpoint":endpoint, "detached":detach,
-            "engine":execution.engine(),"device":execution.device(),"quantization":quant, "context":context
+            "model":model,"version":spec.version,"base_model":spec.base, "endpoint":endpoint, "detached":detach,
+            "engine":spec.execution.engine(),"device":spec.execution.device(),"quantization":spec.quant, "context":spec.context
         }))?;
         if !detach {
             loop {
@@ -75,7 +69,7 @@ pub async fn serve(
         }
         Ok(())
     };
-    native::with_worker(ctx, spec, access, serve).await
+    native::with_worker(ctx, &source, &download, Usage::Serve, access, serve).await
 }
 
 pub async fn chat(ctx: &Ctx, args: ChatArgs) -> CliResult {
@@ -83,28 +77,38 @@ pub async fn chat(ctx: &Ctx, args: ChatArgs) -> CliResult {
         return native::history::list(ctx, args.search);
     }
     let target = target::current(ctx, &args.target)?.generation()?;
-    let (mut session, model) = if let Some(id) = args.resume {
-        let session = Session::load(&id, target.name())?;
+    let saved = args
+        .resume
+        .as_deref()
+        .map(|id| Session::load(id, target.name()))
+        .transpose()?;
+    if let Some(session) = &saved {
         if session.target != target.name() {
             return Err(CliError::usage(format!(
                 "Resume this chat with --{} to keep its messages on the original target.",
                 session.target
             )));
         }
-        let model = model_ref(&session.model)?;
-        (session, model)
-    } else {
-        let model = model_ref(
-            args.model
-                .as_deref()
-                .ok_or_else(|| CliError::usage("Provide a model or use --resume"))?,
-        )?;
-        (
-            Session::new(model.pinned().to_owned(), target.name())?,
-            model,
-        )
+    }
+    let raw = saved
+        .as_ref()
+        .map(|s| s.model.as_str())
+        .or(args.model.as_deref())
+        .ok_or_else(|| CliError::usage("Provide a model or use --resume"))?;
+    let route = Route::resolve(ctx, target, raw, &args.download, saved.is_some()).await?;
+    let mut session = match saved {
+        Some(s) => {
+            if s.binding != route.binding() || s.model != route.pinned() {
+                return Err(CliError::usage("This chat is pinned to a different workspace or model version. Restore the original profile to resume."));
+            }
+            s
+        }
+        None => {
+            let mut session = Session::new(route.pinned().to_owned(), target.name())?;
+            session.binding = route.binding();
+            session
+        }
     };
-    let route = Route::resolve(target, &model, &args.download)?;
     let prompt = if !std::io::stdin().is_terminal()
         || ctx.global.is_non_interactive()
         || !std::io::stdout().is_terminal()
@@ -119,19 +123,19 @@ pub async fn chat(ctx: &Ctx, args: ChatArgs) -> CliResult {
         None
     };
 
-    let id = model.id();
+    let id = route.id().to_owned();
     route
         .run(ctx, Usage::Text, async |connection| {
             let Some(prompt) = prompt else {
                 return connection
-                    .interactive(id, (!args.ephemeral).then_some(session))
+                    .interactive(&id, (!args.ephemeral).then_some(session))
                     .await;
             };
             session
                 .messages
                 .push(json!({"role":"user","content":prompt}));
             let body = json!({"messages":session.messages,"max_tokens":1024});
-            let answer = connection.complete(id, body).await?;
+            let answer = connection.complete(&id, body).await?;
             session
                 .messages
                 .push(json!({"role":"assistant","content":answer.text}));
@@ -151,17 +155,17 @@ pub async fn launch(
     ctx: &Ctx,
     agent: CodingAgent,
     model: String,
-    target: TargetArgs,
+    target: ComputeArgs,
     download: DownloadArgs,
     args: Vec<String>,
 ) -> CliResult {
-    let model = model_ref(&model)?;
     let target = target::current(ctx, &target)?.generation()?;
-    let route = Route::resolve(target, &model, &download)?;
+    let route = Route::resolve(ctx, target, &model, &download, false).await?;
+    let id = route.id().to_owned();
     route
         .run(ctx, Usage::Agent, async |client| {
-            let bridge = bridge::bridge(client, model.id()).await?;
-            run_agent(ctx, agent, model.id(), &bridge, args).await
+            let bridge = bridge::bridge(client, &id).await?;
+            run_agent(ctx, agent, &id, &bridge, args).await
         })
         .await
 }

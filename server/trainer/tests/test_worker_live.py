@@ -8,11 +8,12 @@ import unittest
 import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
+from unittest import mock
 
-from fixtures.live_server import LiveServer, http as _http, wait_for_import
+from fixtures.live_server import LiveServer, http as _http, http_json, wait_for_import
 from fixtures.stub_runners import StubRunner
 
-from grad_trainer.worker import FileToken, TrainerWorker, WorkerAuthError
+from grad_trainer.worker import FileToken, ServerUnreachable, TrainerWorker, WorkerAuthError
 
 
 class LiveWorkerTest(unittest.TestCase):
@@ -89,6 +90,42 @@ class LiveWorkerTest(unittest.TestCase):
         except Exception:
             print(server.log_tail())
             raise
+
+    def test_cancel_during_final_replay_preserves_phase_and_usage(self) -> None:
+        server = LiveServer(self)
+        api = f"{server.base}/v1"
+        http_json(f"{api}/datasets/live/records", "POST", {"records": [
+            {"messages": [{"role": "user", "content": "q"}, {"role": "assistant", "content": "a"}]}
+        ]})
+        run = http_json(f"{api}/runs", "POST", {
+            "dataset": "live", "name": "replay",
+            "recipe": {"kind": "sft", "model": "test/tiny-qwen3", "batch_size": 1},
+        })
+        url = f"{api}/runs/{run['id']}"
+        worker = TrainerWorker(
+            server_url=server.base, api_key=server.trainer_key, worker_id="live-worker",
+            workdir=server.dir / "work", recipes=["sft"],
+            recipe_runner_factory=lambda _: StubRunner(steps=2, checkpoint_at=None),
+        )
+        post = worker._post
+        phases = []
+
+        def outage(state, action, payload, **kwargs):
+            if action == "progress":
+                if not state.completing:
+                    raise ServerUnreachable("offline")
+                phases.append(http_json(url)["phase"])
+                if payload["metric"]["step"] == 2:
+                    http_json(f"{url}/cancel", "POST", {})
+            return post(state, action, payload, **kwargs)
+
+        with mock.patch.object(worker, "_post", side_effect=outage):
+            result = worker.run_once()
+        self.assertEqual(phases, ["completing", "completing"])
+        self.assertEqual(result["status"], "cancelled")
+        saved = http_json(url)
+        self.assertEqual(saved["tokens_processed"], 200)
+        self.assertIsNone(saved["artifact_id"])
 
     def test_import_file_and_push_produce_identical_stored_records_and_render(self) -> None:
         server = LiveServer(self)

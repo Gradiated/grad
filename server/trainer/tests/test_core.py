@@ -379,8 +379,14 @@ class ModelResolutionTests(TempDirCase):
         cache = self.tmpdir()
         os.environ.update(GRAD_MODELS_CACHE=str(cache), GRAD_MIRROR_CACHE_ONLY="1")
         args = ("qwen/qwen3.5-4b", None, "s3://bucket/models")
-        with mock.patch.object(models, "_sync_s3_prefix", side_effect=AssertionError):
+        os.environ["GRAD_MODELS_MIRROR"] = args[2]
+        with mock.patch.object(models, "_sync_s3_prefix", side_effect=AssertionError), \
+                mock.patch.object(models, "_s3_config", side_effect=AssertionError):
             self.assertIsNone(models._from_mirror(*args))
+            hub = self.tmpdir()
+            (hub / "config.json").write_text("{}")
+            with mock.patch.object(models, "_hub_config", return_value=hub):
+                self.assertEqual(models.resolve_config(args[0])[0].path, hub)
             dest = cache / args[0]
             dest.mkdir(parents=True)
             (dest / "config.json").write_text("{}")

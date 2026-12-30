@@ -13,7 +13,10 @@ use axum::{
     Extension, Json, Router,
 };
 use futures_util::TryStreamExt;
-use grad_store::{queue::job_blob, Claim};
+use grad_store::{
+    queue::{job_blob, reported_tokens},
+    Claim,
+};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -109,12 +112,14 @@ async fn claim(
     }
     let mut claim = s.store.worker_claim(&body)?;
     if reported_gpu {
-        claim.gpu_grant = w.grant_fingerprint;
+        claim.gpu_grant = w.grant_fingerprint.clone();
     }
     if !claim.capabilities.interactive {
         allowed.retain(|kind| kind != "trainer");
     }
-    s.store.observe_worker(&claim, &allowed).await;
+    if !w.registered() {
+        s.store.observe_worker(&claim, &allowed).await;
+    }
     // A retry must recover its held lease even if an earlier kind now has work.
     if allowed.len() > 1 {
         if let Some(kind) = s.store.held_kind(claim.worker, claim.key, &allowed).await? {
@@ -145,7 +150,7 @@ async fn claim(
             _ => None,
         };
         if let Some(ref mut job) = job {
-            if let Err(error) = prepare_job(&s, job, &kind).await {
+            if let Err(error) = prepare_job(&s, job, &kind, &w).await {
                 // URL signing and logger lookup can fail after commit. Only
                 // release this exact attempt, even if a retry raced us.
                 let id = job["id"].as_str().ok_or_else(Problem::internal)?;
@@ -170,8 +175,8 @@ async fn claim(
     ))
 }
 
-async fn prepare_job(s: &AppState, job: &mut Value, kind: &str) -> Result<()> {
-    if kind == "train" {
+async fn prepare_job(s: &AppState, job: &mut Value, kind: &str, worker: &Worker) -> Result<()> {
+    if kind == "train" && !worker.registered() {
         let ws = job["run"]["workspace_id"]
             .as_str()
             .ok_or_else(Problem::internal)?;
@@ -212,7 +217,11 @@ async fn heartbeat(
         _ => s.store.training_heartbeat(&id, &req).await?,
     };
     s.store.record_heartbeat(&id, &req).await;
-    if s.billing.enabled() && matches!(kind, "trainer" | "train") && result["should_stop"] != true {
+    if !w.registered()
+        && s.billing.enabled()
+        && matches!(kind, "trainer" | "train")
+        && result["should_stop"] != true
+    {
         let ws = s.store.billing_workspace(&id).await?;
         if !s.billing.can_continue(&ws).await {
             result["should_stop"] = json!(true);
@@ -266,12 +275,22 @@ async fn progress(
 ) -> Result<Json<Value>> {
     validate(&w, &mut req, Some(&id))?;
     let lease = s.store.training_lease(&id, &req).await?;
-    if !req["metric"]["step"].is_u64() || !req["metric"]["tokens"].is_u64() {
+    let metric = &req["metric"];
+    if !metric["step"]
+        .as_u64()
+        .is_some_and(|step| step <= i32::MAX as u64)
+        || !metric["tokens"].as_i64().is_some_and(|tokens| tokens >= 0)
+    {
         return Err(Problem::invalid(
             "A metric requires a step and token count.",
         ));
     }
-    s.store.metric(&lease, &req["metric"]).await?;
+    // A replay can duplicate an already accepted step. Account for current
+    // work independently of metric deduplication, before checking balance.
+    if let Some(tokens) = reported_tokens(&req)? {
+        s.store.flush_training_usage(&lease, tokens).await?;
+    }
+    s.store.metric(&lease, metric).await?;
     let run = s
         .store
         .run(&lease.workspace_id, &id)
@@ -283,7 +302,7 @@ async fn progress(
         .is_some_and(|(budget, cost)| cost >= budget);
     let reason = if stop {
         Some("budget")
-    } else if !s.billing.can_continue(&lease.workspace_id).await {
+    } else if !w.registered() && !s.billing.can_continue(&lease.workspace_id).await {
         Some("insufficient_balance")
     } else {
         None
@@ -371,9 +390,19 @@ async fn checkpoint(
 ) -> Result<Json<Value>> {
     validate(&w, &mut req, Some(&id))?;
     let lease = s.store.training_lease(&id, &req).await?;
+    // Fence stale attempts first, then validate before reading the upload.
+    reported_tokens(&req)?;
     let (key, bytes) = verified(&s, &lease, &req, None).await?;
+    // A private checkpoint can resume only on its assigned machine. It
+    // cannot bypass validation by being promoted into a serving release.
+    if w.registered() {
+        req["format"] = Value::Null;
+        req["metadata"] = json!({});
+    }
     let checkpoint = s.store.record_checkpoint(&lease, &req, &key, bytes).await?;
-    crate::checkpoints::dispatch(&s, &lease, &checkpoint).await?;
+    if !w.registered() {
+        crate::checkpoints::dispatch(&s, &lease, &checkpoint).await?;
+    }
     Ok(Json(checkpoint))
 }
 
@@ -419,6 +448,7 @@ async fn complete(
         }
         Err(error) => return Err(error.into()),
     };
+    let tokens = reported_tokens(&req)?;
     let status = req["status"]
         .as_str()
         .ok_or_else(|| Problem::invalid("Expected a completion status."))?;
@@ -427,6 +457,10 @@ async fn complete(
         "completed" | "stopped_budget" | "failed" | "cancelled" | "interrupted" | "abandoned"
     ) {
         return Err(Problem::invalid("Invalid training completion status."));
+    }
+    let private = w.registered();
+    if private && status == "stopped_budget" {
+        return Err(Problem::invalid("Private training has no managed budget."));
     }
     let bundle =
         if status == "completed" || (status == "stopped_budget" && !req["upload_id"].is_null()) {
@@ -437,14 +471,24 @@ async fn complete(
         } else {
             None
         };
-    if let Some(tokens) = req.get("tokens_processed") {
-        let tokens = tokens
-            .as_i64()
-            .filter(|n| *n >= 0)
-            .ok_or_else(|| Problem::invalid("Invalid final token count."))?;
+    if let Some(tokens) = tokens {
         s.store.flush_training_usage(&lease, tokens).await?;
     }
     match status {
+        "completed" if private => {
+            let path = bundle.as_deref().ok_or_else(Problem::internal)?;
+            let bytes = tokio::fs::metadata(path)
+                .await
+                .map_err(|_| Problem::internal())?
+                .len();
+            let sha = digest(&req, "upload_id")?;
+            let key = uploads::staging(&lease.workspace_id, sha)?;
+            s.store
+                .objects()?
+                .put_file_verified(&key, path, bytes, sha)
+                .await?;
+            s.store.complete_private(&lease, sha, &key, bytes).await?;
+        }
         "completed" => {
             let examples = crate::history::bounded_examples(&req["examples"]);
             s.store

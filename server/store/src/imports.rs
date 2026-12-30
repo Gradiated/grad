@@ -2,6 +2,7 @@
 //! Parts stay invisible until the owning attempt finalizes the new version.
 use crate::{
     blobs::hash,
+    datasets::WriteOutcome,
     new_id,
     outcomes::{self, Failure, Finished},
     page::Filter,
@@ -60,7 +61,7 @@ pub(crate) async fn publish_benchmark(
     if let Some(row) = row {
         if let Some(metadata) = benchmark_metadata(row.try_get(0)?) {
             tx.execute(
-                "UPDATE grad_datasets SET metadata=metadata||$2::jsonb WHERE id=$1",
+                "UPDATE grad_datasets SET metadata=metadata||$2::jsonb,updated_at=now() WHERE id=$1",
                 &[&ds, &metadata],
             )
             .await?;
@@ -86,6 +87,43 @@ fn digest(v: &Value, key: &str) -> Result<String> {
     }
     Ok(s.into())
 }
+
+// Use only caller inputs. The upload size comes from temporary storage and
+// the job's counts and version change when the worker finishes.
+fn upload_fingerprint(payload: &Value) -> String {
+    let source = &payload["source"];
+    let mut request = json!([
+        payload["dataset"],
+        payload["connector"],
+        source["sha256"],
+        source["format"],
+        payload["dataset_metadata"]
+    ]);
+    request.sort_all_objects();
+    hash(request.to_string())
+}
+
+async fn save_import_metadata(
+    tx: &crate::db::Transaction<'_>,
+    ds: &str,
+    payload: &Value,
+    pending: Option<i32>,
+) -> Result<()> {
+    let Some(metadata) = payload.get("dataset_metadata") else {
+        return Ok(());
+    };
+    if let Some(version) = pending {
+        tx.execute(
+            "UPDATE grad_dataset_versions SET import_metadata=coalesce(import_metadata,'{}') || $3::jsonb
+             WHERE dataset_id=$1 AND version=$2",
+            &[&ds, &version, metadata],
+        ).await?;
+    } else {
+        crate::datasets::merge_metadata(tx, ds, metadata).await?;
+    }
+    Ok(())
+}
+
 impl Store {
     pub async fn queue_import(
         &self,
@@ -94,27 +132,236 @@ impl Store {
         key: Option<&str>,
     ) -> Result<Value> {
         let artifact = payload.get("artifact").is_some();
-        let fingerprint = hash(payload.to_string());
         let mut client = self.db().await?;
         let tx = client.transaction().await?;
-        let row=tx.query_opt(
-            "INSERT INTO grad_jobs(id,workspace_id,kind,status,max_attempts,payload,idempotency_key,request_hash,created_at,updated_at)
-             VALUES($1,$2,'import','queued',$6,$3,$4,$5,now(),now()) ON CONFLICT DO NOTHING RETURNING id",
-            &[&new_id("imp"),&ws,&payload,&key,&fingerprint,&self.policy.max_attempts]).await?;
-        let id:String=match row{
-            Some(row)=>{
-                self.check_admission(&tx, ws, "import").await?;
-                row.try_get(0)?
-            },
-            None=>tx.query_opt("SELECT id FROM grad_jobs WHERE workspace_id=$1 AND kind='import'
-             AND ((idempotency_key=$2 AND request_hash=$3) OR (payload->>'dataset_id'=$4 AND payload->'source'->>'sha256'=$5 AND status<>'failed'))",
-                &[&ws,&key,&fingerprint,&payload["dataset_id"].as_str(),&payload["source"]["sha256"].as_str()]).await?.ok_or(StoreError::Conflict)?.try_get(0)?,
-        };
+        if let Some(dataset) = payload["dataset_id"].as_str() {
+            crate::datasets::lock_input(&tx, ws, dataset).await?;
+        }
+        let (id, outcome) = self.insert_import(&tx, ws, payload, key).await?;
+        if outcome == WriteOutcome::Created {
+            self.check_admission(&tx, ws, "import").await?;
+        }
         tx.commit().await?;
         drop(client);
         self.import_record(ws, &id, artifact)
             .await?
             .ok_or(StoreError::NotFound)
+    }
+
+    /// Look up the retry before touching staging. Older servers stored only
+    /// the first key on the job, so also check that key for in-flight upgrades.
+    pub async fn replay_dataset_import(
+        &self,
+        ws: &str,
+        key: &str,
+        payload: &Value,
+    ) -> Result<Option<Value>> {
+        let row = self.db().await?.query_opt(
+            "SELECT j.id, coalesce(k.request_hash,j.request_hash), d.id IS NOT NULL,
+                    CASE WHEN k.request_hash IS NULL AND j.payload->'source'->>'kind'='upload' THEN j.payload END,
+                    j.payload->>'dataset_id'
+             FROM (
+                SELECT job_id, request_hash FROM grad_import_keys
+                 WHERE workspace_id=$1 AND idempotency_key=$2
+                UNION ALL
+                SELECT id, NULL FROM grad_jobs WHERE workspace_id=$1 AND idempotency_key=$2 AND kind='import'
+             ) k JOIN grad_jobs j ON j.id=k.job_id AND j.workspace_id=$1
+             LEFT JOIN grad_datasets d ON d.id=j.payload->>'dataset_id' AND d.workspace_id=$1
+             ORDER BY k.request_hash IS NULL LIMIT 1", &[&ws,&key]).await?;
+        let Some(row) = row else { return Ok(None) };
+        let saved = match row.try_get::<_, Option<Value>>(3)? {
+            Some(original) => upload_fingerprint(&original),
+            None => row
+                .try_get::<_, Option<String>>(1)?
+                .ok_or(StoreError::IdempotencyReused)?,
+        };
+        let requested = if payload["source"]["kind"] == "upload" {
+            upload_fingerprint(payload)
+        } else {
+            // Remote job hashes include the original dataset ID, even after deletion.
+            let mut request = payload.clone();
+            request["dataset_id"] = json!(row.try_get::<_, Option<&str>>(4)?);
+            hash(request.to_string())
+        };
+        if saved != requested {
+            return Err(StoreError::IdempotencyReused);
+        }
+        if !row.try_get::<_, bool>(2)? {
+            return Err(StoreError::DatasetDeleted);
+        }
+        self.import_record(ws, row.try_get(0)?, false).await
+    }
+
+    /// The implicit dataset, retry key, and job must commit together.
+    pub async fn import_dataset(
+        &self,
+        ws: &str,
+        mut payload: Value,
+        key: Option<&str>,
+        rows: Option<&[Value]>,
+    ) -> Result<(Value, bool)> {
+        let mut client = self.db().await?;
+        let tx = client.transaction().await?;
+        let name = text(&payload, "dataset")?;
+        let ds: String = match tx
+            .query_opt(
+                "SELECT id FROM grad_datasets WHERE workspace_id=$1 AND (id=$2 OR name=$2)
+             ORDER BY (id=$2) DESC LIMIT 1 FOR UPDATE",
+                &[&ws, &name],
+            )
+            .await?
+        {
+            Some(row) => row.try_get(0)?,
+            None => tx
+                .query_one(
+                    "INSERT INTO grad_datasets(id,workspace_id,name,created_at,updated_at)
+                 VALUES($1,$2,$3,now(),now()) ON CONFLICT(workspace_id,name)
+                 DO UPDATE SET name=EXCLUDED.name RETURNING id",
+                    &[&new_id("ds"), &ws, &name],
+                )
+                .await?
+                .try_get(0)?,
+        };
+        payload["dataset_id"] = json!(ds);
+        let (id, outcome) = self.insert_import(&tx, ws, &payload, key).await?;
+        let finished = if let (WriteOutcome::Created, Some(rows)) = (outcome, rows) {
+            // The import job already owns the retry key.
+            let (dataset, append) = self
+                .append_batch(&tx, ws, &ds, rows, (None, None), false)
+                .await?;
+            // Wait for the matching rows, even if a newer push owns the head.
+            let version = match append {
+                WriteOutcome::Created => Some(integer(&dataset, "version")?),
+                WriteOutcome::PendingDuplicate(version) => Some(version),
+                WriteOutcome::Duplicate | WriteOutcome::Replay => None,
+            };
+            let pending = version.filter(|_| dataset["version"] != dataset["ready_version"]);
+            if let (WriteOutcome::PendingDuplicate(v), Some(fields)) =
+                (append, payload.get("dataset_metadata"))
+            {
+                if v < integer(&dataset, "version")? {
+                    // A queued reset would discard this edit. Leave its replacement intact.
+                    if tx
+                        .query_opt(
+                            "SELECT 1 FROM grad_dataset_parts
+                             WHERE dataset_id=$1 AND version>$2 AND resets LIMIT 1",
+                            &[&ds, &v],
+                        )
+                        .await?
+                        .is_some()
+                    {
+                        return Err(StoreError::DatasetBusy);
+                    }
+                    crate::datasets::supersede_pending_fields(&tx, &ds, v, fields).await?;
+                }
+            }
+            save_import_metadata(&tx, &ds, &payload, pending).await?;
+            let scores: std::collections::BTreeSet<_> = rows
+                .iter()
+                .filter_map(|row| row["scores"].as_object())
+                .flat_map(|s| s.keys())
+                .collect();
+            payload["detected_scores"] = json!(scores);
+            payload["imported_count"] = json!(rows.len());
+            payload["dataset_version"] = json!(version);
+            let saved = tx.query(&format!("UPDATE grad_jobs SET status='completed',attempt=1,payload=$2,finished_at=now() WHERE id=$1{}", outcomes::returning()), &[&id,&payload]).await?;
+            Some(Finished::read(&saved, Failure::JobError)?)
+        } else {
+            if outcome == WriteOutcome::Created {
+                self.check_admission(&tx, ws, "import").await?;
+            } else if outcome == WriteOutcome::Duplicate
+                && payload.get("dataset_metadata").is_some()
+            {
+                // A fresh key can update metadata on an already published upload.
+                // While it is still running, only accept the original metadata.
+                let prior = tx.query_one(
+                    "SELECT j.status='completed' AND v.state IS DISTINCT FROM 'pending',
+                            j.payload->'dataset_metadata' IS NOT DISTINCT FROM $2::jsonb
+                     FROM grad_jobs j LEFT JOIN grad_dataset_versions v
+                       ON v.dataset_id=j.payload->>'dataset_id' AND v.version=(j.payload->>'dataset_version')::int
+                     WHERE j.id=$1", &[&id,&payload["dataset_metadata"]]).await?;
+                if prior.try_get::<_, bool>(0)? {
+                    save_import_metadata(&tx, &ds, &payload, None).await?;
+                } else if !prior.try_get::<_, bool>(1)? {
+                    return Err(StoreError::DatasetBusy);
+                }
+            }
+            None
+        };
+        tx.commit().await?;
+        if let Some(done) = finished {
+            done.record();
+        }
+        drop(client);
+        self.import_record(ws, &id, false)
+            .await?
+            .map(|job| (job, outcome == WriteOutcome::Replay))
+            .ok_or(StoreError::NotFound)
+    }
+
+    pub(crate) async fn insert_import(
+        &self,
+        tx: &crate::db::Transaction<'_>,
+        ws: &str,
+        payload: &Value,
+        key: Option<&str>,
+    ) -> Result<(String, WriteOutcome)> {
+        let fingerprint = hash(payload.to_string());
+        // A second key may resolve to an existing upload. Reserve it before
+        // deduplication so concurrent requests cannot bind it to another job.
+        if let Some(key) = key {
+            let fingerprint = if payload["source"]["kind"] == "upload" {
+                upload_fingerprint(payload)
+            } else {
+                fingerprint.clone()
+            };
+            let reserved = tx
+                .execute(
+                    "INSERT INTO grad_import_keys(workspace_id,idempotency_key,request_hash)
+                 VALUES($1,$2,$3) ON CONFLICT DO NOTHING",
+                    &[&ws, &key, &fingerprint],
+                )
+                .await?;
+            if reserved == 0 {
+                let prior = tx.query_one(
+                    "SELECT job_id,request_hash FROM grad_import_keys WHERE workspace_id=$1 AND idempotency_key=$2",
+                    &[&ws,&key]).await?;
+                if prior.try_get::<_, &str>(1)? != fingerprint {
+                    return Err(StoreError::IdempotencyReused);
+                }
+                return Ok((prior.try_get(0)?, WriteOutcome::Replay));
+            }
+        }
+        let row=tx.query_opt(
+            "INSERT INTO grad_jobs(id,workspace_id,kind,status,max_attempts,payload,idempotency_key,request_hash,created_at,updated_at)
+             VALUES($1,$2,'import','queued',$6,$3,$4,$5,now(),now()) ON CONFLICT DO NOTHING RETURNING id",
+            &[&new_id("imp"),&ws,&payload,&key,&fingerprint,&self.policy.max_attempts]).await?;
+        let mut outcome = WriteOutcome::Created;
+        let id = if let Some(row) = row {
+            row.try_get(0)?
+        } else {
+            // A reused key takes precedence over a matching upload, including when
+            // the new content already belongs to a different import.
+            let previous = tx.query_opt("SELECT id, idempotency_key=$2, request_hash FROM grad_jobs
+                WHERE workspace_id=$1 AND kind='import' AND (idempotency_key=$2 OR (payload->>'dataset_id'=$3
+                AND payload->'source'->>'sha256'=$4 AND status<>'failed'))
+                ORDER BY (idempotency_key=$2) DESC NULLS LAST LIMIT 1",
+                &[&ws,&key,&payload["dataset_id"].as_str(),&payload["source"]["sha256"].as_str()]).await?.ok_or(StoreError::Conflict)?;
+            outcome = if previous.try_get::<_, Option<bool>>(1)? == Some(true) {
+                if previous.try_get::<_, Option<&str>>(2)? != Some(&fingerprint) {
+                    return Err(StoreError::IdempotencyReused);
+                }
+                WriteOutcome::Replay
+            } else {
+                WriteOutcome::Duplicate
+            };
+            previous.try_get(0)?
+        };
+        if let Some(key) = key {
+            tx.execute("UPDATE grad_import_keys SET job_id=$3 WHERE workspace_id=$1 AND idempotency_key=$2",
+                &[&ws,&key,&id]).await?;
+        }
+        Ok((id, outcome))
     }
     pub async fn import_record(&self, ws: &str, id: &str, artifact: bool) -> Result<Option<Value>> {
         let public = if artifact { ARTIFACT_IMPORT } else { IMPORT };
@@ -137,7 +384,7 @@ impl Store {
         dataset: &str,
         key: &str,
         sha: Option<&str>,
-    ) -> Result<(String, i64, i64)> {
+    ) -> Result<(String, Vec<u8>, i64)> {
         use std::io::Read;
         const MAX: u64 = 32 * 1024 * 1024;
         static CONVERSIONS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
@@ -176,7 +423,6 @@ impl Store {
         })
         .await
         .map_err(|_| StoreError::Storage)??;
-        let size = encoded.len() as i64;
         let dest = match self.objects()? {
             crate::Objects::Local(_) => format!("{}/{}.parquet", hash(ws), hash(&encoded)),
             crate::Objects::S3(_) => format!(
@@ -185,8 +431,7 @@ impl Store {
                 hash(&encoded)
             ),
         };
-        self.objects()?.put(&dest, encoded).await?;
-        Ok((dest, size, rows))
+        Ok((dest, encoded, rows))
     }
     pub async fn claim_import(&self, req: &Value) -> Result<Option<Value>> {
         let mut client = self.db().await?;
@@ -230,7 +475,7 @@ impl Store {
                 // Give other workers a turn even during slow storage I/O.
                 tx.execute("UPDATE grad_jobs SET payload=payload||jsonb_build_object('retry_at',now()+interval '30 seconds') WHERE id=$1",&[&id]).await?;
                 // Convert one historical part per poll. Release the queue lock
-                // and connection before doing any storage I/O.
+                // and connection before downloading and encoding the old part.
                 outcomes::commit(tx, done).await?;
                 drop(client);
                 let ws:&str=row.try_get(0)?;
@@ -241,6 +486,14 @@ impl Store {
                 if matches!(converted,Err(StoreError::Unavailable)) {return Ok(None);}
                 let mut client=self.db().await?;
                 let tx=client.transaction().await?;
+                let converted=match converted {
+                    Ok((key,encoded,rows))=>{
+                        let bytes=encoded.len() as i64;
+                        crate::maintenance::protect_blob(&tx, &key).await?;
+                        self.objects()?.put(&key,encoded).await.map(|()| (key,bytes,rows))
+                    }
+                    Err(error)=>Err(error),
+                };
                 if let Ok((key,bytes,rows))=converted {
                     tx.execute("UPDATE grad_dataset_parts SET key=$2,bytes=$3,rows=$4,format='parquet'
                         WHERE id=$1 AND format='jsonl' AND key=$5", &[&part,&key,&bytes,&rows,&old]).await?;
@@ -426,6 +679,8 @@ impl Store {
         let attempt = integer(req, "attempt")?;
         let mut status = text(req, "status")?;
         let mut error = req["error"].as_str();
+        let reclaimed = status == "abandoned" && req["reason"] == "compute_reclaimed";
+        let preempted = reclaimed && req["unstarted"] != true;
         match status {
             "completed" if artifact => {
                 let sha = digest(req, "upload_id")?;
@@ -453,6 +708,22 @@ impl Store {
                     bytes,
                 )
                 .await?;
+                // This field is set only by the authenticated device result
+                // or private completion handler. Never take lineage from uploaded manifest contents.
+                if let Some(run) = payload["device_run"].as_str() {
+                    if tx
+                        .execute(
+                            "UPDATE grad_runs r SET artifact_id=$1 FROM grad_jobs j WHERE r.id=$2
+                        AND j.id=r.id AND j.workspace_id=$3 AND j.payload->>'executor' IN ('device','registered')
+                        AND j.status='completed' AND r.artifact_id IS NULL",
+                            &[&release, &run, &ws],
+                        )
+                        .await?
+                        != 1
+                    {
+                        return Err(StoreError::Conflict);
+                    }
+                }
                 payload["artifact"]["artifact_id"] = json!(release);
             }
             "completed" => 'dataset: {
@@ -543,12 +814,15 @@ impl Store {
                 {
                     // A later fold of this head must not overwrite this no-op import.
                     payload["benchmark_override_version"] = json!(version);
+                    crate::datasets::pending_benchmark_rubric(&tx, &ds, 0, None).await?;
                     tx.execute(
-                        "UPDATE grad_datasets SET metadata=metadata||$2::jsonb WHERE id=$1",
+                        "UPDATE grad_datasets SET metadata=metadata||$2::jsonb,updated_at=now() WHERE id=$1",
                         &[&ds, &metadata],
                     )
                     .await?;
                 }
+                save_import_metadata(&tx, &ds, &payload, (!parts.is_empty()).then_some(version))
+                    .await?;
                 payload["imported_count"] = json!(count);
                 payload["dataset_version"] = json!((!parts.is_empty()).then_some(version));
                 payload["detected_scores"] = json!(scores);
@@ -556,6 +830,16 @@ impl Store {
                     if let Some(v) = req["import_summary"].get(field) {
                         payload[field] = v.clone();
                     }
+                }
+            }
+            "abandoned" if reclaimed => {
+                if preempted
+                    && job.try_get::<_, i32>("preemptions")? + 1 >= self.policy.max_preemptions
+                {
+                    status = "failed";
+                    error = Some("Import stopped after repeated compute interruptions.");
+                } else {
+                    status = "queued";
                 }
             }
             "abandoned" => {
@@ -572,10 +856,15 @@ impl Store {
             }
             _ => return Err(StoreError::InvalidRecord),
         }
+        // Attempt numbers fence stale workers and their staged uploads.
+        // Extend the retry ceiling instead of reusing a reclaimed attempt.
         let finished = tx.query(&format!("UPDATE grad_jobs SET status=$2,payload=$3,last_error=$4,worker_id=NULL,worker_key=NULL,lease_expires_at=NULL,
+             preemptions=preemptions+$5::bool::int,max_attempts=max_attempts+($6::bool AND $2='queued')::int,
              updated_at=now(),finished_at=CASE WHEN $2='queued' THEN NULL ELSE now() END WHERE id=$1{}", outcomes::returning()),
-             &[&id,&status,&payload,&error]).await?;
-        let cause = if req["status"] == "abandoned" {
+             &[&id,&status,&payload,&error,&preempted,&reclaimed]).await?;
+        let cause = if reclaimed {
+            Failure::PreemptionsExhausted
+        } else if req["status"] == "abandoned" {
             Failure::AttemptsExhausted
         } else {
             Failure::JobError
@@ -619,7 +908,7 @@ async fn lock(
     id: &str,
     req: &Value,
 ) -> Result<deadpool_postgres::tokio_postgres::Row> {
-    tx.query_opt("SELECT workspace_id,payload,max_attempts FROM grad_jobs WHERE id=$1 AND kind='import' AND status='running'
+    tx.query_opt("SELECT workspace_id,payload,max_attempts,preemptions FROM grad_jobs WHERE id=$1 AND kind='import' AND status='running'
           AND attempt=$2 AND worker_id=$3 AND worker_key=$4 AND lease_expires_at>now() FOR UPDATE",
           &[&id,&integer(req,"attempt")?,&text(req,"worker_id")?,&text(req,"worker_key")?]).await?.ok_or(StoreError::Conflict)
 }

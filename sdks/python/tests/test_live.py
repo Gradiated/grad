@@ -239,10 +239,17 @@ class SelfHostedLiveTests(_LiveCase):
         client = Grad()
         path = self.tmp / "support_traces.jsonl"
         path.write_text("".join(json.dumps(r) + "\n" for r in SQL_RECORDS * 3))
-        dataset = client.datasets.create("support-prod")
-        job = dataset.import_file(path).wait(timeout=120)
+        dataset = client.datasets.create("support-prod", metadata={"keep": True})
+        metadata = {"source_name": "demo"}
+        job = dataset.import_file(path, metadata=metadata, idempotency_key="retry-file").wait(timeout=120)
         self.assertEqual(job.status, "completed")
-        dataset = client.datasets.get("support-prod")
+        dataset = client.datasets.push(dataset.name, path, metadata=metadata, idempotency_key="second-key", timeout=120)
+        self.assertEqual(dataset.metadata, {"keep": True, **metadata})
+        with path.open("a") as out:
+            out.write(json.dumps(SQL_RECORDS[0]) + "\n")
+        with self.assertRaises(grad.ValidationError) as error:
+            dataset.push(path, metadata=metadata, idempotency_key="second-key", timeout=120)
+        self.assertEqual(error.exception.code, "idempotency_key_reused")
         self.assertEqual(dataset.count(), 6)
         self.assertEqual(len(list(client.datasets.records("support-prod", page_size=2))), 6, "records walk every page")
         self.assertEqual(len(list(client.datasets.records("support-prod", limit=2))), 2, "limit caps yielded records")

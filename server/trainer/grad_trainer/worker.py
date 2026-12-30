@@ -18,6 +18,7 @@ import fcntl
 import hashlib
 import http.client
 import importlib.util
+import ipaddress
 import json
 import math
 import os
@@ -34,12 +35,13 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from concurrent.futures import Future, ThreadPoolExecutor
-from concurrent.futures import TimeoutError as FutureTimeout
+from collections import deque
+from concurrent.futures import Future, wait
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, BinaryIO, Callable, Mapping, Sequence, TypeVar
+from queue import SimpleQueue
+from typing import Any, BinaryIO, Callable, Iterator, Mapping, Sequence, TypeVar
 
 import duckdb
 import pyarrow as pa
@@ -49,7 +51,7 @@ from . import bulk_import
 from . import dataset_jobs
 from . import limits, logs, prewarm
 from . import import_runner as connector_import_runner
-from .bundles import MAX_UPLOAD_BYTES, bundle_directory, extract_bundle
+from .bundles import MAX_UPLOAD_BYTES, BundleInfo, bundle_directory, extract_bundle
 from .errors import GPUOutOfMemoryError, InvalidManifestError, SourceUnavailableError
 from .gpu import ALLOC_CONF, release_gpu_memory
 from .loggers import Loggers
@@ -162,6 +164,70 @@ class ServerUnreachable(Exception):
     transient = True
 
 
+class _WorkerProxyHandler(urllib.request.ProxyHandler):
+    def proxy_open(self, req, proxy, type):
+        # urllib does not understand CIDRs in NO_PROXY. Check each destination,
+        # including local storage rewrites, before attaching proxy credentials.
+        host = (urllib.parse.urlsplit(req.full_url).hostname or "").rstrip(".")
+        if host == "localhost" or host.endswith(".localhost"):
+            return None
+        try:
+            # Direct Python callers may supply IPv4 shorthand such as 127.1.
+            address = ipaddress.ip_address(host if ":" in host else socket.inet_aton(host))
+        except (ValueError, OSError):
+            pass
+        else:
+            if address.is_loopback:
+                return None
+            # Use urllib's proxy snapshot (lowercase no_proxy takes precedence).
+            # Only compare literals, so hostnames still use urllib's matching
+            # without a DNS lookup on a network that may require the proxy.
+            for entry in self.proxies.get("no", "").split(","):
+                if "/" not in entry:
+                    continue
+                try:
+                    network = ipaddress.ip_network(entry.strip(), strict=False)
+                except ValueError:
+                    continue
+                if address in network:
+                    return None
+        return super().proxy_open(req, proxy, type)
+
+
+class _UploadHandler(urllib.request.HTTPHandler, urllib.request.HTTPSHandler):
+    """Keep urllib's proxy and TLS handling, but charge the PUT body against the header wait."""
+
+    def do_open(self, http_class, req, **kwargs):
+        deadline = getattr(req, "upload_deadline", None)
+        if deadline is None:
+            return super().do_open(http_class, req, **kwargs)
+
+        class UploadConnection(http_class):
+            def _update_timeout(self):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("PUT deadline elapsed")
+                self.timeout = min(self.timeout, remaining)
+                if self.sock is not None:
+                    self.sock.settimeout(self.timeout)
+
+            def connect(self):
+                self._update_timeout()
+                super().connect()
+
+            def send(self, data):
+                if self.sock is None and self.auto_open:
+                    self.connect()
+                self._update_timeout()
+                return super().send(data)
+
+            def getresponse(self):
+                self._update_timeout()
+                return super().getresponse()
+
+        return super().do_open(UploadConnection, req, **kwargs)
+
+
 class _RefuseRedirects(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[no-untyped-def]
         return None
@@ -231,6 +297,30 @@ def worker_token_from_env(env: Mapping[str, str]) -> str | TokenSource | None:
     return env.get("TRAINER_API_KEY") or env.get("GRAD_API_KEY") or env.get("GRADIATED_API_KEY")
 
 
+def _read_reply(response: Any, deadline: float | None) -> bytes:
+    if deadline is None or not isinstance(response, http.client.HTTPResponse):
+        return response.read()
+
+    # urllib's timeout is per socket operation. Recalculate it after the
+    # headers and before each body read, including for a trickling response.
+    # CPython exposes the connection through the buffered SocketIO reader.
+    sock = getattr(getattr(response.fp, "raw", None), "_sock", None)
+    body = bytearray()
+    while not response.isclosed():
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("POST deadline elapsed")
+        if sock is not None:
+            sock.settimeout(min(sock.gettimeout() or remaining, remaining))
+        chunk = response.read1(65536)
+        if not chunk:
+            if response.length:
+                raise http.client.IncompleteRead(bytes(body), response.length)
+            break
+        body.extend(chunk)
+    return bytes(body)
+
+
 class ProtocolClient:
     """Stdlib HTTP client that never follows redirects and only sends the worker
     token to the grad-server origin."""
@@ -260,7 +350,7 @@ class ProtocolClient:
         self.sleep = sleep
         # The current job's W3C traceparent: its requests join the trace that created it.
         self.traceparent: str | None = None
-        self._opener = urllib.request.build_opener(_RefuseRedirects)
+        self._opener = urllib.request.build_opener(_WorkerProxyHandler(), _UploadHandler, _RefuseRedirects)
 
     def resolve(self, url: str) -> str:
         """Absolute URLs pass through; server paths are joined to the base URL."""
@@ -282,14 +372,14 @@ class ProtocolClient:
         method: str,
         url: str,
         *,
-        data: bytes | BinaryIO | None = None,
+        data: bytes | BinaryIO | Iterator[bytes] | None = None,
         headers: dict[str, str] | None = None,
         timeout_s: float | None = None,
+        deadline: float | None = None,
+        require_code_for: tuple[int, ...] = (),
     ) -> Any:
         full = self.resolve(url)
         same_origin = self._same_origin(full)
-        # Never quote a storage response body either.
-        shown = self.shown(full)
         token = self._token() if same_origin else None
         for retry_401 in (True, False):
             hdrs = dict(headers or {})
@@ -298,7 +388,12 @@ class ProtocolClient:
                     hdrs["Authorization"] = f"Bearer {token}"
                 if self.traceparent:
                     hdrs["traceparent"] = self.traceparent
+            # Route only relative job requests, using the same token as the
+            # Authorization header even when a file rotates on a 401 retry.
             destination = full
+            if token and token.startswith("gradwr_") and url.startswith("/v1/trainer-jobs/"):
+                destination = self.resolve("/v1/workers" + url.removeprefix("/v1"))
+            shown = self.shown(destination)
             port = os.environ.get("GRAD_LOCAL_STORAGE_PORT")
             if port and not same_origin and full.startswith("http://seaweedfs:8333/"):
                 # The signed Host must survive the native worker's loopback connection.
@@ -306,12 +401,26 @@ class ProtocolClient:
                 destination = full.replace("http://seaweedfs:8333/", f"http://127.0.0.1:{int(port)}/", 1)
             req = urllib.request.Request(destination, data=data, headers=hdrs, method=method)
             try:
-                return self._opener.open(req, timeout=timeout_s or self.timeout_s)
+                timeout = timeout_s or self.timeout_s
+                if deadline is not None:
+                    timeout = min(timeout, deadline - time.monotonic())
+                    if timeout <= 0:
+                        raise ServerUnreachable(f"{method} deadline elapsed")
+                    if method == "PUT":
+                        req.upload_deadline = deadline
+                return self._opener.open(req, timeout=timeout)
             except urllib.error.HTTPError as exc:
-                body = exc.read() if same_origin else b""
+                try:
+                    with exc:
+                        body = _read_reply(exc.fp, deadline) if same_origin else b""
+                except (OSError, http.client.HTTPException) as error:
+                    if exc.code in require_code_for:
+                        raise ServerUnreachable(f"{shown}: incomplete HTTP {exc.code} problem") from error
+                    # Other statuses are definitive even without their detail.
+                    body = b""
                 # A token file rotated between the read and the request: one retry
                 # with the new token (a body stream cannot be re-sent).
-                if exc.code == 401 and retry_401 and self._rotating and not hasattr(data, "read"):
+                if exc.code == 401 and retry_401 and self._rotating and (data is None or isinstance(data, bytes)):
                     fresh = self._token()
                     if fresh and fresh != token:
                         token = fresh
@@ -322,10 +431,13 @@ class ProtocolClient:
         raise AssertionError("unreachable")  # pragma: no cover
 
     def post_json(
-        self, path: str, payload: dict[str, Any], *, attempts: int = 1, timeout_s: float | None = None
+        self, path: str, payload: dict[str, Any], *, attempts: int = 1,
+        timeout_s: float | None = None, deadline: float | None = None,
+        require_code_for: tuple[int, ...] = (),
     ) -> dict[str, Any]:
         """POST JSON; retries connection errors (also a response cut off after the
-        server committed), 429 and 5xx up to ``attempts`` times."""
+        server committed), 429 and 5xx. A monotonic deadline limits the socket
+        timeout on each attempt to the time left after earlier attempts and backoff."""
         body = json.dumps(payload).encode("utf-8")
         delays = backoff_delays(self.retry_base_s, self.retry_cap_s)
         for attempt in range(1, attempts + 1):
@@ -335,10 +447,12 @@ class ProtocolClient:
                     path,
                     data=body,
                     timeout_s=timeout_s,
+                    deadline=deadline,
+                    require_code_for=require_code_for,
                     headers={"Content-Type": "application/json"},
                 ) as resp:
                     try:
-                        raw = resp.read()
+                        raw = _read_reply(resp, deadline)
                     except (http.client.HTTPException, OSError) as exc:
                         raise ServerUnreachable(f"{path}: response lost ({exc!r})") from exc
                 return json.loads(raw) if raw else {}
@@ -346,7 +460,10 @@ class ProtocolClient:
                 retryable = isinstance(exc, ServerUnreachable) or exc.transient
                 if not retryable or attempt == attempts:
                     raise
-                self.sleep(next(delays))
+                delay = next(delays)
+                if deadline is not None and time.monotonic() + delay >= deadline:
+                    raise
+                self.sleep(delay)
         raise AssertionError("unreachable")  # pragma: no cover
 
     def get_json(self, path: str) -> dict[str, Any]:
@@ -393,22 +510,31 @@ class ProtocolClient:
                 self.sleep(next(delays))
 
     def put_file(
-        self, url: str, path: Path, headers: dict[str, str], *, attempts: int = 6
+        self, url: str, path: Path, headers: dict[str, str], *, attempts: int = 6, deadline: float | None = None
     ) -> None:
         """PUT a bundle; storage throttling (S3 503 SlowDown) and resets back off about 15 s
         in all before this gives up (a checkpoint is then skipped; a final bundle gets a new
         ticket and tries again, see ``TrainerWorker._until_answered``)."""
         delays = backoff_delays(self.retry_base_s, self.retry_cap_s)
         size = path.stat().st_size
+
+        def chunks(fh: BinaryIO) -> Iterator[bytes]:
+            while chunk := fh.read(256 * 1024):
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise TimeoutError("PUT deadline elapsed")
+                yield chunk
+
         for attempt in range(1, attempts + 1):
             hdrs = {"Content-Type": "application/octet-stream", **headers}
             hdrs["Content-Length"] = str(size)
             try:
                 with (
                     path.open("rb") as fh,
-                    self._open("PUT", url, data=fh, headers=hdrs) as resp,
+                    self._open(
+                        "PUT", url, data=fh if deadline is None else chunks(fh), headers=hdrs, deadline=deadline
+                    ) as resp,
                 ):
-                    resp.read()
+                    _read_reply(resp, deadline)
                 return
             except (ServerError, ServerUnreachable) as exc:
                 retryable = isinstance(exc, ServerUnreachable) or exc.transient
@@ -441,6 +567,15 @@ class BundleTooLarge(ValueError):
 
 
 @dataclass
+class _PendingCheckpoint:
+    step: int
+    score: float | None
+    info: BundleInfo
+    metadata: dict[str, Any]
+    reason: str
+
+
+@dataclass
 class _JobState:
     job_id: str
     attempt: int
@@ -460,7 +595,8 @@ class _JobState:
     step_seconds: float | None = None
     checkpoint_started: float | None = None
     checkpoint_seconds: float | None = None
-    checkpoint_failures: int = 0  # in a row
+    checkpoint_warning_sent: bool = False
+    pending_checkpoint: _PendingCheckpoint | None = None
     # Setup up to the first training step (telemetry.setup_step seconds), reported once.
     setup: dict[str, float] | None = None
     setup_started: float | None = None
@@ -474,15 +610,41 @@ class _JobState:
     setup_progress: "_SetupProgress | None" = None
     # The step report in flight (sent while the next step trains).
     progress: Future[dict[str, Any]] | None = None
-    # Compute reclaimed: save by this monotonic deadline, then hand the job back.
+    tracker_logged: threading.Event = field(default_factory=threading.Event)
+    reports: SimpleQueue[tuple[dict[str, Any], Future[dict[str, Any]]] | None] = field(default_factory=SimpleQueue)
+    # Per attempt, owned by the single reporting thread until completion.
+    pending_metrics: deque[dict[str, Any]] = field(default_factory=lambda: deque(maxlen=64))
+    # Monotonic deadline shared by checkpointing and shutdown cleanup.
     reclaim_deadline: float | None = None
     emergency: bool = False
     handed_back: bool = False
+    hand_back_done: threading.Event = field(default_factory=threading.Event)
     # A /complete is being sent: the reclaim deadline no longer hands it back.
     completing: bool = False
 
+    # Single-use latch. A Python signal handler can reenter the worker's
+    # RLock, so setup and hand-back must compete in one nonblocking operation.
+    _setup_gate: threading.Lock = field(default_factory=threading.Lock, init=False)
+    returned_before_setup: bool = field(default=False, init=False)
+
+    def begin_setup(self) -> None:
+        started = time.monotonic()
+        if self.lease_lost or not self._setup_gate.acquire(blocking=False):
+            raise LeaseLost()
+        self.setup_started = started
+
+    def mark_handed_back(self) -> None:
+        self.returned_before_setup = self._setup_gate.acquire(blocking=False)
+        # The runner can unwind before the background /complete even starts.
+        self.final_status = "abandoned"
+        self.handed_back = True
+
     def request_stop(self, reason: str) -> None:
-        if self.stop_reason is None:
+        # A budget stop still allows publishing the adapter. A later
+        # cancellation withdraws that permission, including during replay.
+        if self.stop_reason is None or (
+            reason == "cancelled" and self.stop_reason in ("budget", "insufficient_balance")
+        ):
             self.stop_reason = reason
         self.stop.set()
 
@@ -674,14 +836,13 @@ class TrainerWorker:
         self._current: _JobState | None = None
         # Reentrant: the SIGTERM handler takes it on the training thread, which may hold it.
         self._lock = threading.RLock()
-        # Step reports (trackers, then /progress) run here, one at a time and in order.
-        self._reports = ThreadPoolExecutor(max_workers=1, thread_name_prefix="grad-progress")
         # Steps shorter than this report in the background (see _report_step).
         self.background_report_max_step_s = 10.0
         self.give_up_s = UNANSWERED_GIVE_UP_S
         # Compile GPU kernels in the background while idle (see prewarm.py).
         self.prewarm_kernels = prewarm_kernels
         self.prewarm_device: str | None = None  # the CUDA target configure_device selected
+        self._compute_fd: int | None = None
         self._prewarm: prewarm.Prewarm | None = None
         self._prewarm_lock = threading.Lock()
         self._prewarm_resume = False  # a job stopped it part way: start it again once idle
@@ -694,42 +855,37 @@ class TrainerWorker:
         claiming and save the running job if a checkpoint fits ``grace_s`` (default
         GRAD_RECLAIM_GRACE_SECONDS); otherwise hand it back at once. Either way the
         job is reported ``abandoned`` (``compute_reclaimed``) and requeues immediately."""
-        self._shutdown.set()
-        state = self._current
-        if state is None:
-            return
+        # Also runs in the main thread's signal handler. A signal can
+        # interrupt the logger while its lock is held, so log in the job instead.
         with self._lock:
-            if state.reclaim_deadline is not None or state.handed_back:
+            self._shutdown.set()
+            state = self._current
+            if state is None or state.reclaim_deadline is not None or state.handed_back:
                 return
-            grace = self.reclaim_grace_s if grace_s is None else grace_s
             now = time.monotonic()
+            grace = self.reclaim_grace_s if grace_s is None else grace_s
+            state.reclaim_deadline = now + grace
             if state.kind == "trainer":
                 # The session stops its op between micro-batches (it changes nothing and runs
                 # again later), saves the state and parks; past the grace, a hand-back.
-                _log(f"trainer {state.job_id}: compute reclaimed; parking (grace {grace:.0f}s)", "warn", grace_s=round(grace))
-                state.reclaim_deadline = now + grace
                 state.request_stop("reclaimed")
                 self._arm_deadline(state, grace)
                 return
             if state.phase in ("uploading", "completing"):
                 # The result is nearly in: let it finish.
-                state.reclaim_deadline = now + grace
                 return
             fits = state.phase in ("training", "evaluating", "checkpointing") and (
                 self._remaining_step(state, now) + (state.checkpoint_seconds or 0.0)
                 <= grace
             )
             if fits:
-                _log(f"job {state.job_id}: compute reclaimed; checkpointing after the current step (grace {grace:.0f}s)", "warn", phase=state.phase, grace_s=round(grace))
-                state.reclaim_deadline = now + grace
                 state.request_stop("reclaimed")
                 self._arm_deadline(state, grace)
                 return
-            _log(f"job {state.job_id}: compute reclaimed; no time to checkpoint in phase {state.phase}; handing it back now", "warn", phase=state.phase, grace_s=round(grace))
-            state.handed_back = True
+            state.mark_handed_back()
             state.request_stop("reclaimed")
         # Too little time to save: hand the attempt back now (off the signal handler).
-        threading.Thread(target=self._hand_back, args=(state,), daemon=True).start()
+        threading.Thread(target=self._send_hand_back, args=(state,), daemon=True).start()
 
     def _arm_deadline(self, state: _JobState, grace: float) -> None:
         """The grace is a promise to the platform: if the emergency save is still
@@ -742,9 +898,9 @@ class TrainerWorker:
                 if self._current is not state or state.handed_back or state.completing:
                     return
                 _log(f"job {state.job_id}: the {grace:.0f}s grace ran out mid-{state.phase}; handing it back")
-                state.handed_back = True
+                state.mark_handed_back()
                 state.request_stop("reclaimed")
-            self._hand_back(state)
+            self._send_hand_back(state)
 
         timer = threading.Timer(grace, expire)
         timer.daemon = True
@@ -762,20 +918,37 @@ class TrainerWorker:
         """Ends the attempt as ``abandoned`` so the job requeues now: one round of retries
         (``complete_attempts``) and a bounded wait for the step report in flight, so it never
         holds up a worker whose compute is going away or that must exit."""
-        state.handed_back = True
-        state.final_status = "abandoned"
+        with self._lock:
+            if state.handed_back:
+                return {"job_id": state.job_id, "status": "handed_back"}
+            state.mark_handed_back()
+        return self._send_hand_back(state, reason, error)
+
+    def _send_hand_back(
+        self, state: _JobState, reason: str = "compute_reclaimed", error: str | None = None
+    ) -> dict[str, Any]:
+        """Only the caller that marked the attempt under the lock sends its completion."""
         payload: dict[str, Any] = {"status": "abandoned", "reason": reason, "tokens_processed": state.max_tokens}
+        if reason == "compute_reclaimed":
+            _log(f"job {state.job_id}: handing back reclaimed compute during {state.phase or 'setup'}")
+            if state.kind in ("train", "import", "dataset") and state.returned_before_setup:
+                payload["unstarted"] = True
         if error:
             payload["error"] = logs.redact_secrets(error)[:4000]
         self.telemetry.set_phase("completing")
         try:
-            self._settle_progress(state, quiet=True, timeout=_HAND_BACK_SETTLE_S)
+            # During shutdown prioritize requeueing over the last metric. The
+            # watchdog and immediate hand-back may have no grace left at all.
+            if not self._shutdown.is_set():
+                self._settle_progress(state, quiet=True, timeout=_HAND_BACK_SETTLE_S)
             return self._post(state, "complete", payload, attempts=self.complete_attempts, force=True)
         except LeaseLost:
             return {"job_id": state.job_id, "status": "lease_lost"}
         except Exception:  # the lease expiry requeues it anyway
             _log_traceback(f"hand-back of job {state.job_id} failed; its lease expiry requeues it", "warn")
             return {"job_id": state.job_id, "status": "handed_back"}
+        finally:
+            state.hand_back_done.set()
 
     def _stalled(self, state: _JobState) -> float | None:
         """Seconds since training last moved, when that is far past its pace (a hung step: a
@@ -982,7 +1155,7 @@ class TrainerWorker:
         _log(summary, **{f"{k}_s": round(v, 2) for k, v in setup.items()}, total_s=round(total, 2))
         self._note(state, "log", summary)
 
-    def _report_step(self, state: _JobState, trackers: Loggers, metric: dict[str, Any]) -> bool:
+    def _report_step(self, state: _JobState, metric: dict[str, Any]) -> bool:
         """Reports a step: the trackers, then the /progress POST (a round trip to grad-server,
         100-250 ms from a GPU host on another continent). Short steps (under
         ``background_report_max_step_s``) don't wait for it: it runs while the next step
@@ -990,32 +1163,111 @@ class TrainerWorker:
         seconds of extra compute. Longer steps wait, where the round trip costs under 2%."""
         point = {**metric}
         point.setdefault("timestamp", _now_iso())
-        tokens = point.get("tokens")
-        if isinstance(tokens, (int, float)):
-            state.max_tokens = max(state.max_tokens, int(tokens))
-        self.telemetry.observe_step(tokens if isinstance(tokens, (int, float)) else None)
         self._settle_progress(state)
+        if state.progress is not None:
+            # Reclaim or lease loss interrupted the previous report. A saved
+            # step can lack metrics, but hand-back includes its token count.
+            return True
 
-        def send() -> dict[str, Any]:
-            trackers.log(point)
-            return self._post(state, "progress", {"metric": point}, attempts=2)
-
-        state.progress = self._reports.submit(send)
+        state.tracker_logged.clear()
+        state.progress = Future()
+        state.reports.put((point, state.progress))
         if state.step_seconds is None or state.step_seconds >= self.background_report_max_step_s:
             self._settle_progress(state)
         return state.stop.is_set()
 
+    def _report_loop(self, state: _JobState, trackers: Loggers) -> None:
+        pending = state.pending_metrics
+        while (report := state.reports.get()) is not None:
+            point, result = report
+            try:
+                try:
+                    trackers.log(point)
+                finally:
+                    state.tracker_logged.set()
+                if len(pending) == pending.maxlen:
+                    # The connection may have recovered just as the buffer filled.
+                    reply = self._flush_progress(state)
+                    if len(pending) == pending.maxlen:
+                        _log(f"progress buffer full; dropping step {pending[0].get('step')}", "warn")
+                    pending.append(point)
+                else:
+                    pending.append(point)
+                    reply = self._flush_progress(state)
+            except BaseException as exc:
+                result.set_exception(exc)
+            else:
+                result.set_result(reply)
+
+    def _flush_progress(self, state: _JobState, *, finishing: bool = False) -> dict[str, Any]:
+        # The server deduplicates by attempt and step, including lost responses.
+        # Catch up one extra point per step in order. After the upload, give
+        # the remaining tail ten seconds so metrics cannot strand a model.
+        pending = state.pending_metrics
+        # Live replies carry cancellation. Allow a slow response, but share
+        # the step's socket timeout budget across retries and catch-up.
+        deadline = time.monotonic() + (10 if finishing else 20)
+        for index in range(len(pending) if finishing else min(2, len(pending))):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or (finishing and self._shutdown.is_set()):
+                break
+            # A failed catch-up point stays first in line for the next step.
+            attempts = 1 if finishing or index else 2
+            # Replaying an older step must not delay the balance check.
+            # Keep the original metric intact for history and deduplication.
+            payload: dict[str, Any] = {"metric": pending[0]}
+            if state.max_tokens != pending[0].get("tokens"):
+                payload["tokens_processed"] = state.max_tokens
+            try:
+                reply = self._post(
+                    state, "progress", payload, attempts=attempts,
+                    timeout_s=min(self.client.timeout_s, 5.0) if finishing else None,
+                    deadline=deadline,
+                )
+            except WorkerAuthError:
+                if finishing:
+                    break  # /complete reads the current token independently.
+                raise
+            except LeaseLost:
+                raise
+            except Exception as exc:
+                if finishing and isinstance(exc, ServerError) and exc.status == 409:
+                    break  # /complete will settle the cancellation or reject a stale attempt
+                if _transient(exc):
+                    _log(f"progress delayed; {len(pending)} steps buffered: {exc}", "warn")
+                    break
+                # A malformed point must not poison later steps or completion.
+                _log(f"progress rejected for step {pending[0].get('step')}: {exc}", "warn")
+                pending.popleft()
+                continue
+            pending.popleft()
+            if isinstance(reply, dict) and reply.get("should_stop"):
+                if not finishing:
+                    return reply
+                # Training has ended. A budget stop applies to new work, not
+                # the remaining history within the same finishing deadline.
+                state.request_stop(str(reply.get("stop_reason") or "cancelled"))
+                if state.stop_reason not in ("budget", "insufficient_balance"):
+                    break
+        return {}
+
     def _settle_progress(self, state: _JobState, *, quiet: bool = False, timeout: float | None = None) -> None:
         """Waits for the step report in flight (at most ``timeout`` seconds) and applies its
         answer. ``quiet``: only wait (the job is ending; its /complete gets the final word)."""
-        pending, state.progress = state.progress, None
+        pending = state.progress
         if pending is None:
             return
-        try:
-            resp = pending.result(timeout=timeout)
-        except FutureTimeout:
+        # A stalled POST must not delay checkpointing or releasing a lost lease.
+        if timeout is None:
+            while not pending.done() and not wait([pending], timeout=0.1).done:
+                if state.lease_lost or state.reclaim_deadline is not None or state.handed_back:
+                    return
+        elif not wait([pending], timeout=timeout).done:
             _log(f"progress report still in flight after {timeout:.0f}s; not waiting for it", "warn")
             return
+        state.progress = None
+        try:
+            resp = pending.result()
         except (LeaseLost, WorkerAuthError):
             if quiet:
                 return
@@ -1112,6 +1364,7 @@ class TrainerWorker:
                 f"{kind} job {state.job_id} attempt {state.attempt} finished: {outcome or state.final_status}",
                 "info" if clean else "warn",
                 status=state.final_status,
+                stop_reason=state.stop_reason,
                 outcome=outcome,
                 tokens=state.max_tokens or None,
                 duration_s=round(time.monotonic() - started, 1),
@@ -1122,8 +1375,6 @@ class TrainerWorker:
         self.telemetry.set_phase("importing" if kind == "import" else "starting")
         traceparent = job.get("traceparent")
         self.client.traceparent = traceparent if isinstance(traceparent, str) else None
-        if self._shutdown.is_set():
-            state.request_stop("shutdown")
         self._current = state
         self.workdir.mkdir(parents=True, exist_ok=True)
         job_dir = Path(tempfile.mkdtemp(prefix=f"{state.job_id}-", dir=self.workdir))
@@ -1136,6 +1387,8 @@ class TrainerWorker:
             state.setup_progress = setup_progress
             setup_progress.start()
         try:
+            if self._shutdown.is_set() or state.handed_back:
+                return self._hand_back(state)
             if job.get("artifact_import"):
                 return self._run_artifact_import(job, state, job_dir)
             if job.get("kind") == "import":
@@ -1168,6 +1421,10 @@ class TrainerWorker:
                 setup_progress.join(timeout=2)
             heartbeat.done.set()
             heartbeat.join(timeout=5)
+            # A reclaim timer or signal handler can own the only /complete.
+            # Give its daemon thread a short exit window even after grace expires.
+            if state.handed_back:
+                state.hand_back_done.wait(timeout=2)
             self.telemetry.observe_job(kind, state.final_status)
             self.telemetry.set_phase("idle")
             self.client.traceparent = None
@@ -1182,31 +1439,75 @@ class TrainerWorker:
     def serve_forever(self) -> int:
         """Run until a shutdown signal; returns a process exit code."""
 
+        shutdown_signal = None
+
         def _handle(signum: int, _frame: Any) -> None:
+            nonlocal shutdown_signal
+            shutdown_signal = signum
             if self._shutdown.is_set():
-                _log("second signal received; exiting immediately", "warn", signal=signum)
+                # A terminal hangup and a supervisor shutdown can both deliver
+                # TERM. Only an explicit interrupt should cut short a save.
+                if signum == signal.SIGTERM:
+                    return
                 raise SystemExit(128 + signum)
-            _log("shutdown requested; checkpointing the current job if there is time", "warn", signal=signum)
             self.request_shutdown()
 
         signal.signal(signal.SIGTERM, _handle)
         signal.signal(signal.SIGINT, _handle)
         sweep_stale_job_dirs(self.workdir)
-        self._start_prewarm()
+        if not os.environ.get("GRAD_COMPUTE_LOCK"):
+            self._start_prewarm()
         try:
             return self._serve()
         finally:
             self._stop_prewarm()
+            if shutdown_signal is not None:
+                _log(f"Worker exiting after {signal.Signals(shutdown_signal).name}", signal=shutdown_signal)
+
+    def _poll(self) -> dict[str, Any] | None:
+        # A registered worker shares the local runtime's admission lock.
+        # Reserve before claiming so a busy device leaves the job queued.
+        reservation = os.environ.get("GRAD_COMPUTE_LOCK")
+        if not reservation:
+            return self.run_once()
+        with open(reservation, "ab") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return None
+            self._compute_fd = lock.fileno()
+            try:
+                return self.run_once()
+            finally:
+                self._compute_fd = None
+                self._stop_prewarm()
+                self._prewarm_resume = False  # never warm a shared GPU while idle
 
     def _serve(self) -> int:
         if self.termination_notice == "aws":
             threading.Thread(target=self._watch_aws_notice, name="termination-notice", daemon=True).start()
         delays = backoff_delays(max(self.poll_interval_s, 0.5), 30.0)
         jobs_run = 0
+        drain = os.environ.get("GRAD_DRAIN_PATH")
+        generation = os.environ.pop("GRAD_WORKER_START_ID", None)
         while not self._shutdown.is_set():
+            if drain and Path(drain).exists():
+                _log("Drained private machine.")
+                return 0
             try:
-                result = self.run_once()
+                if drain and generation:
+                    # Authenticate even when inference owns the device. An
+                    # empty poll cannot lease work or advertise capacity.
+                    self.client.post_json(
+                        "/v1/trainer-jobs/claim", {"worker_id": self.worker_id, "kinds": []}, attempts=1
+                    )
+                    Path(drain).with_name("ready").write_text(generation)
+                    generation = None
+                result = self._poll()
             except WorkerAuthError as exc:
+                if drain:
+                    _log("Private worker registration rejected or revoked. Check grad worker list and restart with grad worker start --name NAME.", "error")
+                    return 2
                 _log(
                     f"the server rejected the worker token (HTTP {exc.status}: {exc.detail}). "
                     "Set GRAD_WORKER_TOKEN or GRAD_WORKER_TOKEN_FILE (a lease or service-account token), "
@@ -1259,7 +1560,9 @@ class TrainerWorker:
                 return
             self._prewarm_stuck = None
         try:
-            started = prewarm.Prewarm.start(str(gpu["name"]), device=self.prewarm_device)
+            started = prewarm.Prewarm.start(
+                str(gpu["name"]), device=self.prewarm_device, compute_fd=self._compute_fd
+            )
         except Exception as exc:  # never keeps the worker from taking jobs
             _log(f"GPU kernel prewarm did not start ({exc})", "warn")
             return
@@ -1296,8 +1599,15 @@ class TrainerWorker:
         attempts: int = 3,
         force: bool = False,
         timeout_s: float | None = None,
+        deadline: float | None = None,
+        provider_sync: bool = False,
     ) -> dict[str, Any]:
-        # Once a reclaimed attempt was handed back, only that hand-back may still post.
+        needs_lease_code = suffix.startswith(("ops/", "samples/")) or suffix == "source-records"
+        # Retry a cut-off problem within the normal request budget only when
+        # its status alone cannot distinguish a lost lease from a job error.
+        require_code_for = (404, 409) if needs_lease_code else ()
+        if provider_sync or suffix == "source-page":
+            require_code_for = (409,)
         if state.lease_lost or (state.handed_back and not force):
             raise LeaseLost()
         try:
@@ -1306,23 +1616,30 @@ class TrainerWorker:
                 {**self._ref(state), **payload},
                 attempts=attempts,
                 **({"timeout_s": timeout_s} if timeout_s is not None else {}),
+                **({"deadline": deadline} if deadline is not None else {}),
+                **({"require_code_for": require_code_for} if require_code_for else {}),
             )
-        except WorkerAuthError:
-            raise
         except ServerError as exc:
-            if exc.status in (404, 409) and exc.code not in _SOURCE_SYNC_CONFLICTS and (
-                suffix in ("progress", "parts", "complete", "uploads", "source-page", "ready", "states", "park")
-                or (suffix.startswith(("ops/", "samples/")) and exc.code == "lease_lost")
-                # A missing pinned version (404 dataset_version_not_found) is the sync's error.
-                or (suffix == "source-records" and exc.code in ("lease_lost", "trainer_job_not_found"))
+            if exc.status not in (404, 409) or exc.code in _SOURCE_SYNC_CONFLICTS:
+                raise
+            if needs_lease_code:
+                if exc.code not in ("lease_lost", "trainer_job_not_found"):
+                    raise
+            elif suffix not in ("progress", "parts", "complete", "uploads", "source-page", "ready", "states", "park"):
+                raise
+            # Leave ambiguous conflicts to /complete so cancellation still
+            # records final usage. Explicit lease loss ends checkpoint replay.
+            if (exc.status == 409 and suffix == "progress" and state.completing) or (
+                suffix == "uploads" and payload.get("kind") == "checkpoint" and deadline is not None
+                and exc.code not in ("lease_lost", "trainer_job_not_found", "job_not_found")
             ):
-                state.lease_lost = True
-                state.request_stop("lease_lost")
-                raise LeaseLost() from exc
-            raise
+                raise
+            state.lease_lost = True
+            state.request_stop("lease_lost")
+            raise LeaseLost() from exc
 
     def _upload(
-        self, state: _JobState, kind: str, path: Path, sha256: str, size: int
+        self, state: _JobState, kind: str, path: Path, sha256: str, size: int, *, deadline: float | None = None
     ) -> str:
         if size > MAX_UPLOAD_BYTES:
             # grad-server refuses the ticket (400): no attempt could ever upload this bundle.
@@ -1331,13 +1648,16 @@ class TrainerWorker:
                 "an upload may be."
             )
         ticket = self._post(
-            state, "uploads", {"kind": kind, "sha256": sha256, "size_bytes": size}
+            state, "uploads", {"kind": kind, "sha256": sha256, "size_bytes": size},
+            deadline=deadline, attempts=1 if deadline is not None else 3,
         )
         if ticket.get("method", "PUT") != "PUT":
             raise RuntimeError(f"Unsupported upload method {ticket.get('method')!r}.")
         headers = {str(k): str(v) for k, v in (ticket.get("headers") or {}).items()}
         started = time.monotonic()
-        self.client.put_file(str(ticket["url"]), path, headers)
+        self.client.put_file(
+            str(ticket["url"]), path, headers, deadline=deadline, attempts=1 if deadline is not None else 6
+        )
         self.telemetry.observe_upload(kind, size, time.monotonic() - started)
         return str(ticket["upload_id"])
 
@@ -1360,22 +1680,40 @@ class TrainerWorker:
         grad-server fails it as busy, without counting it against the source."""
         return self._retry_later(state, "the dataset changed during the sync", "source_dataset_busy")
 
-    def _complete(self, state: _JobState, payload: dict[str, Any]) -> dict[str, Any]:
+    def _complete(
+        self, state: _JobState, payload: dict[str, Any], *, provider_sync: bool = False
+    ) -> dict[str, Any]:
         """Retries until the server answers (see ``_until_answered``): completion is
         idempotent per attempt, and the bundle stays on disk meanwhile."""
         self._settle_progress(state, quiet=True)
         if isinstance(payload.get("error"), str):
             payload = {**payload, "error": logs.redact_secrets(payload["error"])[:4000]}
-        state.final_status = str(payload.get("status") or "failed")
         with self._lock:
             state.completing = True
             setup_progress = state.setup_progress
         if setup_progress is not None:
             setup_progress.stop()
         self.telemetry.set_phase("completing")
+        if state.progress is None and state.pending_metrics and (
+            not state.stop.is_set() or state.stop_reason in ("budget", "insufficient_balance")
+        ):
+            self._flush_progress(state, finishing=True)
+        if state.progress is None and state.pending_metrics:
+            _log(f"finishing without {len(state.pending_metrics)} undelivered progress reports", "warn")
+        # A buffered step can be the first report to reach the server after
+        # training. Keep the uploaded adapter for budget stops only.
+        if state.kind == "train" and payload.get("status") in ("completed", "stopped_budget"):
+            if state.stop_reason == "cancelled":
+                payload = {"status": "cancelled", "tokens_processed": payload["tokens_processed"]}
+            elif state.stop_reason in ("budget", "insufficient_balance"):
+                payload = {**payload, "status": "stopped_budget", "stop_reason": state.stop_reason}
+                payload.pop("examples", None)
+        state.final_status = str(payload.get("status") or "failed")
         return self._until_answered(
             "/complete",
-            lambda: self._post(state, "complete", payload, attempts=self.complete_attempts),
+            lambda: self._post(
+                state, "complete", payload, attempts=self.complete_attempts, provider_sync=provider_sync
+            ),
         )
 
     def _until_answered(self, what: str, call: Callable[[], T]) -> T:
@@ -1410,8 +1748,30 @@ class TrainerWorker:
         self, job: dict[str, Any], state: _JobState, job_dir: Path
     ) -> dict[str, Any]:
         with recording_setup(self._prewarm_setup_hook) as setup:
-            state.setup, state.setup_started = setup, time.monotonic()
-            return self._setup_and_train(job, state, job_dir)
+            state.begin_setup()
+            state.setup = setup
+            # A private GPU is reserved only between claim and hand-back.
+            # Prewarm.start checks the GPU's completion marker. A partially
+            # populated cache may belong to a previous interrupted download.
+            if self._compute_fd is not None:
+                self._start_prewarm()
+            try:
+                return self._setup_and_train(job, state, job_dir)
+            finally:
+                # A cancelled or reclaimed job may finish without a replay.
+                self._discard_pending_checkpoint(state, job_ended=True)
+
+    def _discard_pending_checkpoint(self, state: _JobState, *, job_ended: bool = False) -> None:
+        pending, state.pending_checkpoint = state.pending_checkpoint, None
+        if pending:
+            if job_ended:
+                _log(f"Job ended without confirming the checkpoint at step {pending.step}.", "warn", step=pending.step)
+            else:
+                _log(f"Discarding the local checkpoint backup for step {pending.step}.", step=pending.step)
+            try:
+                self.telemetry.observe_checkpoint(None, reason=pending.reason, ok=False)
+            except Exception:
+                _log_traceback(f"Could not report discarded checkpoint at step {pending.step}")
 
     def _setup_and_train(
         self, job: dict[str, Any], state: _JobState, job_dir: Path
@@ -1441,11 +1801,33 @@ class TrainerWorker:
             {"id": run.get("id"), "name": run.get("name"), "config": run.get("resolved_config") or {}},
             lambda message: self._tracker_warning(state, run, message),
         )
+        # Python joins executor threads at exit. A per-attempt daemon can leave a
+        # stalled POST behind after the checkpoint and hand-back are acknowledged.
+        threading.Thread(target=self._report_loop, args=(state, trackers), name="grad-progress", daemon=True).start()
         try:
-            return self._train(job, run, state, job_dir, records, resume, base, runner, trackers)
+            return self._train(job, run, state, job_dir, records, resume, base, runner)
         finally:
-            self._settle_progress(state, quiet=True)  # its trackers.log goes before finish
-            trackers.finish(state.final_status)
+            state.reports.put(None)
+            self._settle_progress(state, quiet=True)
+            self._finish_trackers(state, trackers)
+
+    def _finish_trackers(self, state: _JobState, trackers: Loggers) -> None:
+        if not trackers.active:
+            return
+        # Completed uploads keep the remaining grace. On hand-back or lease
+        # loss give log() and finish() two seconds without waiting on the POST.
+        deadline = state.reclaim_deadline
+        if state.handed_back or state.lease_lost or state.final_status == "abandoned":
+            limit = time.monotonic() + 2.0
+            deadline = limit if deadline is None else min(limit, deadline)
+        if state.progress is not None:
+            # Give a recycling worker time to finish. If logging outlives that
+            # window on a revoked attempt, a continuing worker can finish later.
+            if deadline is None or not state.tracker_logged.wait(max(0.0, deadline - time.monotonic())):
+                if state.lease_lost and not self._shutdown.is_set():
+                    state.progress.add_done_callback(lambda _: trackers.finish(state.final_status))
+                return
+        trackers.finish(state.final_status, deadline=deadline)
 
     def _train(
         self,
@@ -1457,7 +1839,6 @@ class TrainerWorker:
         resume: ResumeState | None,
         base: BaseArtifact | None,
         runner: RecipeRunner,
-        trackers: Loggers,
     ) -> dict[str, Any]:
         def on_step(metric: dict[str, Any]) -> bool | str:
             now = time.monotonic()
@@ -1471,9 +1852,14 @@ class TrainerWorker:
             stop = state.stop.is_set()
             if state.handed_back or state.lease_lost:
                 raise LeaseLost()
+            # A balance stop can skip progress but still save this completed step.
+            tokens = metric.get("tokens")
+            if isinstance(tokens, (int, float)):
+                state.max_tokens = max(state.max_tokens, int(tokens))
+            self.telemetry.observe_step(tokens if isinstance(tokens, (int, float)) else None)
             if stop and state.reclaim_deadline is None:
                 return True
-            stop = self._report_step(state, trackers, metric)
+            stop = self._report_step(state, metric)
             # A heartbeat can revoke the lease during the progress POST.
             # Returning a normal stop would let the recipe evaluate and export.
             if state.handed_back or state.lease_lost:
@@ -1483,6 +1869,11 @@ class TrainerWorker:
             # Compute is being reclaimed: keep this step (billed), then save it if there's time.
             if time.monotonic() + (state.checkpoint_seconds or 0.0) <= state.reclaim_deadline:
                 state.emergency = True
+                _log(
+                    "Saving a checkpoint before shutdown. Send SIGINT to force exit and interrupt the save.",
+                    "warn",
+                    step=state.step,
+                )
                 self._note(
                     state,
                     "log",
@@ -1492,24 +1883,41 @@ class TrainerWorker:
                 return "checkpoint"
             raise _HandBack()
 
-        def checkpoint_failed(step: int, reason: str, exc: Exception) -> None:
-            # Training goes on without it, but the run can't resume from or promote this
-            # step: tell the user once per streak of failures (a full disk fails them all).
-            self.telemetry.observe_checkpoint(None, reason=reason, ok=False)
+        def checkpoint_failed(step: int, reason: str, exc: Exception, *, retained: bool) -> None:
+            # Count a retained save only when replay succeeds, fails or is abandoned.
+            if not retained:
+                self.telemetry.observe_checkpoint(None, reason=reason, ok=False)
             _log_traceback(f"checkpoint step {step} failed", step=step, reason=reason)
-            state.checkpoint_failures += 1
-            if state.checkpoint_failures == 1:
-                self._note(
-                    state,
-                    "warning",
-                    f"The checkpoint at step {step} was not saved ({exc}). Training continues; "
-                    "until a checkpoint saves, an interruption restarts from the last saved one.",
-                )
+            if not state.checkpoint_warning_sent:
+                state.checkpoint_warning_sent = True
+                if retained:
+                    message = (
+                        f"Checkpoint at step {step} is unavailable ({exc}). The worker will retry only if "
+                        "the final model uploads and no newer save has replaced this backup."
+                    )
+                else:
+                    message = f"The checkpoint at step {step} was not saved ({exc})."
+                self._note(state, "warning", f"{message} Only saved checkpoints can be used to resume training.")
+
+        def clear_pending() -> None:
+            if state.pending_checkpoint:
+                state.pending_checkpoint.info.path.unlink(missing_ok=True)
+                self._discard_pending_checkpoint(state)
+
+        def pack(source: Path, path: Path, **options: Any) -> BundleInfo:
+            try:
+                return bundle_directory(source, path, **options)
+            except OSError as exc:
+                if exc.errno != errno.ENOSPC or not state.pending_checkpoint:
+                    raise
+                # A fresh checkpoint or the final model outranks the retained backup.
+                clear_pending()
+                return bundle_directory(source, path, **options)
 
         def on_checkpoint(
             step: int,
             eval_score: float | None,
-            checkpoint_dir: Path,
+            checkpoint_dir: Path | BundleInfo,
             metadata: dict[str, Any],
         ) -> None:
             # The training loop calls this from its checkpoint thread, one checkpoint at a
@@ -1518,6 +1926,13 @@ class TrainerWorker:
                 return
             bundle = job_dir / f"checkpoint-{step}.grad.tar.gz"
             started = time.monotonic()
+            info = None
+            # One short budget for the replay ticket, storage PUT and registration.
+            deadline = started + 10 if isinstance(checkpoint_dir, BundleInfo) else None
+            if isinstance(checkpoint_dir, BundleInfo):
+                state.pending_checkpoint = None  # one retry, using the original packed file
+            elif state.pending_checkpoint and state.pending_checkpoint.step == step:
+                clear_pending()  # a fresh save will reuse this path
 
             def decide() -> tuple[str, dict[str, Any]]:
                 # The save the worker hands the run back on (below) is the one a reclaim asked
@@ -1539,14 +1954,14 @@ class TrainerWorker:
             try:
                 inner = dict(metadata.get("manifest") or {})
                 fmt = metadata.get("artifact_format") or inner.get("format")
-                info = bundle_directory(
+                info = checkpoint_dir if isinstance(checkpoint_dir, BundleInfo) else pack(
                     checkpoint_dir,
                     bundle,
                     manifest={**inner, "kind": "checkpoint", "step": step, "format": fmt},
                 )
                 upload_started = time.monotonic()
                 upload_id = self._upload(
-                    state, "checkpoint", bundle, info.sha256, info.size_bytes
+                    state, "checkpoint", bundle, info.sha256, info.size_bytes, deadline=deadline
                 )
                 upload_seconds = round(time.monotonic() - upload_started, 3)
                 # A reclaim noticed during the upload can make this the save the run is
@@ -1558,11 +1973,14 @@ class TrainerWorker:
                     "checkpoints",
                     {
                         "step": step,
+                        # Progress may still be in flight when this save becomes resumable.
+                        "tokens_processed": state.max_tokens,
                         "eval_score": eval_score,
                         "upload_id": upload_id,
                         "format": fmt,
                         "metadata": {**metadata, "upload_seconds": upload_seconds, **marks},
                     },
+                    deadline=deadline, attempts=1 if deadline is not None else 3,
                 )
             # A save that failed before its registration is labelled as of now: the notice may
             # have landed during the upload. One that failed registering keeps its label.
@@ -1570,18 +1988,31 @@ class TrainerWorker:
                 reason = reason if registering else decide()[0]
                 self.telemetry.observe_checkpoint(None, reason=reason, ok=False)
                 raise
-            except ServerError as exc:
-                reason = reason if registering else decide()[0]
-                if exc.status == 409:
-                    _log(f"checkpoint step {step} ignored: {exc}", "warn", step=step, reason=reason)
-                else:
-                    checkpoint_failed(step, reason, exc)
             except Exception as exc:
                 reason = reason if registering else decide()[0]
-                checkpoint_failed(step, reason, exc)
+                # A registration conflict can follow a lost acknowledgement.
+                # A rejected upload ticket, however, never reached registration.
+                if registering and isinstance(exc, ServerError) and exc.status == 409:
+                    # A conflict is ambiguous. Warn again on the next definite failure.
+                    state.checkpoint_warning_sent = False
+                    self.telemetry.observe_checkpoint(None, reason=reason, ok=None)
+                    _log(f"checkpoint step {step} ignored: {exc}", "warn", step=step, reason=reason)
+                else:
+                    retained = (
+                        isinstance(checkpoint_dir, Path) and info is not None
+                        and reason != "emergency" and not self._shutdown.is_set()
+                        and isinstance(exc, (ServerError, ServerUnreachable)) and _transient(exc)
+                    )
+                    if retained:
+                        clear_pending()
+                        state.pending_checkpoint = _PendingCheckpoint(step, eval_score, info, metadata, reason)
+                    if isinstance(checkpoint_dir, BundleInfo):
+                        _log(f"Checkpoint at step {step} was not saved after retry.", "warn", step=step)
+                    checkpoint_failed(step, reason, exc, retained=retained)
             else:
                 # Registered: nothing from here on can count it as a lost save.
-                state.checkpoint_failures = 0
+                clear_pending()
+                state.checkpoint_warning_sent = False
                 took = time.monotonic() - started
                 try:
                     self.telemetry.observe_checkpoint(took, reason=reason, ok=True)
@@ -1596,11 +2027,12 @@ class TrainerWorker:
                 except Exception:
                     _log_traceback(f"checkpoint step {step} saved, but reporting it failed", step=step)
             finally:
-                bundle.unlink(missing_ok=True)
+                if not state.pending_checkpoint or state.pending_checkpoint.info.path != bundle:
+                    bundle.unlink(missing_ok=True)
                 if state.checkpoint_started is not None:
                     state.checkpoint_seconds = time.monotonic() - state.checkpoint_started
             # As decided before the post, unless the notice landed during the post itself.
-            if state.emergency and step >= state.step:
+            if state.emergency and step >= state.step and deadline is None:
                 raise _HandBack()
 
         def on_phase(phase: str, step: int) -> None:
@@ -1614,11 +2046,17 @@ class TrainerWorker:
             cpu_warning = "Running on CPU since no GPU available, training will be slow."
             _log(cpu_warning, "warn", model=model_id)
             self._note(state, "warning", cpu_warning)
-        callbacks = RunCallbacks(on_step=on_step, on_checkpoint=on_checkpoint, on_phase=on_phase)
+        callbacks = RunCallbacks(
+            on_step=on_step, on_checkpoint=on_checkpoint, on_phase=on_phase,
+            before_checkpoint_write=clear_pending,
+            has_pending_checkpoint=lambda: state.pending_checkpoint is not None,
+        )
         budget = Budget(job.get("max_cost_usd"), float(job.get("price_per_million_tokens") or 0.0))
         work = job_dir / "work"
         self.telemetry.set_phase("loading_model")
         failure: str | None = None
+        out_of_memory = False
+        transient = False
         retried = False
         while True:
             shutil.rmtree(work, ignore_errors=True)
@@ -1639,16 +2077,22 @@ class TrainerWorker:
                 _log_traceback(f"job {state.job_id} ran out of GPU memory")
                 if state.lease_lost or state.handed_back:
                     raise LeaseLost() from exc
-                if not retried and exc.micro_batch_tokens and exc.micro_batch_tokens >= 2048 and not state.stop.is_set():
+                # A terminal OOM completes with the current token even if a
+                # background step used an old one. A retry still needs a live lease.
+                retryable = not retried and (exc.micro_batch_tokens or 0) >= 2048 and not state.stop.is_set()
+                self._settle_progress(state, quiet=not retryable)
+                if retryable and state.progress is None and not state.stop.is_set():
+                    # The retry repeats step numbers under the same lease.
+                    state.pending_metrics.clear()
                     retry_tokens = exc.micro_batch_tokens // 2
                 else:
+                    out_of_memory = True
                     failure = str(exc) + (" (already retried with micro_batch_tokens halved)" if retried else "")
             except Exception as exc:
                 _log_traceback(f"job {state.job_id} failed")
                 if state.lease_lost or state.handed_back:
                     raise LeaseLost() from exc
-                if _transient(exc):
-                    return self._retry_later(state, str(exc))
+                transient = _transient(exc)
                 failure = str(exc) or type(exc).__name__
             if retry_tokens is None:
                 break
@@ -1660,17 +2104,38 @@ class TrainerWorker:
                 "warn",
                 micro_batch_tokens=retry_tokens,
             )
+            clear_pending()
             config = {**config, "micro_batch_tokens": retry_tokens}
             retried = True
             self._phase(state, "loading_model")  # the retry reloads the model: not a hung step
+        if failure is not None and not out_of_memory:
+            # Honor a stop reply, but let completion authenticate with the current token.
+            self._settle_progress(state, quiet=True)
+        if state.lease_lost or state.handed_back:
+            raise LeaseLost()
         if failure is not None:
+            # Cancellation is final even when the recipe crashes while unwinding.
+            if state.stop_reason == "cancelled":
+                payload = {"status": "cancelled", "tokens_processed": state.max_tokens}
+                if not (out_of_memory or transient):
+                    payload["error"] = failure[:4000]
+                return self._complete(state, payload)
+            if out_of_memory or transient:
+                if state.stop_reason == "reclaimed":
+                    return self._hand_back(state)
+                if state.stop_reason in ("budget", "insufficient_balance"):
+                    return self._complete(state, {
+                        "status": "stopped_budget",
+                        "stop_reason": state.stop_reason,
+                        "tokens_processed": state.max_tokens,
+                    })
+            if transient:
+                return self._retry_later(state, failure)
             return self._complete(
                 state,
                 {"status": "failed", "error": failure[:4000], "tokens_processed": state.max_tokens},
             )
 
-        if state.lease_lost:
-            raise LeaseLost()
         tokens = max(int(output.tokens_processed or 0), state.max_tokens)
         status = str(output.status)
         if status == "cancelled" and state.stop_reason == "reclaimed":
@@ -1708,8 +2173,9 @@ class TrainerWorker:
         if artifact_dir.is_dir() and any(artifact_dir.iterdir()):
             self._phase(state, "uploading")
             bundle = job_dir / "artifact.grad.tar.gz"
+
             try:
-                info = bundle_directory(
+                info = pack(
                     artifact_dir,
                     bundle,
                     manifest={
@@ -1734,6 +2200,10 @@ class TrainerWorker:
                 return self._complete(state, {"status": "failed", "error": str(exc), "tokens_processed": tokens})
             # The server stores the bundle's own manifest: files, format_version, created_by.
             payload["manifest"] = info.manifest
+            pending = state.pending_checkpoint
+            if pending and not self._shutdown.is_set() and state.stop_reason != "cancelled":
+                _log(f"Retrying checkpoint step {pending.step} after reconnecting")
+                on_checkpoint(pending.step, pending.score, pending.info, pending.metadata)
         self._phase(state, "completing")
         return self._complete(state, payload)
 
@@ -1786,6 +2256,7 @@ class TrainerWorker:
         self, job: dict[str, Any], state: _JobState, job_dir: Path
     ) -> dict[str, Any]:
         """``grad artifacts upload`` / ``import``: validate, bundle, upload, complete."""
+        state.begin_setup()
         spec = job["artifact_import"]
         token = (spec.get("source") or {}).get("token")
         try:
@@ -1816,6 +2287,7 @@ class TrainerWorker:
     def _run_dataset_job(self, job: dict[str, Any], state: _JobState, job_dir: Path) -> dict[str, Any]:
         """A fold (``dataset_jobs.run_fold``): its files upload as ``records`` and its result goes
         to ``/complete``."""
+        state.begin_setup()
         spec = dict(job.get("dataset_job") or {})
 
         def upload(path: Path, sha256: str, size: int) -> str:
@@ -1850,6 +2322,7 @@ class TrainerWorker:
     def _run_import(
         self, job: dict[str, Any], state: _JobState, job_dir: Path
     ) -> dict[str, Any]:
+        state.begin_setup()
         spec = job.get("import") or {}
         runner = self.import_runner
         source = dict(spec.get("source") or {})
@@ -2011,7 +2484,7 @@ class TrainerWorker:
                     **({"sync": summary.sync, "dataset_version": summary.dataset_version}
                        if summary.sync is not None else {}),
                 },
-            })
+            }, provider_sync=source.get("kind") == "provider")
         except ServerError as exc:
             if exc.code == "source_dataset_version_changed":
                 return self._dataset_changed(state)
@@ -2062,7 +2535,7 @@ IMDS = "http://169.254.169.254"
 
 def aws_termination_notice(timeout_s: float = 2.0) -> float | None:
     """Seconds until AWS reclaims this instance (IMDSv2 ``spot/instance-action``), or None."""
-    opener = urllib.request.build_opener(_RefuseRedirects)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _RefuseRedirects)
     try:
         token_req = urllib.request.Request(
             f"{IMDS}/latest/api/token",
@@ -2193,6 +2666,8 @@ def main() -> None:
     logs.install()
     limits.raise_open_files()
     worker = worker_from_env(os.environ)
+    if os.environ.get("GRAD_WORKER_TOKEN", "").startswith("gradwr_"):
+        del os.environ["GRAD_WORKER_TOKEN"]
     configure_device(worker)
     marker = os.environ.get("GRAD_LOCAL_WORKER_MARKER")
     active = None

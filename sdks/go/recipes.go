@@ -576,7 +576,7 @@ func (r EmbeddingRecipe) RecipeSpec() (RecipeSpec, error) {
 type GRPORecipe struct {
 	Common
 	// Validator is the built-in deterministic reward validator (default "exact_match";
-	// also "math"/"math_equivalence", "final_number", "choice", "contains", "json"/"json_valid", "non_empty", "regex").
+	// also "math"/"math_equivalence", "final_number", "choice", "contains", "json"/"json_valid", "json_fenced", "non_empty", "regex").
 	Validator string
 	// ValidatorPattern is the regular expression pattern when Validator is "regex".
 	ValidatorPattern string
