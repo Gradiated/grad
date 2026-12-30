@@ -7,6 +7,8 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
+- Import public Hugging Face datasets with `grad --profile local datasets import hf`.
+
 ## [0.13.0] - 2026-12-29
 
 - Speed up B300 startup and large Qwen3.5 LoRA batches ([#340](https://github.com/Gradiated/grad/pull/340))

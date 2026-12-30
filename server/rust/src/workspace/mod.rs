@@ -2,6 +2,7 @@
 //! The client protocol, UI, planner and trainer are shared with hosted Grad.
 mod datasets;
 mod formats;
+mod hf;
 mod jobs;
 mod runs;
 mod store;
@@ -52,6 +53,7 @@ struct Workspace {
     root: Arc<PathBuf>,
     supervisor: Arc<std::path::Path>,
     wake: Arc<Notify>,
+    imports: Arc<Notify>,
     uploads: Uploads,
     staging: Arc<tokio::sync::Mutex<()>>,
     tickets: Tickets<Ticket>,
@@ -83,6 +85,7 @@ pub async fn serve(
         root: Arc::new(root),
         supervisor: supervisor.into(),
         wake: Default::default(),
+        imports: Default::default(),
         tickets: Tickets::new(),
         downloads: Tickets::new(),
         exports: Tickets::new(),
@@ -126,6 +129,7 @@ pub async fn serve(
     tokio::select! {
         result = &mut serving => return Ok(result?),
         _ = &mut stop => {},
+        _ = hf::work(&state) => unreachable!(),
         _ = jobs::work(&state) => unreachable!(),
         _ = datasets::cleanup(&state) => unreachable!(),
     }

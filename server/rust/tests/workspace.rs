@@ -151,7 +151,18 @@ async fn interrupted_training_stays_failed_and_can_move_projects() {
     )
     .await;
     assert_eq!(moved["project"], "experiment");
-    let run = api.get("runs/run_test").await;
+    // The import and training workers start concurrently with the HTTP server.
+    let run = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let run = api.get("runs/run_test").await;
+            if run["status"] != "running" {
+                break run;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("training recovery did not finish");
     assert_eq!(run["status"], "failed");
     assert_eq!(run["project_id"], project["id"]);
     assert_eq!(api.get("runs/counts?project_id=missing").await["total"], 0);
@@ -765,5 +776,71 @@ async fn filter_identity_tracks_recreated_source() {
             .unwrap();
     }
     assert_ne!(names[0], names[1]);
+    api.stop().await;
+}
+
+#[tokio::test]
+async fn local_hub_imports_reject_invalid_or_authenticated_sources_before_queueing() {
+    let dir = tempfile::tempdir().unwrap();
+    let api = Api::start(dir.path()).await;
+    for (source, status) in [
+        (
+            json!({"kind":"hf","repo":"../local"}),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            json!({"kind":"hf","repo":"org/data","columns":{"prompt":"q","completions":"a"}}),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            json!({"kind":"hf","repo":"org/data","limit":0}),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            json!({"kind":"hf","repo":"org/data","token":"unexpected"}),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            json!({"kind":"hf","repo":"org/data","integration":"private"}),
+            StatusCode::NOT_IMPLEMENTED,
+        ),
+    ] {
+        let result = api
+            .request(Method::POST, "datasets/demo/imports")
+            .json(&json!({"source":source}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(result.status(), status);
+    }
+    assert_eq!(api.get("imports").await["data"], json!([]));
+    api.stop().await;
+}
+
+#[tokio::test]
+async fn deleting_an_import_before_publication_invalidates_its_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let api = Api::start(dir.path()).await;
+    api.get("imports").await;
+    let db = rusqlite::Connection::open(dir.path().join("workspace.sqlite3")).unwrap();
+    let job = json!({"id":"imp_test","dataset":"demo","status":"running","source":{"kind":"hf"}});
+    db.execute("INSERT INTO imports VALUES('imp_test',?)", [&job])
+        .unwrap();
+    db.execute("INSERT INTO requests VALUES('retry','digest',?)", [&job])
+        .unwrap();
+
+    let result = api
+        .request(Method::DELETE, "datasets/demo")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(result.status(), StatusCode::NO_CONTENT);
+    assert_eq!(api.get("imports").await["data"], json!([]));
+    let response: Value = db
+        .query_row("SELECT response FROM requests WHERE key='retry'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(response, Value::Null);
     api.stop().await;
 }

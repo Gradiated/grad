@@ -12,7 +12,7 @@ use tokio::{
 
 // Retry only the failed transaction. In particular, keep the completed
 // trainer result until SQLite commits both the artifact and the run.
-async fn queue_transaction<T: Send + 'static>(
+pub(super) async fn queue_transaction<T: Send + 'static>(
     store: &store::Store,
     operation: impl FnOnce(&Connection) -> Result<T> + Clone + Send + 'static,
 ) -> T {

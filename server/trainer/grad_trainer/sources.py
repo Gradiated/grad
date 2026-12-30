@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import functools
 import gzip
+import hashlib
 import json
 import math
 import os
@@ -12,7 +13,7 @@ import re
 import threading
 from pathlib import Path
 from typing import IO, Any, Callable, Iterable, Iterator
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 from . import benchmarks
 from .errors import SourceUnavailableError
@@ -457,7 +458,7 @@ def _without_media_decoding(datasets: Any, ds: Any) -> Any:
     return ds.cast(features) if changed else ds
 
 
-def _open_hf_stream(datasets: Any, repo: str, config: Any, *, split: Any, revision: Any, token: Any) -> Any:
+def _open_hf_stream(datasets: Any, repo: str, config: Any, *, split: Any, revision: Any, token: Any) -> tuple[Any, str | None]:
     """``datasets.load_dataset(..., streaming=True)``, held to the files of ``repo`` on the Hub."""
     global _hf_building
     _scope_hf_data_files(datasets)
@@ -475,7 +476,7 @@ def _open_hf_stream(datasets: Any, repo: str, config: Any, *, split: Any, revisi
                 raise building.refusal
         finally:
             _hf_building = None
-    return _without_media_decoding(datasets, ds)
+    return _without_media_decoding(datasets, ds), getattr(builder.config, "name", None) or config
 
 
 def _json_safe(value: Any) -> Any:
@@ -489,7 +490,7 @@ def _json_safe(value: Any) -> Any:
     return value
 
 
-def hf_rows(source: dict[str, Any]) -> Iterator[Row]:
+def hf_rows(source: dict[str, Any], *, scope_ids_by_config: bool = False) -> Iterator[Row]:
     repo = source.get("repo") or source.get("dataset") or source.get("path")
     if not repo:
         raise SourceUnavailableError("Hugging Face source needs 'repo' (for example 'HuggingFaceH4/ultrachat_200k').")
@@ -526,7 +527,7 @@ def hf_rows(source: dict[str, Any]) -> Iterator[Row]:
     keep_extra_metadata = bool(source.get("keep_extra_metadata", False))
     limit = source.get("limit")
     try:
-        ds = _open_hf_stream(
+        ds, resolved_config = _open_hf_stream(
             datasets, repo, config, split=split, revision=source.get("revision"),
             # The workspace's token or none: never the worker's own HF login.
             token=source.get("token") or False,
@@ -537,6 +538,9 @@ def hf_rows(source: dict[str, Any]) -> Iterator[Row]:
         detail = redact(str(exc), source.get("token"))
         raise SourceUnavailableError(f"Can't load Hugging Face dataset '{repo}' split '{split}': {detail}") from exc
 
+    prefix = repo
+    if scope_ids_by_config and resolved_config and resolved_config != "default":
+        prefix = f"{repo}:{quote(resolved_config, safe='')}"
     benchmark = source.get("benchmark")
     checked = False
     for index, row in enumerate(ds):
@@ -576,5 +580,10 @@ def hf_rows(source: dict[str, Any]) -> Iterator[Row]:
             if meta:
                 # Undecoded media kept as metadata would stop the JSON writer; mapped fields stay as they are.
                 record["metadata"] = _json_safe(meta)
-        record.setdefault("id", f"{repo}:{split}:{index}")
+        if "id" not in record:
+            generated = f"{prefix}:{split}:{index}"
+            if scope_ids_by_config and len(generated.encode()) > 160:
+                identity = json.dumps([repo, resolved_config, split, index]).encode()
+                generated = "hf_" + hashlib.sha256(identity).hexdigest()
+            record["id"] = generated
         yield f"row {index}", record, None
