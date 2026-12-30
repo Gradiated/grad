@@ -223,6 +223,20 @@ class ValidatorTests(unittest.TestCase):
         self.assertEqual(score("0.00001", reference), 1.0)
         self.assertEqual(score("9e-5", reference), 0.0)
 
+    def test_final_number_tolerance_respects_scale(self) -> None:
+        _, score = build_validator("final_number")
+        for reply, reference in [
+            ("0", "6.626e-34"), ("6.626e-34", "0"), ("-1e-8", "1e-8"),
+            ("1e-7", "1e-8"), ("1e-999", "0"), ("1000001", "1e6"),
+            ("1e20", "100000000000000000001"), ("1e" + "9" * 100, "1"),
+        ]:
+            with self.subTest(reply=reply, reference=reference):
+                self.assertEqual(score(reply, reference), 0.0)
+        self.assertEqual(score("66.26e-35", "6.626e-34"), 1.0)
+        self.assertEqual(score("-0.0e-5", "0"), 1.0)
+        self.assertEqual(score("3.0000005", "3"), 1.0)
+        self.assertEqual(score("1,234.5E-2", "12.345"), 1.0)
+
     def test_final_number_and_choice(self) -> None:
         self.assertTrue(final_number_matches("Work\n#### 1,234.5", "1234.5"))
         self.assertTrue(final_number_matches("Total is -7", "#### -7"))

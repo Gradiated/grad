@@ -10,6 +10,7 @@ import json
 import math
 import re
 from collections.abc import Callable
+from decimal import Decimal, DecimalException
 from typing import Any
 
 from .errors import RecipeConfigError
@@ -175,25 +176,31 @@ def normalize_validator(name: str | None) -> str:
     return canonical
 
 
-def _last_number(text: str) -> float | None:
+def _last_number(text: str) -> Decimal | None:
     tail = text.rsplit("####", 1)[-1]
     matches = _NUMBER_RE.findall(tail)
     if not matches:
         return None
-    try:
-        val = float(matches[-1].replace(",", ""))
-    except ValueError:  # pragma: no cover - regex guarantees float syntax
-        return None
-    return val if math.isfinite(val) else None
+    # Keep tiny exponents and long integers distinct instead of rounding through float.
+    return Decimal(matches[-1].replace(",", ""))
 
 
 def final_number_matches(output: str, reference: str | None) -> bool:
     """GSM8K-style: the final number (after ``####`` when present) matches ``reference``."""
     if reference is None:
         return False
-    want = _last_number(reference)
-    got = _last_number(output)
-    return want is not None and got is not None and abs(want - got) < 1e-6
+    try:
+        want = _last_number(reference)
+        got = _last_number(output)
+        if want is None or got is None:
+            return False
+        if want == got:
+            return True
+        # Keep the absolute cap for ordinary answers. Below one, scale it down
+        # so zero or an answer off by an order of magnitude cannot earn credit.
+        return abs(want - got) < Decimal("1e-6") * min(1, abs(want))
+    except DecimalException:  # Exponent outside the decimal arithmetic range.
+        return False
 
 
 def choice_matches(output: str, reference: str | None) -> bool:
