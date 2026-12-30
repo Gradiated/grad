@@ -369,7 +369,6 @@ def _normalize_math_raw(raw: str) -> str:
         .replace("\u00f7", "/")
         .replace("\u03c0", "\\pi")
         .replace("\u221e", "\\infty")
-        .replace("\u221a", "\\sqrt")
     )
     s = re.sub(r"\\(?:cdot|times)\b", "*", s)
     s = re.sub(r"\\div\b", "/", s)
@@ -383,6 +382,9 @@ def _normalize_math_raw(raw: str) -> str:
     s = re.sub(r"\\ge\b", r"\\geq", s)
     s = re.sub(r"\\ne\b", r"\\neq", s)
     s = _normalize_latex_shorthand(s)
+    # A Unicode radical takes a whole number. Applying the TeX single-token
+    # shorthand first would read √100 as the square root of 1 followed by 00.
+    s = s.replace("\u221a", "\\sqrt ")
     s = _expand_mixed_numbers(s)
     is_compact_pair = bool(_COMPACT_PAIR_RE.match(s)) and s[0] in "([" and s[-1] in ")]"
     if not is_compact_pair:

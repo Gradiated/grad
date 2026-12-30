@@ -37,7 +37,7 @@ _MAX_SCORED_CHARS = 16_384
 _ABS_TOL = 1e-9
 _REL_TOL = 1e-6
 _MAX_MATH_DEPTH = 48
-_MAX_SHORTHAND_CHARS = 4096  # evals reject longer answers; here they get only digit shorthand
+_MAX_MATH_LEN = 4096  # Same extracted-answer limit as the SDK and server evals.
 
 _NUMBER_RE = re.compile(r"(?<!\d)-?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?")
 # The possessive *+ repeats match the same text as plain ones here, without cubic backtracking
@@ -95,8 +95,6 @@ _THOUSANDS_RE = re.compile(r"(?<![\d.])([1-9]\d{0,2}(?:,\d{3})+)(?!\d)")
 _MIXED_FRAC_RE = re.compile(r"(^|[\s(\[{+\-*/=,])(\d+)\s*\\frac\{(\d+)\}\{(\d+)\}")
 _LATEX_CMD_RE = re.compile(r"\\[A-Za-z]+")
 _SHORTHAND_CMD_RE = re.compile(r"\\(?:frac|sqrt)(?![A-Za-z])")
-# For answers too long for the shorthand pass: \frac43 and flat brace groups only.
-_FRAC_ARGS_RE = re.compile(r"\\frac\s*+(?:\{([^{}]*)\}|(\d))\s*+(?:\{([^{}]*)\}|(\d))")
 _EQUALS_RE = re.compile(r"(?<![<>!=])=(?!=)")
 # Degree marks after a number, as in 30^\circ, 30\circ, 30° and 30 degrees; \circ after anything but
 # a digit is composition, as in (f+g)\circ h. The wrapped form goes before unwrapping, since 30\text{degrees} becomes 30degrees.
@@ -104,7 +102,7 @@ _AFTER_NUMBER = r"(?<=[\d})])\s*+"
 _AFTER_DIGIT = r"(?<=\d)\s*+"
 _WRAPPED_DEGREE_RE = re.compile(_AFTER_NUMBER + r"\\(?:text|textrm|mathrm|mbox)\s*+\{\s*+(?i:degrees?|deg)\s*+\}[\s.;]*+$")
 _DEGREE_RE = re.compile(
-    r"\^\s*+(?:\{\s*+\\circ\s*+\}|\\circ\b)|°|" + _AFTER_DIGIT + r"\\circ(?![A-Za-z])|" + _AFTER_NUMBER + r"(?i:degrees?|deg)\s*+$"
+    r"\^\s*+(?:\{\s*+\\circ\s*+\}|\\circ\b)|°|" + _AFTER_DIGIT + r"\\circ(?![A-Za-z])|" + _AFTER_NUMBER + r"\b(?i:degrees?|deg)\s*+$"
 )
 _LEADING_ASSIGN_RE = re.compile(r"[A-Za-z](?:_\{?[A-Za-z0-9]++\}?)?\s*+=([^=]++)")
 _MATH_NUM_RE = re.compile(r"(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?")
@@ -691,10 +689,7 @@ def _normalize_math(raw: str) -> str:
         s = s.replace(src, dst)
     s = _DEGREE_RE.sub("", s).strip() or s  # a bare "degrees" is still an answer
     s = re.sub(r"\\(?:d|t|c)frac(?![A-Za-z])", r"\\frac", s)
-    if len(s) <= _MAX_SHORTHAND_CHARS:
-        s = _brace_shorthand(s)
-    else:
-        s = _FRAC_ARGS_RE.sub(r"\\frac{\1\2}{\3\4}", s)
+    s = _brace_shorthand(s)
     s = s.replace("\u221a", "\\sqrt")  # after the TeX rule: √100, √1e2 and √10,000 are whole numbers
     s = re.sub(r"\\(?:cdot|times)\b", "*", s)
     s = re.sub(r"\\div\b", "/", s)
@@ -914,6 +909,8 @@ def math_equivalence_matches(output: str, reference: str | None) -> bool:
         return False
     got_raw = extract_math_answer(output)
     want_raw = extract_math_answer(reference)
+    if len(got_raw) > _MAX_MATH_LEN or len(want_raw) > _MAX_MATH_LEN:
+        return False
     got = _normalize_math(got_raw)
     want = _normalize_math(want_raw)
     if ("=" in got) != ("=" in want):  # "x = 5" against "5"

@@ -12,6 +12,18 @@ class MathEquivalenceTests(unittest.TestCase):
     def setUp(self) -> None:
         self.v = validators.MathEquivalence()
 
+    def test_numeric_radicals_and_latex_shorthand(self) -> None:
+        for answer, reference in (
+            ("√100", "10"), ("√1e2", "10"), ("√10,000", "100"),
+            ("√2.5", r"\sqrt{2.5}"), (r"\sqrt23", r"3\sqrt{2}"),
+            ("30", r"30^\circ"), (r"\frac{4}{3}", r"\frac43"), ("5", "x=5"),
+        ):
+            with self.subTest(answer=answer, reference=reference):
+                self.assertEqual(self.v(answer, reference), 1.0)
+                self.assertEqual(self.v(reference, answer), 1.0)
+        self.assertEqual(self.v("√100", "0"), 0.0)
+        self.assertEqual(self.v("30degrees", "30"), 0.0)
+
     def test_math_grades_only_answers_after_reasoning(self) -> None:
         for opening in ("<think>", ""):
             trace = opening + r"\boxed{7}</think>"

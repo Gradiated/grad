@@ -171,7 +171,9 @@ class ValidatorTests(unittest.TestCase):
         self.assertTrue(math_equivalence_matches(unclosed + "\\boxed{7}", "7"))
         self.assertEqual(extract_math_answer("\\boxed{3} " + "\\boxed ... " * 20_000), "3")
         self.assertTrue(choice_matches("Answer" + "*" * 1_000 + " " * 1_000 + ":**" + " " * 1_000 + "**B", "B"))
-        self.assertTrue(math_equivalence_matches("\\boxed{" + "1+" * 100_000 + "1}", "100001"))
+        # Keep exercising long, flat expressions independently of the scoring limit.
+        self.assertEqual(validators._eval_math("1+" * 100_000 + "1"), 100001)
+        self.assertFalse(math_equivalence_matches("\\boxed{" + "1+" * 100_000 + "1}", "100001"))
         self.assertEqual(extract_math_answer("\\boxed{2} " + "{" * 500_000), "2")
         self.assertEqual(extract_math_answer("\\boxed{" + "{" * 100_000 + "}" * 100_000 + "} \\boxed{"), "{" * 100_000 + "}" * 100_000)
         derivation = "\\boxed{1} " + "\\frac{a_{1}}{b^{2}} + \\{x\\} " * 10_000 + "\\boxed{2}"
@@ -510,15 +512,16 @@ class ValidatorTests(unittest.TestCase):
             (r"\sqrt{2.5}", "√2.5"),
             ("10", "√1e2"),
             ("100", "√10,000"),
-            ("30", "30degrees"),
             ("30", r"30\text{degrees}."),
             ("0.5", r"\frac{ 2\frac{1}{2}}{5}"),
             ("0.5", r"\frac١٢"),
-            ("0.5", r"\frac12" + "+0" * 2_050),
         ):
             with self.subTest(output=output, reference=reference):
                 self.assertTrue(math_equivalence_matches(rf"\boxed{{{output}}}", reference))
         for output, reference in (
+            ("30", "30degrees"),
+            ("30", "30deg"),
+            ("0.5", r"\frac12" + "+0" * 2_050),
             ("31", r"30^\circ"),
             ("30", r"30^\CIRC"),
             ("2.4", r"\frac 12 5"),
@@ -542,6 +545,19 @@ class ValidatorTests(unittest.TestCase):
         ):
             with self.subTest(output=output, reference=reference):
                 self.assertFalse(math_equivalence_matches(rf"\boxed{{{output}}}", reference))
+
+    def test_math_limit_applies_to_the_extracted_answer(self) -> None:
+        exact = "1" + "+0" * 2046 + "+00"
+        self.assertEqual(len(exact), 4096)
+        self.assertTrue(math_equivalence_matches("reasoning " * 500 + rf"\boxed{{{exact}}}", "1"))
+        self.assertFalse(math_equivalence_matches(exact + "0", "1"))
+        self.assertFalse(math_equivalence_matches("1", exact + "0"))
+        nested = "1"
+        for _ in range(32):
+            nested = rf"\sqrt{{\frac{{{nested}}}{{1}}}}"
+        started = time.monotonic()
+        self.assertTrue(math_equivalence_matches(nested, nested))
+        self.assertLess(time.monotonic() - started, 5.0)
 
     def test_math_equivalence_preserves_compact_pairs(self) -> None:
         _, reward = build_validator("math")
