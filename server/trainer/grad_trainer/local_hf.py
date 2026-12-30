@@ -8,6 +8,13 @@ from .import_runner import parse_row
 from .sources import hf_rows
 
 
+def _has_turn_content(turn: dict) -> bool:
+    content = turn.get("content")
+    if isinstance(content, str):
+        content = content.strip()
+    return bool(content or any(value for key, value in turn.items() if key not in ("role", "content")))
+
+
 def main() -> None:
     source = json.load(sys.stdin)
     try:
@@ -22,13 +29,16 @@ def main() -> None:
             if isinstance(record.get("input"), str) and isinstance(record.get("output"), str):
                 prompt = record.pop("input")
                 completion = record.pop("output")
-                messages = record.get("messages")
-                if not messages:
+                messages = record.get("messages", [])
+                same_prompt = record.get("prompt", prompt) == prompt
+                if not any(_has_turn_content(turn) for turn in messages):
                     record.pop("messages", None)
-                    if "prompt" not in record and "completion" not in record:
-                        record.update(prompt=prompt, completion=completion)
+                    if same_prompt:
+                        record.setdefault("prompt", prompt)
+                        record.setdefault("completion", completion)
                 elif (
-                    completion.strip()
+                    same_prompt
+                    and completion.strip()
                     and "expected_output" not in record
                     and "completion" not in record
                     and not any(turn.get("role") == "assistant" for turn in messages)

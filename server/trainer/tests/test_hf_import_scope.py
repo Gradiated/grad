@@ -437,10 +437,14 @@ class HubScopeContractTests(unittest.TestCase):
         rows = [
             {**pair, "messages": [None]},
             {**pair, "messages": {"messages": []}},
+            {**pair, "messages": ""},
+            {**pair, "messages": [{"role": "user", "content": "   "}]},
             {**pair, "messages": user},
             {**pair, "messages": user, "expected_output": "Gold"},
             {**pair, "messages": user, "output": "  "},
             {**pair, "messages": user, "input": "Unrelated"},
+            {**pair, "messages": user, "prompt": "Different"},
+            {**pair, "messages": user, "prompt": "Question"},
         ]
         fake = fake_hf_datasets(lambda *a, **k: iter(rows))
         output = io.StringIO()
@@ -456,10 +460,12 @@ class HubScopeContractTests(unittest.TestCase):
         for index, record in enumerate(records):
             self.assertEqual(record.pop("id"), f"org/data:train:{index}")
         text = {"prompt": "Question", "completion": "Answer"}
-        self.assertEqual(records[:2], [text, text])
-        self.assertEqual(records[2], {"messages": user, "expected_output": "Answer"})
-        self.assertEqual(records[3], {"messages": user, "expected_output": "Gold"})
-        self.assertEqual(records[4:], [{"messages": user}, {"messages": user}])
+        self.assertEqual(records[:4], [text] * 4)
+        self.assertEqual(records[4], {"messages": user, "expected_output": "Answer"})
+        self.assertEqual(records[5], {"messages": user, "expected_output": "Gold"})
+        self.assertEqual(records[6:8], [{"messages": user}, {"messages": user}])
+        self.assertEqual(records[8], {"messages": user, "prompt": "Different"})
+        self.assertEqual(records[9], {"messages": user, "prompt": "Question", "expected_output": "Answer"})
 
     def test_local_reader_normalizes_plain_text_and_tags_fatal_errors(self) -> None:
         rows = [
