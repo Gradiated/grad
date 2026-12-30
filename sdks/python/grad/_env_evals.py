@@ -755,7 +755,8 @@ def _trajectory_from_output(row: Mapping[str, Any], client: Grad) -> Trajectory:
     if raw_error and finish_reason not in ("error", "timeout"):
         finish_reason = "timeout" if str(raw_error).startswith("timeout:") else "error"
     record = row.get("record")
-    meta = dict(record.get("metadata") or {}) if isinstance(record, Mapping) and isinstance(record.get("metadata"), Mapping) else {}
+    # Match the metadata seen by fresh rollouts in the same group.
+    meta = Task.from_dict(record).metadata if isinstance(record, Mapping) else {}
     return Trajectory(
         messages=messages,
         scores={str(k): float(v) for k, v in (row.get("scores") or {}).items()},

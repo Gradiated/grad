@@ -909,12 +909,14 @@ class EnvEvalClient(unittest.TestCase):
 
     def test_group_scorer_resume_reconstructs_partially_posted_group(self) -> None:
         records = [{"id": t.id, "prompt": t.prompt, "expected_output": t.expected_output} for t in TASKS[:1]]
+        records[0]["metadata"] = {"max_turns": 9, "_grad_task_max_turns": 3}
         server = FakeEnvEvalServer(datasets={"calc": records})
         client, _ = wire_env_eval_client(server)
 
         seen_groups: list[list[tuple[int | None, str]]] = []
 
         def consensus(trajs: list[Trajectory]) -> list[float]:
+            self.assertEqual([t.metadata for t in trajs], [{"max_turns": 9}] * 3)
             seen_groups.append([(t.sample_index, t.text) for t in trajs])
             texts = [t.text for t in trajs]
             return [texts.count(t.text) / len(trajs) for t in trajs]
@@ -952,6 +954,7 @@ class EnvEvalClient(unittest.TestCase):
         resumed = client.evals.create(env=env, dataset="calc", models=[p], samples=3, seed=1, idempotency_key="grp-resume-1").wait()
         self.assertEqual(resumed.status, "completed")
         # GroupScorer must have seen ALL 3 samples (including reconstructed sample 0!) in order [0, 1, 2].
+        self.assertEqual(records[0]["metadata"], {"max_turns": 9, "_grad_task_max_turns": 3})
         self.assertEqual(len(seen_groups), 1)
         self.assertEqual([idx for idx, _ in seen_groups[0]], [0, 1, 2])
         self.assertEqual(seen_groups[0][0][1], "prior-answer")
