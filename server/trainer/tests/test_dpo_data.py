@@ -142,3 +142,25 @@ class PreferenceRuleTests(unittest.TestCase):
                 "rejected": answer("[100000000000000000000]", suffix),
             }
             self.assertEqual(bool(list(iter_pairs([row], [0], rule_version="auto@5"))), usable)
+
+    def test_large_numbers_in_shared_turns(self) -> None:
+        def answer(value):
+            return {"role": "assistant", "content": [{"type": "text", "text": value}]}
+
+        user = {"role": "user", "content": "Q"}
+        digits = "[18446744073709551616]"
+        row = {
+            "chosen": [user, answer(json.loads(digits))],
+            "rejected": [user, answer(digits), answer("extra")],
+        }
+
+        def usable():
+            return bool(list(iter_pairs([row], [0], rule_version="auto@5")))
+
+        self.assertFalse(usable())
+        row["prompt"] = "Q"
+        self.assertTrue(usable())
+        row["chosen"].append(answer(" "))
+        self.assertFalse(usable())
+        row["chosen"][-1] = answer("different")
+        self.assertTrue(usable())

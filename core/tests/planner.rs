@@ -752,6 +752,33 @@ fn dpo_validates_completions_after_extracting_messages() {
 }
 
 #[test]
+fn dpo_checks_ambiguous_numbers_after_stripping_shared_turns() {
+    let mut req = request(json!({"kind":"dpo"}));
+    req["split"] = json!({"eval_fraction":0});
+    let user = json!({"role":"user","content":"Q"});
+    let answer = |v: Value| json!({"role":"assistant","content":[{"type":"text","text":v}]});
+    let digits = "[18446744073709551616]";
+    let mut row = json!({
+        "chosen":[user, answer(serde_json::from_str(digits).unwrap())],
+        "rejected":[user, answer(json!(digits)), answer(json!("extra"))]
+    });
+    let err = plan(&req, &[row.clone()], 1).unwrap_err().to_string();
+    assert!(err.contains("Quote large numbers"), "{err}");
+
+    // With an explicit prompt, the shared assistant answer is retained.
+    row["prompt"] = json!("Q");
+    assert_eq!(plan(&req, &[row.clone()], 1).unwrap()["usable_records"], 1);
+    row["chosen"]
+        .as_array_mut()
+        .unwrap()
+        .push(answer(json!(" ")));
+    let err = plan(&req, &[row.clone()], 1).unwrap_err().to_string();
+    assert!(err.contains("Quote large numbers"), "{err}");
+    row["chosen"][2] = answer(json!("different"));
+    assert_eq!(plan(&req, &[row], 1).unwrap()["usable_records"], 1);
+}
+
+#[test]
 fn dpo_normalizes_text_parts_before_comparing_and_estimating() {
     let mut req = request(json!({"kind":"dpo"}));
     req["split"] = json!({"eval_fraction":0});

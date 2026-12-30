@@ -390,7 +390,11 @@ fn write_preference_text(value: &Value, out: &mut String, candidate: Option<&str
     }
 }
 
-fn check_preference_numbers(chosen: &Value, rejected: &Value) -> Result<()> {
+fn check_preference_numbers(
+    chosen: &Value,
+    rejected: &Value,
+    direct: Option<&Value>,
+) -> Result<()> {
     fn ambiguous(value: &Value, other: &Value) -> bool {
         let Some(text) = other.as_str().filter(|s| s.len() >= 20) else {
             return false;
@@ -407,9 +411,8 @@ fn check_preference_numbers(chosen: &Value, rejected: &Value) -> Result<()> {
         write_preference_text(value, &mut normal, None);
         normal != possible
     }
-    // A numeric spelling can only change eligibility if the *whole*
-    // responses could be identical. Build that alternative lazily, so the
-    // normal path never copies a pair just to check the rare ambiguous case.
+    // Build the alternate spelling lazily. A longer shared prefix can
+    // consume a completion even when the full conversations differ.
     let mut alternative = None;
     for (i, (a, b)) in array(chosen).iter().zip(array(rejected)).enumerate() {
         for (j, (x, y)) in array(&a["content"])
@@ -428,7 +431,18 @@ fn check_preference_numbers(chosen: &Value, rejected: &Value) -> Result<()> {
             }
         }
     }
-    if alternative.is_some_and(|(left, right)| left == right) {
+    let Some((left, right)) = alternative else {
+        return Ok(());
+    };
+    // Trajectory outputs already exclude the prompt. Direct pairs must
+    // undergo the same prefix removal as the ordinary spelling.
+    let (a, b) = if let Some(record) = direct {
+        let (_, a, b) = split_pair(record, true, left, right);
+        (a, b)
+    } else {
+        (left, right)
+    };
+    if a == b || empty_response(&a, true) || empty_response(&b, true) {
         return Err(invalid(
             "Quote large numbers in DPO text parts as strings to preserve their exact digits.",
         ));
@@ -471,9 +485,12 @@ fn empty_response(turns: &[Value], dpo_v5: bool) -> bool {
 }
 
 /// Full conversation preference pairs can include the prompt on both sides.
-fn pair(r: &Value, dpo_v5: bool) -> (Vec<Value>, Vec<Value>, Vec<Value>) {
-    let chosen = preference_messages(&r["chosen"], "assistant", dpo_v5);
-    let rejected = preference_messages(&r["rejected"], "assistant", dpo_v5);
+fn split_pair(
+    r: &Value,
+    dpo_v5: bool,
+    chosen: Vec<Value>,
+    rejected: Vec<Value>,
+) -> (Vec<Value>, Vec<Value>, Vec<Value>) {
     let mut n = chosen
         .iter()
         .zip(&rejected)
@@ -492,8 +509,8 @@ fn pair(r: &Value, dpo_v5: bool) -> (Vec<Value>, Vec<Value>, Vec<Value>) {
     let Some(prompt) = prompt else {
         return (
             chosen[..n].to_vec(),
-            chosen[n..].to_vec(),
-            rejected[n..].to_vec(),
+            chosen.into_iter().skip(n).collect(),
+            rejected.into_iter().skip(n).collect(),
         );
     };
     let mut prompt = preference_messages(prompt, "user", dpo_v5);
@@ -514,7 +531,11 @@ fn pair(r: &Value, dpo_v5: bool) -> (Vec<Value>, Vec<Value>, Vec<Value>) {
     } else {
         n = 0;
     }
-    (prompt, chosen[n..].to_vec(), rejected[n..].to_vec())
+    (
+        prompt,
+        chosen.into_iter().skip(n).collect(),
+        rejected.into_iter().skip(n).collect(),
+    )
 }
 
 #[derive(Default)]
@@ -758,9 +779,14 @@ pub(super) fn measure_rows(
                         || (r["chosen"].is_array() && r["rejected"].is_array()))
                 {
                     if recipe.dpo_v5 {
-                        check_preference_numbers(&r["chosen"], &r["rejected"])?;
+                        check_preference_numbers(&r["chosen"], &r["rejected"], Some(r))?;
                     }
-                    let (p, a, b) = pair(r, recipe.dpo_v5);
+                    let (p, a, b) = split_pair(
+                        r,
+                        recipe.dpo_v5,
+                        preference_messages(&r["chosen"], "assistant", recipe.dpo_v5),
+                        preference_messages(&r["rejected"], "assistant", recipe.dpo_v5),
+                    );
                     let skipped = counts.preference(&render, &p, &a, &b, eval, recipe.dpo_v5)?;
                     // Older rules counted skipped rows as usable.
                     skipped.filter(|_| recipe.dpo_v5)
@@ -917,6 +943,7 @@ pub(super) fn measure_rows(
                     check_preference_numbers(
                         &winner["output"]["turns"],
                         &loser["output"]["turns"],
+                        None,
                     )?;
                 }
                 match counts.preference(
