@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import functools
 import gzip
+import hashlib
 import json
 import math
 import os
@@ -579,5 +580,10 @@ def hf_rows(source: dict[str, Any], *, scope_ids_by_config: bool = False) -> Ite
             if meta:
                 # Undecoded media kept as metadata would stop the JSON writer; mapped fields stay as they are.
                 record["metadata"] = _json_safe(meta)
-        record.setdefault("id", f"{prefix}:{split}:{index}")
+        if "id" not in record:
+            generated = f"{prefix}:{split}:{index}"
+            if scope_ids_by_config and len(generated.encode()) > 160:
+                identity = json.dumps([repo, resolved_config, split, index]).encode()
+                generated = "hf_" + hashlib.sha256(identity).hexdigest()
+            record["id"] = generated
         yield f"row {index}", record, None

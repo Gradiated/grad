@@ -414,6 +414,38 @@ class HubScopeContractTests(unittest.TestCase):
         with mock.patch.dict(sys.modules, {"datasets": fake}), mock.patch.dict(os.environ, ONLINE):
             return hf_rows({"repo": repo})
 
+    def test_local_reader_preserves_structured_fields_and_skips_empty_rows(self) -> None:
+        row = {
+            "input": {"messages": [{"role": "user", "content": "Hi"}]},
+            "output": {"turns": [{"role": "assistant", "content": "Hello"}]},
+            "expected_output": "Hello",
+            "group_id": "g",
+        }
+        fake = fake_hf_datasets(lambda *a, **k: iter([row, {key: None for key in row}, row]))
+        source = {"repo": "org/data", "columns": {key: key for key in row}}
+        output = io.StringIO()
+        with mock.patch.dict(sys.modules, {"datasets": fake}), mock.patch.dict(os.environ, ONLINE), \
+                mock.patch("sys.stdin", io.StringIO(json.dumps(source))), mock.patch("sys.stdout", output):
+            local_hf.main()
+        first, reason, last = map(json.loads, output.getvalue().splitlines())
+        self.assertEqual(first, {**row, "id": "org/data:train:0"})
+        self.assertEqual(reason, "row 1: grad_trajectories:no_messages")
+        self.assertEqual(last, {**row, "id": "org/data:train:2"})
+
+    def test_local_generated_ids_are_bounded_and_config_specific(self) -> None:
+        fake = fake_hf_datasets(lambda *a, **k: iter([{"prompt": "p"}, {"prompt": "p", "id": "explicit"}]))
+
+        def ids(config: str) -> list[str]:
+            source = {"repo": "org/" + "a" * 60, "config": config}
+            with mock.patch.dict(sys.modules, {"datasets": fake}), mock.patch.dict(os.environ, ONLINE):
+                return [row["id"] for _, row, _ in sources.hf_rows(source, scope_ids_by_config=True)]
+
+        generated, explicit = ids("a" * 100)
+        self.assertLessEqual(len(generated), 160)
+        self.assertEqual(explicit, "explicit")
+        self.assertEqual(generated, ids("a" * 100)[0])
+        self.assertNotEqual(generated, ids("b" * 100)[0])
+
     def test_a_builder_inside_the_repo_streams(self) -> None:
         fake = fake_hf_datasets(lambda *a, **k: iter([{"prompt": "p", "completion": "c"}]))
         self.assertEqual(self.load(fake)[0]["prompt"], "p")

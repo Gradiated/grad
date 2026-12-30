@@ -148,7 +148,13 @@ pub(super) async fn work(s: &Workspace) {
     }
 }
 
-fn complete(db: &Connection, id: &str, mut job: Value, rows: Vec<Value>) -> Result<()> {
+struct ImportRows {
+    records: Vec<Value>,
+    dropped: usize,
+    reasons: Vec<String>,
+}
+
+fn complete(db: &Connection, id: &str, mut job: Value, batch: ImportRows) -> Result<()> {
     // Deleting a dataset also deletes its imports. Don't recreate it on late completion.
     if !db.query_row(
         "SELECT EXISTS(SELECT 1 FROM imports WHERE id=?)",
@@ -161,6 +167,16 @@ fn complete(db: &Connection, id: &str, mut job: Value, rows: Vec<Value>) -> Resu
         .as_object_mut()
         .and_then(|job| job.remove("dataset_metadata"))
         .ok_or_else(Problem::internal)?;
+    let rows = batch.records;
+    job["dropped_count"] = json!(batch.dropped);
+    job["drop_reasons"] = json!(batch.reasons);
+    if rows.is_empty() {
+        job["status"] = json!("failed");
+        job["error"] = json!("No usable Hugging Face records found.");
+        job["updated_at"] = json!(store::now());
+        db.execute("UPDATE imports SET body=? WHERE id=?", params![job, id])?;
+        return Ok(());
+    }
     let count = rows.len();
     let scores = rows
         .iter()
@@ -184,7 +200,7 @@ fn complete(db: &Connection, id: &str, mut job: Value, rows: Vec<Value>) -> Resu
     Ok(())
 }
 
-async fn read(s: &Workspace, source: &Value) -> Result<Vec<Value>> {
+async fn read(s: &Workspace, source: &Value) -> Result<ImportRows> {
     if ["GRAD_OFFLINE", "HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE"]
         .iter()
         .any(|key| {
@@ -249,16 +265,67 @@ async fn read(s: &Workspace, source: &Value) -> Result<Vec<Value>> {
             "Hugging Face import failed. Check the public dataset, split and workspace log.".into()
         })));
     }
-    let rows = tokio::task::spawn_blocking(move || uploads::decode(bytes, "jsonl"))
+    decode_import(bytes).await
+}
+
+async fn decode_import(bytes: Vec<u8>) -> Result<ImportRows> {
+    let mut records = tokio::task::spawn_blocking(move || uploads::decode(bytes, "jsonl"))
         .await
         .map_err(|_| Problem::internal())??;
-    validate_with(rows, formats::normalize).await
+    let mut reasons = Vec::new();
+    let total = records.len();
+    records.retain(|row| {
+        if let Some(reason) = row.as_str() {
+            if reasons.len() < 100 {
+                reasons.push(reason.to_owned());
+            }
+            return false;
+        }
+        true
+    });
+    let dropped = total - records.len();
+    if !records.is_empty() {
+        records = validate_with(records, formats::normalize).await?;
+    }
+    Ok(ImportRows {
+        records,
+        dropped,
+        reasons,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use axum::http::HeaderMap;
+
+    #[tokio::test]
+    async fn all_skipped_rows_keep_bounded_diagnostics_without_publishing() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = store::Store::open(dir.path()).unwrap();
+        let batch = decode_import(b"\"row: no_messages\"\n".repeat(101))
+            .await
+            .unwrap();
+        db.transaction(move |db| {
+            let job = json!({"dataset":"empty","dataset_metadata":{}});
+            db.execute("INSERT INTO imports VALUES('empty',?)", [&job])?;
+            complete(db, "empty", job, batch)?;
+            let result: Value =
+                db.query_row("SELECT body FROM imports WHERE id='empty'", [], |r| {
+                    r.get(0)
+                })?;
+            assert_eq!(result["status"], "failed");
+            assert_eq!(result["dropped_count"], 101);
+            assert_eq!(result["drop_reasons"].as_array().unwrap().len(), 100);
+            assert_eq!(
+                db.query_row("SELECT COUNT(*) FROM datasets", [], |r| r.get::<_, i64>(0))?,
+                0
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
 
     #[tokio::test]
     async fn interrupted_import_resumes_and_commits_one_version() {
@@ -284,9 +351,13 @@ mod tests {
         let (again, job) = db.transaction(claim).await.unwrap().unwrap();
         assert_eq!(again, id);
         assert_eq!(job["attempt"], 2);
+        let payload = br#"{"prompt":"Hi","completion":"Hello","scores":{"label":1}}
+"row 1: grad_trajectories:no_messages"
+"#;
+        let rows = decode_import(payload.to_vec()).await.unwrap();
+        let repeated_rows = decode_import(payload.to_vec()).await.unwrap();
         db.transaction(move |db| {
-            let rows = vec![json!({"prompt":"Hi","completion":"Hello","scores":{"label":1}})];
-            complete(db, &id, job.clone(), rows.clone())?;
+            complete(db, &id, job.clone(), rows)?;
             let result = |id: &str| {
                 db.query_row("SELECT body FROM imports WHERE id=?", [id], |r| {
                     r.get::<_, Value>(0)
@@ -296,11 +367,16 @@ mod tests {
             assert_eq!(first["detected_scores"], json!(["label"]));
             assert_eq!(first["imported_count"], 1);
             assert_eq!(first["dataset_version"], 1);
+            assert_eq!(first["dropped_count"], 1);
+            assert_eq!(
+                first["drop_reasons"],
+                json!(["row 1: grad_trajectories:no_messages"])
+            );
 
             let mut next = job;
             next["id"] = json!("second");
             db.execute("INSERT INTO imports VALUES('second',?)", [&next])?;
-            complete(db, "second", next, rows)?;
+            complete(db, "second", next, repeated_rows)?;
             let repeated = result("second")?;
             assert_eq!(repeated["imported_count"], 0);
             assert_eq!(repeated["dataset_version"], Value::Null);
