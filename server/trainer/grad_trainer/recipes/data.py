@@ -193,6 +193,20 @@ def _has_text(value: object) -> bool:
     )
 
 
+def _normalize_preference_text(turns: list[dict[str, Any]]) -> None:
+    """Match the planner before comparing or rendering DPO text parts."""
+    # as_messages copies the turn, but its content list still belongs to the source.
+    for turn in turns:
+        content = turn.get("content")
+        if isinstance(content, list):
+            turn["content"] = [
+                {**part, "text": json.dumps(part["text"], ensure_ascii=False, sort_keys=True)}
+                if isinstance(part, dict) and "text" in part and not isinstance(part["text"], str)
+                else part
+                for part in content
+            ]
+
+
 def _blank_response(turns: list[dict[str, Any]]) -> bool:
     # Match the planner on the completion, after stripping any shared prompt.
     for turn in turns:
@@ -200,7 +214,7 @@ def _blank_response(turns: list[dict[str, Any]]) -> bool:
             return False
         content = turn.get("content")
         if _has_text(content) or (isinstance(content, list) and any(
-            isinstance(part, dict) and (part.get("type") == "image_url" or _has_text(str(part.get("text", ""))))
+            isinstance(part, dict) and (part.get("type") == "image_url" or _has_text(part.get("text")))
             for part in content
         )):
             return False
@@ -215,13 +229,13 @@ def iter_pairs(
     The DPO rule recorded in the plan decides whether blank responses are eligible.
     """
     groups: dict[str, dict[str, list[dict[str, Any]]]] = {}
-    skip_blanks = rule_version == "auto@5"
+    dpo_v5 = rule_version == "auto@5"
 
     def valid(pair: Pair) -> Pair | None:
         prompt, chosen, rejected, rid = pair
         # A blank side disqualifies the pair even if the other side still
         # contains a full conversation. Saved rules keep the old validation order.
-        if skip_blanks and (_blank_response(chosen) or _blank_response(rejected)):
+        if dpo_v5 and (_blank_response(chosen) or _blank_response(rejected)):
             dropped[0] += 1
             return None
         chosen, rejected = _completion(chosen), _completion(rejected)
@@ -242,10 +256,15 @@ def iter_pairs(
             continue
         chosen = as_messages(chosen_raw, "assistant")
         rejected = as_messages(rejected_raw, "assistant")
-        if rec.get("prompt") is not None:
-            prompt, chosen, rejected = _strip_shared_prefix(as_messages(rec["prompt"], "user"), chosen, rejected)
-        elif rec.get("messages"):
-            prompt, chosen, rejected = _strip_shared_prefix(as_messages(rec["messages"], "user"), chosen, rejected)
+        if dpo_v5:
+            _normalize_preference_text(chosen)
+            _normalize_preference_text(rejected)
+        if rec.get("prompt") is not None or rec.get("messages"):
+            history = rec["prompt"] if rec.get("prompt") is not None else rec["messages"]
+            prompt = as_messages(history, "user")
+            if dpo_v5:
+                _normalize_preference_text(prompt)
+            prompt, chosen, rejected = _strip_shared_prefix(prompt, chosen, rejected)
         else:
             shared = common_prefix(chosen, rejected)
             prompt, chosen, rejected = chosen[:shared], chosen[shared:], rejected[shared:]
@@ -257,8 +276,14 @@ def iter_pairs(
             dropped[0] += len(sides["chosen"]) + len(sides["rejected"])
             continue
         prompt, chosen = trajectory_messages(sides["chosen"][0])
+        if dpo_v5:
+            _normalize_preference_text(prompt)
+            _normalize_preference_text(chosen)
         for rej in sides["rejected"]:
             rej_prompt, rejected = trajectory_messages(rej)
+            if dpo_v5:
+                _normalize_preference_text(rej_prompt)
+                _normalize_preference_text(rejected)
             if rej_prompt != prompt:
                 raise RecipeDataError(f"Preference group '{group_id}' has different prompts on each side.")
             if (pair := valid((prompt, chosen, rejected, group_id))) is not None:

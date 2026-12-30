@@ -1,6 +1,6 @@
 use crate::{
     invalid,
-    render::{array, text, text_tokens, Renderer, Tokens},
+    render::{array, json_text_with, text, text_tokens, Renderer, Tokens},
     request::{Recipe, Request},
     Result,
 };
@@ -273,17 +273,46 @@ fn has_target(chat: &[Value]) -> bool {
     })
 }
 
+// Python json.dumps uses scientific notation below 1e-4 and pads the
+// exponent to two digits. Keep that representation inside nested parts too.
+fn preference_scalar(value: &Value) -> String {
+    if value.is_f64() {
+        let n = value.as_f64().unwrap();
+        if (1e-9..1e-4).contains(&n.abs()) {
+            let scientific = format!("{n:e}");
+            let (mantissa, exponent) = scientific.split_once("e-").unwrap();
+            return format!("{mantissa}e-{exponent:0>2}");
+        }
+    }
+    value.to_string()
+}
+
+// Normalize text parts once, before prefix matching, pair comparison and token
+// estimation. Keep the original representation when replaying earlier rules.
+fn preference_messages(value: &Value, role: &str, dpo_v5: bool) -> Vec<Value> {
+    let mut turns = messages(value, role);
+    if dpo_v5 {
+        for turn in &mut turns {
+            if let Some(parts) = turn.get_mut("content").and_then(Value::as_array_mut) {
+                for part in parts {
+                    if let Some(v) = part.get_mut("text").filter(|v| !v.is_string()) {
+                        v.sort_all_objects();
+                        *v = Value::String(json_text_with(v, preference_scalar));
+                    }
+                }
+            }
+        }
+    }
+    turns
+}
+
 // Match iter_pairs after removing the shared prompt. Empty text can still
 // accompany a tool call or a reasoning-only completion.
 fn empty_response(turns: &[Value], dpo_v5: bool) -> bool {
     turns.is_empty()
         || (dpo_v5
             && turns.iter().all(|turn| {
-                // The trainer stringifies non-string text parts, including numeric answers.
                 text(turn).trim().is_empty()
-                    && !array(&turn["content"])
-                        .iter()
-                        .any(|part| part.get("text").is_some_and(|value| !value.is_string()))
                     && array(&turn["tool_calls"]).is_empty()
                     && ["reasoning_content", "reasoning"]
                         .iter()
@@ -293,14 +322,17 @@ fn empty_response(turns: &[Value], dpo_v5: bool) -> bool {
 
 /// Full conversation preference pairs can include the prompt on both sides.
 fn pair(r: &Value, dpo_v5: bool) -> (Vec<Value>, Vec<Value>, Vec<Value>) {
-    let chosen = messages(&r["chosen"], "assistant");
-    let rejected = messages(&r["rejected"], "assistant");
+    let chosen = preference_messages(&r["chosen"], "assistant", dpo_v5);
+    let rejected = preference_messages(&r["rejected"], "assistant", dpo_v5);
     let mut n = chosen
         .iter()
         .zip(&rejected)
         .take_while(|(a, b)| a == b)
         .count();
-    let prompt = r.get("prompt").or_else(|| r.get("messages"));
+    let prompt = r.get("prompt").or_else(|| {
+        r.get("messages")
+            .filter(|history| !dpo_v5 || !array(history).is_empty())
+    });
     let identical = dpo_v5 && n == chosen.len() && n == rejected.len();
     if identical || (prompt.is_some() && n == chosen.len().min(rejected.len())) {
         while n > 0 && chosen[n - 1]["role"] == "assistant" {
@@ -314,7 +346,7 @@ fn pair(r: &Value, dpo_v5: bool) -> (Vec<Value>, Vec<Value>, Vec<Value>) {
             rejected[n..].to_vec(),
         );
     };
-    let mut prompt = messages(prompt, "user");
+    let mut prompt = preference_messages(prompt, "user", dpo_v5);
     let prefix = &chosen[..n];
     if n > 0
         && n < chosen.len().min(rejected.len())
@@ -717,17 +749,22 @@ pub(super) fn measure_rows(
         let mut reason = "trajectory group needs one chosen and at least one rejected side";
         if let [winner] = group.chosen.as_slice() {
             let mut valid = 0;
+            let prompt = preference_messages(&winner["input"]["messages"], "user", recipe.dpo_v5);
+            let chosen =
+                preference_messages(&winner["output"]["turns"], "assistant", recipe.dpo_v5);
             for loser in &group.rejected {
-                if recipe.dpo_v5 && winner["input"]["messages"] != loser["input"]["messages"] {
+                if recipe.dpo_v5
+                    && prompt != preference_messages(&loser["input"]["messages"], "user", true)
+                {
                     return Err(invalid(format!(
                         "Preference group '{id}' has different prompts on each side."
                     )));
                 }
                 match counts.preference(
                     &render,
-                    array(&winner["input"]["messages"]),
-                    array(&winner["output"]["turns"]),
-                    array(&loser["output"]["turns"]),
+                    &prompt,
+                    &chosen,
+                    &preference_messages(&loser["output"]["turns"], "assistant", recipe.dpo_v5),
                     eval,
                     recipe.dpo_v5,
                 )? {

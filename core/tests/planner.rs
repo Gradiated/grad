@@ -752,6 +752,45 @@ fn dpo_validates_completions_after_extracting_messages() {
 }
 
 #[test]
+fn dpo_normalizes_text_parts_before_comparing_and_estimating() {
+    let mut req = request(json!({"kind":"dpo"}));
+    req["split"] = json!({"eval_fraction":0});
+    let answer = |v: Value| json!([{"role":"assistant","content":[{"type":"text","text":v}]}]);
+    let row = |a, b| json!({"prompt":"Q","chosen":answer(a),"rejected":answer(b)});
+    let same = row(json!(42), json!("42"));
+    assert!(plan(&req, &[same], 1)
+        .unwrap_err()
+        .to_string()
+        .contains("identical"));
+    for (number, rendered) in [
+        (json!(1.2e-5), "1.2e-05"),
+        (json!([1e-8]), "[1e-08]"),
+        (json!(-1e-9), "-1e-09"),
+    ] {
+        let identical = row(number, json!(rendered));
+        let error = plan(&req, &[identical], 1).unwrap_err().to_string();
+        assert!(error.contains("identical"), "{error}");
+    }
+    let distinct = row(json!(1), json!(1.0));
+    let clean = plan(&req, std::slice::from_ref(&distinct), 1).unwrap();
+    let user = json!({"role":"user","content":"Q"});
+    let blank =
+        json!({"messages":[],"chosen":[user],"rejected":[user,{"role":"assistant","content":"x"}]});
+    let mixed = plan(&req, &[distinct, blank], 1).unwrap();
+    assert_eq!(mixed["usable_records"], 1);
+    assert_eq!(mixed["estimated_tokens"], clean["estimated_tokens"]);
+    let object = json!({"answer":"x".repeat(512)});
+    let string = json!(format!("{{\"answer\": \"{}\"}}", "x".repeat(512)));
+    let structured = plan(&req, &[row(object, json!("no"))], 1).unwrap();
+    let plain = plan(&req, &[row(string, json!("no"))], 1).unwrap();
+    assert_eq!(structured["estimated_tokens"], plain["estimated_tokens"]);
+    assert!(
+        structured["estimated_tokens"].as_u64().unwrap()
+            > clean["estimated_tokens"].as_u64().unwrap()
+    );
+}
+
+#[test]
 fn dpo_mixed_dataset_counts_only_valid_preference_pairs() {
     let mut req = request(json!({"kind":"dpo"}));
     req["split"] = json!({"eval_fraction":0});

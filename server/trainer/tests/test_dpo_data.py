@@ -70,3 +70,23 @@ class PreferenceRuleTests(unittest.TestCase):
         pairs = list(iter_pairs(rows, dropped, rule_version="auto@5"))
         self.assertEqual([p[3] for p in pairs], ["numeric"])
         self.assertEqual(dropped, [2])
+
+    def test_text_part_comparison_uses_the_rendered_value(self) -> None:
+        def answer(value):
+            return [{"role": "assistant", "content": [{"type": "text", "text": value}]}]
+
+        user = {"role": "user", "content": "Q"}
+        rows = [
+            {"prompt": "Q", "chosen": answer(42), "rejected": answer("42")},
+            {"prompt": "Q", "chosen": answer(1), "rejected": answer(1.0)},
+            {"messages": [], "chosen": [user], "rejected": [user, *answer("x")]},
+            {"prompt": "Q", "chosen": answer({"answer": 42}), "rejected": answer("no")},
+        ]
+        dropped = [0]
+        pairs = list(iter_pairs(rows, dropped, rule_version="auto@5"))
+        self.assertEqual(dropped, [2])
+        self.assertEqual(pairs[0][1:3], (answer("1"), answer("1.0")))
+        self.assertEqual(pairs[1][1], answer('{"answer": 42}'))
+        self.assertEqual(rows[0]["chosen"], answer(42))
+        legacy = list(iter_pairs(rows, [0], rule_version="auto@2"))
+        self.assertEqual(legacy[0][1], answer(42))
