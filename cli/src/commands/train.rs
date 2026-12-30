@@ -706,9 +706,9 @@ async fn plan(
         ctx.global.plain,
         format!("Planning {}", sanitize_inline_text(&req.name)),
     );
+    let local = crate::local::is_workspace_endpoint(&c);
     let mut plan = c.runs().plan(&req).await?;
-    // A managed local server may still be running an older release.
-    if ctx.workspace && crate::local::selected(&ctx.global)? {
+    if local {
         plan.estimated_duration_s = 0;
     }
     if worker.is_some() {

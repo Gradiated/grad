@@ -3322,6 +3322,9 @@ pub struct RouterSplitCounts {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Run {
+    /// True for runs queued in the SQLite workspace. Workspace IDs alone do not identify the execution environment.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_workspace: Option<bool>,
     /// Execution origin. Local for a device reporting progress.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub compute: Option<String>,

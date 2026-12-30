@@ -2261,6 +2261,8 @@ export interface RouterSplitCounts {
 }
 
 export interface Run {
+  /** True for runs queued in the SQLite workspace. Workspace IDs alone do not identify the execution environment. */
+  localWorkspace?: boolean | undefined;
   /** Execution origin. Local for a device reporting progress. */
   compute?: string | undefined;
   /** The device has been asked to cancel and has not confirmed yet. */

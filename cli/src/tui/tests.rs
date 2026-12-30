@@ -404,6 +404,18 @@ fn phases_from_the_server() {
 fn local_progress_shows_measured_speed_without_a_countdown() {
     let mut m = replay(&fixture(), 640);
     m.run.workspace_id = "local".into();
+    assert!(
+        m.eta().is_some(),
+        "a PostgreSQL workspace can be named local"
+    );
+    m.workspace_endpoint = true;
+    assert!(m.eta().is_none());
+    m.workspace_endpoint = false;
+    m.run.local_workspace = Some(true);
+    assert!(m.eta().is_none());
+    m.run.local_workspace = None;
+    m.run.workspace_id = "cloud".into();
+    m.run.compute = Some("local".into());
     let t = text(&render(&m, 100, 30));
     assert!(t.contains("640 / 1,062"));
     assert!(t.contains("tok/s"));

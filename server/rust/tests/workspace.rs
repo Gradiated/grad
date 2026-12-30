@@ -553,10 +553,9 @@ async fn cursors_and_replays_keep_the_original_snapshot() {
     run["dataset_snapshot"]["id"] = json!("another-dataset");
     rejected(plan().json(&run)).await;
     run["dataset_snapshot"]["id"] = tiny["id"].clone();
-    assert_eq!(
-        json_response(api.request(Method::POST, "runs").json(&run)).await["dataset_version"],
-        1
-    );
+    let queued = json_response(api.request(Method::POST, "runs").json(&run)).await;
+    assert_eq!(queued["dataset_version"], 1);
+    assert_eq!(queued["local_workspace"], true);
     json_response(
         api.request(Method::POST, "projects")
             .json(&json!({"name":"second"})),

@@ -1182,6 +1182,53 @@ fn direct_plan_shows_the_selected_gpu() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn explicit_workspace_url_hides_legacy_duration_only_for_the_active_server() {
+    use rustix::fs::{flock, FlockOperation};
+    let srv = api();
+    let sb = Sandbox::new("legacy-duration");
+    let dir = sb.path("data/gradiated/local/workspace");
+    std::fs::create_dir_all(&dir).unwrap();
+    let port = url::Url::parse(&srv.url).unwrap().port().unwrap();
+    std::fs::write(
+        dir.join("server.json"),
+        json!({"port":port,"pid":1,"device":"mps","socket":"test.sock"}).to_string(),
+    )
+    .unwrap();
+    let plan = || {
+        let result = run(
+            sb.grad(None),
+            &[
+                "--base-url",
+                &srv.url,
+                "--api-key",
+                "grad_cli_test",
+                "train",
+                "--dataset",
+                "support-prod",
+                "--name",
+                "support-router",
+                "--recipe",
+                "router",
+                "--plan",
+                "--json",
+            ],
+        );
+        expect(&result, 0);
+        result.json()["data"]["estimated_duration_s"].clone()
+    };
+    let lock = std::fs::File::create(dir.join("server.lock")).unwrap();
+    flock(&lock, FlockOperation::LockExclusive).unwrap();
+    assert_eq!(plan(), 0);
+    drop(lock);
+    assert_eq!(
+        plan(),
+        140,
+        "stale metadata must not hide a hosted estimate"
+    );
+}
+
 #[test]
 fn train_dry_run_prints_the_plan_and_sends_the_recipe() {
     let srv = api();

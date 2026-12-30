@@ -3692,6 +3692,9 @@ components:
     Run:
       type: object
       properties:
+        local_workspace:
+          type: boolean
+          description: True for runs queued in the SQLite workspace. Workspace IDs alone do not identify the execution environment.
         compute:
           type: string
           description: Execution origin. Local for a device reporting progress.

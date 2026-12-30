@@ -118,7 +118,7 @@ class Progress:
 
     def start(self, run: Run) -> None:
         """Seed from the run object (totals, cap, current phase)."""
-        self._local = run.workspace_id == "local"
+        self._local = run.local_workspace or run.compute == "local"
         self.total = run.total_steps or self.total
         self.cap = run.max_cost_usd
         self.step = run.current_step or self.step

@@ -311,6 +311,7 @@ const MAX_LOG: usize = 500;
 /// View state of one followed run.
 pub struct Model {
     run: Run,
+    workspace_endpoint: bool,
     samples: Vec<Sample>,
     checkpoints: Vec<Checkpoint>,
     log: VecDeque<LogLine>,
@@ -347,6 +348,7 @@ impl Model {
     pub fn new(run: Run, now: i64) -> Self {
         let started = parse_ts(&run.created_at).unwrap_or(now);
         let mut m = Model {
+            workspace_endpoint: false,
             samples: Vec::new(),
             checkpoints: Vec::new(),
             log: VecDeque::new(),
@@ -819,7 +821,12 @@ impl Model {
 
     fn eta(&self) -> Option<i64> {
         let left = self.run.total_steps - self.run.current_step;
-        if self.run.workspace_id == "local" || left <= 0 || self.run.status != RunStatus::Running {
+        if self.workspace_endpoint
+            || self.run.local_workspace == Some(true)
+            || self.run.compute.as_deref() == Some("local")
+            || left <= 0
+            || self.run.status != RunStatus::Running
+        {
             return None;
         }
         self.rate(|w| w.1).map(|r| (left as f64 / r).ceil() as i64)
@@ -2186,6 +2193,7 @@ pub async fn follow(c: &Client, run: &Run, timeout: Duration) -> Result<Outcome,
         })
     };
     let mut model = Model::new(run.clone(), now_epoch());
+    model.workspace_endpoint = crate::local::is_workspace_endpoint(c);
     let mut ticker = tokio::time::interval(Duration::from_millis(200));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let deadline = Instant::now() + timeout;

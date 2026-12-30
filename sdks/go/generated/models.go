@@ -4780,6 +4780,8 @@ type RouterSplitCounts struct {
 
 // Run is generated from the OpenAPI schema.
 type Run struct {
+	// LocalWorkspace True for runs queued in the SQLite workspace. Workspace IDs alone do not identify the execution environment.
+	LocalWorkspace *bool `json:"local_workspace,omitempty"`
 	// Compute Execution origin. Local for a device reporting progress.
 	Compute *string `json:"compute,omitempty"`
 	// CancelRequested The device has been asked to cancel and has not confirmed yet.

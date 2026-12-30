@@ -215,6 +215,21 @@ fn profile_root(profile: Option<&Profile>) -> CliResult<PathBuf> {
     }
 }
 
+// Servers predating the SQLite marker are identifiable by the active
+// workspace's locked port, even for an explicit URL and API key.
+pub(crate) fn is_workspace_endpoint(client: &Client) -> bool {
+    let Ok(url) = url::Url::parse(client.base_url()) else {
+        return false;
+    };
+    url.scheme() == "http"
+        && matches!(url.host_str(), Some("127.0.0.1" | "localhost"))
+        && url.path() == "/"
+        && running()
+            .ok()
+            .flatten()
+            .is_some_and(|s| url.port_or_known_default() == Some(s.port))
+}
+
 pub(crate) async fn client() -> CliResult<Client> {
     let _guard = control::command_lock().await?;
     let path = config_path()?;
