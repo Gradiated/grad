@@ -54,7 +54,8 @@ _LABELED_CHOICE_RE = re.compile(
         (?:(?:`{3,}+|~{3,}+)(?:[\w+.-]++[ \t]*+\r?\n)?[\s*]*+)?
         (?i:the\s++)?
     )?
-    (?:(?P<label_quote>['"`‘“])(?(example)[\s*]*+|[ \t*]*+)(?i:the[ \t]++)?)?
+    # A quote immediately after a word closes that phrase ("for example").
+    (?:(?<!\w)(?P<label_quote>['"`‘“])(?(example)[\s*]*+|[ \t*]*+)(?i:the[ \t]++)?)?
     \b(?i:(?P<final>final\s++)?answer\b(?:\s++is\b)?)
     \**+\s*+[:：]?\**+\s*+
     (?:(?P<quote>['"`‘“])\s*+(?:(?i:answer)\s*+[:：]\s*+)?)?  # Final answer is "C" or "Answer: C".
@@ -240,22 +241,32 @@ def _lowercase_choice(match: re.Match[str]) -> bool:
 
 def _echoed_options(text: str) -> bool:
     """Distinguish a list of options from a leading answer that mentions another choice."""
+    # Even a partial or flattened copy may end with the benchmark instruction.
+    if text.rstrip().lower().endswith("answer with the letter of the correct option,"):
+        return True
     labels = _OPTION_MARKER_RE.finditer(text)
     first = next(labels, None)
     if first is None or first.start() != 0:
         return False
+    expected = ord(first[1]) + 1
     for marker in labels:
-        # Keep looking past initials and other incidental markers inside an option.
         pos = marker.start(1)
         while pos and text[pos - 1] in "( \t":
             pos -= 1
         if pos and text[pos - 1] in ";\r\n":
             return True
-        # Grad's lists start at A. For flattened text require matching A/B
-        # markers, excluding prose references such as "option B.".
-        if first[1] == "A" and marker[1] == "B" and first[2] == marker[2]:
-            if text[max(0, pos - 6):pos].lower() not in ("option", "choice"):
-                return True
+        # In prose, initials in "B.C." or mentions such as "option B."
+        # are not evidence of an inline list.
+        if marker[2] != first[2] or ord(marker[1]) != expected:
+            continue
+        if marker[2] == "." and re.match(r"[A-Z]\.", text[marker.end():marker.end() + 2]):
+            continue
+        if text[max(0, pos - 6):pos].lower() in ("option", "choice"):
+            continue
+        # Accept A/B or a run of three labels when the start is missing.
+        if first[1] == "A" or expected == ord(first[1]) + 2:
+            return True
+        expected += 1
     return False
 
 
