@@ -36,6 +36,10 @@ fn is_recipe_key(k: &str) -> bool {
     recipe_keys().any(|r| r == k)
 }
 
+fn is_set_key(k: &str) -> bool {
+    is_recipe_key(k) || k == "split"
+}
+
 /// The fields of a nested recipe object (`adapter`: AdapterSpec's, every
 /// variant's); None for a free-form map (`pricing`) or a scalar.
 fn nested_fields(parent: &str) -> Option<&'static [&'static str]> {
@@ -321,8 +325,8 @@ pub fn parse_str(path: &Path, raw: &str) -> CliResult<RunFile> {
 }
 
 /// Parse `KEY=VALUE` with VALUE as a YAML scalar/flow value. KEY is a recipe
-/// parameter or a dotted path into one (`adapter.merge_on_export=true`), the
-/// same fields a run file takes.
+/// parameter, `split`, or a dotted path into one (`adapter.merge_on_export=true`,
+/// `split.seed=42`), the same fields a run file takes.
 pub fn parse_set(spec: &str) -> CliResult<(String, Value)> {
     let (k, v) = spec
         .split_once('=')
@@ -330,9 +334,9 @@ pub fn parse_set(spec: &str) -> CliResult<(String, Value)> {
     let k = k.trim().to_string();
     let val = yaml_to_json(Path::new("--set"), v)?;
     let known = match k.split_once('.') {
-        None => is_recipe_key(&k),
+        None => is_set_key(&k),
         Some((parent, field)) => {
-            is_recipe_key(parent) && nested_fields(parent).is_none_or(|f| f.contains(&field))
+            is_set_key(parent) && nested_fields(parent).is_none_or(|f| f.contains(&field))
         }
     };
     if !known {
@@ -340,17 +344,25 @@ pub fn parse_set(spec: &str) -> CliResult<(String, Value)> {
             Some((parent, field)) => nested_fields(parent)
                 .and_then(|f| closest(field, f.iter().copied()))
                 .map(|c| format!("{}.{}", parent, c)),
-            // A nested field set at the top (`merge_on_export`) names its parent.
+            // A nested field set at the top (`merge_on_export`, `eval_fraction`) names its parent.
             None => recipe_keys()
+                .chain(std::iter::once("split"))
                 .find(|r| nested_fields(r).is_some_and(|f| f.contains(&k.as_str())))
-                .map(|r| format!("{}.{}", r, k)),
+                .map(|r| format!("{}.{}", r, k))
+                .or_else(|| {
+                    closest(&k, recipe_keys().chain(std::iter::once("split"))).map(str::to_string)
+                }),
         }
-        .or_else(|| closest(&k, recipe_keys()).map(str::to_string))
         .map(|c| format!(" (did you mean '{}'?)", c))
         .unwrap_or_default();
+        let kind = if k == "split" || k.starts_with("split.") {
+            "split"
+        } else {
+            "recipe"
+        };
         return Err(CliError::usage(format!(
-            "--set: unknown recipe parameter '{}'{}",
-            k, hint
+            "--set: unknown {} parameter '{}'{}",
+            kind, k, hint
         )));
     }
     Ok((k, val))
@@ -368,6 +380,30 @@ pub fn set_path(params: &mut Map<String, Value>, path: &str, val: Value) {
         *slot = json!({});
     }
     slot[field] = val;
+}
+
+/// Apply a parsed `--set` override to `rf`, routing `split` and `split.<field>`
+/// onto `rf.split` and recipe parameters onto `rf.params`.
+pub fn apply_set(rf: &mut RunFile, path: &str, val: Value) -> CliResult<()> {
+    if path == "split" {
+        rf.split = Some(val);
+    } else if let Some(field) = path.strip_prefix("split.") {
+        let mut split = match rf.split.take() {
+            None => json!({}),
+            Some(v) if v.is_object() => v,
+            Some(other) => {
+                return Err(CliError::usage(format!(
+                    "invalid split: expected mapping, got {}",
+                    other
+                )));
+            }
+        };
+        split[field] = val;
+        rf.split = Some(split);
+    } else {
+        set_path(&mut rf.params, path, val);
+    }
+    Ok(())
 }
 
 /// Assemble a typed request; field types are checked by the SDK model.
@@ -626,6 +662,71 @@ mod tests {
             "{}",
             e.message
         );
+    }
+
+    #[test]
+    fn set_flags_override_split_fields() {
+        // Preserve existing strategy and eval_fraction when overriding split.seed.
+        let mut rf = p(
+            "dataset: d\nname: n\nrecipe: sft\nsplit: {strategy: by_session, eval_fraction: 0.1, seed: 123}\n",
+        )
+        .unwrap();
+        let (k, v) = parse_set("split.seed=42").unwrap();
+        apply_set(&mut rf, &k, v).unwrap();
+        let split = build_request(rf).unwrap().split.unwrap();
+        assert_eq!(split.seed, Some(42));
+        assert_eq!(split.strategy, Some(grad_sdk::SplitSpecStrategy::BySession));
+        assert_eq!(split.eval_fraction, Some(0.1));
+
+        // Works when the run file omits split entirely.
+        let mut rf = p("dataset: d\nname: n\nrecipe: sft\n").unwrap();
+        let (k, v) = parse_set("split.seed=42").unwrap();
+        apply_set(&mut rf, &k, v).unwrap();
+        let split = build_request(rf).unwrap().split.unwrap();
+        assert_eq!(split.seed, Some(42));
+        assert_eq!(split.strategy, None);
+        assert_eq!(split.eval_fraction, None);
+
+        // Reject invalid split field and suggest close matches without falling back to top-level `split`.
+        let e = parse_set("split.foo=1").unwrap_err();
+        assert!(
+            e.message.contains("unknown split parameter 'split.foo'"),
+            "{}",
+            e.message
+        );
+        let e = parse_set("split.xy=1").unwrap_err();
+        assert!(
+            e.message.contains("unknown split parameter 'split.xy'"),
+            "{}",
+            e.message
+        );
+        assert!(!e.message.contains("did you mean 'split'"), "{}", e.message);
+        let e = parse_set("split.sed=42").unwrap_err();
+        assert!(
+            e.message.contains("did you mean 'split.seed'"),
+            "{}",
+            e.message
+        );
+        let e = parse_set("eval_fraction=0.2").unwrap_err();
+        assert!(
+            e.message.contains("did you mean 'split.eval_fraction'"),
+            "{}",
+            e.message
+        );
+        // Top-level `seed` is now a recipe key and stays distinct from `split.seed`.
+        assert_eq!(parse_set("seed=42").unwrap(), ("seed".into(), json!(42)));
+
+        // Non-object `split` in YAML fails clearly instead of being silently overwritten.
+        let mut rf = p("dataset: d\nname: n\nrecipe: sft\nsplit: \"by_session\"\n").unwrap();
+        let e = apply_set(&mut rf, "split.seed", json!(42)).unwrap_err();
+        assert!(e.message.contains("invalid split"), "{}", e.message);
+
+        // Invalid seed value is rejected during request validation.
+        let mut rf = p("dataset: d\nname: n\nrecipe: sft\n").unwrap();
+        let (k, v) = parse_set("split.seed=abc").unwrap();
+        apply_set(&mut rf, &k, v).unwrap();
+        let e = build_request(rf).unwrap_err();
+        assert!(e.message.contains("invalid split"), "{}", e.message);
     }
 
     #[test]

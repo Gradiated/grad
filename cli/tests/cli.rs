@@ -1319,6 +1319,113 @@ fn train_dry_run_prints_the_plan_and_sends_the_recipe() {
 }
 
 #[test]
+fn train_set_overrides_split_seed() {
+    let srv = MockServer::start(|r| match r.path() {
+        "/v1/runs/plan" => Reply::json(200, plan_obj()),
+        _ => Reply::problem(404, "not_found", "nope"),
+    });
+    let sb = Sandbox::new("set_split_seed");
+    let u = Some(srv.url.as_str());
+
+    std::fs::write(
+        sb.path("run.yaml"),
+        "dataset: d\nname: n\nrecipe: sft\nsplit: {strategy: by_session, eval_fraction: 0.1, seed: 123}\n",
+    )
+    .unwrap();
+    let r = run(
+        sb.grad(u),
+        &[
+            "train",
+            "-f",
+            "run.yaml",
+            "--set",
+            "split.seed=42",
+            "--plan",
+        ],
+    );
+    expect(&r, 0);
+    let body = srv.last("POST", "/v1/runs/plan").unwrap().json();
+    assert_eq!(
+        body["split"],
+        json!({"strategy": "by_session", "eval_fraction": 0.1, "seed": 42})
+    );
+
+    std::fs::write(
+        sb.path("nosplit.yaml"),
+        "dataset: d\nname: n\nrecipe: sft\n",
+    )
+    .unwrap();
+    let r = run(
+        sb.grad(u),
+        &[
+            "train",
+            "-f",
+            "nosplit.yaml",
+            "--set",
+            "split.seed=42",
+            "--plan",
+        ],
+    );
+    expect(&r, 0);
+    let body = srv.last("POST", "/v1/runs/plan").unwrap().json();
+    assert_eq!(body["split"], json!({"seed": 42}));
+
+    let r = run(
+        sb.grad(u),
+        &[
+            "train",
+            "-f",
+            "run.yaml",
+            "--set",
+            "split.seed=42",
+            "--eval-fraction",
+            "0.2",
+            "--plan",
+        ],
+    );
+    expect(&r, 0);
+    let body = srv.last("POST", "/v1/runs/plan").unwrap().json();
+    assert_eq!(
+        body["split"],
+        json!({"strategy": "by_session", "eval_fraction": 0.2, "seed": 42})
+    );
+
+    let r = run(
+        sb.grad(u),
+        &["train", "-f", "run.yaml", "--set", "split.foo=1", "--plan"],
+    );
+    expect(&r, 2);
+    assert!(r.stderr.contains("split.foo"), "{}", r.stderr);
+    assert!(
+        !r.stderr.contains("did you mean 'split.foo'"),
+        "{}",
+        r.stderr
+    );
+
+    let r = run(
+        sb.grad(u),
+        &["train", "-f", "run.yaml", "--set", "split.xy=1", "--plan"],
+    );
+    expect(&r, 2);
+    assert!(r.stderr.contains("split.xy"), "{}", r.stderr);
+    assert!(!r.stderr.contains("did you mean 'split'"), "{}", r.stderr);
+
+    let r = run(
+        sb.grad(u),
+        &[
+            "train",
+            "-f",
+            "run.yaml",
+            "--set",
+            "split.seed=abc",
+            "--plan",
+        ],
+    );
+    expect(&r, 2);
+    assert!(r.stderr.contains("invalid split"), "{}", r.stderr);
+}
+
+#[test]
 fn train_distill_and_reward_flags_and_teacher_costs() {
     let srv = MockServer::start(|r| match r.path() {
         "/v1/runs/plan" => {
