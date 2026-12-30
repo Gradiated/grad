@@ -74,7 +74,7 @@ async fn prepare(ctx: &Ctx, args: &mut Value, dir: &Path) -> CliResult<Runtime> 
             serde_json::to_writer(&mut writer, &records).map_err(std::io::Error::other)?;
             writer.flush()?;
         }
-        grad_core::plan_local_snapshot(&request, &records, saved_rule.as_deref())
+        grad_core::plan_with_rule(&request, &records, 1, saved_rule.as_deref())
     };
     args["resolved"] = plan.map_err(|e| CliError::usage(e.to_string()))?;
     if sft {

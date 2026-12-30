@@ -35,9 +35,6 @@ pub struct Recipe {
     pub dpo_v5: bool,
     #[serde(skip)]
     pub validate_dpo_rows: bool,
-    // The local trainer reads a serialization of these exact parsed values.
-    #[serde(skip)]
-    pub local_snapshot: bool,
     #[serde(skip)]
     pub image_grid: bool,
     pub kind: String,

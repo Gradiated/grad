@@ -78,6 +78,23 @@ fn dpo_validation_uses_the_same_integer_text_as_local_training() {
     let source = r#"{"prompt":"Q","chosen":[{"role":"assistant","content":[{"type":"text","text":18446744073709551617}]}],"rejected":[{"role":"assistant","content":[{"type":"text","text":"OTHER"}]}]}"#;
     std::fs::write(&path, source).unwrap();
     assert_eq!(data(&home, &args)["usable_records"], 1);
+    let preview = ["preview", "pairs.jsonl", "--recipe", "dpo", "--json"];
+    for (number, other) in [
+        ("18446744073709551617", "18446744073709551616"),
+        ("1e20", "100000000000000000000"),
+    ] {
+        let distinct = source
+            .replace("18446744073709551617", number)
+            .replace("OTHER", other);
+        std::fs::write(&path, distinct).unwrap();
+        assert_eq!(data(&home, &args)["usable_records"], 1);
+        assert!(
+            data(&home, &preview)["examples"][0]["estimated_tokens"]
+                .as_u64()
+                .unwrap()
+                > 0
+        );
+    }
     std::fs::write(&path, source.replace("OTHER", "18446744073709551617")).unwrap();
     let output = command(&home, &args);
     assert!(!output.status.success());

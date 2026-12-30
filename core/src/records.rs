@@ -277,9 +277,11 @@ fn has_target(chat: &[Value]) -> bool {
 // or dictionary use Python's quoted representation, unlike a bare text part.
 fn quoted_text(s: &str) -> String {
     use std::{fmt::Write, sync::LazyLock};
-    // Python repr escapes Unicode Other and Separator characters except ASCII space.
+    // Python 3.13 repr uses Unicode 15.1. Escape later assignments even if
+    // the regex crate already knows them, along with Other and Separator
+    // characters except ASCII space.
     static UNPRINTABLE: LazyLock<regex::Regex> =
-        LazyLock::new(|| regex::Regex::new(r"[\p{C}\p{Z}]").unwrap());
+        LazyLock::new(|| regex::Regex::new(r"[\p{C}\p{Z}\P{Age=15.1}]").unwrap());
     let quote = if s.contains('\'') && !s.contains('"') {
         '"'
     } else {
@@ -455,9 +457,9 @@ pub fn prepare_dpo_snapshot(line: &str) -> serde_json::Result<Value> {
             if needs_source(value) {
                 let mut text = String::new();
                 write_preference_text(value, &mut text, NumberSpelling::Source(raw))?;
-                if text != preference_text(value, None) {
-                    *value = Value::String(text);
-                }
+                // Resolve both integers and genuine floats while the literal
+                // is available. All consumers now see unambiguous text.
+                *value = Value::String(text);
             }
         } else if let Some(items) = value.as_array_mut() {
             let source: Vec<&RawValue> = serde_json::from_str(raw)?;
@@ -906,7 +908,7 @@ pub(super) fn measure_rows(
                         preference_messages(&r["rejected"], "assistant", recipe.dpo_v5),
                     );
                     let skipped = counts.preference(&render, &p, &a, &b, eval, recipe.dpo_v5)?;
-                    if recipe.dpo_v5 && !recipe.local_snapshot {
+                    if recipe.dpo_v5 {
                         check_preference_numbers(
                             &r["chosen"],
                             &r["rejected"],
@@ -1073,7 +1075,7 @@ pub(super) fn measure_rows(
                     eval,
                     recipe.dpo_v5,
                 )?;
-                if recipe.dpo_v5 && !recipe.local_snapshot {
+                if recipe.dpo_v5 {
                     check_preference_numbers(
                         &winner["output"]["turns"],
                         &loser["output"]["turns"],

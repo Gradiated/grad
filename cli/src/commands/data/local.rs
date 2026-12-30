@@ -165,7 +165,7 @@ pub(super) fn preview(
         options["model"] = id.into();
     }
     let mut samples = Vec::new();
-    for result in rows(path)?.take(limit) {
+    for result in checked_rows(path, recipe == "dpo")?.take(limit) {
         let (line, row) = result?;
         let mut sample = grad_core::preview_options(&row, &options)
             .map_err(|error| CliError::usage(format!("Line {line}: {error}")))?;
