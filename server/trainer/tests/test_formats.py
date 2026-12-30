@@ -1467,6 +1467,9 @@ class ConnectorEdgeCaseTests(unittest.TestCase):
             return {"type": "tool_result", "tool_use_id": cid, "content": cid.upper()}
 
         for ids, blocks, expected in (
+            ("bc", [use("a"), use("c"), result("b"), result("a"), result("c")], ["bac"]),
+            ("bc", [use("a"), use("c"), result("a"), result("b"), result("c")], ["abc"]),
+            ("abc", [use("a"), use("b"), result("a"), {"type": "text", "text": ""}, result("b"), result("c")], ["abc"]),
             ("abc", [use("a"), result("a"), use("b"), result("b"), result("c")], ["a", "bc"]),
             ("abc", [use("a"), result("a"), result("b"), result("c")], ["abc"]),
             ("b", [use("a"), use("b"), use("c"), result("a"), result("b"), result("c")], ["abc"]),
@@ -1499,6 +1502,8 @@ class ConnectorEdgeCaseTests(unittest.TestCase):
             ([{"type": "file", "name": "README.md"}], '[{"type": "file", "name": "README.md"}]'),
             (["results", {"type": "file", "name": "a"}], '["results", {"type": "file", "name": "a"}]'),
             ([{"type": "text", "text": "caption"}, {"type": "image", "data": "YWJj", "mimeType": "image/png"}], "caption"),
+            ([{"type": "image", "data": {"width": 640}}], '[{"type": "image", "data": {"width": 640}}]'),
+            ([{"type": "image", "data": "image-id"}], '[{"type": "image", "data": "image-id"}]'),
             ([{"type": "audio", "data": "YWJj", "mimeType": "audio/wav"}], ""),
             (["first", {"type": "text", "text": "second"}], "first\nsecond"),
             ([], ""),

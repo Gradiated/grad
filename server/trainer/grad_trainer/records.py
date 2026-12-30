@@ -193,19 +193,37 @@ def _result_media(block: Any) -> bool:
     kind = block.get("type")
     if kind in ("image_url", "input_audio"):
         return block.get(kind) is not None
-    if kind in ("image", "audio", "video") and "data" in block:
-        return True
+    if kind in ("image", "audio", "video") and isinstance(block.get("data"), str):
+        mime = block.get("mimeType")
+        if isinstance(mime, str) and mime.lower().startswith(f"{kind}/"):
+            return True
     return (kind in ("image", "document") and "source" in block) or (kind == "search_result" and "content" in block)
 
 
-def _group_calls(parts: list[Any], explicit: list[Any]) -> list[Any]:
+def _group_calls(parts: list[Any], explicit: list[Any], results: list[dict[str, Any]]) -> list[Any]:
     """Merge parallel calls in explicit order, keeping inline-only calls near their neighbors."""
-    indices = {str(c["id"]): i for i, c in enumerate(explicit) if isinstance(c, dict) and c.get("id")}
+    inline = _anthropic_tool_calls(parts)
+    if not inline or not explicit:
+        return inline or explicit
+    ids = [str(c["id"]) if isinstance(c, dict) and c.get("id") else "" for c in explicit]
+    indices = {cid: i for i, cid in enumerate(ids) if cid}
+    inline_ids = {c["id"] for c in inline}
+    order = {str(r["tool_use_id"]): i for i, r in enumerate(results) if r.get("tool_use_id")}
     calls = []
     start = 0
-    for call in _anthropic_tool_calls(parts):
-        index = indices.get(call["id"])
+    for call in inline:
+        cid = call["id"]
+        index = indices.get(cid)
         if index is None:
+            # Independent calls in the two lists have no mutual ordering.
+            # Break ties by result position without crossing a shared call.
+            while (
+                start < len(ids)
+                and ids[start] not in inline_ids
+                and order.get(ids[start], len(results)) < order.get(cid, -1)
+            ):
+                calls.append(explicit[start])
+                start += 1
             calls.append(call)
         elif index >= start:
             calls.extend(explicit[start:index + 1])
@@ -234,6 +252,9 @@ def turn_messages(item: dict[str, Any], default_role: str) -> list[dict[str, Any
                 positions.setdefault(str(call_id), len(groups) - 1)
         else:
             if groups[-1][1]:
+                # Blocks that would render nothing do not interrupt parallel results.
+                if kind != "tool_use" and not _has_media_parts([block]) and not _flatten_content([block]):
+                    continue
                 groups.append(([], []))
             groups[-1][0].append(block)
             if kind == "tool_use" and block.get("id"):
@@ -250,7 +271,7 @@ def turn_messages(item: dict[str, Any], default_role: str) -> list[dict[str, Any
     tool_name = item.get("name") if item.get("role", default_role) == "tool" else None
     out: list[dict[str, Any]] = []
     for (parts, results), explicit in zip(groups, calls_by_group):
-        calls = _group_calls(parts, explicit)
+        calls = _group_calls(parts, explicit, results)
         if parts or calls or once:
             turn = message({**base, **once, "content": parts, "tool_calls": calls}, default_role)
             if turn["content"] or calls or once:
