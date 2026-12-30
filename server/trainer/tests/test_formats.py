@@ -1432,12 +1432,45 @@ class ConnectorEdgeCaseTests(unittest.TestCase):
                 self.assertIn("It is 18C.", trained)
                 self.assertNotIn("<tool_response>", trained)
 
+    def test_mirrored_calls_keep_their_positions_and_explicit_arguments(self) -> None:
+        def call(cid: str) -> dict:
+            return {"id": cid, "type": "function", "function": {"name": cid, "arguments": {"query": cid}}}
+
+        blocks = [
+            {"type": "tool_use", "id": "a", "name": "a", "input": {}},
+            {"type": "tool_result", "tool_use_id": "a", "content": "first"},
+            {"type": "text", "text": "Next."},
+            {"type": "tool_use", "id": "b", "name": "b", "input": {}},
+            {"type": "tool_result", "tool_use_id": "b", "content": "second"},
+        ]
+        for calls in ([call("b"), call("a")], [call("b")]):
+            with self.subTest(calls=calls):
+                turn = {"role": "assistant", "tool_calls": calls, "content": blocks}
+                messages = coerce_messages([{"role": "user", "content": "Go."}, turn])
+                self.assertEqual([m["role"] for m in messages], ["user", "assistant", "tool", "assistant", "tool"])
+                self.assertEqual([c["id"] for c in messages[1]["tool_calls"]], ["a"])
+                self.assertEqual(messages[3]["tool_calls"], [call("b")])
+                self.assertEqual(messages[3]["content"], "Next.")
+                text = "".join(s.text for s in render_chat(messages, template_revision="gemma4@1").segments)
+                self.assertIn("response:a", text)
+                self.assertIn("response:b", text)
+                self.assertLess(text.index("first"), text.index("second"))
+
+    def test_wrapped_tool_results_retain_explicit_tool_names(self) -> None:
+        result = {"type": "tool_result", "content": "sunny"}
+        turn = {"role": "tool", "name": "weather", "content": [result]}
+        self.assertEqual(coerce_messages([turn]), [{"role": "tool", "name": "weather", "content": "sunny"}])
+        self.assertNotIn("name", coerce_messages([{**turn, "role": "assistant"}])[0])
+
     def test_anthropic_result_data_is_kept_as_json(self) -> None:
         for content, expected in (
             (0, "0"),
             (False, "false"),
             ({"city": "Zürich", "temp": 18}, '{"city": "Zürich", "temp": 18}'),
             ([{"temp": 18}], '[{"temp": 18}]'),
+            ([{"type": "file", "name": "README.md"}], '[{"type": "file", "name": "README.md"}]'),
+            (["results", {"type": "file", "name": "a"}], '["results", {"type": "file", "name": "a"}]'),
+            (["first", {"type": "text", "text": "second"}], "first\nsecond"),
             ([], ""),
             (None, ""),
         ):

@@ -541,6 +541,24 @@ class FileFormatDetectionTests(TempDirCase):
         self.assertEqual(summary.records, 2)
         self.assertEqual(records[0]["messages"][0]["role"], "user")
 
+    def test_parquet_tool_results_preserve_non_json_scalars(self) -> None:
+        from datetime import datetime
+        from decimal import Decimal
+
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        payload = {"price": Decimal("12.50"), "at": datetime(2026, 12, 1, 10, 30)}
+        result = {"type": "tool_result", "tool_use_id": "t1", "content": payload}
+        row = {"messages": [{"role": "user", "content": [result]}]}
+        path = self.tmpdir() / "tools.parquet"
+        pq.write_table(pa.Table.from_pylist([row]), path)
+        summary, records = self.run_import(path)
+        self.assertEqual((summary.records, summary.skipped), (1, 0), summary.errors)
+        tool = records[0]["messages"][0]
+        self.assertEqual((tool["role"], tool["tool_call_id"]), ("tool", "t1"))
+        self.assertEqual(json.loads(tool["content"]), {k: str(v) for k, v in payload.items()})
+
     def test_explicit_json_format_requires_an_array(self) -> None:
         path = self.tmpdir() / "import-input"
         path.write_text(json.dumps(self.RECORD))

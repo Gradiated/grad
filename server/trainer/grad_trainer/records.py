@@ -172,9 +172,28 @@ def _result_content(content: Any) -> Any:
         return ""
     if isinstance(content, str):
         return content
-    if isinstance(content, list) and any(isinstance(b, str) or (isinstance(b, dict) and ("type" in b or "text" in b)) for b in content):
-        return content
-    return json.dumps(content, ensure_ascii=False)
+    if isinstance(content, list):
+        # A file listing can have a "type" too. Only flatten a list of actual content parts.
+        if any(_result_media(b) for b in content) or all(
+            isinstance(b, str) or (
+                isinstance(b, dict) and b.get("type") in (None, "text", "input_text", "output_text")
+                and isinstance(b.get("text"), str)
+            )
+            for b in content
+        ):
+            return content
+    # Arrow returns native datetime and Decimal scalars, including inside nested structures.
+    return json.dumps(content, ensure_ascii=False, default=str)
+
+
+def _result_media(block: Any) -> bool:
+    # Preserve OpenAI media and keep unsupported Anthropic media out of training text.
+    if not isinstance(block, dict):
+        return False
+    kind = block.get("type")
+    if kind in ("image_url", "input_audio"):
+        return block.get(kind) is not None
+    return (kind in ("image", "document") and "source" in block) or (kind == "search_result" and "content" in block)
 
 
 def turn_messages(item: dict[str, Any], default_role: str) -> list[dict[str, Any]]:
@@ -184,17 +203,27 @@ def turn_messages(item: dict[str, Any], default_role: str) -> list[dict[str, Any
     content = item.get("content")
     if not isinstance(content, list) or not any(isinstance(b, dict) and b.get("type") == "tool_result" for b in content):
         return [message(item, default_role)]
-    # The turn's own calls and reasoning belong to its first message, ahead of the results.
-    once = {k: item[k] for k in ("tool_calls", "reasoning_content", "reasoning") if item.get(k)}
+    # Explicit calls may mirror inline tool_use blocks. Keep their richer data at the
+    # original block positions. Only calls without a position go on the first fragment.
+    once = {k: item[k] for k in ("reasoning_content", "reasoning") if item.get(k)}
     base = {k: v for k, v in item.items() if k not in ("tool_calls", "reasoning_content", "reasoning")}
-    if "tool_calls" in once:  # as in ``message``, these replace the calls in the content
-        content = [b for b in content if not (isinstance(b, dict) and b.get("type") == "tool_use")]
+    inline_ids = {str(b["id"]) for b in content if isinstance(b, dict) and b.get("type") == "tool_use" and b.get("id")}
+    mirrored = {}
+    for call in item.get("tool_calls") or []:
+        if isinstance(call, dict) and call.get("id") and str(call["id"]) in inline_ids:
+            mirrored[str(call["id"])] = call
+        else:
+            once.setdefault("tool_calls", []).append(call)
+    tool_name = item.get("name") if item.get("role", default_role) == "tool" else None
     out: list[dict[str, Any]] = []
     rest: list[Any] = []
 
     def flush() -> None:
         if rest or once:
-            turn = message({**base, **once, "content": list(rest)}, default_role)
+            calls = once.get("tool_calls", [])
+            for call in _anthropic_tool_calls(rest):
+                calls.append(mirrored.get(call["id"], call))
+            turn = message({**base, **once, "content": list(rest), "tool_calls": calls}, default_role)
             if turn["content"] or turn.get("tool_calls") or once:
                 out.append(turn)
             rest.clear()
@@ -204,7 +233,8 @@ def turn_messages(item: dict[str, Any], default_role: str) -> list[dict[str, Any
         if isinstance(block, dict) and block.get("type") == "tool_result":
             flush()
             call_id = block.get("tool_use_id") or item.get("tool_call_id")
-            out.append(message({"content": _result_content(block.get("content")), "tool_call_id": call_id}, "tool"))
+            result = {"content": _result_content(block.get("content")), "tool_call_id": call_id, "name": tool_name}
+            out.append(message(result, "tool"))
         else:
             rest.append(block)
     flush()
