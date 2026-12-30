@@ -645,7 +645,7 @@ class EnvEvalClient(unittest.TestCase):
             policy = CalcPolicy()
             ev = client.evals.create(env=calc_env(), tasks=tasks, models=[policy], idempotency_key="mixed-limits")
             records = next(iter(server.datasets.values()))
-            self.assertEqual([record["metadata"]["max_turns"] for record in records], [1, 3])
+            self.assertEqual([record["metadata"]["_grad_task_max_turns"] for record in records], [1, 3])
             for record in records:
                 self.assertNotIn("max_turns", record)  # DatasetRecord rejects unknown top-level fields.
             if resume:

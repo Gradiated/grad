@@ -450,6 +450,10 @@ def load_tasks(path: str | Path) -> list[Task]:
     return tasks
 
 
+# Reserved dataset wire key. Plain metadata.max_turns belongs to the grader.
+_TASK_MAX_TURNS = "_grad_task_max_turns"
+
+
 @dataclass
 class Task:
     """A prompt to attempt, for evaluations and environment rollouts.
@@ -474,12 +478,12 @@ class Task:
         max_turns = data.get("max_turns")
         metadata = dict(data.get("metadata") or {})
         seed = data.get("seed")
-        # DatasetRecord carries task-specific settings in metadata. Dispatched
-        # tasks take precedence, and graders still see the original metadata.
-        if "max_turns" not in data:
-            limit = metadata.get("max_turns")
-            if isinstance(limit, int) and not isinstance(limit, bool) and limit > 0:
-                max_turns = limit
+        # Consume the wire setting on the copy so clearing task.max_turns
+        # also clears it on the next upload. Dispatch overrides the dataset.
+        limit = metadata.pop(_TASK_MAX_TURNS, None)
+        if "max_turns" not in data and isinstance(limit, int) and not isinstance(limit, bool) and limit > 0:
+            max_turns = limit
+        # Keep seed available to graders that read the original metadata.
         if "seed" not in data and isinstance(metadata.get("seed"), Mapping):
             seed = metadata["seed"]
         return cls(
@@ -516,7 +520,7 @@ class Task:
         if self.seed:
             metadata["seed"] = self.seed
         if self.max_turns is not None:
-            metadata["max_turns"] = self.max_turns
+            metadata[_TASK_MAX_TURNS] = self.max_turns
         if metadata:
             out["metadata"] = metadata
         return out
