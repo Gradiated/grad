@@ -307,6 +307,8 @@ class ValidatorTests(unittest.TestCase):
             ("A. Print a literal \\` character.\n" + CHOICE_INSTRUCTION.replace("'", "`"), None),
             ("B. I agree with C. Smith.\nThe directions say: " + CHOICE_INSTRUCTION, "B"),
             ("A. I agree with B. Smith.\nThe directions say: " + CHOICE_INSTRUCTION, "A"),
+            ("A. Use `C:\\` as the root.\n" + CHOICE_INSTRUCTION.replace("'", "`"), None),
+            ("A. Dear Sir, B. Dear\nSir: " + CHOICE_INSTRUCTION, None),
             ("C. Mercury.\n```The `instructions` say:\n" + CHOICE_INSTRUCTION + "```", "C"),
             ("A. Run:\n```The `instructions` say:```\n" + CHOICE_INSTRUCTION, None),
             ("C. Mercury.\n````text\n```\n" + CHOICE_INSTRUCTION + "\n````", "C"),

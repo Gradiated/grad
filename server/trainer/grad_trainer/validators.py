@@ -246,9 +246,20 @@ def _inside_choice_code(prefix: str, suffix: str) -> bool:
     # run of the closing delimiter's length can enclose the directive.
     closing = re.match(r"""[ \t)*.'"’”!?]*+(`+)""", suffix)
     if closing:
-        # Consume escapes in pairs so a literal backtick cannot open a span.
-        runs = re.finditer(r"\\.|`+", prefix)
-        if sum(run[0] == closing[1] for run in runs) % 2:
+        width = len(closing[1])
+        in_span = False
+        for run in re.finditer(r"`+", prefix):
+            length = len(run[0])
+            if not in_span:
+                # A backslash can escape an opener. Inside a code span it
+                # is literal, including at the end of a Windows path.
+                pos = run.start()
+                while pos and prefix[pos - 1] == "\\":
+                    pos -= 1
+                length -= (run.start() - pos) % 2
+            if length == width:
+                in_span = not in_span
+        if in_span:
             return True
 
     fence = ""
@@ -279,9 +290,13 @@ def _echoed_options(text: str, suffix: str) -> bool:
     if last_line == directive and not _inside_choice_code(prefix, suffix):
         return True
     intro = last_line.removesuffix(directive)
-    # A separate line introducing a quotation ("The directions say:") is
-    # not a continuation of an option. Require independent list evidence.
-    quoted_directive = bool(prefix and intro != last_line and intro.rstrip().endswith((":", "：")))
+    # A quotation introduced after a complete sentence is separate from
+    # the answer. A colon alone can belong to a wrapped option ("Dear Sir:").
+    quoted_directive = (
+        intro != last_line
+        and prefix.rstrip().endswith((".", "!", "?"))
+        and intro.rstrip().endswith((":", "："))
+    )
     inline_directive = intro[-1:].isspace() and not quoted_directive
     line_end = text.find("\n")
     second = ord(first[1]) + 1
