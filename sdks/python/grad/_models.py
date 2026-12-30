@@ -708,7 +708,7 @@ class Plan(APIObject):
     estimated_tokens: int = 0
     estimated_cost_usd: float = 0.0
     estimated_duration_s: int = 0
-    """Cloud wall-clock estimate including model load, training, evals and checkpoints."""
+    """Cloud wall-clock estimate in seconds. Zero means unavailable, including for local workspaces."""
     min_gpu_memory_gb: float | None = None
     """GPU memory the run needs (the base's requirement plus a teacher loaded beside it)."""
     price_per_million_tokens: float = 0.0

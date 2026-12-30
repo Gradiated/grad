@@ -97,6 +97,8 @@ fn resolve(db: &Connection, mut req: Value) -> Result<(Value, Value)> {
         .remove("project");
     let mut plan =
         grad_core::plan(&req, &rows, version).map_err(|e| Problem::invalid(e.to_string()))?;
+    // The catalog throughput assumes a hosted H100. Local hardware varies.
+    plan["estimated_duration_s"] = 0.into();
     plan["price_per_million_tokens"] = 0.into();
     plan["estimated_cost_usd"] = 0.into();
     plan["cost_breakdown"] = json!({"train_usd":0,"teacher_usd":0,"eval_usd":0});

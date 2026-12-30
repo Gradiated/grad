@@ -29,7 +29,7 @@ ExportFormat: TypeAlias = Literal["peft_dir", "merged_hf", "gguf", "ollama"]
 
 @dataclass(kw_only=True, repr=False, eq=False)
 class LocalPlan(Plan):
-    """The resolved recipe and local device. Price and duration are Cloud estimates."""
+    """The resolved recipe and local device. Price is a Cloud estimate."""
 
     device: AttrDict
     _converters = {**Plan._converters, "device": lambda value, _: AttrDict(value)}

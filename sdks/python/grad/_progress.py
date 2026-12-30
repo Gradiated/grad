@@ -110,6 +110,7 @@ class Progress:
         self.notes: list[str] = []
         self.shown: set[str] = set()
         """Warnings already shown elsewhere (runs.create issues the plan's as Python warnings)."""
+        self._local = False
         self._rate_start: tuple[int, float] | None = None
         self._rate_last: tuple[int, float] | None = None
 
@@ -117,6 +118,7 @@ class Progress:
 
     def start(self, run: Run) -> None:
         """Seed from the run object (totals, cap, current phase)."""
+        self._local = run.workspace_id == "local"
         self.total = run.total_steps or self.total
         self.cap = run.max_cost_usd
         self.step = run.current_step or self.step
@@ -185,7 +187,7 @@ class Progress:
     @property
     def eta(self) -> float | None:
         """Seconds left from the observed step rate of this attempt."""
-        if self._rate_start is None or self._rate_last is None or not self.total:
+        if self._local or self._rate_start is None or self._rate_last is None or not self.total:
             return None
         (s0, t0), (s1, t1) = self._rate_start, self._rate_last
         if s1 <= s0 or t1 <= t0:

@@ -80,10 +80,12 @@ impl fmt::Display for PlanRunResponse {
             usd(b.teacher_usd),
             usd(b.eval_usd)
         ));
-        lines.push(format!(
-            "Duration    ~{}",
-            duration(self.estimated_duration_s)
-        ));
+        if self.estimated_duration_s > 0 {
+            lines.push(format!(
+                "Duration    ~{}",
+                duration(self.estimated_duration_s)
+            ));
+        }
         if let Some(t) = &self.teacher {
             lines.push(format!(
                 "Teacher     {}: ~{} tokens, ~{} at {}/M (included above)",

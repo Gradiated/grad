@@ -18,7 +18,9 @@ Planning resolves defaults and estimates cost without creating a run. Use a cost
 
 For SFT, Grad chooses the largest multiple of 8 up to 128 that gives at least 100 optimizer steps across the requested epochs. If none does, it uses 8. With 900 training examples after the split, one epoch gives 113 steps at batch 8. Two epochs give 114 steps at batch 16. Use `--batch-size` to override the automatic choice.
 
-The Cloud duration estimate uses SFT throughput measured at batch 128. Smaller batches can take longer than estimated because the same number of tokens requires more optimizer steps.
+Local plans show the step count and omit the duration. In JSON, `estimated_duration_s: 0` means the duration is unknown. Use `--wait` to follow training progress.
+
+The Cloud duration estimate uses SFT throughput measured on one H100 at batch 128. Smaller batches can take longer than estimated because the same number of tokens requires more optimizer steps.
 
 For a metrics chart in an MCP client with Apps support, call `grad_runs_metrics` with `{"id":"RUN_ID","max_points":200}`. The CLI accepts the same input and can write it as CSV:
 

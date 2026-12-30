@@ -401,6 +401,17 @@ fn phases_from_the_server() {
 }
 
 #[test]
+fn local_progress_shows_measured_speed_without_a_countdown() {
+    let mut m = replay(&fixture(), 640);
+    m.run.workspace_id = "local".into();
+    let t = text(&render(&m, 100, 30));
+    assert!(t.contains("640 / 1,062"));
+    assert!(t.contains("tok/s"));
+    assert!(t.contains("elapsed"));
+    assert!(!t.contains("ETA"));
+}
+
+#[test]
 fn wide_layout_mid_run() {
     let m = replay(&fixture(), 640);
     let b = render(&m, 100, 30);

@@ -819,7 +819,7 @@ impl Model {
 
     fn eta(&self) -> Option<i64> {
         let left = self.run.total_steps - self.run.current_step;
-        if left <= 0 || self.run.status != RunStatus::Running {
+        if self.run.workspace_id == "local" || left <= 0 || self.run.status != RunStatus::Running {
             return None;
         }
         self.rate(|w| w.1).map(|r| (left as f64 / r).ceil() as i64)
