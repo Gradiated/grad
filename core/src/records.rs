@@ -279,7 +279,11 @@ fn empty_response(turns: &[Value], dpo_v5: bool) -> bool {
     turns.is_empty()
         || (dpo_v5
             && turns.iter().all(|turn| {
+                // The trainer stringifies non-string text parts, including numeric answers.
                 text(turn).trim().is_empty()
+                    && !array(&turn["content"])
+                        .iter()
+                        .any(|part| part.get("text").is_some_and(|value| !value.is_string()))
                     && array(&turn["tool_calls"]).is_empty()
                     && ["reasoning_content", "reasoning"]
                         .iter()

@@ -734,6 +734,13 @@ fn dpo_validates_completions_after_extracting_messages() {
     let reasoning = json!({"prompt":"Q","chosen":[{"role":"assistant","content":"","reasoning_content":"think"}],"rejected":"no"});
     assert_eq!(plan(&req, &[reasoning], 1).unwrap()["usable_records"], 1);
 
+    let numeric = json!({"prompt":"Q","chosen":[{"role":"assistant","content":[{"type":"text","text":42}]}],"rejected":"no"});
+    let blank = json!({"prompt":"Q","chosen":"","rejected":[{"role":"user","content":"Q"},{"role":"assistant","content":"A"}]});
+    assert_eq!(
+        plan(&req, &[numeric, blank], 1).unwrap()["usable_records"],
+        1
+    );
+
     let mut rows = vec![trajectory("chosen", "Two"), trajectory("rejected", " ")];
     let error = plan(&req, &rows, 1).unwrap_err().to_string();
     assert!(error.contains("non-empty 'rejected'"), "{error}");

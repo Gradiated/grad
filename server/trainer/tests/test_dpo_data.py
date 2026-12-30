@@ -57,3 +57,16 @@ class PreferenceRuleTests(unittest.TestCase):
         self.assertEqual([p[3] for p in iter_pairs(rows, dropped, rule_version="auto@5")], ["reason"])
         self.assertEqual(dropped, [3])
         self.assertEqual(len(list(iter_pairs(rows, [0], rule_version="auto@2"))), 3)
+
+    def test_mixed_shapes_skip_blank_pairs_and_keep_renderable_text_parts(self) -> None:
+        full = [{"role": "user", "content": "Q"}, {"role": "assistant", "content": "A"}]
+        rows = [
+            {"prompt": "Q", "chosen": "", "rejected": full},
+            {"prompt": "Q", "chosen": full, "rejected": "  "},
+            {"id": "numeric", "prompt": "Q", "rejected": "B",
+             "chosen": [{"role": "assistant", "content": [{"type": "text", "text": 42}]}]},
+        ]
+        dropped = [0]
+        pairs = list(iter_pairs(rows, dropped, rule_version="auto@5"))
+        self.assertEqual([p[3] for p in pairs], ["numeric"])
+        self.assertEqual(dropped, [2])

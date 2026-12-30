@@ -200,7 +200,7 @@ def _blank_response(turns: list[dict[str, Any]]) -> bool:
             return False
         content = turn.get("content")
         if _has_text(content) or (isinstance(content, list) and any(
-            isinstance(part, dict) and (part.get("type") == "image_url" or _has_text(part.get("text")))
+            isinstance(part, dict) and (part.get("type") == "image_url" or _has_text(str(part.get("text", ""))))
             for part in content
         )):
             return False
@@ -218,13 +218,17 @@ def iter_pairs(
     skip_blanks = rule_version == "auto@5"
 
     def valid(pair: Pair) -> Pair | None:
-        prompt, chosen, rejected, _ = pair
-        if not prompt or not chosen or not rejected or chosen == rejected or (
-            skip_blanks and (_blank_response(chosen) or _blank_response(rejected))
-        ):
+        prompt, chosen, rejected, rid = pair
+        # A blank side disqualifies the pair even if the other side still
+        # contains a full conversation. Saved rules keep the old validation order.
+        if skip_blanks and (_blank_response(chosen) or _blank_response(rejected)):
             dropped[0] += 1
             return None
-        return pair
+        chosen, rejected = _completion(chosen), _completion(rejected)
+        if not prompt or not chosen or not rejected or chosen == rejected:
+            dropped[0] += 1
+            return None
+        return prompt, chosen, rejected, rid
 
     for index, rec in enumerate(records):
         rid = record_id(rec, index)
@@ -245,7 +249,7 @@ def iter_pairs(
         else:
             shared = common_prefix(chosen, rejected)
             prompt, chosen, rejected = chosen[:shared], chosen[shared:], rejected[shared:]
-        if (pair := valid((prompt, _completion(chosen), _completion(rejected), rid))) is not None:
+        if (pair := valid((prompt, chosen, rejected, rid))) is not None:
             yield pair
 
     for group_id, sides in sorted(groups.items()):
@@ -257,7 +261,7 @@ def iter_pairs(
             rej_prompt, rejected = trajectory_messages(rej)
             if rej_prompt != prompt:
                 raise RecipeDataError(f"Preference group '{group_id}' has different prompts on each side.")
-            if (pair := valid((prompt, _completion(chosen), _completion(rejected), group_id))) is not None:
+            if (pair := valid((prompt, chosen, rejected, group_id))) is not None:
                 yield pair
 
 
