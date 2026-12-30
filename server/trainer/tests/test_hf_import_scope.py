@@ -414,6 +414,27 @@ class HubScopeContractTests(unittest.TestCase):
         with mock.patch.dict(sys.modules, {"datasets": fake}), mock.patch.dict(os.environ, ONLINE):
             return hf_rows({"repo": repo})
 
+    def test_local_reader_normalizes_plain_text_and_tags_fatal_errors(self) -> None:
+        rows = [
+            {"input": "Question", "output": "Answer"},
+            {"messages": []},
+            {"prompt": "Hi", "expected_output": float("nan")},
+        ]
+        fake = fake_hf_datasets(lambda *a, **k: iter(rows))
+        output = io.StringIO()
+        with (
+            mock.patch.dict(sys.modules, {"datasets": fake}),
+            mock.patch.dict(os.environ, ONLINE),
+            mock.patch("sys.stdin", io.StringIO('{"repo":"org/data"}')),
+            mock.patch("sys.stdout", output),
+            self.assertRaises(SystemExit),
+        ):
+            local_hf.main()
+        first, skip, fatal = output.getvalue().splitlines()
+        self.assertEqual(json.loads(first), {"id": "org/data:train:0", "prompt": "Question", "completion": "Answer"})
+        self.assertEqual(json.loads(skip), "row 1: grad_trajectories:no_messages")
+        self.assertEqual(fatal, 'ERROR "row 2: cannot encode record as JSON."')
+
     def test_local_reader_preserves_structured_fields_and_skips_empty_rows(self) -> None:
         row = {
             "input": {"messages": [{"role": "user", "content": "Hi"}]},

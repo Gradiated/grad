@@ -2,7 +2,7 @@
 //! Python so a cold runtime install cannot outlive the client's POST timeout.
 use super::{datasets, formats, jobs::queue_transaction, store, Workspace};
 use crate::{
-    datasets::{validate_repo, validate_with},
+    datasets::{validate_record, validate_repo},
     error::{Problem, Result},
     executor::Trainer,
     uploads,
@@ -257,10 +257,7 @@ async fn read(s: &Workspace, source: &Value) -> Result<ImportRows> {
         ));
     }
     if !reader.0.wait().await.map_err(failed)?.success() {
-        let detail = bytes
-            .split(|&b| b == b'\n')
-            .rfind(|line| !line.is_empty())
-            .and_then(|line| serde_json::from_slice::<String>(line).ok());
+        let detail = fatal_diagnostic(&bytes);
         return Err(Problem::invalid(detail.unwrap_or_else(|| {
             "Hugging Face import failed. Check the public dataset, split and workspace log.".into()
         })));
@@ -268,36 +265,65 @@ async fn read(s: &Workspace, source: &Value) -> Result<ImportRows> {
     decode_import(bytes).await
 }
 
+fn fatal_diagnostic(bytes: &[u8]) -> Option<String> {
+    let line = bytes
+        .split(|&b| b == b'\n')
+        .rfind(|line| !line.is_empty())?;
+    serde_json::from_slice(line.strip_prefix(b"ERROR ")?).ok()
+}
+
 async fn decode_import(bytes: Vec<u8>) -> Result<ImportRows> {
-    let mut records = tokio::task::spawn_blocking(move || uploads::decode(bytes, "jsonl"))
-        .await
-        .map_err(|_| Problem::internal())??;
-    let mut reasons = Vec::new();
-    let total = records.len();
-    records.retain(|row| {
-        if let Some(reason) = row.as_str() {
-            if reasons.len() < 100 {
-                reasons.push(reason.to_owned());
+    tokio::task::spawn_blocking(move || {
+        let mut records = uploads::decode(bytes, "jsonl")?;
+        let mut reasons = Vec::new();
+        let mut dropped = 0;
+        for (index, row) in records.iter_mut().enumerate() {
+            if let Some(reason) = row.as_str() {
+                dropped += 1;
+                if reasons.len() < 100 {
+                    reasons.push(reason.to_owned());
+                }
+                continue;
             }
-            return false;
+            formats::normalize(row);
+            validate_record(row).map_err(|detail| {
+                Problem::invalid(format!("Hugging Face row {index}: {detail}"))
+            })?;
         }
-        true
-    });
-    let dropped = total - records.len();
-    if !records.is_empty() {
-        records = validate_with(records, formats::normalize).await?;
-    }
-    Ok(ImportRows {
-        records,
-        dropped,
-        reasons,
+        records.retain(|row| !row.is_string());
+        Ok(ImportRows {
+            records,
+            dropped,
+            reasons,
+        })
     })
+    .await
+    .map_err(|_| Problem::internal())?
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use axum::http::HeaderMap;
+
+    #[test]
+    fn only_a_tagged_fatal_diagnostic_explains_a_reader_failure() {
+        assert_eq!(fatal_diagnostic(br#""row 0: no_messages""#), None);
+        assert_eq!(
+            fatal_diagnostic(br#"ERROR "row 1: cannot encode""#).as_deref(),
+            Some("row 1: cannot encode")
+        );
+    }
+
+    #[tokio::test]
+    async fn validation_uses_the_original_zero_based_hub_row() {
+        let payload = br#""row 0: no_messages"
+"row 1: no_messages"
+{"prompt":"Hi","group_id":[]}
+"#;
+        let error = decode_import(payload.to_vec()).await.err().unwrap();
+        assert!(error.detail().contains("Hugging Face row 2:"));
+    }
 
     #[tokio::test]
     async fn all_skipped_rows_keep_bounded_diagnostics_without_publishing() {
