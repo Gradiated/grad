@@ -454,9 +454,9 @@ def load_tasks(path: str | Path) -> list[Task]:
 _TASK_MAX_TURNS = "_grad_task_max_turns"
 
 
-def _decode_task_metadata(value: object) -> tuple[dict[str, Any], int | None]:
+def _decode_task_metadata(value: Any) -> tuple[dict[str, Any], int | None]:
     """Separate the SDK turn limit from grader metadata without altering the stored row."""
-    metadata = dict(value) if isinstance(value, Mapping) else {}
+    metadata = dict(value or {})
     limit = metadata.pop(_TASK_MAX_TURNS, None)
     if isinstance(limit, int) and not isinstance(limit, bool) and limit > 0:
         return metadata, limit
