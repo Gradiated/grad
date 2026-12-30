@@ -43,14 +43,19 @@ _NUMBER_RE = re.compile(r"(?<!\d)-?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+
 _LABELED_CHOICE_RE = re.compile(
     r"""
     (?P<example>
-        \b(?i:example\b(?:[ \t]++(?:is|was|of)\b)?|e\.g\.)
+        # Keep conclusions like "In this example, the answer is C".
+        (?i:
+            \bfor\s++example\b | \be\.g\.
+          | \bexample\b(?:[ \t]*+[:：]|[ \t]++(?:is|was|of)\b)
+          | (?m:^[ \t]*+example\b)
+        )
         [\s:：,'"`‘“*]*+(?i:the\s++)?
     )?
     \b(?i:(?P<final>final\s++)?answer\b(?:\s++is\b)?)
     \**+\s*+[:：]?\**+\s*+
     (?:['"`‘“]\s*+(?:(?i:answer)\s*+[:：]\s*+)?)?  # Final answer is "C" or "Answer: C".
     (?:
-        \((?P<parenthesized>[A-Pa-p])\)
+        (?P<bold>\*\*)?\((?P<parenthesized>[A-Pa-p])\)(?(bold)\*\*)
       | \**+(?P<bare>
             [A-HJ-P]
           | I(?!\s++[a-z]|['’][a-z])               # Exclude "I think" and "I'm".
