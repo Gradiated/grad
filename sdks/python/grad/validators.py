@@ -106,10 +106,12 @@ _SIZING_CMD_RE = re.compile(
 # belongs to the scalar. A space after the comma always separates coordinates.
 _COMPACT_PAIR_RE = re.compile(
     r"\s*(?:[+-]\s*)?(?:√\s*)?\d{1,3},"
-    r"(?:[1-9]\d{2}(?:\.\d|[eE][+-]?\d)|\d{3}(?:\.\d+)?(?:[eE][+-]?\d+)?\s*$|\d{3}\s*\\frac\{)"
+    r"(?:[1-9]\d{2}(?:\.\d|[eE][+-]?\d)|\d{3}(?:\.\d+)?(?:[eE][+-]?\d+)?\s*$|"
+    r"\d{3}\s*\\frac\{\s*\d+\s*\}\{\s*\d+\s*\})"
 )
 _UNICODE_ROOT_RE = re.compile(r"√\s*((?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?)")
-_THOUSANDS_RE = re.compile(r"(?<![\d.])([1-9]\d{0,2}(?:,\d{3})+)(?!\d)")
+# A comma following an exponent separates values, as in (1e-2,300).
+_THOUSANDS_RE = re.compile(r"(?<![\d.])(?<!\d[eE])(?<!\d[eE][+-])([1-9]\d{0,2}(?:,\d{3})+)(?!\d)")
 _MATH_NUM_RE = re.compile(r"^(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?")
 _LATEX_IDENT_RE = re.compile(r"^\\([A-Za-z]+)")
 _ALPHA_RUN_RE = re.compile(r"^[A-Za-z]+")

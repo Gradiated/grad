@@ -95,10 +95,12 @@ _SIZING_CMD_RE = re.compile(
 # belongs to the scalar. A space after the comma always separates coordinates.
 _COMPACT_PAIR_RE = re.compile(
     r"\s*(?:[+-]\s*)?(?:√\s*)?\d{1,3},"
-    r"(?:[1-9]\d{2}(?:\.\d|[eE][+-]?\d)|\d{3}(?:\.\d+)?(?:[eE][+-]?\d+)?\s*$|\d{3}\s*\\frac\{)"
+    r"(?:[1-9]\d{2}(?:\.\d|[eE][+-]?\d)|\d{3}(?:\.\d+)?(?:[eE][+-]?\d+)?\s*$|"
+    r"\d{3}\s*\\frac\{\s*\d+\s*\}\{\s*\d+\s*\})"
 )
 _UNICODE_ROOT_RE = re.compile(r"√\s*((?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?)")
-_THOUSANDS_RE = re.compile(r"(?<![\d.])([1-9]\d{0,2}(?:,\d{3})+)(?!\d)")
+# A comma following an exponent separates values, as in (1e-2,300).
+_THOUSANDS_RE = re.compile(r"(?<![\d.])(?<!\d[eE])(?<!\d[eE][+-])([1-9]\d{0,2}(?:,\d{3})+)(?!\d)")
 _MIXED_FRAC_RE = re.compile(r"(^|[\s(\[{+\-*/=,])(\d+)\s*\\frac\{(\d+)\}\{(\d+)\}")
 _LATEX_CMD_RE = re.compile(r"\\[A-Za-z]+")
 _SHORTHAND_CMD_RE = re.compile(r"\\(?:frac|sqrt)(?![A-Za-z])")
@@ -113,6 +115,8 @@ _DEGREE_RE = re.compile(
 )
 _LEADING_ASSIGN_RE = re.compile(r"[A-Za-z](?:_\{?[A-Za-z0-9]++\}?)?\s*+=([^=]++)")
 _MATH_NUM_RE = re.compile(r"(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?")
+# Allow numeric coefficients like 1E3x, but leave identifiers like x_1E3 intact.
+_TUPLE_NUMBER_RE = re.compile(r"(?<![\w.])" + _MATH_NUM_RE.pattern)
 _LATEX_IDENT_RE = re.compile(r"\\([A-Za-z]+)")
 _ALPHA_RUN_RE = re.compile(r"[A-Za-z]+")
 
@@ -1004,8 +1008,8 @@ def _math_equal(got: str, want: str, fold_case: bool = True) -> bool:
     # of numeric tokens before dropping whitespace between tokens.
     if got.startswith(("(", "[")) and got.endswith((")", "]")) and "," in got:
         fold_case = False
-        got = _MATH_NUM_RE.sub(lambda m: m[0].lower(), got)
-        want = _MATH_NUM_RE.sub(lambda m: m[0].lower(), want)
+        got = _TUPLE_NUMBER_RE.sub(lambda m: m[0].lower(), got)
+        want = _TUPLE_NUMBER_RE.sub(lambda m: m[0].lower(), want)
     bare_got, bare_want = re.sub(r"\s+", "", got), re.sub(r"\s+", "", want)
     if bare_got == bare_want or fold_case and bare_got.lower() == bare_want.lower():
         return True
