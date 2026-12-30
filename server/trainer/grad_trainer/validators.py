@@ -54,7 +54,7 @@ _LABELED_CHOICE_RE = re.compile(
         (?:(?:`{3,}+|~{3,}+)(?:[\w+.-]++[ \t]*+\r?\n)?[\s*]*+)?
         (?i:the\s++)?
     )?
-    (?:(?P<label_quote>['"`‘“])[ \t*]*+(?i:the[ \t]++)?)?
+    (?:(?P<label_quote>['"`‘“])(?(example)[\s*]*+|[ \t*]*+)(?i:the[ \t]++)?)?
     \b(?i:(?P<final>final\s++)?answer\b(?:\s++is\b)?)
     \**+\s*+[:：]?\**+\s*+
     (?:(?P<quote>['"`‘“])\s*+(?:(?i:answer)\s*+[:：]\s*+)?)?  # Final answer is "C" or "Answer: C".
@@ -72,7 +72,7 @@ _LABELED_CHOICE_RE = re.compile(
 _BARE_CHOICE_RE = re.compile(r"\(?([A-Pa-p])[).:\s]*")
 _LEADING_CHOICE_RE = re.compile(r"\(?([A-P])[).:]")
 _CHOICE_QUOTES = {"'": "'", '"': '"', "`": "`", "‘": "’", "“": "”"}
-_OPTION_MARKER_RE = re.compile(r"(?:^|[\s;])\(?([A-P])[).:](?![A-Z]\.)")
+_OPTION_MARKER_RE = re.compile(r"(?:^|[\s;])\(?([A-P])([).:])")
 _BOXED_RE = re.compile(r"\\(?:boxed|fbox)\b")
 _BRACE_TOKEN_RE = re.compile(r"\\.|[{}]", re.DOTALL)
 _ANSWER_LINE_RE = re.compile(
@@ -251,9 +251,11 @@ def _echoed_options(text: str) -> bool:
             pos -= 1
         if pos and text[pos - 1] in ";\r\n":
             return True
-        # A flattened list has sequential labels. Prose may mention "option B."
-        if ord(marker[1]) == ord(first[1]) + 1 and text[max(0, pos - 6):pos].lower() not in ("option", "choice"):
-            return True
+        # Grad's lists start at A. For flattened text require matching A/B
+        # markers, excluding prose references such as "option B.".
+        if first[1] == "A" and marker[1] == "B" and first[2] == marker[2]:
+            if text[max(0, pos - 6):pos].lower() not in ("option", "choice"):
+                return True
     return False
 
 
