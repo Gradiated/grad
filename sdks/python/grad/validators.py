@@ -362,10 +362,15 @@ def _outer_pair(side: str) -> str | None:
         return None
     stack = []
     start = end = None
+    in_absolute = False
     for i, ch in enumerate(side):
         if ch in "([{":
             stack.append(i)
+        elif ch == "|":
+            in_absolute = not in_absolute
         elif ch == "," and stack:
+            if in_absolute:
+                return None
             start = stack[-1]
         elif ch in ")]}":
             if not stack:
@@ -376,6 +381,8 @@ def _outer_pair(side: str) -> str | None:
         return None
     if side[:start].replace("(", "").strip() or side[end + 1:].replace(")", "").strip():
         return None
+    if not all(part.strip() for part in side[start + 1:end].split(",")):
+        return None  # Leave singleton tuples to the literal comparison.
     return side[start:end + 1]
 
 
@@ -385,7 +392,8 @@ def _normalize_numbers(side: str) -> str:
     pair = _outer_pair(side.strip())
     if pair:
         side = pair
-    if not pair or (pair[0] == "(" and pair[-1] == ")" and not _COMPACT_PAIR_RE.fullmatch(pair)):
+    interval = pair is not None and (pair[0] == "[" or pair[-1] == "]")
+    if not interval and not _COMPACT_PAIR_RE.fullmatch(side.strip()):
         side = _THOUSANDS_RE.sub(lambda m: m[0].replace(",", ""), side)
     # A Unicode radical takes a whole numeric token, unlike TeX shorthand. End
     # its argument before postfix operators or a following fraction.

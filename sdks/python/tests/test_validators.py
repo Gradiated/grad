@@ -41,6 +41,18 @@ class MathEquivalenceTests(unittest.TestCase):
 
     def test_coordinate_values_and_interval_boundaries(self) -> None:
         for answer, reference, expected in (
+            ("[(1,100.5)]", "[(1100.5)]", False),
+            ("[(1,100.5)]", "[(1, 100.5)]", True),
+            ("[(1,100)]", "[(1, 100)]", True),
+            ("[|1,000|]", "[1000]", True),
+            ("[|1,000|]", "[|1000|]", True),
+            ("[|1|,100.5+0)", "[|1|,100.5)", True),
+            ("(-Infinity, 0]", "(-infinity, 0]", True),
+            ("[-INF,2)", r"[-\infty, 2)", True),
+            ("(-∞, 0]", "(-Infinity,0]", True),
+            ("(-Infinity,0]", "(Infinity,0]", False),
+            ("(1,)", "(1)", False),
+            ("(1,)", "(1,0)", False),
             ("[1,100.5+0)", "[1,100.5)", True),
             ("[1,100.5+0)", "[1,100.5]", False),
             ("[1,100+1]", "[1,101]", True),

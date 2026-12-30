@@ -679,10 +679,15 @@ def _outer_pair(side: str) -> str | None:
         return None
     stack = []
     start = end = None
+    in_absolute = False
     for i, ch in enumerate(side):
         if ch in "([{":
             stack.append(i)
+        elif ch == "|":
+            in_absolute = not in_absolute
         elif ch == "," and stack:
+            if in_absolute:
+                return None
             start = stack[-1]
         elif ch in ")]}":
             if not stack:
@@ -693,6 +698,8 @@ def _outer_pair(side: str) -> str | None:
         return None
     if side[:start].replace("(", "").strip() or side[end + 1:].replace(")", "").strip():
         return None
+    if not all(part.strip() for part in side[start + 1:end].split(",")):
+        return None  # Leave singleton tuples to the literal comparison.
     return side[start:end + 1]
 
 
@@ -702,7 +709,8 @@ def _normalize_numbers(side: str) -> str:
     pair = _outer_pair(side.strip())
     if pair:
         side = pair
-    if not pair or (pair[0] == "(" and pair[-1] == ")" and not _COMPACT_PAIR_RE.fullmatch(pair)):
+    interval = pair is not None and (pair[0] == "[" or pair[-1] == "]")
+    if not interval and not _COMPACT_PAIR_RE.fullmatch(side.strip()):
         side = _THOUSANDS_RE.sub(lambda m: m[0].replace(",", ""), side)
     # A Unicode radical takes a whole numeric token, unlike TeX shorthand. End
     # its argument before postfix operators or a following fraction.
@@ -964,6 +972,14 @@ def math_equivalence_matches(output: str, reference: str | None) -> bool:
     return _math_equal(got, want)
 
 
+def _endpoint_value(text: str) -> str:
+    """Canonicalize infinity without changing the case of symbolic coordinates."""
+    text = text.strip()
+    if re.fullmatch(r"[+-]?\s*(?:∞|\\infty|infinity|inf)", text, re.IGNORECASE):
+        return "-∞" if text.startswith("-") else "∞"
+    return text
+
+
 def _math_equal(got: str, want: str, fold_case: bool = True) -> bool:
     got, want = got.strip(), want.strip()
     if not got or not want:
@@ -974,7 +990,7 @@ def _math_equal(got: str, want: str, fold_case: bool = True) -> bool:
             return False
         # A pair contains exactly one comma. Its two scalar endpoints retain variable case.
         return all(
-            _math_equal(a, b, fold_case=False)
+            _math_equal(_endpoint_value(a), _endpoint_value(b), fold_case=False)
             for a, b in zip(got_pair[1:-1].split(","), want_pair[1:-1].split(","))
         )
     bare_got, bare_want = re.sub(r"\s+", "", got), re.sub(r"\s+", "", want)
