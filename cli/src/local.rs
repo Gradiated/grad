@@ -215,19 +215,18 @@ fn profile_root(profile: Option<&Profile>) -> CliResult<PathBuf> {
     }
 }
 
-// Servers predating the SQLite marker are identifiable by the active
-// workspace's locked port, even for an explicit URL and API key.
-pub(crate) fn is_workspace_endpoint(client: &Client) -> bool {
-    let Ok(url) = url::Url::parse(client.base_url()) else {
-        return false;
-    };
-    url.scheme() == "http"
-        && matches!(url.host_str(), Some("127.0.0.1" | "localhost"))
-        && url.path() == "/"
-        && running()
-            .ok()
-            .flatten()
-            .is_some_and(|s| url.port_or_known_default() == Some(s.port))
+/// Before the workspace marker, the SQLite readiness endpoint returned
+/// "ok" while the PostgreSQL server returned "ready". Ask the same client
+/// so explicit URLs work even when the caller uses a different data root.
+pub(crate) async fn legacy_workspace(client: &Client) -> bool {
+    config::is_loopback(client.base_url())
+        && client
+            .clone()
+            .with_max_retries(0)
+            .with_timeout(std::time::Duration::from_secs(1))
+            .health()
+            .await
+            .is_ok_and(|health| health["status"] == "ok")
 }
 
 pub(crate) async fn client() -> CliResult<Client> {

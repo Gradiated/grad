@@ -2162,6 +2162,10 @@ fn now_epoch() -> i64 {
 
 /// Follow `run` full-screen until it finishes, the user detaches, or `timeout`.
 pub async fn follow(c: &Client, run: &Run, timeout: Duration) -> Result<Outcome, CliError> {
+    let mut model = Model::new(run.clone(), now_epoch());
+    if run.local_workspace.is_none() && run.compute.is_none() && run.workspace_id == "local" {
+        model.workspace_endpoint = crate::local::legacy_workspace(c).await;
+    }
     let mut term = Term::enter()?;
     let (tx, mut rx) = unbounded_channel::<Msg>();
     let polling = Arc::new(AtomicBool::new(false));
@@ -2192,8 +2196,6 @@ pub async fn follow(c: &Client, run: &Run, timeout: Duration) -> Result<Outcome,
             }
         })
     };
-    let mut model = Model::new(run.clone(), now_epoch());
-    model.workspace_endpoint = crate::local::is_workspace_endpoint(c);
     let mut ticker = tokio::time::interval(Duration::from_millis(200));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let deadline = Instant::now() + timeout;

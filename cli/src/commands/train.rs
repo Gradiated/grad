@@ -706,9 +706,11 @@ async fn plan(
         ctx.global.plain,
         format!("Planning {}", sanitize_inline_text(&req.name)),
     );
-    let local = crate::local::is_workspace_endpoint(&c);
     let mut plan = c.runs().plan(&req).await?;
-    if local {
+    if plan.estimated_duration_s > 0
+        && plan.price_per_million_tokens == 0.0
+        && crate::local::legacy_workspace(&c).await
+    {
         plan.estimated_duration_s = 0;
     }
     if worker.is_some() {

@@ -1182,21 +1182,20 @@ fn direct_plan_shows_the_selected_gpu() {
     }
 }
 
-#[cfg(unix)]
 #[test]
-fn explicit_workspace_url_hides_legacy_duration_only_for_the_active_server() {
-    use rustix::fs::{flock, FlockOperation};
-    let srv = api();
+fn explicit_workspace_url_uses_server_response_without_local_metadata() {
     let sb = Sandbox::new("legacy-duration");
-    let dir = sb.path("data/gradiated/local/workspace");
-    std::fs::create_dir_all(&dir).unwrap();
-    let port = url::Url::parse(&srv.url).unwrap().port().unwrap();
-    std::fs::write(
-        dir.join("server.json"),
-        json!({"port":port,"pid":1,"device":"mps","socket":"test.sock"}).to_string(),
-    )
-    .unwrap();
-    let plan = || {
+    for (status, expected) in [("ok", 0), ("ready", 140)] {
+        let srv = MockServer::start(move |r| match r.path() {
+            "/health/ready" => Reply::json(200, json!({"status":status})),
+            "/v1/runs/plan" => {
+                let mut plan = plan_obj();
+                plan["price_per_million_tokens"] = 0.into();
+                plan["estimated_cost_usd"] = 0.into();
+                Reply::json(200, plan)
+            }
+            _ => handler(r),
+        });
         let result = run(
             sb.grad(None),
             &[
@@ -1216,17 +1215,8 @@ fn explicit_workspace_url_hides_legacy_duration_only_for_the_active_server() {
             ],
         );
         expect(&result, 0);
-        result.json()["data"]["estimated_duration_s"].clone()
-    };
-    let lock = std::fs::File::create(dir.join("server.lock")).unwrap();
-    flock(&lock, FlockOperation::LockExclusive).unwrap();
-    assert_eq!(plan(), 0);
-    drop(lock);
-    assert_eq!(
-        plan(),
-        140,
-        "stale metadata must not hide a hosted estimate"
-    );
+        assert_eq!(result.json()["data"]["estimated_duration_s"], expected);
+    }
 }
 
 #[test]
