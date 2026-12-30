@@ -822,6 +822,31 @@ mod tests {
     }
 
     #[test]
+    fn judge_model_schema_recognizes_blank_names_in_byte_mode() {
+        let api: Value =
+            serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/openapi.json"))).unwrap();
+        let pattern = &api["components"]["schemas"]["EvalRubricItem"]["then"]["properties"]
+            ["model"]["not"]["pattern"];
+        let blank = regex::bytes::RegexBuilder::new(pattern.as_str().unwrap())
+            .unicode(false)
+            .build()
+            .unwrap();
+        for name in [
+            "тест",
+            "quality",
+            "\u{85}\u{200a} ",
+            "\u{2028}тест\n",
+            "\u{feff}",
+        ] {
+            assert_eq!(
+                blank.is_match(name.as_bytes()),
+                name.trim().is_empty(),
+                "{name:?}"
+            );
+        }
+    }
+
+    #[test]
     fn inference_guidance_matches_the_deployment() {
         let hosted = inference_unavailable(true);
         assert_eq!(hosted.status, StatusCode::SERVICE_UNAVAILABLE);
