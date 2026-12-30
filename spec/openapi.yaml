@@ -1231,6 +1231,16 @@ components:
       required:
         - name
         - kind
+      if:
+        properties:
+          kind:
+            const: judge
+      then:
+        required:
+          - model
+        properties:
+          model:
+            pattern: '\S'
       additionalProperties: false
     EvalModelSummary:
       type: object

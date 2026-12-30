@@ -1736,6 +1736,23 @@
                         "name",
                         "kind"
                       ],
+                      "if": {
+                        "properties": {
+                          "kind": {
+                            "const": "judge"
+                          }
+                        }
+                      },
+                      "then": {
+                        "required": [
+                          "model"
+                        ],
+                        "properties": {
+                          "model": {
+                            "pattern": "\\S"
+                          }
+                        }
+                      },
                       "additionalProperties": false
                     },
                     "minItems": 1,
@@ -1938,6 +1955,23 @@
                           "name",
                           "kind"
                         ],
+                        "if": {
+                          "properties": {
+                            "kind": {
+                              "const": "judge"
+                            }
+                          }
+                        },
+                        "then": {
+                          "required": [
+                            "model"
+                          ],
+                          "properties": {
+                            "model": {
+                              "pattern": "\\S"
+                            }
+                          }
+                        },
                         "additionalProperties": false
                       },
                       "minItems": 1,
@@ -2831,6 +2865,23 @@
                         "name",
                         "kind"
                       ],
+                      "if": {
+                        "properties": {
+                          "kind": {
+                            "const": "judge"
+                          }
+                        }
+                      },
+                      "then": {
+                        "required": [
+                          "model"
+                        ],
+                        "properties": {
+                          "model": {
+                            "pattern": "\\S"
+                          }
+                        }
+                      },
                       "additionalProperties": false
                     },
                     "minItems": 1,
@@ -3033,6 +3084,23 @@
                           "name",
                           "kind"
                         ],
+                        "if": {
+                          "properties": {
+                            "kind": {
+                              "const": "judge"
+                            }
+                          }
+                        },
+                        "then": {
+                          "required": [
+                            "model"
+                          ],
+                          "properties": {
+                            "model": {
+                              "pattern": "\\S"
+                            }
+                          }
+                        },
                         "additionalProperties": false
                       },
                       "minItems": 1,
@@ -4261,6 +4329,23 @@
                 "name",
                 "kind"
               ],
+              "if": {
+                "properties": {
+                  "kind": {
+                    "const": "judge"
+                  }
+                }
+              },
+              "then": {
+                "required": [
+                  "model"
+                ],
+                "properties": {
+                  "model": {
+                    "pattern": "\\S"
+                  }
+                }
+              },
               "additionalProperties": false
             },
             "minItems": 1,
@@ -4608,6 +4693,23 @@
                 "name",
                 "kind"
               ],
+              "if": {
+                "properties": {
+                  "kind": {
+                    "const": "judge"
+                  }
+                }
+              },
+              "then": {
+                "required": [
+                  "model"
+                ],
+                "properties": {
+                  "model": {
+                    "pattern": "\\S"
+                  }
+                }
+              },
               "additionalProperties": false
             },
             "minItems": 1,
