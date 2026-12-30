@@ -101,7 +101,8 @@ _UNWRAP_CMD_RE = re.compile(
 _SIZING_CMD_RE = re.compile(
     r"\\(?:displaystyle|textstyle|scriptstyle|scriptscriptstyle|left|right|biggl|biggr|Biggl|Biggr|bigl|bigr|Bigl|Bigr|bigg|Bigg|big|Big|quad|qquad|limits|nolimits)\b"
 )
-_COMPACT_PAIR_RE = re.compile(r"^[(\[\s]*-?\d{1,3},\d{3}[\s)\]]+$")
+_COMPACT_PAIR_RE = re.compile(r"[(\[][\s(\[]*(?:[+-]\s*)?(?:√\s*)?\d{1,3},\d{3}[\s)\]]*[)\]]")
+_UNICODE_ROOT_RE = re.compile(r"√\s*((?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?)")
 _THOUSANDS_RE = re.compile(r"(?<![\d.])([1-9]\d{0,2}(?:,\d{3})+)(?!\d)")
 _MATH_NUM_RE = re.compile(r"^(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?")
 _LATEX_IDENT_RE = re.compile(r"^\\([A-Za-z]+)")
@@ -349,6 +350,15 @@ def _expand_repeating_decimals(s: str) -> str:
     return _REPEATING_DEC_RE.sub(_repl, s)
 
 
+def _normalize_numbers(side: str) -> str:
+    # Decide whether a comma separates coordinates before consuming a grouped number.
+    if not _COMPACT_PAIR_RE.fullmatch(side.strip()):
+        side = _THOUSANDS_RE.sub(lambda m: m[0].replace(",", ""), side)
+    # A Unicode radical takes a whole numeric token, unlike TeX shorthand. End
+    # its argument before postfix operators or a following fraction.
+    return _UNICODE_ROOT_RE.sub(r"\\sqrt{\1}", side).replace("√", "\\sqrt ")
+
+
 def _normalize_math_raw(raw: str) -> str:
     s = raw.strip()
     s = re.sub(r"^\*\*([\s\S]*)\*\*$", r"\1", s).strip()
@@ -382,13 +392,8 @@ def _normalize_math_raw(raw: str) -> str:
     s = re.sub(r"\\ge\b", r"\\geq", s)
     s = re.sub(r"\\ne\b", r"\\neq", s)
     s = _normalize_latex_shorthand(s)
-    # A Unicode radical takes a whole number. Applying the TeX single-token
-    # shorthand first would read √100 as the square root of 1 followed by 00.
-    s = s.replace("\u221a", "\\sqrt ")
+    s = "=".join(_normalize_numbers(side) for side in s.split("="))
     s = _expand_mixed_numbers(s)
-    is_compact_pair = bool(_COMPACT_PAIR_RE.match(s)) and s[0] in "([" and s[-1] in ")]"
-    if not is_compact_pair:
-        s = _THOUSANDS_RE.sub(lambda m: m.group(0).replace(",", ""), s)
     return s.strip()
 
 

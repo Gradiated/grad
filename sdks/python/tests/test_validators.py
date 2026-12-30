@@ -24,6 +24,21 @@ class MathEquivalenceTests(unittest.TestCase):
         self.assertEqual(self.v("√100", "0"), 0.0)
         self.assertEqual(self.v("30degrees", "30"), 0.0)
 
+    def test_numeric_radicals_keep_tuple_separators_and_following_operators(self) -> None:
+        for answer, reference in (
+            ("x=(1,100)", "(1,100)"), ("(1,100) = x", "x = (1, 100)"),
+            ("(√4,300)", "(2,300)"), ("x = (√4,300)", "(2,300)"),
+            ("√9!", "6"), (r"√2\frac{1}{2}", r"\sqrt{2}/2"),
+            ("√10,000", "100"), ("√.25", "0.5"), ("√2.5e+2", r"\sqrt{250}"),
+        ):
+            with self.subTest(answer=answer, reference=reference):
+                self.assertEqual(self.v(answer, reference), 1.0)
+                self.assertEqual(self.v(reference, answer), 1.0)
+        self.assertEqual(self.v("x=(1,100)", "1100"), 0.0)
+        self.assertEqual(self.v("(√4,300)", "√4300"), 0.0)
+        self.assertEqual(self.v("√9!", r"\sqrt{9!}"), 0.0)
+        self.assertEqual(self.v(r"√2\frac{1}{2}", "√2.5"), 0.0)
+
     def test_math_grades_only_answers_after_reasoning(self) -> None:
         for opening in ("<think>", ""):
             trace = opening + r"\boxed{7}</think>"
