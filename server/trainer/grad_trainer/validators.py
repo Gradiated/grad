@@ -246,10 +246,15 @@ def _echoed_options(text: str) -> bool:
     first = next(labels, None)
     if first is None or first.start() != 0:
         return False
-    # A quoted instruction alone is not a list. Require a second marker.
-    instruction = text.rstrip().lower().endswith("answer with the letter of the correct option,")
+    # The benchmark puts its directive on a separate line. A fragment
+    # can include just the last option. An inline quotation needs more evidence.
+    directive = "answer with the letter of the correct option,"
+    last_line = text.rstrip().rpartition("\n")[2].strip().lower()
+    if last_line == directive:
+        return True
     line_end = text.find("\n")
-    expected = ord(first[1]) + 1
+    second = ord(first[1]) + 1
+    seen_second = False
     for marker in labels:
         pos = marker.start(1)
         while pos and text[pos - 1] in "( \t":
@@ -260,18 +265,22 @@ def _echoed_options(text: str) -> bool:
         # Initials in later explanatory prose should not erase a choice.
         if line_end != -1 and marker.start(1) > line_end:
             continue
-        if marker[2] != first[2] or ord(marker[1]) != expected:
+        if marker[2] != first[2]:
             continue
         if text[max(0, pos - 6):pos].lower() in ("option", "choice"):
             continue
-        # A third sequential marker confirms ambiguous pairs such as
-        # "A. Canada B.U.S. C. Mexico", where B. could start an abbreviation.
-        if instruction or expected == ord(first[1]) + 2:
+        # Skip two-letter initials like B.C. without consuming the next
+        # expected label. A compact B.U.S. can be B. followed by U.S.
+        tail = text[marker.end():marker.end() + 4]
+        initials = marker[2] == "." and re.match(r"[A-Z]\.", tail)
+        if initials and not re.match(r"[A-Z]\.", tail[2:]):
+            continue
+        if seen_second and ord(marker[1]) == second + 1:
             return True
-        abbreviation = marker[2] == "." and re.match(r"[A-Z]\.", text[marker.end():marker.end() + 2])
-        if first[1] == "A" and not abbreviation:
-            return True
-        expected += 1
+        if ord(marker[1]) == second:
+            if last_line.endswith(directive) or (first[1] == "A" and not initials):
+                return True
+            seen_second = True
     return False
 
 
