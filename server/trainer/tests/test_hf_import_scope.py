@@ -476,12 +476,19 @@ class HubScopeContractTests(unittest.TestCase):
         audio = {"type": "input_audio", "input_audio": {"data": "AA==", "format": "wav"}, "text": ""}
         audio_prompt = [{"role": "user", "content": [audio, {"type": "text", "text": "Question"}]}]
         spaced = [{"role": "user", "content": [{"text": "red "}, {"text": "blue"}]}]
+        inkling = [{"role": "user", "content": [{"type": "input_text", "text": "Question"}]}]
+        system = [{"role": "system", "content": "Reply in French"}, *user]
+        system_parts = [{"role": "system", "content": [
+            {"type": "text", "text": "Reply in "}, {"type": "text", "text": "French"},
+        ]}, *user]
         pair = {"input": "Question", "output": "Answer"}
         cases = [
             ({"messages": user, "prompt": user}, {"expected_output": "Answer"}),
             ({"messages": user, "prompt": other}, {}),
             ({"prompt": user}, {"completion": "Answer"}),
             ({"prompt": parts}, {"completion": "Answer"}),
+            ({"prompt": inkling}, {"completion": "Answer"}),
+            ({"prompt": system_parts, "messages": system}, {"expected_output": "Answer"}),
             ({"prompt": chat, "messages": chat}, {"expected_output": "Answer"}),
             ({"prompt": chat}, {}),
             ({"prompt": [{**user[0], "tool_calls": []}]}, {"completion": "Answer"}),

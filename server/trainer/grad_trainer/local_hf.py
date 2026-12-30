@@ -32,18 +32,20 @@ def _matches_text_prompt(explicit: object, prompt: str, messages: list[dict]) ->
     if turns == messages:
         return True
 
-    # Only reduce text when Grad and Gemma (which trims each part) agree.
-    for turn in turns:
+    # Gemma joins the leading system message before trimming, but trims other parts separately.
+    for index, turn in enumerate(turns):
         content = turn.get("content")
         if not isinstance(content, list):
             continue
         if not all(
-            isinstance(part, dict) and part.get("type", "text") == "text" and isinstance(part.get("text"), str)
+            isinstance(part, dict) and part.get("type", "text") in ("text", "input_text")
+            and isinstance(part.get("text"), str)
             for part in content
         ):
             return False
         text = "".join(part["text"] for part in content)
-        if text.strip() != "".join(part["text"].strip() for part in content):
+        leading_system = index == 0 and turn.get("role") == "system"
+        if not leading_system and text.strip() != "".join(part["text"].strip() for part in content):
             return False
         turn["content"] = text
 
