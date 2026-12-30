@@ -356,9 +356,36 @@ def _expand_repeating_decimals(s: str) -> str:
     return _REPEATING_DEC_RE.sub(_repl, s)
 
 
+def _outer_pair(side: str) -> str | None:
+    """Find the brackets enclosing a single comma, ignoring only outer parentheses."""
+    if side.count(",") != 1 or side[0] not in "([" or side[-1] not in ")]":
+        return None
+    stack = []
+    start = end = None
+    for i, ch in enumerate(side):
+        if ch in "([{":
+            stack.append(i)
+        elif ch == "," and stack:
+            start = stack[-1]
+        elif ch in ")]}":
+            if not stack:
+                return None
+            if stack.pop() == start:
+                end = i
+    if stack or start is None or end is None or side[start] not in "([" or side[end] not in ")]":
+        return None
+    if side[:start].replace("(", "").strip() or side[end + 1:].replace(")", "").strip():
+        return None
+    return side[start:end + 1]
+
+
 def _normalize_numbers(side: str) -> str:
-    # Decide whether a comma separates coordinates before consuming a grouped number.
-    if not _COMPACT_PAIR_RE.fullmatch(side.strip()):
+    # Square brackets identify an interval even with arithmetic endpoints.
+    # Round brackets also group scalar expressions such as (1,000*2).
+    pair = _outer_pair(side.strip())
+    if pair:
+        side = pair
+    if not pair or (pair[0] == "(" and pair[-1] == ")" and not _COMPACT_PAIR_RE.fullmatch(pair)):
         side = _THOUSANDS_RE.sub(lambda m: m[0].replace(",", ""), side)
     # A Unicode radical takes a whole numeric token, unlike TeX shorthand. End
     # its argument before postfix operators or a following fraction.

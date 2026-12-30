@@ -41,6 +41,18 @@ class MathEquivalenceTests(unittest.TestCase):
 
     def test_coordinate_values_and_interval_boundaries(self) -> None:
         for answer, reference, expected in (
+            ("[1,100.5+0)", "[1,100.5)", True),
+            ("[1,100.5+0)", "[1,100.5]", False),
+            ("[1,100+1]", "[1,101]", True),
+            ("((1,100.5))", "((1,100.50))", True),
+            ("x=(([1,100.5+0)))", "[1,100.50)", True),
+            ("((1,100.5])", "(1, 100.5)", False),
+            ("((1,100.5))", "((1, 100.50))", True),
+            ("((1,100.5))", "(1, 100.50)", True),
+            ("((1,100.5))", "1100.5", False),
+            ("(X, 1/2)", "(x, 0.5)", False),
+            ("(X, 1/2)", "(X, 0.5)", True),
+            ("(X, 1/2)", "(x, 1/2)", False),
             ("[1,100.5]", r"[1,100\frac{1}{2}]", True),
             ("[1, 100.5]", r"[1,100\frac{1}{2}]", True),
             (r"(1,100\frac{2}{4})", r"(1,100\frac{1}{2})", True),

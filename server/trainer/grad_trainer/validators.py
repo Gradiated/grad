@@ -673,9 +673,36 @@ def _brace_shorthand(text: str, depth: int = 0) -> str:
     return "".join(out)
 
 
+def _outer_pair(side: str) -> str | None:
+    """Find the brackets enclosing a single comma, ignoring only outer parentheses."""
+    if side.count(",") != 1 or side[0] not in "([" or side[-1] not in ")]":
+        return None
+    stack = []
+    start = end = None
+    for i, ch in enumerate(side):
+        if ch in "([{":
+            stack.append(i)
+        elif ch == "," and stack:
+            start = stack[-1]
+        elif ch in ")]}":
+            if not stack:
+                return None
+            if stack.pop() == start:
+                end = i
+    if stack or start is None or end is None or side[start] not in "([" or side[end] not in ")]":
+        return None
+    if side[:start].replace("(", "").strip() or side[end + 1:].replace(")", "").strip():
+        return None
+    return side[start:end + 1]
+
+
 def _normalize_numbers(side: str) -> str:
-    # Decide whether a comma separates coordinates before consuming a grouped number.
-    if not _COMPACT_PAIR_RE.fullmatch(side.strip()):
+    # Square brackets identify an interval even with arithmetic endpoints.
+    # Round brackets also group scalar expressions such as (1,000*2).
+    pair = _outer_pair(side.strip())
+    if pair:
+        side = pair
+    if not pair or (pair[0] == "(" and pair[-1] == ")" and not _COMPACT_PAIR_RE.fullmatch(pair)):
         side = _THOUSANDS_RE.sub(lambda m: m[0].replace(",", ""), side)
     # A Unicode radical takes a whole numeric token, unlike TeX shorthand. End
     # its argument before postfix operators or a following fraction.
@@ -937,38 +964,22 @@ def math_equivalence_matches(output: str, reference: str | None) -> bool:
     return _math_equal(got, want)
 
 
-def _pair_parts(side: str) -> tuple[str, str] | None:
-    """Only a single outer comma separates the two coordinates."""
-    if side.count(",") != 1 or side[0] not in "([" or side[-1] not in ")]":
-        return None
-    left, right = side[1:-1].split(",")
-    for part in (left, right):
-        depth = 0
-        for ch in part:
-            if ch in "([{":
-                depth += 1
-            elif ch in ")]}":
-                depth -= 1
-                if depth < 0:
-                    return None
-        if depth:
-            return None
-    return left, right
-
-
 def _math_equal(got: str, want: str, fold_case: bool = True) -> bool:
     got, want = got.strip(), want.strip()
     if not got or not want:
         return False
+    got_pair, want_pair = _outer_pair(got), _outer_pair(want)
+    if got_pair is not None or want_pair is not None:
+        if not got_pair or not want_pair or got_pair[0] != want_pair[0] or got_pair[-1] != want_pair[-1]:
+            return False
+        # A pair contains exactly one comma. Its two scalar endpoints retain variable case.
+        return all(
+            _math_equal(a, b, fold_case=False)
+            for a, b in zip(got_pair[1:-1].split(","), want_pair[1:-1].split(","))
+        )
     bare_got, bare_want = re.sub(r"\s+", "", got), re.sub(r"\s+", "", want)
     if bare_got == bare_want or fold_case and bare_got.lower() == bare_want.lower():
         return True
-    got_pair, want_pair = _pair_parts(got), _pair_parts(want)
-    if got_pair is not None or want_pair is not None:
-        if got_pair is None or want_pair is None or got[0] != want[0] or got[-1] != want[-1]:
-            return False
-        # Each pair has exactly one comma, so these are scalar comparisons.
-        return all(_math_equal(a, b, fold_case) for a, b in zip(got_pair, want_pair))
     got_val = _eval_math(got)
     want_val = _eval_math(want)
     if got_val is not None and want_val is not None:
