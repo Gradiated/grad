@@ -802,6 +802,24 @@ fn dpo_normalizes_text_parts_before_comparing_and_estimating() {
     let large: Value = serde_json::from_str(r#"{"prompt":"Q","chosen":[{"role":"assistant","content":[{"type":"text","text":18446744073709551616}]}],"rejected":[{"role":"assistant","content":[{"type":"text","text":"18446744073709551616"}]}]}"#).unwrap();
     let err = plan(&req, &[large], 1).unwrap_err().to_string();
     assert!(err.contains("Quote large numbers"), "{err}");
+    for (payload, rendered) in [
+        ("[18446744073709551616]", "[18446744073709551616]"),
+        (
+            r#"{"a":[-18446744073709551616,18446744073709551617]}"#,
+            "{'a': [-18446744073709551616, 18446744073709551617]}",
+        ),
+    ] {
+        let nested: Value = serde_json::from_str(payload).unwrap();
+        for pair in [
+            row(nested.clone(), json!(rendered)),
+            row(json!(rendered), nested.clone()),
+        ] {
+            let err = plan(&req, &[pair], 1).unwrap_err().to_string();
+            assert!(err.contains("Quote large numbers"), "{err}");
+        }
+        let different = row(nested, json!(format!("{rendered} more")));
+        assert_eq!(plan(&req, &[different], 1).unwrap()["usable_records"], 1);
+    }
     for value in [1e20, -1e20, 1e30] {
         let float = row(json!(value), json!("different"));
         assert_eq!(plan(&req, &[float], 1).unwrap()["usable_records"], 1);

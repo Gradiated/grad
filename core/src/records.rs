@@ -313,56 +313,99 @@ fn quoted_text(s: &str) -> String {
     out
 }
 
-fn preference_text(value: &Value) -> String {
+// serde_json may have rounded an oversized integer to a float before the
+// planner sees it. During comparison only, check whether the other response
+// spells that same number as an integer at this exact position in the text.
+fn possible_integer(n: f64, remaining: &str) -> Option<&str> {
+    if n > i64::MIN as f64 && n < u64::MAX as f64 {
+        return None;
+    }
+    let digits = remaining.strip_prefix('-').unwrap_or(remaining);
+    // Bound the lookahead even for long runs of digits. A finite f64 has
+    // at most 309 integer digits and an overflowing i64 has at least 19.
+    let len = digits
+        .bytes()
+        .take(310)
+        .take_while(u8::is_ascii_digit)
+        .count();
+    if !(19..=309).contains(&len) {
+        return None;
+    }
+    let token = &remaining[..remaining.len() - digits.len() + len];
+    let parsed = serde_json::from_str::<serde_json::Number>(token).ok()?;
+    (parsed.is_f64() && parsed.as_f64() == Some(n)).then_some(token)
+}
+
+// Use one renderer for ordinary text and for checking ambiguous numeric
+// spellings. Only numeric nodes can match alternate digits, never quoted
+// strings or object keys.
+fn write_preference_text(value: &Value, out: &mut String, candidate: Option<&str>) {
     match value {
-        Value::Bool(true) => "True".into(),
-        Value::Bool(false) => "False".into(),
-        Value::Null => "None".into(),
-        Value::String(s) => quoted_text(s),
+        Value::Bool(true) => out.push_str("True"),
+        Value::Bool(false) => out.push_str("False"),
+        Value::Null => out.push_str("None"),
+        Value::String(s) => out.push_str(&quoted_text(s)),
         Value::Array(values) => {
-            let parts = values.iter().map(preference_text).collect::<Vec<_>>();
-            format!("[{}]", parts.join(", "))
+            out.push('[');
+            for (index, item) in values.iter().enumerate() {
+                if index > 0 {
+                    out.push_str(", ");
+                }
+                write_preference_text(item, out, candidate);
+            }
+            out.push(']');
         }
         Value::Object(object) => {
-            let fields = object
-                .iter()
-                .map(|(key, val)| format!("{}: {}", quoted_text(key), preference_text(val)))
-                .collect::<Vec<_>>();
-            format!("{{{}}}", fields.join(", "))
+            out.push('{');
+            for (index, (key, val)) in object.iter().enumerate() {
+                if index > 0 {
+                    out.push_str(", ");
+                }
+                out.push_str(&quoted_text(key));
+                out.push_str(": ");
+                write_preference_text(val, out, candidate);
+            }
+            out.push('}');
         }
         Value::Number(n) if n.is_f64() => {
             let f = n.as_f64().unwrap();
+            if let Some(token) = candidate
+                .and_then(|s| s.get(out.len()..))
+                .and_then(|s| possible_integer(f, s))
+            {
+                out.push_str(token);
+                return;
+            }
             // Python switches to scientific notation below 1e-4 and pads
             // the exponent to at least two digits.
             if (1e-9..1e-4).contains(&f.abs()) {
                 let scientific = format!("{f:e}");
                 let (mantissa, exponent) = scientific.split_once("e-").unwrap();
-                format!("{mantissa}e-{exponent:0>2}")
+                out.push_str(&format!("{mantissa}e-{exponent:0>2}"));
             } else {
-                n.to_string()
+                out.push_str(&n.to_string());
             }
         }
-        Value::Number(n) => n.to_string(),
+        Value::Number(n) => out.push_str(&n.to_string()),
     }
 }
 
-// The JSON reader may have rounded an oversized integer to a float. When
-// the opposite text is an integer with that same rounded value, we cannot
-// establish that the two answers differ. Leave ordinary floats alone.
 fn check_preference_numbers(chosen: &Value, rejected: &Value) -> Result<()> {
-    fn ambiguous(number: &Value, other: &Value) -> bool {
-        let Some(digits) = other.as_str().filter(|s| s.len() >= 20) else {
+    fn ambiguous(value: &Value, other: &Value) -> bool {
+        let Some(text) = other.as_str().filter(|s| s.len() >= 20) else {
             return false;
         };
-        let Some(n) = number.as_f64().filter(|_| number.is_f64()) else {
+        if value.is_string() || !text.as_bytes().iter().any(u8::is_ascii_digit) {
             return false;
-        };
-        (n <= i64::MIN as f64 || n >= u64::MAX as f64)
-            && digits
-                .trim_start_matches('-')
-                .bytes()
-                .all(|b| b.is_ascii_digit())
-            && digits.parse::<f64>() == Ok(n)
+        }
+        let mut possible = String::new();
+        write_preference_text(value, &mut possible, Some(text));
+        if possible != text {
+            return false;
+        }
+        let mut normal = String::new();
+        write_preference_text(value, &mut normal, None);
+        normal != possible
     }
     for (a, b) in array(chosen).iter().zip(array(rejected)) {
         for (x, y) in array(&a["content"]).iter().zip(array(&b["content"])) {
@@ -383,7 +426,9 @@ fn preference_messages(value: &Value, role: &str, dpo_v5: bool) -> Vec<Value> {
             if let Some(parts) = turn.get_mut("content").and_then(Value::as_array_mut) {
                 for part in parts {
                     if let Some(v) = part.get_mut("text").filter(|v| !v.is_string()) {
-                        *v = Value::String(preference_text(v));
+                        let mut rendered = String::new();
+                        write_preference_text(v, &mut rendered, None);
+                        *v = Value::String(rendered);
                     }
                 }
             }

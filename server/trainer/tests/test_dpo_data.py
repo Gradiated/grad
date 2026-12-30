@@ -116,3 +116,11 @@ class PreferenceRuleTests(unittest.TestCase):
         self.assertEqual(list(iter_pairs([row], [0], rule_version="auto@5")), [])
         row["chosen"] = answer("18446744073709551617")
         self.assertEqual(len(list(iter_pairs([row], [0], rule_version="auto@5"))), 1)
+
+        for payload in ("[18446744073709551616]", '{"a":[-18446744073709551616,18446744073709551617]}'):
+            nested = json.loads(payload)
+            for x, y in ((nested, str(nested)), (str(nested), nested)):
+                row = {"prompt": "Q", "chosen": answer(x), "rejected": answer(y)}
+                self.assertEqual(list(iter_pairs([row], [0], rule_version="auto@5")), [])
+            row["chosen"] = answer(str(nested) + " more")
+            self.assertEqual(len(list(iter_pairs([row], [0], rule_version="auto@5"))), 1)
