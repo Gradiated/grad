@@ -19,82 +19,6 @@ pub(super) fn is_path(input: &str) -> bool {
     input.contains(['/', '\\']) || input.ends_with(".jsonl") || Path::new(input).is_file()
 }
 
-// A local snapshot serializes parsed Values. Inspect the source token before
-// an out-of-range integer can become a float and change the trainer's text.
-// Arrays are transparent in the path. Inside a text part, check nested values
-// too, but never treat quoted digits, object keys or floats as integers.
-fn wide_integer(raw: &str, path: &[&str]) -> serde_json::Result<bool> {
-    use serde_json::value::RawValue;
-
-    match raw.as_bytes().first() {
-        Some(b'{') => {
-            let fields: BTreeMap<String, &RawValue> = serde_json::from_str(raw)?;
-            for (key, value) in fields {
-                let rest = match path.split_first() {
-                    Some((name, rest)) if key == *name => rest,
-                    Some(_) => continue,
-                    None => path,
-                };
-                if wide_integer(value.get(), rest)? {
-                    return Ok(true);
-                }
-            }
-        }
-        Some(b'[') => {
-            for item in serde_json::from_str::<Vec<&RawValue>>(raw)? {
-                if wide_integer(item.get(), path)? {
-                    return Ok(true);
-                }
-            }
-        }
-        Some(b'-' | b'0'..=b'9') if path.is_empty() && !raw.contains(['.', 'e', 'E']) => {
-            return Ok(serde_json::from_str::<serde_json::Number>(raw)?.is_f64());
-        }
-        _ => {}
-    }
-    Ok(false)
-}
-
-fn check_dpo_snapshot(line: &str, row: &Value, n: usize) -> CliResult<()> {
-    // The shortest overflowing integer is -9223372036854775809.
-    if !line
-        .split(|c: char| !c.is_ascii_digit())
-        .any(|digits| digits.len() >= 19)
-    {
-        return Ok(());
-    }
-    let trajectory = row["schema"] == "grad.trajectory/1"
-        && row["group_id"].is_string()
-        && matches!(row["role"].as_str(), Some("chosen" | "rejected"));
-    let paths: &[&[&str]] = if trajectory {
-        &[
-            &["input", "messages", "content", "text"],
-            &["output", "turns", "content", "text"],
-        ]
-    } else if row.get("chosen").is_some() && row.get("rejected").is_some() {
-        let prompt = if row.get("prompt").is_some() {
-            "prompt"
-        } else {
-            "messages"
-        };
-        &[
-            &[prompt, "content", "text"],
-            &["chosen", "content", "text"],
-            &["rejected", "content", "text"],
-        ]
-    } else {
-        return Ok(());
-    };
-    for path in paths {
-        if wide_integer(line.trim(), path)
-            .map_err(|_| CliError::usage(format!("Line {n}: invalid DPO content")))?
-        {
-            return Err(CliError::usage(format!("Line {n}: Quote large numbers in DPO text parts as strings to preserve their exact digits.")));
-        }
-    }
-    Ok(())
-}
-
 pub(crate) fn rows(path: &Path) -> CliResult<impl Iterator<Item = CliResult<(usize, Value)>>> {
     checked_rows(path, false)
 }
@@ -115,16 +39,17 @@ fn checked_rows(
                 Ok(line) => line,
                 Err(error) => return Some(Err(CliError::usage(format!("Line {n}: {error}")))),
             };
-            let row = serde_json::from_str(&line)
-                .map_err(|e| CliError::usage(format!("Line {n}: invalid JSON ({e})")))
-                .and_then(|row| {
-                    grad_core::validate_record(&row)
-                        .map_err(|error| CliError::usage(format!("Line {n}: {error}")))?;
-                    if dpo_snapshot {
-                        check_dpo_snapshot(&line, &row, n)?;
-                    }
-                    Ok((n, row))
-                });
+            let row = if dpo_snapshot {
+                grad_core::prepare_dpo_snapshot(&line)
+            } else {
+                serde_json::from_str(&line)
+            }
+            .map_err(|e| CliError::usage(format!("Line {n}: invalid JSON ({e})")))
+            .and_then(|row| {
+                grad_core::validate_record(&row)
+                    .map_err(|error| CliError::usage(format!("Line {n}: {error}")))?;
+                Ok((n, row))
+            });
             Some(row)
         }))
 }
@@ -199,7 +124,7 @@ pub(super) fn validate(
         out.line(format!("{count} records passed schema validation"));
         return out.done(&json!({"records":count, "valid":true}));
     };
-    let records = read_records(path, false)?;
+    let records = read_records(path, kind == "dpo")?;
     let plan = plan(&records, kind, model)?;
     let count = records.len();
     let usable = plan["usable_records"].as_u64().unwrap_or_default();
@@ -351,24 +276,4 @@ fn repeated_ids_are_only_rejected_for_workspace_staging() {
     std::fs::write(&path, format!("{row}\n{row}\n")).unwrap();
     assert_eq!(snapshot(&path, &mut Vec::new()).unwrap(), 2);
     assert!(workspace_snapshot(&path, &mut Vec::new()).is_err());
-}
-
-#[test]
-fn snapshot_precision_check_only_rejects_out_of_range_text_integers() {
-    for (token, valid) in [
-        ("18446744073709551615", true),
-        ("-9223372036854775808", true),
-        ("-9223372036854775809", false),
-        (r#"{"a":[18446744073709551616]}"#, false),
-        (r#"{"18446744073709551616":"18446744073709551616"}"#, true),
-        ("18446744073709551616.0", true),
-        ("1e20", true),
-    ] {
-        let line = r#"{"schema":"grad.trajectory/1","group_id":"pair","role":"chosen",
-            "metadata":{"id":18446744073709551617},
-            "output":{"turns":[{"role":"assistant","content":[{"type":"text","text":TOKEN}]}]}}"#
-            .replace("TOKEN", token);
-        let row = serde_json::from_str(&line).unwrap();
-        assert_eq!(check_dpo_snapshot(&line, &row, 1).is_ok(), valid, "{token}");
-    }
 }

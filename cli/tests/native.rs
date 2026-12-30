@@ -354,8 +354,28 @@ fn direct_dpo_plan_uses_the_numbers_written_to_the_snapshot() {
     let output = plan();
     assert!(!output.status.success());
     let err = String::from_utf8_lossy(&output.stderr);
-    assert!(err.contains("Line 1: Quote large numbers"), "{err}");
+    assert!(err.contains("are identical"), "{err}");
     assert!(!err.contains("private prompt") && !err.contains(digits));
+
+    // An unpaired trajectory is skipped without preventing the valid row
+    // from training, even if its response contains a wide integer.
+    let orphan = side("chosen", turn(json!("TOKEN")))
+        .to_string()
+        .replace("\"TOKEN\"", digits);
+    let valid = json!({"prompt":"Q","chosen":"yes","rejected":"no"});
+    fs::write(
+        home.path().join("train.jsonl"),
+        format!("{valid}\n{orphan}\n"),
+    )
+    .unwrap();
+    let output = plan();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["data"]["usable_records"], 1);
 }
 
 #[test]

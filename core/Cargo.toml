@@ -13,5 +13,5 @@ imagesize = { version = "0.15", default-features = false, features = ["jpeg", "p
 jsonschema = { version = "0.46", default-features = false }
 regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-gencat"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["preserve_order"] }
+serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
 sha2 = "0.10"

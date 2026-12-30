@@ -71,6 +71,20 @@ fn dpo_validation_explains_invalid_preference_responses() {
 }
 
 #[test]
+fn dpo_validation_uses_the_same_integer_text_as_local_training() {
+    let home = TempDir::new().unwrap();
+    let path = home.path().join("pairs.jsonl");
+    let args = ["validate", "pairs.jsonl", "--recipe", "dpo", "--json"];
+    let source = r#"{"prompt":"Q","chosen":[{"role":"assistant","content":[{"type":"text","text":18446744073709551617}]}],"rejected":[{"role":"assistant","content":[{"type":"text","text":"OTHER"}]}]}"#;
+    std::fs::write(&path, source).unwrap();
+    assert_eq!(data(&home, &args)["usable_records"], 1);
+    std::fs::write(&path, source.replace("OTHER", "18446744073709551617")).unwrap();
+    let output = command(&home, &args);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("identical"));
+}
+
+#[test]
 fn dpo_validation_counts_source_rows_and_explains_mixed_datasets() {
     let home = TempDir::new().unwrap();
     let path = home.path().join("pairs.jsonl");

@@ -15,6 +15,7 @@ mod router;
 mod schedule;
 mod validation;
 
+pub use records::prepare_dpo_snapshot;
 use request::Request;
 pub use request::{MIN_INFONCE_TEMP, RECIPE_KINDS};
 use serde_json::{json, Value};
@@ -93,6 +94,7 @@ pub fn plan(request: &Value, records: &[Value], dataset_version: u64) -> Result<
 pub fn plan_for_validation(request: &Value, records: &[Value]) -> Result<Value> {
     let mut req = training_request(request, None)?;
     req.recipe.validate_dpo_rows = req.recipe.dpo_v5;
+    req.recipe.local_snapshot = true;
     CATALOG.plan_inner(req, records, 1, None, None)
 }
 

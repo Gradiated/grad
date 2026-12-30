@@ -804,6 +804,35 @@ fn dpo_skips_pairs_unusable_under_both_numeric_spellings() {
 }
 
 #[test]
+fn local_dpo_snapshot_preserves_source_integer_text() {
+    for (token, expected) in [
+        ("18446744073709551615", None),
+        ("-9223372036854775808", None),
+        ("-9223372036854775809", Some("-9223372036854775809")),
+        ("-0", Some("0")),
+        ("-0.0", None),
+        (
+            r#"{"b":[18446744073709551617,1e20],"a":-0}"#,
+            Some("{'b': [18446744073709551617, 1e+20], 'a': 0}"),
+        ),
+        (r#"{"18446744073709551616":"18446744073709551616"}"#, None),
+        ("18446744073709551616.0", None),
+        ("1e20", None),
+    ] {
+        let line = r#"{"schema":"grad.trajectory/1","group_id":"pair","role":"chosen",
+            "metadata":{"id":"18446744073709551617"},
+            "output":{"turns":[{"role":"assistant","content":[{"type":"text","text":TOKEN}]}]}}"#
+            .replace("TOKEN", token);
+        let mut expected_row: Value = serde_json::from_str(&line).unwrap();
+        if let Some(text) = expected {
+            expected_row["output"]["turns"][0]["content"][0]["text"] = json!(text);
+        }
+        let row = grad_core::prepare_dpo_snapshot(&line).unwrap();
+        assert_eq!(row, expected_row, "{token}");
+    }
+}
+
+#[test]
 fn dpo_detects_a_partial_numeric_prefix_that_supplies_a_prompt() {
     let mut req = request(json!({"kind":"dpo","model":"test/tiny-qwen3"}));
     req["split"] = json!({"eval_fraction":0});

@@ -336,26 +336,49 @@ fn possible_integer(n: f64, remaining: &str) -> Option<&str> {
     (parsed.is_f64() && parsed.as_f64() == Some(n)).then_some(token)
 }
 
-// Use one renderer for ordinary text and for checking ambiguous numeric
-// spellings. Only numeric nodes can match alternate digits, never quoted
-// strings or object keys.
-fn write_preference_text(value: &Value, out: &mut String, candidate: Option<&str>) {
+// Source JSON is available during local snapshot creation. A server plan
+// may have only parsed values and a candidate spelling on the other side.
+#[derive(Clone, Copy)]
+enum NumberSpelling<'a> {
+    Parsed,
+    Candidate(&'a str),
+    Source(&'a str),
+}
+
+fn write_preference_text(
+    value: &Value,
+    out: &mut String,
+    spelling: NumberSpelling<'_>,
+) -> serde_json::Result<()> {
+    use serde_json::value::RawValue;
+    use NumberSpelling::*;
     match value {
         Value::Bool(true) => out.push_str("True"),
         Value::Bool(false) => out.push_str("False"),
         Value::Null => out.push_str("None"),
         Value::String(s) => out.push_str(&quoted_text(s)),
         Value::Array(values) => {
+            let raw = match spelling {
+                Source(s) => Some(serde_json::from_str::<Vec<&RawValue>>(s)?),
+                _ => None,
+            };
             out.push('[');
             for (index, item) in values.iter().enumerate() {
                 if index > 0 {
                     out.push_str(", ");
                 }
-                write_preference_text(item, out, candidate);
+                let child = raw
+                    .as_ref()
+                    .map_or(spelling, |items| Source(items[index].get()));
+                write_preference_text(item, out, child)?;
             }
             out.push(']');
         }
         Value::Object(object) => {
+            let raw = match spelling {
+                Source(s) => Some(serde_json::from_str::<BTreeMap<String, &RawValue>>(s)?),
+                _ => None,
+            };
             out.push('{');
             for (index, (key, val)) in object.iter().enumerate() {
                 if index > 0 {
@@ -363,18 +386,26 @@ fn write_preference_text(value: &Value, out: &mut String, candidate: Option<&str
                 }
                 out.push_str(&quoted_text(key));
                 out.push_str(": ");
-                write_preference_text(val, out, candidate);
+                let child = raw
+                    .as_ref()
+                    .map_or(spelling, |fields| Source(fields[key].get()));
+                write_preference_text(val, out, child)?;
             }
             out.push('}');
         }
         Value::Number(n) if n.is_f64() => {
             let f = n.as_f64().unwrap();
-            if let Some(token) = candidate
-                .and_then(|s| s.get(out.len()..))
-                .and_then(|s| possible_integer(f, s))
-            {
+            let integer = match spelling {
+                Source("-0") => Some("0"),
+                Source(s) if !s.contains(['.', 'e', 'E']) => Some(s),
+                Candidate(s) => s
+                    .get(out.len()..)
+                    .and_then(|tail| possible_integer(f, tail)),
+                _ => None,
+            };
+            if let Some(token) = integer {
                 out.push_str(token);
-                return;
+                return Ok(());
             }
             // Python switches to scientific notation below 1e-4 and pads
             // the exponent to at least two digits.
@@ -388,6 +419,79 @@ fn write_preference_text(value: &Value, out: &mut String, candidate: Option<&str
         }
         Value::Number(n) => out.push_str(&n.to_string()),
     }
+    Ok(())
+}
+
+fn preference_text(value: &Value, candidate: Option<&str>) -> String {
+    let mut rendered = String::new();
+    let spelling = candidate.map_or(NumberSpelling::Parsed, NumberSpelling::Candidate);
+    write_preference_text(value, &mut rendered, spelling)
+        .expect("parsed values require no source JSON");
+    rendered
+}
+
+/// Preserve the trainer's text for integer literals that would otherwise
+/// round to floats in a local snapshot. Only normalize content[].text, never
+/// metadata, tool arguments, or the user's source file.
+pub fn prepare_dpo_snapshot(line: &str) -> serde_json::Result<Value> {
+    use serde_json::value::RawValue;
+
+    // Only floats at the integer boundaries or negative zero can have
+    // lost an integer spelling. Ordinary records need no second parse.
+    fn needs_source(value: &Value) -> bool {
+        match value {
+            Value::Number(n) if n.is_f64() => {
+                let f = n.as_f64().unwrap();
+                f <= i64::MIN as f64 || f >= u64::MAX as f64 || (f == 0.0 && f.is_sign_negative())
+            }
+            Value::Array(values) => values.iter().any(needs_source),
+            Value::Object(fields) => fields.values().any(needs_source),
+            _ => false,
+        }
+    }
+
+    fn normalize(value: &mut Value, raw: &str, path: &[&str]) -> serde_json::Result<()> {
+        if path.is_empty() {
+            if needs_source(value) {
+                let mut text = String::new();
+                write_preference_text(value, &mut text, NumberSpelling::Source(raw))?;
+                if text != preference_text(value, None) {
+                    *value = Value::String(text);
+                }
+            }
+        } else if let Some(items) = value.as_array_mut() {
+            let source: Vec<&RawValue> = serde_json::from_str(raw)?;
+            for (item, token) in items.iter_mut().zip(source) {
+                normalize(item, token.get(), path)?;
+            }
+        } else if let Some(child) = value.get_mut(path[0]) {
+            let fields: BTreeMap<String, &RawValue> = serde_json::from_str(raw)?;
+            normalize(child, fields[path[0]].get(), &path[1..])?;
+        }
+        Ok(())
+    }
+
+    let mut row: Value = serde_json::from_str(line)?;
+    if !needs_source(&row) {
+        return Ok(row);
+    }
+    let trajectory = row["schema"] == "grad.trajectory/1"
+        && row["group_id"].is_string()
+        && matches!(row["role"].as_str(), Some("chosen" | "rejected"));
+    if trajectory {
+        normalize(&mut row, line, &["input", "messages", "content", "text"])?;
+        normalize(&mut row, line, &["output", "turns", "content", "text"])?;
+    } else if row.get("chosen").is_some() && row.get("rejected").is_some() {
+        let prompt = if row.get("prompt").is_some() {
+            "prompt"
+        } else {
+            "messages"
+        };
+        for key in [prompt, "chosen", "rejected"] {
+            normalize(&mut row, line, &[key, "content", "text"])?;
+        }
+    }
+    Ok(row)
 }
 
 fn preference_skip(
@@ -434,14 +538,7 @@ fn check_preference_numbers(
         if value.is_string() || !text.as_bytes().iter().any(u8::is_ascii_digit) {
             return false;
         }
-        let mut possible = String::new();
-        write_preference_text(value, &mut possible, Some(text));
-        if possible != text {
-            return false;
-        }
-        let mut normal = String::new();
-        write_preference_text(value, &mut normal, None);
-        normal != possible
+        preference_text(value, Some(text)) == text && preference_text(value, None) != text
     }
     // For a usable pair, try the longest possible shared prefix: it could
     // consume a reply. For a skipped direct pair, try the shortest nonempty
@@ -499,9 +596,7 @@ fn preference_messages(value: &Value, role: &str, dpo_v5: bool) -> Vec<Value> {
             if let Some(parts) = turn.get_mut("content").and_then(Value::as_array_mut) {
                 for part in parts {
                     if let Some(v) = part.get_mut("text").filter(|v| !v.is_string()) {
-                        let mut rendered = String::new();
-                        write_preference_text(v, &mut rendered, None);
-                        *v = Value::String(rendered);
+                        *v = Value::String(preference_text(v, None));
                     }
                 }
             }
