@@ -103,9 +103,9 @@ def build(version, archives, output):
     cli = output / "npm/cli"
     cli.mkdir()
     shutil.copyfile(HERE.parents[1] / "LICENSE", cli / "LICENSE")
-    shutil.copyfile(HERE / "grad.cjs", cli / "grad.cjs")
-    (cli / "grad.cjs").chmod(0o755)
-    npm_manifest(cli, version, "@gradiated/cli", bin={"grad": "grad.cjs"}, optionalDependencies=packages)
+    shutil.copyfile(HERE / "grad.sh", cli / "grad.sh")
+    (cli / "grad.sh").chmod(0o755)
+    npm_manifest(cli, version, "@gradiated/cli", bin={"grad": "grad.sh"}, optionalDependencies=packages)
     shutil.copytree(HERE / "nix", output / "nix")
     write_json(output / "nix/release.json", {"version": version, "assets": assets})
 

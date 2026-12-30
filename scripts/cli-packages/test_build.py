@@ -57,9 +57,18 @@ class Packages(unittest.TestCase):
         modules.mkdir(parents=True)
         platform = subprocess.check_output(["node", "-p", "process.platform + '-' + process.arch"], text=True).strip()
         (modules / f"cli-{platform}").symlink_to(npm / f"cli-{platform}")
-        result = subprocess.check_output([npm / "cli/grad.cjs", "a b"], text=True)
+        launcher = self.root / "grad"
+        launcher.symlink_to(npm / "cli/grad.sh")
+        result = subprocess.check_output([launcher, "a b"], text=True)
         target = next(key for key, (os, cpu, _) in TARGETS.items() if f"{os}-{cpu}" == platform)
         self.assertEqual(result, f"{target} a b\n")
+
+        # A supervisor must be able to signal the native process by the PID it launched.
+        (modules / f"cli-{platform}/grad").write_text("#!/bin/sh\necho $$\n")
+        with subprocess.Popen([launcher], stdout=subprocess.PIPE, text=True) as proc:
+            pid, _ = proc.communicate(timeout=10)
+            self.assertEqual(proc.returncode, 0)
+            self.assertEqual(int(pid), proc.pid)
 
     def test_release_links_are_pinned_to_the_same_version(self):
         build(VERSION, self.root, self.out)

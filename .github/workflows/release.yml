@@ -598,13 +598,20 @@ jobs:
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
         run: |
-          previous=$(jq -r .version flake/release.json)
-          if [[ "$(printf '%s\n' "$previous" "$VERSION" | sort -V | tail -1)" != "$VERSION" ]]; then exit 0; fi
-          cp nix/{flake.lock,flake.nix,release.json} flake/
           cd flake
-          git add flake.lock flake.nix release.json
-          if git diff --cached --quiet; then exit 0; fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git commit -m "Package Grad $VERSION for Nix"
-          git push origin HEAD:refs/heads/nix
+          # Different tags can publish concurrently. On a race, recompute from the new tip.
+          for attempt in 1 2 3; do
+            echo "Updating Nix distribution (attempt $attempt)"
+            previous=$(jq -r .version release.json)
+            if [[ "$(printf '%s\n' "$previous" "$VERSION" | sort -V | tail -1)" != "$VERSION" ]]; then exit 0; fi
+            cp ../nix/{flake.lock,flake.nix,release.json} .
+            git add flake.lock flake.nix release.json
+            if git diff --cached --quiet; then exit 0; fi
+            git commit -m "Package Grad $VERSION for Nix"
+            if git push origin HEAD:refs/heads/nix; then exit 0; fi
+            git fetch --depth=1 origin refs/heads/nix
+            git switch --detach FETCH_HEAD
+          done
+          exit 1
