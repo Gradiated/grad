@@ -44,10 +44,34 @@ pub(super) async fn enqueue(
             return Err(Problem::invalid(format!("Invalid Hugging Face {field}.")));
         }
     }
+    const TARGETS: &[&str] = &[
+        "messages",
+        "system",
+        "prompt",
+        "completion",
+        "input",
+        "output",
+        "chosen",
+        "rejected",
+        "answer",
+        "expected_output",
+        "tools",
+        "query",
+        "positive",
+        "negatives",
+        "scores",
+        "label",
+        "id",
+        "group_id",
+        "session_id",
+    ];
     for field in ["columns", "metadata_columns"] {
         if source.get(field).is_some_and(|v| {
-            !v.as_object()
-                .is_some_and(|m| m.values().all(Value::is_string))
+            !v.as_object().is_some_and(|m| {
+                m.iter().all(|(key, value)| {
+                    (field != "columns" || TARGETS.contains(&key.as_str())) && value.is_string()
+                })
+            })
         }) {
             return Err(Problem::invalid(format!("Invalid Hugging Face {field}.")));
         }
@@ -137,8 +161,14 @@ fn complete(db: &Connection, id: &str, mut job: Value, rows: Vec<Value>) -> Resu
         .as_object_mut()
         .and_then(|job| job.remove("dataset_metadata"))
         .ok_or_else(Problem::internal)?;
-    job["imported_count"] = json!(rows.len());
-    let data = datasets::append(
+    let count = rows.len();
+    let scores = rows
+        .iter()
+        .filter_map(|row| row["scores"].as_object())
+        .flat_map(|scores| scores.keys())
+        .collect::<std::collections::BTreeSet<_>>();
+    job["detected_scores"] = json!(scores);
+    let (data, version) = datasets::publish(
         db,
         job["dataset"].as_str().ok_or_else(Problem::internal)?,
         metadata,
@@ -146,7 +176,8 @@ fn complete(db: &Connection, id: &str, mut job: Value, rows: Vec<Value>) -> Resu
         Some(id),
     )?;
     job["dataset_id"] = data["id"].clone();
-    job["dataset_version"] = data["version"].clone();
+    job["dataset_version"] = json!(version);
+    job["imported_count"] = json!(if version.is_some() { count } else { 0 });
     job["status"] = json!("completed");
     job["updated_at"] = json!(store::now());
     db.execute("UPDATE imports SET body=? WHERE id=?", params![job, id])?;
@@ -253,10 +284,30 @@ mod tests {
         let (again, job) = db.transaction(claim).await.unwrap().unwrap();
         assert_eq!(again, id);
         assert_eq!(job["attempt"], 2);
-        let rows = vec![json!({"prompt":"Hi","completion":"Hello"})];
-        db.transaction(move |db| complete(db, &id, job, rows))
-            .await
-            .unwrap();
+        db.transaction(move |db| {
+            let rows = vec![json!({"prompt":"Hi","completion":"Hello","scores":{"label":1}})];
+            complete(db, &id, job.clone(), rows.clone())?;
+            let result = |id: &str| {
+                db.query_row("SELECT body FROM imports WHERE id=?", [id], |r| {
+                    r.get::<_, Value>(0)
+                })
+            };
+            let first = result(&id)?;
+            assert_eq!(first["detected_scores"], json!(["label"]));
+            assert_eq!(first["imported_count"], 1);
+            assert_eq!(first["dataset_version"], 1);
+
+            let mut next = job;
+            next["id"] = json!("second");
+            db.execute("INSERT INTO imports VALUES('second',?)", [&next])?;
+            complete(db, "second", next, rows)?;
+            let repeated = result("second")?;
+            assert_eq!(repeated["imported_count"], 0);
+            assert_eq!(repeated["dataset_version"], Value::Null);
+            Ok(())
+        })
+        .await
+        .unwrap();
         assert!(submit().await.unwrap().1);
         assert!(db.transaction(claim).await.unwrap().is_none());
         let data = db

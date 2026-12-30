@@ -82,7 +82,10 @@ pub fn hf_import_command(cache: &Path) -> io::Result<Command> {
         for requirement in include_str!("../requirements.txt").lines() {
             if matches!(
                 requirement.split_once("=="),
-                Some(("datasets" | "duckdb" | "pyarrow" | "huggingface_hub", _))
+                Some((
+                    "datasets" | "duckdb" | "pyarrow" | "huggingface_hub" | "jsonschema",
+                    _
+                ))
             ) {
                 uv.arg("--with").arg(requirement);
             }

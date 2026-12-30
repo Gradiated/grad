@@ -169,10 +169,10 @@ async fn remove(State(s): State<Workspace>, Path(name): Path<String>) -> Result<
              )",
             [&name],
         )?;
-        if db.execute("DELETE FROM datasets WHERE name=?", [&name])? == 0 {
+        let imports = db.execute("DELETE FROM imports WHERE body->>'dataset'=?", [&name])?;
+        if db.execute("DELETE FROM datasets WHERE name=?", [&name])? == 0 && imports == 0 {
             return Err(missing(&name));
         }
-        db.execute("DELETE FROM imports WHERE body->>'dataset'=?", [&name])?;
         Ok(StatusCode::NO_CONTENT)
     })
     .await
@@ -289,6 +289,16 @@ pub(super) fn append(
     rows: Vec<Value>,
     job: Option<&str>,
 ) -> Result<Value> {
+    publish(db, name, metadata, rows, job).map(|(data, _)| data)
+}
+
+pub(super) fn publish(
+    db: &Connection,
+    name: &str,
+    metadata: Value,
+    rows: Vec<Value>,
+    job: Option<&str>,
+) -> Result<(Value, Option<u64>)> {
     insert(db, name, json!({}))?;
     let mut data = dataset(db, name)?;
     merge_metadata(&mut data, metadata)?;
@@ -304,7 +314,7 @@ pub(super) fn append(
             "UPDATE datasets SET body=? WHERE name=?",
             params![data, name],
         )?;
-        return Ok(data);
+        return Ok((data, None));
     }
     let version = data["version"].as_u64().ok_or_else(Problem::internal)? + 1;
     let mut stmt = db.prepare("INSERT INTO records VALUES(?,?,?)")?;
@@ -334,7 +344,7 @@ pub(super) fn append(
         "UPDATE datasets SET body=? WHERE name=?",
         params![data, name],
     )?;
-    Ok(data)
+    Ok((data, Some(version)))
 }
 
 async fn push(

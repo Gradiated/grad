@@ -172,6 +172,17 @@ class HubScopeTests(TempDirCase):
         self.assertEqual(json.loads(output.getvalue()), {"id": "org/chat:train:0", "messages": messages})
         self.assertEqual(set(self.tokens), {False})
 
+    def test_local_reader_normalizes_scores_and_preserves_explicit_ids(self) -> None:
+        row = {"key": "explicit", "text": "Hi", "ratings": [{"name": "quality", "value": 1}]}
+        self.hub("org/scores", {"train.jsonl": json.dumps(row) + "\n"})
+        source = {"repo": "org/scores", "columns": {"id": "key", "prompt": "text", "scores": "ratings"}}
+        output = io.StringIO()
+        with mock.patch("sys.stdin", io.StringIO(json.dumps(source))), mock.patch("sys.stdout", output):
+            local_hf.main()
+        record = json.loads(output.getvalue())
+        self.assertEqual(record["id"], "explicit")
+        self.assertEqual(record["scores"], {"quality": 1})
+
     def test_a_card_with_configs_splits_and_globs_loads(self) -> None:
         self.hub(
             "org/multi",
@@ -193,6 +204,11 @@ class HubScopeTests(TempDirCase):
                 "notes/train.jsonl": '{"prompt": "note0", "completion": "x"}\n',
             },
         )
+        def first_id(**options: Any) -> str:
+            return next(sources.hf_rows({"repo": "org/multi", **options}, scope_ids_by_config=True))[1]["id"]
+
+        self.assertEqual(first_id(), first_id(config="chat"))
+        self.assertNotEqual(first_id(), first_id(config="faq"))
         self.assertEqual([row["prompt"] for row in hf_rows({"repo": "org/multi"})], ["tr0", "tr1"])
         self.assertEqual([row["prompt"] for row in hf_rows({"repo": "org/multi", "split": "test"})], ["te0"])
         self.assertEqual([row["prompt"] for row in hf_rows({"repo": "org/multi", "config": "faq"})], ["faq0"])
