@@ -645,7 +645,9 @@ class EnvEvalClient(unittest.TestCase):
             policy = CalcPolicy()
             ev = client.evals.create(env=calc_env(), tasks=tasks, models=[policy], idempotency_key="mixed-limits")
             records = next(iter(server.datasets.values()))
-            self.assertEqual([record["max_turns"] for record in records], [1, 3])
+            self.assertEqual([record["metadata"]["max_turns"] for record in records], [1, 3])
+            for record in records:
+                self.assertNotIn("max_turns", record)  # DatasetRecord rejects unknown top-level fields.
             if resume:
                 ev = client.evals.resume(ev.id, env=calc_env(), models=[policy])
             ev.wait()
@@ -654,6 +656,18 @@ class EnvEvalClient(unittest.TestCase):
                 [(row["trajectory"]["turns"], row["trajectory"]["finish_reason"], row["scores"]) for row in rows],
                 [(1, "max_turns", {"correct": 0.0}), (2, "done", {"correct": 1.0})],
             )
+
+    def test_task_turn_limit_is_part_of_the_upload_identity(self) -> None:
+        server = FakeEnvEvalServer()
+        client, _ = wire_env_eval_client(server)
+        for limit in (1, 1, 3):
+            client.evals.create(
+                env=calc_env(), tasks=[replace(TASKS[0], max_turns=limit)],
+                models=[CalcPolicy()], idempotency_key="retry",
+            )
+        first, retry, changed = [body["dataset"] for body in server.create_bodies]
+        self.assertEqual(first, retry)
+        self.assertNotEqual(first, changed)
 
     def test_confirmed_pin_survives_incomplete_refresh_but_rejects_conflict(self) -> None:
         server = FakeEnvEvalServer(datasets={"calc": [{"prompt": "1+1", "expected_output": "2"}]})

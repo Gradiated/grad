@@ -564,7 +564,12 @@ class RecordTests(unittest.TestCase):
         self.assertEqual((task.expected, task.max_turns, task.id), ("4", 3, "t1"))
         self.assertEqual(task.prompt_messages(), [{"role": "user", "content": "2+2?"}])
         self.assertEqual(Task.from_dict({"prompt": [{"role": "user", "content": "x"}]}).prompt_messages(), [{"role": "user", "content": "x"}])
-        self.assertEqual(task.to_dict(), {"prompt": "2+2?", "expected_output": "4", "max_turns": 3, "metadata": {"m": 1, "seed": {"orders": {}}}})
+        self.assertEqual(task.to_dict(), {"prompt": "2+2?", "expected_output": "4", "metadata": {"m": 1, "seed": {"orders": {}}, "max_turns": 3}})
+        self.assertEqual(Task.from_dict(task.to_dict()).max_turns, 3)
+        self.assertEqual(task.metadata, {"m": 1})
+        self.assertEqual(Task.from_dict({**task.to_dict(), "max_turns": 2}).max_turns, 2)
+        for invalid in (True, "3", -1, 0, 1.5):
+            self.assertIsNone(Task.from_dict({"metadata": {"max_turns": invalid}}).max_turns)
         self.assertEqual(Task(messages=[{"role": "user", "content": "y"}]).to_dict(), {"messages": [{"role": "user", "content": "y"}]})
 
     def test_coerce_record(self) -> None:

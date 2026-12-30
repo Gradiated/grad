@@ -474,8 +474,12 @@ class Task:
         max_turns = data.get("max_turns")
         metadata = dict(data.get("metadata") or {})
         seed = data.get("seed")
-        # Task.to_dict stores fixtures in metadata on the dataset wire. Keep
-        # the column intact for graders that read the original record.
+        # DatasetRecord carries task-specific settings in metadata. Dispatched
+        # tasks take precedence, and graders still see the original metadata.
+        if "max_turns" not in data:
+            limit = metadata.get("max_turns")
+            if isinstance(limit, int) and not isinstance(limit, bool) and limit > 0:
+                max_turns = limit
         if "seed" not in data and isinstance(metadata.get("seed"), Mapping):
             seed = metadata["seed"]
         return cls(
@@ -508,10 +512,13 @@ class Task:
             out["messages"] = self.messages
         if self.expected_output is not None:
             out["expected_output"] = self.expected_output
+        metadata = self.metadata.copy()
+        if self.seed:
+            metadata["seed"] = self.seed
         if self.max_turns is not None:
-            out["max_turns"] = self.max_turns
-        if self.metadata or self.seed:
-            out["metadata"] = {**self.metadata, **({"seed": self.seed} if self.seed else {})}
+            metadata["max_turns"] = self.max_turns
+        if metadata:
+            out["metadata"] = metadata
         return out
 
 

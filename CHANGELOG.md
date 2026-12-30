@@ -10,7 +10,6 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 ### Fixed
 
 - Python evals now dry-run local scorers on the pinned dataset version.
-- Agent evals preserve each task's `max_turns` limit across dataset upload and resume.
 - File imports honor retry keys and support dataset metadata in all four SDKs. Upgrade the server first. Rust callers can add `..Default::default()` to existing `ImportFileOptions` and `CreateImportRequest` literals.
 
 ## [0.12.1] - 2026-12-28
