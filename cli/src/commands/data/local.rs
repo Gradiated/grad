@@ -20,25 +20,36 @@ pub(super) fn is_path(input: &str) -> bool {
 }
 
 pub(crate) fn rows(path: &Path) -> CliResult<impl Iterator<Item = CliResult<(usize, Value)>>> {
+    checked_rows(path, false)
+}
+
+fn checked_rows(
+    path: &Path,
+    dpo_snapshot: bool,
+) -> CliResult<impl Iterator<Item = CliResult<(usize, Value)>>> {
     let file = File::open(path)
         .map_err(|e| CliError::usage(format!("Cannot open {}: {e}", path.display())))?;
     Ok(BufReader::new(file)
         .lines()
         .enumerate()
-        .filter_map(|(i, line)| {
+        .filter_map(move |(i, line)| {
             let n = i + 1;
             let line = match line {
                 Ok(line) if line.trim().is_empty() => return None,
                 Ok(line) => line,
                 Err(error) => return Some(Err(CliError::usage(format!("Line {n}: {error}")))),
             };
-            let row = serde_json::from_str(&line)
-                .map_err(|e| CliError::usage(format!("Line {n}: invalid JSON ({e})")))
-                .and_then(|row| {
-                    grad_core::validate_record(&row)
-                        .map_err(|error| CliError::usage(format!("Line {n}: {error}")))?;
-                    Ok((n, row))
-                });
+            let row = if dpo_snapshot {
+                grad_core::prepare_dpo_snapshot(&line)
+            } else {
+                serde_json::from_str(&line)
+            }
+            .map_err(|e| CliError::usage(format!("Line {n}: invalid JSON ({e})")))
+            .and_then(|row| {
+                grad_core::validate_record(&row)
+                    .map_err(|error| CliError::usage(format!("Line {n}: {error}")))?;
+                Ok((n, row))
+            });
             Some(row)
         }))
 }
@@ -51,8 +62,8 @@ fn nonempty(records: usize) -> CliResult {
     }
 }
 
-pub(crate) fn read_records(path: &Path) -> CliResult<Vec<Value>> {
-    let records = rows(path)?
+pub(crate) fn read_records(path: &Path, dpo_snapshot: bool) -> CliResult<Vec<Value>> {
+    let records = checked_rows(path, dpo_snapshot)?
         .map(|result| result.map(|(_, row)| row))
         .collect::<CliResult<Vec<_>>>()?;
     nonempty(records.len())?;
@@ -93,7 +104,8 @@ fn plan(records: &[Value], recipe: &str, model: Option<&str>) -> CliResult<Value
     if let Some(id) = model {
         request["recipe"]["model"] = id.into();
     }
-    grad_core::plan(&request, records, 1).map_err(|e| CliError::usage(e.to_string()))
+    grad_core::plan_for_validation(&request, records)
+        .map_err(|e| CliError::usage(sanitize_inline_text(&e.to_string())))
 }
 
 pub(super) fn validate(
@@ -112,7 +124,7 @@ pub(super) fn validate(
         out.line(format!("{count} records passed schema validation"));
         return out.done(&json!({"records":count, "valid":true}));
     };
-    let records = read_records(path)?;
+    let records = read_records(path, kind == "dpo")?;
     let plan = plan(&records, kind, model)?;
     let count = records.len();
     let usable = plan["usable_records"].as_u64().unwrap_or_default();
@@ -153,7 +165,7 @@ pub(super) fn preview(
         options["model"] = id.into();
     }
     let mut samples = Vec::new();
-    for result in rows(path)?.take(limit) {
+    for result in checked_rows(path, recipe == "dpo")?.take(limit) {
         let (line, row) = result?;
         let mut sample = grad_core::preview_options(&row, &options)
             .map_err(|error| CliError::usage(format!("Line {line}: {error}")))?;

@@ -67,7 +67,9 @@ async fn prepare(ctx: &Ctx, args: &mut Value, dir: &Path) -> CliResult<Runtime> 
         crate::commands::data::snapshot(&path, &mut writer)?;
         grad_core::plan_sft_snapshot(&request, &snapshot, saved_rule.as_deref())
     } else {
-        let records = crate::commands::data::read_records(&path)?;
+        let dpo_snapshot = request["recipe"]["kind"] == "dpo"
+            && matches!(saved_rule.as_deref(), None | Some("auto@5"));
+        let records = crate::commands::data::read_records(&path, dpo_snapshot)?;
         if args["plan"] != true {
             serde_json::to_writer(&mut writer, &records).map_err(std::io::Error::other)?;
             writer.flush()?;

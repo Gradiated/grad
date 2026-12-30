@@ -481,7 +481,7 @@
     ],
     "expected": {
       "resolved_config": {
-        "rule_version": "auto@2",
+        "rule_version": "auto@5",
         "dataset": "local",
         "dataset_version": 1,
         "name": "trial",
@@ -496,7 +496,7 @@
           "train_multimodal_projector": false
         },
         "lr": 0.000025,
-        "lr_source": "auto@2: calibrated for test/tiny-qwen3 at batch 128, sqrt batch scaling",
+        "lr_source": "auto@5: calibrated for test/tiny-qwen3 at batch 128, sqrt batch scaling",
         "batch_size": 8,
         "epochs": 1,
         "schedule": "linear",
@@ -2568,7 +2568,7 @@
     ],
     "expected": {
       "resolved_config": {
-        "rule_version": "auto@2",
+        "rule_version": "auto@5",
         "dataset": "local",
         "dataset_version": 1,
         "name": "trial",
@@ -2583,7 +2583,7 @@
           "train_multimodal_projector": false
         },
         "lr": 0.000025,
-        "lr_source": "auto@2: calibrated for test/tiny-qwen3 at batch 128, sqrt batch scaling",
+        "lr_source": "auto@5: calibrated for test/tiny-qwen3 at batch 128, sqrt batch scaling",
         "batch_size": 8,
         "epochs": 1,
         "schedule": "linear",

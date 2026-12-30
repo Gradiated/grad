@@ -4083,7 +4083,7 @@ type RenderedDatum struct {
 
 // ResolvedRunConfig is generated from the OpenAPI schema.
 type ResolvedRunConfig struct {
-	// RuleVersion Version of the automatic defaults. New plans with image records use `auto@4` for dimension-aware image estimates. Without images, SFT uses `auto@3` and other recipes use `auto@2`. Resumed runs keep their original rule.
+	// RuleVersion Version of the automatic defaults. New DPO plans use `auto@5` to exclude blank preference responses and use dimension-aware image estimates. Other new image plans use `auto@4`. Without images, SFT uses `auto@3` and other recipes use `auto@2`. Resumed runs keep their original rule.
 	RuleVersion string `json:"rule_version"`
 	Dataset     string `json:"dataset"`
 	// DatasetVersion The pinned dataset version.
