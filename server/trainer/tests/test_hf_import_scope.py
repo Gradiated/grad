@@ -7,6 +7,7 @@ name (``http``, ``memory``, local files) records what it is asked for. No test o
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import shutil
@@ -19,7 +20,7 @@ from unittest import mock
 
 from helpers import TempDirCase, fake_hf_datasets
 
-from grad_trainer import sources
+from grad_trainer import local_hf, sources
 from grad_trainer.errors import SourceUnavailableError
 
 try:
@@ -159,6 +160,17 @@ class HubScopeTests(TempDirCase):
         self.assertEqual(rows[0]["id"], "org/plain:train:0")
         self.assertEqual(set(self.tokens), {False}, "no secret: never the worker's own HF login")
         self.assertEqual(self.touched_outside(), [])
+
+    def test_local_reader_uses_public_hub_mapping_and_discards_extra_columns(self) -> None:
+        messages = [{"role": "user", "content": "Hello"}, {"role": "assistant", "content": "Hi"}]
+        row = json.dumps({"messages": messages, "category": "greeting"}) + "\n"
+        self.hub("org/chat", {"train.jsonl": row * 2})
+        source = {"kind": "hf", "repo": "org/chat", "split": "train", "limit": 1}
+        output = io.StringIO()
+        with mock.patch("sys.stdin", io.StringIO(json.dumps(source))), mock.patch("sys.stdout", output):
+            local_hf.main()
+        self.assertEqual(json.loads(output.getvalue()), {"id": "org/chat:train:0", "messages": messages})
+        self.assertEqual(set(self.tokens), {False})
 
     def test_a_card_with_configs_splits_and_globs_loads(self) -> None:
         self.hub(

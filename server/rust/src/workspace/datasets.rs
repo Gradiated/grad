@@ -407,9 +407,21 @@ async fn import(
             .ok_or_else(|| Problem::invalid("Expected dataset metadata to be an object."))?,
     )?;
     let source = &body["source"];
-    if source["kind"] != "upload" || !matches!(body["connector"].as_str(), None | Some("auto")) {
+    let auto =
+        matches!(body.get("connector"), None | Some(Value::Null)) || body["connector"] == "auto";
+    if auto && source["kind"] == "hf" {
+        let (job, replayed) =
+            super::hf::enqueue(&s.db, identity, name, source.clone(), metadata).await?;
+        s.imports.notify_one();
+        return Ok((
+            StatusCode::ACCEPTED,
+            common::replay_headers(replayed),
+            Json(job),
+        ));
+    }
+    if source["kind"] != "upload" || !auto {
         return Err(Problem::unsupported(
-            "Use automatic file import locally. Other connectors require a hosted server.",
+            "Use automatic file or public Hugging Face imports locally. Other connectors require a hosted server.",
         ));
     }
     let sha = source["upload_id"].as_str().ok_or_else(|| {

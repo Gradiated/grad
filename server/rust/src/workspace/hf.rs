@@ -1,0 +1,270 @@
+//! Public Hub imports use the same reader as hosted Grad. Queue before starting
+//! Python so a cold runtime install cannot outlive the client's POST timeout.
+use super::{datasets, formats, jobs::queue_transaction, store, Workspace};
+use crate::{
+    datasets::{validate_repo, validate_with},
+    error::{Problem, Result},
+    executor::Trainer,
+    uploads,
+};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde_json::{json, Value};
+use std::{process::Stdio, time::Duration};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    process::Command,
+};
+
+pub(super) async fn enqueue(
+    db: &store::Store,
+    identity: store::Identity,
+    name: String,
+    mut source: Value,
+    metadata: Value,
+) -> Result<(Value, bool)> {
+    validate_repo(&source)?;
+    if source.get("integration").is_some() {
+        return Err(Problem::unsupported(
+            "Local imports support public Hugging Face datasets only. Use a hosted server for integrations.",
+        ));
+    }
+    if source
+        .get("limit")
+        .is_some_and(|v| !matches!(v.as_u64(), Some(1..=10_000_000)))
+    {
+        return Err(Problem::invalid(
+            "Expected a positive record limit up to 10,000,000.",
+        ));
+    }
+    for (field, max) in [("split", 64), ("config", 128)] {
+        if source
+            .get(field)
+            .is_some_and(|v| !v.as_str().is_some_and(|s| (1..=max).contains(&s.len())))
+        {
+            return Err(Problem::invalid(format!("Invalid Hugging Face {field}.")));
+        }
+    }
+    for field in ["columns", "metadata_columns"] {
+        if source.get(field).is_some_and(|v| {
+            !v.as_object()
+                .is_some_and(|m| m.values().all(Value::is_string))
+        }) {
+            return Err(Problem::invalid(format!("Invalid Hugging Face {field}.")));
+        }
+    }
+    if source
+        .get("keep_extra_metadata")
+        .is_some_and(|v| !v.is_boolean())
+    {
+        return Err(Problem::invalid("Expected a boolean keep_extra_metadata."));
+    }
+    if source.get("split").is_none() {
+        source["split"] = json!("train");
+    }
+    db.write(identity, move |db| {
+        let id = store::id("imp");
+        let now = store::now();
+        let job = json!({
+            "id":id,"workspace_id":"local","dataset":name,"dataset_metadata":metadata,
+            "status":"queued","source":source,"connector":"auto",
+            "attempt":0,"imported_count":0,"dropped_count":0,"detected_scores":[],
+            "drop_reasons":[],"dataset_version":null,"error":null,"created_at":now,"updated_at":now
+        });
+        db.execute("INSERT INTO imports VALUES(?,?)", params![id, job])?;
+        Ok(job)
+    })
+    .await
+}
+
+// One reader at a time. A restart can safely repeat an interrupted read:
+// the version and the completed job are committed in the same transaction.
+fn claim(db: &Connection) -> Result<Option<(String, Value)>> {
+    Ok(db
+        .query_row(
+            "UPDATE imports SET body=json_set(body, '$.status', 'running',
+             '$.attempt', json_extract(body, '$.attempt')+1, '$.updated_at', ?1)
+         WHERE id=(
+             SELECT id FROM imports WHERE json_extract(body, '$.source.kind')='hf'
+             AND body->>'status' IN ('queued','running') ORDER BY rowid LIMIT 1
+         ) RETURNING id, body",
+            [store::now()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?)
+}
+
+pub(super) async fn work(s: &Workspace) {
+    loop {
+        let Some((id, job)) = queue_transaction(&s.db, claim).await else {
+            s.imports.notified().await;
+            continue;
+        };
+        let result = tokio::time::timeout(Duration::from_secs(3600), read(s, &job["source"]))
+            .await
+            .unwrap_or_else(|_| Err(Problem::invalid("Hugging Face import timed out.")));
+        let job_id = id.clone();
+        let result = match result {
+            Ok(rows) => {
+                s.db.transaction(move |db| complete(db, &job_id, job, rows))
+                    .await
+            }
+            Err(error) => Err(error),
+        };
+        if let Err(error) = result {
+            queue_transaction(&s.db, move |db| {
+                db.execute(
+                    "UPDATE imports SET body=json_set(body, '$.status', 'failed',
+                         '$.error', ?1, '$.updated_at', ?2) WHERE id=?3",
+                    params![error.detail(), store::now(), id],
+                )?;
+                Ok(())
+            })
+            .await;
+        }
+    }
+}
+
+fn complete(db: &Connection, id: &str, mut job: Value, rows: Vec<Value>) -> Result<()> {
+    // Deleting a dataset also deletes its imports. Don't recreate it on late completion.
+    if !db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM imports WHERE id=?)",
+        [id],
+        |row| row.get::<_, bool>(0),
+    )? {
+        return Ok(());
+    }
+    let metadata = job
+        .as_object_mut()
+        .and_then(|job| job.remove("dataset_metadata"))
+        .ok_or_else(Problem::internal)?;
+    job["imported_count"] = json!(rows.len());
+    let data = datasets::append(
+        db,
+        job["dataset"].as_str().ok_or_else(Problem::internal)?,
+        metadata,
+        rows,
+        Some(id),
+    )?;
+    job["dataset_id"] = data["id"].clone();
+    job["dataset_version"] = data["version"].clone();
+    job["status"] = json!("completed");
+    job["updated_at"] = json!(store::now());
+    db.execute("UPDATE imports SET body=? WHERE id=?", params![job, id])?;
+    Ok(())
+}
+
+async fn read(s: &Workspace, source: &Value) -> Result<Vec<Value>> {
+    if ["GRAD_OFFLINE", "HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE"]
+        .iter()
+        .any(|key| {
+            std::env::var(key).is_ok_and(|v| {
+                matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+            })
+        })
+    {
+        return Err(Problem::invalid(
+            "Hugging Face imports require network access. Offline mode is on.",
+        ));
+    }
+    let cache = s
+        .root
+        .parent()
+        .ok_or_else(Problem::internal)?
+        .join("runtime");
+    let cmd = tokio::task::spawn_blocking(move || grad_runtime::hf_import_command(&cache))
+        .await
+        .map_err(|_| Problem::internal())?
+        .map_err(|e| Problem::invalid(format!("Cannot prepare the Hugging Face reader: {e}")))?;
+    let mut cmd = Command::from(cmd);
+    #[cfg(unix)]
+    cmd.process_group(0);
+    let failed = |_: std::io::Error| {
+        Problem::invalid("Cannot run the Hugging Face reader. Check the workspace log.")
+    };
+    let mut reader = Trainer(
+        cmd.kill_on_drop(true)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .map_err(failed)?,
+    );
+    let mut input = reader.0.stdin.take().unwrap();
+    input
+        .write_all(source.to_string().as_bytes())
+        .await
+        .map_err(failed)?;
+    drop(input);
+    let mut bytes = Vec::new();
+    reader
+        .0
+        .stdout
+        .take()
+        .unwrap()
+        .take(uploads::MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(failed)?;
+    if bytes.len() as u64 > uploads::MAX_BYTES {
+        return Err(Problem::invalid(
+            "Local imports support up to 128 MiB. Use --limit to import fewer records.",
+        ));
+    }
+    if !reader.0.wait().await.map_err(failed)?.success() {
+        let detail = bytes
+            .split(|&b| b == b'\n')
+            .rfind(|line| !line.is_empty())
+            .and_then(|line| serde_json::from_slice::<String>(line).ok());
+        return Err(Problem::invalid(detail.unwrap_or_else(|| {
+            "Hugging Face import failed. Check the public dataset, split and workspace log.".into()
+        })));
+    }
+    let rows = tokio::task::spawn_blocking(move || uploads::decode(bytes, "jsonl"))
+        .await
+        .map_err(|_| Problem::internal())??;
+    validate_with(rows, formats::normalize).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::HeaderMap;
+
+    #[tokio::test]
+    async fn interrupted_import_resumes_and_commits_one_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = store::Store::open(dir.path()).unwrap();
+        let source = json!({"kind":"hf","repo":"org/chat","limit":1});
+        let mut headers = HeaderMap::new();
+        headers.insert("idempotency-key", "test-hf".parse().unwrap());
+        let submit = || {
+            enqueue(
+                &db,
+                store::Identity::new(&headers, "import:chat", &source).unwrap(),
+                "chat".into(),
+                source.clone(),
+                json!({"origin":"test"}),
+            )
+        };
+        let (queued, replayed) = submit().await.unwrap();
+        assert!(!replayed);
+        assert_eq!(queued["status"], "queued");
+        assert_eq!(queued["source"]["split"], "train");
+        let (id, _) = db.transaction(claim).await.unwrap().unwrap();
+        let (again, job) = db.transaction(claim).await.unwrap().unwrap();
+        assert_eq!(again, id);
+        assert_eq!(job["attempt"], 2);
+        let rows = vec![json!({"prompt":"Hi","completion":"Hello"})];
+        db.transaction(move |db| complete(db, &id, job, rows))
+            .await
+            .unwrap();
+        assert!(submit().await.unwrap().1);
+        assert!(db.transaction(claim).await.unwrap().is_none());
+        let data = db
+            .transaction(|db| datasets::dataset(db, "chat"))
+            .await
+            .unwrap();
+        assert_eq!(data["ready_version"], 1);
+        assert_eq!(data["record_count"], 1);
+        assert_eq!(data["metadata"]["origin"], "test");
+    }
+}

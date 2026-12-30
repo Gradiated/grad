@@ -767,3 +767,37 @@ async fn filter_identity_tracks_recreated_source() {
     assert_ne!(names[0], names[1]);
     api.stop().await;
 }
+
+#[tokio::test]
+async fn local_hub_imports_reject_invalid_or_authenticated_sources_before_queueing() {
+    let dir = tempfile::tempdir().unwrap();
+    let api = Api::start(dir.path()).await;
+    for (source, status) in [
+        (
+            json!({"kind":"hf","repo":"../local"}),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            json!({"kind":"hf","repo":"org/data","limit":0}),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            json!({"kind":"hf","repo":"org/data","token":"unexpected"}),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            json!({"kind":"hf","repo":"org/data","integration":"private"}),
+            StatusCode::NOT_IMPLEMENTED,
+        ),
+    ] {
+        let result = api
+            .request(Method::POST, "datasets/demo/imports")
+            .json(&json!({"source":source}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(result.status(), status);
+    }
+    assert_eq!(api.get("imports").await["data"], json!([]));
+    api.stop().await;
+}

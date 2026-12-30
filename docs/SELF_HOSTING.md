@@ -8,10 +8,10 @@ The Rust server uses **PostgreSQL 17** for metadata, queues, trainer sessions an
 
 ## Local workspace
 
-Install Grad on Linux or macOS. The first local workspace command starts one authenticated API on loopback. Python is only needed for training. Closing the dashboard leaves the API running for SDK clients and queued jobs.
+Install Grad on Linux or macOS. The first local workspace command starts one authenticated API on loopback. Grad sets up Python on demand for training and Hugging Face imports. Closing the dashboard leaves the API running for SDK clients and queued jobs.
 
 ```bash
-grad --profile local runs list
+grad --profile local datasets import hf gradiated/yoda --split train
 grad --profile local ui
 # For scripts, start the API without opening a browser.
 grad --profile local ui --no-open
@@ -20,7 +20,9 @@ export GRADIATED_PROFILE=local
 grad ui --stop
 ```
 
-Grad prefers port 18787 and saves the URL and random key in the `local` profile. Set `GRAD_PORT` to pin a port or `GRAD_TRAINER_DEVICE` to select a device before first use. Restart the API to change either setting. No database or cache service is required. The local API supports projects, file imports, dataset records, training, run history, cancellation and artifact downloads. Use a self-hosted or Cloud profile for interactive trainer sessions, connected imports and evaluations.
+The local server imports public Hugging Face datasets without using your Hugging Face login. It uses the same split selection and column mapping as hosted imports. Local imports accept up to 200,000 records and 128 MiB of normalized JSONL. Use `--limit` to try a smaller sample. File imports still work offline.
+
+Grad prefers port 18787 and saves the URL and random key in the `local` profile. Set `GRAD_PORT` to pin a port or `GRAD_TRAINER_DEVICE` to select a device before first use. Restart the API to change either setting. No database or cache service is required. The local API supports projects, file imports, dataset records, training, run history, cancellation and artifact downloads. Use a self-hosted or Cloud profile for interactive trainer sessions, private integrations and evaluations.
 
 The default directory is `~/.local/share/gradiated/local/workspace`, or `$XDG_DATA_HOME/gradiated/local/workspace`. It holds `workspace.sqlite3`, staged data, bundles and `grad-server.log`. Stop the workspace before copying the whole directory for backup. A restart picks up waiting jobs. Grad marks a training job interrupted during execution as failed to avoid silently repeating it. Transfer tickets expire after 15 minutes or at restart. Grad removes staged uploads older than 24 hours at startup and hourly while running. Imported records stay in SQLite.
 

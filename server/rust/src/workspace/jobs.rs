@@ -12,7 +12,7 @@ use tokio::{
 
 // Retry only the failed transaction. In particular, keep the completed
 // trainer result until SQLite commits both the artifact and the run.
-async fn queue_transaction<T: Send + 'static>(
+pub(super) async fn queue_transaction<T: Send + 'static>(
     store: &store::Store,
     operation: impl FnOnce(&Connection) -> Result<T> + Clone + Send + 'static,
 ) -> T {
@@ -20,10 +20,7 @@ async fn queue_transaction<T: Send + 'static>(
         match store.transaction(operation.clone()).await {
             Ok(value) => return value,
             Err(error) => {
-                eprintln!(
-                    "Local training queue paused. Retrying in 5s. {}",
-                    error.detail()
-                );
+                eprintln!("Local queue paused. Retrying in 5s. {}", error.detail());
                 tokio::time::sleep(std::time::Duration::from_secs(5)).await;
             }
         }
