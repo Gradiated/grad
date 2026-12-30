@@ -2163,9 +2163,13 @@ fn now_epoch() -> i64 {
 /// Follow `run` full-screen until it finishes, the user detaches, or `timeout`.
 pub async fn follow(c: &Client, run: &Run, timeout: Duration) -> Result<Outcome, CliError> {
     let mut model = Model::new(run.clone(), now_epoch());
-    if run.local_workspace.is_none() && run.compute.is_none() && run.workspace_id == "local" {
-        model.workspace_endpoint = crate::local::legacy_workspace(c).await;
-    }
+    // Hide the ETA until the legacy check completes. The dashboard and its
+    // timeout run concurrently with the probe, which is dropped on detach.
+    let mut probing =
+        run.local_workspace.is_none() && run.compute.is_none() && run.workspace_id == "local";
+    model.workspace_endpoint = probing;
+    let probe = crate::local::legacy_workspace(c);
+    tokio::pin!(probe);
     let mut term = Term::enter()?;
     let (tx, mut rx) = unbounded_channel::<Msg>();
     let polling = Arc::new(AtomicBool::new(false));
@@ -2208,6 +2212,11 @@ pub async fn follow(c: &Client, run: &Run, timeout: Duration) -> Result<Outcome,
         let first = tokio::select! {
             _ = ticker.tick() => None,
             msg = rx.recv() => msg,
+            local = &mut probe, if probing => {
+                probing = false;
+                model.workspace_endpoint = local;
+                None
+            }
         };
         model.tick(now_epoch());
         if Instant::now() >= deadline {
