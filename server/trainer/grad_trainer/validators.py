@@ -287,6 +287,19 @@ def _inside_choice_code(prefix: str, suffix: str) -> bool:
     return bool(span_width)
 
 
+def _option_start(marker: re.Match[str]) -> int:
+    """Return the boundary before a label, skipping indentation and a possible parenthesis."""
+    pos = marker.start(1)
+    while pos and marker.string[pos - 1] in "( \t":
+        pos -= 1
+    return pos
+
+
+def _option_mention(text: str, pos: int) -> bool:
+    # "option B." is prose even if B is emphasized.
+    return bool(re.search(r"\b(?:option|choice)$", text[max(0, pos - 7):pos], re.I))
+
+
 def _echoed_options(text: str, standalone_directive: bool) -> bool:
     """Distinguish a list of options from a leading answer that mentions another choice."""
     labels = _OPTION_MARKER_RE.finditer(text)
@@ -314,9 +327,7 @@ def _echoed_options(text: str, standalone_directive: bool) -> bool:
     second = ord(first[1]) + 1
     seen_second = False
     for marker in labels:
-        pos = marker.start(1)
-        while pos and text[pos - 1] in "( \t":
-            pos -= 1
+        pos = _option_start(marker)
         if pos and text[pos - 1] in ";\r\n":
             return True
         # Only infer a flattened list from markers on the first line.
@@ -325,7 +336,7 @@ def _echoed_options(text: str, standalone_directive: bool) -> bool:
             continue
         if marker[2] != first[2]:
             continue
-        if text[max(0, pos - 6):pos].lower() in ("option", "choice"):
+        if _option_mention(text, pos):
             continue
         tail = text[marker.end():marker.end() + 4]
         initials = marker[2] == "." and re.match(r"[A-Z]\.", tail)
@@ -341,13 +352,10 @@ def _echoed_options(text: str, standalone_directive: bool) -> bool:
             if first[1] == "A" and not initials:
                 if not quoted_directive:
                     return True
-                # Two parallel one-word options support a flattened list.
-                # A short opener alone also occurs in prose ("Per B. Smith").
-                if (
-                    not seen_second
-                    and intro.rstrip() in ("example:", "example：")
-                    and len(text[first.end():pos].split(None, 1)) == 1
-                    and len(text[marker.end():line_end].split(None, 1)) == 1
+                # "A. Mercury B. The Moon." still lists two options. A
+                # preposition before an initial instead suggests a name.
+                if intro.rstrip() in ("example:", "example：") and not re.search(
+                    r"\b(?:per|by|with|from|to)\Z", text[max(0, pos - 6):pos], re.I
                 ):
                     return True
             seen_second = True
@@ -362,6 +370,11 @@ def _explained_choice(suffix: str) -> re.Match[str] | None:
     # Option labels can have emphasis around the letter or its punctuation.
     rest = suffix[leading.end():].replace("*", "").replace("_", "")
     for marker in _OPTION_MARKER_RE.finditer(rest):
+        pos = _option_start(marker)
+        if pos and rest[pos - 1] in ";\r\n":
+            return None
+        if _option_mention(rest, pos):
+            continue
         if marker[2] == "." and re.match(r"[A-Z]\.", rest[marker.end():marker.end() + 2]):
             continue  # Initials such as D.C. are part of the explanation.
         return None
@@ -400,9 +413,12 @@ def choice_matches(output: str, reference: str | None) -> bool:
         before, _, line = prefix.rstrip().rpartition("\n")
         directive = line.strip().lower() == _CHOICE_DIRECTIVE
         quoted = directive and _inside_choice_code(before, tail)
-        bare = _BARE_CHOICE_RE.fullmatch(suffix)
-        # A fresh line after an unquoted instruction can start with "C. Earth".
-        if bare is None and directive and not quoted and "\n" in tail[:len(tail) - len(suffix)]:
+        # The directive can be quoted while the actual answer is outside
+        # its closing fence. Check the boundary at the answer itself.
+        start = len(text) - len(suffix)
+        inside = quoted and _inside_choice_code(text[:start], suffix)
+        bare = None if inside else _BARE_CHOICE_RE.fullmatch(suffix)
+        if bare is None and directive and not inside and "\n" in text[example_end:start]:
             bare = _explained_choice(suffix)
         if bare is None and not _echoed_options(prefix, directive and not quoted):
             bare = _LEADING_CHOICE_RE.match(text)
