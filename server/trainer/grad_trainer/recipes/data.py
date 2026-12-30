@@ -200,7 +200,7 @@ def _normalize_preference_text(turns: list[dict[str, Any]]) -> None:
         content = turn.get("content")
         if isinstance(content, list):
             turn["content"] = [
-                {**part, "text": json.dumps(part["text"], ensure_ascii=False, sort_keys=True)}
+                {**part, "text": str(part["text"])}
                 if isinstance(part, dict) and "text" in part and not isinstance(part["text"], str)
                 else part
                 for part in content

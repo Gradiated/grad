@@ -71,32 +71,20 @@ fn reasoning<'a>(message: &'a Value, content: &'a str) -> (&'a str, &'a str) {
 }
 
 pub(super) fn json_text(v: &Value) -> String {
-    json_text_with(v, Value::to_string)
-}
-
-pub(super) fn json_text_with(v: &Value, scalar: fn(&Value) -> String) -> String {
     match v {
         Value::Array(values) => format!(
             "[{}]",
-            values
-                .iter()
-                .map(|val| json_text_with(val, scalar))
-                .collect::<Vec<_>>()
-                .join(", ")
+            values.iter().map(json_text).collect::<Vec<_>>().join(", ")
         ),
         Value::Object(object) => format!(
             "{{{}}}",
             object
                 .iter()
-                .map(|(key, value)| format!(
-                    "{}: {}",
-                    Value::from(key.as_str()),
-                    json_text_with(value, scalar)
-                ))
+                .map(|(key, value)| format!("{}: {}", Value::from(key.as_str()), json_text(value)))
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
-        _ => scalar(v),
+        _ => v.to_string(),
     }
 }
 

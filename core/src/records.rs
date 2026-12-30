@@ -1,6 +1,6 @@
 use crate::{
     invalid,
-    render::{array, json_text_with, text, text_tokens, Renderer, Tokens},
+    render::{array, text, text_tokens, Renderer, Tokens},
     request::{Recipe, Request},
     Result,
 };
@@ -273,37 +273,98 @@ fn has_target(chat: &[Value]) -> bool {
     })
 }
 
-// Python json.dumps uses scientific notation below 1e-4 and pads the
-// exponent to two digits. Keep that representation inside nested parts too.
-fn preference_scalar(value: &Value) -> String {
-    if value.is_f64() {
-        let n = value.as_f64().unwrap();
-        if (1e-9..1e-4).contains(&n.abs()) {
-            let scientific = format!("{n:e}");
-            let (mantissa, exponent) = scientific.split_once("e-").unwrap();
-            return format!("{mantissa}e-{exponent:0>2}");
+// The trainer renders content parts with str(). String values inside a list
+// or dictionary use Python's quoted representation, unlike a bare text part.
+fn quoted_text(s: &str) -> String {
+    use std::fmt::Write;
+    let quote = if s.contains('\'') && !s.contains('"') {
+        '"'
+    } else {
+        '\''
+    };
+    let mut out = String::from(quote);
+    for c in s.chars() {
+        match c {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\\' => out.push_str("\\\\"),
+            c if c == quote => {
+                out.push('\\');
+                out.push(c);
+            }
+            c if c.is_control() || (c != ' ' && c.is_whitespace()) => {
+                let code = c as u32;
+                if code < 256 {
+                    write!(out, "\\x{code:02x}").unwrap();
+                } else {
+                    write!(out, "\\u{code:04x}").unwrap();
+                }
+            }
+            c => out.push(c),
         }
     }
-    value.to_string()
+    out.push(quote);
+    out
+}
+
+fn preference_text(value: &Value) -> Result<String> {
+    Ok(match value {
+        Value::Bool(true) => "True".into(),
+        Value::Bool(false) => "False".into(),
+        Value::Null => "None".into(),
+        Value::String(s) => quoted_text(s),
+        Value::Array(values) => {
+            let parts = values
+                .iter()
+                .map(preference_text)
+                .collect::<Result<Vec<_>>>()?;
+            format!("[{}]", parts.join(", "))
+        }
+        Value::Object(object) => {
+            let fields = object
+                .iter()
+                .map(|(key, val)| Ok(format!("{}: {}", quoted_text(key), preference_text(val)?)))
+                .collect::<Result<Vec<_>>>()?;
+            format!("{{{}}}", fields.join(", "))
+        }
+        Value::Number(n) if n.is_f64() => {
+            let f = n.as_f64().unwrap();
+            // The JSON reader rounds integers outside i64/u64 to floats.
+            // Their original digits cannot be recovered at planning time.
+            if f <= i64::MIN as f64 || f >= u64::MAX as f64 {
+                return Err(invalid("Quote large numbers in DPO text parts as strings to preserve their exact digits."));
+            }
+            // Python switches to scientific notation below 1e-4 and pads
+            // the exponent to at least two digits.
+            if (1e-9..1e-4).contains(&f.abs()) {
+                let scientific = format!("{f:e}");
+                let (mantissa, exponent) = scientific.split_once("e-").unwrap();
+                format!("{mantissa}e-{exponent:0>2}")
+            } else {
+                n.to_string()
+            }
+        }
+        Value::Number(n) => n.to_string(),
+    })
 }
 
 // Normalize text parts once, before prefix matching, pair comparison and token
 // estimation. Keep the original representation when replaying earlier rules.
-fn preference_messages(value: &Value, role: &str, dpo_v5: bool) -> Vec<Value> {
+fn preference_messages(value: &Value, role: &str, dpo_v5: bool) -> Result<Vec<Value>> {
     let mut turns = messages(value, role);
     if dpo_v5 {
         for turn in &mut turns {
             if let Some(parts) = turn.get_mut("content").and_then(Value::as_array_mut) {
                 for part in parts {
                     if let Some(v) = part.get_mut("text").filter(|v| !v.is_string()) {
-                        v.sort_all_objects();
-                        *v = Value::String(json_text_with(v, preference_scalar));
+                        *v = Value::String(preference_text(v)?);
                     }
                 }
             }
         }
     }
-    turns
+    Ok(turns)
 }
 
 // Match iter_pairs after removing the shared prompt. Empty text can still
@@ -321,9 +382,9 @@ fn empty_response(turns: &[Value], dpo_v5: bool) -> bool {
 }
 
 /// Full conversation preference pairs can include the prompt on both sides.
-fn pair(r: &Value, dpo_v5: bool) -> (Vec<Value>, Vec<Value>, Vec<Value>) {
-    let chosen = preference_messages(&r["chosen"], "assistant", dpo_v5);
-    let rejected = preference_messages(&r["rejected"], "assistant", dpo_v5);
+fn pair(r: &Value, dpo_v5: bool) -> Result<(Vec<Value>, Vec<Value>, Vec<Value>)> {
+    let chosen = preference_messages(&r["chosen"], "assistant", dpo_v5)?;
+    let rejected = preference_messages(&r["rejected"], "assistant", dpo_v5)?;
     let mut n = chosen
         .iter()
         .zip(&rejected)
@@ -340,13 +401,13 @@ fn pair(r: &Value, dpo_v5: bool) -> (Vec<Value>, Vec<Value>, Vec<Value>) {
         }
     }
     let Some(prompt) = prompt else {
-        return (
+        return Ok((
             chosen[..n].to_vec(),
             chosen[n..].to_vec(),
             rejected[n..].to_vec(),
-        );
+        ));
     };
-    let mut prompt = preference_messages(prompt, "user", dpo_v5);
+    let mut prompt = preference_messages(prompt, "user", dpo_v5)?;
     let prefix = &chosen[..n];
     if n > 0
         && n < chosen.len().min(rejected.len())
@@ -364,7 +425,7 @@ fn pair(r: &Value, dpo_v5: bool) -> (Vec<Value>, Vec<Value>, Vec<Value>) {
     } else {
         n = 0;
     }
-    (prompt, chosen[n..].to_vec(), rejected[n..].to_vec())
+    Ok((prompt, chosen[n..].to_vec(), rejected[n..].to_vec()))
 }
 
 #[derive(Default)]
@@ -607,7 +668,7 @@ pub(super) fn measure_rows(
                         || r.get("messages").is_some()
                         || (r["chosen"].is_array() && r["rejected"].is_array()))
                 {
-                    let (p, a, b) = pair(r, recipe.dpo_v5);
+                    let (p, a, b) = pair(r, recipe.dpo_v5)?;
                     let skipped = counts.preference(&render, &p, &a, &b, eval, recipe.dpo_v5)?;
                     // Older rules counted skipped rows as usable.
                     skipped.filter(|_| recipe.dpo_v5)
@@ -749,12 +810,12 @@ pub(super) fn measure_rows(
         let mut reason = "trajectory group needs one chosen and at least one rejected side";
         if let [winner] = group.chosen.as_slice() {
             let mut valid = 0;
-            let prompt = preference_messages(&winner["input"]["messages"], "user", recipe.dpo_v5);
+            let prompt = preference_messages(&winner["input"]["messages"], "user", recipe.dpo_v5)?;
             let chosen =
-                preference_messages(&winner["output"]["turns"], "assistant", recipe.dpo_v5);
+                preference_messages(&winner["output"]["turns"], "assistant", recipe.dpo_v5)?;
             for loser in &group.rejected {
                 if recipe.dpo_v5
-                    && prompt != preference_messages(&loser["input"]["messages"], "user", true)
+                    && prompt != preference_messages(&loser["input"]["messages"], "user", true)?
                 {
                     return Err(invalid(format!(
                         "Preference group '{id}' has different prompts on each side."
@@ -764,7 +825,7 @@ pub(super) fn measure_rows(
                     &render,
                     &prompt,
                     &chosen,
-                    &preference_messages(&loser["output"]["turns"], "assistant", recipe.dpo_v5),
+                    &preference_messages(&loser["output"]["turns"], "assistant", recipe.dpo_v5)?,
                     eval,
                     recipe.dpo_v5,
                 )? {

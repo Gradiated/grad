@@ -762,15 +762,48 @@ fn dpo_normalizes_text_parts_before_comparing_and_estimating() {
         .unwrap_err()
         .to_string()
         .contains("identical"));
-    for (number, rendered) in [
+    for (value, rendered) in [
         (json!(1.2e-5), "1.2e-05"),
         (json!([1e-8]), "[1e-08]"),
         (json!(-1e-9), "-1e-09"),
+        (
+            json!({"z":[true,null],"a":"it's a test"}),
+            r#"{'z': [True, None], 'a': "it's a test"}"#,
+        ),
+        (
+            json!(["a\nb", "a\tb", "a\\b"]),
+            r#"['a\nb', 'a\tb', 'a\\b']"#,
+        ),
     ] {
-        let identical = row(number, json!(rendered));
+        let identical = row(value, json!(rendered));
         let error = plan(&req, &[identical], 1).unwrap_err().to_string();
         assert!(error.contains("identical"), "{error}");
     }
+    for (value, rendered) in [
+        (json!(true), "True"),
+        (json!(false), "False"),
+        (Value::Null, "None"),
+    ] {
+        let distinct = row(value.clone(), json!(value.to_string()));
+        assert_eq!(plan(&req, &[distinct], 1).unwrap()["usable_records"], 1);
+        let same = row(value, json!(rendered));
+        assert!(plan(&req, &[same], 1)
+            .unwrap_err()
+            .to_string()
+            .contains("identical"));
+    }
+    // Parse the payload just like a stored dataset segment. The original
+    // integer's digits are no longer recoverable from a rounded f64.
+    let large: Value = serde_json::from_str(r#"{"prompt":"Q","chosen":[{"role":"assistant","content":[{"type":"text","text":18446744073709551616}]}],"rejected":[{"role":"assistant","content":[{"type":"text","text":"18446744073709551616"}]}]}"#).unwrap();
+    let err = plan(&req, &[large], 1).unwrap_err().to_string();
+    assert!(err.contains("Quote large numbers"), "{err}");
+    let quoted = row(json!("18446744073709551616"), json!("18446744073709551617"));
+    assert_eq!(plan(&req, &[quoted], 1).unwrap()["usable_records"], 1);
+    let exact = row(json!(u64::MAX), json!(u64::MAX.to_string()));
+    assert!(plan(&req, &[exact], 1)
+        .unwrap_err()
+        .to_string()
+        .contains("identical"));
     let distinct = row(json!(1), json!(1.0));
     let clean = plan(&req, std::slice::from_ref(&distinct), 1).unwrap();
     let user = json!({"role":"user","content":"Q"});
@@ -780,7 +813,7 @@ fn dpo_normalizes_text_parts_before_comparing_and_estimating() {
     assert_eq!(mixed["usable_records"], 1);
     assert_eq!(mixed["estimated_tokens"], clean["estimated_tokens"]);
     let object = json!({"answer":"x".repeat(512)});
-    let string = json!(format!("{{\"answer\": \"{}\"}}", "x".repeat(512)));
+    let string = json!(format!("{{'answer': '{}'}}", "x".repeat(512)));
     let structured = plan(&req, &[row(object, json!("no"))], 1).unwrap();
     let plain = plan(&req, &[row(string, json!("no"))], 1).unwrap();
     assert_eq!(structured["estimated_tokens"], plain["estimated_tokens"]);

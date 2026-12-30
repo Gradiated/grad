@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import unittest
 
 from grad_trainer.config import parse_train_spec
@@ -86,7 +87,26 @@ class PreferenceRuleTests(unittest.TestCase):
         pairs = list(iter_pairs(rows, dropped, rule_version="auto@5"))
         self.assertEqual(dropped, [2])
         self.assertEqual(pairs[0][1:3], (answer("1"), answer("1.0")))
-        self.assertEqual(pairs[1][1], answer('{"answer": 42}'))
+        self.assertEqual(pairs[1][1], answer("{'answer': 42}"))
         self.assertEqual(rows[0]["chosen"], answer(42))
         legacy = list(iter_pairs(rows, [0], rule_version="auto@2"))
         self.assertEqual(legacy[0][1], answer(42))
+
+    def test_text_part_scalars_keep_the_template_spelling(self) -> None:
+        def answer(value):
+            return [{"role": "assistant", "content": [{"type": "text", "text": value}]}]
+
+        for value in (True, False, None, {"z": [True, None], "a": "it's a test"}):
+            row = {"prompt": "Q", "chosen": answer(value), "rejected": answer(json.dumps(value))}
+            (pair,) = iter_pairs([row], [0], rule_version="auto@5")
+            self.assertEqual(pair[1:3], (answer(str(value)), answer(json.dumps(value))))
+            row["rejected"] = answer(str(value))
+            self.assertEqual(list(iter_pairs([row], [0], rule_version="auto@5")), [])
+
+        row = json.loads(
+            '{"prompt":"Q","chosen":[{"role":"assistant","content":[{"type":"text","text":18446744073709551616}]}],'
+            '"rejected":[{"role":"assistant","content":[{"type":"text","text":"18446744073709551616"}]}]}'
+        )
+        self.assertEqual(list(iter_pairs([row], [0], rule_version="auto@5")), [])
+        row["chosen"] = answer("18446744073709551617")
+        self.assertEqual(len(list(iter_pairs([row], [0], rule_version="auto@5"))), 1)
