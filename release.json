@@ -1,0 +1,21 @@
+{
+  "version": "0.13.0",
+  "assets": {
+    "x86_64-linux": {
+      "name": "grad-x86_64-unknown-linux-musl.tar.gz",
+      "sha256": "8c3478e085e381937c3006eac2e0d368f1c7de3598356e6179c45415549a188f"
+    },
+    "aarch64-linux": {
+      "name": "grad-aarch64-unknown-linux-musl.tar.gz",
+      "sha256": "aa74ec6d250e0271dbe4e16c12b74d965383e3c8edf686e4aa84c03761bd0260"
+    },
+    "x86_64-darwin": {
+      "name": "grad-x86_64-apple-darwin.tar.gz",
+      "sha256": "999b5a8a5b652044788a2edea7409c261667622a7ebb05776ff94940f087207c"
+    },
+    "aarch64-darwin": {
+      "name": "grad-aarch64-apple-darwin.tar.gz",
+      "sha256": "29c5229a77dc237926571fdf421579949d3c81158b4b08dc5fa16ee75eb9da2a"
+    }
+  }
+}
