@@ -242,38 +242,48 @@ def _lowercase_choice(match: re.Match[str]) -> bool:
 
 def _inside_choice_code(prefix: str, suffix: str) -> bool:
     """Check for a code span or fence surrounding a standalone directive."""
-    # A multiline span can include shorter backtick runs. Only an unmatched
-    # run of the closing delimiter's length can enclose the directive.
-    closing = re.match(r"""[ \t)*.'"’”!?]*+(`+)""", suffix)
-    if closing:
-        width = len(closing[1])
-        in_span = False
-        for run in re.finditer(r"`+", prefix):
-            length = len(run[0])
-            if not in_span:
-                # A backslash can escape an opener. Inside a code span it
-                # is literal, including at the end of a Windows path.
-                pos = run.start()
-                while pos and prefix[pos - 1] == "\\":
-                    pos -= 1
-                length -= (run.start() - pos) % 2
-            if length == width:
-                in_span = not in_span
-        if in_span:
-            return True
-
     fence = ""
-    for line in prefix.splitlines():
-        line = line.strip()
+    paragraph_start = offset = 0
+    for raw in prefix.splitlines(keepends=True):
+        offset += len(raw)
+        line = raw.strip()
         if fence:
             if line.startswith(fence) and not line.strip(fence[0]):
                 fence = ""
+                paragraph_start = offset
+        elif not line:
+            paragraph_start = offset
         elif opener := re.match(r"`{3,}|~{3,}", line):
             # A backtick fence cannot have backticks in its info string.
             # In particular, a self-contained code span doesn't open a fence.
             if line[0] == "~" or "`" not in line[opener.end():]:
                 fence = opener[0]
-    return bool(fence)
+    if fence:
+        return True
+
+    # A span ends at the next run of its own width. Backslashes and runs of
+    # other widths are literal inside it, even if the sample uses backticks.
+    closing = re.match(r"""[ \t)*.'"`’”!?]++""", suffix)
+    if not closing or "`" not in closing[0]:
+        return False
+    prefix = prefix[paragraph_start:]
+    # Index the last possible closer so unmatched runs don't hide a later span.
+    last_run = {len(run[0]): run.start() for run in re.finditer(r"`+", prefix + "\n" + closing[0])}
+    span_width = 0
+    for run in re.finditer(r"`+", prefix):
+        width = len(run[0])
+        if span_width:
+            if width == span_width:
+                span_width = 0
+            continue
+        # Outside a span an odd number of backslashes escapes the first tick.
+        pos = run.start()
+        while pos and prefix[pos - 1] == "\\":
+            pos -= 1
+        width -= (run.start() - pos) % 2
+        if last_run.get(width, -1) > run.start():
+            span_width = width
+    return bool(span_width)
 
 
 def _echoed_options(text: str, suffix: str) -> bool:
@@ -290,13 +300,15 @@ def _echoed_options(text: str, suffix: str) -> bool:
     if last_line == directive and not _inside_choice_code(prefix, suffix):
         return True
     intro = last_line.removesuffix(directive)
-    # A quotation introduced after a complete sentence is separate from
-    # the answer. A colon alone can belong to a wrapped option ("Dear Sir:").
-    quoted_directive = (
-        intro != last_line
-        and prefix.rstrip().endswith((".", "!", "?"))
-        and intro.rstrip().endswith((":", "："))
-    )
+    # A colon may belong to a wrapped option ("Dear\nSir:"). Look through
+    # closing Markdown for sentence punctuation, excluding abbreviated titles.
+    quoted_directive = False
+    if prefix and intro != last_line and intro.rstrip().endswith((":", "：")):
+        prior = prefix.rstrip(""" \t\r\n*_~`'"’”)""")
+        quoted_directive = prior.endswith((".", "!", "?")) and not re.search(r"\b(?:Dr|Mr|Mrs|Ms|Prof)\.$", prior)
+        # A reference such as "with C. Smith" can also end an explanation.
+        if not quoted_directive and re.search(r"\b(?:directions|instructions|prompt)\b", intro):
+            quoted_directive = bool(re.search(r"\b(?:with|by|from|to) [A-Z]\. [A-Z]\w+$", prior))
     inline_directive = intro[-1:].isspace() and not quoted_directive
     line_end = text.find("\n")
     second = ord(first[1]) + 1
