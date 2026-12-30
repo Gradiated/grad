@@ -673,44 +673,52 @@ def _brace_shorthand(text: str, depth: int = 0) -> str:
     return "".join(out)
 
 
-def _outer_pair(side: str) -> str | None:
-    """Find the brackets enclosing a single comma, ignoring only outer parentheses."""
+def _outer_pair(side: str) -> tuple[str, str, str] | None:
+    """Return opening delimiters, coordinates and closing delimiters for one pair."""
     if side.count(",") != 1 or side[0] not in "([" or side[-1] not in ")]":
         return None
-    stack = []
+    # Bars are local to a group: the conditional bar in P(A|B) cannot
+    # start an absolute value around a comma outside the parentheses.
+    stack: list[tuple[int, bool]] = []
     start = end = None
-    in_absolute = False
     for i, ch in enumerate(side):
         if ch in "([{":
-            stack.append(i)
-        elif ch == "|":
-            in_absolute = not in_absolute
+            stack.append((i, False))
+        elif ch == "|" and stack:
+            opening, in_absolute = stack[-1]
+            stack[-1] = (opening, not in_absolute)
         elif ch == "," and stack:
+            start, in_absolute = stack[-1]
             if in_absolute:
                 return None
-            start = stack[-1]
         elif ch in ")]}":
             if not stack:
                 return None
-            if stack.pop() == start:
+            if stack.pop()[0] == start:
                 end = i
     if stack or start is None or end is None or side[start] not in "([" or side[end] not in ")]":
         return None
-    if side[:start].replace("(", "").strip() or side[end + 1:].replace(")", "").strip():
+    coords = side[start + 1:end]
+    if not all(part.strip() for part in coords.split(",")):
         return None
-    if not all(part.strip() for part in side[start + 1:end].split(",")):
-        return None  # Leave singleton tuples to the literal comparison.
-    return side[start:end + 1]
+    # Only enclosing parentheses are redundant. Preserve the shape of [(x,y)].
+    before = "".join(side[:start].split())
+    after = "".join(side[end + 1:].split())
+    if before.strip("([") or after.strip(")]"):
+        return None
+    if not before.strip("(") and not after.strip(")"):
+        before = after = ""
+    return before + side[start], coords, side[end] + after
 
 
 def _normalize_numbers(side: str) -> str:
-    # Square brackets identify an interval even with arithmetic endpoints.
-    # Round brackets also group scalar expressions such as (1,000*2).
+    # Square brackets identify an interval or container even with arithmetic
+    # endpoints. Round brackets can also group scalars such as (1,000*2).
     pair = _outer_pair(side.strip())
     if pair:
-        side = pair
-    interval = pair is not None and (pair[0] == "[" or pair[-1] == "]")
-    if not interval and not _COMPACT_PAIR_RE.fullmatch(side.strip()):
+        side = "".join(pair)
+    bracketed = pair is not None and ("[" in pair[0] or "]" in pair[2])
+    if not bracketed and not _COMPACT_PAIR_RE.fullmatch(side.strip()):
         side = _THOUSANDS_RE.sub(lambda m: m[0].replace(",", ""), side)
     # A Unicode radical takes a whole numeric token, unlike TeX shorthand. End
     # its argument before postfix operators or a following fraction.
@@ -986,14 +994,17 @@ def _math_equal(got: str, want: str, fold_case: bool = True) -> bool:
         return False
     got_pair, want_pair = _outer_pair(got), _outer_pair(want)
     if got_pair is not None or want_pair is not None:
-        if not got_pair or not want_pair or got_pair[0] != want_pair[0] or got_pair[-1] != want_pair[-1]:
+        if not got_pair or not want_pair or got_pair[0] != want_pair[0] or got_pair[2] != want_pair[2]:
             return False
         # A pair contains exactly one comma. Its two scalar endpoints retain variable case.
         return all(
             _math_equal(_endpoint_value(a), _endpoint_value(b), fold_case=False)
-            for a, b in zip(got_pair[1:-1].split(","), want_pair[1:-1].split(","))
+            for a, b in zip(got_pair[1].split(","), want_pair[1].split(","))
         )
     bare_got, bare_want = re.sub(r"\s+", "", got), re.sub(r"\s+", "", want)
+    # Literal tuples, including (X,), retain the case of their symbols.
+    if bare_got.startswith(("(", "[")) and bare_got.endswith((")", "]")) and "," in bare_got:
+        fold_case = False
     if bare_got == bare_want or fold_case and bare_got.lower() == bare_want.lower():
         return True
     got_val = _eval_math(got)

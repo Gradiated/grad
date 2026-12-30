@@ -356,44 +356,52 @@ def _expand_repeating_decimals(s: str) -> str:
     return _REPEATING_DEC_RE.sub(_repl, s)
 
 
-def _outer_pair(side: str) -> str | None:
-    """Find the brackets enclosing a single comma, ignoring only outer parentheses."""
+def _outer_pair(side: str) -> tuple[str, str, str] | None:
+    """Return opening delimiters, coordinates and closing delimiters for one pair."""
     if side.count(",") != 1 or side[0] not in "([" or side[-1] not in ")]":
         return None
-    stack = []
+    # Bars are local to a group: the conditional bar in P(A|B) cannot
+    # start an absolute value around a comma outside the parentheses.
+    stack: list[tuple[int, bool]] = []
     start = end = None
-    in_absolute = False
     for i, ch in enumerate(side):
         if ch in "([{":
-            stack.append(i)
-        elif ch == "|":
-            in_absolute = not in_absolute
+            stack.append((i, False))
+        elif ch == "|" and stack:
+            opening, in_absolute = stack[-1]
+            stack[-1] = (opening, not in_absolute)
         elif ch == "," and stack:
+            start, in_absolute = stack[-1]
             if in_absolute:
                 return None
-            start = stack[-1]
         elif ch in ")]}":
             if not stack:
                 return None
-            if stack.pop() == start:
+            if stack.pop()[0] == start:
                 end = i
     if stack or start is None or end is None or side[start] not in "([" or side[end] not in ")]":
         return None
-    if side[:start].replace("(", "").strip() or side[end + 1:].replace(")", "").strip():
+    coords = side[start + 1:end]
+    if not all(part.strip() for part in coords.split(",")):
         return None
-    if not all(part.strip() for part in side[start + 1:end].split(",")):
-        return None  # Leave singleton tuples to the literal comparison.
-    return side[start:end + 1]
+    # Only enclosing parentheses are redundant. Preserve the shape of [(x,y)].
+    before = "".join(side[:start].split())
+    after = "".join(side[end + 1:].split())
+    if before.strip("([") or after.strip(")]"):
+        return None
+    if not before.strip("(") and not after.strip(")"):
+        before = after = ""
+    return before + side[start], coords, side[end] + after
 
 
 def _normalize_numbers(side: str) -> str:
-    # Square brackets identify an interval even with arithmetic endpoints.
-    # Round brackets also group scalar expressions such as (1,000*2).
+    # Square brackets identify an interval or container even with arithmetic
+    # endpoints. Round brackets can also group scalars such as (1,000*2).
     pair = _outer_pair(side.strip())
     if pair:
-        side = pair
-    interval = pair is not None and (pair[0] == "[" or pair[-1] == "]")
-    if not interval and not _COMPACT_PAIR_RE.fullmatch(side.strip()):
+        side = "".join(pair)
+    bracketed = pair is not None and ("[" in pair[0] or "]" in pair[2])
+    if not bracketed and not _COMPACT_PAIR_RE.fullmatch(side.strip()):
         side = _THOUSANDS_RE.sub(lambda m: m[0].replace(",", ""), side)
     # A Unicode radical takes a whole numeric token, unlike TeX shorthand. End
     # its argument before postfix operators or a following fraction.

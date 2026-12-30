@@ -561,6 +561,15 @@ class ValidatorTests(unittest.TestCase):
 
     def test_coordinate_values_and_interval_boundaries(self) -> None:
         for answer, reference, expected in (
+            ("[P(A|B)+1,100.5]", "[P(A|B)+1, 100.5]", True),
+            ("[P(A|B)+1,100.5]", "[P(A|B)+1100.5]", False),
+            ("[(1,100.5+0)]", "[(1,100.5)]", True),
+            ("[(1,100.5+0)]", "[(1100.5)]", False),
+            ("[(1,100.5+0)]", "(1,100.5)", False),
+            ("(X,)", "(x,)", False),
+            ("(X,)", "(X,)", True),
+            ("[(X,1)]", "[(x,1)]", False),
+            ("[|(2)+1,000|]", "[|(2)+1000|]", True),
             ("[(1,100.5)]", "[(1100.5)]", False),
             ("[(1,100.5)]", "[(1, 100.5)]", True),
             ("[(1,100)]", "[(1, 100)]", True),
