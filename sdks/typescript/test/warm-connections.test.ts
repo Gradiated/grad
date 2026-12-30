@@ -20,8 +20,8 @@ const ANSWER = {
 const METADATA: Record<string, unknown> = {
   "/v1/whoami": { workspace_id: WS, auth_kind: "api_key", deployment_mode: "cloud", capabilities: {} },
   "/api/v1/credentials/current": { workspace_id: WS, organization_slug: "acme" },
-  [`/api/v1/workspaces/${WS}/tasks/support-router`]: { id: "t", name: "support-router", production_version_id: VERSION },
-  [`/api/v1/workspaces/${WS}/tasks/support-router/versions/${VERSION}`]: {
+  [`/api/v1/workspaces/${WS}/models/support-router`]: { id: "t", name: "support-router", production_version_id: VERSION },
+  [`/api/v1/workspaces/${WS}/models/support-router/versions/${VERSION}`]: {
     id: VERSION,
     name: "2026-12-03-1",
     adapter: { format: "router_bundle", candidates: CANDIDATES, fallback_model: "openai/gpt-5.5" },

@@ -89,7 +89,7 @@ impl Deployments {
         let [kind, name, tail @ ..] = path else {
             return problem(404, "not_found");
         };
-        if kind != "tasks" {
+        if kind != "models" {
             return problem(404, "not_found");
         }
         let key = (workspace.clone(), name.clone());

@@ -71,7 +71,7 @@ async fn forward(
         } else if route.ends_with("/identity") {
             segments.push("member");
         } else {
-            segments.push("tasks").push(component("model")?);
+            segments.push("models").push(component("model")?);
             if route.ends_with("/production") {
                 segments.push("production");
             } else if route.contains("/versions") {

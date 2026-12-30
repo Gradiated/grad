@@ -34,7 +34,7 @@ def version(outcome: str, production: bool = False) -> dict[str, Any]:
     return {
         "id": VERSION,
         "name": "2026-12-03-1",
-        "task": "ticket-triage",
+        "model": "ticket-triage",
         "base_model_id": "gradiated/linden-1",
         "status": "available",
         "is_production": production,
@@ -68,7 +68,7 @@ class FakeCloud:
             return httpx.Response(200, json=run("run_2", "running", None))
         if path == "/v1/runs/ticket-triage":
             return httpx.Response(404, json={"code": "run_not_found", "title": "Not found", "detail": "Run not found."})
-        if method == "POST" and path in (f"/api/v1/workspaces/{WS}/tasks/ticket-triage/versions", f"/api/v1/workspaces/{WS}/tasks/triage/versions"):
+        if method == "POST" and path in (f"/api/v1/workspaces/{WS}/models/ticket-triage/versions", f"/api/v1/workspaces/{WS}/models/triage/versions"):
             n = self.publishes
             self.publishes += 1
             return httpx.Response(201 if n == 0 else 200, json=version("pending" if n < self.pending else self.outcome))
@@ -98,6 +98,7 @@ class DeployTests(unittest.TestCase):
         self.assertIsInstance(dep, Deployment)
         self.assertEqual((dep.model, dep.version, dep.status, dep.created), ("ticket-triage", "2026-12-03-1", "serving", True))
         self.assertEqual((dep.artifact, dep.kind, dep.served_as, dep.ref, dep.id), ("ticket-triage@2026-12-03-1", "decision", "acme/ticket-triage", "ticket-triage@2026-12-03-1", VERSION))
+        self.assertEqual(dep.info.task, dep.model)
         self.assertTrue(dep.info.is_production)
         self.assertEqual(dep.info.qualification, Qualification("passed"))
         self.assertEqual(fake.bodies("POST"), [{"artifact": "ticket-triage@2026-12-03-1"}])

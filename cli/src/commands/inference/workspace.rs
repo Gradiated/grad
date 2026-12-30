@@ -232,7 +232,7 @@ mod tests {
                 get(|| async { Json(json!({"workspace_id":"ws","organization_slug":"gradtest"})) }),
             )
             .route(
-                "/api/v1/workspaces/ws/tasks/demo/versions",
+                "/api/v1/workspaces/ws/models/demo/versions",
                 post(move |Json(body): Json<Value>| {
                     log.lock().unwrap().push(body);
                     async {

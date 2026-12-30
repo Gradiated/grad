@@ -310,7 +310,7 @@ export class Router<M extends string = string> {
       record(await this.#core.transport.json({ method: "GET", path }, remaining(until)));
     const identity = await cloudIdentity(this.#core, get, deadline);
     if (this.ref.org !== undefined && this.ref.org !== identity.org) throw new RouterError(`router ${this.name} belongs to another organization than this API key (${identity.org})`);
-    const base = `/api/v1/workspaces/${encodeURIComponent(identity.workspaceId)}/tasks/${encodeURIComponent(this.ref.model)}`;
+    const base = `/api/v1/workspaces/${encodeURIComponent(identity.workspaceId)}/models/${encodeURIComponent(this.ref.model)}`;
     let reference = this.ref.version;
     if (reference === undefined) {
       const production = (await get(base, deadline)).production_version_id;

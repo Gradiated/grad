@@ -68,7 +68,7 @@ Deployed models are Gradiated Cloud only. On a self-hosted server every handle r
 - **`embedding`** records the base model, vector dimensions, maximum sequence length, pooling method and whether output vectors are normalized. For example, BGE-small returns 384 dimensions and accepts up to 512 tokens.
 - **`chat`**: `{"base_model": "..."}`.
 
-Gradiated Cloud returns it as the `contract` field of a model version (`GET /api/v1/workspaces/{ws}/tasks/{model}/versions/{version}`). Until a server sends it, the SDKs derive it from the same response: `adapter.format` gives the kind, `adapter.questions` the decision questions' types and options, `adapter.candidates` and `adapter.fallback_model` the router's, and the decision wording comes from the source artifact's manifest (`GET /v1/artifacts/{adapter.source.artifact_id}`).
+Gradiated Cloud returns it as the `contract` field of a model version (`GET /api/v1/workspaces/{ws}/models/{model}/versions/{version}`). Until a server sends it, the SDKs derive it from the same response: `adapter.format` gives the kind, `adapter.questions` the decision questions' types and options, `adapter.candidates` and `adapter.fallback_model` the router's, and the decision wording comes from the source artifact's manifest (`GET /v1/artifacts/{adapter.source.artifact_id}`).
 
 ### Fingerprint
 
@@ -194,9 +194,9 @@ async fn check(text: &str) -> grad::Result<()> {
 
 `client.deploy(artifact_or_run, model=None, version=None, promote=True, wait=True, timeout=900)` and `grad deploy REF [--model] [--version] [--no-promote] [--no-wait] [--timeout]` call the same routes, the console's Deploy:
 
-1. `POST /api/v1/workspaces/{ws}/tasks/{model}/versions {"artifact": "name@version", "name"?}` publishes the artifact (idempotent: the same artifact returns its version, `201` only when it creates one) and runs the serving check (`qualification.outcome`: `passed`, `rejected`, `pending`);
+1. `POST /api/v1/workspaces/{ws}/models/{model}/versions {"artifact": "name@version", "name"?}` publishes the artifact (idempotent: the same artifact returns its version, `201` only when it creates one) and runs the serving check (`qualification.outcome`: `passed`, `rejected`, `pending`);
 2. while `pending` and waiting, publishes again every 10 seconds;
-3. `PUT /api/v1/workspaces/{ws}/tasks/{model}/production {"version_id"}` promotes it (`409`: serving rejected it; `503`: no capacity tested it yet, retried while waiting).
+3. `PUT /api/v1/workspaces/{ws}/models/{model}/production {"version_id"}` promotes it (`409`: serving rejected it; `503`: no capacity tested it yet, retried while waiting).
 
 The result's `status` is `serving` (promoted), `available` (tested, not promoted) or `pending` (not tested yet; deploy again to keep waiting). A rejected version raises `DeployError` (`deploy_rejected`), as do a self-hosted server (`deploy_unavailable`), a run without an artifact (`run_has_no_artifact`) and a wait that times out (`deploy_timeout`).
 

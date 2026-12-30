@@ -36,7 +36,7 @@ struct Triage {
 }
 
 fn task() -> String {
-    format!("/api/v1/workspaces/{WS}/tasks/support-triage")
+    format!("/api/v1/workspaces/{WS}/models/support-triage")
 }
 
 fn adapter() -> Value {
@@ -140,7 +140,7 @@ async fn decision_threshold_changes_boolean_but_preserves_raw_probability() {
     const WORDING: &str = "Is this a prompt injection?";
     let error = grad::schemas::questions_of::<Injection>().unwrap_err();
     assert_eq!(error.field.as_deref(), Some("injection"));
-    let task = format!("/api/v1/workspaces/{WS}/tasks/injection-detector");
+    let task = format!("/api/v1/workspaces/{WS}/models/injection-detector");
     let srv = MockServer::start(
         move |request| match (request.method.as_str(), request.path()) {
             ("GET", "/v1/whoami") => {
@@ -923,7 +923,7 @@ fn deploy_api(
                 let q = if n < pending { "pending" } else { outcome };
                 Reply::json(
                     if n == 0 { 201 } else { 200 },
-                    json!({"id": VERSION, "name": "2026-12-03-1", "task": "support-triage", "base_model_id": base_model, "status": "available", "is_production": false, "created_at": "x", "adapter": {}, "qualification": {"outcome": q}}),
+                    json!({"id": VERSION, "name": "2026-12-03-1", "model": "support-triage", "base_model_id": base_model, "status": "available", "is_production": false, "created_at": "x", "adapter": {}, "qualification": {"outcome": q}}),
                 )
             }
             ("PUT", p) if p == format!("{task}/production") => {
@@ -967,6 +967,7 @@ async fn deploy_publishes_waits_and_promotes() {
         (dep.served_as.as_str(), dep.reference.as_str(), dep.created),
         ("acme/support-triage", "support-triage@2026-12-03-1", false)
     );
+    assert_eq!(dep.info.task, dep.model);
     assert_eq!(srv.count("POST", &format!("{}/versions", task())), 3);
 
     let srv = MockServer::start(deploy_api("encoder_safetensors", true, 0, 0, "passed", 200));
