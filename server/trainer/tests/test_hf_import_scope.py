@@ -467,6 +467,32 @@ class HubScopeContractTests(unittest.TestCase):
         self.assertEqual(records[8], {"messages": user, "prompt": "Different"})
         self.assertEqual(records[9], {"messages": user, "prompt": "Question", "expected_output": "Answer"})
 
+    def test_local_reader_matches_prompt_shapes_and_ignores_blank_inferred_answers(self) -> None:
+        user = [{"role": "user", "content": "Question"}]
+        other = [{"role": "user", "content": "Different"}]
+        pair = {"input": "Question", "output": "Answer"}
+        cases = [
+            ({"messages": user, "prompt": user}, {"expected_output": "Answer"}),
+            ({"messages": user, "prompt": other}, {}),
+            ({"prompt": user}, {"completion": "Answer"}),
+            ({"prompt": "Question", "expected_output": "Gold", "output": "  "}, {}),
+            ({"prompt": user, "expected_output": "Gold", "output": ""}, {}),
+        ]
+        rows = [{**pair, **fields} for fields, _ in cases]
+        fake = fake_hf_datasets(lambda *a, **k: iter(rows))
+        output = io.StringIO()
+        with (
+            mock.patch.dict(sys.modules, {"datasets": fake}),
+            mock.patch.dict(os.environ, ONLINE),
+            mock.patch("sys.stdin", io.StringIO('{"repo":"org/data"}')),
+            mock.patch("sys.stdout", output),
+        ):
+            local_hf.main()
+        records = list(map(json.loads, output.getvalue().splitlines()))
+        for index, (record, (fields, inferred)) in enumerate(zip(records, cases, strict=True)):
+            expected = {key: value for key, value in fields.items() if key != "output"}
+            self.assertEqual(record, {"id": f"org/data:train:{index}", **expected, **inferred})
+
     def test_local_reader_normalizes_plain_text_and_tags_fatal_errors(self) -> None:
         rows = [
             {"input": "Question", "output": "Answer"},

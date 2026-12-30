@@ -5,6 +5,7 @@ import sys
 
 from .errors import SourceUnavailableError
 from .import_runner import parse_row
+from .records import coerce_messages
 from .sources import hf_rows
 
 
@@ -30,12 +31,18 @@ def main() -> None:
                 prompt = record.pop("input")
                 completion = record.pop("output")
                 messages = record.get("messages", [])
-                same_prompt = record.get("prompt", prompt) == prompt
-                if not any(_has_turn_content(turn) for turn in messages):
+                has_chat = any(_has_turn_content(turn) for turn in messages)
+                explicit = record.get("prompt", prompt)
+                same_prompt = explicit == prompt
+                if isinstance(explicit, list):
+                    turns = coerce_messages(explicit)
+                    same_prompt = turns == coerce_messages(prompt) or (has_chat and turns == messages)
+                if not has_chat:
                     record.pop("messages", None)
                     if same_prompt:
                         record.setdefault("prompt", prompt)
-                        record.setdefault("completion", completion)
+                        if completion.strip():
+                            record.setdefault("completion", completion)
                 elif (
                     same_prompt
                     and completion.strip()
