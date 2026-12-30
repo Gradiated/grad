@@ -240,8 +240,14 @@ def _lowercase_choice(match: re.Match[str]) -> bool:
     return bool(opening and text.startswith(_CHOICE_QUOTES[opening], end) and not text[end + 1:end + 2].isalnum())
 
 
-def _inside_choice_fence(prefix: str) -> bool:
-    """Check whether a standalone directive is inside a Markdown code fence."""
+def _inside_choice_code(prefix: str, suffix: str) -> bool:
+    """Check for a code span or fence surrounding a standalone directive."""
+    # A multiline span can include shorter backtick runs. Only an unmatched
+    # run of the closing delimiter's length can enclose the directive.
+    closing = re.match(r"""[ \t)*.'"’”!?]*+(`+)""", suffix)
+    if closing and sum(run[0] == closing[1] for run in re.finditer(r"`+", prefix)) % 2:
+        return True
+
     fence = ""
     for line in prefix.splitlines():
         line = line.strip()
@@ -256,7 +262,7 @@ def _inside_choice_fence(prefix: str) -> bool:
     return bool(fence)
 
 
-def _echoed_options(text: str) -> bool:
+def _echoed_options(text: str, suffix: str) -> bool:
     """Distinguish a list of options from a leading answer that mentions another choice."""
     labels = _OPTION_MARKER_RE.finditer(text)
     first = next(labels, None)
@@ -267,11 +273,9 @@ def _echoed_options(text: str) -> bool:
     directive = "answer with the letter of the correct option,"
     prefix, _, last_line = text.rstrip().rpartition("\n")
     last_line = last_line.strip().lower()
-    if last_line == directive and not _inside_choice_fence(prefix):
+    if last_line == directive and not _inside_choice_code(prefix, suffix):
         return True
-    # Only a directive on the same line as the markers supports a flattened
-    # list. Quoting the instructions later doesn't turn "44 B.C." into option B.
-    inline_directive = not prefix and re.search(r"\s" + re.escape(directive) + r"$", last_line)
+    inline_directive = re.search(r"\s" + re.escape(directive) + r"$", last_line)
     line_end = text.find("\n")
     second = ord(first[1]) + 1
     seen_second = False
@@ -289,12 +293,12 @@ def _echoed_options(text: str) -> bool:
             continue
         if text[max(0, pos - 6):pos].lower() in ("option", "choice"):
             continue
-        # In a flattened benchmark prompt the next label can touch an
-        # initial ("B.C. elegans"). In ordinary prose "B.C." is ambiguous.
-        if inline_directive and ord(marker[1]) == second:
-            return True
         tail = text[marker.end():marker.end() + 4]
         initials = marker[2] == "." and re.match(r"[A-Z]\.", tail)
+        # An option can wrap before the directive. Ambiguous initials like
+        # "B.C." need the directive on the same line as the markers.
+        if inline_directive and ord(marker[1]) == second and (not initials or not prefix):
+            return True
         if initials and not re.match(r"[A-Z]\.", tail[2:]):
             continue
         if seen_second and ord(marker[1]) == second + 1:
@@ -335,7 +339,7 @@ def choice_matches(output: str, reference: str | None) -> bool:
         # A leading choice may be the first option of an echoed question.
         suffix = text[example_end:].lstrip(""" \t\r\n)*.'"`~’”!?""")
         bare = _BARE_CHOICE_RE.fullmatch(suffix)
-        if bare is None and not _echoed_options(text[:example_start]):
+        if bare is None and not _echoed_options(text[:example_start], text[example_end:]):
             bare = _LEADING_CHOICE_RE.match(text)
     else:
         bare = _BARE_CHOICE_RE.fullmatch(text) or _LEADING_CHOICE_RE.match(text)
