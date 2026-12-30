@@ -49,9 +49,12 @@ _LABELED_CHOICE_RE = re.compile(
           | \bexample\b(?:[ \t]*+[:：]|[ \t]++(?:is|was|of)\b)
           | (?m:^[ \t]*+example\b)
         )
-        [\s(:：,*]*+(?i:the\s++)?
+        [\s(:：,*]*+
+        # A fenced answer can have a language tag on the opening line.
+        (?:(?:`{3,}+|~{3,}+)(?:[\w+.-]++[ \t]*+\r?\n)?[\s*]*+)?
+        (?i:the\s++)?
     )?
-    (?:(?P<label_quote>['"`‘“])[\s*]*+(?i:the\s++)?)?
+    (?:(?P<label_quote>['"`‘“])[ \t*]*+(?i:the[ \t]++)?)?
     \b(?i:(?P<final>final\s++)?answer\b(?:\s++is\b)?)
     \**+\s*+[:：]?\**+\s*+
     (?:(?P<quote>['"`‘“])\s*+(?:(?i:answer)\s*+[:：]\s*+)?)?  # Final answer is "C" or "Answer: C".
@@ -69,7 +72,7 @@ _LABELED_CHOICE_RE = re.compile(
 _BARE_CHOICE_RE = re.compile(r"\(?([A-Pa-p])[).:\s]*")
 _LEADING_CHOICE_RE = re.compile(r"\(?([A-P])[).:]")
 _CHOICE_QUOTES = {"'": "'", '"': '"', "`": "`", "‘": "’", "“": "”"}
-_OPTION_MARKER_RE = re.compile(r"(?:^|[\s;])\(?([A-P])[).:]")
+_OPTION_MARKER_RE = re.compile(r"(?:^|[\s;])\(?([A-P])[).:](?![A-Z]\.)")
 _BOXED_RE = re.compile(r"\\(?:boxed|fbox)\b")
 _BRACE_TOKEN_RE = re.compile(r"\\.|[{}]", re.DOTALL)
 _ANSWER_LINE_RE = re.compile(
@@ -227,10 +230,12 @@ def _lowercase_choice(match: re.Match[str]) -> bool:
     end = match.end()
     while end < len(text) and text[end] in " \t*.!?":
         end += 1
+    # A quote before the label may close an earlier phrase. A bare answer
+    # at line end is still valid unless a quote was opened after the label.
+    if not match.group("quote") and (end == len(text) or text[end] in "\r\n"):
+        return True
     opening = match.group("quote") or match.group("label_quote")
-    if opening:
-        return text.startswith(_CHOICE_QUOTES[opening], end) and not text[end + 1:end + 2].isalnum()
-    return end == len(text) or text[end] in "\r\n"
+    return bool(opening and text.startswith(_CHOICE_QUOTES[opening], end) and not text[end + 1:end + 2].isalnum())
 
 
 def _echoed_options(text: str) -> bool:
@@ -239,14 +244,17 @@ def _echoed_options(text: str) -> bool:
     first = next(labels, None)
     if first is None or first.start() != 0:
         return False
-    second = next(labels, None)
-    if second is None:
-        return False
-    before = text[:second.start()].rstrip(" \t")
-    if second[0][0] in ";\n" or before.endswith((";", "\n")):
-        return True
-    # In a flattened list, look for sequential labels rather than a prose reference.
-    return ord(second[1]) == ord(first[1]) + 1 and not before.lower().endswith(("option", "choice"))
+    for marker in labels:
+        # Keep looking past initials and other incidental markers inside an option.
+        pos = marker.start(1)
+        while pos and text[pos - 1] in "( \t":
+            pos -= 1
+        if pos and text[pos - 1] in ";\r\n":
+            return True
+        # A flattened list has sequential labels. Prose may mention "option B."
+        if ord(marker[1]) == ord(first[1]) + 1 and text[max(0, pos - 6):pos].lower() not in ("option", "choice"):
+            return True
+    return False
 
 
 def choice_matches(output: str, reference: str | None) -> bool:
@@ -258,13 +266,13 @@ def choice_matches(output: str, reference: str | None) -> bool:
         return False
     text = output.strip()
     first = final = None
-    example_end = 0
+    example_start = example_end = 0
     for match in _LABELED_CHOICE_RE.finditer(text):
         bare_letter = match.group("bare")
         if bare_letter and bare_letter.islower() and not _lowercase_choice(match):
             continue
         if match.group("example"):
-            example_end = match.end()
+            example_start, example_end = match.span()
             continue
         letter = match.group("parenthesized") or bare_letter
         if match.group("final"):
@@ -276,9 +284,9 @@ def choice_matches(output: str, reference: str | None) -> bool:
         return chosen.upper() == want
     if example_end:
         # A leading choice may be the first option of an echoed question.
-        suffix = text[example_end:].lstrip(""" \t\r\n)*.'"`’”!?""")
+        suffix = text[example_end:].lstrip(""" \t\r\n)*.'"`~’”!?""")
         bare = _BARE_CHOICE_RE.fullmatch(suffix)
-        if bare is None and not _echoed_options(text[:example_end]):
+        if bare is None and not _echoed_options(text[:example_start]):
             bare = _LEADING_CHOICE_RE.match(text)
     else:
         bare = _BARE_CHOICE_RE.fullmatch(text) or _LEADING_CHOICE_RE.match(text)
