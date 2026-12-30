@@ -21,20 +21,33 @@ def _matches_text_prompt(explicit: object, prompt: str, messages: list[dict]) ->
     if not isinstance(explicit, list):
         return False
 
-    # Compare without changing the saved prompt. Grad renders adjacent text parts without separators.
-    turns = []
-    for turn in explicit:
-        if not isinstance(turn, dict):
-            return False
-        content = turn.get("content")
-        if isinstance(content, list):
-            if not all(isinstance(part, dict) and part.get("type") != "image_url"
-                       and isinstance(part.get("text"), str) for part in content):
-                return False
-            turn = {**turn, "content": "".join(part["text"] for part in content)}
-        turns.append(turn)
+    if not explicit or not all(isinstance(turn, dict) for turn in explicit):
+        return False
 
-    return turns == [{"role": "user", "content": prompt}] or (bool(messages) and turns == messages)
+    turns = [dict(turn) for turn in explicit]
+    for turn in turns:
+        if turn.get("tool_calls") == []:
+            del turn["tool_calls"]
+
+    if turns == messages:
+        return True
+
+    # Only reduce text when Grad and Gemma (which trims each part) agree.
+    for turn in turns:
+        content = turn.get("content")
+        if not isinstance(content, list):
+            continue
+        if not all(
+            isinstance(part, dict) and part.get("type", "text") == "text" and isinstance(part.get("text"), str)
+            for part in content
+        ):
+            return False
+        text = "".join(part["text"] for part in content)
+        if text.strip() != "".join(part["text"].strip() for part in content):
+            return False
+        turn["content"] = text
+
+    return turns == [{"role": "user", "content": prompt}] or turns == messages
 
 
 def main() -> None:

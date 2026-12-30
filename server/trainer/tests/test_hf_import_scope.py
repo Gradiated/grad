@@ -471,12 +471,23 @@ class HubScopeContractTests(unittest.TestCase):
         user = [{"role": "user", "content": "Question"}]
         other = [{"role": "user", "content": "Different"}]
         parts = [{"role": "user", "content": [{"text": "Ques"}, {"text": "tion"}]}]
+        image = {"type": "image_url", "image_url": {"url": "https://example.invalid/question.png"}}
+        chat = [{"role": "user", "content": [image]}, *user]
+        audio = {"type": "input_audio", "input_audio": {"data": "AA==", "format": "wav"}, "text": ""}
+        audio_prompt = [{"role": "user", "content": [audio, {"type": "text", "text": "Question"}]}]
+        spaced = [{"role": "user", "content": [{"text": "red "}, {"text": "blue"}]}]
         pair = {"input": "Question", "output": "Answer"}
         cases = [
             ({"messages": user, "prompt": user}, {"expected_output": "Answer"}),
             ({"messages": user, "prompt": other}, {}),
             ({"prompt": user}, {"completion": "Answer"}),
             ({"prompt": parts}, {"completion": "Answer"}),
+            ({"prompt": chat, "messages": chat}, {"expected_output": "Answer"}),
+            ({"prompt": chat}, {}),
+            ({"prompt": [{**user[0], "tool_calls": []}]}, {"completion": "Answer"}),
+            ({"prompt": [{**user[0], "tool_calls": [{"id": "call"}]}]}, {}),
+            ({"prompt": audio_prompt}, {}),
+            ({"prompt": spaced, "input": "red blue"}, {}),
             ({"prompt": parts, "input": "Ques\ntion"}, {}),
             ({"prompt": "Question", "expected_output": "Gold", "output": "  "}, {}),
             ({"prompt": user, "expected_output": "Gold", "output": ""}, {}),
