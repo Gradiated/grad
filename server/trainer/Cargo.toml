@@ -9,7 +9,7 @@ description = "Grad's versioned Python trainer runtime for the CLI and server"
 include = [
     "/LICENSE", "/src/**", "/build.rs", "/grad_trainer/**/*.py",
     "/grad_trainer/**/*.json", "/grad_trainer/**/*.jinja",
-    "/grad_trainer/LOCAL_WORKER_PROTOCOL", "/requirements-*.lock",
+    "/grad_trainer/LOCAL_WORKER_PROTOCOL", "/requirements.txt", "/requirements-*.lock",
 ]
 
 [dependencies]

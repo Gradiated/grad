@@ -20,7 +20,10 @@ pub(super) async fn queue_transaction<T: Send + 'static>(
         match store.transaction(operation.clone()).await {
             Ok(value) => return value,
             Err(error) => {
-                eprintln!("Local queue paused. Retrying in 5s. {}", error.detail());
+                eprintln!(
+                    "Local training queue paused. Retrying in 5s. {}",
+                    error.detail()
+                );
                 tokio::time::sleep(std::time::Duration::from_secs(5)).await;
             }
         }
