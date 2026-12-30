@@ -352,13 +352,16 @@ def _echoed_options(text: str, standalone_directive: bool) -> bool:
             if first[1] == "A" and not initials:
                 if not quoted_directive:
                     return True
-                # Before a quoted example require independent evidence of
-                # a list. A compact first item and an unbroken second one
-                # distinguish "To B. From" from "I cite B. Smith" in prose.
+                # A quoted instruction is weak evidence. Look for parallel
+                # labels ("New York B. Los Angeles"), excluding attributions
+                # such as "By B. Smith" and "I agree with B. Smith".
                 if not seen_second and intro.rstrip() in ("example:", "example："):
-                    left = text[first.end():pos].split(None, 1)
+                    left = text[first.end():pos].strip()
                     right = text[marker.end():line_end].strip()
-                    if len(left) == 1 and right and "," not in right:
+                    if (
+                        right and "," not in right and left.lower() not in ("by", "per")
+                        and len(left.split()) in (1, len(right.split()))
+                    ):
                         return True
             seen_second = True
     return False
@@ -371,11 +374,14 @@ def _explained_choice(suffix: str) -> re.Match[str] | None:
         return None
     # Option labels can have emphasis around the letter or its punctuation.
     rest = suffix[leading.end():].replace("*", "").replace("_", "")
+    word = re.compile(r"\s*(\S+)")
+    first_word = word.match(rest)
     ends_in_label = _option_mention(rest, len(rest.rstrip(".!? ")))
+    previous = ord(leading[1])
     for marker in _OPTION_MARKER_RE.finditer(rest):
         pos = _option_start(marker)
         boundary = pos > 0 and rest[pos - 1] in ";\r\n"
-        sequential = ord(marker[1]) == ord(leading[1]) + 1
+        sequential = ord(marker[1]) == previous + 1
         if marker[2] == "." and re.match(r"[A-Z]\.", rest[marker.end():marker.end() + 2]):
             # A wrapped abbreviation like "Washington,\nD.C." is not
             # another item. A sequential label like "A. Canada\nB.U.S." is.
@@ -384,12 +390,19 @@ def _explained_choice(suffix: str) -> re.Match[str] | None:
             prior = pos
             while prior and rest[prior - 1].isspace():
                 prior -= 1
-            if prior and rest[prior - 1] == ",":
+            if prior and rest[prior - 1] == "," and previous == ord(leading[1]):
+                # Allow one line-wrapped abbreviation, not a series of
+                # consecutive labels like "A. Canada, B.U.S., C.U.K.".
+                previous = ord(marker[1])
                 continue
-        # Parallel endings ("fastest option B. cheapest option") give
-        # stronger evidence of a list than a single mention of option B.
-        if not boundary and _option_mention(rest, pos) and not (sequential and ends_in_label):
-            continue
+        if not boundary and _option_mention(rest, pos):
+            # A mention can end a sentence. Infer two parallel phrases
+            # only if they share an opening word and a label at the end.
+            if not (sequential and ends_in_label):
+                continue
+            next_word = word.match(rest, marker.end())
+            if not first_word or not next_word or first_word[1] != next_word[1]:
+                continue
         return None
     return leading
 
@@ -401,7 +414,7 @@ def choice_matches(output: str, reference: str | None) -> bool:
     want = reference.strip().upper()
     if not want:
         return False
-    text = output.strip()
+    text = output.strip().replace("\r\n", "\n").replace("\r", "\n")
     first = final = None
     example_start = example_end = 0
     for match in _LABELED_CHOICE_RE.finditer(text):
