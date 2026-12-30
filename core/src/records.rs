@@ -811,7 +811,7 @@ pub(super) fn measure_rows(
                         preference_messages(&r["rejected"], "assistant", recipe.dpo_v5),
                     );
                     let skipped = counts.preference(&render, &p, &a, &b, eval, recipe.dpo_v5)?;
-                    if recipe.dpo_v5 {
+                    if recipe.dpo_v5 && !recipe.local_snapshot {
                         check_preference_numbers(
                             &r["chosen"],
                             &r["rejected"],
@@ -978,7 +978,7 @@ pub(super) fn measure_rows(
                     eval,
                     recipe.dpo_v5,
                 )?;
-                if recipe.dpo_v5 {
+                if recipe.dpo_v5 && !recipe.local_snapshot {
                     check_preference_numbers(
                         &winner["output"]["turns"],
                         &loser["output"]["turns"],

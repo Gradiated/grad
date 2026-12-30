@@ -96,6 +96,19 @@ pub fn plan_for_validation(request: &Value, records: &[Value]) -> Result<Value> 
     CATALOG.plan_inner(req, records, 1, None, None)
 }
 
+/// Plan direct training from the same parsed rows the CLI serializes for
+/// the trainer. Unlike an independently loaded dataset, the snapshot cannot
+/// retain oversized integer spellings lost during JSON parsing.
+pub fn plan_local_snapshot(
+    request: &Value,
+    records: &[Value],
+    saved_rule: Option<&str>,
+) -> Result<Value> {
+    let mut req = training_request(request, saved_rule)?;
+    req.recipe.local_snapshot = true;
+    CATALOG.plan_inner(req, records, 1, saved_rule, None)
+}
+
 pub fn plan_with_rule(
     request: &Value,
     records: &[Value],
