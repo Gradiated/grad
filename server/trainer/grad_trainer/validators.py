@@ -90,7 +90,12 @@ _UNWRAP_CMD_RE = re.compile(
 _SIZING_CMD_RE = re.compile(
     r"\\(?:displaystyle|textstyle|scriptstyle|left|right|bigl|bigr|Bigl|Bigr|bigg|Bigg|quad|qquad)\b"
 )
-_COMPACT_PAIR_RE = re.compile(r"[(\[][\s(\[]*(?:[+-]\s*)?(?:√\s*)?\d{1,3},\d{3}[\s)\]]*[)\]]")
+# The second coordinate may start with a three-digit whole part of a mixed
+# number. Keep the comma until mixed fractions have been expanded.
+_COMPACT_PAIR_RE = re.compile(
+    r"[(\[][\s(\[]*(?:[+-]\s*)?(?:√\s*)?\d{1,3},\d{3}"
+    r"(?:\s*\\frac\{\s*\d+\s*\}\{\s*\d+\s*\})?[\s)\]]*[)\]]"
+)
 _UNICODE_ROOT_RE = re.compile(r"√\s*((?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?)")
 _THOUSANDS_RE = re.compile(r"(?<![\d.])([1-9]\d{0,2}(?:,\d{3})+)(?!\d)")
 _MIXED_FRAC_RE = re.compile(r"(^|[\s(\[{+\-*/=,])(\d+)\s*\\frac\{(\d+)\}\{(\d+)\}")

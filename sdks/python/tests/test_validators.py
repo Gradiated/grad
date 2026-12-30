@@ -39,6 +39,14 @@ class MathEquivalenceTests(unittest.TestCase):
         self.assertEqual(self.v("√9!", r"\sqrt{9!}"), 0.0)
         self.assertEqual(self.v(r"√2\frac{1}{2}", "√2.5"), 0.0)
 
+    def test_mixed_numbers_keep_coordinate_separators(self) -> None:
+        for point in (r"(1,100\frac{1}{2})", r"x=(1,100\frac12)", r"(1,100 \dfrac12)"):
+            with self.subTest(point=point):
+                self.assertEqual(self.v(point, "1100.5"), 0.0)
+                self.assertEqual(self.v(point, "(1, 100.5)"), 1.0)
+        self.assertEqual(self.v(r"√ 2\frac12", r"\sqrt{2}/2"), 1.0)
+        self.assertEqual(self.v(r"√10,000\frac12", "50"), 1.0)
+
     def test_math_grades_only_answers_after_reasoning(self) -> None:
         for opening in ("<think>", ""):
             trace = opening + r"\boxed{7}</think>"

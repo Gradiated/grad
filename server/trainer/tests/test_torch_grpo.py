@@ -573,6 +573,10 @@ class ValidatorTests(unittest.TestCase):
             ("x = (√4,300)", "(√4, 300)", 1.0),
             (r"√2\frac{1}{2}", r"\sqrt{2}/2", 1.0),
             ("√9%", "0.03", 1.0),
+            (r"(1,100\frac{1}{2})", "1100.5", 0.0),
+            (r"x=(1,100\frac12)", r"(1, 100\frac{1}{2})", 1.0),
+            (r"√ 2\frac12", r"\sqrt{2}/2", 1.0),
+            (r"√10,000\frac12", "50", 1.0),
             ("1100", "1,100", 1.0),
         ):
             with self.subTest(output=output, reference=reference):
