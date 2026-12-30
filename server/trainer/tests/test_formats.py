@@ -1456,6 +1456,34 @@ class ConnectorEdgeCaseTests(unittest.TestCase):
                 self.assertIn("response:b", text)
                 self.assertLess(text.index("first"), text.index("second"))
 
+    def test_partially_mirrored_calls_follow_their_result_group_in_explicit_order(self) -> None:
+        def call(cid: str) -> dict:
+            return {"id": cid, "type": "function", "function": {"name": cid, "arguments": {}}}
+
+        def use(cid: str) -> dict:
+            return {"type": "tool_use", "id": cid, "name": cid, "input": {}}
+
+        def result(cid: str) -> dict:
+            return {"type": "tool_result", "tool_use_id": cid, "content": cid.upper()}
+
+        for ids, blocks, expected in (
+            ("abc", [use("a"), result("a"), use("b"), result("b"), result("c")], ["a", "bc"]),
+            ("abc", [use("a"), result("a"), result("b"), result("c")], ["abc"]),
+            ("b", [use("a"), use("b"), use("c"), result("a"), result("b"), result("c")], ["abc"]),
+            ("abc", [use("c"), result("c"), result("b"), result("a")], ["abc"]),
+            ("abc", [result("a"), {"type": "text", "text": "Next."}, result("b"), result("c")], ["a", "bc"]),
+        ):
+            with self.subTest(blocks=blocks):
+                turn = {"role": "assistant", "tool_calls": [call(x) for x in ids], "content": blocks}
+                messages = coerce_messages([{"role": "user", "content": "Go."}, turn])
+                self.assertEqual(
+                    [m["tool_calls"] for m in messages if "tool_calls" in m],
+                    [[call(cid) for cid in group] for group in expected],
+                )
+                text = "".join(s.text for s in render_chat(messages, template_revision="gemma4@1").segments)
+                for cid in "abc":
+                    self.assertIn(f"response:{cid}", text)
+
     def test_wrapped_tool_results_retain_explicit_tool_names(self) -> None:
         result = {"type": "tool_result", "content": "sunny"}
         turn = {"role": "tool", "name": "weather", "content": [result]}
@@ -1470,6 +1498,8 @@ class ConnectorEdgeCaseTests(unittest.TestCase):
             ([{"temp": 18}], '[{"temp": 18}]'),
             ([{"type": "file", "name": "README.md"}], '[{"type": "file", "name": "README.md"}]'),
             (["results", {"type": "file", "name": "a"}], '["results", {"type": "file", "name": "a"}]'),
+            ([{"type": "text", "text": "caption"}, {"type": "image", "data": "YWJj", "mimeType": "image/png"}], "caption"),
+            ([{"type": "audio", "data": "YWJj", "mimeType": "audio/wav"}], ""),
             (["first", {"type": "text", "text": "second"}], "first\nsecond"),
             ([], ""),
             (None, ""),

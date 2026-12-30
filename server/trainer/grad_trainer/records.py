@@ -193,7 +193,25 @@ def _result_media(block: Any) -> bool:
     kind = block.get("type")
     if kind in ("image_url", "input_audio"):
         return block.get(kind) is not None
+    if kind in ("image", "audio", "video") and "data" in block:
+        return True
     return (kind in ("image", "document") and "source" in block) or (kind == "search_result" and "content" in block)
+
+
+def _group_calls(parts: list[Any], explicit: list[Any]) -> list[Any]:
+    """Merge parallel calls in explicit order, keeping inline-only calls near their neighbors."""
+    indices = {str(c["id"]): i for i, c in enumerate(explicit) if isinstance(c, dict) and c.get("id")}
+    calls = []
+    start = 0
+    for call in _anthropic_tool_calls(parts):
+        index = indices.get(call["id"])
+        if index is None:
+            calls.append(call)
+        elif index >= start:
+            calls.extend(explicit[start:index + 1])
+            start = index + 1
+    calls.extend(explicit[start:])
+    return calls
 
 
 def turn_messages(item: dict[str, Any], default_role: str) -> list[dict[str, Any]]:
@@ -203,41 +221,45 @@ def turn_messages(item: dict[str, Any], default_role: str) -> list[dict[str, Any
     content = item.get("content")
     if not isinstance(content, list) or not any(isinstance(b, dict) and b.get("type") == "tool_result" for b in content):
         return [message(item, default_role)]
-    # Explicit calls may mirror inline tool_use blocks. Keep their richer data at the
-    # original block positions. Only calls without a position go on the first fragment.
+    # Each fragment owns the consecutive results that follow it. An explicit
+    # call belongs at its inline tool_use, or otherwise with its matching result.
+    groups: list[tuple[list[Any], list[dict[str, Any]]]] = [([], [])]
+    positions: dict[str, int] = {}
+    for block in content:
+        kind = block.get("type") if isinstance(block, dict) else None
+        if kind == "tool_result":
+            groups[-1][1].append(block)
+            call_id = block.get("tool_use_id") or item.get("tool_call_id")
+            if call_id:
+                positions.setdefault(str(call_id), len(groups) - 1)
+        else:
+            if groups[-1][1]:
+                groups.append(([], []))
+            groups[-1][0].append(block)
+            if kind == "tool_use" and block.get("id"):
+                positions[str(block["id"])] = len(groups) - 1
+
+    # Bucket in the original tool_calls order, independent of result order.
+    calls_by_group: list[list[Any]] = [[] for _ in groups]
+    for call in item.get("tool_calls") or []:
+        cid = str(call["id"]) if isinstance(call, dict) and call.get("id") else ""
+        calls_by_group[positions.get(cid, 0)].append(call)
+
     once = {k: item[k] for k in ("reasoning_content", "reasoning") if item.get(k)}
     base = {k: v for k, v in item.items() if k not in ("tool_calls", "reasoning_content", "reasoning")}
-    inline_ids = {str(b["id"]) for b in content if isinstance(b, dict) and b.get("type") == "tool_use" and b.get("id")}
-    mirrored = {}
-    for call in item.get("tool_calls") or []:
-        if isinstance(call, dict) and call.get("id") and str(call["id"]) in inline_ids:
-            mirrored[str(call["id"])] = call
-        else:
-            once.setdefault("tool_calls", []).append(call)
     tool_name = item.get("name") if item.get("role", default_role) == "tool" else None
     out: list[dict[str, Any]] = []
-    rest: list[Any] = []
-
-    def flush() -> None:
-        if rest or once:
-            calls = once.get("tool_calls", [])
-            for call in _anthropic_tool_calls(rest):
-                calls.append(mirrored.get(call["id"], call))
-            turn = message({**base, **once, "content": list(rest), "tool_calls": calls}, default_role)
-            if turn["content"] or turn.get("tool_calls") or once:
+    for (parts, results), explicit in zip(groups, calls_by_group):
+        calls = _group_calls(parts, explicit)
+        if parts or calls or once:
+            turn = message({**base, **once, "content": parts, "tool_calls": calls}, default_role)
+            if turn["content"] or calls or once:
                 out.append(turn)
-            rest.clear()
             once.clear()
-
-    for block in content:
-        if isinstance(block, dict) and block.get("type") == "tool_result":
-            flush()
+        for block in results:
             call_id = block.get("tool_use_id") or item.get("tool_call_id")
             result = {"content": _result_content(block.get("content")), "tool_call_id": call_id, "name": tool_name}
             out.append(message(result, "tool"))
-        else:
-            rest.append(block)
-    flush()
     return out
 
 
