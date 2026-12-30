@@ -245,8 +245,11 @@ def _inside_choice_code(prefix: str, suffix: str) -> bool:
     # A multiline span can include shorter backtick runs. Only an unmatched
     # run of the closing delimiter's length can enclose the directive.
     closing = re.match(r"""[ \t)*.'"’”!?]*+(`+)""", suffix)
-    if closing and sum(run[0] == closing[1] for run in re.finditer(r"`+", prefix)) % 2:
-        return True
+    if closing:
+        # Consume escapes in pairs so a literal backtick cannot open a span.
+        runs = re.finditer(r"\\.|`+", prefix)
+        if sum(run[0] == closing[1] for run in runs) % 2:
+            return True
 
     fence = ""
     for line in prefix.splitlines():
@@ -275,7 +278,11 @@ def _echoed_options(text: str, suffix: str) -> bool:
     last_line = last_line.strip().lower()
     if last_line == directive and not _inside_choice_code(prefix, suffix):
         return True
-    inline_directive = re.search(r"\s" + re.escape(directive) + r"$", last_line)
+    intro = last_line.removesuffix(directive)
+    # A separate line introducing a quotation ("The directions say:") is
+    # not a continuation of an option. Require independent list evidence.
+    quoted_directive = bool(prefix and intro != last_line and intro.rstrip().endswith((":", "：")))
+    inline_directive = intro[-1:].isspace() and not quoted_directive
     line_end = text.find("\n")
     second = ord(first[1]) + 1
     seen_second = False
@@ -304,7 +311,7 @@ def _echoed_options(text: str, suffix: str) -> bool:
         if seen_second and ord(marker[1]) == second + 1:
             return True
         if ord(marker[1]) == second:
-            if first[1] == "A" and not initials:
+            if first[1] == "A" and not initials and not quoted_directive:
                 return True
             seen_second = True
     return False
