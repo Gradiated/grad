@@ -431,6 +431,36 @@ class HubScopeContractTests(unittest.TestCase):
             [{"id": f"org/data:train:{index}", "messages": messages} for index in range(2)],
         )
 
+    def test_local_reader_uses_text_after_normalizing_empty_and_prompt_only_chat(self) -> None:
+        user = [{"role": "user", "content": "Question"}]
+        pair = {"input": "Question", "output": "Answer"}
+        rows = [
+            {**pair, "messages": [None]},
+            {**pair, "messages": {"messages": []}},
+            {**pair, "messages": user},
+            {**pair, "messages": user, "expected_output": "Gold"},
+            {**pair, "messages": user, "output": "  "},
+            {**pair, "messages": user, "input": "Unrelated"},
+        ]
+        fake = fake_hf_datasets(lambda *a, **k: iter(rows))
+        output = io.StringIO()
+        with (
+            mock.patch.dict(sys.modules, {"datasets": fake}),
+            mock.patch.dict(os.environ, ONLINE),
+            mock.patch("sys.stdin", io.StringIO('{"repo":"org/data"}')),
+            mock.patch("sys.stdout", output),
+        ):
+            local_hf.main()
+        records = list(map(json.loads, output.getvalue().splitlines()))
+        self.assertEqual(len(records), len(rows))
+        for index, record in enumerate(records):
+            self.assertEqual(record.pop("id"), f"org/data:train:{index}")
+        text = {"prompt": "Question", "completion": "Answer"}
+        self.assertEqual(records[:2], [text, text])
+        self.assertEqual(records[2], {"messages": user, "expected_output": "Answer"})
+        self.assertEqual(records[3], {"messages": user, "expected_output": "Gold"})
+        self.assertEqual(records[4:], [{"messages": user}, {"messages": user}])
+
     def test_local_reader_normalizes_plain_text_and_tags_fatal_errors(self) -> None:
         rows = [
             {"input": "Question", "output": "Answer"},

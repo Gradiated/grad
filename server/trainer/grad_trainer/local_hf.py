@@ -14,17 +14,28 @@ def main() -> None:
         for index, (location, row, _) in enumerate(hf_rows(source, scope_ids_by_config=True)):
             if index >= 200_000:
                 raise SourceUnavailableError("Local imports support 200,000 records. Use --limit to import fewer.")
-            if isinstance(row.get("input"), str) and isinstance(row.get("output"), str):
-                prompt = row.pop("input")
-                completion = row.pop("output")
-                if not row.get("messages") and row.get("prompt") is None and row.get("completion") is None:
-                    row["prompt"] = prompt
-                    row["completion"] = completion
             record, reason = parse_row(row, "grad_trajectories")
             if record is None:
                 # On success, JSON strings are skipped-row diagnostics and objects are records.
                 print(json.dumps(f"{location}: {reason}"))
                 continue
+            if isinstance(record.get("input"), str) and isinstance(record.get("output"), str):
+                prompt = record.pop("input")
+                completion = record.pop("output")
+                messages = record.get("messages")
+                if not messages:
+                    record.pop("messages", None)
+                    if "prompt" not in record and "completion" not in record:
+                        record.update(prompt=prompt, completion=completion)
+                elif (
+                    completion.strip()
+                    and "expected_output" not in record
+                    and "completion" not in record
+                    and not any(turn.get("role") == "assistant" for turn in messages)
+                    and messages[-1].get("role") == "user"
+                    and messages[-1].get("content") == prompt
+                ):
+                    record["expected_output"] = completion
             try:
                 encoded = json.dumps(record, allow_nan=False, separators=(",", ":"))
             except (TypeError, ValueError) as exc:
