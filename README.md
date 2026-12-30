@@ -48,7 +48,7 @@ This quickstart trains a small model with `grad`. Prefer to run locally? See [lo
 **[Standalone installer](https://gradiated.com/install.sh) for macOS and Linux**
 
 ```bash
-curl -fsSL https://gradiated.com/install.sh | sh
+(script=$(curl -fsSL https://gradiated.com/install.sh) && sh -c "$script")
 ```
 
 The installer verifies the release checksum and installs Grad in `~/.local/bin`. Follow the printed `PATH` instructions if needed. Run the same command to upgrade.
