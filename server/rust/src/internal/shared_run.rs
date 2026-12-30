@@ -91,7 +91,7 @@ pub(super) async fn read(
     headers: HeaderMap,
     Path((ws, id)): Path<(String, String)>,
 ) -> Result<impl IntoResponse> {
-    crate::cloud::service(&state, &headers, &ws, &["runs:share"]).await?;
+    crate::cloud::service(state.cloud.as_deref(), &headers, &["runs:share"]).await?;
     let missing = || Problem::missing("run", "run_not_found", &id);
     let response = if id.starts_with("trn_") {
         let (owner, mut trainer) = state.store.trainer_with_workspace(&ws, &id).await?;

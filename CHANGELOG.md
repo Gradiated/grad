@@ -7,6 +7,8 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
+- Require OAuth service access tokens for internal Cloud product routes.
+
 ## [0.13.1] - 2026-12-30
 
 - Import public Hugging Face datasets in local workspaces ([#354](https://github.com/Gradiated/grad/pull/354))

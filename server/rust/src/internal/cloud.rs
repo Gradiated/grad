@@ -44,7 +44,7 @@ async fn usage(
     Path((ws, id)): Path<(String, String)>,
 ) -> Result<impl IntoResponse> {
     identifier(&ws)?;
-    crate::cloud::service(&s, &headers, &ws, &["integrations:usage"]).await?;
+    crate::cloud::service(s.cloud.as_deref(), &headers, &["integrations:usage"]).await?;
     identifier(&id)?;
     let used = s.store.integration_usage(&ws, &id).await?;
     Ok(([(CACHE_CONTROL, "no-store")], Json(json!({"used_by":used}))))
@@ -56,7 +56,7 @@ async fn rotated(
     Path((ws, id)): Path<(String, String)>,
 ) -> Result<Json<Value>> {
     identifier(&ws)?;
-    crate::cloud::service(&s, &headers, &ws, &["integrations:rotated"]).await?;
+    crate::cloud::service(s.cloud.as_deref(), &headers, &["integrations:rotated"]).await?;
     identifier(&id)?;
     let resumed = s.store.resume_sources(&ws, &id).await?;
     Ok(Json(json!({"resumed":resumed})))
@@ -68,8 +68,12 @@ async fn resolve(
     Path((ws, id)): Path<(String, String)>,
 ) -> Result<impl IntoResponse> {
     identifier(&ws)?;
-    let scope =
-        crate::cloud::service(&s, &headers, &ws, &["artifacts:pin", "artifacts:read"]).await?;
+    let scope = crate::cloud::service(
+        s.cloud.as_deref(),
+        &headers,
+        &["artifacts:pin", "artifacts:read"],
+    )
+    .await?;
     let missing = || Problem::missing("Artifact", "artifact_not_found", &id);
     let artifact = s.store.artifact(&ws, &id).await?.ok_or_else(missing)?;
     if artifact["format"] == "reference" {

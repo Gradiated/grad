@@ -1,7 +1,7 @@
 use crate::{
     auth::{unauthorized, Principal},
     error::{Problem, Result},
-    AppState, ServerError,
+    ServerError,
 };
 use axum::http::{header::AUTHORIZATION, HeaderMap, StatusCode};
 use grad_store::Store;
@@ -16,8 +16,6 @@ use std::sync::Arc;
 pub(crate) struct Cloud {
     db: Store,
     schema: String,
-    keys: Arc<Jwks>,
-    legacy_services: bool,
     verifier: Verifier,
     clients: Vec<String>,
 }
@@ -93,15 +91,8 @@ impl Cloud {
             return Err(ServerError::Configuration("Invalid cloud auth schema"));
         }
         let keys = Jwks::new(Arc::new(source));
-        let flag = |name| match get(name).as_deref() {
-            Some("true" | "1") | None => Ok(true),
-            Some("false" | "0") => Ok(false),
-            _ => Err(ServerError::Configuration("Invalid legacy auth option")),
-        };
         Ok(Self {
             schema,
-            keys: keys.clone(),
-            legacy_services: flag("GRAD_CLOUD_LEGACY_SERVICE_JWTS")?,
             db: Store::connect_auth_lazy(
                 &get("GRAD_CLOUD_AUTH_DATABASE_URL")
                     .ok_or(ServerError::Configuration("Missing cloud auth database"))?,
@@ -240,30 +231,12 @@ fn service_scope(scopes: &[&'static str], allowed: impl Fn(&str) -> bool) -> Res
 }
 
 pub(crate) async fn service(
-    state: &AppState,
+    cloud: Option<&Cloud>,
     headers: &HeaderMap,
-    workspace: &str,
     scopes: &[&'static str],
 ) -> Result<&'static str> {
-    let cloud = state.cloud.as_ref().ok_or_else(unauthorized)?;
+    let cloud = cloud.ok_or_else(unauthorized)?;
     let raw = token(headers)?;
-    if raw.kind == TokenKind::Unknown && cloud.legacy_services {
-        let c = cloud.legacy(raw.secret).await?;
-        if c.ws != workspace
-            || !c.sub.strip_prefix("service:").is_some_and(|s| {
-                !s.is_empty()
-                    && s.bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-            })
-        {
-            return Err(unauthorized());
-        }
-        return service_scope(scopes, |scope| {
-            c.scopes
-                .as_ref()
-                .is_some_and(|got| got.iter().any(|s| s == scope))
-        });
-    }
     if raw.kind != TokenKind::Access {
         return Err(unauthorized());
     }
@@ -276,7 +249,6 @@ pub(crate) async fn service(
 
 mod deployments;
 pub(crate) mod keys;
-mod legacy;
 mod transport;
 pub(crate) use deployments::routes;
 pub(crate) use transport::{channel, request, traces};
@@ -300,12 +272,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn signed_bare_user_jwt_is_rejected_even_with_retired_flag() {
-        let cloud = Cloud::read(&|key| match key {
+    async fn only_oauth_service_tokens_authorize_internal_routes() {
+        let mut cloud = Cloud::read(&|key| match key {
             "GRAD_CLOUD_JWT_ISSUER" => Some("https://issuer.test".into()),
             "GRAD_CLOUD_JWKS_URL" => Some("https://issuer.test/keys".into()),
             "GRAD_CLOUD_AUTH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
-            "GRAD_CLOUD_LEGACY_USER_JWTS" => Some("true".into()),
+            "GRAD_CLOUD_LEGACY_USER_JWTS" | "GRAD_CLOUD_LEGACY_SERVICE_JWTS" => Some("true".into()),
             _ => None,
         })
         .unwrap();
@@ -325,31 +297,89 @@ mod tests {
             "kid":"fixture", "alg":"ES256", "kty":"EC", "crv":"P-256", "use":"sig",
             "x": B64.encode(&point[1..33]), "y": B64.encode(&point[33..])
         }]});
-        cloud
-            .keys
-            .install(gradiated_auth::KeySet::parse(jwks.to_string().as_bytes()).unwrap());
+        let keys = Jwks::new(Arc::new(
+            HttpJwksSource::new("https://issuer.test/keys").unwrap(),
+        ));
+        keys.install(gradiated_auth::KeySet::parse(jwks.to_string().as_bytes()).unwrap());
+        cloud.verifier = Verifier::new(keys, cloud.verifier.expected().clone());
         let now = time::OffsetDateTime::now_utc().unix_timestamp();
-        let header = json!({"alg":"ES256","kid":"fixture","typ":"JWT"});
-        let claims = json!({
-            "iss":"https://issuer.test", "aud":"training", "sub":"user:fixture",
-            "org":"org", "ws":"workspace", "role":"member", "iat":now, "exp":now+600
-        });
-        let signed = format!(
-            "{}.{}",
-            B64.encode(header.to_string()),
-            B64.encode(claims.to_string())
+        let sign = |typ: &str, mut claims: serde_json::Value| {
+            let header = json!({"alg":"ES256","kid":"fixture","typ":typ});
+            claims["iss"] = json!("https://issuer.test");
+            claims["iat"] = json!(now);
+            claims["exp"] = json!(now + 300);
+            let signed = format!(
+                "{}.{}",
+                B64.encode(header.to_string()),
+                B64.encode(claims.to_string())
+            );
+            let signature = key.sign(&rng, signed.as_bytes()).unwrap();
+            format!("{signed}.{}", B64.encode(signature.as_ref()))
+        };
+        let bearer = |jwt: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(AUTHORIZATION, format!("Bearer {jwt}").parse().unwrap());
+            headers
+        };
+        let user = sign(
+            "JWT",
+            json!({
+                "aud":"training", "sub":"user:fixture", "org":"org", "ws":"workspace", "role":"member"
+            }),
         );
-        let signature = key.sign(&rng, signed.as_bytes()).unwrap();
-        let jwt = format!("{signed}.{}", B64.encode(signature.as_ref()));
-        // Prove the fixture passes the old signature, issuer and lifetime checks.
-        assert_eq!(cloud.legacy(&jwt).await.unwrap().sub, "user:fixture");
-        let mut headers = HeaderMap::new();
-        headers.insert(AUTHORIZATION, format!("Bearer {jwt}").parse().unwrap());
+        let headers = bearer(&user);
         assert!(!is_session(&headers));
         let Err(error) = cloud.authenticate(&headers).await else {
             panic!("bare JWT accepted")
         };
         assert_eq!(error.status, StatusCode::UNAUTHORIZED);
+
+        let legacy = sign(
+            "JWT",
+            json!({
+                "aud":"training", "sub":"service:inference", "ws":"workspace", "scopes":["artifacts:read"]
+            }),
+        );
+        let oauth = sign(
+            "at+jwt",
+            json!({
+                "aud":"https://issuer.test", "sub":"service:inference",
+                "client_id":"service:inference", "scope":"artifacts:read"
+            }),
+        );
+        let login = sign(
+            "at+jwt",
+            json!({
+                "aud":"https://issuer.test", "client_id":"grad-cli", "scope":"training artifacts:read",
+                "sub":"811ac169-bee2-42f0-a009-e999c9d21a53", "ws":"38e54275-71af-451e-ae62-a3725b95809d",
+                "org":"694dd000-f144-4084-bfa1-4139cd7757e3"
+            }),
+        );
+        let login = format!("grada_{login}");
+        assert!(cloud.is_login(&bearer(&login)).await.unwrap());
+        for jwt in [&legacy, &oauth, &format!("grada_{legacy}"), &login] {
+            assert_eq!(
+                service(Some(&cloud), &bearer(jwt), &["artifacts:read"])
+                    .await
+                    .unwrap_err()
+                    .status,
+                StatusCode::UNAUTHORIZED
+            );
+        }
+        let headers = bearer(&format!("grada_{oauth}"));
+        assert_eq!(
+            service(Some(&cloud), &headers, &["artifacts:read"])
+                .await
+                .unwrap(),
+            "artifacts:read"
+        );
+        assert_eq!(
+            service(Some(&cloud), &headers, &["artifacts:pin"])
+                .await
+                .unwrap_err()
+                .status,
+            StatusCode::FORBIDDEN
+        );
     }
 
     #[test]

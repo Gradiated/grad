@@ -154,11 +154,10 @@ describe.skipIf(skipTorch !== undefined)("live: cloud distillation and reward mo
     const plan = await grad.runs.plan({ dataset: pairs, name: "dpo-from-upload", recipe: recipes.dpo({ model: art.id }) });
     expect(plan.resolvedConfig.baseArtifact?.id).toBe(art.id);
 
-    // Serving resolves immutable artifacts on grad's internal listener (accepting
-    // both artifacts:read and legacy artifacts:pin for rolling upgrades).
+    // Either OAuth scope permits resolving an immutable artifact.
     const ws = stack.info.workspace_id;
     for (const scope of ["artifacts:read", "artifacts:pin"]) {
-      const service = await fetch(`${stack.info.cloud_url}/_control/service-token`, {
+      const service = await fetch(`${stack.info.cloud_url}/_control/service-access-token`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ workspace_id: ws, scopes: [scope] }),

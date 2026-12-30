@@ -13,7 +13,6 @@ Cloud mode configures `grad-server` as the training plane for Gradiated Cloud. E
 | `GRAD_CLOUD_JWT_ISSUER` | `AUTH_MODE=cloud` | Expected `iss` claim (the product API's URL, e.g. `https://api.gradiated.com`). |
 | `GRAD_CLOUD_TRAINING_AUDIENCE` | `AUTH_MODE=cloud` | The `aud` of access tokens for grad, its resource URI. Default: `GRAD_CLOUD_JWT_ISSUER`. |
 | `GRAD_CLOUD_USER_CLIENTS` | `AUTH_MODE=cloud` | Comma-separated client IDs for direct user tokens. When unset, grad-server allows `grad-cli` and `gradiated-console`. An explicitly empty environment variable rejects all direct clients. Helm omits the variable when `cloud.userClients` is empty. MCP delegation is checked separately. |
-| `GRAD_CLOUD_LEGACY_SERVICE_JWTS` | the internal listener | Default `true`: the internal listener also accepts the product's bare service JWTs (`aud` `training`) beside `grada_` service tokens. Keep it `true`: the product still sends bare service JWTs today (`artifacts:pin`, `integrations:usage`, `integrations:rotated`) and issues no training-audience service tokens. Set `false` only once it sends client-credentials tokens on every call. |
 | `GRAD_CLOUD_TOKEN_URL` | service tokens | The product API's OAuth token endpoint, on its private in-cluster training listener, because the product accepts a service-account assertion only there: `http://api-training-internal.gradiated.svc:3005/api/auth/oauth2/token`. grad-server gets a client-credentials token there for every call to the product's internal API, one scope per call, on the internal resource `GRAD_CLOUD_INTERNAL_AUDIENCE` (see [Service tokens to the product](#service-tokens-to-the-product)). `BILLING_MODE=cloud` requires it. It also exchanges a first-party user's token (`grad-cli`, the console) there for a delegated one (`models:read`, `models:deploy` for deploy; `keys:manage` for `/v1/keys`). Set with `GRAD_CLOUD_CLIENT_ASSERTION_FILE`: a kubelet-projected, pod-bound token with audience `https://api.gradiated.com/api/auth/oauth2/token`. Helm `cloud.tokenUrl`. |
 | `GRAD_CLOUD_CLIENT_ID` | service tokens | grad-server's OAuth client, default `service:grad` (Helm `cloud.clientId`). |
 | `GRAD_CLOUD_CLIENT_ASSERTION_FILE` | service tokens | The projected service-account token grad-server authenticates with (audience: the token endpoint), re-read on every request because the kubelet rotates it. Helm mounts it with `cloud.tokenEndpointAudience`. No stored secret. |
@@ -59,11 +58,17 @@ previous setting on that image and stop the upgrade. After upgrading, restoring
 legacy acceptance requires rolling back the image as well as the setting.
 Keep scoped issuance enabled on any product API rollback.
 
+Before upgrading the internal listener, confirm all product callers use
+OAuth client credentials for the training audience. Keep
+`GRAD_CLOUD_LEGACY_SERVICE_JWTS=false` on any older Grad image that can
+serve traffic during rollout or rollback. Older images accept bare service
+JWTs by default. The current image ignores this setting.
+
 Bearer tokens on `/v1` are resolved in order:
 
 1. **`gradr_` refresh tokens**: `401 invalid_token` before any lookup. Refresh tokens are only ever sent to the token endpoint.
 2. **`grada_` access tokens** for the training audience are verified locally against `GRAD_CLOUD_JWKS_URL`. For both direct and MCP-delegated user tokens, grad-server checks workspace membership and role through `public.grad_lookup_member_v1`. See the access token rules below.
-3. **Bare JWTs** are no longer accepted as session credentials on `/v1`. The old `GRAD_CLOUD_LEGACY_USER_JWTS` setting has no effect. If a previous login returns `401`, run `grad login` again or refresh the console session. Internal service JWTs belong on the private listener only.
+3. **Bare JWTs** are no longer accepted as session credentials on `/v1`. The old `GRAD_CLOUD_LEGACY_USER_JWTS` setting has no effect. If a previous login returns `401`, run `grad login` again or refresh the console session.
 4. **Worker credentials** (`static`, `kubernetes`, or `lease`).
 5. **`grad_` API keys** looked up by digest with `public.grad_lookup_key_v1`.
 
@@ -191,11 +196,14 @@ With `GRAD_CLOUD_GATEWAY_URL` set, eval workers send completions to `{GRAD_CLOUD
 
 ## The internal listener
 
-`INTERNAL_PORT` (Helm: `api.internalPort`, Service `<fullname>-internal`, kept off Ingress and restricted by `networkPolicy.internalIngressFrom`) serves internal product routes authenticated by service tokens. The `grada_` path is unused today: the product still sends bare service JWTs, so keep `GRAD_CLOUD_LEGACY_SERVICE_JWTS=true`. The routes are authenticated by service tokens (`sub = service:<name>`, no `act`, the route's scope): a `grada_` client-credentials token with the training audience (the path names the workspace; service tokens carry no `ws`), or, until `GRAD_CLOUD_LEGACY_SERVICE_JWTS=false`, a bare service JWT (`aud = training`, ES256, at most 10 minutes, `ws` matching the path workspace, the scope in `scopes`):
+`INTERNAL_PORT` (Helm `api.internalPort`, Service `<fullname>-internal`) serves internal product routes. Keep this listener off Ingress and restrict callers with `networkPolicy.internalIngressFrom`.
+
+Callers must use a `grada_` OAuth client-credentials access token for `GRAD_CLOUD_TRAINING_AUDIENCE`. Grad requires a service subject (`sub = service:<name>`) with no `act` claim. The request path selects the workspace. Service tokens carry no `ws` or `org` claim. Bare JWTs and user tokens receive `401`. A service token missing the required scope receives `403`.
 
 | Route | Scope | Behavior |
 | --- | --- | --- |
 | `GET /internal/v1/workspaces/{ws}/integrations/{id}/usage`, `POST …/rotated` | `integrations:usage`, `integrations:rotated` | Integration integrity on Cloud ([Integrations](#integrations)). |
+| `GET /internal/v1/workspaces/{ws}/shared-runs/{id}` | `runs:share` | Returns the shared run view after the product API validates the share signature. |
 | `GET /internal/v1/workspaces/{ws}/artifacts/{id}` | `artifacts:read` or `artifacts:pin` | Returns `{artifact, object, download_url, expires_at}` with a 15-minute signed URL. Grad checks the returned object's full SHA-256 on every call. Reference bundles return `409 artifact_not_servable`. A checksum mismatch returns `409 artifact_checksum_mismatch`. |
 
 Use `artifacts:pin` when publishing to Cloud. For interactive trainer exports up to Cloud's 4 GiB limit, Grad keeps a verified serving copy under `artifacts/` alongside the original job upload. Both remain available for the lifetime of the release. A caller with only `artifacts:read` gets the original download URL and key, which can be under `ws/`. That request never creates a serving copy.
