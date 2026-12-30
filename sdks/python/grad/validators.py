@@ -101,12 +101,12 @@ _UNWRAP_CMD_RE = re.compile(
 _SIZING_CMD_RE = re.compile(
     r"\\(?:displaystyle|textstyle|scriptstyle|scriptscriptstyle|left|right|biggl|biggr|Biggl|Biggr|bigl|bigr|Bigl|Bigr|bigg|Bigg|big|Big|quad|qquad|limits|nolimits)\b"
 )
-# Only the three-digit prefix can be mistaken for a thousands group.
-# A decimal, exponent or mixed fraction still belongs to the second endpoint.
+# In round brackets a compact literal pair takes precedence over digit
+# grouping. A three-digit group followed by arithmetic, as in (1,000*2),
+# belongs to the scalar. A space after the comma always separates coordinates.
 _COMPACT_PAIR_RE = re.compile(
-    r"[(\[][\s(\[]*(?:[+-]\s*)?(?:√\s*)?\d{1,3},\d{3}"
-    r"(?:(?:\.\d+)?(?:[eE][+-]?\d+)?|\s*\\frac\{\s*\d+\s*\}\{\s*\d+\s*\})"
-    r"[\s)\]]*[)\]]"
+    r"\s*(?:[+-]\s*)?(?:√\s*)?\d{1,3},"
+    r"(?:[1-9]\d{2}(?:\.\d|[eE][+-]?\d)|\d{3}(?:\.\d+)?(?:[eE][+-]?\d+)?\s*$|\d{3}\s*\\frac\{)"
 )
 _UNICODE_ROOT_RE = re.compile(r"√\s*((?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?)")
 _THOUSANDS_RE = re.compile(r"(?<![\d.])([1-9]\d{0,2}(?:,\d{3})+)(?!\d)")
@@ -395,13 +395,12 @@ def _outer_pair(side: str) -> tuple[str, str, str] | None:
 
 
 def _normalize_numbers(side: str) -> str:
-    # Square brackets identify an interval or container even with arithmetic
-    # endpoints. Round brackets can also group scalars such as (1,000*2).
+    # Only the innermost delimiters classify the comma. Wrapping a
+    # parenthesized expression in a list must not change its value.
     pair = _outer_pair(side.strip())
     if pair:
         side = "".join(pair)
-    bracketed = pair is not None and ("[" in pair[0] or "]" in pair[2])
-    if not bracketed and not _COMPACT_PAIR_RE.fullmatch(side.strip()):
+    if not pair or (pair[0][-1] == "(" and pair[2][0] == ")" and not _COMPACT_PAIR_RE.match(pair[1])):
         side = _THOUSANDS_RE.sub(lambda m: m[0].replace(",", ""), side)
     # A Unicode radical takes a whole numeric token, unlike TeX shorthand. End
     # its argument before postfix operators or a following fraction.

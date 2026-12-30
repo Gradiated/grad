@@ -90,12 +90,12 @@ _UNWRAP_CMD_RE = re.compile(
 _SIZING_CMD_RE = re.compile(
     r"\\(?:displaystyle|textstyle|scriptstyle|left|right|bigl|bigr|Bigl|Bigr|bigg|Bigg|quad|qquad)\b"
 )
-# Only the three-digit prefix can be mistaken for a thousands group.
-# A decimal, exponent or mixed fraction still belongs to the second endpoint.
+# In round brackets a compact literal pair takes precedence over digit
+# grouping. A three-digit group followed by arithmetic, as in (1,000*2),
+# belongs to the scalar. A space after the comma always separates coordinates.
 _COMPACT_PAIR_RE = re.compile(
-    r"[(\[][\s(\[]*(?:[+-]\s*)?(?:√\s*)?\d{1,3},\d{3}"
-    r"(?:(?:\.\d+)?(?:[eE][+-]?\d+)?|\s*\\frac\{\s*\d+\s*\}\{\s*\d+\s*\})"
-    r"[\s)\]]*[)\]]"
+    r"\s*(?:[+-]\s*)?(?:√\s*)?\d{1,3},"
+    r"(?:[1-9]\d{2}(?:\.\d|[eE][+-]?\d)|\d{3}(?:\.\d+)?(?:[eE][+-]?\d+)?\s*$|\d{3}\s*\\frac\{)"
 )
 _UNICODE_ROOT_RE = re.compile(r"√\s*((?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?)")
 _THOUSANDS_RE = re.compile(r"(?<![\d.])([1-9]\d{0,2}(?:,\d{3})+)(?!\d)")
@@ -712,13 +712,12 @@ def _outer_pair(side: str) -> tuple[str, str, str] | None:
 
 
 def _normalize_numbers(side: str) -> str:
-    # Square brackets identify an interval or container even with arithmetic
-    # endpoints. Round brackets can also group scalars such as (1,000*2).
+    # Only the innermost delimiters classify the comma. Wrapping a
+    # parenthesized expression in a list must not change its value.
     pair = _outer_pair(side.strip())
     if pair:
         side = "".join(pair)
-    bracketed = pair is not None and ("[" in pair[0] or "]" in pair[2])
-    if not bracketed and not _COMPACT_PAIR_RE.fullmatch(side.strip()):
+    if not pair or (pair[0][-1] == "(" and pair[2][0] == ")" and not _COMPACT_PAIR_RE.match(pair[1])):
         side = _THOUSANDS_RE.sub(lambda m: m[0].replace(",", ""), side)
     # A Unicode radical takes a whole numeric token, unlike TeX shorthand. End
     # its argument before postfix operators or a following fraction.
@@ -1001,10 +1000,13 @@ def _math_equal(got: str, want: str, fold_case: bool = True) -> bool:
             _math_equal(_endpoint_value(a), _endpoint_value(b), fold_case=False)
             for a, b in zip(got_pair[1].split(","), want_pair[1].split(","))
         )
-    bare_got, bare_want = re.sub(r"\s+", "", got), re.sub(r"\s+", "", want)
-    # Literal tuples, including (X,), retain the case of their symbols.
-    if bare_got.startswith(("(", "[")) and bare_got.endswith((")", "]")) and "," in bare_got:
+    # Keep symbols case-sensitive in literal tuples, but normalize the E
+    # of numeric tokens before dropping whitespace between tokens.
+    if got.startswith(("(", "[")) and got.endswith((")", "]")) and "," in got:
         fold_case = False
+        got = _MATH_NUM_RE.sub(lambda m: m[0].lower(), got)
+        want = _MATH_NUM_RE.sub(lambda m: m[0].lower(), want)
+    bare_got, bare_want = re.sub(r"\s+", "", got), re.sub(r"\s+", "", want)
     if bare_got == bare_want or fold_case and bare_got.lower() == bare_want.lower():
         return True
     got_val = _eval_math(got)
