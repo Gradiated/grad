@@ -1388,7 +1388,7 @@ class ConnectorEdgeCaseTests(unittest.TestCase):
         flat = {"inputs": {"q": 1}, "outputs": {"generations": [{"text": "a"}]}}
         self.assertEqual(normalize_traces([flat], source="langsmith")[0]["messages"][-1]["content"], "a")
         scores = normalize_traces([{"messages": [{"role": "user", "content": "x"}], "scores": [{"name": "a", "value": 1}, {"name": "b", "value": True}]}])
-        self.assertEqual(scores[0]["scores"], {"a": 1.0})
+        self.assertEqual(scores[0]["scores"], {"a": 1.0, "b": 1.0})
 
     def test_standard_public_dataset_layouts_auto_detect(self) -> None:
         sharegpt = {
