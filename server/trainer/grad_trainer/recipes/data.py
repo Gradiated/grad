@@ -186,11 +186,25 @@ def extract_pairs(records: Iterable[dict[str, Any]]) -> tuple[list[Pair], int]:
     return pairs, dropped[0]
 
 
-def _blank_response(value: object) -> bool:
+def _has_text(value: object) -> bool:
     # Match Rust's trim, which excludes the ASCII information separators from whitespace.
-    return isinstance(value, str) and all(
+    return isinstance(value, str) and not all(
         ch.isspace() and not "\x1c" <= ch <= "\x1f" for ch in value
     )
+
+
+def _blank_response(turns: list[dict[str, Any]]) -> bool:
+    # Match the planner on the completion, after stripping any shared prompt.
+    for turn in turns:
+        if turn.get("tool_calls") or _has_text(turn.get("reasoning_content")) or _has_text(turn.get("reasoning")):
+            return False
+        content = turn.get("content")
+        if _has_text(content) or (isinstance(content, list) and any(
+            isinstance(part, dict) and (part.get("type") == "image_url" or _has_text(part.get("text")))
+            for part in content
+        )):
+            return False
+    return True
 
 
 def iter_pairs(
@@ -198,14 +212,16 @@ def iter_pairs(
 ) -> Iterator[Pair]:
     """Stream direct pairs and group trajectories, counting dropped rows in ``dropped[0]``.
 
-    The DPO rule recorded in the plan decides whether blank strings are eligible.
+    The DPO rule recorded in the plan decides whether blank responses are eligible.
     """
     groups: dict[str, dict[str, list[dict[str, Any]]]] = {}
     skip_blanks = rule_version == "auto@5"
 
     def valid(pair: Pair) -> Pair | None:
         prompt, chosen, rejected, _ = pair
-        if not prompt or not chosen or not rejected or chosen == rejected:
+        if not prompt or not chosen or not rejected or chosen == rejected or (
+            skip_blanks and (_blank_response(chosen) or _blank_response(rejected))
+        ):
             dropped[0] += 1
             return None
         return pair
@@ -217,9 +233,7 @@ def iter_pairs(
             groups.setdefault(str(group), {"chosen": [], "rejected": []})[role].append(rec)
             continue
         chosen_raw, rejected_raw = rec.get("chosen"), rec.get("rejected")
-        if chosen_raw is None or rejected_raw is None or (
-            skip_blanks and (_blank_response(chosen_raw) or _blank_response(rejected_raw))
-        ):
+        if chosen_raw is None or rejected_raw is None:
             dropped[0] += 1
             continue
         chosen = as_messages(chosen_raw, "assistant")

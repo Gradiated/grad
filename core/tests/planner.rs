@@ -635,6 +635,7 @@ fn registry_and_service_only_requests_are_explicit() {
 
 fn trajectory(role: &str, answer: &str) -> Value {
     json!({
+        "schema":"grad.trajectory/1",
         "group_id":"pair",
         "role":role,
         "input":{"messages":[{"role":"user","content":"How many?"}]},
@@ -711,6 +712,36 @@ fn dpo_counts_a_trajectory_group_only_when_a_pair_survives() {
     rows[2]["input"]["messages"][0]["content"] = json!("Another question");
     let error = plan(&req, &rows, 1).unwrap_err().to_string();
     assert!(error.contains("different prompts"), "{error}");
+}
+
+#[test]
+fn dpo_validates_completions_after_extracting_messages() {
+    let mut req = request(json!({"kind":"dpo"}));
+    req["split"] = json!({"eval_fraction":0});
+    for content in [
+        json!("  "),
+        json!(null),
+        json!([{"type":"text","text":" "}]),
+    ] {
+        let row =
+            json!({"prompt":"Q","chosen":[{"role":"assistant","content":content}],"rejected":"no"});
+        let error = plan(&req, std::slice::from_ref(&row), 1)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("non-empty 'chosen'"), "{error}");
+        assert!(grad_core::plan_with_rule(&req, &[row], 1, Some("auto@2")).is_ok());
+    }
+    let reasoning = json!({"prompt":"Q","chosen":[{"role":"assistant","content":"","reasoning_content":"think"}],"rejected":"no"});
+    assert_eq!(plan(&req, &[reasoning], 1).unwrap()["usable_records"], 1);
+
+    let mut rows = vec![trajectory("chosen", "Two"), trajectory("rejected", " ")];
+    let error = plan(&req, &rows, 1).unwrap_err().to_string();
+    assert!(error.contains("non-empty 'rejected'"), "{error}");
+    rows.push(trajectory("rejected", "One"));
+    rows.push(json!({"group_id":"pair","role":"rejected","prompt":"unrelated"}));
+    let mixed = plan(&req, &rows, 1).unwrap();
+    assert_eq!(mixed["usable_records"], 1);
+    assert!(mixed["warnings"].to_string().contains("2 of 4 records"));
 }
 
 #[test]

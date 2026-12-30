@@ -39,3 +39,21 @@ class PreferenceRuleTests(unittest.TestCase):
         self.assertEqual([pair[3] for pair in pairs], ["tool", "separator"])
         self.assertEqual(pairs[0][1], [tool_turn])
         self.assertEqual(dropped, [2])
+
+    def test_blank_completions_after_removing_the_prompt_and_grouping(self) -> None:
+        prompt = [{"role": "user", "content": "Q"}]
+        blank = {"role": "assistant", "content": [{"type": "text", "text": " "}]}
+        answer = {"role": "assistant", "content": "A"}
+        base = {"schema": "grad.trajectory/1", "group_id": "pair", "input": {"messages": prompt}}
+        rows = [
+            {"chosen": prompt + [blank], "rejected": prompt + [answer]},
+            {**base, "role": "chosen", "output": {"turns": [answer]}},
+            {**base, "role": "rejected", "output": {"turns": [blank]}},
+            {"group_id": "pair", "role": "rejected", "prompt": "unrelated"},
+            {"id": "reason", "prompt": "Q", "rejected": "B",
+             "chosen": [{"role": "assistant", "content": "", "reasoning_content": "think"}]},
+        ]
+        dropped = [0]
+        self.assertEqual([p[3] for p in iter_pairs(rows, dropped, rule_version="auto@5")], ["reason"])
+        self.assertEqual(dropped, [3])
+        self.assertEqual(len(list(iter_pairs(rows, [0], rule_version="auto@2"))), 3)

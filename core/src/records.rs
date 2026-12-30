@@ -273,14 +273,24 @@ fn has_target(chat: &[Value]) -> bool {
     })
 }
 
+// Match iter_pairs after removing the shared prompt. Empty text can still
+// accompany a tool call or a reasoning-only completion.
+fn empty_response(turns: &[Value], dpo_v5: bool) -> bool {
+    turns.is_empty()
+        || (dpo_v5
+            && turns.iter().all(|turn| {
+                text(turn).trim().is_empty()
+                    && array(&turn["tool_calls"]).is_empty()
+                    && ["reasoning_content", "reasoning"]
+                        .iter()
+                        .all(|key| turn[key].as_str().is_none_or(|s| s.trim().is_empty()))
+            }))
+}
+
 /// Full conversation preference pairs can include the prompt on both sides.
 fn pair(r: &Value, dpo_v5: bool) -> (Vec<Value>, Vec<Value>, Vec<Value>) {
-    let response = |value: &Value| match value.as_str() {
-        Some(text) if dpo_v5 && text.trim().is_empty() => Vec::new(),
-        _ => messages(value, "assistant"),
-    };
-    let chosen = response(&r["chosen"]);
-    let rejected = response(&r["rejected"]);
+    let chosen = messages(&r["chosen"], "assistant");
+    let rejected = messages(&r["rejected"], "assistant");
     let mut n = chosen
         .iter()
         .zip(&rejected)
@@ -370,14 +380,15 @@ impl Counts {
         a: &[Value],
         b: &[Value],
         eval: bool,
+        dpo_v5: bool,
     ) -> Result<Option<&'static str>> {
         if prompt.is_empty() {
             return Ok(Some("record needs a prompt for its preference responses"));
         }
-        if a.is_empty() {
+        if empty_response(a, dpo_v5) {
             return Ok(Some("record needs a non-empty 'chosen' response"));
         }
-        if b.is_empty() {
+        if empty_response(b, dpo_v5) {
             return Ok(Some("record needs a non-empty 'rejected' response"));
         }
         if a == b {
@@ -544,14 +555,19 @@ pub(super) fn measure_rows(
                 }
             }
             "dpo" | "reward" => {
-                if r.get("chosen").is_some()
+                let group_id = records[i]["group_id"]
+                    .as_str()
+                    .filter(|_| r["role"] == "chosen" || r["role"] == "rejected")
+                    .filter(|_| !recipe.dpo_v5 || r["schema"] == "grad.trajectory/1");
+                if !(recipe.dpo_v5 && group_id.is_some())
+                    && r.get("chosen").is_some()
                     && r.get("rejected").is_some()
                     && (r.get("prompt").is_some()
                         || r.get("messages").is_some()
                         || (r["chosen"].is_array() && r["rejected"].is_array()))
                 {
                     let (p, a, b) = pair(r, recipe.dpo_v5);
-                    let skipped = counts.preference(&render, &p, &a, &b, eval)?;
+                    let skipped = counts.preference(&render, &p, &a, &b, eval, recipe.dpo_v5)?;
                     // Older rules counted skipped rows as usable.
                     skipped.filter(|_| recipe.dpo_v5)
                 } else if let Some(score) =
@@ -568,10 +584,7 @@ pub(super) fn measure_rows(
                     } else {
                         Some("record has no assistant answer")
                     }
-                } else if let Some(id) = records[i]["group_id"]
-                    .as_str()
-                    .filter(|_| r["role"] == "chosen" || r["role"] == "rejected")
-                {
+                } else if let Some(id) = group_id {
                     let group = groups.entry((id, eval)).or_insert_with(Group::default);
                     if r["role"] == "chosen" {
                         group.chosen.push(&records[i]);
@@ -707,6 +720,7 @@ pub(super) fn measure_rows(
                     array(&winner["output"]["turns"]),
                     array(&loser["output"]["turns"]),
                     eval,
+                    recipe.dpo_v5,
                 )? {
                     Some(skipped) if recipe.dpo_v5 => reason = skipped,
                     _ => valid += 1,
