@@ -13,7 +13,10 @@ info:
     in the token's workspace and organization. MCP permissions are limited
     even for admins. Bare training JWTs and gradr_ refresh tokens
     receive HTTP 401. Run grad login again to replace an old user session.
-    Self-hosted API keys and internal service authentication are unchanged.
+    Internal product routes on Gradiated Cloud require a scoped grada_ OAuth
+    client-credentials access token for the training audience with a service
+    subject and no act claim. Bare service JWTs receive HTTP 401. Missing
+    service scopes return HTTP 403. Self-hosted authentication is unchanged.
 components:
   securitySchemes:
     RegisteredWorker:
