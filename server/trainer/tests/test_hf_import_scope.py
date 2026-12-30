@@ -414,6 +414,23 @@ class HubScopeContractTests(unittest.TestCase):
         with mock.patch.dict(sys.modules, {"datasets": fake}), mock.patch.dict(os.environ, ONLINE):
             return hf_rows({"repo": repo})
 
+    def test_local_reader_prefers_chat_over_unmapped_text_pairs(self) -> None:
+        messages = [{"role": "user", "content": "Question"}, {"role": "assistant", "content": "Answer"}]
+        rows = [{"messages": messages, "input": "Other", "output": text} for text in ("", "Different")]
+        fake = fake_hf_datasets(lambda *a, **k: iter(rows))
+        output = io.StringIO()
+        with (
+            mock.patch.dict(sys.modules, {"datasets": fake}),
+            mock.patch.dict(os.environ, ONLINE),
+            mock.patch("sys.stdin", io.StringIO('{"repo":"org/data"}')),
+            mock.patch("sys.stdout", output),
+        ):
+            local_hf.main()
+        self.assertEqual(
+            list(map(json.loads, output.getvalue().splitlines())),
+            [{"id": f"org/data:train:{index}", "messages": messages} for index in range(2)],
+        )
+
     def test_local_reader_normalizes_plain_text_and_tags_fatal_errors(self) -> None:
         rows = [
             {"input": "Question", "output": "Answer"},

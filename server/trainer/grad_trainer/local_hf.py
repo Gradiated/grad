@@ -15,9 +15,11 @@ def main() -> None:
             if index >= 200_000:
                 raise SourceUnavailableError("Local imports support 200,000 records. Use --limit to import fewer.")
             if isinstance(row.get("input"), str) and isinstance(row.get("output"), str):
-                if "prompt" not in row and "completion" not in row:
-                    row["prompt"] = row.pop("input")
-                    row["completion"] = row.pop("output")
+                prompt = row.pop("input")
+                completion = row.pop("output")
+                if not row.get("messages") and row.get("prompt") is None and row.get("completion") is None:
+                    row["prompt"] = prompt
+                    row["completion"] = completion
             record, reason = parse_row(row, "grad_trajectories")
             if record is None:
                 # On success, JSON strings are skipped-row diagnostics and objects are records.
