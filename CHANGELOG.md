@@ -7,6 +7,23 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
+## [0.13.1] - 2026-12-30
+
+- Import public Hugging Face datasets in local workspaces ([#354](https://github.com/Gradiated/grad/pull/354))
+- Distribute the Grad CLI and local runtime via npm, uv and Nix ([#353](https://github.com/Gradiated/grad/pull/353))
+- Show the standalone installer in the Grad quickstart ([#352](https://github.com/Gradiated/grad/pull/352))
+- trainer: accept the math notation evals accept in GRPO rewards ([#307](https://github.com/Gradiated/grad/pull/307))
+- Explain missing judge models and hosted inference outages ([#351](https://github.com/Gradiated/grad/pull/351))
+- trainer: keep Anthropic tool results as separate tool messages on import ([#335](https://github.com/Gradiated/grad/pull/335))
+- trainer: prefer explicit final answers in choice rewards ([#346](https://github.com/Gradiated/grad/pull/346))
+- Fix DPO dataset validation for unusable preference pairs ([#348](https://github.com/Gradiated/grad/pull/348))
+- sdk-python: preserve per-task max\_turns in agent evals ([#334](https://github.com/Gradiated/grad/pull/334))
+- Pin AI review and reply workflows to v1.7.0 ([#350](https://github.com/Gradiated/grad/pull/350))
+- trainer: score scientific notation in final\_number rewards and evals ([#333](https://github.com/Gradiated/grad/pull/333))
+- trainer: keep coordinate pairs intact in GRPO math rewards ([#347](https://github.com/Gradiated/grad/pull/347))
+- trainer: keep true/false scores when importing a dataset ([#339](https://github.com/Gradiated/grad/pull/339))
+- remove duplicate import base64 in \_resources.py \(F811\) ([#325](https://github.com/Gradiated/grad/pull/325))
+
 - Import public Hugging Face datasets with `grad --profile local datasets import hf`.
 
 ## [0.13.0] - 2026-12-29
