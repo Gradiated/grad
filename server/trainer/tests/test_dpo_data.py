@@ -103,6 +103,12 @@ class PreferenceRuleTests(unittest.TestCase):
             row["rejected"] = answer(str(value))
             self.assertEqual(list(iter_pairs([row], [0], rule_version="auto@5")), [])
 
+        for value, rendered in [(1e20, "1e+20"), (["\u200b", "\xad", "\U000e0001"], r"['\u200b', '\xad', '\U000e0001']")]:
+            row = {"prompt": "Q", "chosen": answer(value), "rejected": answer(rendered)}
+            self.assertEqual(list(iter_pairs([row], [0], rule_version="auto@5")), [])
+            row["rejected"] = answer("different")
+            self.assertEqual(len(list(iter_pairs([row], [0], rule_version="auto@5"))), 1)
+
         row = json.loads(
             '{"prompt":"Q","chosen":[{"role":"assistant","content":[{"type":"text","text":18446744073709551616}]}],'
             '"rejected":[{"role":"assistant","content":[{"type":"text","text":"18446744073709551616"}]}]}'

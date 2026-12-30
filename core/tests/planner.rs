@@ -764,6 +764,11 @@ fn dpo_normalizes_text_parts_before_comparing_and_estimating() {
         .contains("identical"));
     for (value, rendered) in [
         (json!(1.2e-5), "1.2e-05"),
+        (json!(1e20), "1e+20"),
+        (
+            json!(["\u{200b}", "\u{ad}", "\u{e0001}"]),
+            r"['\u200b', '\xad', '\U000e0001']",
+        ),
         (json!([1e-8]), "[1e-08]"),
         (json!(-1e-9), "-1e-09"),
         (
@@ -797,6 +802,10 @@ fn dpo_normalizes_text_parts_before_comparing_and_estimating() {
     let large: Value = serde_json::from_str(r#"{"prompt":"Q","chosen":[{"role":"assistant","content":[{"type":"text","text":18446744073709551616}]}],"rejected":[{"role":"assistant","content":[{"type":"text","text":"18446744073709551616"}]}]}"#).unwrap();
     let err = plan(&req, &[large], 1).unwrap_err().to_string();
     assert!(err.contains("Quote large numbers"), "{err}");
+    for value in [1e20, -1e20, 1e30] {
+        let float = row(json!(value), json!("different"));
+        assert_eq!(plan(&req, &[float], 1).unwrap()["usable_records"], 1);
+    }
     let quoted = row(json!("18446744073709551616"), json!("18446744073709551617"));
     assert_eq!(plan(&req, &[quoted], 1).unwrap()["usable_records"], 1);
     let exact = row(json!(u64::MAX), json!(u64::MAX.to_string()));
