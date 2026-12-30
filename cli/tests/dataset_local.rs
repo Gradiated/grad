@@ -71,6 +71,34 @@ fn dpo_validation_explains_invalid_preference_responses() {
 }
 
 #[test]
+fn dpo_validation_counts_source_rows_and_explains_mixed_datasets() {
+    let home = TempDir::new().unwrap();
+    let path = home.path().join("pairs.jsonl");
+    let args = ["validate", "pairs.jsonl", "--recipe", "dpo", "--json"];
+    let side = |role: &str| {
+        json!({
+            "schema":"grad.trajectory/1", "group_id":"pair", "role":role,
+            "input":{"messages":[{"role":"user","content":"private question"}]},
+            "output":{"turns":[{"role":"assistant","content":role}]}
+        })
+    };
+    let group = format!("{}\n{}\n", side("chosen"), side("rejected"));
+    std::fs::write(&path, &group).unwrap();
+    assert_eq!(data(&home, &args)["usable_records"], 2);
+
+    let invalid =
+        json!({"id":"bad-row","prompt":"private question","chosen":"same","rejected":"same"});
+    std::fs::write(path, format!("{group}{invalid}\n")).unwrap();
+    let output = command(&home, &args);
+    assert_eq!(output.status.code(), Some(2));
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(error.contains("Only 2 of 3"), "{error}");
+    assert!(error.contains("are identical"), "{error}");
+    assert!(error.contains("bad-row"), "{error}");
+    assert!(!error.contains("private question"));
+}
+
+#[test]
 fn dpo_validation_accepts_distinct_tool_calls_without_text() {
     let home = TempDir::new().unwrap();
     let answer = |arguments| {

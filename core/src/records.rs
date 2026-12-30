@@ -785,6 +785,20 @@ pub(super) fn measure_rows(
     if empty_answers > 0 {
         warnings.push(format!("{empty_answers} records have empty assistant answers. Training on the end-of-turn token can teach the model to return an empty reply."));
     }
+    if recipe.validate_dpo_rows {
+        // A held-out group can be the only valid pair. Explain the rejected
+        // rows even when the automatic split leaves nothing for training.
+        counts.usable += paired_rows;
+        if !examples.is_empty() {
+            return Err(invalid(format!(
+                "Only {} of {} records are usable by dpo ({}); for example {}.",
+                counts.usable,
+                records.len(),
+                reasons.join("; "),
+                examples.join(", ")
+            )));
+        }
+    }
     if counts.usable == 0 || counts.items == 0 {
         return Err(invalid(format!(
             "No usable training examples for '{}': {}",

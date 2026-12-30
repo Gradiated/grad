@@ -88,6 +88,14 @@ pub fn plan(request: &Value, records: &[Value], dataset_version: u64) -> Result<
     CATALOG.plan(request, records, dataset_version)
 }
 
+/// For local dataset validation, count the source rows in each DPO group
+/// and report any skipped examples before computing a training schedule.
+pub fn plan_for_validation(request: &Value, records: &[Value]) -> Result<Value> {
+    let mut req = training_request(request, None)?;
+    req.recipe.validate_dpo_rows = req.recipe.dpo_v5;
+    CATALOG.plan_inner(req, records, 1, None, None)
+}
+
 pub fn plan_with_rule(
     request: &Value,
     records: &[Value],

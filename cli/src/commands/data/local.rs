@@ -93,7 +93,8 @@ fn plan(records: &[Value], recipe: &str, model: Option<&str>) -> CliResult<Value
     if let Some(id) = model {
         request["recipe"]["model"] = id.into();
     }
-    grad_core::plan(&request, records, 1).map_err(|e| CliError::usage(e.to_string()))
+    grad_core::plan_for_validation(&request, records)
+        .map_err(|e| CliError::usage(sanitize_inline_text(&e.to_string())))
 }
 
 pub(super) fn validate(
