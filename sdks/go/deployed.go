@@ -230,7 +230,7 @@ func (m *DeployedModel) Versions(ctx context.Context) ([]ModelVersion, error) {
 	var out struct {
 		Data []ModelVersion `json:"data"`
 	}
-	if err := m.get(ctx, m.taskPath(id)+"/versions", &out); err != nil {
+	if err := m.get(ctx, m.modelPath(id)+"/versions", &out); err != nil {
 		return nil, err
 	}
 	return out.Data, nil
@@ -322,7 +322,7 @@ func (m *DeployedModel) fetchContract(ctx context.Context) (*Contract, error) {
 	if m.Ref.Org != "" && m.Ref.Org != id.org {
 		return nil, modelError(ErrModelNotFound, "not_found", fmt.Sprintf("grad: %s belongs to another organization than this API key (%s)", m.Ref, id.org), nil)
 	}
-	base := m.taskPath(id)
+	base := m.modelPath(id)
 	reference := m.Ref.Version
 	if reference == "" {
 		var task struct {
@@ -385,8 +385,8 @@ func (m *DeployedModel) definitions(ctx context.Context, artifact string) *omap 
 	return asOmap(asOmap(asOmap(decoded).get("manifest")).get("questions"))
 }
 
-func (m *DeployedModel) taskPath(id *cloudIdentity) string {
-	return "/api/v1/workspaces/" + url.PathEscape(id.workspaceID) + "/tasks/" + url.PathEscape(m.Ref.Model)
+func (m *DeployedModel) modelPath(id *cloudIdentity) string {
+	return "/api/v1/workspaces/" + url.PathEscape(id.workspaceID) + "/models/" + url.PathEscape(m.Ref.Model)
 }
 
 func (m *DeployedModel) get(ctx context.Context, path string, out any) error {

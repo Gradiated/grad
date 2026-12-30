@@ -1984,19 +1984,19 @@ fn runs_deployments_finds_renamed_versions_by_artifact_and_never_writes() {
                 200,
                 json!({"workspace_id": "ws", "organization_slug": "team"}),
             ),
-            "/api/v1/workspaces/ws/tasks" => Reply::json(
+            "/api/v1/workspaces/ws/models" => Reply::json(
                 200,
                 json!({"data":[{"name":"custom-router"},{"name":"support-router"},{"name":"private"}]}),
             ),
-            "/api/v1/workspaces/ws/tasks/support-router/versions" => Reply::json(
+            "/api/v1/workspaces/ws/models/support-router/versions" => Reply::json(
                 200,
                 json!({"data":[{"id":"other-run","name":"v1","is_production":true,"adapter":{"source":{"artifact_id":"support-router@v2"}}}]}),
             ),
-            "/api/v1/workspaces/ws/tasks/custom-router/versions" => Reply::json(
+            "/api/v1/workspaces/ws/models/custom-router/versions" => Reply::json(
                 200,
                 json!({"data":[{"id":"matched-version","name":"renamed-v4","is_production":true,"status":"available","adapter":{"source":{"artifact_id":"support-router@v1"}}}]}),
             ),
-            "/api/v1/workspaces/ws/tasks/private/versions" => {
+            "/api/v1/workspaces/ws/models/private/versions" => {
                 Reply::problem(403, "forbidden", "model read scope required")
             }
             _ => Reply::problem(404, "not_found", "missing"),
@@ -7848,7 +7848,7 @@ fn router_artifact() -> Value {
 }
 
 fn cloud_version(qualification: &str, production: bool) -> Value {
-    json!({"id": "0198ae50-0000-7d4d-a8be-9f9b44b8c774", "name": "2026-12-03-1", "task": "ticket-triage",
+    json!({"id": "0198ae50-0000-7d4d-a8be-9f9b44b8c774", "name": "2026-12-03-1", "model": "ticket-triage",
            "training_run_id": null, "base_model_id": "gradiated/linden-1", "status": "available",
            "is_production": production, "created_at": "2026-12-03T10:01:00.000Z",
            "adapter": {"format": "decision_bundle"}, "qualification": {"outcome": qualification}})
@@ -7905,9 +7905,9 @@ fn deploy_api(
         ("GET", "/v1/runs/run_2") => Reply::json(200, run_obj("run_2", "ticket-triage", "running")),
         ("GET", "/v1/runs/ticket-triage") => Reply::problem(404, "run_not_found", "Run not found."),
         ("POST", p)
-            if p == format!("/api/v1/workspaces/{}/tasks/ticket-triage/versions", WS)
-                || p == format!("/api/v1/workspaces/{}/tasks/triage/versions", WS)
-                || p == format!("/api/v1/workspaces/{}/tasks/support-router/versions", WS) =>
+            if p == format!("/api/v1/workspaces/{}/models/ticket-triage/versions", WS)
+                || p == format!("/api/v1/workspaces/{}/models/triage/versions", WS)
+                || p == format!("/api/v1/workspaces/{}/models/support-router/versions", WS) =>
         {
             let n = publishes.fetch_add(1, Ordering::SeqCst);
             let q = if n < pending_publishes {
@@ -7918,8 +7918,8 @@ fn deploy_api(
             Reply::json(if n == 0 { 201 } else { 200 }, cloud_version(q, false))
         }
         ("PUT", p)
-            if p.ends_with("/tasks/ticket-triage/production")
-                || p.ends_with("/tasks/support-router/production") =>
+            if p.ends_with("/models/ticket-triage/production")
+                || p.ends_with("/models/support-router/production") =>
         {
             if promotes.fetch_add(1, Ordering::SeqCst) < busy_promotes {
                 Reply::problem(
@@ -7986,7 +7986,7 @@ fn deploy_publishes_waits_promotes_and_prints_how_to_call_it() {
         "{}",
         r.stderr
     );
-    let publish = format!("/api/v1/workspaces/{}/tasks/ticket-triage/versions", WS);
+    let publish = format!("/api/v1/workspaces/{}/models/ticket-triage/versions", WS);
     assert_eq!(srv.count("POST", &publish), 2, "pending, then passed");
     let reqs = srv.requests();
     let body = reqs.iter().find(|q| q.path() == publish).unwrap().json();
@@ -8021,7 +8021,7 @@ fn deploy_publishes_waits_promotes_and_prints_how_to_call_it() {
     assert_eq!(
         srv.count(
             "PUT",
-            &format!("/api/v1/workspaces/{}/tasks/triage/production", WS)
+            &format!("/api/v1/workspaces/{}/models/triage/production", WS)
         ),
         0
     );
@@ -8109,7 +8109,7 @@ sys.modules["litellm"] = litellm
         String::from_utf8_lossy(&result.stdout).trim(),
         "provider reply"
     );
-    let publish = format!("/api/v1/workspaces/{}/tasks/support-router/versions", WS);
+    let publish = format!("/api/v1/workspaces/{}/models/support-router/versions", WS);
     assert_eq!(srv.count("POST", &publish), 1);
 }
 
@@ -8206,7 +8206,7 @@ sys.modules["httpx"] = httpx
 #[test]
 fn deploy_smoke_uses_pinned_version_and_requires_pass_before_explicit_promotion() {
     let sb = Sandbox::new("deploy-smoke");
-    let promote = format!("/api/v1/workspaces/{WS}/tasks/ticket-triage/production");
+    let promote = format!("/api/v1/workspaces/{WS}/models/ticket-triage/production");
     let base_args = [
         "deploy",
         "ticket-triage@latest",
@@ -8378,7 +8378,7 @@ fn deploy_reports_pending_rejected_timeouts_and_self_hosted_servers() {
 /// Gradiated Cloud for `grad check`: a decision model version and a router version.
 fn check_api() -> MockServer {
     MockServer::start(move |r| {
-        let task = |name: &str| format!("/api/v1/workspaces/{}/tasks/{}", WS, name);
+        let task = |name: &str| format!("/api/v1/workspaces/{}/models/{}", WS, name);
         match (r.method.as_str(), r.path()) {
             ("GET", "/v1/whoami") => Reply::json(
                 200,

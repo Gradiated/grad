@@ -2,6 +2,7 @@ package grad
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -44,6 +45,23 @@ type ModelVersion struct {
 		Outcome string `json:"outcome"`
 		Detail  string `json:"detail,omitempty"`
 	} `json:"qualification,omitempty"`
+}
+
+// UnmarshalJSON accepts the workspace API's model field and preserves the
+// existing Task field and its JSON representation for SDK callers.
+func (v *ModelVersion) UnmarshalJSON(data []byte) error {
+	type version ModelVersion
+	wire := struct {
+		*version
+		Model string `json:"model"`
+	}{version: (*version)(v)}
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	if wire.Model != "" {
+		v.Task = wire.Model
+	}
+	return nil
 }
 
 // Deployment is a deployed version. Status is "serving" (promoted), "available" (tested, not
@@ -122,7 +140,7 @@ func (c *Client) Deploy(ctx context.Context, ref string, opts *DeployOptions) (*
 	if err := call("GET", "/api/v1/credentials/current", nil, &credential, nil, 2); err != nil {
 		return nil, err
 	}
-	base := "/api/v1/workspaces/" + url.PathEscape(credential.WorkspaceID) + "/tasks/" + url.PathEscape(served)
+	base := "/api/v1/workspaces/" + url.PathEscape(credential.WorkspaceID) + "/models/" + url.PathEscape(served)
 	timeout, poll := opts.Timeout, opts.PollInterval
 	if timeout <= 0 {
 		timeout = 15 * time.Minute

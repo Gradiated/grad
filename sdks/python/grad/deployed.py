@@ -578,7 +578,7 @@ class DeployedModel:
         """The model's versions, newest first."""
         deadline = self._deadline(timeout)
         identity = cloud_identity(self._client, deadline, self._get)
-        data = self._get(f"{self._task_path(identity)}/versions", deadline)
+        data = self._get(f"{self._model_path(identity)}/versions", deadline)
         return [ModelVersion.from_api(v) for v in data.get("data") or [] if isinstance(v, Mapping)]
 
     def typed(self, typing: Any = None, **options: Any) -> Any:
@@ -651,7 +651,7 @@ class DeployedModel:
         identity = cloud_identity(self._client, deadline, self._get)
         if self.ref.org is not None and self.ref.org != identity.org:
             raise ModelNotFound(f"{self.ref} belongs to another organization than this API key ({identity.org}).", code="not_found")
-        base = self._task_path(identity)
+        base = self._model_path(identity)
         reference = self.ref.version
         if reference is None:
             reference = self._get(base, deadline).get("production_version_id")
@@ -691,8 +691,8 @@ class DeployedModel:
         questions = manifest.get("questions") if isinstance(manifest, Mapping) else None
         return questions if isinstance(questions, Mapping) else {}
 
-    def _task_path(self, identity: CloudIdentity) -> str:
-        return f"/api/v1/workspaces/{quote(identity.workspace_id, safe='')}/tasks/{quote(self.ref.model, safe='')}"
+    def _model_path(self, identity: CloudIdentity) -> str:
+        return f"/api/v1/workspaces/{quote(identity.workspace_id, safe='')}/models/{quote(self.ref.model, safe='')}"
 
     def _get(self, path: str, deadline: float) -> dict[str, Any]:
         try:

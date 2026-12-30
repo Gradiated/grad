@@ -275,7 +275,7 @@ impl DeployedModel {
     pub async fn versions(&self) -> Result<Vec<crate::deploy::ModelVersion>> {
         let identity = self.identity().await?;
         let data: Value = self
-            .get(&format!("{}/versions", self.task_path(&identity)))
+            .get(&format!("{}/versions", self.model_path(&identity)))
             .await?;
         Ok(
             serde_json::from_value(data.get("data").cloned().unwrap_or(Value::Array(vec![])))
@@ -417,7 +417,7 @@ impl DeployedModel {
                 None,
             ));
         }
-        let base = self.task_path(&identity);
+        let base = self.model_path(&identity);
         let reference = match &self.reference.version {
             Some(v) => v.clone(),
             None => {
@@ -470,9 +470,9 @@ impl DeployedModel {
         .map_err(|e| model_error(ModelErrorKind::Unavailable, "invalid_contract", e, None))
     }
 
-    fn task_path(&self, identity: &Identity) -> String {
+    fn model_path(&self, identity: &Identity) -> String {
         format!(
-            "/api/v1/workspaces/{}/tasks/{}",
+            "/api/v1/workspaces/{}/models/{}",
             seg(&identity.workspace_id),
             seg(&self.reference.model)
         )

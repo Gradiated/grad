@@ -328,9 +328,9 @@ mod tests {
                 .handle(&Method::POST, route, Some(claims.clone()), &artifact)
                 .0
         };
-        assert_eq!(publish("b/tasks/support/versions"), 404);
-        assert_eq!(publish("a/tasks/support/versions"), 201);
-        assert_eq!(publish("a/tasks/support/versions"), 200);
+        assert_eq!(publish("b/models/support/versions"), 404);
+        assert_eq!(publish("a/models/support/versions"), 201);
+        assert_eq!(publish("a/models/support/versions"), 200);
         Ok(())
     }
 }

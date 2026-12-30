@@ -36,7 +36,7 @@ fn answer(choice: &str, probs: Value) -> Reply {
 }
 
 fn cloud(r: &Recorded) -> Reply {
-    let task = format!("/api/v1/workspaces/{WS}/tasks/support-router");
+    let task = format!("/api/v1/workspaces/{WS}/models/support-router");
     match (r.method.as_str(), r.path()) {
         ("GET", "/v1/whoami") => Reply::json(
             200,
@@ -374,7 +374,7 @@ async fn a_rejected_request_drops_the_cached_candidates() {
     let promoted = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (r2, p2) = (reads.clone(), promoted.clone());
     let srv = MockServer::start(move |r: &Recorded| {
-        let versions = format!("/api/v1/workspaces/{WS}/tasks/support-router/versions/{VERSION}");
+        let versions = format!("/api/v1/workspaces/{WS}/models/support-router/versions/{VERSION}");
         let new = vec!["openai/gpt-5.5", "anthropic/claude-sonnet-5-5"];
         if r.path() == versions {
             let n = r2.fetch_add(1, Ordering::SeqCst);
@@ -594,7 +594,7 @@ async fn a_failure_falls_back_to_a_model_the_call_allows() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_failed_metadata_load_falls_back_at_once_until_the_backoff_passes() {
-    let task = format!("/api/v1/workspaces/{WS}/tasks/support-router");
+    let task = format!("/api/v1/workspaces/{WS}/models/support-router");
     let down = task.clone();
     let srv = MockServer::start(move |r: &Recorded| {
         if r.method == "GET" && r.path() == down {

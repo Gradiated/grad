@@ -73,7 +73,7 @@ class ModelVersion:
         return cls(
             id=str(data.get("id") or ""),
             name=str(data.get("name") or ""),
-            task=str(data.get("task") or ""),
+            task=str(data.get("model") or data.get("task") or ""),
             base_model_id=str(data.get("base_model_id") or ""),
             status=str(data.get("status") or ""),
             is_production=data.get("is_production") is True,
@@ -147,7 +147,7 @@ def deploy(
     served = model or artifact.name
     credential = _json(client, "GET", "/api/v1/credentials/current")[1]
     workspace, org = str(credential.get("workspace_id") or ""), str(credential.get("organization_slug") or "")
-    base = f"/api/v1/workspaces/{quote(workspace, safe='')}/tasks/{quote(served, safe='')}"
+    base = f"/api/v1/workspaces/{quote(workspace, safe='')}/models/{quote(served, safe='')}"
     deadline = clock.monotonic() + timeout
     reference = _reference(artifact_or_run)
 
