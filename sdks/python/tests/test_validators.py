@@ -39,6 +39,28 @@ class MathEquivalenceTests(unittest.TestCase):
         self.assertEqual(self.v("√9!", r"\sqrt{9!}"), 0.0)
         self.assertEqual(self.v(r"√2\frac{1}{2}", "√2.5"), 0.0)
 
+    def test_coordinate_values_and_interval_boundaries(self) -> None:
+        for answer, reference, expected in (
+            ("[1,100.5]", r"[1,100\frac{1}{2}]", True),
+            ("[1, 100.5]", r"[1,100\frac{1}{2}]", True),
+            (r"(1,100\frac{2}{4})", r"(1,100\frac{1}{2})", True),
+            ("x=(√4,300.5)", r"(2,300\frac12)", True),
+            ("[1,100.5)", "[1,1005e-1)", True),
+            ("[1,100.5]", "[1,100.5)", False),
+            ("(1,100.5)", "1100.5", False),
+            ("(1,100.5)", "(100.5,1)", False),
+            ("(1,100.5)", r"(1,100\frac13)", False),
+            ("((1,100))", "1100", False),
+            ("(2+1,000)", "1002", True),
+            ("(1,000*2)", "2000", True),
+            ("(1,100.5e0)", "(1, 100.5)", True),
+            ("1,100.5", "1100.5", True),
+            (r"(\frac{1,000}{2})", "500", True),
+        ):
+            with self.subTest(answer=answer, reference=reference):
+                self.assertEqual(self.v(answer, reference), expected)
+                self.assertEqual(self.v(reference, answer), expected)
+
     def test_mixed_numbers_keep_coordinate_separators(self) -> None:
         for point in (r"(1,100\frac{1}{2})", r"x=(1,100\frac12)", r"(1,100 \dfrac12)"):
             with self.subTest(point=point):

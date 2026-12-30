@@ -101,11 +101,12 @@ _UNWRAP_CMD_RE = re.compile(
 _SIZING_CMD_RE = re.compile(
     r"\\(?:displaystyle|textstyle|scriptstyle|scriptscriptstyle|left|right|biggl|biggr|Biggl|Biggr|bigl|bigr|Bigl|Bigr|bigg|Bigg|big|Big|quad|qquad|limits|nolimits)\b"
 )
-# The second coordinate may start with a three-digit whole part of a mixed
-# number. Keep the comma until mixed fractions have been expanded.
+# Only the three-digit prefix can be mistaken for a thousands group.
+# A decimal, exponent or mixed fraction still belongs to the second endpoint.
 _COMPACT_PAIR_RE = re.compile(
     r"[(\[][\s(\[]*(?:[+-]\s*)?(?:√\s*)?\d{1,3},\d{3}"
-    r"(?:\s*\\frac\{\s*\d+\s*\}\{\s*\d+\s*\})?[\s)\]]*[)\]]"
+    r"(?:(?:\.\d+)?(?:[eE][+-]?\d+)?|\s*\\frac\{\s*\d+\s*\}\{\s*\d+\s*\})"
+    r"[\s)\]]*[)\]]"
 )
 _UNICODE_ROOT_RE = re.compile(r"√\s*((?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?)")
 _THOUSANDS_RE = re.compile(r"(?<![\d.])([1-9]\d{0,2}(?:,\d{3})+)(?!\d)")

@@ -90,11 +90,12 @@ _UNWRAP_CMD_RE = re.compile(
 _SIZING_CMD_RE = re.compile(
     r"\\(?:displaystyle|textstyle|scriptstyle|left|right|bigl|bigr|Bigl|Bigr|bigg|Bigg|quad|qquad)\b"
 )
-# The second coordinate may start with a three-digit whole part of a mixed
-# number. Keep the comma until mixed fractions have been expanded.
+# Only the three-digit prefix can be mistaken for a thousands group.
+# A decimal, exponent or mixed fraction still belongs to the second endpoint.
 _COMPACT_PAIR_RE = re.compile(
     r"[(\[][\s(\[]*(?:[+-]\s*)?(?:√\s*)?\d{1,3},\d{3}"
-    r"(?:\s*\\frac\{\s*\d+\s*\}\{\s*\d+\s*\})?[\s)\]]*[)\]]"
+    r"(?:(?:\.\d+)?(?:[eE][+-]?\d+)?|\s*\\frac\{\s*\d+\s*\}\{\s*\d+\s*\})"
+    r"[\s)\]]*[)\]]"
 )
 _UNICODE_ROOT_RE = re.compile(r"√\s*((?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?)")
 _THOUSANDS_RE = re.compile(r"(?<![\d.])([1-9]\d{0,2}(?:,\d{3})+)(?!\d)")
@@ -936,6 +937,25 @@ def math_equivalence_matches(output: str, reference: str | None) -> bool:
     return _math_equal(got, want)
 
 
+def _pair_parts(side: str) -> tuple[str, str] | None:
+    """Only a single outer comma separates the two coordinates."""
+    if side.count(",") != 1 or side[0] not in "([" or side[-1] not in ")]":
+        return None
+    left, right = side[1:-1].split(",")
+    for part in (left, right):
+        depth = 0
+        for ch in part:
+            if ch in "([{":
+                depth += 1
+            elif ch in ")]}":
+                depth -= 1
+                if depth < 0:
+                    return None
+        if depth:
+            return None
+    return left, right
+
+
 def _math_equal(got: str, want: str, fold_case: bool = True) -> bool:
     got, want = got.strip(), want.strip()
     if not got or not want:
@@ -943,6 +963,12 @@ def _math_equal(got: str, want: str, fold_case: bool = True) -> bool:
     bare_got, bare_want = re.sub(r"\s+", "", got), re.sub(r"\s+", "", want)
     if bare_got == bare_want or fold_case and bare_got.lower() == bare_want.lower():
         return True
+    got_pair, want_pair = _pair_parts(got), _pair_parts(want)
+    if got_pair is not None or want_pair is not None:
+        if got_pair is None or want_pair is None or got[0] != want[0] or got[-1] != want[-1]:
+            return False
+        # Each pair has exactly one comma, so these are scalar comparisons.
+        return all(_math_equal(a, b, fold_case) for a, b in zip(got_pair, want_pair))
     got_val = _eval_math(got)
     want_val = _eval_math(want)
     if got_val is not None and want_val is not None:
