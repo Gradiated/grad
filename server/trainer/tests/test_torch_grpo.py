@@ -171,7 +171,9 @@ class ValidatorTests(unittest.TestCase):
         self.assertTrue(math_equivalence_matches(unclosed + "\\boxed{7}", "7"))
         self.assertEqual(extract_math_answer("\\boxed{3} " + "\\boxed ... " * 20_000), "3")
         self.assertTrue(choice_matches("Answer" + "*" * 1_000 + " " * 1_000 + ":**" + " " * 1_000 + "**B", "B"))
-        self.assertTrue(math_equivalence_matches("\\boxed{" + "1+" * 100_000 + "1}", "100001"))
+        # Keep exercising long, flat expressions independently of the scoring limit.
+        self.assertEqual(validators._eval_math("1+" * 100_000 + "1"), 100001)
+        self.assertFalse(math_equivalence_matches("\\boxed{" + "1+" * 100_000 + "1}", "100001"))
         self.assertEqual(extract_math_answer("\\boxed{2} " + "{" * 500_000), "2")
         self.assertEqual(extract_math_answer("\\boxed{" + "{" * 100_000 + "}" * 100_000 + "} \\boxed{"), "{" * 100_000 + "}" * 100_000)
         derivation = "\\boxed{1} " + "\\frac{a_{1}}{b^{2}} + \\{x\\} " * 10_000 + "\\boxed{2}"
@@ -481,12 +483,177 @@ class ValidatorTests(unittest.TestCase):
         self.assertEqual(m_scorer("#### 72", "Natalia...\n#### 72"), 1.0)
         self.assertEqual(m_scorer("#### 70", "#### 72"), 0.0)
 
+    def test_math_accepts_the_answer_notation_evals_accept(self) -> None:
+        for output, reference in (
+            ("30", r"30^\circ"),
+            (r"30^{\circ}", "30"),
+            ("30°", "30 degrees"),
+            ("30 deg", "30"),
+            ("degrees", "degrees"),
+            (r"\frac{4}{3}", r"\frac43"),
+            (r"\frac{5}{9}", r"\frac 59"),
+            ("0.25", r"\dfrac14"),
+            (r"\frac{270}{7}", r"\frac{270}7\text{ degrees}"),
+            ("2.5", r"\frac 12 5"),
+            (r"2\frac12", "2.5"),
+            ("5", "x=5"),
+            ("y = -2x", "-2x"),
+            ("x_{1} = 3", "3"),
+            ("30", r"30\text{degrees}"),
+            ("2.5", r"2\dfrac1{ 2 }"),
+            ("0.25", r"\frac{\frac12}{2}"),
+            (r"2\pi", r"\frac\pi12"),
+            (r"3\sqrt{2}", r"\sqrt23"),
+            (r"\frac{\sqrt{3}}{2}3", r"\frac{\sqrt{3}}23"),
+            ("30", r"30\circ"),
+            (r"x=\frac12", "x=0.5"),
+            ("0.5 = x", "x=0.5"),
+            ("10", "√100"),
+            (r"\sqrt{2.5}", "√2.5"),
+            ("10", "√1e2"),
+            ("100", "√10,000"),
+            ("30", r"30\text{degrees}."),
+            ("0.5", r"\frac{ 2\frac{1}{2}}{5}"),
+            ("0.5", r"\frac١٢"),
+        ):
+            with self.subTest(output=output, reference=reference):
+                self.assertTrue(math_equivalence_matches(rf"\boxed{{{output}}}", reference))
+        for output, reference in (
+            ("30", "30degrees"),
+            ("30", "30deg"),
+            ("0.5", r"\frac12" + "+0" * 2_050),
+            ("31", r"30^\circ"),
+            ("30", r"30^\CIRC"),
+            ("2.4", r"\frac 12 5"),
+            (r"\frac{3}{4}", r"\frac43"),
+            ("x=5", "y=5"),
+            ("6", "x=5"),
+            ("5", "2x=5"),
+            ("5", "x=y=5"),
+            ("1", r"2\dfrac1{ 2 }"),
+            (r"\frac{\pi}{12}", r"\frac\pi12"),
+            (r"\sqrt{23}", r"\sqrt23"),
+            ("x=0.5", "y=0.5"),
+            ("0", "√100"),
+            ("fg", r"f\circ g"),
+            ("second", r"\text{second degree}"),
+            ("X = 0.5", "x = 1/2"),
+            ("X = 0.5", "x = 0.5"),
+            ("(f+g) h", r"(f+g)\circ h"),
+            ("0.5 = x <", "x <= 1/2"),
+            ("x = 2²", "x = 4"),
+        ):
+            with self.subTest(output=output, reference=reference):
+                self.assertFalse(math_equivalence_matches(rf"\boxed{{{output}}}", reference))
+
+    def test_math_limit_applies_to_the_extracted_answer(self) -> None:
+        exact = "1" + "+0" * 2046 + "+00"
+        self.assertEqual(len(exact), 4096)
+        self.assertTrue(math_equivalence_matches("reasoning " * 500 + rf"\boxed{{{exact}}}", "1"))
+        self.assertFalse(math_equivalence_matches(exact + "0", "1"))
+        self.assertFalse(math_equivalence_matches("1", exact + "0"))
+        nested = "1"
+        for _ in range(32):
+            nested = rf"\sqrt{{\frac{{{nested}}}{{1}}}}"
+        started = time.monotonic()
+        self.assertTrue(math_equivalence_matches(nested, nested))
+        self.assertLess(time.monotonic() - started, 5.0)
+
+    def test_coordinate_values_and_interval_boundaries(self) -> None:
+        for answer, reference, expected in (
+            ("[P(A|B)+1,100.5]", "[P(A|B)+1, 100.5]", True),
+            ("[P(A|B)+1,100.5]", "[P(A|B)+1100.5]", False),
+            ("[(1,100.5+0)]", "[(1,100.5)]", True),
+            ("[(1,100.5+0)]", "[(1100.5)]", False),
+            ("[(1,100.5+0)]", "(1,100.5)", False),
+            ("(X,)", "(x,)", False),
+            ("(X,)", "(X,)", True),
+            ("[(X,1)]", "[(x,1)]", False),
+            ("[|(2)+1,000|]", "[|(2)+1000|]", True),
+            ("[(1e-2,300)]", "[(1e-2, 300)]", True),
+            ("[(1e-2,300)]", "[(1e-2300)]", False),
+            (r"(1,000\frac{1}{\sqrt{4}})", "(1,0)", False),
+            (r"(1,000\frac{1}{\sqrt{4}})", r"1000\frac{1}{\sqrt{4}}", True),
+            ("(x_1E3, 2, 3)", "(x_1e3, 2, 3)", False),
+            ("(2.5E+3,123)", "(2500, 123)", True),
+            ("(1e2,300)", "(1e2300)", False),
+            ("(x_12E3, 2, 3)", "(x_12e3, 2, 3)", False),
+            ("(1E3x, 2, 3)", "(1e3x, 2, 3)", True),
+            ("[(1,100+0)]", "[(1100+0)]", True),
+            ("[(1, 100+0)]", "[(1,100)]", True),
+            ("[(1,234*2)]", "[(1234*2)]", True),
+            ("[(1,000.5*2)]", "[(1000.5*2)]", True),
+            ("[(1,000.5*2)]", "[(1, 1)]", False),
+            ("[(1,000*2)]", "[(1000*2)]", True),
+            ("[(1,000*2)]", "[(1, 0)]", False),
+            ("[(2+1,000)]", "[(2+1000)]", True),
+            ("(1,100.5+0)", "(1, 100.5)", True),
+            ("(1E-3, 2, 3)", "(1e-3, 2, 3)", True),
+            ("(1.25E+2, 2, X)", "(1.25e+2, 2, X)", True),
+            ("(1E-3, 2, X)", "(1e-3, 2, x)", False),
+            ("(E, 2, X)", "(e, 2, X)", False),
+            ("[(1,100.5)]", "[(1100.5)]", False),
+            ("[(1,100.5)]", "[(1, 100.5)]", True),
+            ("[(1,100)]", "[(1, 100)]", True),
+            ("[|1,000|]", "[|1000|]", True),
+            ("[|1|,100.5+0)", "[|1|,100.5)", True),
+            ("(-Infinity, 0]", "(-infinity, 0]", True),
+            ("[-INF,2)", r"[-\infty, 2)", True),
+            ("(-∞, 0]", "(-Infinity,0]", True),
+            ("(-Infinity,0]", "(Infinity,0]", False),
+            ("(1,)", "(1,)", True),
+            ("(1,)", "(1)", False),
+            ("(1,)", "(1,0)", False),
+            ("[1,100.5+0)", "[1,100.5)", True),
+            ("[1,100.5+0)", "[1,100.5]", False),
+            ("[1,100+1]", "[1,101]", True),
+            ("((1,100.5))", "((1,100.50))", True),
+            ("x=(([1,100.5+0)))", "[1,100.50)", True),
+            ("((1,100.5])", "(1, 100.5)", False),
+            ("((1,100.5))", "((1, 100.50))", True),
+            ("((1,100.5))", "(1, 100.50)", True),
+            ("((1,100.5))", "1100.5", False),
+            ("(X, 1/2)", "(x, 0.5)", False),
+            ("(X, 1/2)", "(X, 0.5)", True),
+            ("(X, 1/2)", "(x, 1/2)", False),
+            ("[1,100.5]", r"[1,100\frac{1}{2}]", True),
+            ("[1, 100.5]", r"[1,100\frac{1}{2}]", True),
+            (r"(1,100\frac{2}{4})", r"(1,100\frac{1}{2})", True),
+            ("x=(√4,300.5)", r"(2,300\frac12)", True),
+            ("[1,100.5)", "[1,1005e-1)", True),
+            ("[1,100.5]", "[1,100.5)", False),
+            ("(1,100.5)", "1100.5", False),
+            ("(1,100.5)", "(100.5,1)", False),
+            ("(1,100.5)", r"(1,100\frac13)", False),
+            ("((1,100))", "1100", False),
+            ("(2+1,000)", "1002", True),
+            ("(1,000*2)", "2000", True),
+            ("(1,100.5e0)", "(1, 100.5)", True),
+            ("1,100.5", "1100.5", True),
+            (r"(\frac{1,000}{2})", "500", True),
+        ):
+            with self.subTest(answer=answer, reference=reference):
+                self.assertEqual(math_equivalence_matches(answer, reference), expected)
+                self.assertEqual(math_equivalence_matches(reference, answer), expected)
+
     def test_math_equivalence_preserves_compact_pairs(self) -> None:
         _, reward = build_validator("math")
         for output, reference, expected in (
             (r"\boxed{(1, 100)}", "(1,100)", 1.0),
             (r"\boxed{(1,100)}", "(1,100)", 1.0),
             (r"\boxed{1100}", "(1,100)", 0.0),
+            ("x=(1,100)", "1100", 0.0),
+            ("(1,100)", "x=(1,100)", 1.0),
+            ("(1,100) = x", "x = (1, 100)", 1.0),
+            ("(- 1,100)", "x=(-1,100)", 1.0),
+            ("(√4,300)", "√4300", 0.0),
+            ("x = (√4,300)", "(√4, 300)", 1.0),
+            (r"√2\frac{1}{2}", r"\sqrt{2}/2", 1.0),
+            ("√9%", "0.03", 1.0),
+            (r"(1,100\frac{1}{2})", "1100.5", 0.0),
+            (r"x=(1,100\frac12)", r"(1, 100\frac{1}{2})", 1.0),
+            (r"√ 2\frac12", r"\sqrt{2}/2", 1.0),
+            (r"√10,000\frac12", "50", 1.0),
             ("1100", "1,100", 1.0),
         ):
             with self.subTest(output=output, reference=reference):
