@@ -273,6 +273,10 @@ class ValidatorTests(unittest.TestCase):
             ('Example:\n"Final answer: B"\nAnswer: C', "C"),
             ("Answer: C\nThe example was 'Final answer: B '", "C"),
             ("Answer: C\nFor example, the final answer is B.", "C"),
+            ("Answer: C\nAs an example, 'Final answer: B'.", "C"),
+            ("Answer: C\nFor example, (Final answer: B).", "C"),
+            ('C. The prompt uses this format, for example, the answer is "B".', "C"),
+            ('Answer: B\nFinal answer: "c" (Mercury).', "C"),
             ("Answer: C\ne.g., `Final answer: B`", "C"),
             ("My final answer is `Answer: C`.", "C"),
             ("My response is 'Answer: C'.", "C"),
@@ -288,6 +292,7 @@ class ValidatorTests(unittest.TestCase):
             ("'Answer: B'", "B"),
             ("'Answer: I'", "I"),
             ("Answer: I'm not sure", None),
+            ("Answer: i'm not sure", None),
             (CHOICE_INSTRUCTION, None),
         ):
             with self.subTest(text=text):

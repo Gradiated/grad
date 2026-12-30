@@ -38,18 +38,18 @@ _REL_TOL = 1e-6
 _MAX_MATH_DEPTH = 48
 
 _NUMBER_RE = re.compile(r"(?<!\d)-?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)")
-# Only an example cue marks an answer as illustrative. Quotes and Markdown also
-# occur in genuine answers. Possessive repeats prevent backtracking over padding.
+# The possessive *+ repeats match the same text as plain ones here, without cubic backtracking
+# over a long run of asterisks or spaces after "Answer".
 _LABELED_CHOICE_RE = re.compile(
     r"""
     (?P<example>
         # Keep conclusions like "In this example, the answer is C".
         (?i:
-            \bfor\s++example\b | \be\.g\.
+            \b(?:for|as\s++an)\s++example\b | \be\.g\.
           | \bexample\b(?:[ \t]*+[:：]|[ \t]++(?:is|was|of)\b)
           | (?m:^[ \t]*+example\b)
         )
-        [\s:：,'"`‘“*]*+(?i:the\s++)?
+        [\s(:：,'"`‘“*]*+(?i:the\s++)?
     )?
     \b(?i:(?P<final>final\s++)?answer\b(?:\s++is\b)?)
     \**+\s*+[:：]?\**+\s*+
@@ -59,6 +59,7 @@ _LABELED_CHOICE_RE = re.compile(
       | \**+(?P<bare>
             [A-HJ-P]
           | I(?!\s++[a-z]|['’][a-z])               # Exclude "I think" and "I'm".
+          | [a-p](?=['"`’”](?!\w))  # Quoted letter followed by an explanation.
           | [a-p](?=[ \t*.'"`’”!?]*+(?:\r?\n|$))  # Exclude "answer is a possibility".
         )\b
     )
@@ -241,9 +242,11 @@ def choice_matches(output: str, reference: str | None) -> bool:
     if chosen is not None:
         return chosen.upper() == want
     if example_end:
-        # A prompt may start with "A. ...". Only score a standalone choice after its example.
+        # A leading choice may be the first option of an echoed question.
         suffix = text[example_end:].lstrip(""" \t\r\n*.'"`’”!?""")
         bare = _BARE_CHOICE_RE.fullmatch(suffix)
+        if bare is None and not re.search(r"\n[ \t]*\(?[A-P][).:]", text[:example_end]):
+            bare = _LEADING_CHOICE_RE.match(text)
     else:
         bare = _BARE_CHOICE_RE.fullmatch(text) or _LEADING_CHOICE_RE.match(text)
     return bare is not None and bare.group(1).upper() == want
