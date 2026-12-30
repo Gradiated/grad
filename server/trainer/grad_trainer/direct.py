@@ -18,7 +18,7 @@ import warnings
 
 from .errors import GPUOutOfMemoryError
 from .gpu import ALLOC_CONF, release_gpu_memory
-from .local_plan import Measurements, recommend, record_run
+from .local_plan import Measurements, recommend, record_peak_rss
 from .local_state import LocalRun, run_lock
 from .placement import Device, preview_metal, resolve_device
 
@@ -55,7 +55,8 @@ def plan(resolved: dict, device: Device) -> dict:
         resolved["warnings"].append(
             f"{device.id} has {device.memory_gib} GiB, below the estimated {minimum} GiB required."
         )
-    resolved["warnings"].insert(0, "Cost and duration estimates are for Cloud. This local run incurs no Grad charges.")
+    resolved["estimated_duration_s"] = 0
+    resolved["warnings"].insert(0, "Cost estimates are for Cloud. This local run incurs no Grad charges.")
     return resolved
 
 
@@ -167,7 +168,6 @@ def _train(args: dict, device: Device, stdout, locks: contextlib.ExitStack) -> d
 
     resume = None if queued else local.resume
     retried = False
-    started = time.monotonic()
     while True:
         retry_tokens: int | None = None
         with (
@@ -213,7 +213,7 @@ def _train(args: dict, device: Device, stdout, locks: contextlib.ExitStack) -> d
                 if not queued:
                     local.finish()
                     if samples and not resume and not retried:
-                        record_run(samples, resolved, time.monotonic() - started)
+                        record_peak_rss(samples, resolved)
                 break
         # The failed attempt's model and activations are unreachable once the except block exits.
         release_gpu_memory()

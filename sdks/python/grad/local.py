@@ -29,7 +29,7 @@ ExportFormat: TypeAlias = Literal["peft_dir", "merged_hf", "gguf", "ollama"]
 
 @dataclass(kw_only=True, repr=False, eq=False)
 class LocalPlan(Plan):
-    """The resolved recipe and local device. Price and duration are Cloud estimates."""
+    """The resolved recipe and local device. Price is a Cloud estimate."""
 
     device: AttrDict
     _converters = {**Plan._converters, "device": lambda value, _: AttrDict(value)}
@@ -137,7 +137,13 @@ def plan(
     qlora: bool = False,
 ) -> LocalPlan:
     """Preview training on this host. Accepts a file, hf:// URI, or iterable of SDK records or dicts."""
-    return LocalPlan.from_api(_invoke(dataset, name, recipe, split, device, qlora, preview=True))
+    data = _invoke(dataset, name, recipe, split, device, qlora, preview=True)
+    # Older installed CLIs may return both hosted and local estimates.
+    data["estimated_duration_s"] = 0
+    local = data.get("local_plan")
+    if isinstance(local, dict):
+        local["estimated_seconds"] = None
+    return LocalPlan.from_api(data)
 
 
 def train(

@@ -112,7 +112,8 @@ def format_plan(plan: Any, max_cost_usd: float | None = None, *, device: str | N
             f"Breakdown   train ~{_usd(parts.get('train_usd', 0))} · teacher ~{_usd(parts.get('teacher_usd', 0))} · "
             f"evals ~{_usd(parts.get('eval_usd', 0))} (held-out evals during training aren't billed)"
         )
-    lines.append(f"Duration    ~{_duration(getattr(plan, 'estimated_duration_s', None))}")
+    if seconds := getattr(plan, "estimated_duration_s", None):
+        lines.append(f"Duration    ~{_duration(seconds)}")
     if device:
         lines.append(f"Device      {device}")
     teacher = getattr(plan, "teacher", None)

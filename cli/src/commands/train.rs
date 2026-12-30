@@ -519,11 +519,13 @@ fn print_plan(
                 usd(plan.cost_breakdown.eval_usd)
             )),
         ),
-        (
+    ];
+    if plan.estimated_duration_s > 0 {
+        rows.push((
             "duration",
             format!("~{}", fmt_duration(plan.estimated_duration_s)),
-        ),
-    ];
+        ));
+    }
     if let Ok(adapter) = serde_json::to_value(&rc.adapter) {
         rows.push(("adapter", compact_json(&adapter)));
     }
@@ -705,6 +707,12 @@ async fn plan(
         format!("Planning {}", sanitize_inline_text(&req.name)),
     );
     let mut plan = c.runs().plan(&req).await?;
+    if plan.estimated_duration_s > 0
+        && plan.price_per_million_tokens == 0.0
+        && crate::local::legacy_workspace(&c).await
+    {
+        plan.estimated_duration_s = 0;
+    }
     if worker.is_some() {
         plan.estimated_cost_usd = 0.0;
         plan.price_per_million_tokens = 0.0;

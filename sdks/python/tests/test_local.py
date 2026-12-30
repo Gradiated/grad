@@ -28,6 +28,15 @@ def success(data: dict) -> subprocess.CompletedProcess[bytes]:
 
 
 class LocalTests(unittest.TestCase):
+    def test_plan_discards_durations_from_older_cli(self) -> None:
+        old = {**PLAN, "estimated_duration_s": 42, "local_plan": {"estimated_seconds": 18, "engine": "mlx"}}
+        with patch("grad.local.subprocess.run", return_value=success(old)):
+            plan = local.plan("train.jsonl", name="hello", recipe=SFTRecipe())
+        self.assertNotIn("Duration", str(plan))
+        self.assertEqual(plan.estimated_duration_s, 0)
+        self.assertEqual(plan.raw["estimated_duration_s"], 0)
+        self.assertEqual(plan.raw["local_plan"], {"estimated_seconds": None, "engine": "mlx"})
+
     def test_plan_passes_private_records_recipe_and_split(self) -> None:
         recipe = SFTRecipe(adapter=adapters.LoRA(rank=8), split=splits.ByGroup(0.15))
         rows = [Record(prompt="What is π?", completion="3.14"), {"prompt": "More?", "completion": "3.14159"}]
