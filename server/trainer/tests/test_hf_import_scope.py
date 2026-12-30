@@ -470,11 +470,14 @@ class HubScopeContractTests(unittest.TestCase):
     def test_local_reader_matches_prompt_shapes_and_ignores_blank_inferred_answers(self) -> None:
         user = [{"role": "user", "content": "Question"}]
         other = [{"role": "user", "content": "Different"}]
+        parts = [{"role": "user", "content": [{"text": "Ques"}, {"text": "tion"}]}]
         pair = {"input": "Question", "output": "Answer"}
         cases = [
             ({"messages": user, "prompt": user}, {"expected_output": "Answer"}),
             ({"messages": user, "prompt": other}, {}),
             ({"prompt": user}, {"completion": "Answer"}),
+            ({"prompt": parts}, {"completion": "Answer"}),
+            ({"prompt": parts, "input": "Ques\ntion"}, {}),
             ({"prompt": "Question", "expected_output": "Gold", "output": "  "}, {}),
             ({"prompt": user, "expected_output": "Gold", "output": ""}, {}),
         ]
@@ -490,7 +493,7 @@ class HubScopeContractTests(unittest.TestCase):
             local_hf.main()
         records = list(map(json.loads, output.getvalue().splitlines()))
         for index, (record, (fields, inferred)) in enumerate(zip(records, cases, strict=True)):
-            expected = {key: value for key, value in fields.items() if key != "output"}
+            expected = {key: value for key, value in fields.items() if key not in ("input", "output")}
             self.assertEqual(record, {"id": f"org/data:train:{index}", **expected, **inferred})
 
     def test_local_reader_normalizes_plain_text_and_tags_fatal_errors(self) -> None:

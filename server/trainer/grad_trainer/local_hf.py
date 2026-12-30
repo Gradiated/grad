@@ -5,7 +5,6 @@ import sys
 
 from .errors import SourceUnavailableError
 from .import_runner import parse_row
-from .records import coerce_messages
 from .sources import hf_rows
 
 
@@ -14,6 +13,28 @@ def _has_turn_content(turn: dict) -> bool:
     if isinstance(content, str):
         content = content.strip()
     return bool(content or any(value for key, value in turn.items() if key not in ("role", "content")))
+
+
+def _matches_text_prompt(explicit: object, prompt: str, messages: list[dict]) -> bool:
+    if isinstance(explicit, str):
+        return explicit == prompt
+    if not isinstance(explicit, list):
+        return False
+
+    # Compare without changing the saved prompt. Grad renders adjacent text parts without separators.
+    turns = []
+    for turn in explicit:
+        if not isinstance(turn, dict):
+            return False
+        content = turn.get("content")
+        if isinstance(content, list):
+            if not all(isinstance(part, dict) and part.get("type") != "image_url"
+                       and isinstance(part.get("text"), str) for part in content):
+                return False
+            turn = {**turn, "content": "".join(part["text"] for part in content)}
+        turns.append(turn)
+
+    return turns == [{"role": "user", "content": prompt}] or (bool(messages) and turns == messages)
 
 
 def main() -> None:
@@ -32,11 +53,7 @@ def main() -> None:
                 completion = record.pop("output")
                 messages = record.get("messages", [])
                 has_chat = any(_has_turn_content(turn) for turn in messages)
-                explicit = record.get("prompt", prompt)
-                same_prompt = explicit == prompt
-                if isinstance(explicit, list):
-                    turns = coerce_messages(explicit)
-                    same_prompt = turns == coerce_messages(prompt) or (has_chat and turns == messages)
+                same_prompt = _matches_text_prompt(record.get("prompt", prompt), prompt, messages if has_chat else [])
                 if not has_chat:
                     record.pop("messages", None)
                     if same_prompt:
