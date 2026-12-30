@@ -8,6 +8,7 @@ import tarfile
 import tempfile
 import unittest
 import zipfile
+from os import environ
 from pathlib import Path
 
 from build import TARGETS, build
@@ -62,6 +63,17 @@ class Packages(unittest.TestCase):
         result = subprocess.check_output([launcher, "a b"], text=True)
         target = next(key for key, (os, cpu, _) in TARGETS.items() if f"{os}-{cpu}" == platform)
         self.assertEqual(result, f"{target} a b\n")
+
+        # User Node defaults and preload output must not affect Grad's executable or stdout.
+        (self.root / "preload.cjs").write_text('console.log("startup")\n')
+        for options in ("--input-type=module", "--require=./preload.cjs"):
+            with self.subTest(node_options=options):
+                run = subprocess.run(
+                    [launcher, "a b"], cwd=self.root, text=True, capture_output=True,
+                    env={**environ, "NODE_OPTIONS": options},
+                )
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertEqual(run.stdout, result)
 
         # A supervisor must be able to signal the native process by the PID it launched.
         (modules / f"cli-{platform}/grad").write_text("#!/bin/sh\necho $$\n")
