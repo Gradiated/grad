@@ -122,7 +122,14 @@ pub(crate) fn rubric(items: &mut [Value]) -> Result<()> {
             "regex" => {
                 super::scoring::compile(item)?;
             }
-            "judge" if !text(item, "model").is_empty() => {}
+            "judge" => {
+                if text(item, "model").trim().is_empty() {
+                    return Err(Problem::invalid(format!(
+                        "Judge rubric item '{}' requires a model.",
+                        text(item, "name")
+                    )));
+                }
+            }
             "code" => {}
             _ => {
                 return Err(Problem::invalid(
@@ -376,6 +383,19 @@ fn comparable(rubric: &Value) -> Vec<Value> {
     items
 }
 
+fn inference_unavailable(cloud: bool) -> Problem {
+    Problem::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "inference_unavailable",
+        "Inference unavailable",
+        if cloud {
+            "Hosted inference is unavailable. Try again later or contact support with the request ID."
+        } else {
+            "Configure GRAD_INFERENCE_BASE_URL or GRAD_JUDGE_BASE_URL for server-side inference."
+        },
+    )
+}
+
 pub(crate) async fn prepare(
     state: &AppState,
     ws: &str,
@@ -449,16 +469,9 @@ pub(crate) async fn prepare(
             ));
         }
     }
-    let missing = || {
-        Problem::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "inference_unavailable",
-            "Inference unavailable",
-            "Configure GRAD_INFERENCE_BASE_URL or GRAD_JUDGE_BASE_URL for server-side inference.",
-        )
-    };
+    let hosted = state.cloud.is_some() || state.billing.enabled();
     if mode == "eval" && super::scoring::endpoint(false).is_none() {
-        return Err(missing());
+        return Err(inference_unavailable(hosted));
     }
     let dataset = state
         .store
@@ -497,7 +510,7 @@ pub(crate) async fn prepare(
         }
         if item["kind"] == "judge" {
             if super::scoring::endpoint(true).is_none() {
-                return Err(missing());
+                return Err(inference_unavailable(hosted));
             }
             let name = text(item, "model");
             if judge_targets.get(name).is_none() {
@@ -784,6 +797,66 @@ fn same_environment(a: &Value, b: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn judge_requires_a_nonblank_model() {
+        let mut judge = json!({"kind":"judge","name":"quality","prompt":"Score the response."});
+        for model in [
+            None,
+            Some(json!(null)),
+            Some(json!("")),
+            Some(json!("  ")),
+            Some(json!(42)),
+        ] {
+            if let Some(value) = model {
+                judge["model"] = value;
+            }
+            let err = rubric(std::slice::from_mut(&mut judge)).unwrap_err();
+            assert_eq!(err.status, StatusCode::UNPROCESSABLE_ENTITY);
+            assert_eq!(err.code(), "validation_error");
+            assert!(err.detail().contains("quality"));
+            assert!(err.detail().contains("model"));
+        }
+        judge["model"] = json!("qwen/qwen3.5-9b");
+        rubric(&mut [judge]).unwrap();
+    }
+
+    #[test]
+    fn judge_model_schema_recognizes_blank_names_in_byte_mode() {
+        let api: Value =
+            serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/openapi.json"))).unwrap();
+        let pattern = &api["components"]["schemas"]["EvalRubricItem"]["then"]["properties"]
+            ["model"]["not"]["pattern"];
+        let blank = regex::bytes::RegexBuilder::new(pattern.as_str().unwrap())
+            .unicode(false)
+            .build()
+            .unwrap();
+        for name in [
+            "тест",
+            "quality",
+            "\u{85}\u{200a} ",
+            "\u{2028}тест\n",
+            "\u{feff}",
+        ] {
+            assert_eq!(
+                blank.is_match(name.as_bytes()),
+                name.trim().is_empty(),
+                "{name:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn inference_guidance_matches_the_deployment() {
+        let hosted = inference_unavailable(true);
+        assert_eq!(hosted.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(hosted.code(), "inference_unavailable");
+        assert!(!hosted.detail().contains("GRAD_"));
+        assert!(hosted.detail().contains("support"));
+        let local = inference_unavailable(false);
+        assert!(local.detail().contains("GRAD_INFERENCE_BASE_URL"));
+        assert!(local.detail().contains("GRAD_JUDGE_BASE_URL"));
+    }
 
     #[test]
     fn generation_tools_use_the_same_precedence_as_the_teacher_request() {
