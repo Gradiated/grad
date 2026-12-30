@@ -53,14 +53,16 @@ _LABELED_CHOICE_RE = re.compile(
     )?
     \b(?i:(?P<final>final\s++)?answer\b(?:\s++is\b)?)
     \**+\s*+[:：]?\**+\s*+
-    (?:['"`‘“]\s*+(?:(?i:answer)\s*+[:：]\s*+)?)?  # Final answer is "C" or "Answer: C".
+    (?:(?P<quote>['"`‘“])\s*+(?:(?i:answer)\s*+[:：]\s*+)?)?  # Final answer is "C" or "Answer: C".
     (?:
         (?P<bold>\*\*)?\((?P<parenthesized>[A-Pa-p])\)(?(bold)\*\*)
       | \**+(?P<bare>
             [A-HJ-P]
           | I(?!\s++[a-z]|['’][a-z])               # Exclude "I think" and "I'm".
-          | [a-p](?=['"`’”](?!\w))  # Quoted letter followed by an explanation.
-          | [a-p](?=[ \t*.'"`’”!?]*+(?:\r?\n|$))  # Exclude "answer is a possibility".
+          | [a-p](?(quote)
+                (?=['"`’”])                  # A quoted choice can precede an explanation.
+              | (?=[ \t*.!?]*+(?:\r?\n|$))  # Exclude "answer is a possibility".
+            )
         )\b
     )
     """,
@@ -243,9 +245,9 @@ def choice_matches(output: str, reference: str | None) -> bool:
         return chosen.upper() == want
     if example_end:
         # A leading choice may be the first option of an echoed question.
-        suffix = text[example_end:].lstrip(""" \t\r\n*.'"`’”!?""")
+        suffix = text[example_end:].lstrip(""" \t\r\n)*.'"`’”!?""")
         bare = _BARE_CHOICE_RE.fullmatch(suffix)
-        if bare is None and not re.search(r"\n[ \t]*\(?[A-P][).:]", text[:example_end]):
+        if bare is None and not re.search(r"[\s;]\(?[A-P][).:]", text[:example_end]):
             bare = _LEADING_CHOICE_RE.match(text)
     else:
         bare = _BARE_CHOICE_RE.fullmatch(text) or _LEADING_CHOICE_RE.match(text)
