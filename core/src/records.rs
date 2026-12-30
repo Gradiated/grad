@@ -407,12 +407,31 @@ fn check_preference_numbers(chosen: &Value, rejected: &Value) -> Result<()> {
         write_preference_text(value, &mut normal, None);
         normal != possible
     }
-    for (a, b) in array(chosen).iter().zip(array(rejected)) {
-        for (x, y) in array(&a["content"]).iter().zip(array(&b["content"])) {
+    // A numeric spelling can only change eligibility if the *whole*
+    // responses could be identical. Build that alternative lazily, so the
+    // normal path never copies a pair just to check the rare ambiguous case.
+    let mut alternative = None;
+    for (i, (a, b)) in array(chosen).iter().zip(array(rejected)).enumerate() {
+        for (j, (x, y)) in array(&a["content"])
+            .iter()
+            .zip(array(&b["content"]))
+            .enumerate()
+        {
             if ambiguous(&x["text"], &y["text"]) || ambiguous(&y["text"], &x["text"]) {
-                return Err(invalid("Quote large numbers in DPO text parts as strings to preserve their exact digits."));
+                let (left, right) = alternative.get_or_insert_with(|| {
+                    (
+                        preference_messages(chosen, "assistant", true),
+                        preference_messages(rejected, "assistant", true),
+                    )
+                });
+                left[i]["content"][j]["text"] = right[i]["content"][j]["text"].clone();
             }
         }
+    }
+    if alternative.is_some_and(|(left, right)| left == right) {
+        return Err(invalid(
+            "Quote large numbers in DPO text parts as strings to preserve their exact digits.",
+        ));
     }
     Ok(())
 }

@@ -824,6 +824,18 @@ fn dpo_normalizes_text_parts_before_comparing_and_estimating() {
         let float = row(json!(value), json!("different"));
         assert_eq!(plan(&req, &[float], 1).unwrap()["usable_records"], 1);
     }
+    let mut multipart: Value = serde_json::from_str(r#"{
+        "prompt":"Q",
+        "chosen":[{"role":"assistant","content":[{"type":"text","text":[18446744073709551616]},{"type":"text","text":"yes"}]}],
+        "rejected":[{"role":"assistant","content":[{"type":"text","text":"[18446744073709551616]"},{"type":"text","text":"no"}]}]
+    }"#).unwrap();
+    assert_eq!(
+        plan(&req, std::slice::from_ref(&multipart), 1).unwrap()["usable_records"],
+        1
+    );
+    multipart["rejected"][0]["content"][1]["text"] = json!("yes");
+    let err = plan(&req, &[multipart], 1).unwrap_err().to_string();
+    assert!(err.contains("Quote large numbers"), "{err}");
     let quoted = row(json!("18446744073709551616"), json!("18446744073709551617"));
     assert_eq!(plan(&req, &[quoted], 1).unwrap()["usable_records"], 1);
     let exact = row(json!(u64::MAX), json!(u64::MAX.to_string()));

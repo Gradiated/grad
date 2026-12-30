@@ -124,3 +124,21 @@ class PreferenceRuleTests(unittest.TestCase):
                 self.assertEqual(list(iter_pairs([row], [0], rule_version="auto@5")), [])
             row["chosen"] = answer(str(nested) + " more")
             self.assertEqual(len(list(iter_pairs([row], [0], rule_version="auto@5"))), 1)
+
+    def test_large_numbers_compare_as_part_of_the_whole_response(self) -> None:
+        def answer(value, suffix):
+            return [{"role": "assistant", "content": [
+                {"type": "text", "text": value}, {"type": "text", "text": suffix}
+            ]}]
+
+        for token, suffix, usable in [
+            ("1e20", "yes", True),
+            ("100000000000000000000", "yes", False),
+            ("100000000000000000000", "no", True),
+        ]:
+            row = {
+                "prompt": "Q",
+                "chosen": answer([json.loads(token)], "yes"),
+                "rejected": answer("[100000000000000000000]", suffix),
+            }
+            self.assertEqual(bool(list(iter_pairs([row], [0], rule_version="auto@5"))), usable)
