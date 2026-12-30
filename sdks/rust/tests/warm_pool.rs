@@ -183,8 +183,8 @@ fn wait(conn: &TcpStream, delay: Duration) -> std::io::Result<()> {
 }
 
 fn route(path: &str, asked: &Value) -> Value {
-    let router = format!("/api/v1/workspaces/{WS}/tasks/support-router");
-    let triage = format!("/api/v1/workspaces/{WS}/tasks/support-triage");
+    let router = format!("/api/v1/workspaces/{WS}/models/support-router");
+    let triage = format!("/api/v1/workspaces/{WS}/models/support-triage");
     match path {
         "/v1/whoami" => {
             json!({"workspace_id": WS, "auth_kind": "api_key", "deployment_mode": "cloud", "capabilities": {}})

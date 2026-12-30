@@ -45,8 +45,8 @@ func cloudRoutes() map[string]route {
 	return map[string]route{
 		"GET /v1/whoami":                  jsonValue(200, map[string]any{"workspace_id": routerWS, "auth_kind": "api_key", "deployment_mode": "cloud"}),
 		"GET /api/v1/credentials/current": jsonValue(200, map[string]any{"workspace_id": routerWS, "organization_slug": "acme"}),
-		"GET /api/v1/workspaces/" + routerWS + "/tasks/support-router": jsonValue(200, map[string]any{"id": "t", "name": "support-router", "production_version_id": routerVersion}),
-		"GET /api/v1/workspaces/" + routerWS + "/tasks/support-router/versions/" + routerVersion: jsonValue(200, map[string]any{
+		"GET /api/v1/workspaces/" + routerWS + "/models/support-router": jsonValue(200, map[string]any{"id": "t", "name": "support-router", "production_version_id": routerVersion}),
+		"GET /api/v1/workspaces/" + routerWS + "/models/support-router/versions/" + routerVersion: jsonValue(200, map[string]any{
 			"id": routerVersion, "name": "2026-12-03-1",
 			"adapter": map[string]any{"format": "router_bundle", "candidates": routerCandidates, "fallback_model": "openai/gpt-5.5"},
 		}),
@@ -251,7 +251,7 @@ func TestRouterRefreshesCandidatesAfterARejectedRequest(t *testing.T) {
 	var mu sync.Mutex
 	current, reads := versions[0], 0
 	routes := cloudRoutes()
-	routes["GET /api/v1/workspaces/"+routerWS+"/tasks/support-router/versions/"+routerVersion] = func(w http.ResponseWriter, r *http.Request, b []byte) {
+	routes["GET /api/v1/workspaces/"+routerWS+"/models/support-router/versions/"+routerVersion] = func(w http.ResponseWriter, r *http.Request, b []byte) {
 		mu.Lock()
 		candidates := versions[min(reads, len(versions)-1)]
 		reads++

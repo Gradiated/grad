@@ -48,9 +48,9 @@ def cloud(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, json={"workspace_id": WS, "auth_kind": "api_key", "deployment_mode": "cloud", "capabilities": {}})
     if path == "/api/v1/credentials/current":
         return httpx.Response(200, json={"workspace_id": WS, "organization_slug": "acme"})
-    if path == f"/api/v1/workspaces/{WS}/tasks/support-router":
+    if path == f"/api/v1/workspaces/{WS}/models/support-router":
         return httpx.Response(200, json={"id": "t", "name": "support-router", "base_model_id": "gradiated/router-heads", "comparison_model_id": None, "production_version_id": VERSION})
-    if path == f"/api/v1/workspaces/{WS}/tasks/support-router/versions/{VERSION}":
+    if path == f"/api/v1/workspaces/{WS}/models/support-router/versions/{VERSION}":
         return httpx.Response(200, json={"id": VERSION, "name": "2026-12-03-1", "adapter": {"format": "router_bundle", "candidates": ["openai/gpt-5-mini", "openai/gpt-5.5"], "fallback_model": "openai/gpt-5.5"}})
     if path == "/v1/systemone":
         return answer()
@@ -423,7 +423,7 @@ class TypedRouterTests(unittest.TestCase):
         self.assertEqual(json.loads(seen[-1].content)["model"], "acme/support-router/2026-12-03-1")
         grad, seen = client(cloud)
         grad.router("support-router@v9", candidates=["openai/gpt-5.5"]).select(MESSAGES, timeout=2)
-        self.assertIn(f"/api/v1/workspaces/{WS}/tasks/support-router/versions/v9", [r.url.path for r in seen])
+        self.assertIn(f"/api/v1/workspaces/{WS}/models/support-router/versions/v9", [r.url.path for r in seen])
         grad, seen = client(cloud, systemone_only=True)
         grad.router("acme/support-router@v9", candidates=["openai/gpt-5.5"]).select(MESSAGES)
         self.assertEqual(json.loads(seen[0].content)["model"], "acme/support-router/v9")

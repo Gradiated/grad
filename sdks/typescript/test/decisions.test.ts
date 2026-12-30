@@ -29,7 +29,7 @@ import { FakeServer, json, makeGrad, repoRoot } from "./helpers.js";
 const WS = "0193a1b2-0000-7000-8000-000000000001";
 const VERSION = "0193a1b2-0000-7000-8000-0000000000bb";
 const GENERATION = "0193a1b2-0000-7000-8000-0000000000ff";
-const TASK = `/api/v1/workspaces/${WS}/tasks/support-triage`;
+const TASK = `/api/v1/workspaces/${WS}/models/support-triage`;
 const TICKET = { subject: "Refund", body: "I was charged twice." };
 
 const Triage = z.object({
@@ -72,7 +72,7 @@ const cloud = (adapter: Record<string, unknown> = ADAPTER): FakeServer =>
     .on("GET", TASK, json({ id: "t", production_version_id: VERSION }))
     .on("GET", `${TASK}/versions/${VERSION}`, json({ id: VERSION, name: "2026-12-03-1", base_model_id: "gradiated/linden-1", adapter }))
     .on("GET", `${TASK}/versions/v2`, json({ id: VERSION, name: "v2", adapter }))
-    .on("GET", `${TASK}/versions`, json({ data: [{ id: VERSION, name: "2026-12-03-1" }] }))
+    .on("GET", `${TASK}/versions`, json({ data: [{ id: VERSION, name: "2026-12-03-1", model: "support-triage" }] }))
     .on("GET", "/v1/artifacts/support-triage%402026-12-03-1", json({ id: "support-triage@2026-12-03-1", manifest: { questions: MANIFEST } }))
     .on("POST", "/v1/systemone", answer);
 
@@ -272,7 +272,7 @@ describe("model discovery and names", () => {
     expect(await m.kind()).toBe("decision");
     expect((await m.contractJson()).decision).toBeDefined();
     expect((await m.contract()).servedAs).toBe("acme/support-triage/2026-12-03-1");
-    expect((await m.versions()).map((v) => v.name)).toEqual(["2026-12-03-1"]);
+    expect(await m.versions()).toMatchObject([{ name: "2026-12-03-1", task: "support-triage", model: "support-triage" }]);
     const chat = makeGrad(cloud({ format: "peft_lora" })).grad;
     expect(await chat.model("support-triage").kind()).toBe("chat");
     await expect(chat.check(Triage, "support-triage")).rejects.toThrow(/no typing to check/);
@@ -401,7 +401,7 @@ describe("grad.deploy", () => {
   const deployCloud = (opts: { cloud?: boolean; pending?: number; busy?: number; outcome?: string; promote?: number; format?: string } = {}) => {
     let publishes = 0;
     let promotes = 0;
-    const version = (outcome: string) => ({ id: VERSION, name: "2026-12-03-1", task: "support-triage", is_production: false, adapter: {}, qualification: { outcome, ...(outcome === "rejected" ? { detail: "head is not finite" } : {}) } });
+    const version = (outcome: string) => ({ id: VERSION, name: "2026-12-03-1", model: "support-triage", is_production: false, adapter: {}, qualification: { outcome, ...(outcome === "rejected" ? { detail: "head is not finite" } : {}) } });
     const server = new FakeServer()
       .on("GET", "/v1/whoami", json({ workspace_id: WS, deployment_mode: opts.cloud === false ? "self-hosted" : "cloud" }))
       .on("GET", "/api/v1/credentials/current", json({ workspace_id: WS, organization_slug: "acme" }))
@@ -426,6 +426,7 @@ describe("grad.deploy", () => {
     const { server, counts } = deployCloud({ pending: 2, busy: 1 });
     const dep = await makeGrad(server).grad.deploy("support-triage@latest", { pollMs: 1 });
     expect([dep.model, dep.version, dep.status, dep.kind, dep.ref, dep.servedAs, dep.created]).toEqual(["support-triage", "2026-12-03-1", "serving", "decision", "support-triage@2026-12-03-1", "acme/support-triage", false]);
+    expect(dep.info.task).toBe("support-triage");
     expect(counts()).toEqual({ publishes: 3, promotes: 2 });
     expect(server.lastBody("PUT", `${TASK}/production`)).toEqual({ version_id: VERSION });
   });
@@ -561,11 +562,11 @@ describe("re-check regressions", () => {
     const router = grad.router("support-router", { fallback: "openai/gpt-5.5" });
     const messages = [{ role: "user" as const, content: "hi" }];
     expect((await router.select(messages, { timeoutMs: 1_000 })).fallback).toBe(true);
-    const loads = server.calls.filter((c) => c.method === "GET" && c.url.pathname.includes("/tasks/")).length;
+    const loads = server.calls.filter((c) => c.method === "GET" && c.url.pathname.includes("/models/")).length;
     const started = Date.now();
     for (let i = 0; i < 5; i++) expect((await router.select(messages, { timeoutMs: 1_000 })).fallback).toBe(true);
     expect(Date.now() - started).toBeLessThan(100);
-    expect(server.calls.filter((c) => c.method === "GET" && c.url.pathname.includes("/tasks/")).length).toBe(loads);
+    expect(server.calls.filter((c) => c.method === "GET" && c.url.pathname.includes("/models/")).length).toBe(loads);
     // A cold handle with no fallback doesn't wait for a load per call either.
     const cold = grad.router("support-router");
     await expect(cold.select(messages)).rejects.toThrow();

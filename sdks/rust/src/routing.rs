@@ -719,7 +719,7 @@ impl<M: Candidate> Router<M> {
             )));
         }
         let base = format!(
-            "/api/v1/workspaces/{}/tasks/{}",
+            "/api/v1/workspaces/{}/models/{}",
             crate::util::encode_segment(&identity.workspace_id),
             crate::util::encode_segment(&self.reference.model)
         );

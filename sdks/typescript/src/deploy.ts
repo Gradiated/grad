@@ -83,7 +83,7 @@ export const deploy = async (core: Core, ref: string | ArtifactLike | RunLike, o
   const credential = (await core.transport.json({ method: "GET", path: "/api/v1/credentials/current" })) as Record<string, unknown>;
   const workspace = String(credential.workspace_id ?? "");
   const org = String(credential.organization_slug ?? "");
-  const base = `/api/v1/workspaces/${encodeURIComponent(workspace)}/tasks/${encodeURIComponent(served)}`;
+  const base = `/api/v1/workspaces/${encodeURIComponent(workspace)}/models/${encodeURIComponent(served)}`;
   const wait = options.wait ?? true;
   const pollMs = options.pollMs ?? DEFAULT_DEPLOY_POLL_MS;
   const timeoutMs = options.timeoutMs ?? DEFAULT_DEPLOY_TIMEOUT_MS;
@@ -97,7 +97,8 @@ export const deploy = async (core: Core, ref: string | ArtifactLike | RunLike, o
   let outcome: string;
   for (;;) {
     const response: RawResponse = await core.transport.raw({ method: "POST", path: `${base}/versions`, json: { artifact: artifact.id, ...(options.version ? { name: options.version } : {}) } });
-    version = (await new Response(response.body).json()) as ModelVersion;
+    const record = (await new Response(response.body).json()) as Omit<ModelVersion, "task"> & { model: string };
+    version = { ...record, task: record.model };
     created = response.status === 201;
     outcome = version.qualification?.outcome ?? "";
     if (outcome === "rejected") throw rejected(version, version.qualification?.detail);
