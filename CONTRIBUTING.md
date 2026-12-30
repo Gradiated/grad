@@ -217,6 +217,14 @@ Under Settings → Actions → General, keep **Allow GitHub Actions to create an
 
 If approval is blocked, fix the findings and rerun Draft release. If an approved release failed to merge, resolve outstanding threads and rerun the failed publish job directly. Draft release does not request a second approval on an unchanged head. If another change reached `main` during the merge, the tree comparison stops publication. Inspect intervening changes and correct the version or notes before tagging manually. If the merge succeeded but tagging failed, rerun the publish job. It verifies the recorded squash commit against the approved tree before resuming. If dispatch alone fails, run `gh workflow run release.yml --ref v0.4.0` with the actual tag. Never move a published tag.
 
+### CLI packages
+
+For stable releases, `scripts/cli-packages/build.py` verifies the four CLI archives and builds the npm packages, platform wheels and Nix manifest from their contents. The release includes the npm launcher with versioned GitHub dependencies and an HTML index with hashed wheel links. The website redirects `/grad-cli.tgz` and `/uv/` to these assets on the latest release. To run once, use `uvx --no-index -f https://gradiated.com/uv/ grad-cli --version` or `nix run github:Gradiated/grad/nix -- --version`.
+
+The `nix` branch contains only the generated flake and release metadata. Edit the flake and its lock in `scripts/cli-packages/nix/` on main. The release job updates the distribution branch after GitHub publishes the archives.
+
+Registry publishing is independent of the direct downloads. Use the `release.yml` workflow and `release` environment for trusted publishing. Enable the repository variable `GRAD_CLI_PYPI=true` after registering the PyPI publisher for `grad-cli`. Enable `GRAD_CLI_NPM=true` after bootstrapping the four `@gradiated/cli-{linux,darwin}-{x64,arm64}` packages and then `@gradiated/cli` from the `grad-distributions` artifact's `tarballs/` directory and configuring their npm publishers.
+
 ### Manual releases
 
 Keep major versions, prereleases and first-time crate publication manual. A prerelease on `main` deliberately pauses automatic drafts until you publish its stable version manually. This prevents a daily job from promoting an RC or bumping from an older stable release. Close any pending bot PR and coordinate the cut before merging more changes. For example, to cut `0.4.0` manually:

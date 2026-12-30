@@ -57,6 +57,29 @@ curl -fsSL https://gradiated.com/install.sh | sh
 brew install gradiated/tap/grad
 ```
 
+<details>
+<summary>npm, uv and Nix</summary>
+
+**npm**
+
+```bash
+npm install -g --allow-remote=all https://gradiated.com/grad-cli.tgz
+```
+
+**uv**
+
+```bash
+uv tool install --no-index -f https://gradiated.com/uv/ grad-cli
+```
+
+**Nix**
+
+```bash
+nix profile install github:Gradiated/grad/nix
+```
+
+</details>
+
 ### 2. Sign in
 
 ```bash
