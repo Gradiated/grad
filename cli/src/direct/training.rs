@@ -318,15 +318,6 @@ fn show_plan(ctx: &Ctx, data: &Value, config: &Value) {
         if let Some(peak) = local["previous_peak_rss_gib"].as_f64() {
             rows.push(("previous peak RSS", format!("{peak:.2} GiB")));
         }
-        if let Some(seconds) = local["estimated_seconds"].as_i64() {
-            rows.push((
-                "local duration",
-                format!(
-                    "~{} from previous runs",
-                    crate::commands::train::fmt_duration(seconds)
-                ),
-            ));
-        }
     }
     if let Some(memory) = device["memory_gib"]
         .as_f64()
@@ -344,7 +335,7 @@ fn show_plan(ctx: &Ctx, data: &Value, config: &Value) {
     out.kv(&rows);
     if let Some(warnings) = data["warnings"].as_array() {
         for warning in warnings.iter().filter_map(|w| w.as_str()) {
-            if !warning.starts_with("Cost and duration estimates are for Cloud.") {
+            if !warning.starts_with("Cost estimates are for Cloud.") {
                 out.line(warning);
             }
         }

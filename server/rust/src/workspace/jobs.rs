@@ -66,6 +66,8 @@ fn claim(db: &Connection) -> Result<Option<(String, Value)>> {
         return Ok(None);
     };
     let id = run["id"].as_str().ok_or_else(Problem::internal)?.to_owned();
+    // Include jobs queued before the workspace marker was introduced.
+    run["local_workspace"] = true.into();
     run["status"] = "running".into();
     run["phase"] = "starting".into();
     run["phase_since"] = store::now().into();

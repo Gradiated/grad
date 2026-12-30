@@ -2270,8 +2270,8 @@ components:
         estimated_duration_s:
           type: integer
           minimum: 0
-          description: "Wall-clock estimate in seconds on one H100 80 GB: model load and export, training at the measured tokens/s
-            for this base and recipe, evaluations and checkpoints. Excludes queueing and any labeling eval."
+          description: Estimated wall-clock seconds on one H100 80 GB including setup, training, evaluations and export.
+            Excludes queueing and labeling. Zero means no estimate is available, including for local workspaces.
         min_gpu_memory_gb:
           type:
             - number
@@ -3692,6 +3692,9 @@ components:
     Run:
       type: object
       properties:
+        local_workspace:
+          type: boolean
+          description: True for runs queued in the SQLite workspace. Workspace IDs alone do not identify the execution environment.
         compute:
           type: string
           description: Execution origin. Local for a device reporting progress.

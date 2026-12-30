@@ -1713,7 +1713,7 @@ export interface PlanRunResponse {
   estimatedTokens: number;
   /** Everything the run is expected to bill: training (and teacher) tokens, plus the evals it starts (labeling, recipe.evals). See cost_breakdown. */
   estimatedCostUsd: number;
-  /** Wall-clock estimate in seconds on one H100 80 GB: model load and export, training at the measured tokens/s for this base and recipe, evaluations and checkpoints. Excludes queueing and any labeling eval. */
+  /** Estimated wall-clock seconds on one H100 80 GB including setup, training, evaluations and export. Excludes queueing and labeling. Zero means no estimate is available, including for local workspaces. */
   estimatedDurationS: number;
   /** GPU memory (GB) this run needs: the base's min_gpu_memory_gb plus a teacher loaded beside it. Null when the base's requirement is unknown. */
   minGpuMemoryGb: number | null;
@@ -2261,6 +2261,8 @@ export interface RouterSplitCounts {
 }
 
 export interface Run {
+  /** True for runs queued in the SQLite workspace. Workspace IDs alone do not identify the execution environment. */
+  localWorkspace?: boolean | undefined;
   /** Execution origin. Local for a device reporting progress. */
   compute?: string | undefined;
   /** The device has been asked to cancel and has not confirmed yet. */

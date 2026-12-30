@@ -1183,6 +1183,43 @@ fn direct_plan_shows_the_selected_gpu() {
 }
 
 #[test]
+fn explicit_workspace_url_uses_server_response_without_local_metadata() {
+    let sb = Sandbox::new("legacy-duration");
+    for (status, expected) in [("ok", 0), ("ready", 140)] {
+        let srv = MockServer::start(move |r| match r.path() {
+            "/health/ready" => Reply::json(200, json!({"status":status})),
+            "/v1/runs/plan" => {
+                let mut plan = plan_obj();
+                plan["price_per_million_tokens"] = 0.into();
+                plan["estimated_cost_usd"] = 0.into();
+                Reply::json(200, plan)
+            }
+            _ => handler(r),
+        });
+        let result = run(
+            sb.grad(None),
+            &[
+                "--base-url",
+                &srv.url,
+                "--api-key",
+                "grad_cli_test",
+                "train",
+                "--dataset",
+                "support-prod",
+                "--name",
+                "support-router",
+                "--recipe",
+                "router",
+                "--plan",
+                "--json",
+            ],
+        );
+        expect(&result, 0);
+        assert_eq!(result.json()["data"]["estimated_duration_s"], expected);
+    }
+}
+
+#[test]
 fn train_dry_run_prints_the_plan_and_sends_the_recipe() {
     let srv = api();
     let sb = Sandbox::new("dryrun");
