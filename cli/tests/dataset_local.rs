@@ -86,6 +86,20 @@ fn dpo_validation_counts_source_rows_and_explains_mixed_datasets() {
     std::fs::write(&path, &group).unwrap();
     assert_eq!(data(&home, &args)["usable_records"], 2);
 
+    for index in 0..2 {
+        let mut rows = [side("chosen"), side("rejected")];
+        rows[index]["output"]["turns"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"role":"tool","tool_call_id":"call_1","content":"private result"}));
+        std::fs::write(&path, format!("{}\n{}\n", rows[0], rows[1])).unwrap();
+        let output = command(&home, &args);
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(output.status.code(), Some(2), "{error}");
+        assert!(error.contains("assistant turns"), "{error}");
+        assert!(!error.contains("private result"));
+    }
+
     let invalid =
         json!({"id":"bad-row","prompt":"private question","chosen":"same","rejected":"same"});
     std::fs::write(path, format!("{group}{invalid}\n")).unwrap();

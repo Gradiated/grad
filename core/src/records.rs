@@ -386,14 +386,19 @@ impl Counts {
         eval: bool,
         dpo_v5: bool,
     ) -> Result<Option<&'static str>> {
-        if prompt.is_empty() {
-            return Ok(Some("record needs a prompt for its preference responses"));
-        }
         if empty_response(a, dpo_v5) {
             return Ok(Some("record needs a non-empty 'chosen' response"));
         }
         if empty_response(b, dpo_v5) {
             return Ok(Some("record needs a non-empty 'rejected' response"));
+        }
+        // Match iter_pairs: discard blank pairs first, then validate every
+        // completion turn. Assistant messages may themselves contain tool calls.
+        if dpo_v5 && a.iter().chain(b).any(|turn| turn["role"] != "assistant") {
+            return Err(invalid("DPO completions must be assistant turns."));
+        }
+        if prompt.is_empty() {
+            return Ok(Some("record needs a prompt for its preference responses"));
         }
         if a == b {
             return Ok(Some("chosen and rejected responses are identical"));
