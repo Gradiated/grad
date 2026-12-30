@@ -310,36 +310,52 @@ fn direct_dpo_plan_uses_the_numbers_written_to_the_snapshot() {
         format!("{direct}\n{chosen}\n{rejected}\n"),
     )
     .unwrap();
-    let output = grad(&home)
-        .args([
-            "train",
-            "--local",
-            "--device",
-            "cpu",
-            "--plan",
-            "--recipe",
-            "dpo",
-            "--model",
-            "test/tiny-qwen3",
-            "--name",
-            "tiny",
-            "--dataset",
-            "train.jsonl",
-            "--eval-fraction",
-            "0",
-            "--json",
-        ])
-        .output()
-        .unwrap();
+    let plan = || {
+        grad(&home)
+            .args([
+                "train",
+                "--local",
+                "--device",
+                "cpu",
+                "--plan",
+                "--recipe",
+                "dpo",
+                "--model",
+                "test/tiny-qwen3",
+                "--name",
+                "tiny",
+                "--dataset",
+                "train.jsonl",
+                "--eval-fraction",
+                "0",
+                "--json",
+            ])
+            .output()
+            .unwrap()
+    };
+    let output = plan();
     assert!(
         output.status.success(),
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let plan: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
     // The promptless row is skipped. The trajectory responses differ because
     // the serialized float renders as [1e+20], not as an integer.
-    assert_eq!(plan["data"]["usable_records"], 1);
+    assert_eq!(result["data"]["usable_records"], 1);
+
+    // Insert the original number token directly. Going through json! first
+    // would already turn it into the very float this test distinguishes.
+    let digits = "18446744073709551617";
+    let raw = json!({"prompt":"private prompt","chosen":[turn(json!(["TOKEN"]))],
+        "rejected":[turn(json!(format!("[{digits}]")))]});
+    let source = raw.to_string().replace("\"TOKEN\"", digits);
+    fs::write(home.path().join("train.jsonl"), source).unwrap();
+    let output = plan();
+    assert!(!output.status.success());
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert!(err.contains("Line 1: Quote large numbers"), "{err}");
+    assert!(!err.contains("private prompt") && !err.contains(digits));
 }
 
 #[test]
