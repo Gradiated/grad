@@ -10,6 +10,7 @@ import json
 import math
 import re
 from collections.abc import Callable
+from decimal import MAX_EMAX, MIN_EMIN, Context, Decimal, DecimalException, localcontext
 from typing import Any
 
 from .errors import RecipeConfigError
@@ -37,7 +38,7 @@ _ABS_TOL = 1e-9
 _REL_TOL = 1e-6
 _MAX_MATH_DEPTH = 48
 
-_NUMBER_RE = re.compile(r"(?<!\d)-?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)")
+_NUMBER_RE = re.compile(r"(?<!\d)-?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?")
 # The possessive *+ repeats match the same text as plain ones here, without cubic backtracking
 # over a long run of asterisks or spaces after "Answer".
 _CHOICE_PATTERNS: tuple[re.Pattern[str], ...] = (
@@ -176,25 +177,35 @@ def normalize_validator(name: str | None) -> str:
     return canonical
 
 
-def _last_number(text: str) -> float | None:
+def _last_number(text: str) -> Decimal | None:
     tail = text.rsplit("####", 1)[-1]
     matches = _NUMBER_RE.findall(tail)
     if not matches:
         return None
-    try:
-        val = float(matches[-1].replace(",", ""))
-    except ValueError:  # pragma: no cover - regex guarantees float syntax
-        return None
-    return val if math.isfinite(val) else None
+    # Keep tiny exponents and long integers distinct instead of rounding through float.
+    return Decimal(matches[-1].replace(",", ""))
 
 
 def final_number_matches(output: str, reference: str | None) -> bool:
     """GSM8K-style: the final number (after ``####`` when present) matches ``reference``."""
     if reference is None:
         return False
-    want = _last_number(reference)
-    got = _last_number(output)
-    return want is not None and got is not None and abs(want - got) < 1e-6
+    # Matching numbers can straddle a power of ten. Allow a carry and the
+    # six-place tolerance beyond the input digits, independent of caller settings.
+    precision = max(len(output), len(reference)) + 8
+    try:
+        with localcontext(Context(prec=precision, Emin=MIN_EMIN, Emax=MAX_EMAX)):
+            want = _last_number(reference)
+            got = _last_number(output)
+            if want is None or got is None:
+                return False
+            if want == got:
+                return True
+            # Keep the absolute cap for ordinary answers. Below one, scale it down
+            # so zero or an answer off by an order of magnitude cannot earn credit.
+            return abs(want - got) < Decimal("1e-6") * min(1, abs(want))
+    except DecimalException:  # Exponent outside the decimal arithmetic range.
+        return False
 
 
 def choice_matches(output: str, reference: str | None) -> bool:

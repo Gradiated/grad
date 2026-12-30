@@ -7,6 +7,7 @@ import math
 import time
 import tracemalloc
 import unittest
+from decimal import Inexact, localcontext
 from unittest import mock
 
 import numpy as np
@@ -209,6 +210,45 @@ class ValidatorTests(unittest.TestCase):
         }
         for text, want in cases.items():
             self.assertEqual(validators._extract_last_boxed(text), want, text)
+
+    def test_final_number_keeps_the_exponent_with_its_mantissa(self) -> None:
+        _, score = build_validator("final_number")
+        self.assertEqual(score("Work\n#### 1.2e3", "1,200"), 1.0)
+        self.assertEqual(score("#### 1.2e3", "3"), 0.0)
+        self.assertEqual(score("-2.5E+3", "-2500"), 1.0)
+        self.assertEqual(score("1.2e3, then .5e2", "50"), 1.0)
+        self.assertEqual(score("1.e2", "100"), 1.0)
+        self.assertEqual(score("1e309", "309"), 0.0)
+
+        reference = extract_reference_text({"expected_output": 0.00001})
+        self.assertEqual(score("0.00001", reference), 1.0)
+        self.assertEqual(score("9e-5", reference), 0.0)
+
+    def test_final_number_tolerance_respects_scale(self) -> None:
+        _, score = build_validator("final_number")
+        for reply, reference in [
+            ("0", "6.626e-34"), ("6.626e-34", "0"), ("-1e-8", "1e-8"),
+            ("1e-7", "1e-8"), ("1e-999", "0"), ("1000001", "1e6"),
+            ("1e20", "100000000000000000001"), ("1e" + "9" * 100, "1"),
+        ]:
+            with self.subTest(reply=reply, reference=reference):
+                self.assertEqual(score(reply, reference), 0.0)
+        self.assertEqual(score("66.26e-35", "6.626e-34"), 1.0)
+        self.assertEqual(score("-0.0e-5", "0"), 1.0)
+        self.assertEqual(score("3.0000005", "3"), 1.0)
+        self.assertEqual(score("1,234.5E-2", "12.345"), 1.0)
+
+    def test_final_number_is_independent_of_decimal_context(self) -> None:
+        for precision in (3, 28, 64):
+            with self.subTest(precision=precision), localcontext() as ctx:
+                ctx.prec = precision
+                ctx.Emin = -9
+                ctx.traps[Inexact] = True
+                self.assertTrue(final_number_matches("3.000000" + "9" * 36, "3"))
+                self.assertFalse(final_number_matches("3.000001", "3"))
+                self.assertTrue(final_number_matches("1.0000001e-1000000", "1e-1000000"))
+                self.assertFalse(final_number_matches("1.000001e-1000000", "1e-1000000"))
+                self.assertEqual(ctx.prec, precision)
 
     def test_final_number_and_choice(self) -> None:
         self.assertTrue(final_number_matches("Work\n#### 1,234.5", "1234.5"))
