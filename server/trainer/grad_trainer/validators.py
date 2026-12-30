@@ -54,8 +54,9 @@ _LABELED_CHOICE_RE = re.compile(
         (?:(?:`{3,}+|~{3,}+)(?:[\w+.-]++[ \t]*+\r?\n)?[\s*]*+)?
         (?i:the\s++)?
     )?
-    # A quote immediately after a word closes that phrase ("for example").
-    (?:(?<!\w)(?P<label_quote>['"`‘“])(?(example)[\s*]*+|[ \t*]*+)(?i:the[ \t]++)?)?
+    # A directional opener can touch the cue. A straight quote after a
+    # word can instead close a phrase such as "for example".
+    (?:(?P<label_quote>[‘“]|(?<!\w)['"`])(?(example)[\s*]*+|[ \t*]*+)(?i:the[ \t]++)?)?
     \b(?i:(?P<final>final\s++)?answer\b(?:\s++is\b)?)
     \**+\s*+[:：]?\**+\s*+
     (?:(?P<quote>['"`‘“])\s*+(?:(?i:answer)\s*+[:：]\s*+)?)?  # Final answer is "C" or "Answer: C".
@@ -241,13 +242,13 @@ def _lowercase_choice(match: re.Match[str]) -> bool:
 
 def _echoed_options(text: str) -> bool:
     """Distinguish a list of options from a leading answer that mentions another choice."""
-    # Even a partial or flattened copy may end with the benchmark instruction.
-    if text.rstrip().lower().endswith("answer with the letter of the correct option,"):
-        return True
     labels = _OPTION_MARKER_RE.finditer(text)
     first = next(labels, None)
     if first is None or first.start() != 0:
         return False
+    # A quoted instruction alone is not a list. Require a second marker.
+    instruction = text.rstrip().lower().endswith("answer with the letter of the correct option,")
+    line_end = text.find("\n")
     expected = ord(first[1]) + 1
     for marker in labels:
         pos = marker.start(1)
@@ -255,16 +256,20 @@ def _echoed_options(text: str) -> bool:
             pos -= 1
         if pos and text[pos - 1] in ";\r\n":
             return True
-        # In prose, initials in "B.C." or mentions such as "option B."
-        # are not evidence of an inline list.
-        if marker[2] != first[2] or ord(marker[1]) != expected:
+        # Only infer a flattened list from markers on the first line.
+        # Initials in later explanatory prose should not erase a choice.
+        if line_end != -1 and marker.start(1) > line_end:
             continue
-        if marker[2] == "." and re.match(r"[A-Z]\.", text[marker.end():marker.end() + 2]):
+        if marker[2] != first[2] or ord(marker[1]) != expected:
             continue
         if text[max(0, pos - 6):pos].lower() in ("option", "choice"):
             continue
-        # Accept A/B or a run of three labels when the start is missing.
-        if first[1] == "A" or expected == ord(first[1]) + 2:
+        # A third sequential marker confirms ambiguous pairs such as
+        # "A. Canada B.U.S. C. Mexico", where B. could start an abbreviation.
+        if instruction or expected == ord(first[1]) + 2:
+            return True
+        abbreviation = marker[2] == "." and re.match(r"[A-Z]\.", text[marker.end():marker.end() + 2])
+        if first[1] == "A" and not abbreviation:
             return True
         expected += 1
     return False
