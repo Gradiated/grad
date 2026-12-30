@@ -45,6 +45,16 @@ This quickstart trains a small model with `grad`. Prefer to run locally? See [lo
 
 ### 1. Install the CLI
 
+**[Standalone installer](https://gradiated.com/install.sh) for macOS and Linux**
+
+```bash
+curl -fsSL https://gradiated.com/install.sh | sh
+```
+
+The installer verifies the release checksum and installs Grad in `~/.local/bin`. Follow the printed `PATH` instructions if needed. Run the same command to upgrade.
+
+**Homebrew**
+
 ```bash
 brew install gradiated/tap/grad
 ```
@@ -594,7 +604,7 @@ Read through the [self-hosting guide](https://gradiated.com/docs/training/self-h
 | TypeScript | `npm install @gradiated/grad` ([npm](https://www.npmjs.com/package/@gradiated/grad)) | [`sdks/typescript/README.md`](sdks/typescript/README.md) |
 | Go | `go get github.com/Gradiated/grad/sdks/go@latest` ([pkg.go.dev](https://pkg.go.dev/github.com/Gradiated/grad/sdks/go)) | [`sdks/go/README.md`](sdks/go/README.md) |
 | Rust | `cargo add grad-sdk` ([crates.io](https://crates.io/crates/grad-sdk)) | [`sdks/rust/README.md`](sdks/rust/README.md) |
-| CLI | `brew install gradiated/tap/grad`, `cargo install --locked grad-cli@0.13.0`, or [GitHub Releases](https://github.com/Gradiated/grad/releases) | [CLI reference](https://gradiated.com/docs/reference/cli/) |
+| CLI | [Standalone installer](#1-install-the-cli), `brew install gradiated/tap/grad`, `cargo install --locked grad-cli@0.13.0`, or [GitHub Releases](https://github.com/Gradiated/grad/releases) | [CLI reference](https://gradiated.com/docs/reference/cli/) |
 
 The CLI is designed to be agent friendly, all commands support `--json` for scripts and running `--help` on any command will explain how to use it. The docs are also built in at `grad docs list`.
 
