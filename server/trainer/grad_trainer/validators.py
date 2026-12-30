@@ -240,6 +240,22 @@ def _lowercase_choice(match: re.Match[str]) -> bool:
     return bool(opening and text.startswith(_CHOICE_QUOTES[opening], end) and not text[end + 1:end + 2].isalnum())
 
 
+def _inside_choice_fence(prefix: str) -> bool:
+    """Check whether a standalone directive is inside a Markdown code fence."""
+    fence = ""
+    for line in prefix.splitlines():
+        line = line.strip()
+        if fence:
+            if line.startswith(fence) and not line.strip(fence[0]):
+                fence = ""
+        elif opener := re.match(r"`{3,}|~{3,}", line):
+            # A backtick fence cannot have backticks in its info string.
+            # In particular, a self-contained code span doesn't open a fence.
+            if line[0] == "~" or "`" not in line[opener.end():]:
+                fence = opener[0]
+    return bool(fence)
+
+
 def _echoed_options(text: str) -> bool:
     """Distinguish a list of options from a leading answer that mentions another choice."""
     labels = _OPTION_MARKER_RE.finditer(text)
@@ -251,18 +267,11 @@ def _echoed_options(text: str) -> bool:
     directive = "answer with the letter of the correct option,"
     prefix, _, last_line = text.rstrip().rpartition("\n")
     last_line = last_line.strip().lower()
-    if last_line == directive:
-        fence = ""
-        for line in prefix.splitlines():
-            line = line.lstrip()
-            if fence:
-                if line.startswith(fence) and not line.strip(fence[0]).strip():
-                    fence = ""
-            elif line.startswith(("```", "~~~")):
-                fence = line[:3]
-        if not fence:
-            return True
-    inline_directive = last_line.endswith(" " + directive)
+    if last_line == directive and not _inside_choice_fence(prefix):
+        return True
+    # Only a directive on the same line as the markers supports a flattened
+    # list. Quoting the instructions later doesn't turn "44 B.C." into option B.
+    inline_directive = not prefix and re.search(r"\s" + re.escape(directive) + r"$", last_line)
     line_end = text.find("\n")
     second = ord(first[1]) + 1
     seen_second = False
