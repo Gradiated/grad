@@ -7,6 +7,7 @@ import math
 import time
 import tracemalloc
 import unittest
+from decimal import Inexact, localcontext
 from unittest import mock
 
 import numpy as np
@@ -236,6 +237,18 @@ class ValidatorTests(unittest.TestCase):
         self.assertEqual(score("-0.0e-5", "0"), 1.0)
         self.assertEqual(score("3.0000005", "3"), 1.0)
         self.assertEqual(score("1,234.5E-2", "12.345"), 1.0)
+
+    def test_final_number_is_independent_of_decimal_context(self) -> None:
+        for precision in (3, 28, 64):
+            with self.subTest(precision=precision), localcontext() as ctx:
+                ctx.prec = precision
+                ctx.Emin = -9
+                ctx.traps[Inexact] = True
+                self.assertTrue(final_number_matches("3.000000" + "9" * 36, "3"))
+                self.assertFalse(final_number_matches("3.000001", "3"))
+                self.assertTrue(final_number_matches("1.0000001e-1000000", "1e-1000000"))
+                self.assertFalse(final_number_matches("1.000001e-1000000", "1e-1000000"))
+                self.assertEqual(ctx.prec, precision)
 
     def test_final_number_and_choice(self) -> None:
         self.assertTrue(final_number_matches("Work\n#### 1,234.5", "1234.5"))

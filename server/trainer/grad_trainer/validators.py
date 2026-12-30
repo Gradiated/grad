@@ -10,7 +10,7 @@ import json
 import math
 import re
 from collections.abc import Callable
-from decimal import Decimal, DecimalException
+from decimal import MAX_EMAX, MIN_EMIN, Context, Decimal, DecimalException, localcontext
 from typing import Any
 
 from .errors import RecipeConfigError
@@ -189,16 +189,20 @@ def final_number_matches(output: str, reference: str | None) -> bool:
     """GSM8K-style: the final number (after ``####`` when present) matches ``reference``."""
     if reference is None:
         return False
+    # Matching numbers can straddle a power of ten. Allow a carry and the
+    # six-place tolerance beyond the input digits, independent of caller settings.
+    precision = max(len(output), len(reference)) + 8
     try:
-        want = _last_number(reference)
-        got = _last_number(output)
-        if want is None or got is None:
-            return False
-        if want == got:
-            return True
-        # Keep the absolute cap for ordinary answers. Below one, scale it down
-        # so zero or an answer off by an order of magnitude cannot earn credit.
-        return abs(want - got) < Decimal("1e-6") * min(1, abs(want))
+        with localcontext(Context(prec=precision, Emin=MIN_EMIN, Emax=MAX_EMAX)):
+            want = _last_number(reference)
+            got = _last_number(output)
+            if want is None or got is None:
+                return False
+            if want == got:
+                return True
+            # Keep the absolute cap for ordinary answers. Below one, scale it down
+            # so zero or an answer off by an order of magnitude cannot earn credit.
+            return abs(want - got) < Decimal("1e-6") * min(1, abs(want))
     except DecimalException:  # Exponent outside the decimal arithmetic range.
         return False
 
