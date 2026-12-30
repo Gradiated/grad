@@ -390,10 +390,42 @@ fn write_preference_text(value: &Value, out: &mut String, candidate: Option<&str
     }
 }
 
+fn preference_skip(
+    prompt: &[Value],
+    a: &[Value],
+    b: &[Value],
+    dpo_v5: bool,
+) -> Result<Option<&'static str>> {
+    if empty_response(a, dpo_v5) {
+        return Ok(Some("record needs a non-empty 'chosen' response"));
+    }
+    if empty_response(b, dpo_v5) {
+        return Ok(Some("record needs a non-empty 'rejected' response"));
+    }
+    // Match iter_pairs: discard blank pairs first, then validate every
+    // completion turn. Assistant messages may themselves contain tool calls.
+    if dpo_v5 && a.iter().chain(b).any(|turn| turn["role"] != "assistant") {
+        return Err(invalid("DPO completions must be assistant turns."));
+    }
+    if prompt.is_empty() {
+        return Ok(Some("record needs a prompt for its preference responses"));
+    }
+    if a == b {
+        return Ok(Some("chosen and rejected responses are identical"));
+    }
+    Ok(None)
+}
+
+enum PreferencePrompt<'a> {
+    Direct(&'a Value),
+    Grouped(&'a [Value]),
+}
+
 fn check_preference_numbers(
     chosen: &Value,
     rejected: &Value,
-    direct: Option<&Value>,
+    prompt: PreferencePrompt<'_>,
+    usable: bool,
 ) -> Result<()> {
     fn ambiguous(value: &Value, other: &Value) -> bool {
         let Some(text) = other.as_str().filter(|s| s.len() >= 20) else {
@@ -436,13 +468,15 @@ fn check_preference_numbers(
     };
     // Trajectory outputs already exclude the prompt. Direct pairs must
     // undergo the same prefix removal as the ordinary spelling.
-    let (a, b) = if let Some(record) = direct {
-        let (_, a, b) = split_pair(record, true, left, right);
-        (a, b)
-    } else {
-        (left, right)
+    let alternate_skip = match prompt {
+        PreferencePrompt::Direct(record) => {
+            let (p, a, b) = split_pair(record, true, left, right);
+            preference_skip(&p, &a, &b, true)?
+        }
+        PreferencePrompt::Grouped(p) => preference_skip(p, &left, &right, true)?,
     };
-    if a == b || empty_response(&a, true) || empty_response(&b, true) {
+    // Two unusable interpretations can have different skip reasons.
+    if alternate_skip.is_none() != usable {
         return Err(invalid(
             "Quote large numbers in DPO text parts as strings to preserve their exact digits.",
         ));
@@ -589,22 +623,8 @@ impl Counts {
         eval: bool,
         dpo_v5: bool,
     ) -> Result<Option<&'static str>> {
-        if empty_response(a, dpo_v5) {
-            return Ok(Some("record needs a non-empty 'chosen' response"));
-        }
-        if empty_response(b, dpo_v5) {
-            return Ok(Some("record needs a non-empty 'rejected' response"));
-        }
-        // Match iter_pairs: discard blank pairs first, then validate every
-        // completion turn. Assistant messages may themselves contain tool calls.
-        if dpo_v5 && a.iter().chain(b).any(|turn| turn["role"] != "assistant") {
-            return Err(invalid("DPO completions must be assistant turns."));
-        }
-        if prompt.is_empty() {
-            return Ok(Some("record needs a prompt for its preference responses"));
-        }
-        if a == b {
-            return Ok(Some("chosen and rejected responses are identical"));
+        if let Some(reason) = preference_skip(prompt, a, b, dpo_v5)? {
+            return Ok(Some(reason));
         }
         self.items += usize::from(!eval);
         for side in [a, b] {
@@ -778,9 +798,6 @@ pub(super) fn measure_rows(
                         || r.get("messages").is_some()
                         || (r["chosen"].is_array() && r["rejected"].is_array()))
                 {
-                    if recipe.dpo_v5 {
-                        check_preference_numbers(&r["chosen"], &r["rejected"], Some(r))?;
-                    }
                     let (p, a, b) = split_pair(
                         r,
                         recipe.dpo_v5,
@@ -788,6 +805,14 @@ pub(super) fn measure_rows(
                         preference_messages(&r["rejected"], "assistant", recipe.dpo_v5),
                     );
                     let skipped = counts.preference(&render, &p, &a, &b, eval, recipe.dpo_v5)?;
+                    if recipe.dpo_v5 {
+                        check_preference_numbers(
+                            &r["chosen"],
+                            &r["rejected"],
+                            PreferencePrompt::Direct(r),
+                            skipped.is_none(),
+                        )?;
+                    }
                     // Older rules counted skipped rows as usable.
                     skipped.filter(|_| recipe.dpo_v5)
                 } else if let Some(score) =
@@ -939,21 +964,23 @@ pub(super) fn measure_rows(
                         "Preference group '{id}' has different prompts on each side."
                     )));
                 }
-                if recipe.dpo_v5 {
-                    check_preference_numbers(
-                        &winner["output"]["turns"],
-                        &loser["output"]["turns"],
-                        None,
-                    )?;
-                }
-                match counts.preference(
+                let skipped = counts.preference(
                     &render,
                     &prompt,
                     &chosen,
                     &preference_messages(&loser["output"]["turns"], "assistant", recipe.dpo_v5),
                     eval,
                     recipe.dpo_v5,
-                )? {
+                )?;
+                if recipe.dpo_v5 {
+                    check_preference_numbers(
+                        &winner["output"]["turns"],
+                        &loser["output"]["turns"],
+                        PreferencePrompt::Grouped(&prompt),
+                        skipped.is_none(),
+                    )?;
+                }
+                match skipped {
                     Some(skipped) if recipe.dpo_v5 => reason = skipped,
                     _ => valid += 1,
                 }

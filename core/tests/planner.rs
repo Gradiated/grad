@@ -779,6 +779,31 @@ fn dpo_checks_ambiguous_numbers_after_stripping_shared_turns() {
 }
 
 #[test]
+fn dpo_skips_pairs_unusable_under_both_numeric_spellings() {
+    let mut req = request(json!({"kind":"dpo"}));
+    req["split"] = json!({"eval_fraction":0});
+    let valid = json!({"prompt":"Q","chosen":"yes","rejected":"no"});
+    let clean = plan(&req, std::slice::from_ref(&valid), 1).unwrap();
+    let answer = |v: Value| json!({"role":"assistant","content":[{"type":"text","text":v}]});
+    let digits = "[18446744073709551616]";
+    let mut row = json!({
+        "chosen":[answer(serde_json::from_str(digits).unwrap())],
+        "rejected":[answer(json!(digits)), answer(json!("extra"))]
+    });
+    let mixed = plan(&req, &[valid.clone(), row.clone()], 1).unwrap();
+    assert_eq!(mixed["usable_records"], 1);
+    assert_eq!(mixed["estimated_tokens"], clean["estimated_tokens"]);
+
+    // A shared first turn would now supply a prompt for two distinct replies.
+    row["chosen"]
+        .as_array_mut()
+        .unwrap()
+        .push(answer(json!("different")));
+    let err = plan(&req, &[valid, row], 1).unwrap_err().to_string();
+    assert!(err.contains("Quote large numbers"), "{err}");
+}
+
+#[test]
 fn dpo_normalizes_text_parts_before_comparing_and_estimating() {
     let mut req = request(json!({"kind":"dpo"}));
     req["split"] = json!({"eval_fraction":0});

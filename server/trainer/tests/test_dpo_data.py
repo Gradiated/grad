@@ -164,3 +164,18 @@ class PreferenceRuleTests(unittest.TestCase):
         self.assertFalse(usable())
         row["chosen"][-1] = answer("different")
         self.assertTrue(usable())
+
+    def test_ambiguous_promptless_row_does_not_discard_valid_pairs(self) -> None:
+        def answer(value):
+            return {"role": "assistant", "content": [{"type": "text", "text": value}]}
+
+        digits = "[18446744073709551616]"
+        valid = {"prompt": "Q", "chosen": "yes", "rejected": "no"}
+        for number in (json.loads(digits), [float(2**64)]):
+            row = {
+                "chosen": [answer(number)],
+                "rejected": [answer(digits), answer("extra")],
+            }
+            dropped = [0]
+            self.assertEqual(len(list(iter_pairs([valid, row], dropped, rule_version="auto@5"))), 1)
+            self.assertEqual(dropped, [1])
