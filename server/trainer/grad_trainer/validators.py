@@ -246,12 +246,23 @@ def _echoed_options(text: str) -> bool:
     first = next(labels, None)
     if first is None or first.start() != 0:
         return False
-    # The benchmark puts its directive on a separate line. A fragment
-    # can include just the last option. An inline quotation needs more evidence.
+    # A standalone benchmark directive can follow a single copied option.
+    # Inside a Markdown quotation, require independent evidence of a list.
     directive = "answer with the letter of the correct option,"
-    last_line = text.rstrip().rpartition("\n")[2].strip().lower()
+    prefix, _, last_line = text.rstrip().rpartition("\n")
+    last_line = last_line.strip().lower()
     if last_line == directive:
-        return True
+        fence = ""
+        for line in prefix.splitlines():
+            line = line.lstrip()
+            if fence:
+                if line.startswith(fence) and not line.strip(fence[0]).strip():
+                    fence = ""
+            elif line.startswith(("```", "~~~")):
+                fence = line[:3]
+        if not fence:
+            return True
+    inline_directive = last_line.endswith(" " + directive)
     line_end = text.find("\n")
     second = ord(first[1]) + 1
     seen_second = False
@@ -269,8 +280,10 @@ def _echoed_options(text: str) -> bool:
             continue
         if text[max(0, pos - 6):pos].lower() in ("option", "choice"):
             continue
-        # Skip two-letter initials like B.C. without consuming the next
-        # expected label. A compact B.U.S. can be B. followed by U.S.
+        # In a flattened benchmark prompt the next label can touch an
+        # initial ("B.C. elegans"). In ordinary prose "B.C." is ambiguous.
+        if inline_directive and ord(marker[1]) == second:
+            return True
         tail = text[marker.end():marker.end() + 4]
         initials = marker[2] == "." and re.match(r"[A-Z]\.", tail)
         if initials and not re.match(r"[A-Z]\.", tail[2:]):
@@ -278,7 +291,7 @@ def _echoed_options(text: str) -> bool:
         if seen_second and ord(marker[1]) == second + 1:
             return True
         if ord(marker[1]) == second:
-            if last_line.endswith(directive) or (first[1] == "A" and not initials):
+            if first[1] == "A" and not initials:
                 return True
             seen_second = True
     return False
