@@ -194,13 +194,13 @@ def _has_text(value: object) -> bool:
 
 
 def _normalize_preference_text(turns: list[dict[str, Any]]) -> None:
-    """Match the planner before comparing or rendering DPO text parts."""
+    """Normalize non-string parts with the planner's version-independent ASCII escapes."""
     # as_messages copies the turn, but its content list still belongs to the source.
     for turn in turns:
         content = turn.get("content")
         if isinstance(content, list):
             turn["content"] = [
-                {**part, "text": str(part["text"])}
+                {**part, "text": ascii(part["text"])}
                 if isinstance(part, dict) and "text" in part and not isinstance(part["text"], str)
                 else part
                 for part in content

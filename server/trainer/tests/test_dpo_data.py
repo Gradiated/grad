@@ -96,6 +96,18 @@ class PreferenceRuleTests(unittest.TestCase):
         def answer(value):
             return [{"role": "assistant", "content": [{"type": "text", "text": value}]}]
 
+        # Nested strings use the same escapes across Python Unicode versions.
+        # Ordinary text, including a literal emoji, remains untouched.
+        for value, escaped, literal in [
+            (["\U0001fae9"], r"['\U0001fae9']", "['\U0001fae9']"),
+            ({"é": ["水"]}, r"{'\xe9': ['\u6c34']}", "{'é': ['水']}"),
+        ]:
+            row = {"prompt": "Q", "chosen": answer(value), "rejected": answer(escaped)}
+            self.assertEqual(list(iter_pairs([row], [0], rule_version="auto@5")), [])
+            row["rejected"] = answer(literal)
+            (pair,) = iter_pairs([row], [0], rule_version="auto@5")
+            self.assertEqual(pair[1:3], (answer(escaped), answer(literal)))
+
         for value in (True, False, None, {"z": [True, None], "a": "it's a test"}):
             row = {"prompt": "Q", "chosen": answer(value), "rejected": answer(json.dumps(value))}
             (pair,) = iter_pairs([row], [0], rule_version="auto@5")

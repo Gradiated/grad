@@ -890,6 +890,8 @@ fn dpo_normalizes_text_parts_before_comparing_and_estimating() {
             json!(["\u{200b}", "\u{ad}", "\u{e0001}"]),
             r"['\u200b', '\xad', '\U000e0001']",
         ),
+        (json!(["\u{1fae9}"]), r"['\U0001fae9']"),
+        (json!({"é": ["水"]}), r"{'\xe9': ['\u6c34']}"),
         (json!([1e-8]), "[1e-08]"),
         (json!(-1e-9), "-1e-09"),
         (
@@ -905,6 +907,8 @@ fn dpo_normalizes_text_parts_before_comparing_and_estimating() {
         let error = plan(&req, &[identical], 1).unwrap_err().to_string();
         assert!(error.contains("identical"), "{error}");
     }
+    let literal = row(json!(["\u{1fae9}"]), json!("['\u{1fae9}']"));
+    assert_eq!(plan(&req, &[literal], 1).unwrap()["usable_records"], 1);
     for (value, rendered) in [
         (json!(true), "True"),
         (json!(false), "False"),

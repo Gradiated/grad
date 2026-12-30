@@ -273,15 +273,10 @@ fn has_target(chat: &[Value]) -> bool {
     })
 }
 
-// The trainer renders content parts with str(). String values inside a list
-// or dictionary use Python's quoted representation, unlike a bare text part.
+// Match Python ascii() for strings nested in lists or dictionaries. This
+// is independent of the runtime's Unicode version. Bare text stays literal.
 fn quoted_text(s: &str) -> String {
-    use std::{fmt::Write, sync::LazyLock};
-    // Python 3.13 repr uses Unicode 15.1. Escape later assignments even if
-    // the regex crate already knows them, along with Other and Separator
-    // characters except ASCII space.
-    static UNPRINTABLE: LazyLock<regex::Regex> =
-        LazyLock::new(|| regex::Regex::new(r"[\p{C}\p{Z}\P{Age=15.1}]").unwrap());
+    use std::fmt::Write;
     let quote = if s.contains('\'') && !s.contains('"') {
         '"'
     } else {
@@ -298,7 +293,7 @@ fn quoted_text(s: &str) -> String {
                 out.push('\\');
                 out.push(c);
             }
-            c if c != ' ' && UNPRINTABLE.is_match(c.encode_utf8(&mut [0; 4])) => {
+            c if c != ' ' && !c.is_ascii_graphic() => {
                 let code = c as u32;
                 if code < 256 {
                     write!(out, "\\x{code:02x}").unwrap();
