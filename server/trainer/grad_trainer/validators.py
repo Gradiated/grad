@@ -38,19 +38,30 @@ _REL_TOL = 1e-6
 _MAX_MATH_DEPTH = 48
 
 _NUMBER_RE = re.compile(r"(?<!\d)-?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)")
-# The possessive *+ repeats match the same text as plain ones here, without cubic backtracking
-# over a long run of asterisks or spaces after "Answer".
+# Only an example cue marks an answer as illustrative. Quotes and Markdown also
+# occur in genuine answers. Possessive repeats prevent backtracking over padding.
 _LABELED_CHOICE_RE = re.compile(
-    r"(?P<final>\b(?:[Ff]inal|FINAL)[ \t]+(?=(?:[Aa]nswer|ANSWER)\b))?(?:[Aa]nswer|ANSWER)"
-    r"(?:\s+is)?\**+\s*+[:：]?\**+\s*+"
-    r"(?:\((?P<parenthesized>[A-Pa-p])\)|\**(?P<bare>[A-HJ-P]|I(?!\s+[a-z]|['’]))\b)"
+    r"""
+    (?P<example>
+        \b(?i:example\b(?:[ \t]++(?:is|was|of)\b)?|e\.g\.)
+        [\s:：,'"`‘“*]*+(?i:the\s++)?
+    )?
+    \b(?i:(?P<final>final\s++)?answer\b(?:\s++is\b)?)
+    \**+\s*+[:：]?\**+\s*+
+    (?:['"`‘“]\s*+(?:(?i:answer)\s*+[:：]\s*+)?)?  # Final answer is "C" or "Answer: C".
+    (?:
+        \((?P<parenthesized>[A-Pa-p])\)
+      | \**+(?P<bare>
+            [A-HJ-P]
+          | I(?!\s++[a-z]|['’][a-z])               # Exclude "I think" and "I'm".
+          | [a-p](?=[ \t*.'"`’”!?]*+(?:\r?\n|$))  # Exclude "answer is a possibility".
+        )\b
+    )
+    """,
+    re.VERBOSE,
 )
-_BARE_CHOICE_PATTERNS = (
-    re.compile(r"^\s*\(?([A-Pa-p])[).:\s]*$"),
-    re.compile(r"^\s*\(?([A-P])[).:]"),
-)
-_CHOICE_QUOTES = {"'": "'", '"': '"', "`": "`", "‘": "’", "“": "”"}
-_CHOICE_QUOTE_END_RE = re.compile(r"\**+[.!?]?(['\"`’”])")
+_BARE_CHOICE_RE = re.compile(r"\(?([A-Pa-p])[).:\s]*")
+_LEADING_CHOICE_RE = re.compile(r"\(?([A-P])[).:]")
 _BOXED_RE = re.compile(r"\\(?:boxed|fbox)\b")
 _BRACE_TOKEN_RE = re.compile(r"\\.|[{}]", re.DOTALL)
 _ANSWER_LINE_RE = re.compile(
@@ -211,13 +222,11 @@ def choice_matches(output: str, reference: str | None) -> bool:
         return False
     text = output.strip()
     first = final = None
+    example_end = 0
     for match in _LABELED_CHOICE_RE.finditer(text):
-        start, end = match.span()
-        if start and (quote := _CHOICE_QUOTES.get(text[start - 1])):
-            closing = _CHOICE_QUOTE_END_RE.match(text, end)
-            # Keep a reply that consists entirely of a quoted answer.
-            if closing and closing.group(1) == quote and (start != 1 or closing.end() != len(text)):
-                continue
+        if match.group("example"):
+            example_end = match.end()
+            continue
         letter = match.group("parenthesized") or match.group("bare")
         if match.group("final"):
             final = letter
@@ -226,11 +235,13 @@ def choice_matches(output: str, reference: str | None) -> bool:
     chosen = final or first
     if chosen is not None:
         return chosen.upper() == want
-    for pattern in _BARE_CHOICE_PATTERNS:
-        match = pattern.search(text)
-        if match:
-            return match.group(1).upper() == want
-    return False
+    if example_end:
+        # A prompt may start with "A. ...". Only score a standalone choice after its example.
+        suffix = text[example_end:].lstrip(""" \t\r\n*.'"`’”!?""")
+        bare = _BARE_CHOICE_RE.fullmatch(suffix)
+    else:
+        bare = _BARE_CHOICE_RE.fullmatch(text) or _LEADING_CHOICE_RE.match(text)
+    return bare is not None and bare.group(1).upper() == want
 
 
 def _read_brace_group(text: str, start: int) -> tuple[str, int] | None:

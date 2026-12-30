@@ -13,7 +13,7 @@ import numpy as np
 
 from helpers import QWEN_ID, Recorder, TorchCase, run_recipe
 
-from grad_trainer.benchmarks import CHOICE_INSTRUCTION
+from grad_trainer.benchmarks import CHOICE_INSTRUCTION, LETTERS
 from grad_trainer.bundles import bundle_directory, read_artifact_bundle
 from grad_trainer.engine import LoraEngine
 from grad_trainer.errors import RecipeConfigError, RecipeDataError
@@ -158,6 +158,7 @@ class ValidatorTests(unittest.TestCase):
             "unclosed boxed groups rescanned": lambda: math_equivalence_matches("1", unclosed),
             "choice asterisks backtracked": lambda: choice_matches("Answer" + "*" * 2_200 + "!", "A"),
             "choice spaces backtracked": lambda: choice_matches("Answer" + " " * 40_000 + "!", "A"),
+            "choice example padding": lambda: choice_matches("Example: " + "*" * 40_000 + "Final answer: !", "A"),
             "bare boxed tail copied": lambda: extract_math_answer("\\boxed" * 110_000) != "\\boxed",
             "tokenizer tail copied": lambda: len(validators._tokenize_math("1 " * 150_000 + letters) or ()) != 150_001,
         }
@@ -247,17 +248,45 @@ class ValidatorTests(unittest.TestCase):
         for text, want in (
             ("Answer: B\nActually, I misread it. Final answer: C", "C"),
             (CHOICE_INSTRUCTION + "\nAnswer: C", "C"),
+            (CHOICE_INSTRUCTION + "\nC", "C"),
+            (CHOICE_INSTRUCTION + "\n(C)", "C"),
+            (CHOICE_INSTRUCTION + "\nC.", "C"),
+            (CHOICE_INSTRUCTION + "\n`Answer: C`", "C"),
+            ("A. one\nB. two\nC. three\n" + CHOICE_INSTRUCTION + "\nC", "C"),
+            ("A. one\nB. two\nC. three\n" + CHOICE_INSTRUCTION, None),
             ("Final answer: C", "C"),
             ("Final answer: B\n**Final answer:** C", "C"),
+            ("Answer: B\nFinal answer: c", "C"),
+            ("Answer: B\nFiNaL AnSwEr: C", "C"),
+            ("Answer: B\nFINAL ANSWER IS C", "C"),
+            ('Answer: B\nFinal answer: "C".', "C"),
+            ("Answer: B\nMy final answer is `Answer: C`.", "C"),
+            ("Answer: B\nFinal answer is a possibility", "B"),
             ("Example: ‘Final answer: B.’ Answer: C", "C"),
+            ("For example ' Answer: B '.\nAnswer: C", "C"),
+            ('Answer: C\nExample: "**Final answer: B**"', "C"),
+            ('Example:\n"Final answer: B"\nAnswer: C', "C"),
+            ("Answer: C\nThe example was 'Final answer: B '", "C"),
+            ("Answer: C\nFor example, the final answer is B.", "C"),
+            ("Answer: C\ne.g., `Final answer: B`", "C"),
+            ("My final answer is `Answer: C`.", "C"),
+            ("My response is 'Answer: C'.", "C"),
+            ("'Answer: C'.", "C"),
+            ("Answer: B\n'Final answer: C'.", "C"),
+            ("My answer is 'Answer: B'. Final answer: C", "C"),
+            ("Example: 'Answer: B'\nC is one option", None),
+            ("Example: 'Answer: B'\nA. first\nB. second", None),
+            ("Explanation only\nC", None),
             ("Answer: B ... Answer: C", "B"),
             ("Answer: B\nThe semifinal answer: C", "B"),
             ("Answer: B\nFinal AnswerC", "B"),
             ("'Answer: B'", "B"),
+            ("'Answer: I'", "I"),
+            ("Answer: I'm not sure", None),
             (CHOICE_INSTRUCTION, None),
         ):
             with self.subTest(text=text):
-                for key in ("B", "C"):
+                for key in LETTERS:
                     self.assertEqual(score(text, key), float(key == want))
 
     def test_math_equivalence(self) -> None:
