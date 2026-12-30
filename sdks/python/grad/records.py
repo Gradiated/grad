@@ -454,6 +454,15 @@ def load_tasks(path: str | Path) -> list[Task]:
 _TASK_MAX_TURNS = "_grad_task_max_turns"
 
 
+def _decode_task_metadata(value: object) -> tuple[dict[str, Any], int | None]:
+    """Separate the SDK turn limit from grader metadata without altering the stored row."""
+    metadata = dict(value) if isinstance(value, Mapping) else {}
+    limit = metadata.pop(_TASK_MAX_TURNS, None)
+    if isinstance(limit, int) and not isinstance(limit, bool) and limit > 0:
+        return metadata, limit
+    return metadata, None
+
+
 @dataclass
 class Task:
     """A prompt to attempt, for evaluations and environment rollouts.
@@ -475,14 +484,9 @@ class Task:
         """Build a task from a dispatched task payload or a dataset record."""
         prompt = data.get("prompt")
         messages = data.get("messages")
-        max_turns = data.get("max_turns")
-        metadata = dict(data.get("metadata") or {})
+        metadata, limit = _decode_task_metadata(data.get("metadata"))
+        max_turns = data.get("max_turns", limit)
         seed = data.get("seed")
-        # Consume the wire setting on the copy so clearing task.max_turns
-        # also clears it on the next upload. Dispatch overrides the dataset.
-        limit = metadata.pop(_TASK_MAX_TURNS, None)
-        if "max_turns" not in data and isinstance(limit, int) and not isinstance(limit, bool) and limit > 0:
-            max_turns = limit
         # Keep seed available to graders that read the original metadata.
         if "seed" not in data and isinstance(metadata.get("seed"), Mapping):
             seed = metadata["seed"]

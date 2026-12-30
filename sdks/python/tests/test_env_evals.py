@@ -933,7 +933,8 @@ class EnvEvalClient(unittest.TestCase):
             "task_index": 0,
             "task_id": records[0]["id"],
             "sample_index": 0,
-            "record": records[0],
+            # A posted output can have arbitrary extra fields, unlike a dataset task.
+            "record": {**records[0], "seed": "fixture-42", "messages": ["stored text"]},
             "input": [{"role": "user", "content": records[0]["prompt"]}],
             "output": "prior-answer",
             "expected_output": records[0]["expected_output"],
