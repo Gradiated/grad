@@ -179,3 +179,17 @@ class PreferenceRuleTests(unittest.TestCase):
             dropped = [0]
             self.assertEqual(len(list(iter_pairs([valid, row], dropped, rule_version="auto@5"))), 1)
             self.assertEqual(dropped, [1])
+
+    def test_partial_numeric_prefix_supplies_the_prompt(self) -> None:
+        def answer(value):
+            return {"role": "assistant", "content": [{"type": "text", "text": value}]}
+
+        digits = "[18446744073709551616]"
+        row = {
+            "chosen": [answer(json.loads(digits)), answer([1e20])],
+            "rejected": [answer(digits), answer("[100000000000000000000]")],
+        }
+        (pair,) = iter_pairs([row], [0], rule_version="auto@5")
+        self.assertEqual(pair[0], [answer(digits)])
+        self.assertEqual(pair[1], [answer("[1e+20]")])
+        self.assertEqual(pair[2], row["rejected"][1:])

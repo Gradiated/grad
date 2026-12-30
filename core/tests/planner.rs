@@ -804,6 +804,42 @@ fn dpo_skips_pairs_unusable_under_both_numeric_spellings() {
 }
 
 #[test]
+fn dpo_detects_a_partial_numeric_prefix_that_supplies_a_prompt() {
+    let mut req = request(json!({"kind":"dpo","model":"test/tiny-qwen3"}));
+    req["split"] = json!({"eval_fraction":0});
+    let answer = |v: Value| json!({"role":"assistant","content":[{"type":"text","text":v}]});
+    let digits = "[18446744073709551616]";
+    let first = answer(serde_json::from_str(digits).unwrap());
+    let last = answer(json!([1e20]));
+    for middle in [vec![], vec![answer(json!("shared"))]] {
+        let mut chosen = vec![first.clone()];
+        let mut rejected = vec![answer(json!(digits))];
+        chosen.extend_from_slice(&middle);
+        rejected.extend_from_slice(&middle);
+        chosen.push(last.clone());
+        rejected.push(answer(json!("[100000000000000000000]")));
+        let mut row = json!({"chosen":chosen, "rejected":rejected});
+        let err = plan(&req, &[row.clone()], 1).unwrap_err().to_string();
+        assert!(err.contains("Quote large numbers"), "{err}");
+
+        // Production templates require a user message. Don't silently skip
+        // the ambiguous row in a mixed dataset and fail later during rendering.
+        let mut production = request(json!({"kind":"dpo"}));
+        production["split"] = req["split"].clone();
+        let valid = json!({"prompt":"Q","chosen":"yes","rejected":"no"});
+        let err = plan(&production, &[valid, row.clone()], 1)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Quote large numbers"), "{err}");
+
+        // Quoting each value as rendered by the trainer removes the ambiguity.
+        row["chosen"][0] = answer(json!(digits));
+        row["chosen"][middle.len() + 1] = answer(json!("[1e+20]"));
+        assert_eq!(plan(&req, &[row], 1).unwrap()["usable_records"], 1);
+    }
+}
+
+#[test]
 fn dpo_normalizes_text_parts_before_comparing_and_estimating() {
     let mut req = request(json!({"kind":"dpo"}));
     req["split"] = json!({"eval_fraction":0});

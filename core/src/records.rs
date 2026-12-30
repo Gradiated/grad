@@ -443,10 +443,16 @@ fn check_preference_numbers(
         write_preference_text(value, &mut normal, None);
         normal != possible
     }
-    // Build the alternate spelling lazily. A longer shared prefix can
-    // consume a completion even when the full conversations differ.
+    // For a usable pair, try the longest possible shared prefix: it could
+    // consume a reply. For a skipped direct pair, try the shortest nonempty
+    // prefix instead. Matching the first turn can supply a missing prompt,
+    // and each later ambiguous turn already provides distinct, nonblank
+    // replies if left unmatched. No need to enumerate combinations.
     let mut alternative = None;
     for (i, (a, b)) in array(chosen).iter().zip(array(rejected)).enumerate() {
+        if i > 0 && !usable && matches!(prompt, PreferencePrompt::Direct(_)) {
+            break;
+        }
         for (j, (x, y)) in array(&a["content"])
             .iter()
             .zip(array(&b["content"]))
