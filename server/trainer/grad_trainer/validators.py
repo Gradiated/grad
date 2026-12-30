@@ -75,6 +75,7 @@ _BARE_CHOICE_RE = re.compile(r"\(?([A-Pa-p])[).:\s]*")
 _LEADING_CHOICE_RE = re.compile(r"\(?([A-P])[).:]")
 _CHOICE_QUOTES = {"'": "'", '"': '"', "`": "`", "‘": "’", "“": "”"}
 _OPTION_MARKER_RE = re.compile(r"(?:^|[\s;])\(?([A-P])([).:])")
+_CHOICE_DIRECTIVE = "answer with the letter of the correct option,"
 _BOXED_RE = re.compile(r"\\(?:boxed|fbox)\b")
 _BRACE_TOKEN_RE = re.compile(r"\\.|[{}]", re.DOTALL)
 _ANSWER_LINE_RE = re.compile(
@@ -294,12 +295,11 @@ def _echoed_options(text: str, suffix: str) -> bool:
         return False
     # A standalone benchmark directive can follow a single copied option.
     # Inside a Markdown quotation, require independent evidence of a list.
-    directive = "answer with the letter of the correct option,"
     prefix, _, last_line = text.rstrip().rpartition("\n")
     last_line = last_line.strip().lower()
-    if last_line == directive and not _inside_choice_code(prefix, suffix):
+    if last_line == _CHOICE_DIRECTIVE and not _inside_choice_code(prefix, suffix):
         return True
-    intro = last_line.removesuffix(directive)
+    intro = last_line.removesuffix(_CHOICE_DIRECTIVE)
     # A colon may belong to a wrapped option ("Dear\nSir:"). Look through
     # closing Markdown for sentence punctuation, excluding abbreviated titles.
     quoted_directive = False
@@ -338,8 +338,16 @@ def _echoed_options(text: str, suffix: str) -> bool:
         if seen_second and ord(marker[1]) == second + 1:
             return True
         if ord(marker[1]) == second:
-            if first[1] == "A" and not initials and not quoted_directive:
-                return True
+            if first[1] == "A" and not initials:
+                if not quoted_directive:
+                    return True
+                # Only the first B can immediately follow a one-word option A.
+                if (
+                    not seen_second
+                    and intro.rstrip() in ("example:", "example：")
+                    and len(text[first.end():pos].split(None, 1)) == 1
+                ):
+                    return True
             seen_second = True
     return False
 
@@ -371,9 +379,24 @@ def choice_matches(output: str, reference: str | None) -> bool:
         return chosen.upper() == want
     if example_end:
         # A leading choice may be the first option of an echoed question.
-        suffix = text[example_end:].lstrip(""" \t\r\n)*.'"`~’”!?""")
+        prefix, tail = text[:example_start], text[example_end:]
+        suffix = tail.lstrip(""" \t\r\n)*.'"`~’”!?""")
         bare = _BARE_CHOICE_RE.fullmatch(suffix)
-        if bare is None and not _echoed_options(text[:example_start], text[example_end:]):
+        # A reply on a fresh line after the benchmark instruction can start
+        # with "C. Earth". Another option marker makes it a possible list.
+        if (
+            bare is None
+            and "\n" in tail[:len(tail) - len(suffix)]
+            and prefix.rstrip().rpartition("\n")[2].strip().lower() == _CHOICE_DIRECTIVE
+        ):
+            leading = _LEADING_CHOICE_RE.match(suffix)
+            if (
+                leading
+                and suffix[leading.end():leading.end() + 1].isspace()
+                and not _OPTION_MARKER_RE.search(suffix, leading.end())
+            ):
+                bare = leading
+        if bare is None and not _echoed_options(prefix, tail):
             bare = _LEADING_CHOICE_RE.match(text)
     else:
         bare = _BARE_CHOICE_RE.fullmatch(text) or _LEADING_CHOICE_RE.match(text)
