@@ -315,16 +315,15 @@ impl Store {
         }
         // Commit the handoff only after the ordinary deletion succeeded. A
         // rolled-back transaction must never authorize irreversible work.
-        if !referenced
-            && matches!(objects, Objects::S3(_))
-            && self.queue_version_purge
-            && crate::purge::eligible(&tx, key).await?
-        {
-            tx.execute(
-                "INSERT INTO grad_version_purge(key) VALUES ($1) ON CONFLICT (key) DO NOTHING",
-                &[&key],
-            )
-            .await?;
+        if let Objects::S3(s3) = objects {
+            if !referenced && self.queue_version_purge && crate::purge::eligible(&tx, key).await? {
+                tx.execute(
+                    "INSERT INTO grad_version_purge(key,bucket) VALUES ($1,$2)
+                     ON CONFLICT (bucket,key) DO NOTHING",
+                    &[&key, &s3.bucket],
+                )
+                .await?;
+            }
         }
         if queued {
             tx.execute("DELETE FROM grad_content_cleanup WHERE key=$1", &[&key])

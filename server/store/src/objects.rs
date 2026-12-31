@@ -41,6 +41,7 @@ pub enum Objects {
 /// Sign URLs against their destination. Rewriting the hostname after signing
 /// invalidates SigV4, even when both origins point to the same storage.
 pub struct S3Clients {
+    pub(crate) bucket: String,
     region: String,
     internal: Arc<AmazonS3>,
     public: Arc<AmazonS3>,
@@ -48,6 +49,9 @@ pub struct S3Clients {
 }
 impl S3Clients {
     fn new(builder: AmazonS3Builder, public_endpoint: Option<String>) -> Result<Self, StoreError> {
+        let bucket = builder
+            .get_config_value(&object_store::aws::AmazonS3ConfigKey::Bucket)
+            .ok_or(StoreError::Configuration)?;
         let region = builder
             .get_config_value(&object_store::aws::AmazonS3ConfigKey::Region)
             .unwrap_or_else(|| "us-east-1".to_owned());
@@ -69,6 +73,7 @@ impl S3Clients {
             None => internal.clone(),
         };
         Ok(Self {
+            bucket,
             region,
             internal,
             public,

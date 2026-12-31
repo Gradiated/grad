@@ -70,13 +70,9 @@ pub(crate) async fn eligible(tx: &Transaction<'_>, key: &str) -> Result<bool, St
             *sha,
             "SELECT FROM grad_deleted_media WHERE workspace_id=$1 AND sha256=$2",
         ),
-        ["uploads", ws, sha] => (
-            *ws,
-            *sha,
-            "SELECT FROM grad_jobs WHERE workspace_id=$1
-            AND kind='import' AND finished_at IS NOT NULL AND payload ? 'dataset_id'
-            AND payload#>>'{source,kind}'='upload' AND payload->'source'->>'sha256'=$2 LIMIT 1",
-        ),
+        // A presigned PUT can race the staging sweeper's HEAD and DELETE.
+        // A subsequent marker is never proof that every upload was stale.
+        ["uploads", ..] => return Ok(false),
         _ => return Ok(false),
     };
     Ok(uuid::Uuid::parse_str(ws).is_ok() && tx.query_opt(query, &[&ws, &id]).await?.is_some())
@@ -93,7 +89,7 @@ impl Store {
         // batches that would silently defeat the circuit breaker.
         let rows = client
             .query(
-                "SELECT key,retry_at<=now() FROM grad_version_purge ORDER BY retry_at LIMIT 1001",
+                "SELECT key,retry_at<=now(),bucket FROM grad_version_purge ORDER BY retry_at LIMIT 1001",
                 &[],
             )
             .await?;
@@ -107,10 +103,20 @@ impl Store {
                 break;
             }
             let key: &str = row.get(0);
+            let bucket: &str = row.get(2);
+            if bucket != s3.bucket {
+                eprintln!(
+                    "version_purge bucket mismatch key_sha256={}",
+                    crate::blobs::hash(key)
+                );
+                failed = true;
+                client.execute("UPDATE grad_version_purge SET retry_at=now()+interval '5 minutes' WHERE key=$1 AND bucket=$2",&[&key,&bucket]).await?;
+                continue;
+            }
             let tx = client.transaction().await?;
             if !tx.query_one("SELECT pg_try_advisory_xact_lock(hashtextextended($1,0))",
                 &[&format!("blob:{key}")]).await?.get::<_,bool>(0)
-                || tx.query_opt("SELECT FROM grad_version_purge WHERE key=$1 AND retry_at<=now() FOR UPDATE SKIP LOCKED",&[&key]).await?.is_none() {
+                || tx.query_opt("SELECT FROM grad_version_purge WHERE key=$1 AND bucket=$2 AND retry_at<=now() FOR UPDATE SKIP LOCKED",&[&key,&bucket]).await?.is_none() {
                 continue;
             }
             // Older attempts can expire while the next attempt is running.
@@ -118,11 +124,11 @@ impl Store {
             if tx
                 .execute(
                     "UPDATE grad_version_purge SET retry_at=now()+interval '5 minutes'
-                WHERE key=$1 AND split_part(key,'/',3)='jobs' AND EXISTS (
+                WHERE key=$1 AND bucket=$2 AND split_part(key,'/',3)='jobs' AND EXISTS (
                     SELECT FROM grad_jobs WHERE id=split_part($1,'/',4)
                     AND workspace_id=split_part($1,'/',2) AND kind='train' AND finished_at IS NULL
                 )",
-                    &[&key],
+                    &[&key, &bucket],
                 )
                 .await?
                 > 0
@@ -149,9 +155,12 @@ impl Store {
                     deferred => {
                         // A reference alone does not prove a new version exists.
                         // Holds can be transient, so preserve the hidden deletion.
-                        tx.execute("UPDATE grad_version_purge SET retry_at=now()+interval '5 minutes' WHERE key=$1",&[&key]).await?;
+                        tx.execute("UPDATE grad_version_purge SET retry_at=now()+interval '5 minutes' WHERE key=$1 AND bucket=$2",&[&key,&bucket]).await?;
                         tx.commit().await?;
-                        if deferred.is_err() {
+                        if matches!(deferred, Ok(PurgeOutcome::NullVersion)) {
+                            failed = true;
+                            eprintln!("version_purge operator required for null version key_sha256={digest}");
+                        } else if deferred.is_err() {
                             failed = true;
                             eprintln!("version_purge deferred key_sha256={digest}");
                         } else {
@@ -161,8 +170,11 @@ impl Store {
                     }
                 }
             }
-            tx.execute("DELETE FROM grad_version_purge WHERE key=$1", &[&key])
-                .await?;
+            tx.execute(
+                "DELETE FROM grad_version_purge WHERE key=$1 AND bucket=$2",
+                &[&key, &bucket],
+            )
+            .await?;
             tx.commit().await?;
         }
         if failed {

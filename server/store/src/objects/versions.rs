@@ -13,6 +13,7 @@ pub(crate) enum PurgeOutcome {
     Verified,
     Replaced,
     Referenced,
+    NullVersion,
 }
 
 // Never delete a marker: even an interrupted purge must leave old data hidden.
@@ -50,8 +51,6 @@ fn hidden_versions(xml: &str, key: &str) -> Result<History, StoreError> {
             ("DeleteMarker", "false") => (),
             ("Version", "false") => {
                 let id = field("VersionId")?;
-                // S3 uses the literal ID "null" for pre-versioning data. Always
-                // pass it explicitly, just like every other hidden version.
                 if id.is_empty() {
                     return Err(StoreError::Storage);
                 }
@@ -137,6 +136,11 @@ impl S3Clients {
             return Ok(PurgeOutcome::Referenced);
         }
         let path = Objects::path(key)?;
+        // Suspending versioning lets a subsequent PUT replace the mutable
+        // null version after listing. Never issue a DELETE for that ID.
+        if versions.iter().any(|id| id == "null") {
+            return Ok(PurgeOutcome::NullVersion);
+        }
         for id in versions {
             self.version_request(Method::DELETE, &path, &[("versionId", &id)])
                 .await?;

@@ -611,12 +611,12 @@ permissions. Test with disposable data before enabling this irreversible mode.
 After a successful S3 delete, maintenance queues eligible keys. The worker
 checks the workspace against dataset deletion records, expired evaluations,
 retired training media,
-finished dataset jobs, completed import uploads or expired intermediate run
+finished dataset and import job outputs or expired intermediate run
 checkpoints. It locks and checks references again, requires a current delete
 marker before deleting any data versions and verifies the exact key afterward.
 A reused key with a live version blocks deletion. Released artifacts and best
-and final checkpoints are excluded. Objects deleted before activation, unused
-uploads without an import and files without ownership evidence keep the
+and final checkpoints are excluded. Objects deleted before activation, all
+staged uploads and files without ownership evidence keep the
 bucket lifecycle. Orphan scans still control when untracked files are found.
 
 Monitor nonzero exits and the age of the oldest queued request in
@@ -643,9 +643,20 @@ Pod Identity and S3. With external networking, enforce equivalent isolation.
 
 The worker retries hidden versions while a temporary reference exists.
 A live replacement retires the stale request without erasing any versions.
-Shared staging keys remain on age-checked orphan cleanup, even
-when a dataset is deleted. The worker can purge a hidden pre-versioning
-object by its explicit S3 version ID `null`.
+Never grant the worker access to `uploads/`. A presigned PUT can replace a
+staged file between the age check and the ordinary S3 delete. The delete
+can hide that replacement. The worker excludes all staged uploads from
+permanent deletion, even after a completed import. The ordinary orphan
+sweep defaults to seven days. Configure bucket lifecycle expiration for
+noncurrent versions separately. Workspace retention does not shorten it.
+
+Apply migration 0063 before enabling the worker. Purge requests identify the
+bucket that accepted the delete. Drain requests before switching buckets.
+Mismatched or unknown buckets and mutable `null` versions require operator
+review. Restore the original bucket configuration or reconcile the affected
+keys independently. Never retarget queued requests to a replacement bucket.
+The worker does not delete `null` versions, which a PUT can replace if
+versioning is suspended.
 
 The CronJob schedules only on nodes labelled
 `gradiated.com.node-restriction.kubernetes.io/purge-egress=verified`.

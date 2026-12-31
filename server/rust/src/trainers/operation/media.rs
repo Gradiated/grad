@@ -3,7 +3,7 @@
 use super::*;
 use std::collections::BTreeMap;
 
-fn invalid_media() -> Problem {
+pub(super) fn invalid_media() -> Problem {
     invalid(
         "invalid_media",
         "Use an uploaded media ID or inline base64 PNG, JPEG, WebP or WAV.",
@@ -151,12 +151,7 @@ impl Media {
     }
 }
 
-pub(super) async fn validate(
-    state: &AppState,
-    ws: &str,
-    trainer: &Value,
-    body: &Value,
-) -> Result<Vec<String>> {
+pub(super) fn validate(trainer: &Value, body: &Value) -> Result<BTreeMap<String, &'static str>> {
     let mut media = Media::default();
     for row in body
         .get("data")
@@ -167,25 +162,7 @@ pub(super) async fn validate(
     {
         media.datum(trainer, row)?;
     }
-    let ids: Vec<_> = media.refs.keys().cloned().collect();
-    if !ids.is_empty() {
-        let stored = state
-            .store
-            .trainer_media(ws, &ids)
-            .await
-            .map_err(|e| match e {
-                StoreError::NotFound => {
-                    Problem::missing("media", "media_not_found", "referenced media")
-                }
-                _ => e.into(),
-            })?;
-        for id in &ids {
-            if stored[id]["kind"] != media.refs[id] {
-                return Err(invalid_media());
-            }
-        }
-    }
-    Ok(ids)
+    Ok(media.refs)
 }
 
 /// Base64 data contributes a bounded media reservation, never a token for
