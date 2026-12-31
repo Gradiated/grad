@@ -34,14 +34,16 @@ use std::{
 use subtle::ConstantTimeEq;
 use time::OffsetDateTime;
 
-struct Settings {
+pub(crate) struct Settings {
     token: Option<[u8; 32]>,
     by_workspace: bool,
     port: Option<u16>,
 }
 
 impl Settings {
-    fn read(value: impl Fn(&str) -> Option<String>) -> Result<Option<Self>, ServerError> {
+    pub(crate) fn read(
+        value: impl Fn(&str) -> Option<String>,
+    ) -> Result<Option<Self>, ServerError> {
         let flag = |name, default| match value(name).as_deref() {
             Some("true" | "1") => Ok(true),
             Some("false" | "0") => Ok(false),
@@ -59,13 +61,28 @@ impl Settings {
                     .ok_or(Invalid("METRICS_PORT must be between 1 and 65535"))
             })
             .transpose()?;
-        let token = value("METRICS_TOKEN")
-            .filter(|s| !s.is_empty())
-            .map(|s| Sha256::digest(s).into());
+        let raw_token = value("METRICS_TOKEN").filter(|s| !s.is_empty());
+        let token = raw_token.as_deref().map(str::trim);
+        if token == Some("") {
+            return Err(Invalid("METRICS_TOKEN cannot contain only whitespace."));
+        }
+        let by_workspace = flag("METRICS_WORKSPACE_LABEL", false)?;
+        // Only a dedicated listener may serve anonymous scrapes.
+        if port.is_none() && token.is_none() {
+            const MISSING: &str =
+                "Set METRICS_TOKEN for API-port scrapes or METRICS_PORT for a dedicated listener.";
+            if value("METRICS_ENABLED").is_some() {
+                return Err(Invalid(MISSING));
+            }
+            eprintln!(
+                "Metrics disabled. {MISSING} Set METRICS_ENABLED=false to silence this warning."
+            );
+            return Ok(None);
+        }
         Ok(Some(Self {
             port,
-            token,
-            by_workspace: flag("METRICS_WORKSPACE_LABEL", false)?,
+            token: token.map(|s| Sha256::digest(s).into()),
+            by_workspace,
         }))
     }
 }
@@ -278,9 +295,10 @@ pub(crate) fn attach(
     store: Store,
     billing: Arc<crate::billing::Billing>,
     health: Arc<crate::maintenance::Health>,
-) -> Result<Listeners, ServerError> {
-    let Some(settings) = Settings::read(|key| std::env::var(key).ok())? else {
-        return Ok((app, None));
+    settings: Option<Settings>,
+) -> Listeners {
+    let Some(settings) = settings else {
+        return (app, None);
     };
     let port = settings.port;
     let probe = Arc::new(Probe::default());
@@ -303,10 +321,10 @@ pub(crate) fn attach(
         .route("/metrics/queue", get(queue))
         .route_layer(middleware::from_fn_with_state(state.clone(), authorize))
         .with_state(state);
-    Ok(match port {
+    match port {
         Some(port) => (app, Some((port, metrics))),
         None => (app.merge(metrics), None),
-    })
+    }
 }
 
 async fn authorize(State(state): State<Arc<Metrics>>, req: Request, next: Next) -> Response {
@@ -315,7 +333,8 @@ async fn authorize(State(state): State<Arc<Metrics>>, req: Request, next: Next) 
         let valid = headers
             .next()
             .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.split_once(' '))
+            .and_then(|s| s.split_once([' ', '\t']))
+            .map(|(scheme, token)| (scheme, token.trim()))
             .filter(|(scheme, token)| scheme.eq_ignore_ascii_case("bearer") && !token.is_empty())
             .is_some_and(|(_, token)| bool::from(expected.ct_eq(&Sha256::digest(token))));
         if !valid || headers.next().is_some() {
@@ -1436,11 +1455,34 @@ mod tests {
     }
 
     #[test]
+    fn api_metrics_require_a_token() {
+        assert!(Settings::read(|_| None).unwrap().is_none());
+        assert!(Settings::read(|k| (k == "METRICS_TOKEN").then(String::new))
+            .unwrap()
+            .is_none());
+        for port in [None, Some("9464")] {
+            assert!(matches!(
+                Settings::read(|k| match k {
+                    "METRICS_PORT" => port.map(str::to_owned),
+                    "METRICS_TOKEN" => Some("  ".into()),
+                    _ => None,
+                }),
+                Err(Invalid("METRICS_TOKEN cannot contain only whitespace."))
+            ));
+        }
+        let dedicated = Settings::read(|k| (k == "METRICS_PORT").then(|| "9464".into()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(dedicated.port, Some(9464));
+        assert!(dedicated.token.is_none() && !dedicated.by_workspace);
+    }
+
+    #[test]
     fn settings_validate_ports_and_flags() {
-        let settings = Settings::read(|_| None).unwrap().unwrap();
-        assert!(settings.port.is_none() && settings.token.is_none() && !settings.by_workspace);
         for (name, value) in [
             ("METRICS_ENABLED", "maybe"),
+            ("METRICS_ENABLED", "true"),
+            ("METRICS_ENABLED", "1"),
             ("METRICS_PORT", "0"),
             ("METRICS_PORT", "65536"),
             ("METRICS_WORKSPACE_LABEL", "?"),

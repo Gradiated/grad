@@ -78,6 +78,7 @@ async fn price_check_usage_and_heartbeat() {
     let Ok(url) = std::env::var("GRAD_TEST_DATABASE_URL") else {
         return;
     };
+    grad_test_stack::enable_test_metrics();
     let (db, conn) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
         .await
         .unwrap();
@@ -128,9 +129,6 @@ async fn exercise(url: String) {
     let key = synthetic();
     let worker = synthetic();
     for var in [
-        "METRICS_TOKEN",
-        "METRICS_PORT",
-        "METRICS_ENABLED",
         "GRAD_INFERENCE_BASE_URL",
         "GRAD_JUDGE_BASE_URL",
         "GRAD_CLOUD_GATEWAY_URL",
@@ -280,6 +278,7 @@ async fn exercise(url: String) {
         .unwrap();
     let degraded = client
         .get(&metrics_url)
+        .bearer_auth(grad_test_stack::METRICS_TOKEN)
         .timeout(std::time::Duration::from_secs(3))
         .send()
         .await
@@ -310,6 +309,7 @@ async fn exercise(url: String) {
     tokio::time::sleep(std::time::Duration::from_secs(5)).await;
     let metrics = client
         .get(&metrics_url)
+        .bearer_auth(grad_test_stack::METRICS_TOKEN)
         .send()
         .await
         .unwrap()
