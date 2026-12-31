@@ -261,10 +261,11 @@ impl Issuer {
                 {
                     return error("invalid_grant");
                 }
-                if scope.trim().is_empty()
-                    || !scope
-                        .split_whitespace()
-                        .all(|s| matches!(s, "models:deploy" | "models:read" | "keys:manage"))
+                if scope != "playground:issue"
+                    && (scope.trim().is_empty()
+                        || !scope
+                            .split_whitespace()
+                            .all(|s| matches!(s, "models:deploy" | "models:read" | "keys:manage")))
                 {
                     return error("invalid_scope");
                 }
@@ -290,8 +291,7 @@ mod tests {
     use crate::cloud::{authorized, deploy::Deployments};
     use axum::http::Method;
 
-    #[test]
-    fn delegated_users_can_publish_only_in_their_workspace() -> Result<()> {
+    fn delegated_claims(scope: &str) -> Result<Value> {
         let issuer = Issuer::new("http://fixture.local")?;
         let subject = issuer.access(
             "gradiated-console",
@@ -313,13 +313,45 @@ mod tests {
                 ("resource", issuer.internal.as_str()),
                 ("subject_token_type", ACCESS_TOKEN),
                 ("subject_token", subject.as_str()),
-                ("scope", "models:deploy"),
+                ("scope", scope),
             ])
             .finish();
         let (status, axum::Json(response)) = issuer.exchange(form.as_bytes())?;
         assert_eq!(status, 200);
         let token = response["access_token"].as_str().expect("access token");
-        let claims = issuer.internal_claims(token).expect("delegation");
+        Ok(issuer.internal_claims(token).expect("delegation"))
+    }
+
+    #[test]
+    fn playground_issuance_is_workspace_bound_and_separate_from_models() -> Result<()> {
+        let mut deployments = Deployments::default();
+        let route = "a/playground-credentials";
+        for scope in ["models:read", "models:deploy"] {
+            let claims = delegated_claims(scope)?;
+            assert_eq!(
+                deployments
+                    .handle(&Method::POST, route, Some(claims), &Value::Null)
+                    .0,
+                403
+            );
+        }
+        let claims = delegated_claims("playground:issue")?;
+        assert!(!authorized("/api/internal/v1/billing/check", Some(&claims)));
+        let mut status = |method, path| {
+            deployments
+                .handle(&method, path, Some(claims.clone()), &Value::Null)
+                .0
+        };
+        assert_eq!(status(Method::POST, route), 201);
+        assert_eq!(status(Method::POST, "b/playground-credentials"), 404);
+        assert_eq!(status(Method::GET, "a/member"), 403);
+        assert_eq!(status(Method::POST, "a/models/support/versions"), 403);
+        Ok(())
+    }
+
+    #[test]
+    fn delegated_users_can_publish_only_in_their_workspace() -> Result<()> {
+        let claims = delegated_claims("models:deploy")?;
         assert!(!authorized("/api/internal/v1/billing/check", Some(&claims)));
         let mut deployments = Deployments::default();
         let artifact = json!({"artifact":"support@1"});

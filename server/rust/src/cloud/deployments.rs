@@ -26,6 +26,18 @@ pub(crate) fn routes() -> Router<AppState> {
         .route("/deployments/playground-credential", post(forward))
 }
 
+const PLAYGROUND_SCOPE: &str = "playground:issue";
+
+fn delegated_scope(method: &Method, route: &str) -> &'static str {
+    if method == Method::POST && route.ends_with("/deployments/playground-credential") {
+        PLAYGROUND_SCOPE
+    } else if method == Method::GET {
+        "models:read"
+    } else {
+        "models:deploy"
+    }
+}
+
 async fn forward(
     State(state): State<AppState>,
     Extension(user): Extension<Principal>,
@@ -54,7 +66,8 @@ async fn forward(
     }
     let mut url = transport::internal("/api/internal/v1/training/workspaces")?;
     let route = path.as_str();
-    let playground = route.ends_with("/playground-credential");
+    let scope = delegated_scope(&method, route);
+    let playground = scope == PLAYGROUND_SCOPE;
     let write = method != Method::GET && !playground;
     {
         let mut segments = url.path_segments_mut().map_err(|_| Problem::internal())?;
@@ -109,15 +122,7 @@ async fn forward(
             return Err(Problem::invalid("Invalid deployment request."));
         }
     }
-    let secret = transport::authorize(
-        if write {
-            "models:deploy"
-        } else {
-            "models:read"
-        },
-        Some(raw.secret),
-    )
-    .await?;
+    let secret = transport::authorize(scope, Some(raw.secret)).await?;
     let (status, response) = transport::send(
         method,
         url,
@@ -182,6 +187,23 @@ pub(super) fn product_error(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn only_playground_issuance_requests_the_issue_scope() {
+        let route = "/v1/deployments/playground-credential";
+        assert_eq!(delegated_scope(&Method::POST, route), "playground:issue");
+        assert_eq!(delegated_scope(&Method::GET, route), "models:read");
+        assert_eq!(
+            delegated_scope(&Method::GET, "/v1/deployments/identity"),
+            "models:read"
+        );
+        let versions = "/v1/deployments/models/{model}/versions";
+        assert_eq!(delegated_scope(&Method::POST, versions), "models:deploy");
+        assert_eq!(
+            delegated_scope(&Method::PUT, "/v1/deployments/models/{model}/production"),
+            "models:deploy"
+        );
+    }
 
     #[test]
     fn delegated_auth_is_distinct_from_user_login_and_billing() {
