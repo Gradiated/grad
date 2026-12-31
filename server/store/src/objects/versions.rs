@@ -23,6 +23,11 @@ pub(crate) enum PurgeOutcome {
 // Re-list from the beginning after a batch. Deleting the exact immutable
 // versions advances the first page without relying on a stale cursor.
 const VERSION_BATCH: usize = 32;
+// Bound both requests and elapsed time while the blob lock is held. Exceeding
+// either limit leaves the intent queued for retry and surfaces a worker error.
+const MAX_HISTORY_PAGES: usize = 10;
+const HISTORY_TIMEOUT: Duration = Duration::from_secs(10);
+
 fn history_page(
     xml: &str,
     key: &str,
@@ -88,10 +93,12 @@ fn history_page(
     if !hidden && (!versions.is_empty() || truncated) {
         return Err(StoreError::Storage);
     }
+    // A backend ignoring version-id-marker may skip the entire target key.
+    // Only the initial listing can establish absence without an exact match.
+    if (continued || truncated) && !saw_marker && versions.is_empty() {
+        return Err(StoreError::Storage);
+    }
     if truncated && versions.is_empty() {
-        if !saw_marker {
-            return Err(StoreError::Storage);
-        }
         return Ok(Next(
             field("NextVersionIdMarker")
                 .ok_or(StoreError::Storage)?
@@ -143,10 +150,16 @@ impl S3Clients {
     }
 
     async fn hidden(&self, key: &str) -> Result<History, StoreError> {
+        tokio::time::timeout(HISTORY_TIMEOUT, self.list_hidden(key))
+            .await
+            .map_err(|_| StoreError::Storage)?
+    }
+
+    async fn list_hidden(&self, key: &str) -> Result<History, StoreError> {
         let mut cursors = std::collections::HashSet::new();
         let mut cursor: Option<String> = None;
-        loop {
-            let mut params = vec![("versions", ""), ("prefix", key), ("max-keys", "100")];
+        for _ in 0..MAX_HISTORY_PAGES {
+            let mut params = vec![("versions", ""), ("prefix", key), ("max-keys", "1000")];
             if let Some(id) = cursor.as_deref() {
                 params.extend([("key-marker", key), ("version-id-marker", id)]);
             }
@@ -162,6 +175,7 @@ impl S3Clients {
                 Next(_) => return Err(StoreError::Storage),
             }
         }
+        Err(StoreError::Storage)
     }
 
     pub(crate) async fn purge_hidden(
@@ -212,6 +226,29 @@ mod tests {
         history_page(xml, key, false)?
             .break_value()
             .ok_or(StoreError::Storage)
+    }
+
+    #[test]
+    fn continuation_requires_evidence_for_the_exact_key() {
+        let page = |entries: &str| {
+            format!("<ListVersionsResult><IsTruncated>false</IsTruncated>{entries}</ListVersionsResult>")
+        };
+        let marker = "<DeleteMarker><Key>k</Key><IsLatest>false</IsLatest></DeleteMarker>";
+        for xml in [page(""), page(&marker.replace(">k<", ">k2<"))] {
+            assert_eq!(hidden_versions(&xml, "k").unwrap(), History::Hidden(vec![]));
+            assert!(history_page(&xml, "k", true).is_err());
+        }
+        assert_eq!(
+            history_page(&page(marker), "k", true).unwrap(),
+            Done(History::Hidden(vec![]))
+        );
+        let truncated = format!("<ListVersionsResult><IsTruncated>true</IsTruncated><NextKeyMarker>k</NextKeyMarker><NextVersionIdMarker>m</NextVersionIdMarker>{marker}</ListVersionsResult>");
+        assert_eq!(
+            history_page(&truncated, "k", true).unwrap(),
+            Next("m".into())
+        );
+        assert!(history_page(&truncated, "k", false).is_err());
+        assert!(history_page(&truncated.replace(marker, ""), "k", true).is_err());
     }
 
     #[test]
