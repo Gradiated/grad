@@ -54,42 +54,61 @@ def _parse_marker_stats(text: str) -> tuple[int, int, int, list[str]] | None:
     return msgs, assts, tools, names
 
 
-def _strip_embedded_marker(msg: dict[str, Any]) -> tuple[dict[str, Any], tuple[int, int, int, list[str]] | None]:
-    """Remove any trailing compaction marker/summary footer embedded in a ``role='user'`` prefix."""
+def _strip_embedded_marker(
+    msg: dict[str, Any],
+) -> tuple[dict[str, Any], tuple[int, int, int, list[str]] | None, str | None]:
+    """Remove trailing compaction marker/summary footers from a ``role='user'`` prefix.
+
+    Returns the cleaned message, any prior omitted-count stats, and the text of a
+    prior ``[Conversation summary]`` footer, so a later compaction can preserve it
+    instead of silently dropping what the earlier summary recorded.
+    """
     content = msg.get("content")
     if isinstance(content, str):
-        stats = _parse_marker_stats(content)
-        if stats is not None:
-            idx = content.rfind(f"\n\n{_COMPACTED_HISTORY_PREFIX}")
+        stats: tuple[int, int, int, list[str]] | None = None
+        prior_summary: str | None = None
+        text = content
+        parsed = _parse_marker_stats(text)
+        if parsed is not None:
+            idx = text.rfind(f"\n\n{_COMPACTED_HISTORY_PREFIX}")
             if idx >= 0:
-                cleaned = dict(msg)
-                cleaned["content"] = content[:idx]
-                return cleaned, stats
-            if content.startswith(_COMPACTED_HISTORY_PREFIX):
-                cleaned = dict(msg)
-                cleaned["content"] = ""
-                return cleaned, stats
-        idx_sum = content.rfind(f"\n\n{_COMPACTED_SUMMARY_PREFIX}")
+                stats, text = parsed, text[:idx]
+            elif text.startswith(_COMPACTED_HISTORY_PREFIX):
+                stats, text = parsed, ""
+        idx_sum = text.rfind(f"\n\n{_COMPACTED_SUMMARY_PREFIX}")
         if idx_sum >= 0:
-            cleaned = dict(msg)
-            cleaned["content"] = content[:idx_sum]
-            return cleaned, None
-        return msg, None
+            prior_summary = text[idx_sum + len(f"\n\n{_COMPACTED_SUMMARY_PREFIX}") :].strip() or None
+            text = text[:idx_sum]
+        elif text.startswith(_COMPACTED_SUMMARY_PREFIX):
+            prior_summary = text[len(_COMPACTED_SUMMARY_PREFIX) :].strip() or None
+            text = ""
+        if stats is None and prior_summary is None and text == content:
+            return msg, None, None
+        cleaned = dict(msg)
+        cleaned["content"] = text
+        return cleaned, stats, prior_summary
     if isinstance(content, list) and content:
         parts = [copy.deepcopy(p) for p in content]
-        last = parts[-1]
-        if isinstance(last, Mapping) and last.get("type") == "text" and isinstance(last.get("text"), str):
+        stats = None
+        prior_summary = None
+        while parts:
+            last = parts[-1]
+            if not (isinstance(last, Mapping) and last.get("type") == "text" and isinstance(last.get("text"), str)):
+                break
             text = last["text"]
-            stats = _parse_marker_stats(text)
-            if stats is not None and text.startswith(_COMPACTED_HISTORY_PREFIX):
-                cleaned = dict(msg)
-                cleaned["content"] = parts[:-1]
-                return cleaned, stats
-            if text.startswith(_COMPACTED_SUMMARY_PREFIX):
-                cleaned = dict(msg)
-                cleaned["content"] = parts[:-1]
-                return cleaned, None
-    return msg, None
+            parsed = _parse_marker_stats(text)
+            if parsed is not None and text.startswith(_COMPACTED_HISTORY_PREFIX):
+                stats = parsed
+            elif text.startswith(_COMPACTED_SUMMARY_PREFIX):
+                prior_summary = text[len(_COMPACTED_SUMMARY_PREFIX) :].strip() or None
+            else:
+                break
+            parts = parts[:-1]
+        if stats is not None or prior_summary is not None:
+            cleaned = dict(msg)
+            cleaned["content"] = parts
+            return cleaned, stats, prior_summary
+    return msg, None, None
 
 
 def _attach_marker(prefix: list[dict[str, Any]], marker_text: str) -> list[dict[str, Any]]:
@@ -365,11 +384,16 @@ class ContextCompactor:
 
         clean_prefix = list(prefix)
         prior_stats: tuple[int, int, int, list[str]] | None = None
+        prior_summary: str | None = None
         if clean_prefix and clean_prefix[-1].get("role") == "user":
-            clean_prefix[-1], prior_stats = _strip_embedded_marker(clean_prefix[-1])
+            clean_prefix[-1], prior_stats, prior_summary = _strip_embedded_marker(clean_prefix[-1])
 
         if self.strategy == "summarize":
-            summary_text = self._run_summarizer(middle)
+            older = middle
+            if prior_summary:
+                # Fold the earlier summary into the new one instead of dropping it.
+                older = [{"role": "user", "content": f"{_COMPACTED_SUMMARY_PREFIX}{prior_summary}"}, *middle]
+            summary_text = self._run_summarizer(older)
             if summary_text:
                 out = _attach_marker(clean_prefix, f"{_COMPACTED_SUMMARY_PREFIX}{summary_text}") + suffix
                 return CompactionResult(
@@ -382,6 +406,8 @@ class ContextCompactor:
 
         # sliding_window (or fallback from summarize / truncate_tools)
         marker_text = self._sliding_window_marker_text(middle, prior_stats=prior_stats)
+        if prior_summary:
+            clean_prefix = _attach_marker(clean_prefix, f"{_COMPACTED_SUMMARY_PREFIX}{prior_summary}")
         out = _attach_marker(clean_prefix, marker_text) + suffix
         return CompactionResult(
             messages=out,

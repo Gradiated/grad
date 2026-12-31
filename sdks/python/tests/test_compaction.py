@@ -201,6 +201,70 @@ class CompactionTests(unittest.TestCase):
         fallback3 = ContextCompactor(max_context_tokens=50, compact_at=0.5, keep_recent_turns=1, strategy="summarize")
         self.assertEqual(fallback3.compact(msgs, force=True).strategy, "sliding_window")
 
+    def test_second_summarize_compaction_keeps_prior_summary(self) -> None:
+        seen: list[list[dict[str, Any]]] = []
+
+        def summarizer(older: list[dict[str, Any]]) -> str:
+            seen.append(older)
+            return " | ".join(str(m.get("content", "")) for m in older)
+
+        compactor = ContextCompactor(
+            max_context_tokens=50,
+            compact_at=0.5,
+            keep_recent_turns=1,
+            strategy="summarize",
+            summarizer=summarizer,
+            token_counter=lambda ms: sum(len(str(m.get("content", ""))) for m in ms),
+        )
+        first = compactor.compact(
+            [
+                {"role": "user", "content": "initial task"},
+                {"role": "assistant", "content": "first finding: orders table has 3 rows"},
+                {"role": "assistant", "content": "latest one"},
+            ],
+            force=True,
+        )
+        self.assertTrue(first.compacted)
+        self.assertIn("first finding", first.messages[0]["content"])
+
+        second = compactor.compact(
+            [
+                *first.messages,
+                {"role": "assistant", "content": "second finding: refunds table is empty"},
+                {"role": "assistant", "content": "latest two"},
+            ],
+            force=True,
+        )
+        self.assertTrue(second.compacted)
+        # The summarizer received the prior summary first, so it could fold it in,
+        # and the compacted history still records the first finding.
+        self.assertTrue(str(seen[-1][0]["content"]).startswith("[Conversation summary]"))
+        self.assertIn("first finding", str(seen[-1][0]["content"]))
+        self.assertIn("first finding", second.messages[0]["content"])
+        self.assertIn("second finding", second.messages[0]["content"])
+        self.assertEqual(second.messages[-1]["content"], "latest two")
+
+        # The sliding_window fallback keeps a prior summary beside its marker.
+        fallback = ContextCompactor(
+            max_context_tokens=50,
+            compact_at=0.5,
+            keep_recent_turns=1,
+            strategy="summarize",
+            summarizer=lambda _m: "   ",
+            token_counter=lambda ms: sum(len(str(m.get("content", ""))) for m in ms),
+        )
+        third = fallback.compact(
+            [
+                *first.messages,
+                {"role": "assistant", "content": "second finding: refunds table is empty"},
+                {"role": "assistant", "content": "latest two"},
+            ],
+            force=True,
+        )
+        self.assertEqual(third.strategy, "sliding_window")
+        self.assertIn("first finding", third.messages[0]["content"])
+        self.assertIn("Conversation history compacted", third.messages[0]["content"])
+
     def test_tools_environment_compaction_resets_segment_and_aligns_tokens(self) -> None:
         def fetch_blob(step: int) -> str:
             """Return a verbose payload."""
