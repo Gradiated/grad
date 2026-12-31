@@ -7,8 +7,13 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
-- Require one scope and one workspace-bound resource for Cloud artifact, integration and shared-run calls. [Upgrade the issuer first](docs/CLOUD_MODE.md#the-internal-listener) ([#368](https://github.com/Gradiated/grad/pull/368)).
-- Require OAuth service access tokens for internal Cloud product routes.
+### Breaking changes
+
+- **Metrics.** Before upgrading, set `METRICS_TOKEN` and configure bearer authentication in Prometheus and KEDA if they scrape the API port. Alternatively, set `METRICS_PORT` on a restricted network. Compose and Helm use a dedicated port.
+- **Cloud internal calls.** Upgrade the product issuer first. Verify every caller uses OAuth client credentials for the training audience and sends one scope and one workspace-bound resource grant for artifact, integration and shared-run calls. Drain older issuer replicas and let outstanding unbound tokens expire before upgrading Grad. Bare service JWTs are no longer accepted. [Cloud rollout guide](https://github.com/Gradiated/grad/blob/main/docs/CLOUD_MODE.md#the-internal-listener)
+
+### Changed
+
 - Local training no longer shows unreliable duration estimates or countdowns.
 
 ## [0.13.1] - 2026-12-30
