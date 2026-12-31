@@ -12,6 +12,13 @@ impl Store {
         let digest = hash(&data);
         let size = data.len() as i64;
         let key = format!("media/{}/{digest}", workspace_key(ws));
+        // Share the transfer budget with local signers. Acquire before
+        // checkout so blocked PUTs leave two connections for other work.
+        let _slot = self
+            .signer_slots
+            .acquire()
+            .await
+            .map_err(|_| StoreError::Unavailable)?;
         let mut client = self.db().await?;
         let tx = client.transaction().await?;
         crate::maintenance::protect_blob(&tx, &key).await?;

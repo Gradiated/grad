@@ -545,6 +545,9 @@ ingress:
 # AWS only. Requires a separate Pod Identity and nodes verified to deny
 # traffic before network policy programming (see docs/SELF_HOSTING.md).
 versionPurgeEnabled: false
+# Optional reviewed override for a verified backlog (1–100000).
+# Remove after recovery. The worker defaults to 1000 keys.
+# versionPurgeQueueLimit: 1500
 # Promote only after the API rollout passes. Use repository@sha256:<digest>.
 versionPurgeImage: ""
 # A dedicated least-privilege Secret containing database-url.

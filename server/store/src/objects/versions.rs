@@ -7,6 +7,7 @@ use std::time::Duration;
 enum History {
     Live,
     Hidden(Vec<String>),
+    Partial(Vec<String>),
 }
 
 pub(crate) enum PurgeOutcome {
@@ -14,23 +15,37 @@ pub(crate) enum PurgeOutcome {
     Replaced,
     Referenced,
     NullVersion,
+    More,
 }
 
 // Never delete a marker: even an interrupted purge must leave old data hidden.
-// Oversized histories require investigation rather than partial pagination.
+// Re-list from the beginning after a batch. Deleting the exact immutable
+// versions advances the first page without relying on a stale cursor.
+const VERSION_BATCH: usize = 32;
 fn hidden_versions(xml: &str, key: &str) -> Result<History, StoreError> {
     let doc = roxmltree::Document::parse(xml).map_err(|_| StoreError::Storage)?;
     let root = doc.root_element();
     let mut hidden = false;
     let mut live = false;
     let mut versions = Vec::new();
-    if root.tag_name().name() != "ListVersionsResult"
-        || !root
-            .children()
-            .any(|e| e.has_tag_name("IsTruncated") && e.text() == Some("false"))
-    {
+    if root.tag_name().name() != "ListVersionsResult" {
         return Err(StoreError::Storage);
     }
+    let field = |name: &str| {
+        root.children()
+            .find(|e| e.has_tag_name(name))
+            .and_then(|e| e.text())
+    };
+    let truncated = match field("IsTruncated") {
+        Some("false") => false,
+        Some("true")
+            if field("NextKeyMarker") == Some(key)
+                && field("NextVersionIdMarker").is_some_and(|id| !id.is_empty()) =>
+        {
+            true
+        }
+        _ => return Err(StoreError::Storage),
+    };
     for entry in root
         .children()
         .filter(|e| e.has_tag_name("Version") || e.has_tag_name("DeleteMarker"))
@@ -62,8 +77,11 @@ fn hidden_versions(xml: &str, key: &str) -> Result<History, StoreError> {
     if live {
         return Ok(History::Live);
     }
-    if versions.len() > 32 || (!hidden && !versions.is_empty()) {
+    if (!hidden && !versions.is_empty()) || (truncated && versions.is_empty()) {
         return Err(StoreError::Storage);
+    }
+    if truncated || versions.len() > VERSION_BATCH {
+        return Ok(History::Partial(versions));
     }
     Ok(History::Hidden(versions))
 }
@@ -125,9 +143,10 @@ impl S3Clients {
         key: &str,
         referenced: bool,
     ) -> Result<PurgeOutcome, StoreError> {
-        let History::Hidden(versions) = self.hidden(key).await? else {
-            // A new upload owns this key. Its eventual deletion will requeue it.
-            return Ok(PurgeOutcome::Replaced);
+        let (versions, more) = match self.hidden(key).await? {
+            History::Live => return Ok(PurgeOutcome::Replaced),
+            History::Hidden(ids) => (ids, false),
+            History::Partial(ids) => (ids, true),
         };
         if versions.is_empty() {
             return Ok(PurgeOutcome::Verified);
@@ -141,9 +160,14 @@ impl S3Clients {
         if versions.iter().any(|id| id == "null") {
             return Ok(PurgeOutcome::NullVersion);
         }
-        for id in versions {
+        for id in versions.into_iter().take(VERSION_BATCH) {
             self.version_request(Method::DELETE, &path, &[("versionId", &id)])
                 .await?;
+        }
+        if more {
+            // The next invocation rechecks ownership, references and the
+            // latest marker. Never report verification for a partial page.
+            return Ok(PurgeOutcome::More);
         }
         if self.hidden(key).await? != History::Hidden(vec![]) {
             return Err(StoreError::Storage);

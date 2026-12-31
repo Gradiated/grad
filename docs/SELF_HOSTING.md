@@ -620,12 +620,22 @@ staged uploads and files without ownership evidence keep the
 bucket lifecycle. Orphan scans still control when untracked files are found.
 
 Monitor nonzero exits and the age of the oldest queued request in
-`grad_version_purge`. Each run considers 32 keys. Failed keys retry after five
-minutes. A queue above 1,000 keys stops all work. Checkpoint requests waiting for
-unfinished training runs are excluded from this count. Truncated listings and keys
-with more than 32 data versions require investigation. Compare logged key
-hashes to the database before approving larger limits. Stop the worker to
-pause destruction. Disabling `GRAD_QUEUE_VERSION_PURGE` stops new purge
+`grad_version_purge`. Each run considers at most 32 keys and deletes up
+to 32 immutable versions per key. Longer histories stay queued. Each batch
+starts at the latest delete marker and rechecks ownership and references.
+Only a final listing without data versions confirms deletion. Incomplete
+listings without a safe continuation require investigation. Failed keys
+retry after five minutes.
+
+By default, more than 1,000 queued keys stops the worker. Requests waiting
+on unfinished training runs are excluded. Before raising the threshold,
+verify the backlog against expected deletions and compare logged key hashes
+with the database. For a reviewed recovery, set `versionPurgeQueueLimit`
+in Helm or `GRAD_VERSION_PURGE_QUEUE_LIMIT` on the worker to a finite
+integer from 1 to 100000 covering the verified backlog. The next invocation
+can drain existing requests without database edits. This does not change
+batch sizes. Remove the override after recovery and before rolling back to
+an older chart. Stop the worker to pause destruction. Disabling `GRAD_QUEUE_VERSION_PURGE` stops new purge
 requests. Ordinary deletion continues in the original bucket, including
 pending cleanup. Noncurrent versions from those deletes follow bucket
 lifecycle. Existing purge requests remain queued for the worker. Neither

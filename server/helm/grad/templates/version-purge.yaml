@@ -73,6 +73,9 @@ spec:
                   valueFrom:
                     secretKeyRef: {name: {{ $db | quote }}, key: database-url}
                 - {name: GRAD_STORAGE_DIR, value: /tmp/grad-storage}
+                {{- with .Values.versionPurgeQueueLimit }}
+                - {name: GRAD_VERSION_PURGE_QUEUE_LIMIT, value: {{ . | quote }}}
+                {{- end }}
                 - {name: S3_BUCKET, value: {{ .Values.storage.s3Bucket | quote }}}
                 - {name: S3_REGION, value: {{ .Values.storage.s3Region | quote }}}
                 {{- if hasKey .Values.api.env "AWS_REQUEST_PAYER" }}

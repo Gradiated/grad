@@ -81,6 +81,18 @@ pub(crate) async fn eligible(tx: &Transaction<'_>, key: &str) -> Result<bool, St
 impl Store {
     /// One bounded invocation, scheduled independently of the API.
     pub async fn purge_versions(&self) -> Result<(), StoreError> {
+        let limit = match std::env::var("GRAD_VERSION_PURGE_QUEUE_LIMIT") {
+            Ok(raw) => raw.parse().map_err(|_| StoreError::Configuration)?,
+            Err(std::env::VarError::NotPresent) => 1000,
+            Err(_) => return Err(StoreError::Configuration),
+        };
+        self.purge_versions_with_limit(limit).await
+    }
+
+    pub(crate) async fn purge_versions_with_limit(&self, limit: i64) -> Result<(), StoreError> {
+        if !(1..=100_000).contains(&limit) {
+            return Err(StoreError::Configuration);
+        }
         let Objects::S3(s3) = self.objects()? else {
             return Err(StoreError::Configuration);
         };
@@ -91,21 +103,23 @@ impl Store {
             .query(
                 // Holds for an unfinished run cannot be processed yet. Keep
                 // them durable without charging them to the safety limit.
-                "SELECT key,retry_at<=now(),bucket FROM grad_version_purge p
+                "SELECT key,retry_at<=now(),bucket,count(*) OVER () FROM (
+                 SELECT key,retry_at,bucket FROM grad_version_purge p
                  WHERE NOT EXISTS (
                      SELECT FROM grad_jobs j WHERE split_part(p.key,'/',3)='jobs'
                        AND j.id=split_part(p.key,'/',4) AND j.workspace_id=split_part(p.key,'/',2)
                        AND j.kind='train' AND j.finished_at IS NULL
-                 ) ORDER BY retry_at LIMIT 1001",
-                &[],
+                 ) ORDER BY retry_at LIMIT $1
+                 ) candidates ORDER BY retry_at LIMIT 32",
+                &[&(limit + 1)],
             )
             .await?;
-        if rows.len() > 1000 {
-            eprintln!("version_purge paused: queue exceeds 1000 keys outside unfinished runs");
+        if rows.first().is_some_and(|row| row.get::<_, i64>(3) > limit) {
+            eprintln!("version_purge paused: queue exceeds {limit} keys outside unfinished runs");
             return Err(StoreError::Configuration);
         }
         let mut failed = false;
-        for row in rows.iter().take(32) {
+        for row in &rows {
             if !row.get::<_, bool>(1) {
                 break;
             }
@@ -158,6 +172,12 @@ impl Store {
                     }
                     Ok(PurgeOutcome::Replaced) => {
                         eprintln!("version_purge replaced key_sha256={digest}")
+                    }
+                    Ok(PurgeOutcome::More) => {
+                        tx.execute("UPDATE grad_version_purge SET retry_at=now() WHERE key=$1 AND bucket=$2",&[&key,&bucket]).await?;
+                        tx.commit().await?;
+                        eprintln!("version_purge partial key_sha256={digest}");
+                        continue;
                     }
                     deferred => {
                         // A reference alone does not prove a new version exists.
