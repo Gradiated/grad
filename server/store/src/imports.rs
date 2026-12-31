@@ -400,6 +400,7 @@ impl Store {
             }
             tokio::fs::read(path).await?
         } else {
+            crate::datasets::check_dataset_key(self.objects.as_ref(), ws, key)?;
             if self.objects()?.head(key).await? > MAX {
                 return Err(StoreError::InvalidRecord);
             }
