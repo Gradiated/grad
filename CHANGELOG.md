@@ -9,8 +9,6 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ### Breaking changes
 
-- **Metrics.** Before upgrading, set `METRICS_TOKEN` and configure bearer authentication in Prometheus and KEDA if they scrape the API port. Alternatively, set `METRICS_PORT` on a restricted network. For Compose, export `GRAD_METRICS_TOKEN` for the server and bundled Prometheus. Helm uses a dedicated port. Explicit `METRICS_ENABLED=true` now requires a token or dedicated port.
-- **Cloud internal calls.** Upgrade the product issuer first. Verify every caller uses OAuth client credentials for the training audience and sends one scope and one workspace-bound resource grant for artifact, integration and shared-run calls. Drain older issuer replicas and let outstanding unbound tokens expire before upgrading Grad. Bare service JWTs are no longer accepted. [Cloud rollout guide](https://github.com/Gradiated/grad/blob/95d8fce859bec0cc64166519966d02773757c0c5/docs/CLOUD_MODE.md#the-internal-listener) ([#368](https://github.com/Gradiated/grad/pull/368)).
 - **Run planning.** `POST /v1/runs/plan` now checks `Idempotency-Key`. A conflicting key returns 422. Omit the header for an independent quote.
 
 ### Added
@@ -18,6 +16,21 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 - Run hyperparameter grids or selected combinations with `grad train`. Use `--seeds` for repeated trials, `--count` for an offline count and `--plan` for the total estimate. Upgrade the server first for independent training seeds.
 - Set the training seed independently of the data split with `recipe.seed`. Go callers can use `grad.Common{Seed: grad.Int64(42)}` for the full seed range.
 - Recover accepted sweep runs after dataset expiry. The planner marks these matches `replay_only`, and the CLI reports `estimated_cost_usd: null` when a fresh quote is unavailable.
+
+## [0.14.0] - 2026-12-31
+
+- Require a metrics token on the API listener ([#371](https://github.com/Gradiated/grad/pull/371))
+- Check dataset ownership before issuing storage grants ([#367](https://github.com/Gradiated/grad/pull/367))
+- Require the signed workspace and resource on internal Grad calls ([#368](https://github.com/Gradiated/grad/pull/368))
+- Pin AI review and reply workflows to v1.8.0 ([#364](https://github.com/Gradiated/grad/pull/364))
+- Remove legacy service JWT authentication from Grad Cloud ([#358](https://github.com/Gradiated/grad/pull/358))
+- Hide unreliable duration estimates for local training ([#357](https://github.com/Gradiated/grad/pull/357))
+- Use workspace model endpoints in the CLI, SDKs and Grad server ([#355](https://github.com/Gradiated/grad/pull/355))
+
+### Breaking changes
+
+- **Metrics.** Before upgrading, set `METRICS_TOKEN` and configure bearer authentication in Prometheus and KEDA if they scrape the API port. Alternatively, set `METRICS_PORT` on a restricted network. For Compose, export `GRAD_METRICS_TOKEN` for the server and bundled Prometheus. Helm uses a dedicated port. Explicit `METRICS_ENABLED=true` now requires a token or dedicated port.
+- **Cloud internal calls.** Upgrade the product issuer first. Verify every caller uses OAuth client credentials for the training audience and sends one scope and one workspace-bound resource grant for artifact, integration and shared-run calls. Drain older issuer replicas and let outstanding unbound tokens expire before upgrading Grad. Bare service JWTs are no longer accepted. [Cloud rollout guide](https://github.com/Gradiated/grad/blob/95d8fce859bec0cc64166519966d02773757c0c5/docs/CLOUD_MODE.md#the-internal-listener) ([#368](https://github.com/Gradiated/grad/pull/368)).
 
 ### Changed
 
