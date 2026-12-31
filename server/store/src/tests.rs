@@ -4998,6 +4998,14 @@ async fn a_foreign_fold_failure_does_not_delay_the_dataset_owner() {
         )
         .await
         .unwrap();
+    // Planning would backfill this missing version before checking its keys.
+    client
+        .execute(
+            "DELETE FROM grad_dataset_versions WHERE dataset_id=$1",
+            &[&id],
+        )
+        .await
+        .unwrap();
     let worker = json!({"worker_id":"w","worker_key":"key"});
     assert!(s.claim_fold(&worker).await.unwrap().is_none());
     let rejected = client
@@ -5009,6 +5017,40 @@ async fn a_foreign_fold_failure_does_not_delay_the_dataset_owner() {
         .unwrap();
     assert_eq!(rejected.get::<_, &str>(0), "failed");
     assert_eq!(rejected.get::<_, Value>(1), Value::Null);
+    assert!(client
+        .query(
+            "SELECT FROM grad_dataset_versions WHERE dataset_id=$1",
+            &[&id]
+        )
+        .await
+        .unwrap()
+        .is_empty());
+    // An expired or never-claimed job must also fail before recovery plans it.
+    client.execute("UPDATE grad_jobs SET status='queued',updated_at=now()-interval '11 minutes' WHERE workspace_id='b'", &[]).await.unwrap();
+    s.recover_pending_datasets().await.unwrap();
+    assert!(client
+        .query(
+            "SELECT FROM grad_dataset_versions WHERE dataset_id=$1",
+            &[&id]
+        )
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        client
+            .query_one("SELECT status FROM grad_jobs WHERE workspace_id='b'", &[])
+            .await
+            .unwrap()
+            .get::<_, &str>(0),
+        "failed"
+    );
+    client
+        .execute(
+            "INSERT INTO grad_dataset_versions(dataset_id,version,created_at) VALUES($1,1,now())",
+            &[&id],
+        )
+        .await
+        .unwrap();
     // Both recovery selection and request_fold must ignore the foreign failure.
     s.recover_pending_datasets().await.unwrap();
     let claim = s.claim_fold(&worker).await.unwrap().unwrap();

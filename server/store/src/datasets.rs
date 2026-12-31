@@ -1154,6 +1154,10 @@ fn dataset_objects_belong_to_the_exact_workspace() {
 #[test]
 fn export_files_are_bound_to_the_workspace_job_and_attempt() {
     let key = |ws, id, attempt| crate::queue::job_blob(ws, id, attempt, &hash("data"));
+    // Historical remote workers used encodeURIComponent(workspace) and
+    // the successful lease attempt. Keep the fixture independent of job_blob.
+    let old = format!("ws/team%2Fblue/jobs/djob_1/3/{}", hash("data"));
+    assert!(check_export_files("team/blue", "djob_1", 3, &json!([{"key":old}])).is_ok());
     let good = key("a", "export", 2);
     assert!(check_export_files("a", "export", 2, &json!([{"key":good}])).is_ok());
     for bad in [

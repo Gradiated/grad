@@ -425,6 +425,39 @@ async fn finish(
     Finished::read(&rows, cause)
 }
 
+// The caller holds the job lock. Planning can write versions and supersede
+// imports, so bind the dataset before any planning, including during recovery.
+pub(super) async fn finish_unowned_fold(
+    tx: &Transaction<'_>,
+    job: &str,
+    ws: &str,
+    dataset: &str,
+) -> Result<Option<(&'static str, Finished)>> {
+    if tx
+        .query_opt(
+            "SELECT FROM grad_datasets WHERE id=$1 AND workspace_id=$2 FOR SHARE",
+            &[&dataset, &ws],
+        )
+        .await?
+        .is_some()
+    {
+        return Ok(None);
+    }
+    // A deleted dataset has no work left. Preserve successful no-op
+    // completion without replaying a cached plan or queuing another fold.
+    let (status, error) = if tx
+        .query_opt("SELECT FROM grad_datasets WHERE id=$1", &[&dataset])
+        .await?
+        .is_some()
+    {
+        ("failed", Some("Invalid dataset input"))
+    } else {
+        ("completed", None)
+    };
+    let done = finish(tx, job, status, error, Failure::JobError).await?;
+    Ok(Some((status, done)))
+}
+
 async fn lock(
     tx: &Transaction<'_>,
     id: &str,
@@ -508,9 +541,9 @@ impl Store {
                    UNION ALL
                    SELECT (payload#>>'{result,version}')::int,payload#>>'{result,base_fold}',payload#>>'{result,delta_fold}'
                    FROM grad_jobs WHERE kind='dataset' AND payload->>'op'='fold' AND status='completed'
-                     AND payload->>'dataset_id'=$1 AND payload#>>'{result,version}' IS NOT NULL) c
+                     AND payload->>'dataset_id'=$1 AND workspace_id=$2 AND payload#>>'{result,version}' IS NOT NULL) c
                  ORDER BY version DESC,delta_fold NULLS FIRST LIMIT 1",
-                &[&dataset],
+                &[&dataset, &row.try_get::<_, &str>(0)?],
             )
             .await?;
         let (mut after, base, delta) = match folded {
@@ -723,6 +756,12 @@ impl Store {
             return Ok(None);
         }
         let dataset = text(&payload, "dataset_id")?.to_owned();
+        if let Some((_, closed)) = finish_unowned_fold(&tx, &id, &ws, &dataset).await? {
+            done.add(closed);
+            outcomes::commit(tx, done).await?;
+            timed.record();
+            return Ok(None);
+        }
         // A replayed claim gets the fold its attempt already holds: planning it
         // again could name a later version than the one the worker is folding.
         let planned = payload
@@ -920,7 +959,9 @@ impl Store {
             .await?
             .query_opt(
                 "SELECT payload->'fold',workspace_id,payload->>'dataset_id' FROM grad_jobs WHERE id=$1 AND kind='dataset' AND payload->>'op'='fold'
-                   AND attempt=$2 AND worker_key=$3 AND status='running' AND lease_expires_at>now()",
+                   AND attempt=$2 AND worker_key=$3 AND status='running' AND lease_expires_at>now()
+                   AND EXISTS (SELECT FROM grad_datasets d WHERE d.id=grad_jobs.payload->>'dataset_id'
+                               AND d.workspace_id=grad_jobs.workspace_id)",
                 &[&id, &attempt, &key],
             )
             .await?
@@ -984,6 +1025,13 @@ impl Store {
             Err(e) => return Err(e),
         };
         let payload: Value = job.try_get(0)?;
+        let dataset = text(&payload, "dataset_id")?;
+        if let Some((status, closed)) =
+            finish_unowned_fold(&tx, id, job.try_get(2)?, dataset).await?
+        {
+            outcomes::commit(tx, closed).await?;
+            return Ok(fold_response(id, status));
+        }
         // A plan this server can't read (one an older server stored) still
         // lets its worker fail or abandon the attempt; only a commit needs it.
         let input = payload
@@ -1091,7 +1139,6 @@ impl Store {
         // whether or not it committed: their own requests found it active. A
         // failure rolls back to its savepoint, not the completion.
         if status != "queued" {
-            let dataset = text(&payload, "dataset_id")?;
             let next = tx.transaction().await?;
             match self.request_fold(&next, dataset, continuing).await {
                 Ok(_) => next.commit().await?,
