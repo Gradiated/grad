@@ -287,7 +287,8 @@ services:
   check-metrics-token:
     profiles: ["observability"]
     image: &prometheus-image prom/prometheus:v3.15.1@sha256:fa3302279710be2f21a8301ec17a8b4f2301fd829bd113839b3b6b02b6f191a2
-    entrypoint:
+    mem_limit: 16m
+    entrypoint: &validate-metrics-token
       - /bin/sh
       - -ec
       - |
@@ -295,6 +296,9 @@ services:
           echo "Set a non-empty GRAD_METRICS_TOKEN for the observability profile." >&2
           exit 1
         fi
+        exec "$$@"
+      - validate-metrics-token
+    command: ["/bin/true"]
     secrets:
       - metrics-token
     network_mode: none
@@ -308,7 +312,10 @@ services:
     depends_on:
       check-metrics-token:
         condition: service_completed_successfully
+    # Also validate this container's own secret on restarts and --no-deps.
+    entrypoint: *validate-metrics-token
     command:
+      - /bin/prometheus
       - --config.file=/etc/prometheus/prometheus.yml
       - --storage.tsdb.path=/prometheus
       - --storage.tsdb.retention.time=7d
