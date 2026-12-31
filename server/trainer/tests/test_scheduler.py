@@ -650,14 +650,24 @@ class WorkerSchedulerTests(TorchCase):
                 seq = int(suffix.split("/")[1])
                 if seq == 1:
                     snap1_live = True
-                else:
-                    order.append("T")
                 return {"accepted": True}
             if suffix.startswith("samples/") and suffix.endswith("/result"):
                 return {"accepted": True}
             raise AssertionError(f"unexpected call {suffix}")
 
-        out = serve(_FakeTrainerWorker(handle), self._job(), _trainer_state(), self.tmpdir())
+        # Render results are posted asynchronously. Record dispatch on the
+        # scheduler thread alongside sample claims, regardless of network lag.
+        from grad_trainer.session import Session
+
+        run = Session.run
+
+        def record_run(session: Session, op_type: str, request: dict[str, Any], **kwargs: Any) -> Any:
+            if op_type == "render":
+                order.append("T")
+            return run(session, op_type, request, **kwargs)
+
+        with mock.patch.object(Session, "run", record_run):
+            out = serve(_FakeTrainerWorker(handle), self._job(), _trainer_state(), self.tmpdir())
         self.assertEqual(out["status"], "completed")
         self.assertEqual(order.count("T"), 5)
         self.assertEqual(order.count("S"), 5)

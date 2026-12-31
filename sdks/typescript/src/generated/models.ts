@@ -1701,6 +1701,10 @@ export interface PlanRunRequest {
 
 export interface PlanRunResponse {
   resolvedConfig: ResolvedRunConfig;
+  /** Saved settings of the run that POST /v1/runs would replay for this request and Idempotency-Key. Unless replay_only is true, resolved_config and estimates describe a new run. */
+  existingRunConfig?: ResolvedRunConfig | undefined;
+  /** True when the accepted run's pinned dataset has expired or been deleted. Both configuration fields contain the saved settings. No new training is possible. Counts and estimates are zero for the additional work, pricing and resource fields are zero or null, and warnings explain why. Use the run's cost_usd for historical cost. */
+  replayOnly?: boolean | undefined;
   /** The dataset version the run would pin. */
   datasetVersion: number;
   /** Records eligible for the recipe. For SFT, this counts records with a trained target before truncation. Warnings identify uncertain estimates. The trainer checks the actual tokenized context. */
@@ -1842,6 +1846,8 @@ export const RecipeKindValues = ["sft", "dpo", "router", "decision", "cartridge"
 export interface RecipeSpec {
   kind: RecipeKind;
   model?: string | undefined;
+  /** Controls training randomness such as example order. Defaults to split.seed. Setting it leaves the train/eval split unchanged. */
+  seed?: number | undefined;
   adapter?: AdapterSpec | undefined;
   lr?: "auto" | number | undefined;
   lrScale?: number | undefined;
@@ -1997,6 +2003,8 @@ export interface ResolvedRunConfig {
   recipeKind: RecipeKind;
   /** The base model trained. */
   model: string;
+  /** Explicit training seed. When absent, training uses the resolved split seed. */
+  seed?: number | undefined;
   /** The pinned chat template (`qwen3@3`); evals of the run's checkpoints use it too. */
   templateRevision: string;
   adapter: {

@@ -9,6 +9,9 @@ pub fn device_config(config: &Value) -> Option<Value> {
     }
     let mut result = json!({"recipe_kind":"sft","dataset":"local","dataset_version":0,
         "label_eval_id":null,"base_artifact":null,"recipe_params":{}});
+    if let Some(seed) = config.get("seed") {
+        result["seed"] = json!(seed.as_u64().filter(|s| *s < (1 << 53))?);
+    }
     for field in [
         "rule_version",
         "name",
@@ -103,9 +106,10 @@ fn metric_rounding_is_relative_and_preserves_absence() {
 fn report_omits_raw_inputs_paths_integrations_and_unknown_fields() {
     let config = json!({"recipe_kind":"sft","model":"tiny","name":"support","dataset":"private",
         "loggers":[{"integration_id":"private"}],"recipe_params":{"instructions":"private"},
-        "split":{"seed":42,"examples":["private"]},"adapter":{"path":"private"}});
+        "seed":0,"split":{"seed":42,"examples":["private"]},"adapter":{"path":"private"}});
     let result = device_config(&config).unwrap();
     assert!(!result.to_string().contains("private"));
+    assert_eq!(result["seed"], 0);
     assert_eq!(result["split"]["seed"], 42);
     assert_eq!(device_config(&result), Some(result));
 }

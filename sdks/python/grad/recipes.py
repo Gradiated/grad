@@ -124,6 +124,7 @@ class Recipe:
         model: Base model id, or a previous :class:`grad.Artifact` to keep training its LoRA
             adapter (``SFTRecipe`` and ``DPORecipe``; DPO uses it as the reference model).
         adapter: ``adapters.LoRA(rank=32)`` by default.
+        seed: Training seed. Defaults to the split seed.
         lr: ``"auto"`` (calibrated per model and objective) or a float.
         lr_scale: Multiplies the resolved ``lr``.
         optimizer: ``optim.AdamW(lr=, betas=, weight_decay=, grad_clip=)``.
@@ -143,6 +144,7 @@ class Recipe:
     kind: ClassVar[str] = ""
 
     model: Any = None
+    seed: int | None = None
     adapter: AdapterSpec | Mapping[str, Any] | None = None
     lr: float | Literal["auto"] | None = None
     lr_scale: float | None = None
@@ -211,6 +213,7 @@ class Recipe:
         if self.loggers:
             out["loggers"] = [lg.to_wire() if isinstance(lg, LoggerSpec) else dict(lg) for lg in self.loggers]
         for key in (
+            "seed",
             "lr",
             "lr_scale",
             "batch_size",

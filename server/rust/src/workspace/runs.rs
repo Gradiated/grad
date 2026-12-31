@@ -18,6 +18,8 @@ use axum::{
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
+use std::sync::Arc;
+use tokio::sync::Notify;
 
 pub(super) fn routes() -> Router<Workspace> {
     Router::new()
@@ -105,10 +107,20 @@ fn resolve(db: &Connection, mut req: Value) -> Result<(Value, Value)> {
     Ok((data, plan))
 }
 
-async fn plan(State(s): State<Workspace>, Json(req): Json<Value>) -> Result<Json<Value>> {
+async fn plan(
+    State(s): State<Workspace>,
+    headers: HeaderMap,
+    Json(req): Json<Value>,
+) -> Result<Json<Value>> {
+    let identity = Identity::new(&headers, "run", &req)?;
     s.db.transaction(move |db| {
+        let existing = identity.replay(db)?;
         select_project(db, req.get("project"))?;
-        Ok(Json(resolve(db, req)?.1))
+        let (_, mut plan) = resolve(db, req)?;
+        if let Some(cached) = existing {
+            plan["existing_run_config"] = current_run(db, &cached)?["resolved_config"].take();
+        }
+        Ok(Json(plan))
     })
     .await
 }
@@ -119,13 +131,61 @@ async fn create(
     Json(req): Json<Value>,
 ) -> Result<(StatusCode, HeaderMap, Json<Value>)> {
     let identity = Identity::new(&headers, "run", &req)?;
-    let (run, replayed) = s.db.write(identity, move |db| enqueue(db, req)).await?;
-    s.wake.notify_one();
+    let (run, replayed) = submit(&s.db, s.wake, identity, req).await?;
     Ok((
         StatusCode::ACCEPTED,
         common::replay_headers(replayed),
         Json(run),
     ))
+}
+
+// The cached create response predates progress and artifacts.
+fn current_run(db: &Connection, cached: &Value) -> Result<Value> {
+    find(db, cached["id"].as_str().ok_or_else(Problem::internal)?)
+}
+
+async fn submit(
+    db: &store::Store,
+    wake: Arc<Notify>,
+    identity: Identity,
+    req: Value,
+) -> Result<(Value, bool)> {
+    db.transaction(move |db| {
+        let (mut run, replayed) = identity.write(db, |db| enqueue(db, req))?;
+        if replayed {
+            run = current_run(db, &run)?;
+        }
+        // The blocking task outlives a disconnected client. The worker takes
+        // the same connection lock, so it only sees committed work.
+        wake.notify_one();
+        Ok((run, replayed))
+    })
+    .await
+}
+
+#[tokio::test]
+async fn replay_wakes_the_worker_after_a_lost_submission() {
+    use futures_util::FutureExt;
+    let root = tempfile::tempdir().unwrap();
+    let db = store::Store::open(root.path()).unwrap();
+    let wake = Arc::new(Notify::new());
+    let mut headers = HeaderMap::new();
+    headers.insert("idempotency-key", "retry".parse().unwrap());
+    let req = json!({"name":"example"});
+    let identity = || Identity::new(&headers, "run", &req).unwrap();
+    // The first request committed but the worker never got its notification.
+    let (original, _) = db
+        .write(identity(), |db| {
+            let run = json!({"id":"run_1","status":"queued"});
+            db.execute("INSERT INTO runs VALUES('run_1',?)", [&run])?;
+            Ok(run)
+        })
+        .await
+        .unwrap();
+    let (run, replayed) = submit(&db, wake.clone(), identity(), req).await.unwrap();
+    assert!(replayed);
+    assert_eq!(run, original);
+    assert!(wake.notified().now_or_never().is_some());
 }
 
 fn enqueue(db: &Connection, req: Value) -> Result<Value> {

@@ -1592,7 +1592,7 @@ pub struct RunSpecArgs {
     /// Workspace project name, overriding GRAD_PROJECT and grad.toml
     #[arg(long)]
     pub project: Option<String>,
-    /// Run config YAML (as written by `grad runs get RUN --yaml`)
+    /// Run config YAML, optionally with a sweep grid or list of configurations
     #[arg(short = 'f', long = "file", value_name = "FILE")]
     pub file: Option<PathBuf>,
     /// Dataset to train on
@@ -1710,9 +1710,12 @@ pub struct RunSpecArgs {
     /// Fraction of records held out for eval
     #[arg(long)]
     pub eval_fraction: Option<f64>,
-    /// Stop the run (status stopped_budget) once it has cost this much
+    /// Training spend limit in USD, divided evenly across a sweep
     #[arg(long, alias = "max-cost", value_name = "USD")]
     pub max_cost_usd: Option<f64>,
+    /// Repeat training with these seeds on the same split (e.g. --seeds 42,123,999)
+    #[arg(long, value_delimiter = ',', value_name = "SEEDS", value_parser = clap::value_parser!(i64).range(0..(1_i64 << 53)))]
+    pub seeds: Option<Vec<i64>>,
     /// Set any recipe parameter, e.g. --set warmup=0.05 or --set adapter.merge_on_export=true (repeatable)
     #[arg(long = "set", value_name = "KEY=VALUE")]
     pub set: Vec<String>,
@@ -1798,6 +1801,12 @@ pub struct TrainArgs {
     pub export: Option<ExportFormat>,
     #[command(flatten)]
     pub spec: RunSpecArgs,
+    /// Count sweep runs offline without planning or submitting them
+    #[arg(long, conflicts_with_all = ["plan", "wait"])]
+    pub count: bool,
+    /// Retry a sweep originally sent without a project, ignoring project discovery
+    #[arg(long, requires = "idempotency_key", conflicts_with_all = ["project", "count"])]
+    pub omit_project: bool,
     /// Idempotency-Key: rerunning with the same key returns the run it created
     #[arg(long, value_name = "KEY")]
     pub idempotency_key: Option<String>,
@@ -1823,6 +1832,14 @@ pub enum TrainingCompute<'a> {
 }
 
 impl TrainArgs {
+    pub fn plan(spec: RunSpecArgs) -> Self {
+        Self {
+            spec,
+            plan: true,
+            ..Self::default()
+        }
+    }
+
     pub fn compute(&self) -> Option<TrainingCompute<'_>> {
         match self.target.compute.as_deref() {
             Some("local") => Some(TrainingCompute::Local),

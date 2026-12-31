@@ -1050,7 +1050,7 @@
     {
       "name": "grad_runs_plan",
       "title": "Dry-run a training recipe at zero cost",
-      "description": "Dry-run a training recipe at zero cost",
+      "description": "Planning never reserves an idempotency key. If POST /v1/runs would replay an existing run for this request and Idempotency-Key, a successful plan also includes existing_run_config. If the pinned dataset is gone, PostgreSQL returns replay_only with the saved settings and zero additional work for that exact match. New requests still require a usable dataset. A key conflict returns 422 idempotency_key_reused. For portable retries, preserve the original query string and JSON bytes. PostgreSQL uses both for new runs. Local SQLite workspaces reserialize the parsed JSON and ignore the query string.",
       "operationId": "planRun",
       "cli": "grad train --plan",
       "method": "post",
@@ -1128,6 +1128,13 @@
                 "type": "string",
                 "minLength": 1,
                 "maxLength": 160
+              },
+              "seed": {
+                "type": "integer",
+                "format": "int64",
+                "minimum": 0,
+                "maximum": 9007199254740991,
+                "description": "Controls training randomness such as example order. Defaults to split.seed. Setting it leaves the train/eval split unchanged."
               },
               "adapter": {
                 "oneOf": [
@@ -2183,7 +2190,7 @@
     {
       "name": "grad_runs_create",
       "title": "Create and enqueue a training run (pins the dataset version)",
-      "description": "Create and enqueue a training run (pins the dataset version)",
+      "description": "Create and enqueue a training run with the dataset version pinned. Repeating the same request with the same idempotency key returns the existing run with its current status and results.",
       "operationId": "createRun",
       "cli": "grad train",
       "method": "post",
@@ -2261,6 +2268,13 @@
                 "type": "string",
                 "minLength": 1,
                 "maxLength": 160
+              },
+              "seed": {
+                "type": "integer",
+                "format": "int64",
+                "minimum": 0,
+                "maximum": 9007199254740991,
+                "description": "Controls training randomness such as example order. Defaults to split.seed. Setting it leaves the train/eval split unchanged."
               },
               "adapter": {
                 "oneOf": [

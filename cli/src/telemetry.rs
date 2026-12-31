@@ -1333,6 +1333,7 @@ pub fn extract_command_meta(cmd: &Command, global: &Global) -> CommandMeta {
             ..Default::default()
         },
         Command::Train(a) => CommandMeta {
+            skip_telemetry: a.count,
             command: if a.plan { "train plan" } else { "train" },
             command_group: "train",
             recipe: normalize_recipe(a.spec.recipe.as_deref()),
@@ -1351,6 +1352,7 @@ pub fn extract_command_meta(cmd: &Command, global: &Global) -> CommandMeta {
                 ..Default::default()
             },
             RunsCmd::Create(a) => CommandMeta {
+                skip_telemetry: a.count,
                 command: if a.plan { "runs plan" } else { "runs create" },
                 command_group: "train",
                 recipe: normalize_recipe(a.spec.recipe.as_deref()),

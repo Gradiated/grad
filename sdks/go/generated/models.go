@@ -3598,6 +3598,10 @@ type PlanRunRequest struct {
 // PlanRunResponse is generated from the OpenAPI schema.
 type PlanRunResponse struct {
 	ResolvedConfig ResolvedRunConfig `json:"resolved_config"`
+	// ExistingRunConfig Saved settings of the run that POST /v1/runs would replay for this request and Idempotency-Key. Unless replay_only is true, resolved_config and estimates describe a new run.
+	ExistingRunConfig *ResolvedRunConfig `json:"existing_run_config,omitempty"`
+	// ReplayOnly True when the accepted run's pinned dataset has expired or been deleted. Both configuration fields contain the saved settings. No new training is possible. Counts and estimates are zero for the additional work, pricing and resource fields are zero or null, and warnings explain why. Use the run's cost_usd for historical cost.
+	ReplayOnly *bool `json:"replay_only,omitempty"`
 	// DatasetVersion The dataset version the run would pin.
 	DatasetVersion int `json:"dataset_version"`
 	// UsableRecords Records eligible for the recipe. For SFT, this counts records with a trained target before truncation. Warnings identify uncertain estimates. The trainer checks the actual tokenized context.
@@ -3800,8 +3804,10 @@ const (
 
 // RecipeSpec is generated from the OpenAPI schema.
 type RecipeSpec struct {
-	Kind    RecipeKind   `json:"kind"`
-	Model   *string      `json:"model,omitempty"`
+	Kind  RecipeKind `json:"kind"`
+	Model *string    `json:"model,omitempty"`
+	// Seed Controls training randomness such as example order. Defaults to split.seed. Setting it leaves the train/eval split unchanged.
+	Seed    *int64       `json:"seed,omitempty"`
 	Adapter *AdapterSpec `json:"adapter,omitempty"`
 	LR      any          `json:"lr,omitempty"`
 	LRScale *float64     `json:"lr_scale,omitempty"`
@@ -4092,6 +4098,8 @@ type ResolvedRunConfig struct {
 	RecipeKind     RecipeKind `json:"recipe_kind"`
 	// Model The base model trained.
 	Model string `json:"model"`
+	// Seed Explicit training seed. When absent, training uses the resolved split seed.
+	Seed *int64 `json:"seed,omitempty"`
 	// TemplateRevision The pinned chat template (`qwen3@3`); evals of the run's checkpoints use it too.
 	TemplateRevision string                   `json:"template_revision"`
 	Adapter          ResolvedRunConfigAdapter `json:"adapter"`

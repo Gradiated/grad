@@ -40,6 +40,25 @@ fn split_groups_stay_together_and_snapshot_version_survives() {
 }
 
 #[test]
+fn training_seed_is_independent_of_the_holdout() {
+    let rows = vec![record(); 24];
+    let mut req = request(json!({"kind":"sft"}));
+    req["split"] = json!({"seed":75});
+    let original = plan(&req, &rows, 1).unwrap();
+    assert!(original["resolved_config"].get("seed").is_none());
+    for seed in [0, 123, (1_i64 << 53) - 1] {
+        req["recipe"]["seed"] = json!(seed);
+        let mut expected = original.clone();
+        expected["resolved_config"]["seed"] = json!(seed);
+        assert_eq!(plan(&req, &rows, 1).unwrap(), expected);
+    }
+    for bad in [json!(-1), json!(1_i64 << 53), json!(0.5), json!(null)] {
+        req["recipe"]["seed"] = bad;
+        assert!(plan(&req, &rows, 1).is_err());
+    }
+}
+
+#[test]
 fn sft_auto_batch_targets_steps_after_the_split_without_adding_epochs() {
     let records: Vec<_> = (0..1000)
         .map(|i| json!({"id":format!("42-{i}"), "prompt":"Q", "completion":"A"}))

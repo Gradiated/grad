@@ -569,7 +569,7 @@ impl Store {
         reference: &str,
         version: Option<u64>,
     ) -> Result<Option<DatasetRecords>, StoreError> {
-        self.read_dataset_records(workspace, reference, version, true)
+        self.read_dataset_records(workspace, reference, version, None, true)
             .await
     }
 
@@ -579,7 +579,20 @@ impl Store {
         reference: &str,
         version: Option<u64>,
     ) -> Result<Option<DatasetRecords>, StoreError> {
-        self.read_dataset_records(workspace, reference, version, false)
+        self.read_dataset_records(workspace, reference, version, None, false)
+            .await
+    }
+
+    /// Validate the pin against the same ID used to read the parts. A
+    /// missing version selects the latest data from that same dataset.
+    pub async fn snapshot_records(
+        &self,
+        workspace: &str,
+        reference: &str,
+        id: &str,
+        version: Option<u64>,
+    ) -> Result<Option<DatasetRecords>, StoreError> {
+        self.read_dataset_records(workspace, reference, version, Some(id), false)
             .await
     }
 
@@ -588,12 +601,16 @@ impl Store {
         workspace: &str,
         reference: &str,
         version: Option<u64>,
+        expected_id: Option<&str>,
         preview: bool,
     ) -> Result<Option<DatasetRecords>, StoreError> {
         let Some(dataset) = self.dataset(workspace, reference).await? else {
             return Ok(None);
         };
         let id = text(&dataset, "id")?.to_owned();
+        if expected_id.is_some_and(|expected| expected != id) {
+            return Err(StoreError::DatasetSnapshotMismatch);
+        }
         let name = text(&dataset, "name")?.to_owned();
         let ready = dataset["ready_version"]
             .as_u64()

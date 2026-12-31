@@ -2,13 +2,14 @@ use std::future::Future;
 use std::{convert::Infallible, time::Duration};
 
 use axum::{
-    extract::{Path, Query, RawQuery, State},
+    body::Bytes,
+    extract::{Path, Query, RawQuery, Request, State},
     http::{header, HeaderMap, StatusCode},
     response::{
         sse::{Event, KeepAlive, Sse},
         IntoResponse, Response,
     },
-    Extension, Json,
+    Extension, Json, RequestExt,
 };
 use grad_store::{DatasetRecords, Store, StoreError};
 use serde::Deserialize;
@@ -192,7 +193,7 @@ impl DatasetSnapshot {
 
     pub fn check_id(&self, id: &str) -> Result<()> {
         if self.id != id {
-            return Err(Problem::invalid("The saved dataset snapshot is unavailable in this workspace. Specify --dataset to intentionally select new data."));
+            return Err(StoreError::DatasetSnapshotMismatch.into());
         }
         Ok(())
     }
@@ -200,9 +201,10 @@ impl DatasetSnapshot {
 
 // Plan outside the HTTP reactor. Creation must pin this exact dataset version,
 // even when another upload finishes while the CPU-bound planner is running.
-pub(super) enum Execution {
+pub(super) enum Execution<'a> {
     Managed,
     Private,
+    Requote(&'a str),
     Replay((u64, String)),
 }
 
@@ -210,12 +212,13 @@ pub(super) async fn resolve(
     state: &AppState,
     ws: &str,
     mut request: Value,
-    execution: Execution,
+    execution: Execution<'_>,
 ) -> Result<(DatasetRecords, Value, Option<Labeling>)> {
     let private = matches!(execution, Execution::Private);
-    let legacy = match execution {
-        Execution::Replay(version) => Some(version),
-        _ => None,
+    let (legacy, expected_id) = match execution {
+        Execution::Replay(version) => (Some(version), None),
+        Execution::Requote(id) => (None, Some(id)),
+        _ => (None, None),
     };
     check_managed_adapter(&request["recipe"]["adapter"])?;
     let pin = DatasetSnapshot::take(&mut request)?;
@@ -232,26 +235,22 @@ pub(super) async fn resolve(
     } else {
         None
     };
-    let dataset = state
-        .store
-        .dataset_records(
-            ws,
-            name,
-            legacy
-                .as_ref()
-                .map(|(version, _)| *version)
-                .or_else(|| pin.as_ref().map(|p| p.version)),
-        )
-        .await?
-        .ok_or_else(|| Problem::missing("dataset", "dataset_not_found", name))?;
-    if let Some(pin) = pin {
-        pin.check_id(&dataset.id)?;
-        if pin.version != dataset.version {
+    let version = legacy.as_ref().map(|(version, _)| *version);
+    let (expected_id, version) = if let Some(pin) = &pin {
+        if version.is_some_and(|version| version != pin.version) {
             return Err(Problem::invalid(
                 "The saved dataset version is unavailable.",
             ));
         }
+        (Some(pin.id.as_str()), Some(pin.version))
+    } else {
+        (expected_id, version)
+    };
+    let dataset = match expected_id {
+        Some(id) => state.store.snapshot_records(ws, name, id, version).await?,
+        None => state.store.dataset_records(ws, name, version).await?,
     }
+    .ok_or_else(|| Problem::missing("dataset", "dataset_not_found", name))?;
     // Project selection is metadata, outside the executable recipe.
     if let Some(fields) = request.as_object_mut() {
         fields.remove("project");
@@ -341,10 +340,48 @@ pub(super) async fn resolve(
 pub(super) async fn plan(
     State(state): State<AppState>,
     Extension(user): Extension<Principal>,
-    Json(request): Json<Value>,
-) -> Result<Json<Value>> {
+    RawQuery(query): RawQuery,
+    req: Request,
+) -> axum::response::Result<Json<Value>> {
+    // Keep the exact create body for replay while preserving the JSON
+    // extractor's content type checks and the route's request size limit.
+    let (parts, body) = req.into_parts();
+    let raw: Bytes = Request::from_parts(parts.clone(), body).extract().await?;
+    let key = idempotency(&parts.headers)?.map(str::to_owned);
+    let Json(request): Json<Value> = Request::from_parts(parts, raw.clone().into())
+        .extract()
+        .await?;
     let ws = user.require("runs:read")?;
-    let (_, mut plan, _) = resolve(&state, ws, request, Execution::Managed).await?;
+    let existing = match key {
+        Some(key) => replay(&state, ws, &key, &run_digest(query, &raw), &raw).await?,
+        None => None,
+    };
+    // Even a create by name pinned a dataset ID. Quote its latest version
+    // when no version was requested, but never read a replacement's parts.
+    let execution = match &existing {
+        Some(run) => Execution::Requote(run["dataset_id"].as_str().ok_or_else(Problem::internal)?),
+        None => Execution::Managed,
+    };
+    let quote = resolve(&state, ws, request, execution).await;
+    let mut plan = match (quote, existing) {
+        (Ok((_, mut plan, _)), existing) => {
+            if let Some(mut run) = existing {
+                plan["existing_run_config"] = run["resolved_config"].take();
+            }
+            plan
+        }
+        (Err(error), Some(run)) => {
+            // Project or model validation may fail before the dataset lookup.
+            // Only a verified replay whose original dataset is gone can skip the quote.
+            let id = run["dataset_id"].as_str().ok_or_else(Problem::internal)?;
+            let dataset = state.store.dataset(ws, id).await.map_err(Problem::from)?;
+            if dataset.is_some_and(|d| d["id"] == id) {
+                return Err(error.into());
+            }
+            return Ok(Json(replay_plan(&run)));
+        }
+        (Err(error), _) => return Err(error.into()),
+    };
     if let Some(loggers) = plan["resolved_config"]
         .get_mut("loggers")
         .and_then(Value::as_array_mut)
@@ -361,27 +398,47 @@ pub(super) async fn plan(
     Ok(Json(plan))
 }
 
-pub(super) async fn create(
-    State(state): State<AppState>,
-    Extension(user): Extension<Principal>,
-    RawQuery(query): RawQuery,
-    headers: HeaderMap,
-    raw: axum::body::Bytes,
-) -> Result<(StatusCode, HeaderMap, Json<Value>)> {
-    let ws = user.require("runs:write")?;
-    let key = idempotency(&headers)?;
+// A replay starts no training. The zero estimates describe additional work,
+// never the historical cost or the price of training on a different dataset.
+fn replay_plan(run: &Value) -> Value {
+    serde_json::json!({
+        "replay_only": true,
+        "existing_run_config": run["resolved_config"],
+        "resolved_config": run["resolved_config"],
+        "dataset_version": run["dataset_version"],
+        "usable_records": 0, "total_records": 0, "estimated_steps": 0, "estimated_tokens": 0,
+        "estimated_cost_usd": 0, "estimated_duration_s": 0, "min_gpu_memory_gb": null,
+        "price_per_million_tokens": 0, "trained_token_fraction": 0, "labeling": null, "teacher": null,
+        "cost_breakdown": {"train_usd":0,"teacher_usd":0,"eval_usd":0},
+        "warnings": ["The pinned dataset is gone. This key can only replay the accepted run. No new training cost is estimated."]
+    })
+}
+
+fn run_digest(query: Option<String>, raw: &[u8]) -> String {
     // Match the request hashes already persisted by the previous server, including
     // query and original JSON bytes, not a reserialized or resolved training plan.
     let suffix = query
         .filter(|q| !q.is_empty())
         .map(|q| format!("?{q}"))
         .unwrap_or_default();
-    let digest = hex::encode(
+    hex::encode(
         Sha256::new()
             .chain_update(format!("POST /v1/runs{suffix}\n"))
-            .chain_update(&raw)
+            .chain_update(raw)
             .finalize(),
-    );
+    )
+}
+
+pub(super) async fn create(
+    State(state): State<AppState>,
+    Extension(user): Extension<Principal>,
+    RawQuery(query): RawQuery,
+    headers: HeaderMap,
+    raw: Bytes,
+) -> Result<(StatusCode, HeaderMap, Json<Value>)> {
+    let ws = user.require("runs:write")?;
+    let key = idempotency(&headers)?;
+    let digest = run_digest(query, &raw);
     let accepted = |run, replayed| {
         let headers = crate::common::replay_headers(replayed);
         (StatusCode::ACCEPTED, headers, Resource::Run.json(run))
