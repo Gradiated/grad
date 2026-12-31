@@ -198,7 +198,11 @@ With `GRAD_CLOUD_GATEWAY_URL` set, eval workers send completions to `{GRAD_CLOUD
 
 `INTERNAL_PORT` (Helm `api.internalPort`, Service `<fullname>-internal`) serves internal product routes. Keep this listener off Ingress and restrict callers with `networkPolicy.internalIngressFrom`.
 
-Callers must use a `grada_` OAuth client-credentials access token for `GRAD_CLOUD_TRAINING_AUDIENCE`. Grad requires a service subject (`sub = service:<name>`) with no `act` claim. The request path selects the workspace. Service tokens carry no `ws` or `org` claim. Bare JWTs and user tokens receive `401`. A service token missing the required scope receives `403`.
+Callers must use a `grada_` OAuth client-credentials access token for `GRAD_CLOUD_TRAINING_AUDIENCE`. Grad requires a service subject (`sub = service:<name>`) with no `act` claim. The OAuth `client_id` must equal `sub`. Service tokens carry no `ws` or `org` claim. Bare JWTs, user tokens and mismatched clients receive `401`. A service token without the required grant receives `403`.
+
+Artifact resolution requires `service:inference` and integration callbacks require `service:api`. For these calls the issuer must sign exactly two scopes in either order. One names the operation below. The other is `resource:<workspace_uuid>:<encoded_id>`, with the canonical lowercase workspace UUID and unpadded base64url of the UTF-8 bytes of the exact decoded artifact reference or integration ID. For example, `demo@latest` encodes as `ZGVtb0BsYXRlc3Q`. Grad matches both path parameters against this signed grant before accessing storage. Shared-run reads retain their separate `runs:share` scope.
+
+**Deploy the product issuer first.** Verify every caller sends bound grants, drain older replicas and let outstanding unbound tokens expire before upgrading Grad. The previous Grad release accepts the additional scope. This release rejects unbound artifact and integration grants. Roll back Grad before rolling back the issuer.
 
 | Route | Scope | Behavior |
 | --- | --- | --- |
