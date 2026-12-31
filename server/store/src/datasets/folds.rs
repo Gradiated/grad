@@ -435,7 +435,7 @@ pub(super) async fn finish_unowned_fold(
 ) -> Result<Option<(&'static str, Finished)>> {
     if tx
         .query_opt(
-            "SELECT FROM grad_datasets WHERE id=$1 AND workspace_id=$2 FOR SHARE",
+            "SELECT FROM grad_datasets WHERE id=$1 AND workspace_id=$2 FOR UPDATE",
             &[&dataset, &ws],
         )
         .await?
@@ -720,15 +720,41 @@ impl Store {
         let key = text(req, "worker_key")?;
         let held = crate::queue::held_job(&tx, "dataset", worker, key).await?;
         let replay = held.is_some();
-        let id = match held {
-            Some(id) => id,
-            None => {
-                let Some(id) = self.candidate(&tx, Pool::Dataset).await? else {
-                    outcomes::commit(tx, done).await?;
-                    return Ok(None);
-                };
-                id
+        let mut skipped = Vec::new();
+        let id = loop {
+            let id = match &held {
+                Some(id) => id.clone(),
+                None => {
+                    let Some(id) = self.candidate(&tx, Pool::Dataset(&skipped)).await? else {
+                        outcomes::commit(tx, done).await?;
+                        return Ok(None);
+                    };
+                    id
+                }
+            };
+            // Never wait behind an append while holding the queue lock. Compare
+            // visibility and lockability in one snapshot so a busy owner is
+            // neither retired as foreign nor charged a lease attempt.
+            let busy: bool = tx
+                .query_one(
+                    "SELECT EXISTS (SELECT FROM grad_datasets d
+                   WHERE d.id=j.payload->>'dataset_id' AND d.workspace_id=j.workspace_id)
+                 AND NOT EXISTS (SELECT FROM grad_datasets d
+                   WHERE d.id=j.payload->>'dataset_id' AND d.workspace_id=j.workspace_id
+                   FOR UPDATE SKIP LOCKED)
+                 FROM grad_jobs j WHERE j.id=$1",
+                    &[&id],
+                )
+                .await?
+                .try_get(0)?;
+            if !busy {
+                break id;
             }
+            if replay {
+                outcomes::commit(tx, done).await?;
+                return Ok(None);
+            }
+            skipped.push(id);
         };
         let row = tx
             .query_one(
@@ -1060,7 +1086,13 @@ impl Store {
                 match commit_fold(&commit, &input, id, result, written).await {
                     Ok(applied) => {
                         if applied {
-                            retire_checkpoints(&commit, &input.dataset_id, input.version).await?;
+                            retire_checkpoints(
+                                &commit,
+                                &input.dataset_id,
+                                input.version,
+                                &input.workspace_id,
+                            )
+                            .await?;
                         }
                         commit.commit().await?;
                         done = completed;
@@ -1230,12 +1262,17 @@ fn fold_response(id: &str, status: &str) -> Value {
 /// Catch-up jobs store temporary checkpoints. A later commit replaces them,
 /// even when it shares their base. Published versions remain immutable and
 /// pin their own files until the version itself is removed.
-async fn retire_checkpoints(tx: &Transaction<'_>, dataset: &str, version: i32) -> Result<()> {
+async fn retire_checkpoints(
+    tx: &Transaction<'_>,
+    dataset: &str,
+    version: i32,
+    ws: &str,
+) -> Result<()> {
     tx.execute(
         "UPDATE grad_jobs SET payload=payload-'result'
-         WHERE kind='dataset' AND status='completed' AND payload->>'op'='fold'
+         WHERE kind='dataset' AND status='completed' AND workspace_id=$3 AND payload->>'op'='fold'
            AND payload->>'dataset_id'=$1 AND (payload#>>'{result,version}')::int<$2",
-        &[&dataset, &version],
+        &[&dataset, &version, &ws],
     )
     .await?;
     // Cascading file rows releases only unreferenced keys to the orphan sweep.
@@ -1244,11 +1281,11 @@ async fn retire_checkpoints(tx: &Transaction<'_>, dataset: &str, version: i32) -
            SELECT unnest(ARRAY[base_fold,delta_fold]) AS id FROM grad_dataset_versions WHERE dataset_id=$1
            UNION ALL
            SELECT unnest(ARRAY[payload#>>'{result,base_fold}',payload#>>'{result,delta_fold}'])
-             FROM grad_jobs WHERE kind='dataset' AND status='completed'
+             FROM grad_jobs WHERE kind='dataset' AND status='completed' AND workspace_id=$3
                AND payload->>'op'='fold' AND payload->>'dataset_id'=$1)
          DELETE FROM grad_dataset_folds f WHERE f.dataset_id=$1 AND f.version<$2
            AND NOT EXISTS (SELECT FROM pinned WHERE pinned.id=f.id)",
-        &[&dataset, &version],
+        &[&dataset, &version, &ws],
     )
     .await?;
     Ok(())
@@ -1341,8 +1378,8 @@ async fn commit_fold(
     let caught_up: bool = tx
         .query_one(
             "SELECT EXISTS(SELECT 1 FROM grad_jobs WHERE kind='dataset' AND payload->>'op'='fold'
-               AND status='completed' AND payload->>'dataset_id'=$1 AND (payload#>>'{result,version}')::int=$2)",
-            &[&input.dataset_id, &input.version],
+               AND status='completed' AND workspace_id=$3 AND payload->>'dataset_id'=$1 AND (payload#>>'{result,version}')::int=$2)",
+            &[&input.dataset_id, &input.version, &input.workspace_id],
         )
         .await?
         .try_get(0)?;

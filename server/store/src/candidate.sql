@@ -31,7 +31,8 @@ WHERE ($8::bool OR t.task IS DISTINCT FROM 'embedding')
           coalesce((SELECT max(v.version) FROM grad_dataset_versions v WHERE v.dataset_id=d.id AND v.state='ready'),0))))
   -- Workers run only dataset folds; the recovery loop retires legacy filters and exports.
   -- A fold the server couldn't prepare waits until its retry_at.
-  AND (j.kind<>'dataset' OR (j.payload->>'op'='fold' AND (j.payload->>'retry_at' IS NULL
+  AND (j.kind<>'dataset' OR (j.payload->>'op'='fold' AND j.id <> ALL($9::text[])
+      AND (j.payload->>'retry_at' IS NULL
       OR (j.payload->>'retry_at')::timestamptz<=now())))
   AND ($4::float8 IS NULL OR j.min_gpu_memory_gb IS NULL OR j.min_gpu_memory_gb<=$4)
   AND (j.kind<>'train' OR EXISTS (

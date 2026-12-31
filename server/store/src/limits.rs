@@ -46,7 +46,7 @@ pub(crate) enum Pool<'a> {
     Trainer(&'a crate::WorkerCapabilities),
     /// Dataset folds run on the import workers, with a per-workspace cap of
     /// the same size as imports' (counted separately).
-    Dataset,
+    Dataset(&'a [String]),
 }
 
 impl Store {
@@ -122,13 +122,17 @@ impl Store {
         pool: Pool<'_>,
     ) -> Result<Option<String>, StoreError> {
         let local = matches!(pool, Pool::LocalTrain);
+        let skipped: &[String] = match pool {
+            Pool::Dataset(ids) => ids,
+            _ => &[],
+        };
         let (kind, cap, worker) = match pool {
             Pool::Train(worker) => ("train", self.limits.train, Some(worker)),
             Pool::Trainer(worker) => ("trainer", self.limits.trainer, Some(worker)),
             Pool::LocalTrain => ("train", self.limits.train, None),
             Pool::Import => ("import", self.limits.import, None),
             Pool::Eval => ("eval", self.limits.eval, None),
-            Pool::Dataset => ("dataset", self.limits.import, None),
+            Pool::Dataset(_) => ("dataset", self.limits.import, None),
         };
         let recipes = worker.and_then(|w| w.recipes.as_deref());
         let models = worker.and_then(|w| w.models.as_deref());
@@ -166,8 +170,10 @@ impl Store {
             &models,
             &gpus,
             &encoder_trainer,
+            &skipped,
         ];
-        if tx.query_opt(LOCK, params).await?.is_none() {
+        // After skipping a busy fold this transaction already holds the kind lock.
+        if skipped.is_empty() && tx.query_opt(LOCK, params).await?.is_none() {
             return Ok(None);
         }
         let row = tx.query_opt(PICK, params).await?;

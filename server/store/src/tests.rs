@@ -4971,6 +4971,141 @@ async fn a_fold_chunk_takes_whole_versions_within_the_row_limit() {
 }
 
 #[tokio::test]
+async fn fold_claim_skips_a_busy_dataset_without_using_an_attempt() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    let mut client = s.db().await.unwrap();
+    for ws in ["busy", "available"] {
+        let ds = s.create_dataset(ws, "traces", &json!({})).await.unwrap();
+        let id = ds["id"].as_str().unwrap();
+        s.append_records(ws, "traces", &[json!({"id":"one","prompt":"a"})], None)
+            .await
+            .unwrap();
+        client.execute("UPDATE grad_dataset_versions SET state='pending',ready_at=NULL,record_count=NULL WHERE dataset_id=$1", &[&id]).await.unwrap();
+        client
+            .execute(
+                "UPDATE grad_datasets SET ready_version=0 WHERE id=$1",
+                &[&id],
+            )
+            .await
+            .unwrap();
+        assert!(request_fold(s, &mut client, id).await);
+    }
+    let lock = client.transaction().await.unwrap();
+    lock.query_one(
+        "SELECT FROM grad_datasets WHERE workspace_id='busy' FOR UPDATE",
+        &[],
+    )
+    .await
+    .unwrap();
+    let first = json!({"worker_id":"w1","worker_key":"key"});
+    let second = json!({"worker_id":"w2","worker_key":"key"});
+    let claim = tokio::time::timeout(std::time::Duration::from_secs(2), s.claim_fold(&first))
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(claim["dataset_job"]["workspace_id"], "available");
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(2), s.claim_fold(&second))
+            .await
+            .unwrap()
+            .unwrap()
+            .is_none()
+    );
+    lock.rollback().await.unwrap();
+
+    // A replay must not take another eligible job while its leased dataset is busy.
+    let lock = client.transaction().await.unwrap();
+    lock.query_one(
+        "SELECT FROM grad_datasets WHERE workspace_id='available' FOR UPDATE",
+        &[],
+    )
+    .await
+    .unwrap();
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(2), s.claim_fold(&first))
+            .await
+            .unwrap()
+            .unwrap()
+            .is_none()
+    );
+    lock.rollback().await.unwrap();
+    let replay = s.claim_fold(&first).await.unwrap().unwrap();
+    assert_eq!(replay["id"], claim["id"]);
+    assert_eq!(replay["attempt"], 1);
+    let claim = s.claim_fold(&second).await.unwrap().unwrap();
+    assert_eq!(claim["dataset_job"]["workspace_id"], "busy");
+    assert_eq!(claim["attempt"], 1);
+    drop(client);
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn fold_completion_ignores_foreign_checkpoints() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    let ds = s.create_dataset("a", "traces", &json!({})).await.unwrap();
+    let id = ds["id"].as_str().unwrap();
+    for prompt in ["one", "two"] {
+        s.append_records("a", "traces", &[json!({"id":"one","prompt":prompt})], None)
+            .await
+            .unwrap();
+    }
+    let mut client = s.db().await.unwrap();
+    client.batch_execute(
+        "UPDATE grad_dataset_versions SET state='pending',ready_at=NULL,record_count=NULL WHERE version=2;
+         UPDATE grad_datasets SET ready_version=1;
+         INSERT INTO grad_dataset_folds(id,dataset_id,kind,version,bucket_bits,rows,records,bytes,created_at)
+           SELECT 'obsolete',id,'base',1,0,0,0,0,now() FROM grad_datasets;
+         INSERT INTO grad_jobs(id,workspace_id,kind,status,max_attempts,payload,created_at,updated_at)
+           SELECT 'other_'||v,'b','dataset','completed',1,jsonb_build_object(
+               'op','fold','dataset_id',id,'result',jsonb_build_object('version',v,'base_fold','obsolete')),now(),now()
+           FROM grad_datasets CROSS JOIN generate_series(1,2) v"
+    ).await.unwrap();
+    assert!(request_fold(s, &mut client, id).await);
+    let worker = json!({"worker_id":"w","worker_key":"key"});
+    let claim = s.claim_fold(&worker).await.unwrap().unwrap();
+    assert_eq!(claim["dataset_job"]["version"], 2);
+    let done = json!({"worker_id":"w","worker_key":"key","attempt":1,"status":"completed",
+        "fold":{"kind":"delta","bucket_bits":0,"records":1,"files":[]}});
+    let result = s
+        .fold_complete(claim["id"].as_str().unwrap(), &done)
+        .await
+        .unwrap();
+    assert_eq!(result["status"], "completed");
+    let row = client
+        .query_one(
+            "SELECT ready_version,
+           (SELECT count(*) FROM grad_jobs WHERE workspace_id='b' AND payload ? 'result'),
+           (SELECT count(*) FROM grad_dataset_folds WHERE id='obsolete')
+         FROM grad_datasets WHERE id=$1",
+            &[&id],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        row.get::<_, i32>(0),
+        2,
+        "foreign checkpoints cannot stall a publish"
+    );
+    assert_eq!(row.get::<_, i64>(1), 2, "foreign results remain untouched");
+    assert_eq!(
+        row.get::<_, i64>(2),
+        0,
+        "foreign references cannot pin files"
+    );
+    drop(client);
+    db.cleanup().await;
+}
+
+#[tokio::test]
 async fn a_foreign_fold_failure_does_not_delay_the_dataset_owner() {
     let Some(db) = Database::new().await else {
         return;
