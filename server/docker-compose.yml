@@ -110,6 +110,7 @@ services:
     environment:
       HOST: "0.0.0.0"
       PORT: "8787"
+      METRICS_TOKEN: "${GRAD_METRICS_TOKEN:-}"
       GRAD_PUBLIC_URL: "http://127.0.0.1:${GRAD_PORT:-18787}"
       DATABASE_URL: "postgres://grad:${GRAD_POSTGRES_PASSWORD:-grad_local_dev_only}@postgres:5432/grad"
       REDIS_URL: "redis://valkey:6379"
@@ -283,14 +284,48 @@ services:
 
   # The observability profile runs Prometheus and Grafana with the grad
   # dashboards, on loopback only and memory-capped.
+  check-metrics-token:
+    profiles: ["observability"]
+    image: &prometheus-image prom/prometheus:v3.15.1@sha256:fa3302279710be2f21a8301ec17a8b4f2301fd829bd113839b3b6b02b6f191a2
+    mem_limit: 16m
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - &validate-metrics-token |
+        if [ ! -r /run/secrets/metrics-token ]; then
+          echo "Cannot read /run/secrets/metrics-token. Check the GRAD_METRICS_TOKEN secret mount." >&2
+          exit 1
+        fi
+        if ! grep -q '[^[:space:]]' /run/secrets/metrics-token; then
+          echo "Set a non-empty GRAD_METRICS_TOKEN for the observability profile." >&2
+          exit 1
+        fi
+    secrets:
+      - metrics-token
+    network_mode: none
+    security_opt:
+      - no-new-privileges:true
+    restart: "no"
+
   prometheus:
     profiles: ["observability"]
-    image: prom/prometheus:v3.15.1@sha256:fa3302279710be2f21a8301ec17a8b4f2301fd829bd113839b3b6b02b6f191a2
+    image: *prometheus-image
+    depends_on:
+      check-metrics-token:
+        condition: service_completed_successfully
+    # A --no-deps start can skip the preflight or mount a different secret.
+    # Report that as unhealthy without restarting Prometheus in a loop.
+    healthcheck:
+      test: ["CMD-SHELL", *validate-metrics-token]
+      interval: 10s
+      timeout: 3s
+      retries: 1
     command:
       - --config.file=/etc/prometheus/prometheus.yml
       - --storage.tsdb.path=/prometheus
       - --storage.tsdb.retention.time=7d
       - --storage.tsdb.retention.size=1GB
+    secrets:
+      - metrics-token
     configs:
       - source: grad-prometheus
         target: /etc/prometheus/prometheus.yml
@@ -340,6 +375,10 @@ volumes:
   grad-prometheus:
   grad-grafana:
 
+secrets:
+  metrics-token:
+    environment: GRAD_METRICS_TOKEN
+
 configs:
   # SeaweedFS's S3 identities: one key shared with grad-server.
   grad-s3:
@@ -353,6 +392,8 @@ configs:
         # `pod` and `pool` match the labels Kubernetes scrapes add, so the
         # dashboard's legends and pool variable work here too.
         - job_name: grad-server
+          authorization:
+            credentials_file: /run/secrets/metrics-token
           static_configs:
             - targets: ["grad-server:8787"]
               labels: {pod: grad-server}

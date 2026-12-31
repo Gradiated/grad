@@ -90,6 +90,7 @@ fn navigation(path: &str) -> bool {
             | "/downloads"
             | "/uploads"
     ) && ![
+        "/metrics/",
         "/internal/",
         "/assets/",
         "/health/",
