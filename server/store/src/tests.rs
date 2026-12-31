@@ -7310,7 +7310,8 @@ async fn stalled_media_and_signers_share_the_transfer_budget() {
     assert_eq!(transfers, capacity - 2);
     let mut admin = db.admin.client().await.unwrap();
     let lock = admin.transaction().await.unwrap();
-    let key = format!("blob:media/a/{}", crate::blobs::hash([42u8]));
+    let ws = uuid::Uuid::new_v4().to_string();
+    let key = format!("blob:media/{ws}/{}", crate::blobs::hash([42u8]));
     lock.query_one(
         "SELECT pg_advisory_xact_lock(hashtextextended($1,0))",
         &[&key],
@@ -7318,7 +7319,7 @@ async fn stalled_media_and_signers_share_the_transfer_budget() {
     .await
     .unwrap();
     let burst = futures_util::future::join_all(
-        (0..capacity * 2).map(|_| s.save_media("a", "audio", "audio/wav", vec![42])),
+        (0..capacity * 2).map(|_| s.save_media(&ws, "audio", "audio/wav", vec![42])),
     );
     let probe = async {
         // Wait until every admitted upload really is blocked in PostgreSQL.
@@ -7362,18 +7363,56 @@ async fn stalled_media_and_signers_share_the_transfer_budget() {
     .unwrap()
     .unwrap();
     assert_eq!(s.signer_slots.available_permits(), transfers);
-    assert!(s.media("a", "missing").await.unwrap().is_none());
+    assert!(s.media(&ws, "missing").await.unwrap().is_none());
     lock.rollback().await.unwrap();
     drop(drained);
     assert!(s
-        .save_media("a", "audio", "audio/wav", vec![42])
+        .save_media(&ws, "audio", "audio/wav", vec![42])
         .await
         .is_ok());
     db.cleanup().await;
 }
 
 #[tokio::test]
+async fn media_refresh_can_wait_for_a_trainer_row_lock() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    let ws = uuid::Uuid::new_v4().to_string();
+    let save = || s.save_media(&ws, "audio", "audio/wav", vec![42]);
+    let first = save().await.unwrap();
+    let mut client = s.db().await.unwrap();
+    let tx = client.transaction().await.unwrap();
+    tx.query_one(
+        "SELECT id FROM grad_media WHERE workspace_id=$1 FOR SHARE",
+        &[&ws],
+    )
+    .await
+    .unwrap();
+    let mut refresh = Box::pin(save());
+    tokio::select! {
+        result = &mut refresh => panic!("refresh returned while the trainer held the row: {result:?}"),
+        _ = tokio::time::sleep(std::time::Duration::from_millis(2300)) => {}
+    }
+    tx.commit().await.unwrap();
+    assert_eq!(refresh.await.unwrap()["id"], first["id"]);
+    drop(client);
+    db.cleanup().await;
+}
+
+#[tokio::test]
 async fn version_purge_drains_large_histories_in_bounded_batches() {
+    exercise_large_history(false).await;
+}
+
+#[tokio::test]
+async fn version_purge_preserves_replacement_during_partial_batch() {
+    exercise_large_history(true).await;
+}
+
+async fn exercise_large_history(replace: bool) {
     use object_store::aws::AmazonS3Builder;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     let Some(mut db) = Database::new().await else {
@@ -7423,7 +7462,11 @@ async fn version_purge_drains_large_histories_in_bounded_batches() {
                 }
             }
             let listing = line.starts_with("GET ");
-            let body = if listing {
+            let replaced = replace && listing && deleted == 32;
+            let body = if replaced {
+                lists.push(deleted);
+                format!("<ListVersionsResult><IsTruncated>false</IsTruncated><Version><Key>{key}</Key><IsLatest>true</IsLatest><VersionId>new</VersionId></Version></ListVersionsResult>")
+            } else if listing {
                 // The first batch gets 200s but the server retains every version.
                 if lists.len() == 1 {
                     assert_eq!(deleted, 32);
@@ -7462,11 +7505,23 @@ async fn version_purge_drains_large_histories_in_bounded_batches() {
                 .write_all(response.as_bytes())
                 .await
                 .unwrap();
-            if listing && deleted == 105 {
+            if replaced || (listing && deleted == 105) {
                 return lists;
             }
         }
     });
+    if replace {
+        s.purge_versions().await.unwrap();
+        assert_eq!(server.await.unwrap(), [0, 32]);
+        assert!(c
+            .query_opt("SELECT FROM grad_version_purge", &[])
+            .await
+            .unwrap()
+            .is_none());
+        drop(c);
+        db.cleanup().await;
+        return;
+    }
     assert!(matches!(s.purge_versions().await, Err(StoreError::Storage)));
     assert!(c
         .query_one("SELECT retry_at > now() FROM grad_version_purge", &[])

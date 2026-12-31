@@ -167,6 +167,7 @@ impl S3Clients {
         }
         // A successful HTTP response alone cannot establish progress.
         match self.hidden(key).await? {
+            History::Live => Ok(PurgeOutcome::Replaced),
             History::Hidden(ids) if ids.is_empty() => Ok(PurgeOutcome::Verified),
             History::Hidden(ids) | History::Partial(ids)
                 if more && !batch.iter().any(|id| ids.contains(id)) =>

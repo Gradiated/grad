@@ -80,6 +80,7 @@ async fn publish(
             StoreError::Query(code) if code == "55P03" => StoreError::Unavailable,
             other => other,
         })?;
+    tx.control("SET LOCAL lock_timeout = DEFAULT").await?;
     tokio::time::timeout(std::time::Duration::from_secs(60), objects.put(&key, data))
         .await
         .map_err(|_| StoreError::Storage)??;
