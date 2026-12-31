@@ -94,7 +94,10 @@ pub(super) async fn read(
     crate::cloud::service(
         state.cloud.as_deref(),
         &headers,
-        crate::cloud::ServiceRoute::SharedRun,
+        crate::cloud::ServiceRoute::SharedRun {
+            workspace: &ws,
+            id: &id,
+        },
     )
     .await?;
     let missing = || Problem::missing("run", "run_not_found", &id);

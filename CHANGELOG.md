@@ -7,7 +7,7 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
-- Bind Cloud artifact and integration grants to one workspace and resource with OAuth `authorization_details`. Upgrade the issuer first and let old grants expire before upgrading Grad ([#368](https://github.com/Gradiated/grad/pull/368)).
+- Require one scope and one workspace-bound resource for Cloud artifact, integration and shared-run calls. [Upgrade the issuer first](docs/CLOUD_MODE.md#the-internal-listener) ([#368](https://github.com/Gradiated/grad/pull/368)).
 - Require OAuth service access tokens for internal Cloud product routes.
 - Local training no longer shows unreliable duration estimates or countdowns.
 
