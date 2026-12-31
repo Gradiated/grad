@@ -455,6 +455,12 @@ Before upgrading a standalone server that serves `/metrics` or `/metrics/queue` 
 
 **Compose:** Export a dedicated random `GRAD_METRICS_TOKEN` before starting the `observability` profile. Compose passes it to the server as `METRICS_TOKEN` and mounts it as a secret for the bundled Prometheus. External scrapers can keep the published API port and must send the same bearer token. Without the token, the default Compose stack serves neither metrics route.
 
+To rotate `GRAD_METRICS_TOKEN`, export the new value and update any external scrapers. From the repository root, recreate both running services so Prometheus reloads its mounted secret. A normal `up -d` can leave Prometheus using the old token and receiving HTTP 401.
+
+```bash
+docker compose -f server/docker-compose.yml --profile observability up -d --no-deps --force-recreate grad-server prometheus
+```
+
 Enable the full monitoring bundle with `kube-prometheus-stack`:
 
 ```yaml
