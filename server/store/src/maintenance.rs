@@ -128,7 +128,7 @@ impl Store {
                    -- One-slash keys are reserved for legacy local dataset parts.
                    SELECT DISTINCT storage_key FROM expired WHERE storage_key LIKE '%/%/%'
                    ORDER BY storage_key
-                   ON CONFLICT (key) DO UPDATE SET missing_since=NULL
+                   ON CONFLICT (key) DO UPDATE SET orphan_before=NULL,missing_since=NULL
                    RETURNING key,queued_at
                  )
                  SELECT key FROM checkpoints WHERE queued_at<=now()
@@ -225,7 +225,7 @@ impl Store {
         // Lock only an existing entry so a concurrent enqueue survives.
         let pending = tx
             .query_opt(
-                "SELECT orphan_before FROM grad_content_cleanup WHERE key=$1 FOR UPDATE",
+                "SELECT orphan_before,purge_bucket FROM grad_content_cleanup WHERE key=$1 FOR UPDATE",
                 &[&key],
             )
             .await?;
@@ -233,6 +233,32 @@ impl Store {
         let replay = pending
             .as_ref()
             .and_then(|row| row.get::<_, Option<i64>>(0));
+        let bound_bucket = pending
+            .as_ref()
+            .and_then(|row| row.get::<_, Option<&str>>(1));
+        let current_bucket = match objects {
+            Objects::S3(s3) => Some(s3.bucket.as_str()),
+            Objects::Local(_) => None,
+        };
+        // Never interpret a missing object in a different bucket as proof
+        // of a successful delete. Legacy orphan intents have no known target.
+        if (replay.is_some() || bound_bucket.is_some())
+            && (bound_bucket.is_none()
+                || bound_bucket != current_bucket
+                || !self.queue_version_purge)
+        {
+            // The live-object scan propagates errors. Defer this intent in
+            // place so a configuration hold cannot interrupt unrelated work.
+            tx.execute(
+                "UPDATE grad_content_cleanup SET queued_at=now()+interval '5 minutes'
+                 WHERE key=$1 AND queued_at<=now()",
+                &[&key],
+            )
+            .await?;
+            tx.commit().await?;
+            eprintln!("Content cleanup paused: check original bucket and purge configuration (key SHA-256 {})", crate::blobs::hash(key));
+            return Ok(());
+        }
         if !queued && before.is_none() {
             return Ok(());
         }
@@ -240,9 +266,19 @@ impl Store {
             .query_one(include_str!("referenced.sql"), &[&key])
             .await?
             .try_get(0)?;
-        if referenced && replay.is_some() {
-            // The orphan may already be hidden after a lost commit. A
-            // reference by itself does not prove that the bytes returned.
+        if referenced && bound_bucket.is_some() {
+            // Retire stale work only after confirming the referenced object
+            // is live. A lost commit may still have left a delete marker.
+            match objects.head_meta(key).await {
+                Ok(_) => {
+                    tx.execute("DELETE FROM grad_content_cleanup WHERE key=$1", &[&key])
+                        .await?;
+                    tx.commit().await?;
+                    return Ok(());
+                }
+                Err(StoreError::NotFound) => (),
+                Err(e) => return Err(e),
+            }
             tx.execute(
                 "UPDATE grad_content_cleanup SET queued_at=now()+interval '5 minutes' WHERE key=$1",
                 &[&key],
@@ -271,20 +307,27 @@ impl Store {
                     Err(e) => return Err(e),
                 }
             }
-            if let Some(cutoff) = before {
-                if !queued
-                    && matches!(objects, Objects::S3(_))
+            if let Some(bucket) = current_bucket {
+                if bound_bucket.is_none()
                     && self.queue_version_purge
                     && crate::purge::eligible(&tx, key).await?
                 {
-                    // A delete marker hides the key from future scans. Commit
-                    // the retry record first and let clean_content do the I/O.
-                    tx.execute(
-                        "INSERT INTO grad_content_cleanup(key,orphan_before) VALUES ($1,$2)
-                        ON CONFLICT (key) DO NOTHING",
-                        &[&key, &cutoff],
-                    )
-                    .await?;
+                    // A delete marker hides the key from future scans. Bind
+                    // both scan and explicit cleanup intents before S3 I/O.
+                    if queued {
+                        tx.execute(
+                            "UPDATE grad_content_cleanup SET purge_bucket=$2 WHERE key=$1",
+                            &[&key, &bucket],
+                        )
+                        .await?;
+                    } else {
+                        tx.execute(
+                            "INSERT INTO grad_content_cleanup(key,orphan_before,purge_bucket)
+                             VALUES ($1,$2,$3) ON CONFLICT (key) DO NOTHING",
+                            &[&key, &before, &bucket],
+                        )
+                        .await?;
+                    }
                     tx.commit().await?;
                     return Ok(());
                 }
@@ -326,12 +369,12 @@ impl Store {
         }
         // Commit the handoff only after the ordinary deletion succeeded. A
         // rolled-back transaction must never authorize irreversible work.
-        if let Objects::S3(s3) = objects {
-            if !referenced && self.queue_version_purge && crate::purge::eligible(&tx, key).await? {
+        if let Some(bucket) = bound_bucket {
+            if crate::purge::eligible(&tx, key).await? {
                 tx.execute(
                     "INSERT INTO grad_version_purge(key,bucket) VALUES ($1,$2)
                      ON CONFLICT (bucket,key) DO NOTHING",
-                    &[&key, &s3.bucket],
+                    &[&key, &bucket],
                 )
                 .await?;
             }

@@ -15,7 +15,14 @@ impl Store {
         let mut client = self.db().await?;
         let tx = client.transaction().await?;
         crate::maintenance::protect_blob(&tx, &key).await?;
-        self.objects()?.put(&key, data).await?;
+        // Keep the transaction lock through publication, but bound how
+        // long a stalled upload can occupy a database connection.
+        tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            self.objects()?.put(&key, data),
+        )
+        .await
+        .map_err(|_| StoreError::Storage)??;
         let id = new_id("med");
         tx.execute("INSERT INTO grad_media(id,workspace_id,kind,mime,sha256,size_bytes,storage_key,created_at)
             VALUES($1,$2,$3,$4,$5,$6,$7,now()) ON CONFLICT (workspace_id,sha256) DO UPDATE SET last_upload_at=now()",

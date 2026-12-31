@@ -10,5 +10,3 @@ CREATE TABLE grad_version_purge (
     retry_at timestamptz NOT NULL DEFAULT now()
 );
 CREATE INDEX grad_version_purge_due ON grad_version_purge(retry_at);
--- Recheck the scan cutoff after a crash, including a lost S3 delete response.
-ALTER TABLE grad_content_cleanup ADD COLUMN orphan_before bigint;

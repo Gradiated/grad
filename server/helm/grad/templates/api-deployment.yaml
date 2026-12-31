@@ -208,8 +208,10 @@ spec:
             {{- include "grad.secretEnv" (list . "GRAD_ORCHESTRATOR_KEYS_JSON" "orchestrator-keys-json" false) | nindent 12 }}
             {{- end }}
             {{- include "grad.secretEnv" (list . "GRAD_SECRETS_KEY" "secrets-key" true) | nindent 12 }}
+            {{- if not .Values.versionPurgeEnabled }}
             {{- include "grad.secretEnv" (list . "AWS_ACCESS_KEY_ID" "aws-access-key-id" true) | nindent 12 }}
             {{- include "grad.secretEnv" (list . "AWS_SECRET_ACCESS_KEY" "aws-secret-access-key" true) | nindent 12 }}
+            {{- end }}
             {{- range $k, $v := .Values.api.env }}
             - name: {{ $k }}
               value: {{ $v | quote }}

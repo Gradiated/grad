@@ -621,7 +621,8 @@ bucket lifecycle. Orphan scans still control when untracked files are found.
 
 Monitor nonzero exits and the age of the oldest queued request in
 `grad_version_purge`. Each run considers 32 keys. Failed keys retry after five
-minutes. A queue above 1,000 keys stops all work. Truncated listings and keys
+minutes. A queue above 1,000 keys stops all work. Checkpoint requests waiting for
+unfinished training runs are excluded from this count. Truncated listings and keys
 with more than 32 data versions require investigation. Compare logged key
 hashes to the database before approving larger limits. Stop the worker to
 pause destruction. Removing the API flag stops new requests. Neither action
@@ -629,7 +630,8 @@ restores erased versions. This does not purge PostgreSQL backups or external
 copies.
 
 The Helm switch `versionPurgeEnabled` requires AWS S3 without a custom
-endpoint and separate AWS workload identities. Set `versionPurgeImage` to
+endpoint and separate AWS workload identities. In this mode the API does
+not read static AWS credentials from the runtime Secret. Set `versionPurgeImage` to
 a reviewed `repository@sha256:<digest>` after the API rollout passes. API
 image changes leave this pin untouched. Set `versionPurgeDatabaseSecret`
 to a separate Secret containing `database-url`. The worker needs SELECT,
@@ -650,8 +652,22 @@ permanent deletion, even after a completed import. The ordinary orphan
 sweep defaults to seven days. Configure bucket lifecycle expiration for
 noncurrent versions separately. Workspace retention does not shorten it.
 
-Apply migration 0063 before enabling the worker. Purge requests identify the
-bucket that accepted the delete. Drain requests before switching buckets.
+**Upgrading an existing purge deployment requires a coordinated pause.**
+Before starting the Helm upgrade or running migration 0063, stop every old
+API collector, suspend the CronJob and wait for running purge Jobs to exit.
+Helm runs the migration hook before replacing API pods. Older collectors
+use the old queue key and older workers ignore the bucket. Keep the feature
+disabled through migrations 0063 and 0064 and the API rollout. After the
+API passes its health checks, pin a compatible worker and re-enable purge.
+Do not start old binaries against the migrated database with purge enabled.
+
+Before changing buckets, stop new writes and drain **both**
+`grad_content_cleanup` and `grad_version_purge` against the original bucket.
+Then pause collectors and Jobs for the switch. Pending orphan replays with
+no `purge_bucket` and legacy purge requests with an empty `bucket` need
+independent evidence of the original bucket before
+an operator fills it in. A missing object in a new bucket proves nothing
+about the original delete.
 Mismatched or unknown buckets and mutable `null` versions require operator
 review. Restore the original bucket configuration or reconcile the affected
 keys independently. Never retarget queued requests to a replacement bucket.

@@ -6944,6 +6944,7 @@ async fn orphan_replay_rechecks_age_and_recovers_a_lost_delete_commit() {
         .with_endpoint(format!("http://{}", listener.local_addr().unwrap()))
         .with_proxy_url("http://127.0.0.1:9")
         .with_proxy_excludes("127.0.0.1");
+    let other_bucket = Objects::s3(builder.clone().with_bucket_name("other"), None).unwrap();
     s.objects = Some(Objects::s3(builder, None).unwrap());
     s.queue_version_purge = true;
     // A legacy or stale queue entry must be discarded without contacting S3,
@@ -6990,7 +6991,7 @@ async fn orphan_replay_rechecks_age_and_recovers_a_lost_delete_commit() {
     );
     let server = tokio::spawn(async move {
         let mut requests = vec![];
-        for n in 0..10 {
+        for n in 0..11 {
             let (socket, _) = listener.accept().await.unwrap();
             let mut socket = BufReader::new(socket);
             let mut line = String::new();
@@ -7007,11 +7008,11 @@ async fn orphan_replay_rechecks_age_and_recovers_a_lost_delete_commit() {
             let mut body = String::new();
             match n {
                 1=>date="Wed, 01 Jan 2025 00:00:00 GMT",
-                3=>status="404 Not Found",
-                4|5|7=>body=format!("<ListVersionsResult><IsTruncated>false</IsTruncated>{marker}{}</ListVersionsResult>",if n<=5{&version}else{""}),
-                6=>status="204 No Content",
-                9=>body=format!("<ListVersionsResult><IsTruncated>false</IsTruncated>{marker}{}</ListVersionsResult>",version.replace("old","null")),
-                8=>body=format!("<ListVersionsResult><IsTruncated>false</IsTruncated>{}</ListVersionsResult>",version.replace("false","true")) ,
+                3|4=>status="404 Not Found",
+                5|6|8=>body=format!("<ListVersionsResult><IsTruncated>false</IsTruncated>{marker}{}</ListVersionsResult>",if n<=6{&version}else{""}),
+                7=>status="204 No Content",
+                10=>body=format!("<ListVersionsResult><IsTruncated>false</IsTruncated>{marker}{}</ListVersionsResult>",version.replace("old","null")),
+                9=>body=format!("<ListVersionsResult><IsTruncated>false</IsTruncated>{}</ListVersionsResult>",version.replace("false","true")) ,
                 _=>()
             }
             let reply=format!("HTTP/1.1 {status}\r\nLast-Modified: {date}\r\nETag: \"test\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len());
@@ -7031,6 +7032,10 @@ async fn orphan_replay_rechecks_age_and_recovers_a_lost_delete_commit() {
         cutoff
     );
     // A replacement appeared after the scan. Drop only the stale intent.
+    let hold_media =
+        "INSERT INTO grad_media(id,workspace_id,kind,mime,sha256,size_bytes,storage_key,created_at)
+        VALUES ('media_1',$1,'audio','audio/wav',$2,1,$3,now())";
+    c.execute(hold_media, &[&ws, &digest, &key]).await.unwrap();
     s.collect_blob(objects, &key, None).await.unwrap();
     assert!(c
         .query("SELECT FROM grad_content_cleanup", &[])
@@ -7042,12 +7047,44 @@ async fn orphan_replay_rechecks_age_and_recovers_a_lost_delete_commit() {
         .await
         .unwrap()
         .is_empty());
+    c.execute("DELETE FROM grad_media WHERE id='media_1'", &[])
+        .await
+        .unwrap();
     // Simulate a crash after the S3 delete but before its DB commit. The
     // persisted intent is sufficient even though the next HEAD returns 404.
     s.collect_blob(objects, &key, cutoff).await.unwrap();
-    let hold_media =
-        "INSERT INTO grad_media(id,workspace_id,kind,mime,sha256,size_bytes,storage_key,created_at)
-        VALUES ('media_1',$1,'audio','audio/wav',$2,1,$3,now())";
+    // A changed target must not even issue a HEAD, or mistake a 404
+    // for a successful deletion in the original bucket.
+    let mut paused = s.clone();
+    paused.queue_version_purge = false;
+    for (store, target, bucket) in [
+        (&*s, &other_bucket, Some("grad")),
+        (&*s, objects, None),
+        (&paused, objects, Some("grad")),
+    ] {
+        c.execute(
+            "UPDATE grad_content_cleanup SET purge_bucket=$2,queued_at=now() WHERE key=$1",
+            &[&key, &bucket],
+        )
+        .await
+        .unwrap();
+        store.collect_blob(target, &key, cutoff).await.unwrap();
+        let held = c
+            .query_one(
+                "SELECT purge_bucket,queued_at>now() FROM grad_content_cleanup WHERE key=$1",
+                &[&key],
+            )
+            .await
+            .unwrap();
+        assert_eq!(held.get::<_, Option<&str>>(0), bucket);
+        assert!(held.get::<_, bool>(1));
+    }
+    c.execute(
+        "UPDATE grad_content_cleanup SET queued_at=now() WHERE key=$1",
+        &[&key],
+    )
+    .await
+    .unwrap();
     c.execute(hold_media, &[&ws, &digest, &key]).await.unwrap();
     s.collect_blob(objects, &key, None).await.unwrap();
     assert!(c
@@ -7137,13 +7174,55 @@ async fn orphan_replay_rechecks_age_and_recovers_a_lost_delete_commit() {
         .await
         .unwrap()
         .unwrap();
-    assert!(requests[..4].iter().all(|r| r.starts_with("HEAD ")));
-    assert!(requests[4..]
+    assert!(requests[..5].iter().all(|r| r.starts_with("HEAD ")));
+    assert!(requests[5..]
         .iter()
         .all(|r| r.contains("x-amz-request-payer=requester")));
-    assert!(requests[6].starts_with("DELETE ") && requests[6].contains("versionId=old"));
+    assert!(requests[7].starts_with("DELETE ") && requests[7].contains("versionId=old"));
+    // A catalog-queued cleanup is bound before its first DELETE too.
+    c.execute("INSERT INTO grad_content_cleanup(key) VALUES ($1)", &[&key])
+        .await
+        .unwrap();
+    s.collect_blob(objects, &key, None).await.unwrap();
+    s.collect_blob(&other_bucket, &key, None).await.unwrap();
+    assert!(c
+        .query_one(
+            "SELECT queued_at>now() AND purge_bucket='grad' FROM grad_content_cleanup WHERE key=$1",
+            &[&key]
+        )
+        .await
+        .unwrap()
+        .get::<_, bool>(0));
+    // Waiting checkpoints must neither consume a batch nor trip the
+    // circuit breaker until the owning run actually finishes.
     c.execute(
-        "INSERT INTO grad_version_purge(key) SELECT 'test-'||n FROM generate_series(1,1001) n",
+        "INSERT INTO grad_jobs(id,workspace_id,kind,status,max_attempts,created_at,updated_at)
+        VALUES ('run_wait',$1,'train','queued',1,now(),now())",
+        &[&ws],
+    )
+    .await
+    .unwrap();
+    c.execute(
+        "INSERT INTO grad_version_purge(key,bucket)
+        SELECT 'ws/'||$1::text||'/jobs/run_wait/1/'||n,'grad' FROM generate_series(1,1001) n",
+        &[&ws],
+    )
+    .await
+    .unwrap();
+    c.execute(
+        "INSERT INTO grad_version_purge(key,bucket) VALUES ($1,'grad')",
+        &[&upload],
+    )
+    .await
+    .unwrap();
+    s.purge_versions().await.unwrap();
+    assert!(c
+        .query("SELECT FROM grad_version_purge WHERE key=$1", &[&upload])
+        .await
+        .unwrap()
+        .is_empty());
+    c.execute(
+        "UPDATE grad_jobs SET finished_at=now(),status='completed' WHERE id='run_wait'",
         &[],
     )
     .await

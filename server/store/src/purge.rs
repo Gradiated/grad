@@ -17,12 +17,12 @@ pub(crate) async fn record_deletion(
     .await?;
     tx.execute(
         "INSERT INTO grad_content_cleanup(key)
-        SELECT f->>'key' FROM grad_jobs j CROSS JOIN LATERAL
+        SELECT DISTINCT f->>'key' FROM grad_jobs j CROSS JOIN LATERAL
           jsonb_array_elements(CASE WHEN jsonb_typeof(payload#>'{result,files}')='array'
               THEN payload#>'{result,files}' ELSE '[]'::jsonb END) f
         WHERE workspace_id=$1 AND payload->>'dataset_id'=$2 AND kind='dataset'
           AND payload->>'op'='export' AND starts_with(f->>'key','ws/'||$1||'/jobs/'||j.id||'/')
-        ON CONFLICT (key) DO NOTHING",
+        ON CONFLICT (key) DO UPDATE SET queued_at=now(),orphan_before=NULL,missing_since=NULL",
         &[&ws, &id],
     )
     .await?;
@@ -89,12 +89,19 @@ impl Store {
         // batches that would silently defeat the circuit breaker.
         let rows = client
             .query(
-                "SELECT key,retry_at<=now(),bucket FROM grad_version_purge ORDER BY retry_at LIMIT 1001",
+                // Holds for an unfinished run cannot be processed yet. Keep
+                // them durable without charging them to the safety limit.
+                "SELECT key,retry_at<=now(),bucket FROM grad_version_purge p
+                 WHERE NOT EXISTS (
+                     SELECT FROM grad_jobs j WHERE split_part(p.key,'/',3)='jobs'
+                       AND j.id=split_part(p.key,'/',4) AND j.workspace_id=split_part(p.key,'/',2)
+                       AND j.kind='train' AND j.finished_at IS NULL
+                 ) ORDER BY retry_at LIMIT 1001",
                 &[],
             )
             .await?;
         if rows.len() > 1000 {
-            eprintln!("version_purge paused: queue exceeds 1000 keys");
+            eprintln!("version_purge paused: queue exceeds 1000 keys outside unfinished runs");
             return Err(StoreError::Configuration);
         }
         let mut failed = false;
