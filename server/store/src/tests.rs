@@ -6738,9 +6738,10 @@ async fn retention_keeps_in_use_eval_outputs_then_removes_the_trajectory() {
 
 #[tokio::test]
 async fn version_purge_requires_the_owners_deletion_and_protects_saved_artifacts() {
-    let Some(db) = Database::new().await else {
+    let Some(mut db) = Database::new().await else {
         return;
     };
+    db.store.queue_version_purge = true;
     let s = &db.store;
     s.migrate().await.unwrap();
     let ws = uuid::Uuid::new_v4().to_string();
@@ -6763,11 +6764,6 @@ async fn version_purge_requires_the_owners_deletion_and_protects_saved_artifacts
     let mut c = s.db().await.unwrap();
     let tx = c.transaction().await.unwrap();
     assert!(!purge::eligible(&tx, &key).await.unwrap());
-    tx.commit().await.unwrap();
-    let tx = c.transaction().await.unwrap();
-    purge::record_deletion(&tx, ws.as_str(), &ds.id)
-        .await
-        .unwrap();
     tx.commit().await.unwrap();
     assert!(s.delete_dataset(&ws, "train").await.unwrap());
     let tx = c.transaction().await.unwrap();
@@ -6921,7 +6917,7 @@ async fn orphan_replay_rechecks_age_and_recovers_a_lost_delete_commit() {
     );
     let server = tokio::spawn(async move {
         let mut requests = vec![];
-        for n in 0..7 {
+        for n in 0..9 {
             let (socket, _) = listener.accept().await.unwrap();
             let mut socket = BufReader::new(socket);
             let mut line = String::new();
@@ -6939,8 +6935,9 @@ async fn orphan_replay_rechecks_age_and_recovers_a_lost_delete_commit() {
             match n {
                 1=>date="Wed, 01 Jan 2025 00:00:00 GMT",
                 3=>status="404 Not Found",
-                4|6=>body=format!("<ListVersionsResult><IsTruncated>false</IsTruncated>{marker}{}</ListVersionsResult>",if n==4{&version}else{""}),
-                5=>status="204 No Content",
+                4|5|7=>body=format!("<ListVersionsResult><IsTruncated>false</IsTruncated>{marker}{}</ListVersionsResult>",if n<=5{&version}else{""}),
+                6=>status="204 No Content",
+                8=>body=format!("<ListVersionsResult><IsTruncated>false</IsTruncated>{}</ListVersionsResult>",version.replace("false","true")) ,
                 _=>()
             }
             let reply=format!("HTTP/1.1 {status}\r\nLast-Modified: {date}\r\nETag: \"test\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len());
@@ -6982,6 +6979,41 @@ async fn orphan_replay_rechecks_age_and_recovers_a_lost_delete_commit() {
             .get::<_, String>(0),
         key
     );
+    c.execute("INSERT INTO grad_jobs(id,workspace_id,kind,status,max_attempts,created_at,updated_at,payload)
+        VALUES ('imp_2',$1,'import','queued',1,now(),now(),$2)",
+        &[&ws,&json!({"source":{"kind":"upload","sha256":digest}})]).await.unwrap();
+    c.execute(
+        "INSERT INTO grad_version_purge(key) VALUES ('bad-key')",
+        &[],
+    )
+    .await
+    .unwrap();
+    s.purge_versions().await.unwrap();
+    assert_eq!(
+        c.query_one(
+            "SELECT key FROM grad_version_purge WHERE retry_at>now()",
+            &[]
+        )
+        .await
+        .unwrap()
+        .get::<_, String>(0),
+        key
+    );
+    // An import of the same bytes elsewhere cannot block this workspace.
+    c.execute(
+        "UPDATE grad_jobs SET workspace_id='other' WHERE id='imp_2'",
+        &[],
+    )
+    .await
+    .unwrap();
+    c.execute("UPDATE grad_version_purge SET retry_at=now()", &[])
+        .await
+        .unwrap();
+    s.purge_versions().await.unwrap();
+    // A replacement is live. Retire only the stale request.
+    c.execute("INSERT INTO grad_version_purge(key) VALUES ($1)", &[&key])
+        .await
+        .unwrap();
     s.purge_versions().await.unwrap();
     assert!(c
         .query("SELECT FROM grad_version_purge", &[])
@@ -6996,7 +7028,17 @@ async fn orphan_replay_rechecks_age_and_recovers_a_lost_delete_commit() {
     assert!(requests[4..]
         .iter()
         .all(|r| r.contains("x-amz-request-payer=requester")));
-    assert!(requests[5].starts_with("DELETE ") && requests[5].contains("versionId=null"));
+    assert!(requests[6].starts_with("DELETE ") && requests[6].contains("versionId=null"));
+    c.execute(
+        "INSERT INTO grad_version_purge(key) SELECT 'test-'||n FROM generate_series(1,1001) n",
+        &[],
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        s.purge_versions().await,
+        Err(StoreError::Configuration)
+    ));
     drop(c);
     db.cleanup().await;
 }

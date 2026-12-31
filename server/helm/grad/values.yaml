@@ -492,6 +492,8 @@ networkPolicy:
   # Check resolution from a new worker before widening the rollout. Other
   # matching egress rules are additive and can also allow DNS traffic.
   workerDnsTo: []
+  # Explicit destinations and ports for PostgreSQL, S3 and Pod Identity.
+  versionPurgeEgress: []
   # Egress allowlist for worker pods besides DNS and the API: by default HTTPS to
   # public IPv4 addresses only (S3, the Hugging Face Hub, observability providers),
   # excluding private ranges, CGNAT, and link-local 169.254.0.0/16 (which blocks
@@ -543,3 +545,7 @@ ingress:
 # AWS only. Requires a separate Pod Identity and nodes verified to deny
 # traffic before network policy programming (see docs/SELF_HOSTING.md).
 versionPurgeEnabled: false
+# Promote only after the API rollout passes. Use repository@sha256:<digest>.
+versionPurgeImage: ""
+# A dedicated least-privilege Secret containing database-url.
+versionPurgeDatabaseSecret: ""

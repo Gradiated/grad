@@ -3,12 +3,25 @@ use http::Method;
 use object_store::{path::Path, signer::Signer};
 use std::time::Duration;
 
+#[derive(Debug, PartialEq)]
+enum History {
+    Live,
+    Hidden(Vec<String>),
+}
+
+pub(crate) enum PurgeOutcome {
+    Verified,
+    Replaced,
+    Referenced,
+}
+
 // Never delete a marker: even an interrupted purge must leave old data hidden.
 // Oversized histories require investigation rather than partial pagination.
-fn hidden_versions(xml: &str, key: &str) -> Result<Vec<String>, StoreError> {
+fn hidden_versions(xml: &str, key: &str) -> Result<History, StoreError> {
     let doc = roxmltree::Document::parse(xml).map_err(|_| StoreError::Storage)?;
     let root = doc.root_element();
     let mut hidden = false;
+    let mut live = false;
     let mut versions = Vec::new();
     if root.tag_name().name() != "ListVersionsResult"
         || !root
@@ -32,7 +45,8 @@ fn hidden_versions(xml: &str, key: &str) -> Result<Vec<String>, StoreError> {
             continue;
         }
         match (entry.tag_name().name(), field("IsLatest")?) {
-            ("DeleteMarker", "true") => hidden = true,
+            ("DeleteMarker", "true") if !hidden && !live => hidden = true,
+            ("Version", "true") if !hidden && !live => live = true,
             ("DeleteMarker", "false") => (),
             ("Version", "false") => {
                 let id = field("VersionId")?;
@@ -46,10 +60,13 @@ fn hidden_versions(xml: &str, key: &str) -> Result<Vec<String>, StoreError> {
             _ => return Err(StoreError::Storage),
         }
     }
+    if live {
+        return Ok(History::Live);
+    }
     if versions.len() > 32 || (!hidden && !versions.is_empty()) {
         return Err(StoreError::Storage);
     }
-    Ok(versions)
+    Ok(History::Hidden(versions))
 }
 
 impl S3Clients {
@@ -90,7 +107,7 @@ impl S3Clients {
             .map_err(|_| StoreError::Storage)
     }
 
-    async fn hidden(&self, key: &str) -> Result<Vec<String>, StoreError> {
+    async fn hidden(&self, key: &str) -> Result<History, StoreError> {
         let xml = self
             .version_request(
                 Method::GET,
@@ -104,16 +121,30 @@ impl S3Clients {
         hidden_versions(&xml, key)
     }
 
-    pub(crate) async fn purge_hidden(&self, key: &str) -> Result<(), StoreError> {
+    pub(crate) async fn purge_hidden(
+        &self,
+        key: &str,
+        referenced: bool,
+    ) -> Result<PurgeOutcome, StoreError> {
+        let History::Hidden(versions) = self.hidden(key).await? else {
+            // A new upload owns this key. Its eventual deletion will requeue it.
+            return Ok(PurgeOutcome::Replaced);
+        };
+        if versions.is_empty() {
+            return Ok(PurgeOutcome::Verified);
+        }
+        if referenced {
+            return Ok(PurgeOutcome::Referenced);
+        }
         let path = Objects::path(key)?;
-        for id in self.hidden(key).await? {
+        for id in versions {
             self.version_request(Method::DELETE, &path, &[("versionId", &id)])
                 .await?;
         }
-        if !self.hidden(key).await?.is_empty() {
+        if self.hidden(key).await? != History::Hidden(vec![]) {
             return Err(StoreError::Storage);
         }
-        Ok(())
+        Ok(PurgeOutcome::Verified)
     }
 }
 
@@ -127,11 +158,15 @@ mod tests {
         <Version><Key>k</Key><VersionId>old</VersionId><IsLatest>false</IsLatest></Version>
         <Version><Key>k2</Key><VersionId>other</VersionId><IsLatest>true</IsLatest></Version>
         </ListVersionsResult>";
-        assert_eq!(hidden_versions(xml, "k").unwrap(), ["old"]);
+        assert_eq!(
+            hidden_versions(xml, "k").unwrap(),
+            History::Hidden(vec!["old".into()])
+        );
         assert_eq!(
             hidden_versions(&xml.replace("old", "null"), "k").unwrap(),
-            ["null"]
+            History::Hidden(vec!["null".into()])
         );
+        assert_eq!(hidden_versions(xml, "k2").unwrap(), History::Live);
         for bad in [
             xml.replace("false", "true"),
             xml.replace("true", "false"),

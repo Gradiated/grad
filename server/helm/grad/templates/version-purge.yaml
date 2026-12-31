@@ -2,17 +2,40 @@
 {{- if or .Values.storage.s3Endpoint (hasKey .Values.api.env "S3_ENDPOINT") (hasKey .Values.api.env "AWS_ENDPOINT_URL") (hasKey .Values.api.env "AWS_ENDPOINT_URL_S3") }}
 {{- fail "versionPurgeEnabled requires AWS S3 without a custom storage.s3Endpoint or API endpoint override" }}
 {{- end }}
+{{- if or .Values.secrets.awsAccessKeyId .Values.secrets.awsSecretAccessKey (hasKey .Values.api.env "AWS_ACCESS_KEY_ID") (hasKey .Values.api.env "AWS_SECRET_ACCESS_KEY") }}
+{{- fail "versionPurgeEnabled requires separate AWS workload identities without static keys" }}
+{{- end }}
+{{- if not (regexMatch "^[^@[:space:]]+@sha256:[0-9a-f]{64}$" .Values.versionPurgeImage) }}
+{{- fail "versionPurgeImage must be pinned by digest independently of the API rollout" }}
+{{- end }}
+{{- $db := required "versionPurgeDatabaseSecret is required" .Values.versionPurgeDatabaseSecret }}
+{{- if or (eq $db (include "grad.secretName" .)) (eq $db .Values.migrations.databaseSecretName) }}
+{{- fail "versionPurgeDatabaseSecret must be distinct from the API and migration Secrets" }}
+{{- end }}
+{{- $name := printf "%s-version-purge" .Release.Name }}
+{{- if gt (len $name) 52 }}
+{{- fail "versionPurgeEnabled requires a release name of at most 38 characters" }}
+{{- end }}
+{{- if or (eq $name (include "grad.apiServiceAccount" .)) (eq $name (include "grad.workerServiceAccount" .)) }}
+{{- fail "the version purge ServiceAccount must be dedicated" }}
+{{- end }}
 {{- $ca := include "grad.postgresCa" . }}
 apiVersion: v1
 kind: ServiceAccount
 metadata:
-  name: grad-version-purge
+  name: {{ $name }}
+  labels:
+    {{- include "grad.labels" . | nindent 4 }}
+    app.kubernetes.io/component: version-purge
 automountServiceAccountToken: false
 ---
 apiVersion: batch/v1
 kind: CronJob
 metadata:
-  name: grad-version-purge
+  name: {{ $name }}
+  labels:
+    {{- include "grad.labels" . | nindent 4 }}
+    app.kubernetes.io/component: version-purge
 spec:
   schedule: "* * * * *"
   concurrencyPolicy: Forbid
@@ -24,19 +47,21 @@ spec:
       template:
         metadata:
           labels:
+            {{- include "grad.labels" . | nindent 12 }}
             app.kubernetes.io/component: version-purge
         spec:
           restartPolicy: Never
           # An operator labels only nodes with verified default-deny at pod creation.
           nodeSelector:
             gradiated.com.node-restriction.kubernetes.io/purge-egress: "verified"
-          serviceAccountName: grad-version-purge
+          serviceAccountName: {{ $name }}
           automountServiceAccountToken: false
           securityContext:
             {{- include "grad.podSecurity" (list 1000) | nindent 12 }}
           containers:
             - name: purge
-              image: "{{ .Values.api.image.repository }}:{{ .Values.api.image.tag }}"
+              image: {{ .Values.versionPurgeImage | quote }}
+              imagePullPolicy: {{ .Values.api.image.pullPolicy }}
               args: ["grad-server", "purge-versions"]
               securityContext:
                 {{- include "grad.containerSecurity" . | nindent 16 }}
@@ -44,17 +69,57 @@ spec:
                 requests: {cpu: 50m, memory: 64Mi}
                 limits: {cpu: 500m, memory: 256Mi}
               env:
-                {{- include "grad.secretEnv" (list . "DATABASE_URL" "database-url" false) | nindent 16 }}
+                - name: DATABASE_URL
+                  valueFrom:
+                    secretKeyRef: {name: {{ $db | quote }}, key: database-url}
+                - {name: GRAD_STORAGE_DIR, value: /tmp/grad-storage}
                 - {name: S3_BUCKET, value: {{ .Values.storage.s3Bucket | quote }}}
                 - {name: S3_REGION, value: {{ .Values.storage.s3Region | quote }}}
                 {{- if $ca }}
                 - {name: PGSSLROOTCERT, value: /etc/grad/postgres-ca/ca.pem}
+                {{- end }}
               volumeMounts:
+                - {name: tmp, mountPath: /tmp}
+                {{- if $ca }}
                 - {name: postgres-ca, mountPath: /etc/grad/postgres-ca, readOnly: true}
+                {{- end }}
           volumes:
+            - name: tmp
+              emptyDir: {sizeLimit: 64Mi}
+            {{- if $ca }}
             - name: postgres-ca
               configMap:
                 name: {{ $ca }}
                 items: [{key: {{ include "grad.postgresCaKey" . }}, path: ca.pem}]
-                {{- end }}
+            {{- end }}
+{{- if .Values.networkPolicy.enabled }}
+{{- if or (not .Values.networkPolicy.workerDnsTo) (not .Values.networkPolicy.versionPurgeEgress) }}
+{{- fail "purge networking requires networkPolicy.workerDnsTo and networkPolicy.versionPurgeEgress" }}
+{{- end }}
+{{- range .Values.networkPolicy.versionPurgeEgress }}
+{{- if or (not .to) (not .ports) }}
+{{- fail "each versionPurgeEgress rule must specify destinations and ports" }}
+{{- end }}
+{{- end }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "grad.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: version-purge
+  policyTypes: [Ingress, Egress]
+  egress:
+    - ports:
+        - {protocol: UDP, port: 53}
+        - {protocol: TCP, port: 53}
+      to:
+        {{- toYaml .Values.networkPolicy.workerDnsTo | nindent 8 }}
+    {{- include "grad.egressRules" .Values.networkPolicy.versionPurgeEgress | nindent 4 }}
+{{- end }}
 {{- end }}

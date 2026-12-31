@@ -131,20 +131,35 @@ impl Store {
                 continue;
             }
             let digest = crate::blobs::hash(key);
-            if tx
-                .query_one(include_str!("referenced.sql"), &[&key])
-                .await?
-                .get::<_, bool>(0)
-            {
-                eprintln!("version_purge referenced key_sha256={digest}");
-            } else if !eligible(&tx, key).await? || s3.purge_hidden(key).await.is_err() {
-                tx.execute("UPDATE grad_version_purge SET retry_at=now()+interval '5 minutes' WHERE key=$1",&[&key]).await?;
-                tx.commit().await?;
-                eprintln!("version_purge deferred key_sha256={digest}");
-                failed = true;
-                continue;
+            if !eligible(&tx, key).await? {
+                eprintln!("version_purge ineligible key_sha256={digest}");
             } else {
-                eprintln!("version_purge verified key_sha256={digest}");
+                use crate::objects::PurgeOutcome;
+                let referenced = tx
+                    .query_one(include_str!("referenced.sql"), &[&key])
+                    .await?
+                    .get::<_, bool>(0);
+                match s3.purge_hidden(key, referenced).await {
+                    Ok(PurgeOutcome::Verified) => {
+                        eprintln!("version_purge verified key_sha256={digest}")
+                    }
+                    Ok(PurgeOutcome::Replaced) => {
+                        eprintln!("version_purge replaced key_sha256={digest}")
+                    }
+                    deferred => {
+                        // A reference alone does not prove a new version exists.
+                        // Holds can be transient, so preserve the hidden deletion.
+                        tx.execute("UPDATE grad_version_purge SET retry_at=now()+interval '5 minutes' WHERE key=$1",&[&key]).await?;
+                        tx.commit().await?;
+                        if deferred.is_err() {
+                            failed = true;
+                            eprintln!("version_purge deferred key_sha256={digest}");
+                        } else {
+                            eprintln!("version_purge referenced key_sha256={digest}");
+                        }
+                        continue;
+                    }
+                }
             }
             tx.execute("DELETE FROM grad_version_purge WHERE key=$1", &[&key])
                 .await?;

@@ -629,7 +629,21 @@ restores erased versions. This does not purge PostgreSQL backups or external
 copies.
 
 The Helm switch `versionPurgeEnabled` requires AWS S3 without a custom
-endpoint. Shared staging keys remain on age-checked orphan cleanup, even
+endpoint and separate AWS workload identities. Set `versionPurgeImage` to
+a reviewed `repository@sha256:<digest>` after the API rollout passes. API
+image changes leave this pin untouched. Set `versionPurgeDatabaseSecret`
+to a separate Secret containing `database-url`. The worker needs SELECT,
+DELETE and UPDATE (retry_at) on `grad_version_purge`, plus read access to
+the ownership and reference columns queried in `server/store/src/purge.rs`
+and `server/store/src/referenced.sql`. Do not reuse the API or migration
+role. Bind the S3 identity to `<release>-version-purge`. With chart-managed
+networking, configure `networkPolicy.workerDnsTo` and explicit
+`networkPolicy.versionPurgeEgress` destinations and ports for PostgreSQL,
+Pod Identity and S3. With external networking, enforce equivalent isolation.
+
+The worker retries hidden versions while a temporary reference exists.
+A live replacement retires the stale request without erasing any versions.
+Shared staging keys remain on age-checked orphan cleanup, even
 when a dataset is deleted. The worker can purge a hidden pre-versioning
 object by its explicit S3 version ID `null`.
 

@@ -3,6 +3,12 @@
   "type": "object",
   "additionalProperties": false,
   "properties": {
+    "versionPurgeImage": {"type": "string"},
+    "versionPurgeDatabaseSecret": {
+      "type": "string",
+      "maxLength": 253,
+      "pattern": "^([a-z0-9]([-a-z0-9]*[a-z0-9])?([.][a-z0-9]([-a-z0-9]*[a-z0-9])?)*)?$"
+    },
     "versionPurgeEnabled": {"type": "boolean"},
     "global": {
       "type": "object",
@@ -720,6 +726,7 @@
         "apiIngressFrom": {"$ref": "#/definitions/networkPeers"},
         "internalIngressFrom": {"$ref": "#/definitions/networkPeers"},
         "workerDnsTo": {"$ref": "#/definitions/networkPeers"},
+        "versionPurgeEgress": {"$ref": "#/definitions/egressRules"},
         "workerEgress": {"$ref": "#/definitions/egressRules"},
         "inferenceEgress": {"$ref": "#/definitions/egressRules"},
         "redisEgress": {"$ref": "#/definitions/egressRules"}

@@ -11,6 +11,7 @@ mod transfers;
 mod upload;
 mod versions;
 pub use upload::SignedUpload;
+pub(crate) use versions::PurgeOutcome;
 
 use crate::{
     metrics::{LIST_OLDER, PUT, STORAGE_OPS},
