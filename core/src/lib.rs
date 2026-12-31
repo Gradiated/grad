@@ -394,6 +394,9 @@ impl Catalog {
             "base_artifact": null,
             "recipe_params": params,
         });
+        if let Some(seed) = recipe.seed {
+            config["seed"] = json!(seed);
+        }
         if let Some(effort) = &recipe.reasoning_effort {
             config["reasoning_effort"] = json!(effort);
         }

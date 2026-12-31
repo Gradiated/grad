@@ -9,6 +9,7 @@ pub mod evals;
 pub mod internal;
 mod limits;
 mod maintenance;
+mod purge;
 mod retention;
 pub use maintenance::{JobPolicy, Sweep};
 mod media;
@@ -93,6 +94,8 @@ pub enum StoreError {
     SourceRemoved,
     #[error("the original dataset was deleted")]
     DatasetDeleted,
+    #[error("the dataset reference no longer matches the pinned ID")]
+    DatasetSnapshotMismatch,
     #[error("dataset publication is pending")]
     DatasetBusy,
     #[error("dataset exceeds preview limits")]
@@ -126,6 +129,7 @@ impl From<tokio_postgres::Error> for StoreError {
 pub struct Store {
     pool: Pool,
     signer_slots: std::sync::Arc<tokio::sync::Semaphore>,
+    media_slots: std::sync::Arc<tokio::sync::Semaphore>,
     policy: JobPolicy,
     limits: QueueLimits,
     legacy_models: Vec<String>,
@@ -136,6 +140,7 @@ pub struct Store {
     updates: tokio::sync::broadcast::Sender<std::sync::Arc<str>>,
     blob_dir: Option<PathBuf>,
     objects: Option<Objects>,
+    queue_version_purge: bool,
     /// Where maintenance's next batches start: pending datasets, unclaimed folds.
     fold_cursor: std::sync::Arc<std::sync::Mutex<(String, String)>>,
 }
@@ -167,6 +172,9 @@ impl Store {
         Ok(Self {
             pool,
             signer_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(slots)),
+            // Limit uploads to half the transfer budget, leaving signers
+            // capacity even while every admitted upload is stalled.
+            media_slots: std::sync::Arc::new(tokio::sync::Semaphore::new((slots / 2).max(1))),
             policy: JobPolicy::default(),
             limits: QueueLimits::default(),
             legacy_models: vec!["test/tiny-qwen3".into()],
@@ -177,6 +185,7 @@ impl Store {
             updates: tokio::sync::broadcast::Sender::new(256),
             blob_dir: None,
             objects: None,
+            queue_version_purge: false,
             fold_cursor: Default::default(),
         })
     }
@@ -184,6 +193,7 @@ impl Store {
     pub fn with_blob_dir(mut self, directory: impl Into<PathBuf>) -> Self {
         self.blob_dir = Some(directory.into());
         self.objects = self.blob_dir.clone().map(Objects::local);
+        self.queue_version_purge = false;
         self
     }
 

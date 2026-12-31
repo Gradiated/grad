@@ -512,6 +512,65 @@ async fn committed_uploads_replay_after_expiry_without_reparsing_the_file() {
 }
 
 #[tokio::test]
+async fn keyed_plan_reads_the_saved_run_without_reserving_a_slot() {
+    let dir = tempfile::tempdir().unwrap();
+    let api = Api::start(dir.path()).await;
+    json_response(
+        api.request(Method::POST, "datasets/tiny/records")
+            .json(&json!({"records":[{"prompt":"Hello","completion":"Hi!"}]})),
+    )
+    .await;
+    let req =
+        json!({"dataset":"tiny","name":"study","recipe":{"kind":"sft","model":"test/tiny-qwen3"}});
+    let keyed = |api: &Api, route: &str| {
+        api.request(Method::POST, route)
+            .header("idempotency-key", "trial")
+    };
+    let plan = json_response(keyed(&api, "runs/plan").json(&req)).await;
+    assert!(plan.get("existing_run_config").is_none());
+    assert_eq!(api.get("runs/counts").await["total"], 0);
+    let run = json_response(keyed(&api, "runs").json(&req)).await;
+    api.stop().await;
+
+    // Simulate an earlier calibration without changing the original request.
+    let db = rusqlite::Connection::open(dir.path().join("workspace.sqlite3")).unwrap();
+    db.execute(
+        "UPDATE runs SET body=json_set(body,'$.status','completed','$.resolved_config.lr',0.000123)",
+        [],
+    ).unwrap();
+    drop(db);
+    let api = Api::start(dir.path()).await;
+    let mut retry = json_response(keyed(&api, "runs/plan").json(&req)).await;
+    let saved = retry
+        .as_object_mut()
+        .unwrap()
+        .remove("existing_run_config")
+        .unwrap();
+    assert_eq!(saved["lr"], 0.000123);
+    assert_ne!(saved["lr"], retry["resolved_config"]["lr"]);
+    assert_eq!(
+        saved,
+        api.get(&format!("runs/{}", run["id"].as_str().unwrap()))
+            .await["resolved_config"]
+    );
+    assert_eq!(retry, plan);
+    let mut changed = req;
+    changed["name"] = json!("changed");
+    let conflict = keyed(&api, "runs/plan")
+        .json(&changed)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(conflict.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        conflict.json::<Value>().await.unwrap()["code"],
+        "idempotency_key_reused"
+    );
+    assert_eq!(api.get("runs/counts").await["total"], 1);
+    api.stop().await;
+}
+
+#[tokio::test]
 async fn cursors_and_replays_keep_the_original_snapshot() {
     let dir = tempfile::tempdir().unwrap();
     let api = Api::start(dir.path()).await;
@@ -553,9 +612,15 @@ async fn cursors_and_replays_keep_the_original_snapshot() {
     run["dataset_snapshot"]["id"] = json!("another-dataset");
     rejected(plan().json(&run)).await;
     run["dataset_snapshot"]["id"] = tiny["id"].clone();
-    let queued = json_response(api.request(Method::POST, "runs").json(&run)).await;
-    assert_eq!(queued["dataset_version"], 1);
-    assert_eq!(queued["local_workspace"], true);
+    let submit = |api: &Api| {
+        api.request(Method::POST, "runs")
+            .header("idempotency-key", "pinned-run")
+            .json(&run)
+    };
+    let created = json_response(submit(&api)).await;
+    assert_eq!(created["dataset_version"], 1);
+    assert_eq!(created["status"], "queued");
+    assert_eq!(created["local_workspace"], true);
     json_response(
         api.request(Method::POST, "projects")
             .json(&json!({"name":"second"})),
@@ -565,12 +630,21 @@ async fn cursors_and_replays_keep_the_original_snapshot() {
     api.stop().await;
     let db = rusqlite::Connection::open(dir.path().join("workspace.sqlite3")).unwrap();
     db.execute(
-        "UPDATE runs SET body=json_set(body,'$.status','completed')",
+        "UPDATE runs SET body=json_set(body,'$.status','completed','$.artifact_id','art_done')",
         [],
     )
     .unwrap();
     drop(db);
     let api = Api::start(dir.path()).await;
+    let replay = submit(&api).send().await.unwrap();
+    assert_eq!(replay.status(), StatusCode::ACCEPTED);
+    assert_eq!(replay.headers()["idempotent-replayed"], "true");
+    let replay = replay.json::<Value>().await.unwrap();
+    assert_eq!(replay["id"], created["id"]);
+    assert_eq!(replay["local_workspace"], true);
+    assert_eq!(replay["status"], "completed");
+    assert_eq!(replay["artifact_id"], "art_done");
+    assert_eq!(api.get("runs/counts").await["total"], 1);
     assert_eq!(
         api.request(Method::DELETE, "datasets/tiny")
             .send()

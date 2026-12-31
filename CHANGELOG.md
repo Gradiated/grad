@@ -7,6 +7,16 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
+### Breaking changes
+
+- **Run planning.** `POST /v1/runs/plan` now checks `Idempotency-Key`. A conflicting key returns 422. Omit the header for an independent quote.
+
+### Added
+
+- Run hyperparameter grids or selected combinations with `grad train`. Use `--seeds` for repeated trials, `--count` for an offline count and `--plan` for the total estimate. Upgrade the server first for independent training seeds.
+- Set the training seed independently of the data split with `recipe.seed`. Go callers can use `grad.Common{Seed: grad.Int64(42)}` for the full seed range.
+- Recover accepted sweep runs after dataset expiry. The planner marks these matches `replay_only`, and the CLI reports `estimated_cost_usd: null` when a fresh quote is unavailable.
+
 ## [0.14.0] - 2026-12-31
 
 - Require a metrics token on the API listener ([#371](https://github.com/Gradiated/grad/pull/371))

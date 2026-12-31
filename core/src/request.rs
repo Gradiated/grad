@@ -39,6 +39,7 @@ pub struct Recipe {
     pub image_grid: bool,
     pub kind: String,
     pub model: Option<String>,
+    pub seed: Option<i64>,
     pub adapter: Option<Adapter>,
     pub lr: Option<Value>,
     pub lr_scale: Option<f64>,
@@ -248,6 +249,9 @@ impl Request {
             }
         }
         let r = &mut req.recipe;
+        if r.seed.is_some_and(|s| !(0..(1_i64 << 53)).contains(&s)) {
+            return Err(invalid("recipe.seed must be a non-negative safe integer"));
+        }
         if let Some(adapter) = r.adapter.as_ref().filter(|a| a.quantization.is_some()) {
             if adapter.quantization.as_deref() != Some("nf4") {
                 return Err(invalid("adapter.quantization must be 'nf4'"));

@@ -65,6 +65,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .get(format!("http://127.0.0.1:{port}/health/{check}")).send().await?.error_for_status()?;
             Ok(())
         }
+        [cmd] if cmd == "purge-versions" => {
+            let url = env::var("DATABASE_URL").map_err(|_| ServerError::Configuration("DATABASE_URL is required"))?;
+            grad_store::Store::connect(&url).await?.with_object_env()?.purge_versions().await?;
+            Ok(())
+        }
         [cmd] if cmd == "migrate" => {
             let url = env::var("DATABASE_URL")
                 .map_err(|_| ServerError::Configuration("DATABASE_URL is required"))?;
@@ -80,9 +85,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         [] => Ok(grad_server::serve(Config::from_env()?,shutdown()).await?),
         [cmd] if cmd == "--help" || cmd == "-h" => {
-            println!("grad-server [local | migrate | health live | health ready | worker --kinds eval]\nSet DATABASE_URL and ADMIN_API_KEY_HASH to serve. The migration command only needs DATABASE_URL.");
+            println!("grad-server [local | migrate | purge-versions | health live | health ready | worker --kinds eval]\nSet DATABASE_URL and ADMIN_API_KEY_HASH to serve. The migration command only needs DATABASE_URL.");
             Ok(())
         }
-        _ => Err(ServerError::Configuration("usage: grad-server [local | migrate | health live | health ready | worker --kinds eval]").into()),
+        _ => Err(ServerError::Configuration("usage: grad-server [local | migrate | purge-versions | health live | health ready | worker --kinds eval]").into()),
     }
 }

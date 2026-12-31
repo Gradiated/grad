@@ -633,6 +633,113 @@ fn live_self_hosted_quickstart() {
     ok(&grad(&home, &["integrations", "rm", "langfuse"], &[]));
 }
 
+#[test]
+fn live_sweep_groups_effective_settings_and_replays_without_new_runs() {
+    let Some(stack) = start(&["--worker", "reference"]) else {
+        return;
+    };
+    let home = Home::new("sweep");
+    let url = stack.url();
+    let key = stack.key();
+    let env = [
+        ("GRADIATED_BASE_URL", url.as_str()),
+        ("GRADIATED_API_KEY", key.as_str()),
+    ];
+    let invoke = |args: &[&str]| {
+        let output = grad(&home, args, &env);
+        ok(&output);
+        output.json()["data"].clone()
+    };
+    write_sft(&home.dir.join("train.jsonl"), 40);
+    invoke(&[
+        "--json",
+        "datasets",
+        "import",
+        "file",
+        "./train.jsonl",
+        "--dataset",
+        "demo",
+    ]);
+    std::fs::write(
+        home.dir.join("study.yaml"),
+        "\
+name: study
+dataset: demo
+recipe: sft
+model: test/tiny-qwen3
+split: {seed: 7, eval_fraction: 0.2}
+sweep:
+  - {seed: 0}
+  - {seed: 1, epochs: 1}
+  - {seed: [0, 1], split.seed: 19}
+",
+    )
+    .unwrap();
+    let train = [
+        "--json",
+        "train",
+        "-f",
+        "study.yaml",
+        "--max-cost-usd",
+        "2.01",
+        "--idempotency-key",
+        "study-v1",
+        "--wait",
+        "--timeout",
+        "90",
+    ];
+    let report = invoke(&train);
+    assert_eq!(report["run_count"], 4);
+    assert_eq!(report["metrics"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        report["metrics"][0]["parameters"],
+        json!({"epochs": 1, "split.seed": 7})
+    );
+    assert_eq!(
+        report["metrics"][1]["parameters"],
+        json!({"epochs": 1, "split.seed": 19})
+    );
+    for group in report["metrics"].as_array().unwrap() {
+        assert_eq!(group["count"], 2);
+        assert!(group["stddev"].is_number());
+    }
+    let replay = invoke(&train);
+    for (i, row) in report["runs"].as_array().unwrap().iter().enumerate() {
+        assert_eq!(row["status"], "completed");
+        assert_eq!(row["run_id"], replay["runs"][i]["run_id"]);
+        let run = invoke(&["--json", "runs", "get", row["run_id"].as_str().unwrap()]);
+        assert_eq!(run["max_cost_usd"], 0.5025);
+        assert_eq!(run["resolved_config"]["seed"], i % 2);
+        assert_eq!(
+            run["resolved_config"]["split"]["seed"],
+            if i < 2 { 7 } else { 19 }
+        );
+    }
+    // Retry from the saved plan after the original input has expired.
+    let study = home.dir.join("study.yaml");
+    let settings = std::fs::read_to_string(&study).unwrap();
+    std::fs::write(
+        study,
+        format!(
+            "{settings}dataset_snapshot: {}\n",
+            report["dataset_snapshot"]
+        ),
+    )
+    .unwrap();
+    invoke(&["--json", "datasets", "delete", "demo"]);
+    let recovered = invoke(&train);
+    assert_eq!(recovered["estimated_cost_usd"], Value::Null);
+    assert_eq!(recovered["metrics"], report["metrics"]);
+    for (i, row) in report["runs"].as_array().unwrap().iter().enumerate() {
+        let saved = &recovered["runs"][i];
+        assert_eq!(saved["run_id"], row["run_id"]);
+        assert_eq!(saved["artifact_id"], row["artifact_id"]);
+        assert_eq!(saved["cost_usd"], row["cost_usd"]);
+    }
+    let listed = invoke(&["--json", "runs", "list"]);
+    assert_eq!(listed["data"].as_array().unwrap().len(), 4);
+}
+
 /// Run `grad` on a pseudo-terminal (util-linux `script`, 100x30), typing
 /// `keys` after the given delays. Returns the exit code and the raw output.
 fn grad_pty(

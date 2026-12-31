@@ -10,7 +10,7 @@ pub struct Operation {
     pub deadline_s: i32,
     pub tokens: i64,
     pub body: Value,
-    pub media_ids: Vec<String>,
+    pub media_kinds: std::collections::BTreeMap<String, &'static str>,
     pub adapter: Option<Value>,
 }
 
@@ -158,12 +158,27 @@ impl Store {
             } else {
                 None
             };
+        // A replay can outlive its input media. Only new work needs live
+        // rows, locked through publication so retention cannot remove them.
+        let media_ids: Vec<_> = op.media_kinds.keys().collect();
+        if !media_ids.is_empty() {
+            let rows = tx.query("SELECT id,kind FROM grad_media WHERE workspace_id=$1 AND id=ANY($2) ORDER BY id FOR SHARE",&[&ws,&media_ids]).await?;
+            if rows.len() != media_ids.len() {
+                return Err(Refused("media_not_found"));
+            }
+            for row in rows {
+                if op.media_kinds.get(row.get::<_, &str>(0)).copied() != Some(row.get::<_, &str>(1))
+                {
+                    return Err(Refused("invalid_media"));
+                }
+            }
+        }
         let (body, key) = payload(self, ws, id, &op.body).await?;
         let op_id = new_id("op");
         tx.execute("INSERT INTO grad_trainer_ops(trainer_id,seq,id,type,status,request,request_key,max_tokens,request_hash,created_at,
             lane,snapshot_seq,client_key,sample_key,deadline_at,media_ids,adapter_ref)
             VALUES($1,$2,$3,$4,'queued',$5,$6,$7,$8,now(),$9,$10,$11,$12,CASE WHEN $9='sample' THEN now()+$13::int * interval '1 second' END,$14,$15)",
-            &[&id,&seq,&op_id,&op.kind,&body,&key,&op.tokens,&fingerprint,&lane,&op.snapshot,&op.client_key,&sample_key,&op.deadline_s,&op.media_ids,&op.adapter]).await?;
+            &[&id,&seq,&op_id,&op.kind,&body,&key,&op.tokens,&fingerprint,&lane,&op.snapshot,&op.client_key,&sample_key,&op.deadline_s,&media_ids,&op.adapter]).await?;
         tx.execute(
             "UPDATE grad_trainers SET next_seq=coalesce($2,next_seq),last_op_at=now() WHERE id=$1",
             &[&id, &seq],

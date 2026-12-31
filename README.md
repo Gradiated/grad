@@ -269,6 +269,40 @@ run = client.runs.create(
 print(run.eval_report)
 ```
 
+## Hyperparameter sweeps
+
+Run the same recipe on three training seeds with `grad train -f recipe.yaml --seeds 42,123,999`. To vary several settings, put a grid in the run file. For example, save this as `grid.yaml` after importing the quickstart dataset.
+
+```yaml
+name: yoda-study
+dataset: yoda
+recipe: sft
+model: qwen/qwen3.5-0.8b
+thinking: off
+split: {strategy: by_session, seed: 7}
+sweep:
+  lr: [0.0001, 0.0002]
+  adapter.rank: [8, 16]
+```
+
+```sh
+grad train -f grid.yaml --seeds 42,123,999 --count
+grad train -f grid.yaml --seeds 42,123,999 --plan --max-cost-usd 12
+grad train -f grid.yaml --seeds 42,123,999 --max-cost-usd 12 --idempotency-key yoda-study-v1 --wait
+```
+
+The grid gives **12 runs** (2 learning rates × 2 ranks × 3 seeds). To test only two pairs, replace the `sweep` section with this list. The same three seeds now give **6 runs**.
+
+```yaml
+sweep:
+  - {lr: 0.0001, adapter.rank: 8}
+  - {lr: 0.0002, adapter.rank: 16}
+```
+
+Lists inside a row expand only within that row. Use `--count --json` to see the exact combinations offline. Use `--plan` to check the pinned dataset and estimate total cost without creating jobs. The training limit applies to the whole sweep and is divided evenly across runs. Each run has its own ID and artifact. With `--wait`, Grad also reports the mean and sample standard deviation of the selection metric across seeds for each configuration.
+
+Sweeps use a named dataset in a local, self-hosted or Cloud workspace. Upgrade the server before using independent training seeds. See [the CLI guide](cli/docs/training.md#hyperparameter-sweeps) for supported fields, limits and retries.
+
 ## Workspace projects
 
 Project names are unique within each workspace. Use 1–200 lowercase ASCII letters and digits with single hyphens between words, for example `reasoning-v2`. Creating a duplicate returns HTTP 409.

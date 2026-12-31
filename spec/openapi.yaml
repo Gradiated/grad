@@ -9,7 +9,20 @@ info:
     act claim and a client_id listed in GRAD_CLOUD_USER_CLIENTS (defaults to
     grad-cli and gradiated-console). Other direct clients receive HTTP 401.
     MCP delegation requires service:mcp as both client_id and actor (act.sub)
-    with training:mcp as the only scope. Both paths check current membership
+    with training:mcp as the only scope. GRAD_CLOUD_MCP_ISSUER_MODE defaults
+    to off (product issuer only). Leave GRAD_CLOUD_MCP_JWKS_FILE unset
+    in off mode or startup fails. During migration compat accepts either
+    issuer for MCP delegation. In private-only mode product-issued MCP
+    delegations receive HTTP 401. Direct logins always use the product issuer.
+    Private delegations require https://auth.gradiated.svc and its separate
+    mounted public keys, azp=service:mcp, a nonempty jti, iat <= nbf < exp
+    and a lifetime of at most 300 seconds. The jti identifies a bearer token
+    that can be used repeatedly until expiry. Both issuers are limited to
+    workspace grants with only the following payload fields
+    iss, aud, sub, ws, org, client_id, azp, act (sub only), scope, jti,
+    iat, nbf and exp. The product issuer may omit nbf. Unknown restrictions
+    are rejected on both delegation paths.
+    Both paths check current membership
     in the token's workspace and organization. MCP permissions are limited
     even for admins. Bare training JWTs and gradr_ refresh tokens
     receive HTTP 401. Run grad login again to replace an old user session.
@@ -2254,6 +2267,12 @@ components:
       properties:
         resolved_config:
           $ref: "#/components/schemas/ResolvedRunConfig"
+        existing_run_config:
+          $ref: "#/components/schemas/ResolvedRunConfig"
+          description: Saved settings of the run that POST /v1/runs would replay for this request and Idempotency-Key. Unless replay_only is true, resolved_config and estimates describe a new run.
+        replay_only:
+          type: boolean
+          description: True when the accepted run's pinned dataset has expired or been deleted. Both configuration fields contain the saved settings. No new training is possible. Counts and estimates are zero for the additional work, pricing and resource fields are zero or null, and warnings explain why. Use the run's cost_usd for historical cost.
         dataset_version:
           type: integer
           minimum: 0
@@ -2396,6 +2415,12 @@ components:
         model:
           type: string
           description: The base model trained.
+        seed:
+          type: integer
+          format: int64
+          minimum: 0
+          maximum: 9007199254740991
+          description: Explicit training seed. When absent, training uses the resolved split seed.
         template_revision:
           type: string
           description: The pinned chat template (`qwen3@3`); evals of the run's checkpoints use it too.
@@ -3016,6 +3041,12 @@ components:
           type: string
           minLength: 1
           maxLength: 160
+        seed:
+          type: integer
+          format: int64
+          minimum: 0
+          maximum: 9007199254740991
+          description: Controls training randomness such as example order. Defaults to split.seed. Setting it leaves the train/eval split unchanged.
         adapter:
           $ref: "#/components/schemas/AdapterSpec"
         lr:
@@ -14815,6 +14846,12 @@ paths:
     post:
       operationId: planRun
       summary: Dry-run a training recipe at zero cost
+      description: Planning never reserves an idempotency key. If POST /v1/runs would replay an existing run for this
+        request and Idempotency-Key, a successful plan also includes existing_run_config. If the pinned dataset
+        is gone, PostgreSQL returns replay_only with the saved settings and zero additional work for that exact
+        match. New requests still require a usable dataset. A key conflict returns
+        422 idempotency_key_reused. For portable retries, preserve the original query string and JSON bytes.
+        PostgreSQL uses both for new runs. Local SQLite workspaces reserialize the parsed JSON and ignore the query string.
       tags: &a3
         - Runs
       parameters:
@@ -14827,7 +14864,7 @@ paths:
               $ref: "#/components/schemas/PlanRunRequest"
       responses:
         "200":
-          description: Resolved defaults and cost estimate.
+          description: Resolved defaults and cost estimate, or a replay-only match for a previously accepted run.
           content:
             application/json:
               schema:
@@ -15619,6 +15656,7 @@ paths:
     post:
       operationId: createRun
       summary: Create and enqueue a training run (pins the dataset version)
+      description: Create and enqueue a training run with the dataset version pinned. Repeating the same request with the same idempotency key returns the existing run with its current status and results.
       tags: *a3
       parameters:
         - $ref: "#/components/parameters/IdempotencyKey"

@@ -292,6 +292,7 @@ async fn exercise(url: String) {
     });
     legacy_filter_retries(&api, &store, &client).await;
     run_retries(&api, &client).await;
+    replay_after_dataset_deletion(&api, &client).await;
     data(submit("temporary", "deleted", &source), 202).await;
     assert_eq!(
         api.request(Method::DELETE, "/v1/datasets/temporary")
@@ -749,10 +750,135 @@ async fn dataset_push_retries(api: &Api, storage: &std::path::Path, sha: &str) {
     );
 }
 
+async fn replay_after_dataset_deletion(api: &Api, db: &tokio_postgres::Client) {
+    let path = "/v1/datasets/expired";
+    let records = json!({"records":[{"prompt":"q","completion":"a"}]});
+    api.post(&format!("{path}/records"), &records, 200).await;
+    let dataset = api.get(path).await;
+    let body = json!({
+        "dataset":"expired", "name":"pinned", "recipe":{"kind":"sft","model":"Test/Tiny-Qwen3"},
+        "project":"default-project",
+        "dataset_snapshot":{"id":dataset["id"], "version":dataset["version"]}
+    });
+    let request = |path: &str, key: &str| {
+        api.request(Method::POST, path)
+            .header("idempotency-key", key)
+            .json(&body)
+    };
+    let key = "pinned-expiry";
+    let plan = "/v1/runs/plan";
+    let run = data(request("/v1/runs", key), 202).await;
+    let id = run["id"].as_str().unwrap();
+    // A create by name alone pins the same immutable dataset on the server.
+    let mut by_name = body.clone();
+    by_name.as_object_mut().unwrap().remove("dataset_snapshot");
+    by_name["name"] = json!("implicit");
+    let implicit = |path: &str| {
+        api.request(Method::POST, path)
+            .header("idempotency-key", "implicit-expiry")
+            .json(&by_name)
+    };
+    let mut accepted = data(implicit("/v1/runs"), 202).await;
+    let implicit_id = accepted["id"].as_str().unwrap().to_owned();
+    // Both live quotes and replay-only plans must use the public run projection.
+    let loggers = json!([{"kind":"wandb","integration":"team","integration_id":"hidden"}]);
+    db.execute(
+        "UPDATE grad_runs SET resolved_config=jsonb_set(resolved_config,'{loggers}',$2) WHERE id=$1",
+        &[&implicit_id, &loggers],
+    )
+    .await
+    .unwrap();
+    accepted["resolved_config"]["loggers"] = json!([{"kind":"wandb","integration":"team"}]);
+    assert_eq!(
+        data(implicit(plan), 200).await["existing_run_config"],
+        accepted["resolved_config"]
+    );
+    for run_id in [id, &implicit_id] {
+        data(
+            api.request(Method::POST, &format!("/v1/runs/{run_id}/cancel")),
+            200,
+        )
+        .await;
+    }
+    assert_eq!(
+        api.request(Method::DELETE, path)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        204
+    );
+    for (status, code) in [(404, "dataset_not_found"), (422, "validation_error")] {
+        if status == 422 {
+            // Reusing the name and version cannot make the original snapshot available.
+            api.post(&format!("{path}/records"), &records, 200).await;
+            assert_ne!(api.get(path).await["id"], dataset["id"]);
+        }
+        assert_eq!(data(request(plan, "fresh"), status).await["code"], code);
+        let retry = data(request(plan, key), 200).await;
+        assert_eq!(retry["replay_only"], true);
+        assert_eq!(retry["existing_run_config"], run["resolved_config"]);
+        assert_eq!(retry["resolved_config"], run["resolved_config"]);
+        assert_eq!(retry["dataset_version"], dataset["version"]);
+        assert_eq!(retry["estimated_cost_usd"].as_f64(), Some(0.0));
+        assert!(!retry["warnings"].as_array().unwrap().is_empty());
+        assert_eq!(data(request("/v1/runs", key), 202).await["id"], id);
+        let retry = data(implicit(plan), 200).await;
+        assert_eq!(retry["replay_only"], true);
+        assert_eq!(retry["existing_run_config"], accepted["resolved_config"]);
+        assert_eq!(retry["resolved_config"], accepted["resolved_config"]);
+        assert_eq!(data(implicit("/v1/runs"), 202).await["id"], implicit_id);
+    }
+
+    // Break only the replacement's storage. A matching replay must not read it.
+    let replacement = api.get(path).await;
+    let replacement_id = replacement["id"].as_str().unwrap();
+    let part = "UPDATE grad_dataset_parts SET format=$2 WHERE dataset_id=$1 AND version=1";
+    assert_eq!(
+        db.execute(part, &[&replacement_id, &"jsonl"])
+            .await
+            .unwrap(),
+        1
+    );
+    let mut fresh = body.clone();
+    fresh["dataset_snapshot"]["id"] = replacement["id"].clone();
+    assert_eq!(api.post(plan, &fresh, 500).await["code"], "internal_error");
+    assert_eq!(data(implicit(plan), 200).await["replay_only"], true);
+    assert_eq!(
+        data(request(plan, "fresh"), 422).await["code"],
+        "validation_error"
+    );
+    let recovered = data(request(plan, key), 200).await;
+    assert_eq!(recovered["replay_only"], true);
+    assert_eq!(recovered["existing_run_config"], run["resolved_config"]);
+    db.execute(part, &[&replacement_id, &"parquet"])
+        .await
+        .unwrap();
+
+    // A project lookup may fail before the planner can check the dataset.
+    let project = run["project_id"].as_str().unwrap();
+    let rename = "UPDATE grad_projects SET name=$2 WHERE id=$1";
+    assert_eq!(
+        db.execute(rename, &[&project, &"renamed"]).await.unwrap(),
+        1
+    );
+    let invalid = data(request(plan, "fresh"), 422).await;
+    assert!(invalid["detail"]
+        .as_str()
+        .unwrap()
+        .contains("Unknown project"));
+    assert_eq!(data(request(plan, key), 200).await["replay_only"], true);
+    assert_eq!(data(request("/v1/runs", key), 202).await["id"], id);
+    db.execute(rename, &[&project, &"default-project"])
+        .await
+        .unwrap();
+}
+
 // A retry must identify its original job, even if a newer dataset version
 // has since become available or a different replica accepts the retry.
 async fn run_retries(api: &Api, db: &tokio_postgres::Client) {
     let path = "/v1/runs?request=one";
+    let preview = "/v1/runs/plan?request=one";
     let key = "run-retry";
     let body = r#"{ "dataset": "train", "name": "retry", "recipe": { "kind":"sft", "model":"  Test/Tiny-Qwen3  " } }"#;
     let request = |path: &str, body: &str| {
@@ -761,6 +887,16 @@ async fn run_retries(api: &Api, db: &tokio_postgres::Client) {
             .header("content-type", "application/json")
             .body(body.to_owned())
     };
+    let before = api.get("/v1/runs/counts").await["total"].as_u64().unwrap();
+    let initial = data(request(preview, body), 200).await;
+    assert!(initial.get("existing_run_config").is_none());
+    assert_eq!(api.get("/v1/runs/counts").await["total"], before);
+    for invalid in [
+        api.request(Method::POST, preview).body(body),
+        request(preview, "{"),
+    ] {
+        assert_eq!(data(invalid, 422).await["code"], "validation_error");
+    }
     let (a, b) = tokio::join!(request(path, body).send(), request(path, body).send());
     let (a, b) = (a.unwrap(), b.unwrap());
     assert_eq!(a.status(), 202);
@@ -778,6 +914,14 @@ async fn run_retries(api: &Api, db: &tokio_postgres::Client) {
     let plan = api
         .post("/v1/runs/plan", &serde_json::from_str(body).unwrap(), 200)
         .await;
+    assert_eq!(plan, initial);
+    // Whitespace and query strings are part of the create fingerprint.
+    for mismatch in [
+        request(preview, &format!("{body} ")),
+        request("/v1/runs/plan?request=two", body),
+    ] {
+        assert_eq!(data(mismatch, 422).await["code"], "idempotency_key_reused");
+    }
     let dataset = api.get("/v1/datasets/train").await;
     let native_hash = hex::encode(Sha256::digest(
         json!([dataset["id"], version, plan["resolved_config"], null]).to_string(),
@@ -924,7 +1068,24 @@ async fn run_retries(api: &Api, db: &tokio_postgres::Client) {
     )
     .await
     .unwrap();
-    assert_eq!(data(request(path, body), 202).await["id"], id);
+    let existing = data(request(path, body), 202).await;
+    assert_eq!(existing["id"], id);
+    // Replanning a retry must keep today's quote and surface the original
+    // public settings separately, even after the calibration rule changed.
+    let mut recovery = data(request(preview, body), 200).await;
+    let saved = recovery
+        .as_object_mut()
+        .unwrap()
+        .remove("existing_run_config")
+        .unwrap();
+    assert_eq!(saved, existing["resolved_config"]);
+    assert_eq!(saved["rule_version"], "auto@2");
+    assert_eq!(recovery["resolved_config"]["rule_version"], "auto@3");
+    let fresh = api
+        .post("/v1/runs/plan", &serde_json::from_str(body).unwrap(), 200)
+        .await;
+    assert_eq!(recovery, fresh);
+    assert_eq!(api.get("/v1/runs/counts").await["total"], before + 1);
     assert_eq!(
         data(request("/v1/runs?request=two", body), 422).await["code"],
         "idempotency_key_reused"

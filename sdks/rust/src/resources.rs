@@ -20,8 +20,7 @@ use crate::{enc, Client};
 /// Scores per `POST /v1/evals/{id}/scores` (the server takes up to 10,000).
 const SCORES_PER_REQUEST: usize = 1000;
 
-/// Options of the calls that create a job ([`Runs::create`], [`Evals::create`],
-/// [`Datasets::score`], [`Artifacts::create_import`]).
+/// Options for job creation and checking for an existing run during planning.
 #[derive(Debug, Clone, Default)]
 pub struct CreateOptions {
     /// Your own key, to retry the call (even from another process) without
@@ -1692,6 +1691,148 @@ fn finish_run(run: Run) -> Result<Run> {
     }
 }
 
+/// A plan with the optional wire values that the typed response defaults to zero.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct PlanWithRawFields {
+    pub plan: PlanRunResponse,
+    pub estimated_cost_usd: Option<f64>,
+    pub split_seed: Option<i64>,
+    pub existing_split_seed: Option<i64>,
+}
+
+impl<'de> serde::Deserialize<'de> for PlanWithRawFields {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        let response = Value::deserialize(deserializer)?;
+        Ok(Self {
+            plan: PlanRunResponse::deserialize(&response).map_err(serde::de::Error::custom)?,
+            estimated_cost_usd: response["estimated_cost_usd"].as_f64(),
+            split_seed: response["resolved_config"]["split"]["seed"].as_i64(),
+            existing_split_seed: response["existing_run_config"]["split"]["seed"].as_i64(),
+        })
+    }
+}
+
+/// A run with the wire values needed to interpret partial status responses.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct RunWithRawConfig {
+    pub run: Run,
+    /// True when the server marked the submission as an idempotent replay.
+    pub replayed: bool,
+    /// False only when a poll had to carry forward the last known status.
+    pub status_reported: bool,
+    /// True if the response supplied `artifact_id`, including an explicit null.
+    pub artifact_id_reported: bool,
+    /// True if the response supplied `error`, including an explicit null.
+    pub error_reported: bool,
+    /// True if the named selection metric was supplied, including an explicit null.
+    pub metric_value_reported: bool,
+    /// Selected checkpoint, without defaulting an omitted step to zero.
+    pub selected_step: Option<i64>,
+    /// Saved configuration before applying SDK defaults or removing placeholders.
+    pub raw_config: Value,
+    /// The reported cost, including an explicit zero. Omitted or null costs are unknown.
+    pub reported_cost_usd: Option<f64>,
+}
+
+// A partial status response can use null where the generated decoder
+// expects a required field. Treat those placeholders like omissions in
+// the typed view only. Leave free-form recipe parameters intact.
+fn omit_config_placeholders(value: &mut Value) {
+    match value {
+        Value::Object(fields) => fields.retain(|key, field| {
+            if !matches!(key.as_str(), "recipe_params" | "betas") {
+                omit_config_placeholders(field);
+            }
+            !field.is_null()
+        }),
+        // The raw view retains every slot. The typed lists of objects
+        // cannot represent a missing entry. Betas above are positional.
+        Value::Array(items) => items.retain_mut(|item| {
+            omit_config_placeholders(item);
+            !item.is_null()
+        }),
+        _ => {}
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for RunWithRawConfig {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        let RunPoll(response) = RunPoll::deserialize(deserializer)?;
+        if !response.status_reported {
+            return Err(serde::de::Error::custom("missing or invalid run status"));
+        }
+        Ok(response)
+    }
+}
+
+// Only the polling path has a previous status to use for a partial response.
+struct RunPoll(RunWithRawConfig);
+
+impl<'de> serde::Deserialize<'de> for RunPoll {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        let mut response = Value::deserialize(deserializer)?;
+        // The generated model defaults missing fields to an empty ID and a
+        // queued status. Neither is evidence of an accepted, pollable run.
+        let id = response["id"].as_str().unwrap_or_default();
+        if id.trim().is_empty() || check_path_param("run id", id).is_err() {
+            return Err(serde::de::Error::custom("missing or invalid run id"));
+        }
+        let status_reported = match &response["status"] {
+            Value::Null => false,
+            Value::String(status) => !status.trim().is_empty(),
+            _ => return Err(serde::de::Error::custom("invalid run status")),
+        };
+        let artifact_id_reported = response.get("artifact_id").is_some();
+        let error_reported = response.get("error").is_some();
+        let report = &response["eval_report"];
+        let metric_value_reported = report["metric_name"]
+            .as_str()
+            .is_some_and(|name| report.get(name).is_some());
+        let selected_step = report["selected_step"].as_i64();
+        let reported_cost_usd = response["cost_usd"].as_f64();
+        let run = Run::deserialize(&response);
+        let config = response
+            .as_object_mut()
+            .and_then(|fields| fields.remove("resolved_config"))
+            .unwrap_or_default();
+        let run = match run {
+            Ok(run) => run,
+            Err(err) => {
+                // Progress fields such as cost_usd can also be placeholders.
+                let fields = response
+                    .as_object_mut()
+                    .ok_or_else(|| serde::de::Error::custom(err))?;
+                fields.retain(|_, value| !value.is_null());
+                if !config.is_null() {
+                    let mut typed = config.clone();
+                    omit_config_placeholders(&mut typed);
+                    response["resolved_config"] = typed;
+                }
+                Run::deserialize(&response).map_err(serde::de::Error::custom)?
+            }
+        };
+        Ok(Self(RunWithRawConfig {
+            run,
+            replayed: false,
+            status_reported,
+            artifact_id_reported,
+            error_reported,
+            metric_value_reported,
+            selected_step,
+            raw_config: config,
+            reported_cost_usd,
+        }))
+    }
+}
+
 impl Runs<'_> {
     /// Save a hashed recovery archive in the run owner’s workspace.
     pub async fn save_device_checkpoint(
@@ -1752,18 +1893,56 @@ impl Runs<'_> {
         get(self.c, Req::post("/v1/runs/plan").json(body(req)?)).await
     }
 
+    /// Plan without reserving the key. Use the same options and body as
+    /// [`Self::create`] to check for a previously accepted run. Keep explicit
+    /// zeroes distinct from omitted cost and split seed fields.
+    pub async fn plan_with_raw_fields(
+        &self,
+        req: &PlanRunRequest,
+        opts: &CreateOptions,
+    ) -> Result<PlanWithRawFields> {
+        get(
+            self.c,
+            Req::post("/v1/runs/plan")
+                .key(opts.idempotency_key.as_deref())
+                .json(body(req)?),
+        )
+        .await
+    }
+
     /// Create and enqueue a run. Pass your own `idempotency_key` to retry the
     /// call (even from another process) without starting a second run. The
     /// returned run's `warnings` holds the plan's warnings, such as another
     /// queued or running run with the same name (names aren't unique).
     pub async fn create(&self, req: &PlanRunRequest, opts: &CreateOptions) -> Result<Run> {
-        get(
-            self.c,
-            Req::post("/v1/runs")
-                .key(opts.idempotency_key.as_deref())
-                .json(body(req)?),
-        )
-        .await
+        get(self.c, Self::create_request(req, opts)?).await
+    }
+
+    /// Create a run and retain the saved configuration exactly as returned.
+    /// Use this when an omitted field must be distinguished from an explicit
+    /// zero or another default supplied by the typed decoder.
+    pub async fn create_with_raw_config(
+        &self,
+        req: &PlanRunRequest,
+        opts: &CreateOptions,
+    ) -> Result<RunWithRawConfig> {
+        let (mut response, replayed): (RunWithRawConfig, _) = self
+            .c
+            .t()
+            .json_with_metadata(Self::create_request(req, opts)?, |headers| {
+                headers
+                    .get("idempotent-replayed")
+                    .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"true"))
+            })
+            .await?;
+        response.replayed = replayed;
+        Ok(response)
+    }
+
+    fn create_request(req: &PlanRunRequest, opts: &CreateOptions) -> Result<Req> {
+        Ok(Req::post("/v1/runs")
+            .key(opts.idempotency_key.as_deref())
+            .json(body(req)?))
     }
 
     pub async fn create_on_worker(
@@ -1783,6 +1962,37 @@ impl Runs<'_> {
     }
 
     pub async fn get(&self, id: &str) -> Result<Run> {
+        self.get_as(id).await
+    }
+
+    /// Fetch a run and the saved fields returned by this response, using the
+    /// same representation as [`Self::create_with_raw_config`].
+    pub async fn get_with_raw_config(&self, id: &str) -> Result<RunWithRawConfig> {
+        self.get_as(id).await
+    }
+
+    /// Poll an already accepted run by its exact ID. Missing, null or blank status fields
+    /// preserve `previous` and set `status_reported` to false. Callers should
+    /// bound consecutive incomplete polls just as they bound transient errors.
+    pub async fn poll_with_raw_config(
+        &self,
+        id: &str,
+        previous: &RunStatus,
+    ) -> Result<RunWithRawConfig> {
+        let RunPoll(mut response) = self.get_as(id).await?;
+        if response.run.id != id {
+            return Err(Error::RunMismatch {
+                expected: id.to_owned(),
+                actual: response.run.id,
+            });
+        }
+        if !response.status_reported {
+            response.run.status.clone_from(previous);
+        }
+        Ok(response)
+    }
+
+    async fn get_as<T: DeserializeOwned>(&self, id: &str) -> Result<T> {
         check_path_param("run id", id)?;
         get(self.c, Req::get(format!("/v1/runs/{}", seg(id)))).await
     }

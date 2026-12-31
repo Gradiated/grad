@@ -3,6 +3,7 @@
 mod examples;
 mod input;
 mod inspection;
+mod sweep;
 
 use grad_sdk::{
     Artifact, ArtifactFormat, AttemptKind, CheckpointUpdate, Client, CreateOptions,
@@ -29,8 +30,8 @@ use crate::trainfile::{self, RunFile};
 use crate::tui;
 use crate::tui::inline::{kv_lines, sanitize_inline_text, Paint, Spinner};
 
-/// Merge `-f FILE` with flags (flags win) into a typed request.
-pub fn build_request(a: &RunSpecArgs) -> CliResult<PlanRunRequest> {
+/// Merge `-f FILE` with flags before resolving one or more requests.
+fn run_file(a: &RunSpecArgs) -> CliResult<RunFile> {
     let mut rf = match &a.file {
         Some(p) => trainfile::parse(p)?,
         None => RunFile::default(),
@@ -199,6 +200,9 @@ pub fn build_request(a: &RunSpecArgs) -> CliResult<PlanRunRequest> {
     }
     if a.split.is_some() || a.eval_fraction.is_some() {
         let mut split = rf.split.take().unwrap_or_else(|| json!({}));
+        if !split.is_object() {
+            return Err(CliError::usage("Expected a mapping for 'split'"));
+        }
         if let Some(s) = &a.split {
             split["strategy"] = json!(s);
         }
@@ -207,7 +211,13 @@ pub fn build_request(a: &RunSpecArgs) -> CliResult<PlanRunRequest> {
         }
         rf.split = Some(split);
     }
-    trainfile::build_request(rf)
+    sweep::merge_axes(a, &mut rf)?;
+    Ok(rf)
+}
+
+#[cfg(test)]
+fn build_request(a: &RunSpecArgs) -> CliResult<PlanRunRequest> {
+    trainfile::build_request(run_file(a)?)
 }
 
 /// A local file passed as `--dataset`, which takes a pushed dataset's name.
@@ -216,14 +226,8 @@ struct DatasetFile {
     name: String,
 }
 
-/// Runs before any request. Scripts, `--json` and `--progress-jsonl` get the
-/// push command instead of a prompt.
-fn dataset_file(
-    ctx: &Ctx,
-    request: &PlanRunRequest,
-    run_file: Option<&std::path::Path>,
-    inspect_only: bool,
-) -> CliResult<Option<DatasetFile>> {
+/// Validate explicit paths and unsupported sources without requiring an upload.
+fn dataset_path(ctx: &Ctx, request: &PlanRunRequest) -> CliResult<Option<std::path::PathBuf>> {
     // A snapshot always names server data, even if a local file has the same name.
     if request.dataset_snapshot.is_some() {
         return Ok(None);
@@ -245,6 +249,20 @@ fn dataset_file(
             "--dataset takes a pushed dataset name, and there is no file at {dataset}."
         )));
     }
+    Ok(Some(path))
+}
+
+/// Runs before any request. Scripts, `--json` and `--progress-jsonl` get the
+/// push command instead of a prompt.
+fn dataset_file(
+    ctx: &Ctx,
+    request: &PlanRunRequest,
+    run_file: Option<&std::path::Path>,
+    inspect_only: bool,
+) -> CliResult<Option<DatasetFile>> {
+    let Some(path) = dataset_path(ctx, request)? else {
+        return Ok(None);
+    };
     let name = dataset_name_for(&path);
     let interactive = !ctx.global.is_non_interactive()
         && std::io::stdin().is_terminal()
@@ -725,14 +743,29 @@ async fn plan(
 
 pub async fn train(ctx: &Ctx, a: TrainArgs) -> CliResult {
     use crate::cli::TrainingCompute;
-    if a.compute() == Some(TrainingCompute::Cloud)
+    if !a.count
+        && a.compute() == Some(TrainingCompute::Cloud)
         && !super::cloud_endpoint(ctx.client_sync()?.base_url())
     {
         return Err(CliError::usage(
             "The selected endpoint is not Grad Cloud. Select a Cloud profile with --profile.",
         ));
     }
-    let mut req = build_request(&a.spec)?;
+    let mut file = run_file(&a.spec)?;
+    if let Some(grid) = file.sweep.take() {
+        return sweep::run(ctx, &a, file, grid).await;
+    }
+    if a.count {
+        return Err(CliError::usage(
+            "--count requires a sweep in the run file or --seeds.",
+        ));
+    }
+    if a.omit_project {
+        return Err(CliError::usage(
+            "--omit-project is only for retrying a sweep. Use a sweep in the run file or --seeds.",
+        ));
+    }
+    let mut req = trainfile::build_request(file)?;
     let worker = match a.compute() {
         Some(TrainingCompute::Worker(name)) => Some(name.to_owned()),
         _ => None,
@@ -2211,7 +2244,11 @@ const METRIC_HEADERS: [&str; 7] = [
 pub async fn runs(ctx: &Ctx, action: RunsCmd) -> CliResult {
     match action {
         RunsCmd::Plan(spec) => {
-            let req = build_request(&spec)?;
+            let mut file = run_file(&spec)?;
+            if let Some(grid) = file.sweep.take() {
+                return sweep::run(ctx, &TrainArgs::plan(*spec), file, grid).await;
+            }
+            let req = trainfile::build_request(file)?;
             return plan(ctx, *spec, req, false, None).await;
         }
         RunsCmd::Create(args) => return train(ctx, *args).await,

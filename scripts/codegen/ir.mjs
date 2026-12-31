@@ -179,6 +179,7 @@ export const normalizeSchema = (schema, where, schemas) => {
     case "string":
       return withMeta({ k: "prim", t: schema.format === "binary" ? "binary" : "string", ...(schema.format ? { format: schema.format } : {}) });
     case "integer":
+      return withMeta({ k: "prim", t: type, ...(schema.format ? { format: schema.format } : {}) });
     case "number":
     case "boolean":
       return withMeta({ k: "prim", t: type });
