@@ -625,8 +625,11 @@ minutes. A queue above 1,000 keys stops all work. Checkpoint requests waiting fo
 unfinished training runs are excluded from this count. Truncated listings and keys
 with more than 32 data versions require investigation. Compare logged key
 hashes to the database before approving larger limits. Stop the worker to
-pause destruction. Removing the API flag stops new requests. Neither action
-restores erased versions. This does not purge PostgreSQL backups or external
+pause destruction. Disabling `GRAD_QUEUE_VERSION_PURGE` stops new purge
+requests. Ordinary deletion continues in the original bucket, including
+pending cleanup. Noncurrent versions from those deletes follow bucket
+lifecycle. Existing purge requests remain queued for the worker. Neither
+action restores erased versions. This does not purge PostgreSQL backups or external
 copies.
 
 The Helm switch `versionPurgeEnabled` requires AWS S3 without a custom

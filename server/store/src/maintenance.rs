@@ -243,9 +243,7 @@ impl Store {
         // Never interpret a missing object in a different bucket as proof
         // of a successful delete. Legacy orphan intents have no known target.
         if (replay.is_some() || bound_bucket.is_some())
-            && (bound_bucket.is_none()
-                || bound_bucket != current_bucket
-                || !self.queue_version_purge)
+            && (bound_bucket.is_none() || bound_bucket != current_bucket)
         {
             // The live-object scan propagates errors. Defer this intent in
             // place so a configuration hold cannot interrupt unrelated work.
@@ -256,7 +254,10 @@ impl Store {
             )
             .await?;
             tx.commit().await?;
-            eprintln!("Content cleanup paused: check original bucket and purge configuration (key SHA-256 {})", crate::blobs::hash(key));
+            eprintln!(
+                "Content cleanup paused: check original bucket (key SHA-256 {})",
+                crate::blobs::hash(key)
+            );
             return Ok(());
         }
         if !queued && before.is_none() {
@@ -369,8 +370,10 @@ impl Store {
         }
         // Commit the handoff only after the ordinary deletion succeeded. A
         // rolled-back transaction must never authorize irreversible work.
+        // The switch controls new permanent purges, not ordinary deletes
+        // already bound to this bucket before the switch was turned off.
         if let Some(bucket) = bound_bucket {
-            if crate::purge::eligible(&tx, key).await? {
+            if self.queue_version_purge && crate::purge::eligible(&tx, key).await? {
                 tx.execute(
                     "INSERT INTO grad_version_purge(key,bucket) VALUES ($1,$2)
                      ON CONFLICT (bucket,key) DO NOTHING",

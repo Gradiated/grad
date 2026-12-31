@@ -6991,7 +6991,7 @@ async fn orphan_replay_rechecks_age_and_recovers_a_lost_delete_commit() {
     );
     let server = tokio::spawn(async move {
         let mut requests = vec![];
-        for n in 0..11 {
+        for n in 0..12 {
             let (socket, _) = listener.accept().await.unwrap();
             let mut socket = BufReader::new(socket);
             let mut line = String::new();
@@ -7010,7 +7010,7 @@ async fn orphan_replay_rechecks_age_and_recovers_a_lost_delete_commit() {
                 1=>date="Wed, 01 Jan 2025 00:00:00 GMT",
                 3|4=>status="404 Not Found",
                 5|6|8=>body=format!("<ListVersionsResult><IsTruncated>false</IsTruncated>{marker}{}</ListVersionsResult>",if n<=6{&version}else{""}),
-                7=>status="204 No Content",
+                7|11=>status="204 No Content",
                 10=>body=format!("<ListVersionsResult><IsTruncated>false</IsTruncated>{marker}{}</ListVersionsResult>",version.replace("old","null")),
                 9=>body=format!("<ListVersionsResult><IsTruncated>false</IsTruncated>{}</ListVersionsResult>",version.replace("false","true")) ,
                 _=>()
@@ -7060,7 +7060,8 @@ async fn orphan_replay_rechecks_age_and_recovers_a_lost_delete_commit() {
     for (store, target, bucket) in [
         (&*s, &other_bucket, Some("grad")),
         (&*s, objects, None),
-        (&paused, objects, Some("grad")),
+        (&paused, objects, None),
+        (&paused, &other_bucket, Some("grad")),
     ] {
         c.execute(
             "UPDATE grad_content_cleanup SET purge_bucket=$2,queued_at=now() WHERE key=$1",
@@ -7170,29 +7171,67 @@ async fn orphan_replay_rechecks_age_and_recovers_a_lost_delete_commit() {
         .await
         .unwrap()
         .get::<_, bool>(0));
+    // Bind another eligible key, then disable purging before its first DELETE.
+    // The existing null-version request must remain untouched.
+    let other_digest = "a".repeat(64);
+    let ordinary_key = format!("media/{ws}/{other_digest}");
+    c.execute(
+        "INSERT INTO grad_deleted_media(workspace_id,sha256) VALUES ($1,$2)",
+        &[&ws, &other_digest],
+    )
+    .await
+    .unwrap();
+    c.execute(
+        "INSERT INTO grad_content_cleanup(key) VALUES ($1)",
+        &[&ordinary_key],
+    )
+    .await
+    .unwrap();
+    s.collect_blob(objects, &ordinary_key, None).await.unwrap();
+    paused
+        .collect_blob(&other_bucket, &ordinary_key, None)
+        .await
+        .unwrap();
+    assert!(c
+        .query_one(
+            "SELECT queued_at>now() AND purge_bucket='grad' FROM grad_content_cleanup WHERE key=$1",
+            &[&ordinary_key]
+        )
+        .await
+        .unwrap()
+        .get::<_, bool>(0));
+    c.execute(
+        "UPDATE grad_content_cleanup SET queued_at=now() WHERE key=$1",
+        &[&ordinary_key],
+    )
+    .await
+    .unwrap();
+    paused
+        .collect_blob(objects, &ordinary_key, None)
+        .await
+        .unwrap();
+    assert!(c
+        .query("SELECT FROM grad_content_cleanup", &[])
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        c.query_one("SELECT key FROM grad_version_purge", &[])
+            .await
+            .unwrap()
+            .get::<_, String>(0),
+        key
+    );
     let requests = tokio::time::timeout(std::time::Duration::from_secs(5), server)
         .await
         .unwrap()
         .unwrap();
     assert!(requests[..5].iter().all(|r| r.starts_with("HEAD ")));
-    assert!(requests[5..]
+    assert!(requests[5..11]
         .iter()
         .all(|r| r.contains("x-amz-request-payer=requester")));
     assert!(requests[7].starts_with("DELETE ") && requests[7].contains("versionId=old"));
-    // A catalog-queued cleanup is bound before its first DELETE too.
-    c.execute("INSERT INTO grad_content_cleanup(key) VALUES ($1)", &[&key])
-        .await
-        .unwrap();
-    s.collect_blob(objects, &key, None).await.unwrap();
-    s.collect_blob(&other_bucket, &key, None).await.unwrap();
-    assert!(c
-        .query_one(
-            "SELECT queued_at>now() AND purge_bucket='grad' FROM grad_content_cleanup WHERE key=$1",
-            &[&key]
-        )
-        .await
-        .unwrap()
-        .get::<_, bool>(0));
+    assert!(requests[11].starts_with(&format!("DELETE /grad/{ordinary_key} ")));
     // Waiting checkpoints must neither consume a batch nor trip the
     // circuit breaker until the owning run actually finishes.
     c.execute(
