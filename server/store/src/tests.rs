@@ -7304,8 +7304,10 @@ async fn stalled_media_and_signers_share_the_transfer_budget() {
         warm.push(s.client().await.unwrap());
     }
     drop(warm);
-    // Simulate one stalled signer and hold the collector's exclusive blob lock.
-    let signer = s.signer_slots.acquire().await.unwrap();
+    let uploads = s.media_slots.available_permits();
+    let transfers = s.signer_slots.available_permits();
+    assert!(uploads < transfers);
+    assert_eq!(transfers, capacity - 2);
     let mut admin = db.admin.client().await.unwrap();
     let lock = admin.transaction().await.unwrap();
     let key = format!("blob:media/a/{}", crate::blobs::hash([42u8]));
@@ -7319,24 +7321,54 @@ async fn stalled_media_and_signers_share_the_transfer_budget() {
         (0..capacity * 2).map(|_| s.save_media("a", "audio", "audio/wav", vec![42])),
     );
     let probe = async {
+        // Wait until every admitted upload really is blocked in PostgreSQL.
+        loop {
+            let waiting: i64 = lock
+                .query_one(
+                    "SELECT count(*) FROM pg_locks held JOIN pg_locks blocked
+                 USING (locktype, database, classid, objid, objsubid)
+                 WHERE held.pid=pg_backend_pid() AND held.locktype='advisory'
+                   AND held.granted AND NOT blocked.granted",
+                    &[],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            if waiting == uploads as i64 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(s.transfer_signer(&[1; 32]).await.unwrap().is_none());
         let first = s.client().await.unwrap();
         let second = s.client().await.unwrap();
         first.simple_query("SELECT 1").await.unwrap();
         second.simple_query("SELECT 1").await.unwrap();
-        (
-            s.signer_slots.available_permits(),
-            s.pool.status().available,
-        )
     };
-    let outcome = tokio::select! {
+    tokio::select! {
         biased;
-        _=burst=>None,
-        result=timeout(Duration::from_secs(2),probe)=>result.ok(),
-    };
+        _=burst=>panic!("uploads completed despite the exclusive lock"),
+        result=timeout(Duration::from_millis(1500),probe)=>result.unwrap(),
+    }
+    // Dropping every caller must leave the blocked transactions in charge
+    // of their permits, even while the collector still owns the blob lock.
+    assert_eq!(s.media_slots.available_permits(), 0);
+    assert_eq!(s.signer_slots.available_permits(), transfers - uploads);
+    let drained = timeout(
+        Duration::from_secs(5),
+        s.media_slots.clone().acquire_many_owned(uploads as u32),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(s.signer_slots.available_permits(), transfers);
+    assert!(s.media("a", "missing").await.unwrap().is_none());
     lock.rollback().await.unwrap();
-    drop(signer);
-    assert_eq!(outcome, Some((0, 1)));
-    assert_eq!(s.signer_slots.available_permits(), capacity - 2);
+    drop(drained);
+    assert!(s
+        .save_media("a", "audio", "audio/wav", vec![42])
+        .await
+        .is_ok());
     db.cleanup().await;
 }
 
@@ -7392,6 +7424,11 @@ async fn version_purge_drains_large_histories_in_bounded_batches() {
             }
             let listing = line.starts_with("GET ");
             let body = if listing {
+                // The first batch gets 200s but the server retains every version.
+                if lists.len() == 1 {
+                    assert_eq!(deleted, 32);
+                    deleted = 0;
+                }
                 lists.push(deleted);
                 let end = (deleted + 99).min(105);
                 let mut body=format!("<ListVersionsResult><IsTruncated>{}</IsTruncated><DeleteMarker><Key>{key}</Key><IsLatest>true</IsLatest></DeleteMarker>",end<105);
@@ -7430,6 +7467,15 @@ async fn version_purge_drains_large_histories_in_bounded_batches() {
             }
         }
     });
+    assert!(matches!(s.purge_versions().await, Err(StoreError::Storage)));
+    assert!(c
+        .query_one("SELECT retry_at > now() FROM grad_version_purge", &[])
+        .await
+        .unwrap()
+        .get::<_, bool>(0));
+    c.execute("UPDATE grad_version_purge SET retry_at=now()", &[])
+        .await
+        .unwrap();
     for pending in [true, true, true, false] {
         s.purge_versions().await.unwrap();
         assert_eq!(
@@ -7440,7 +7486,10 @@ async fn version_purge_drains_large_histories_in_bounded_batches() {
             pending
         );
     }
-    assert_eq!(server.await.unwrap(), [0, 32, 64, 96, 105]);
+    assert_eq!(
+        server.await.unwrap(),
+        [0, 0, 0, 32, 32, 64, 64, 96, 96, 105]
+    );
     drop(c);
     db.cleanup().await;
 }

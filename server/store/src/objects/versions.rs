@@ -160,19 +160,21 @@ impl S3Clients {
         if versions.iter().any(|id| id == "null") {
             return Ok(PurgeOutcome::NullVersion);
         }
-        for id in versions.into_iter().take(VERSION_BATCH) {
-            self.version_request(Method::DELETE, &path, &[("versionId", &id)])
+        let batch = &versions[..versions.len().min(VERSION_BATCH)];
+        for id in batch {
+            self.version_request(Method::DELETE, &path, &[("versionId", id)])
                 .await?;
         }
-        if more {
-            // The next invocation rechecks ownership, references and the
-            // latest marker. Never report verification for a partial page.
-            return Ok(PurgeOutcome::More);
+        // A successful HTTP response alone cannot establish progress.
+        match self.hidden(key).await? {
+            History::Hidden(ids) if ids.is_empty() => Ok(PurgeOutcome::Verified),
+            History::Hidden(ids) | History::Partial(ids)
+                if more && !batch.iter().any(|id| ids.contains(id)) =>
+            {
+                Ok(PurgeOutcome::More)
+            }
+            _ => Err(StoreError::Storage),
         }
-        if self.hidden(key).await? != History::Hidden(vec![]) {
-            return Err(StoreError::Storage);
-        }
-        Ok(PurgeOutcome::Verified)
     }
 }
 

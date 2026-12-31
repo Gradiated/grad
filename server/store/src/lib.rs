@@ -127,6 +127,7 @@ impl From<tokio_postgres::Error> for StoreError {
 pub struct Store {
     pool: Pool,
     signer_slots: std::sync::Arc<tokio::sync::Semaphore>,
+    media_slots: std::sync::Arc<tokio::sync::Semaphore>,
     policy: JobPolicy,
     limits: QueueLimits,
     legacy_models: Vec<String>,
@@ -169,6 +170,9 @@ impl Store {
         Ok(Self {
             pool,
             signer_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(slots)),
+            // Limit uploads to half the transfer budget, leaving signers
+            // capacity even while every admitted upload is stalled.
+            media_slots: std::sync::Arc::new(tokio::sync::Semaphore::new((slots / 2).max(1))),
             policy: JobPolicy::default(),
             limits: QueueLimits::default(),
             legacy_models: vec!["test/tiny-qwen3".into()],

@@ -9,40 +9,86 @@ impl Store {
         mime: &str,
         data: Vec<u8>,
     ) -> Result<Value, StoreError> {
-        let digest = hash(&data);
-        let size = data.len() as i64;
-        let key = format!("media/{}/{digest}", workspace_key(ws));
-        // Share the transfer budget with local signers. Acquire before
-        // checkout so blocked PUTs leave two connections for other work.
-        let _slot = self
-            .signer_slots
-            .acquire()
+        // A waiting upload must hold neither a shared transfer slot nor a
+        // connection. Both budgets stay with the transaction on disconnect.
+        let media = self
+            .media_slots
+            .clone()
+            .acquire_owned()
             .await
             .map_err(|_| StoreError::Unavailable)?;
-        let mut client = self.db().await?;
-        let tx = client.transaction().await?;
-        crate::maintenance::protect_blob(&tx, &key).await?;
-        // Keep the transaction lock through publication, but bound how
-        // long a stalled upload can occupy a database connection.
-        tokio::time::timeout(
-            std::time::Duration::from_secs(60),
-            self.objects()?.put(&key, data),
-        )
+        let transfer = self
+            .signer_slots
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| StoreError::Unavailable)?;
+        let objects = self.objects()?.clone();
+        let client = self.db().await?;
+        let (ws, kind, mime) = (ws.to_owned(), kind.to_owned(), mime.to_owned());
+        tokio::spawn(async move {
+            let _permits = (transfer, media);
+            let mut client = client;
+            // Do not return an unfinished session after a transport timeout,
+            // failed commit/rollback or task cancellation.
+            client.close_on_drop();
+            crate::db::watchdog(std::time::Duration::from_secs(70), async {
+                let tx = client.transaction().await?;
+                let result = publish(&tx, &objects, &ws, &kind, &mime, data).await;
+                match result {
+                    Ok(value) => {
+                        tx.commit().await?;
+                        client.pool_on_drop();
+                        Ok(value)
+                    }
+                    Err(error) => {
+                        if tx.rollback().await.is_ok() {
+                            client.pool_on_drop();
+                        }
+                        Err(error)
+                    }
+                }
+            })
+            .await
+            .unwrap_or(Err(StoreError::Unavailable))
+        })
         .await
-        .map_err(|_| StoreError::Storage)??;
-        let id = new_id("med");
-        tx.execute("INSERT INTO grad_media(id,workspace_id,kind,mime,sha256,size_bytes,storage_key,created_at)
-            VALUES($1,$2,$3,$4,$5,$6,$7,now()) ON CONFLICT (workspace_id,sha256) DO UPDATE SET last_upload_at=now()",
-            &[&id,&ws,&kind,&mime,&digest,&size,&key]).await?;
-        let row=tx.query_one("SELECT to_jsonb(m)-'workspace_id'-'storage_key'-'last_upload_at' FROM grad_media m WHERE workspace_id=$1 AND sha256=$2",&[&ws,&digest]).await?;
-        tx.commit().await?;
-        Ok(row.try_get(0)?)
+        .map_err(|_| StoreError::Unavailable)?
     }
 
     pub async fn media(&self, ws: &str, id: &str) -> Result<Option<Value>, StoreError> {
         self.db().await?.query_opt("SELECT to_jsonb(m)-'workspace_id'-'storage_key'-'last_upload_at' FROM grad_media m WHERE workspace_id=$1 AND id=$2",&[&ws,&id]).await?
             .map(|r|Ok(r.try_get(0)?)).transpose()
     }
+}
+
+async fn publish(
+    tx: &crate::db::Transaction<'_>,
+    objects: &crate::Objects,
+    ws: &str,
+    kind: &str,
+    mime: &str,
+    data: Vec<u8>,
+) -> Result<Value, StoreError> {
+    let digest = hash(&data);
+    let size = data.len() as i64;
+    let key = format!("media/{}/{digest}", workspace_key(ws));
+    tx.control("SET LOCAL lock_timeout = '2s'").await?;
+    crate::maintenance::protect_blob(tx, &key)
+        .await
+        .map_err(|error| match error {
+            StoreError::Query(code) if code == "55P03" => StoreError::Unavailable,
+            other => other,
+        })?;
+    tokio::time::timeout(std::time::Duration::from_secs(60), objects.put(&key, data))
+        .await
+        .map_err(|_| StoreError::Storage)??;
+    let id = new_id("med");
+    tx.execute("INSERT INTO grad_media(id,workspace_id,kind,mime,sha256,size_bytes,storage_key,created_at)
+        VALUES($1,$2,$3,$4,$5,$6,$7,now()) ON CONFLICT (workspace_id,sha256) DO UPDATE SET last_upload_at=now()",
+        &[&id,&ws,&kind,&mime,&digest,&size,&key]).await?;
+    let row=tx.query_one("SELECT to_jsonb(m)-'workspace_id'-'storage_key'-'last_upload_at' FROM grad_media m WHERE workspace_id=$1 AND sha256=$2",&[&ws,&digest]).await?;
+    Ok(row.try_get(0)?)
 }
 
 // Lock the media before rechecking operations in a fresh statement. Submitters
