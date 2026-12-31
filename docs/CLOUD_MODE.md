@@ -15,7 +15,7 @@ Cloud mode configures `grad-server` as the training plane for Gradiated Cloud. E
 | `GRAD_CLOUD_JWT_ISSUER` | `AUTH_MODE=cloud` | Expected `iss` claim (the product API's URL, e.g. `https://api.gradiated.com`). |
 | `GRAD_CLOUD_TRAINING_AUDIENCE` | `AUTH_MODE=cloud` | The `aud` of access tokens for grad, its resource URI. Default: `GRAD_CLOUD_JWT_ISSUER`. |
 | `GRAD_CLOUD_USER_CLIENTS` | `AUTH_MODE=cloud` | Comma-separated client IDs for direct user tokens. When unset, grad-server allows `grad-cli` and `gradiated-console`. An explicitly empty environment variable rejects all direct clients. Helm omits the variable when `cloud.userClients` is empty. MCP delegation is checked separately. |
-| `GRAD_CLOUD_TOKEN_URL` | service tokens | The product API's OAuth token endpoint, on its private in-cluster training listener, because the product accepts a service-account assertion only there: `http://api-training-internal.gradiated.svc:3005/api/auth/oauth2/token`. grad-server gets a client-credentials token there for every call to the product's internal API, one scope per call, on the internal resource `GRAD_CLOUD_INTERNAL_AUDIENCE` (see [Service tokens to the product](#service-tokens-to-the-product)). `BILLING_MODE=cloud` requires it. It also exchanges a first-party user's token (`grad-cli`, the console) there for a delegated one (`models:read`, `models:deploy` for deploy; `keys:manage` for `/v1/keys`). Set with `GRAD_CLOUD_CLIENT_ASSERTION_FILE`: a kubelet-projected, pod-bound token with audience `https://api.gradiated.com/api/auth/oauth2/token`. Helm `cloud.tokenUrl`. |
+| `GRAD_CLOUD_TOKEN_URL` | service tokens | The product API's OAuth token endpoint, on its private in-cluster training listener, because the product accepts a service-account assertion only there: `http://api-training-internal.gradiated.svc:3005/api/auth/oauth2/token`. grad-server gets a client-credentials token there for every call to the product's internal API, one scope per call, on the internal resource `GRAD_CLOUD_INTERNAL_AUDIENCE` (see [Service tokens to the product](#service-tokens-to-the-product)). `BILLING_MODE=cloud` requires it. It also exchanges a first-party user's token (`grad-cli`, the console) there for a delegated one (`models:read` for deployment reads, `models:deploy` for model changes, `playground:issue` for playground credentials, `keys:manage` for `/v1/keys`). Set with `GRAD_CLOUD_CLIENT_ASSERTION_FILE`: a kubelet-projected, pod-bound token with audience `https://api.gradiated.com/api/auth/oauth2/token`. Helm `cloud.tokenUrl`. |
 | `GRAD_CLOUD_CLIENT_ID` | service tokens | grad-server's OAuth client, default `service:grad` (Helm `cloud.clientId`). |
 | `GRAD_CLOUD_CLIENT_ASSERTION_FILE` | service tokens | The projected service-account token grad-server authenticates with (audience: the token endpoint), re-read on every request because the kubelet rotates it. Helm mounts it with `cloud.tokenEndpointAudience`. No stored secret. |
 | `GRAD_CLOUD_INTERNAL_AUDIENCE` | service tokens | The product's internal routes' resource URI. Default: `GRAD_CLOUD_JWT_ISSUER` + `/internal`. |
@@ -35,6 +35,24 @@ Cloud mode configures `grad-server` as the training plane for Gradiated Cloud. E
 Plain `http://` Cloud URLs are permitted only for loopback and in-cluster Services (`*.svc`, `*.svc.cluster.local`); all other URLs must use `https://`. In Helm, configure these under `cloud.*` and store credentials in the `grad` Secret (`cloud-auth-database-url`, `cloud-gateway-token`).
 
 ## Authentication
+
+`POST /v1/deployments/playground-credential` exchanges a member's existing
+`training` login for `playground:issue` in the same workspace. Grad never
+retries with `models:read` or service credentials.
+
+**Manual Cloud release gate.** Hold Grad on the previous build until all
+issuer and receiver replicas support the new scope. After all older API
+replicas drain, refresh the shared client registration from the new API
+build and prevent older builds from starting. Verify that a training-only
+CLI login and the Grad workload can exchange for the single scope and use
+it for the matching workspace POST in an authorized test workspace.
+If the check fails or an older API restarts, keep the hold and repeat the
+registration and verification steps. Do not rely on pod readiness alone.
+
+After promotion, drain older Grad replicas and wait out the delegated
+token lifetime and clock skew before retiring the old receiver permission.
+For rollback, restore receiver compatibility first, roll back and drain
+Grad, then revert API support if necessary.
 
 Before deploying this client, install `public.grad_lookup_key_v1(bytea)` and
 `public.grad_lookup_member_v1(uuid, uuid)` in the product database and verify

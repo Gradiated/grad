@@ -57,7 +57,9 @@ impl Deployments {
             return problem(404, "not_found");
         }
         let playground = method == Method::POST && path == ["playground-credentials"];
-        let scope = if method == Method::GET || playground {
+        let scope = if playground {
+            "playground:issue"
+        } else if method == Method::GET {
             "models:read"
         } else {
             "models:deploy"

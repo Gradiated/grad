@@ -95,7 +95,11 @@ pub(super) async fn authorize(scope: &str, subject: Option<&str>) -> Result<Stri
                 StatusCode::FORBIDDEN,
                 "forbidden",
                 "Forbidden",
-                "The login does not allow this operation.",
+                if scope == super::deployments::PLAYGROUND_SCOPE {
+                    "Cloud declined the playground credential scope. Check the Cloud service configuration."
+                } else {
+                    "The login does not allow this operation."
+                },
             ),
             _ => Problem::unavailable(),
         });
