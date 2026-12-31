@@ -92,7 +92,7 @@ api:
   replicaCount: 1
   image:
     repository: docker.io/gradiated/grad-server
-    tag: "0.13.0"
+    tag: "0.13.1"
     pullPolicy: IfNotPresent
   service:
     type: ClusterIP
@@ -101,7 +101,7 @@ api:
   billingMode: noop
   # The internal listener (INTERNAL_PORT; 0: off): Gradiated Cloud's product
   # API routes (authMode cloud: workspace state, artifact resolve and pins,
-  # with service JWTs) and lease-token minting (workers.auth with lease and
+  # with OAuth service tokens) and lease-token minting (workers.auth with lease and
   # secrets.orchestratorKeysJson). It is served only by the
   # ClusterIP Service <fullname>-internal, never by the API Service or the
   # Ingress. Gradiated Cloud uses 8788.
@@ -231,7 +231,7 @@ evals:
 cloud:
   # The product's internal listener (eval-only versions, gateway traces).
   internalApiUrl: ""
-  # Console and service JWTs: the control plane's JWKS and issuer.
+  # Console and service access tokens: the control plane's JWKS and issuer.
   jwksUrl: ""
   jwtIssuer: ""
   # Billing base URL (/check, /usage-events) and the price list URL.
@@ -321,7 +321,7 @@ workers:
     lowPriority: true
     replicaCount: 1
     image:
-      tag: "0.13.0-gpu"
+      tag: "0.13.1-gpu"
     gpuCount: 1 # one per pod: a worker trains one run; add GPUs with replicaCount (or KEDA)
     supplementalGroups: [] # numeric device GIDs on the worker nodes
     gpuResource: nvidia.com/gpu # use amd.com/gpu with the matching -rocm image
@@ -348,7 +348,7 @@ workers:
     kinds: [import, eval]
     replicaCount: 1
     image:
-      tag: "0.13.0"
+      tag: "0.13.1"
     gpuCount: 0
     terminationGracePeriodSeconds: 60
     env: {}

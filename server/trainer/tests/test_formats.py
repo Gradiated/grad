@@ -9,6 +9,8 @@ import unittest
 from unittest import mock
 
 from grad_trainer.import_runner import detect_source, normalize_traces, normalize_traces_with_stats, parse_row
+from grad_trainer.records import coerce_messages
+from grad_trainer.templates import render_chat
 
 
 PNG = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYGAAAAAEAAH2FzhVAAAAAElFTkSuQmCC"
@@ -1358,6 +1360,159 @@ class ConnectorEdgeCaseTests(unittest.TestCase):
         dev = {"request": {"messages": [{"role": "developer", "content": "be brief"}, {"role": "user", "content": "hi"}]}, "response": {"choices": [{"message": {"role": "assistant", "content": "ok"}}]}}
         self.assertEqual([m["role"] for m in normalize_traces([dev])[0]["messages"]], ["system", "user", "assistant"])
 
+    def test_anthropic_tool_results_stay_separate_messages(self) -> None:
+        turns = [
+            {"role": "user", "content": "Compare Paris and Rome."},
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "tool_use", "id": "t1", "name": "weather", "input": {"city": "Paris"}},
+                    {"type": "tool_use", "id": "t2", "name": "population", "input": {"city": "Rome"}},
+                ],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {"type": "tool_result", "tool_use_id": "t1", "content": "18C"},
+                    {"type": "tool_result", "tool_use_id": "t2", "content": [{"type": "text", "text": "2.7M"}]},
+                    {"type": "text", "text": "Answer in one line."},
+                ],
+            },
+        ]
+        expected = [
+            {"role": "tool", "content": "18C", "tool_call_id": "t1"},
+            {"role": "tool", "content": "2.7M", "tool_call_id": "t2"},
+            {"role": "user", "content": "Answer in one line."},
+        ]
+        answer = {"role": "assistant", "content": "Paris 18C, Rome 2.7M."}
+        rows = {
+            "native": {"messages": [*turns, answer]},
+            "langfuse": {"traceId": "t", "input": {"messages": turns}, "output": answer},
+            "gateway": {"request": {"messages": turns}, "response": {"choices": [{"message": answer}]}},
+        }
+        for source, row in rows.items():
+            with self.subTest(source):
+                messages = normalize_traces([row])[0]["messages"]
+                self.assertEqual(messages[2:-1], expected)
+                self.assertEqual([c["id"] for c in messages[1]["tool_calls"]], ["t1", "t2"])
+        # A result without content is still an answer to its call.
+        empty = {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1"}]}
+        self.assertEqual(coerce_messages([empty]), [{"role": "tool", "content": "", "tool_call_id": "t1"}])
+
+        # Templates name each result after its call, so an unmatched one renders as "unknown".
+        messages = normalize_traces([rows["native"]])[0]["messages"]
+        text = "".join(s.text for s in render_chat(messages, template_revision="gemma4@1").segments)
+        self.assertIn("response:weather", text)
+        self.assertIn("response:population", text)
+
+    def test_anthropic_results_inside_an_assistant_turn_follow_their_call(self) -> None:
+        use = {"type": "tool_use", "id": "t1", "name": "weather", "input": {"city": "Paris"}}
+        result = {"type": "tool_result", "tool_use_id": "t1", "content": "18C"}
+        text = {"type": "text", "text": "It is 18C."}
+        call = {"id": "t1", "type": "function", "function": {"name": "weather", "arguments": {"city": "Paris"}}}
+        for name, fields in {
+            "in content": {"content": [use, result, text]},
+            "in tool_calls": {"tool_calls": [call], "content": [result, text]},
+            "in both": {"tool_calls": [call], "content": [use, result, text]},
+        }.items():
+            with self.subTest(name):
+                turn = {"role": "assistant", "train": True, "reasoning_content": "Look it up.", **fields}
+                messages = coerce_messages([{"role": "user", "content": "Weather?"}, turn])
+                self.assertEqual(
+                    messages[1:],
+                    [
+                        {"role": "assistant", "content": "", "tool_calls": [call], "train": True, "reasoning_content": "Look it up."},
+                        {"role": "tool", "content": "18C", "tool_call_id": "t1"},
+                        {"role": "assistant", "content": "It is 18C.", "train": True},
+                    ],
+                )
+                # The turn's train flag stays off the result: only assistant turns can be trained.
+                trained = render_chat(messages).trained_text
+                self.assertIn("weather", trained)
+                self.assertIn("It is 18C.", trained)
+                self.assertNotIn("<tool_response>", trained)
+
+    def test_mirrored_calls_keep_their_positions_and_explicit_arguments(self) -> None:
+        def call(cid: str) -> dict:
+            return {"id": cid, "type": "function", "function": {"name": cid, "arguments": {"query": cid}}}
+
+        blocks = [
+            {"type": "tool_use", "id": "a", "name": "a", "input": {}},
+            {"type": "tool_result", "tool_use_id": "a", "content": "first"},
+            {"type": "text", "text": "Next."},
+            {"type": "tool_use", "id": "b", "name": "b", "input": {}},
+            {"type": "tool_result", "tool_use_id": "b", "content": "second"},
+        ]
+        for calls in ([call("b"), call("a")], [call("b")]):
+            with self.subTest(calls=calls):
+                turn = {"role": "assistant", "tool_calls": calls, "content": blocks}
+                messages = coerce_messages([{"role": "user", "content": "Go."}, turn])
+                self.assertEqual([m["role"] for m in messages], ["user", "assistant", "tool", "assistant", "tool"])
+                self.assertEqual([c["id"] for c in messages[1]["tool_calls"]], ["a"])
+                self.assertEqual(messages[3]["tool_calls"], [call("b")])
+                self.assertEqual(messages[3]["content"], "Next.")
+                text = "".join(s.text for s in render_chat(messages, template_revision="gemma4@1").segments)
+                self.assertIn("response:a", text)
+                self.assertIn("response:b", text)
+                self.assertLess(text.index("first"), text.index("second"))
+
+    def test_partially_mirrored_calls_follow_their_result_group_in_explicit_order(self) -> None:
+        def call(cid: str) -> dict:
+            return {"id": cid, "type": "function", "function": {"name": cid, "arguments": {}}}
+
+        def use(cid: str) -> dict:
+            return {"type": "tool_use", "id": cid, "name": cid, "input": {}}
+
+        def result(cid: str) -> dict:
+            return {"type": "tool_result", "tool_use_id": cid, "content": cid.upper()}
+
+        for ids, blocks, expected in (
+            ("bc", [use("a"), use("c"), result("b"), result("a"), result("c")], ["bac"]),
+            ("bc", [use("a"), use("c"), result("a"), result("b"), result("c")], ["abc"]),
+            ("abc", [use("a"), use("b"), result("a"), {"type": "text", "text": ""}, result("b"), result("c")], ["abc"]),
+            ("abc", [use("a"), result("a"), use("b"), result("b"), result("c")], ["a", "bc"]),
+            ("abc", [use("a"), result("a"), result("b"), result("c")], ["abc"]),
+            ("b", [use("a"), use("b"), use("c"), result("a"), result("b"), result("c")], ["abc"]),
+            ("abc", [use("c"), result("c"), result("b"), result("a")], ["abc"]),
+            ("abc", [result("a"), {"type": "text", "text": "Next."}, result("b"), result("c")], ["a", "bc"]),
+        ):
+            with self.subTest(blocks=blocks):
+                turn = {"role": "assistant", "tool_calls": [call(x) for x in ids], "content": blocks}
+                messages = coerce_messages([{"role": "user", "content": "Go."}, turn])
+                self.assertEqual(
+                    [m["tool_calls"] for m in messages if "tool_calls" in m],
+                    [[call(cid) for cid in group] for group in expected],
+                )
+                text = "".join(s.text for s in render_chat(messages, template_revision="gemma4@1").segments)
+                for cid in "abc":
+                    self.assertIn(f"response:{cid}", text)
+
+    def test_wrapped_tool_results_retain_explicit_tool_names(self) -> None:
+        result = {"type": "tool_result", "content": "sunny"}
+        turn = {"role": "tool", "name": "weather", "content": [result]}
+        self.assertEqual(coerce_messages([turn]), [{"role": "tool", "name": "weather", "content": "sunny"}])
+        self.assertNotIn("name", coerce_messages([{**turn, "role": "assistant"}])[0])
+
+    def test_anthropic_result_data_is_kept_as_json(self) -> None:
+        for content, expected in (
+            (0, "0"),
+            (False, "false"),
+            ({"city": "Zürich", "temp": 18}, '{"city": "Zürich", "temp": 18}'),
+            ([{"temp": 18}], '[{"temp": 18}]'),
+            ([{"type": "file", "name": "README.md"}], '[{"type": "file", "name": "README.md"}]'),
+            (["results", {"type": "file", "name": "a"}], '["results", {"type": "file", "name": "a"}]'),
+            ([{"type": "text", "text": "caption"}, {"type": "image", "data": "YWJj", "mimeType": "image/png"}], "caption"),
+            ([{"type": "image", "data": {"width": 640}}], '[{"type": "image", "data": {"width": 640}}]'),
+            ([{"type": "image", "data": "image-id"}], '[{"type": "image", "data": "image-id"}]'),
+            ([{"type": "audio", "data": "YWJj", "mimeType": "audio/wav"}], ""),
+            (["first", {"type": "text", "text": "second"}], "first\nsecond"),
+            ([], ""),
+            (None, ""),
+        ):
+            with self.subTest(content=content):
+                turn = {"role": "user", "name": "alice", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": content}]}
+                self.assertEqual(coerce_messages([turn]), [{"role": "tool", "content": expected, "tool_call_id": "t1"}])
+
     def test_native_records_pass_through(self) -> None:
         rows = [
             {"prompt": "p", "chosen": "c", "rejected": "r", "group_id": 7},
@@ -1388,7 +1543,7 @@ class ConnectorEdgeCaseTests(unittest.TestCase):
         flat = {"inputs": {"q": 1}, "outputs": {"generations": [{"text": "a"}]}}
         self.assertEqual(normalize_traces([flat], source="langsmith")[0]["messages"][-1]["content"], "a")
         scores = normalize_traces([{"messages": [{"role": "user", "content": "x"}], "scores": [{"name": "a", "value": 1}, {"name": "b", "value": True}]}])
-        self.assertEqual(scores[0]["scores"], {"a": 1.0})
+        self.assertEqual(scores[0]["scores"], {"a": 1.0, "b": 1.0})
 
     def test_standard_public_dataset_layouts_auto_detect(self) -> None:
         sharegpt = {

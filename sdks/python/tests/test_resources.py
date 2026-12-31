@@ -458,6 +458,8 @@ class RunTests(unittest.TestCase):
         for needle in ("Dataset     support v1", "BySession(0.1", "LoRA(rank=32, alpha=32)", "qwen3@3 (pinned)", "AdamW(lr=0.001", "Estimate", "cap max_cost_usd=5", "Warnings    2", "! The eval split is empty"):
             self.assertIn(needle, text)
         self.assertIn("Duration    ~66s\n", text)
+        local = grad.Plan.from_api({**fixture("python-plan.json"), "estimated_duration_s": 0}, client)
+        self.assertNotIn("Duration", str(local))
         self.assertNotIn("GPU", text)  # the CPU test model needs none
         self.assertEqual((plan.estimated_duration_s, plan.min_gpu_memory_gb), (66, None))
         # Optimizer line reflects actual resolved optimizer settings (never hardcoded grad_clip=1.0).

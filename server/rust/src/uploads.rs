@@ -21,7 +21,7 @@ use crate::{
     AppState, Principal,
 };
 
-const MAX_BYTES: u64 = 128 * 1024 * 1024;
+pub(crate) const MAX_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_INFLATED: u64 = 256 * 1024 * 1024;
 
 #[derive(Clone)]
@@ -136,7 +136,7 @@ impl Uploads {
     }
 }
 
-fn decode(mut bytes: Vec<u8>, format: &str) -> Result<Vec<Value>> {
+pub(crate) fn decode(mut bytes: Vec<u8>, format: &str) -> Result<Vec<Value>> {
     if format == "parquet" || (format == "auto" && bytes.starts_with(b"PAR1")) {
         return grad_store::parquet_rows(bytes)
             .map_err(|_| Problem::invalid("Invalid Parquet input."));

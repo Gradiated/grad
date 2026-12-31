@@ -16,7 +16,7 @@ GIB = 1 << 30
 
 
 class Measurements:
-    """Optional local hints. Only hashes, token budgets and timing aggregates persist."""
+    """Optional local hints. Only hashes, token budgets and peak memory persist."""
 
     def __init__(self, args, device, config):
         self.path = args.get("performance_db")
@@ -54,10 +54,10 @@ def _length(data):
     return max(1, data.get("longest_capped_tokens", data["longest_tokens"]))
 
 
-def rate_key(resolved, budget):
+def _rss_key(resolved, budget):
     config = resolved["resolved_config"]
     length = _length(resolved["local_data"])
-    return f"rate/{config['batch_size']}/{budget}/{int(length).bit_length()}"
+    return f"rss/rate/{config['batch_size']}/{budget}/{int(length).bit_length()}"
 
 
 def _precision(config, mlx, accelerator):
@@ -82,16 +82,15 @@ def _budget(args, config, samples, longest, cap):
     return "machine estimate", cap
 
 
-def record_run(samples, resolved, elapsed):
-    """Include setup and export in elapsed time. RSS is meaningful for CPU runs only."""
-    key = rate_key(resolved, resolved["local_plan"]["micro_batch_tokens"])
-    samples.save(key, resolved["estimated_tokens"] / max(.001, elapsed))
+def record_peak_rss(samples, resolved):
+    """RSS is meaningful for CPU runs only."""
     if resolved["device"]["id"] == "cpu" and os.name == "posix":
         import resource
         import sys
 
         peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-        samples.save("rss/" + key, peak / GIB if sys.platform == "darwin" else peak / (1 << 20))
+        key = _rss_key(resolved, resolved["local_plan"]["micro_batch_tokens"])
+        samples.save(key, peak / GIB if sys.platform == "darwin" else peak / (1 << 20))
 
 
 def recommend(args, device, resolved, samples):
@@ -114,7 +113,7 @@ def recommend(args, device, resolved, samples):
             cap //= 2
     source, budget = _budget(args, config, samples, longest, cap)
     batch_tokens = longest if mlx else max(longest, min(longest * config["batch_size"], budget))
-    previous_peak = samples.get("rss/" + rate_key(resolved, budget))
+    previous_peak = samples.get(_rss_key(resolved, budget))
     estimated = max(previous_peak or 0, fixed + batch_tokens * per_token)
     fit = "unknown"
     if available:
@@ -126,8 +125,7 @@ def recommend(args, device, resolved, samples):
         resolved["warnings"].append(f"Estimated memory is {fit} for {available:.1f} GiB available. {hint}")
     if data["estimated_truncated"]:
         resolved["warnings"].append("Some examples may be truncated. Review sequence lengths before training.")
-    rate = samples.get(rate_key(resolved, budget))
     return dict(previous_peak_rss_gib=round(previous_peak, 2) if previous_peak else None,
                 engine="mlx" if mlx else "torch", precision=precision, source=source, micro_batch_tokens=budget,
                 available_gib=round(available, 2) if available else None, estimated_gib=round(estimated, 2), fit=fit,
-                estimated_seconds=math.ceil(resolved["estimated_tokens"] / rate) if rate else None)
+                estimated_seconds=None)

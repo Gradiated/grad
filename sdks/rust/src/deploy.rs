@@ -50,7 +50,8 @@ pub struct Qualification {
 pub struct ModelVersion {
     pub id: String,
     pub name: String,
-    /// The model (Cloud "task") the version belongs to.
+    /// The model this version belongs to. Grad login responses still use `task`.
+    #[serde(alias = "model")]
     pub task: String,
     pub base_model_id: String,
     /// `available` or `unavailable`.
@@ -121,7 +122,7 @@ impl Deployments<'_> {
     /// List models in a Cloud workspace using an API key.
     #[doc(hidden)]
     pub async fn list_models(&self, workspace_id: &str) -> Result<Vec<ServedModel>> {
-        self.list(format!("/api/v1/workspaces/{}/tasks", seg(workspace_id)))
+        self.list(format!("/api/v1/workspaces/{}/models", seg(workspace_id)))
             .await
     }
 
@@ -176,14 +177,14 @@ impl Deployments<'_> {
             format!("/v1/deployments/models/{}", seg(model))
         } else {
             format!(
-                "/api/v1/workspaces/{}/tasks/{}",
+                "/api/v1/workspaces/{}/models/{}",
                 seg(workspace_id),
                 seg(model)
             )
         }
     }
 
-    /// `POST /api/v1/workspaces/{workspace}/tasks/{model}/versions`: publish `artifact`
+    /// `POST /api/v1/workspaces/{workspace}/models/{model}/versions`: publish `artifact`
     /// (`name@version` or `name@latest`) as a version of `model`, creating the model on first
     /// publish. `version` names the version (default: the artifact's version). Publishing an
     /// artifact again returns its existing version.
@@ -203,7 +204,7 @@ impl Deployments<'_> {
             format!("/v1/deployments/models/{}/versions", seg(model))
         } else {
             format!(
-                "/api/v1/workspaces/{}/tasks/{}/versions",
+                "/api/v1/workspaces/{}/models/{}/versions",
                 seg(workspace_id),
                 seg(model)
             )
@@ -240,7 +241,7 @@ impl Deployments<'_> {
             .await
     }
 
-    /// `PUT /api/v1/workspaces/{workspace}/tasks/{model}/production`: make `version` (its name
+    /// `PUT /api/v1/workspaces/{workspace}/models/{model}/production`: make `version` (its name
     /// or id) the production version. 409: the serving runtime rejected it; 503: no serving
     /// capacity could test it yet (try again).
     pub async fn promote(
@@ -253,7 +254,7 @@ impl Deployments<'_> {
             format!("/v1/deployments/models/{}/production", seg(model))
         } else {
             format!(
-                "/api/v1/workspaces/{}/tasks/{}/production",
+                "/api/v1/workspaces/{}/models/{}/production",
                 seg(workspace_id),
                 seg(model)
             )

@@ -10,7 +10,7 @@ import numpy as np
 
 from grad_trainer.calibrate import _measure
 from grad_trainer.local_data import JsonRows, snapshot_digest
-from grad_trainer.local_plan import Measurements, recommend, rate_key, record_run
+from grad_trainer.local_plan import Measurements, recommend, record_peak_rss
 from grad_trainer.placement import Device
 from grad_trainer.recipes.token_store import TokenStore
 
@@ -77,11 +77,11 @@ class TrainingTests(unittest.TestCase):
 
     def test_calibration_scope_and_explicit_precedence(self):
         self.assertTrue(self.samples.save("calibration", 256))
-        self.assertTrue(self.samples.save(rate_key(self.plan, 256), 25))
+        self.assertTrue(self.samples.save("rate/4/256/7", 25))
         def local():
             return recommend(self.args, self.device, self.plan, self.samples)
         self.assertEqual(local()["source"], "calibration")
-        self.assertEqual(local()["estimated_seconds"], 20)
+        self.assertIsNone(local()["estimated_seconds"])  # Ignore legacy throughput samples.
         self.args["micro_batch_tokens"] = 512
         self.assertEqual(local()["micro_batch_tokens"], 512)
         self.assertIsNone(local()["estimated_seconds"])
@@ -111,12 +111,12 @@ class TrainingTests(unittest.TestCase):
                 self.assertEqual(result["fit"], "over budget")
                 self.assertEqual("--mlx-bits 4" in self.plan["warnings"][0], bits != 4)
 
-    def test_actual_cpu_peak_and_throughput_inform_matching_plans(self):
+    def test_actual_cpu_peak_informs_matching_plans(self):
         self.plan["device"] = {"id": "cpu"}
         self.plan["local_plan"] = recommend(self.args, self.device, self.plan, self.samples)
-        record_run(self.samples, self.plan, 10)
+        record_peak_rss(self.samples, self.plan)
         updated = recommend(self.args, self.device, self.plan, self.samples)
-        self.assertEqual(updated["estimated_seconds"], 10)
+        self.assertIsNone(updated["estimated_seconds"])
         self.assertGreater(updated["previous_peak_rss_gib"], 0)
 
     def test_unavailable_optional_cache(self):

@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Gradiated Training & Serving API
-  version: 0.13.0
+  version: 0.13.1
   description: |
     On Gradiated Cloud, authenticate user requests to /v1 with an Authorization
     bearer header containing a grad_ API key or a grada_ OAuth access token for
@@ -13,7 +13,19 @@ info:
     in the token's workspace and organization. MCP permissions are limited
     even for admins. Bare training JWTs and gradr_ refresh tokens
     receive HTTP 401. Run grad login again to replace an old user session.
-    Self-hosted API keys and internal service authentication are unchanged.
+    Internal product routes on Gradiated Cloud require a scoped grada_ OAuth
+    client-credentials access token for the training audience with a service
+    subject, an identical client_id and no act, ws or org claim. Bare service
+    JWTs, user tokens and mismatched client identities receive HTTP 401.
+    Artifact resolution requires service:inference. Integration callbacks and
+    shared-run reads require service:api. The signed scope names one operation
+    (runs:share for shared-run reads). The signed OAuth authorization_details
+    array contains exactly one object with only three fields. Its type is
+    gradiated_artifact, gradiated_integration or gradiated_run according to
+    the route. workspace_id is the lowercase hyphenated workspace UUID and
+    identifier is the exact decoded artifact reference, integration ID,
+    run ID or trainer ID. Missing or mismatched grants receive HTTP 403.
+    Self-hosted authentication is unchanged.
 components:
   securitySchemes:
     RegisteredWorker:
@@ -1231,6 +1243,19 @@ components:
       required:
         - name
         - kind
+      if:
+        properties:
+          kind:
+            const: judge
+      then:
+        required:
+          - model
+        properties:
+          model:
+            # Match Rust's Unicode White_Space. Keep non-ASCII characters outside
+            # character classes so byte-mode engines match whole UTF-8 sequences.
+            not:
+              pattern: "^([\\t-\\r ]|\u0085|\u00A0|\u1680|\u2000|\u2001|\u2002|\u2003|\u2004|\u2005|\u2006|\u2007|\u2008|\u2009|\u200A|\u2028|\u2029|\u202F|\u205F|\u3000)+$"
       additionalProperties: false
     EvalModelSummary:
       type: object
@@ -2260,8 +2285,8 @@ components:
         estimated_duration_s:
           type: integer
           minimum: 0
-          description: "Wall-clock estimate in seconds on one H100 80 GB: model load and export, training at the measured tokens/s
-            for this base and recipe, evaluations and checkpoints. Excludes queueing and any labeling eval."
+          description: Estimated wall-clock seconds on one H100 80 GB including setup, training, evaluations and export.
+            Excludes queueing and labeling. Zero means no estimate is available, including for local workspaces.
         min_gpu_memory_gb:
           type:
             - number
@@ -2354,7 +2379,7 @@ components:
       properties:
         rule_version:
           type: string
-          description: Version of the automatic defaults. New plans with image records use `auto@4` for dimension-aware image estimates. Without images, SFT uses `auto@3` and other recipes use `auto@2`. Resumed runs keep their original rule.
+          description: Version of the automatic defaults. New DPO plans use `auto@5` to exclude blank preference responses and use dimension-aware image estimates. Other new image plans use `auto@4`. Without images, SFT uses `auto@3` and other recipes use `auto@2`. Resumed runs keep their original rule.
         dataset:
           type: string
           minLength: 1
@@ -3694,6 +3719,9 @@ components:
     Run:
       type: object
       properties:
+        local_workspace:
+          type: boolean
+          description: True for runs queued in the SQLite workspace. Workspace IDs alone do not identify the execution environment.
         compute:
           type: string
           description: Execution origin. Local for a device reporting progress.

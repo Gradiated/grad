@@ -71,6 +71,37 @@ fn uv_launcher(program: impl AsRef<std::ffi::OsStr>, runtime: Runtime) -> Comman
     }
 }
 
+/// Importing a public dataset needs the hosted reader, but no accelerator or PyTorch.
+pub fn hf_import_command(cache: &Path) -> io::Result<Command> {
+    let trainer = install(cache)?;
+    let mut cmd = if let Some(python) = std::env::var_os("GRAD_TRAINER_PYTHON") {
+        Command::new(python)
+    } else {
+        let mut uv = Command::new(uv::resolve(cache, false, &Setup::default())?);
+        uv.args(["run", "--no-project", "--no-config", "--python", "3.13"]);
+        for requirement in include_str!("../requirements.txt").lines() {
+            if matches!(
+                requirement.split_once("=="),
+                Some((
+                    "datasets" | "duckdb" | "pyarrow" | "huggingface_hub" | "jsonschema",
+                    _
+                ))
+            ) {
+                uv.arg("--with").arg(requirement);
+            }
+        }
+        uv.arg("python");
+        uv
+    };
+    isolate(&mut cmd)
+        .env("HF_HUB_DISABLE_IMPLICIT_TOKEN", "1")
+        .env_remove("HF_TOKEN")
+        .env_remove("HUGGING_FACE_HUB_TOKEN")
+        .args(["-I", "-B", "-c", "import sys; sys.path.insert(0, sys.argv[1]); from grad_trainer.local_hf import main; main()"])
+        .arg(trainer);
+    Ok(cmd)
+}
+
 /// Resolve just the standard library for lightweight evaluation helpers.
 pub fn python(cache: &Path) -> io::Result<Command> {
     let mut cmd = if let Some(python) = std::env::var_os("GRAD_TRAINER_PYTHON") {

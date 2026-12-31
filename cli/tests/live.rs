@@ -1383,46 +1383,80 @@ async fn live_cloud_login_deployment_and_service_channels() {
     assert_eq!(promoted["production_version_id"], version["id"]);
 
     let base = format!("{internal}/internal/v1/workspaces/{ws}");
-    for kind in ["service-token", "service-access-token"] {
-        let grant = request(
-            issue(
-                kind,
-                &[
-                    "integrations:usage",
-                    "integrations:rotated",
-                    "artifacts:read",
-                ],
-            ),
-            200,
-        )
-        .await;
-        let key = grant["token"].as_str().unwrap();
-        request(
-            http.get(format!("{base}/artifacts/missing"))
-                .bearer_auth(key),
-            404,
-        )
-        .await;
-        let integration = format!("{base}/integrations/int_missing");
-        request(
-            http.get(format!("{integration}/usage")).bearer_auth(key),
-            200,
-        )
-        .await;
-        let result = request(
-            http.post(format!("{integration}/rotated")).bearer_auth(key),
-            200,
-        )
-        .await;
-        assert_eq!(result["resumed"], json!([]));
-        let restricted = request(issue(kind, &["integrations:usage"]), 200).await;
-        request(
-            http.post(format!("{integration}/rotated"))
-                .bearer_auth(restricted["token"].as_str().unwrap()),
-            403,
-        )
-        .await;
-    }
+    let retired = request(issue("service-token", &["artifacts:read"]), 200).await;
+    request(
+        http.get(format!("{base}/artifacts/missing"))
+            .bearer_auth(retired["token"].as_str().unwrap()),
+        401,
+    )
+    .await;
+
+    let grant = |service: &str, scope: &str, id: &str| {
+        let kind = match service {
+            "service:inference" => "gradiated_artifact",
+            "service:api" => "gradiated_integration",
+            _ => panic!("unexpected fixture service"),
+        };
+        http.post(format!("{cloud}/_control/service-access-token"))
+            .json(&json!({
+                "workspace_id":ws, "service":service, "scopes":[scope],
+                "authorization_details":[{"type":kind, "workspace_id":ws, "identifier":id}]
+            }))
+    };
+    let unbound = request(issue("service-access-token", &["artifacts:read"]), 200).await;
+    request(
+        http.get(format!("{base}/artifacts/missing"))
+            .bearer_auth(unbound["token"].as_str().unwrap()),
+        403,
+    )
+    .await;
+    let read = request(
+        grant("service:inference", "artifacts:read", "missing@latest"),
+        200,
+    )
+    .await;
+    request(
+        http.get(format!("{base}/artifacts/missing%40latest"))
+            .bearer_auth(read["token"].as_str().unwrap()),
+        404,
+    )
+    .await;
+    request(
+        http.get(format!("{base}/artifacts/another"))
+            .bearer_auth(read["token"].as_str().unwrap()),
+        403,
+    )
+    .await;
+    let integration = format!("{base}/integrations/int_missing");
+    let usage = request(
+        grant("service:api", "integrations:usage", "int_missing"),
+        200,
+    )
+    .await;
+    request(
+        http.get(format!("{integration}/usage"))
+            .bearer_auth(usage["token"].as_str().unwrap()),
+        200,
+    )
+    .await;
+    let rotated = request(
+        grant("service:api", "integrations:rotated", "int_missing"),
+        200,
+    )
+    .await;
+    let result = request(
+        http.post(format!("{integration}/rotated"))
+            .bearer_auth(rotated["token"].as_str().unwrap()),
+        200,
+    )
+    .await;
+    assert_eq!(result["resumed"], json!([]));
+    request(
+        http.post(format!("{integration}/rotated"))
+            .bearer_auth(usage["token"].as_str().unwrap()),
+        403,
+    )
+    .await;
 }
 
 /// `/v1/keys` on Cloud: a login creates, lists and revokes the member's own

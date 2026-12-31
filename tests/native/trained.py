@@ -52,7 +52,9 @@ def exercise(home, grad, cache):
 
     try:
         first = train("Violet")
-        assert cli(*training, "--plan")["local_plan"]["estimated_seconds"] > 0
+        plan = cli(*training, "--plan")
+        assert plan["estimated_duration_s"] == 0
+        assert plan["local_plan"]["estimated_seconds"] is None
         cli("models", "pull", "flowers", "--quantization", "q4")
         assert "violet" not in infer(MODEL)
         cli("stop", MODEL)

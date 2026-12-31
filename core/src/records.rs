@@ -273,28 +273,379 @@ fn has_target(chat: &[Value]) -> bool {
     })
 }
 
+// Match Python ascii() for strings nested in lists or dictionaries. This
+// is independent of the runtime's Unicode version. Bare text stays literal.
+fn quoted_text(s: &str) -> String {
+    use std::fmt::Write;
+    let quote = if s.contains('\'') && !s.contains('"') {
+        '"'
+    } else {
+        '\''
+    };
+    let mut out = String::from(quote);
+    for c in s.chars() {
+        match c {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\\' => out.push_str("\\\\"),
+            c if c == quote => {
+                out.push('\\');
+                out.push(c);
+            }
+            c if c != ' ' && !c.is_ascii_graphic() => {
+                let code = c as u32;
+                if code < 256 {
+                    write!(out, "\\x{code:02x}").unwrap();
+                } else if code <= 0xffff {
+                    write!(out, "\\u{code:04x}").unwrap();
+                } else {
+                    write!(out, "\\U{code:08x}").unwrap();
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    out.push(quote);
+    out
+}
+
+// serde_json may have rounded an oversized integer to a float before the
+// planner sees it. During comparison only, check whether the other response
+// spells that same number as an integer at this exact position in the text.
+fn possible_integer(n: f64, remaining: &str) -> Option<&str> {
+    if n > i64::MIN as f64 && n < u64::MAX as f64 {
+        return None;
+    }
+    let digits = remaining.strip_prefix('-').unwrap_or(remaining);
+    // Bound the lookahead even for long runs of digits. A finite f64 has
+    // at most 309 integer digits and an overflowing i64 has at least 19.
+    let len = digits
+        .bytes()
+        .take(310)
+        .take_while(u8::is_ascii_digit)
+        .count();
+    if !(19..=309).contains(&len) {
+        return None;
+    }
+    let token = &remaining[..remaining.len() - digits.len() + len];
+    let parsed = serde_json::from_str::<serde_json::Number>(token).ok()?;
+    (parsed.is_f64() && parsed.as_f64() == Some(n)).then_some(token)
+}
+
+// Source JSON is available during local snapshot creation. A server plan
+// may have only parsed values and a candidate spelling on the other side.
+#[derive(Clone, Copy)]
+enum NumberSpelling<'a> {
+    Parsed,
+    Candidate(&'a str),
+    Source(&'a str),
+}
+
+fn write_preference_text(
+    value: &Value,
+    out: &mut String,
+    spelling: NumberSpelling<'_>,
+) -> serde_json::Result<()> {
+    use serde_json::value::RawValue;
+    use NumberSpelling::*;
+    match value {
+        Value::Bool(true) => out.push_str("True"),
+        Value::Bool(false) => out.push_str("False"),
+        Value::Null => out.push_str("None"),
+        Value::String(s) => out.push_str(&quoted_text(s)),
+        Value::Array(values) => {
+            let raw = match spelling {
+                Source(s) => Some(serde_json::from_str::<Vec<&RawValue>>(s)?),
+                _ => None,
+            };
+            out.push('[');
+            for (index, item) in values.iter().enumerate() {
+                if index > 0 {
+                    out.push_str(", ");
+                }
+                let child = raw
+                    .as_ref()
+                    .map_or(spelling, |items| Source(items[index].get()));
+                write_preference_text(item, out, child)?;
+            }
+            out.push(']');
+        }
+        Value::Object(object) => {
+            let raw = match spelling {
+                Source(s) => Some(serde_json::from_str::<BTreeMap<String, &RawValue>>(s)?),
+                _ => None,
+            };
+            out.push('{');
+            for (index, (key, val)) in object.iter().enumerate() {
+                if index > 0 {
+                    out.push_str(", ");
+                }
+                out.push_str(&quoted_text(key));
+                out.push_str(": ");
+                let child = raw
+                    .as_ref()
+                    .map_or(spelling, |fields| Source(fields[key].get()));
+                write_preference_text(val, out, child)?;
+            }
+            out.push('}');
+        }
+        Value::Number(n) if n.is_f64() => {
+            let f = n.as_f64().unwrap();
+            let integer = match spelling {
+                Source("-0") => Some("0"),
+                Source(s) if !s.contains(['.', 'e', 'E']) => Some(s),
+                Candidate(s) => s
+                    .get(out.len()..)
+                    .and_then(|tail| possible_integer(f, tail)),
+                _ => None,
+            };
+            if let Some(token) = integer {
+                out.push_str(token);
+                return Ok(());
+            }
+            // Python switches to scientific notation below 1e-4 and pads
+            // the exponent to at least two digits.
+            if (1e-9..1e-4).contains(&f.abs()) {
+                let scientific = format!("{f:e}");
+                let (mantissa, exponent) = scientific.split_once("e-").unwrap();
+                out.push_str(&format!("{mantissa}e-{exponent:0>2}"));
+            } else {
+                out.push_str(&n.to_string());
+            }
+        }
+        Value::Number(n) => out.push_str(&n.to_string()),
+    }
+    Ok(())
+}
+
+fn preference_text(value: &Value, candidate: Option<&str>) -> String {
+    let mut rendered = String::new();
+    let spelling = candidate.map_or(NumberSpelling::Parsed, NumberSpelling::Candidate);
+    write_preference_text(value, &mut rendered, spelling)
+        .expect("parsed values require no source JSON");
+    rendered
+}
+
+/// Preserve the trainer's text for integer literals that would otherwise
+/// round to floats in a local snapshot. Only normalize content[].text, never
+/// metadata, tool arguments, or the user's source file.
+pub fn prepare_dpo_snapshot(line: &str) -> serde_json::Result<Value> {
+    use serde_json::value::RawValue;
+
+    // Only floats at the integer boundaries or negative zero can have
+    // lost an integer spelling. Ordinary records need no second parse.
+    fn needs_source(value: &Value) -> bool {
+        match value {
+            Value::Number(n) if n.is_f64() => {
+                let f = n.as_f64().unwrap();
+                f <= i64::MIN as f64 || f >= u64::MAX as f64 || (f == 0.0 && f.is_sign_negative())
+            }
+            Value::Array(values) => values.iter().any(needs_source),
+            Value::Object(fields) => fields.values().any(needs_source),
+            _ => false,
+        }
+    }
+
+    fn normalize(value: &mut Value, raw: &str, path: &[&str]) -> serde_json::Result<()> {
+        if path.is_empty() {
+            if needs_source(value) {
+                let mut text = String::new();
+                write_preference_text(value, &mut text, NumberSpelling::Source(raw))?;
+                // Resolve both integers and genuine floats while the literal
+                // is available. All consumers now see unambiguous text.
+                *value = Value::String(text);
+            }
+        } else if let Some(items) = value.as_array_mut() {
+            let source: Vec<&RawValue> = serde_json::from_str(raw)?;
+            for (item, token) in items.iter_mut().zip(source) {
+                normalize(item, token.get(), path)?;
+            }
+        } else if let Some(child) = value.get_mut(path[0]) {
+            let fields: BTreeMap<String, &RawValue> = serde_json::from_str(raw)?;
+            normalize(child, fields[path[0]].get(), &path[1..])?;
+        }
+        Ok(())
+    }
+
+    let mut row: Value = serde_json::from_str(line)?;
+    if !needs_source(&row) {
+        return Ok(row);
+    }
+    let trajectory = row["schema"] == "grad.trajectory/1"
+        && row["group_id"].is_string()
+        && matches!(row["role"].as_str(), Some("chosen" | "rejected"));
+    if trajectory {
+        normalize(&mut row, line, &["input", "messages", "content", "text"])?;
+        normalize(&mut row, line, &["output", "turns", "content", "text"])?;
+    } else if row.get("chosen").is_some() && row.get("rejected").is_some() {
+        let prompt = if row.get("prompt").is_some() {
+            "prompt"
+        } else {
+            "messages"
+        };
+        for key in [prompt, "chosen", "rejected"] {
+            normalize(&mut row, line, &[key, "content", "text"])?;
+        }
+    }
+    Ok(row)
+}
+
+fn preference_skip(
+    prompt: &[Value],
+    a: &[Value],
+    b: &[Value],
+    dpo_v5: bool,
+) -> Result<Option<&'static str>> {
+    if empty_response(a, dpo_v5) {
+        return Ok(Some("record needs a non-empty 'chosen' response"));
+    }
+    if empty_response(b, dpo_v5) {
+        return Ok(Some("record needs a non-empty 'rejected' response"));
+    }
+    // Match iter_pairs: discard blank pairs first, then validate every
+    // completion turn. Assistant messages may themselves contain tool calls.
+    if dpo_v5 && a.iter().chain(b).any(|turn| turn["role"] != "assistant") {
+        return Err(invalid("DPO completions must be assistant turns."));
+    }
+    if prompt.is_empty() {
+        return Ok(Some("record needs a prompt for its preference responses"));
+    }
+    if a == b {
+        return Ok(Some("chosen and rejected responses are identical"));
+    }
+    Ok(None)
+}
+
+enum PreferencePrompt<'a> {
+    Direct(&'a Value),
+    Grouped(&'a [Value]),
+}
+
+fn check_preference_numbers(
+    chosen: &Value,
+    rejected: &Value,
+    prompt: PreferencePrompt<'_>,
+    usable: bool,
+) -> Result<()> {
+    fn ambiguous(value: &Value, other: &Value) -> bool {
+        let Some(text) = other.as_str().filter(|s| s.len() >= 20) else {
+            return false;
+        };
+        if value.is_string() || !text.as_bytes().iter().any(u8::is_ascii_digit) {
+            return false;
+        }
+        preference_text(value, Some(text)) == text && preference_text(value, None) != text
+    }
+    // For a usable pair, try the longest possible shared prefix: it could
+    // consume a reply. For a skipped direct pair, try the shortest nonempty
+    // prefix instead. Matching the first turn can supply a missing prompt,
+    // and each later ambiguous turn already provides distinct, nonblank
+    // replies if left unmatched. No need to enumerate combinations.
+    let mut alternative = None;
+    for (i, (a, b)) in array(chosen).iter().zip(array(rejected)).enumerate() {
+        if i > 0 && !usable && matches!(prompt, PreferencePrompt::Direct(_)) {
+            break;
+        }
+        for (j, (x, y)) in array(&a["content"])
+            .iter()
+            .zip(array(&b["content"]))
+            .enumerate()
+        {
+            if ambiguous(&x["text"], &y["text"]) || ambiguous(&y["text"], &x["text"]) {
+                let (left, right) = alternative.get_or_insert_with(|| {
+                    (
+                        preference_messages(chosen, "assistant", true),
+                        preference_messages(rejected, "assistant", true),
+                    )
+                });
+                left[i]["content"][j]["text"] = right[i]["content"][j]["text"].clone();
+            }
+        }
+    }
+    let Some((left, right)) = alternative else {
+        return Ok(());
+    };
+    // Trajectory outputs already exclude the prompt. Direct pairs must
+    // undergo the same prefix removal as the ordinary spelling.
+    let alternate_skip = match prompt {
+        PreferencePrompt::Direct(record) => {
+            let (p, a, b) = split_pair(record, true, left, right);
+            preference_skip(&p, &a, &b, true)?
+        }
+        PreferencePrompt::Grouped(p) => preference_skip(p, &left, &right, true)?,
+    };
+    // Two unusable interpretations can have different skip reasons.
+    if alternate_skip.is_none() != usable {
+        return Err(invalid(
+            "Quote large numbers in DPO text parts as strings to preserve their exact digits.",
+        ));
+    }
+    Ok(())
+}
+
+// Normalize text parts once, before prefix matching, pair comparison and token
+// estimation. Keep the original representation when replaying earlier rules.
+fn preference_messages(value: &Value, role: &str, dpo_v5: bool) -> Vec<Value> {
+    let mut turns = messages(value, role);
+    if dpo_v5 {
+        for turn in &mut turns {
+            if let Some(parts) = turn.get_mut("content").and_then(Value::as_array_mut) {
+                for part in parts {
+                    if let Some(v) = part.get_mut("text").filter(|v| !v.is_string()) {
+                        *v = Value::String(preference_text(v, None));
+                    }
+                }
+            }
+        }
+    }
+    turns
+}
+
+// Match iter_pairs after removing the shared prompt. Empty text can still
+// accompany a tool call or a reasoning-only completion.
+fn empty_response(turns: &[Value], dpo_v5: bool) -> bool {
+    turns.is_empty()
+        || (dpo_v5
+            && turns.iter().all(|turn| {
+                text(turn).trim().is_empty()
+                    && array(&turn["tool_calls"]).is_empty()
+                    && ["reasoning_content", "reasoning"]
+                        .iter()
+                        .all(|key| turn[key].as_str().is_none_or(|s| s.trim().is_empty()))
+            }))
+}
+
 /// Full conversation preference pairs can include the prompt on both sides.
-fn pair(r: &Value) -> (Vec<Value>, Vec<Value>, Vec<Value>) {
-    let chosen = messages(&r["chosen"], "assistant");
-    let rejected = messages(&r["rejected"], "assistant");
+fn split_pair(
+    r: &Value,
+    dpo_v5: bool,
+    chosen: Vec<Value>,
+    rejected: Vec<Value>,
+) -> (Vec<Value>, Vec<Value>, Vec<Value>) {
     let mut n = chosen
         .iter()
         .zip(&rejected)
         .take_while(|(a, b)| a == b)
         .count();
-    let Some(prompt) = r.get("prompt").or_else(|| r.get("messages")) else {
-        return (
-            chosen[..n].to_vec(),
-            chosen[n..].to_vec(),
-            rejected[n..].to_vec(),
-        );
-    };
-    let mut prompt = messages(prompt, "user");
-    if n == chosen.len().min(rejected.len()) {
+    let prompt = r.get("prompt").or_else(|| {
+        r.get("messages")
+            .filter(|history| !dpo_v5 || !array(history).is_empty())
+    });
+    let identical = dpo_v5 && n == chosen.len() && n == rejected.len();
+    if identical || (prompt.is_some() && n == chosen.len().min(rejected.len())) {
         while n > 0 && chosen[n - 1]["role"] == "assistant" {
             n -= 1;
         }
     }
+    let Some(prompt) = prompt else {
+        return (
+            chosen[..n].to_vec(),
+            chosen.into_iter().skip(n).collect(),
+            rejected.into_iter().skip(n).collect(),
+        );
+    };
+    let mut prompt = preference_messages(prompt, "user", dpo_v5);
     let prefix = &chosen[..n];
     if n > 0
         && n < chosen.len().min(rejected.len())
@@ -312,7 +663,11 @@ fn pair(r: &Value) -> (Vec<Value>, Vec<Value>, Vec<Value>) {
     } else {
         n = 0;
     }
-    (prompt, chosen[n..].to_vec(), rejected[n..].to_vec())
+    (
+        prompt,
+        chosen.into_iter().skip(n).collect(),
+        rejected.into_iter().skip(n).collect(),
+    )
 }
 
 #[derive(Default)]
@@ -364,15 +719,16 @@ impl Counts {
         a: &[Value],
         b: &[Value],
         eval: bool,
-    ) -> Result<()> {
-        if prompt.is_empty() || a.is_empty() || b.is_empty() || a == b {
-            return Ok(());
+        dpo_v5: bool,
+    ) -> Result<Option<&'static str>> {
+        if let Some(reason) = preference_skip(prompt, a, b, dpo_v5)? {
+            return Ok(Some(reason));
         }
         self.items += usize::from(!eval);
         for side in [a, b] {
             self.add(render.chat(&[prompt, side].concat(), &[])?, eval);
         }
-        Ok(())
+        Ok(None)
     }
 
     fn grpo(
@@ -529,15 +885,34 @@ pub(super) fn measure_rows(
                 }
             }
             "dpo" | "reward" => {
-                if r.get("chosen").is_some()
+                let group_id = records[i]["group_id"]
+                    .as_str()
+                    .filter(|_| r["role"] == "chosen" || r["role"] == "rejected")
+                    .filter(|_| !recipe.dpo_v5 || r["schema"] == "grad.trajectory/1");
+                if !(recipe.dpo_v5 && group_id.is_some())
+                    && r.get("chosen").is_some()
                     && r.get("rejected").is_some()
                     && (r.get("prompt").is_some()
                         || r.get("messages").is_some()
                         || (r["chosen"].is_array() && r["rejected"].is_array()))
                 {
-                    let (p, a, b) = pair(r);
-                    counts.preference(&render, &p, &a, &b, eval)?;
-                    None
+                    let (p, a, b) = split_pair(
+                        r,
+                        recipe.dpo_v5,
+                        preference_messages(&r["chosen"], "assistant", recipe.dpo_v5),
+                        preference_messages(&r["rejected"], "assistant", recipe.dpo_v5),
+                    );
+                    let skipped = counts.preference(&render, &p, &a, &b, eval, recipe.dpo_v5)?;
+                    if recipe.dpo_v5 {
+                        check_preference_numbers(
+                            &r["chosen"],
+                            &r["rejected"],
+                            PreferencePrompt::Direct(r),
+                            skipped.is_none(),
+                        )?;
+                    }
+                    // Older rules counted skipped rows as usable.
+                    skipped.filter(|_| recipe.dpo_v5)
                 } else if let Some(score) =
                     recipe.rubric.as_ref().and_then(|k| r["scores"][k].as_f64())
                 {
@@ -552,10 +927,7 @@ pub(super) fn measure_rows(
                     } else {
                         Some("record has no assistant answer")
                     }
-                } else if let Some(id) = records[i]["group_id"]
-                    .as_str()
-                    .filter(|_| r["role"] == "chosen" || r["role"] == "rejected")
-                {
+                } else if let Some(id) = group_id {
                     let group = groups.entry((id, eval)).or_insert_with(Group::default);
                     if r["role"] == "chosen" {
                         group.chosen.push(&records[i]);
@@ -673,26 +1045,58 @@ pub(super) fn measure_rows(
             counts.usable += 1;
         }
     }
+    // A usable trajectory group counts once, but skip warnings count source rows.
+    let mut paired_rows = 0;
     for ((id, eval), group) in groups {
+        let mut reason = "trajectory group needs one chosen and at least one rejected side";
         if let [winner] = group.chosen.as_slice() {
-            if !group.rejected.is_empty() {
-                counts.usable += 1;
-                for loser in group.rejected {
-                    counts.preference(
-                        &render,
-                        array(&winner["input"]["messages"]),
-                        array(&winner["output"]["turns"]),
-                        array(&loser["output"]["turns"]),
-                        eval,
+            let mut valid = 0;
+            let prompt = preference_messages(&winner["input"]["messages"], "user", recipe.dpo_v5);
+            let chosen =
+                preference_messages(&winner["output"]["turns"], "assistant", recipe.dpo_v5);
+            for loser in &group.rejected {
+                if recipe.dpo_v5
+                    && prompt != preference_messages(&loser["input"]["messages"], "user", true)
+                {
+                    return Err(invalid(format!(
+                        "Preference group '{id}' has different prompts on each side."
+                    )));
+                }
+                let skipped = counts.preference(
+                    &render,
+                    &prompt,
+                    &chosen,
+                    &preference_messages(&loser["output"]["turns"], "assistant", recipe.dpo_v5),
+                    eval,
+                    recipe.dpo_v5,
+                )?;
+                if recipe.dpo_v5 {
+                    check_preference_numbers(
+                        &winner["output"]["turns"],
+                        &loser["output"]["turns"],
+                        PreferencePrompt::Grouped(&prompt),
+                        skipped.is_none(),
                     )?;
                 }
-                continue;
+                match skipped {
+                    Some(skipped) if recipe.dpo_v5 => reason = skipped,
+                    _ => valid += 1,
+                }
+            }
+            if valid > 0 {
+                counts.usable += 1;
+                paired_rows += valid;
+                if valid == group.rejected.len() {
+                    continue;
+                }
             }
         }
         if examples.len() < 3 {
             examples.push(format!("'{id}'"));
         }
-        reasons.push("trajectory group has only a chosen or only a rejected side");
+        if reasons.len() < 3 && !reasons.contains(&reason) {
+            reasons.push(reason);
+        }
     }
     if uncertain.usable > 0 {
         let longest = counts.longest.max(uncertain.longest);
@@ -738,6 +1142,20 @@ pub(super) fn measure_rows(
     if empty_answers > 0 {
         warnings.push(format!("{empty_answers} records have empty assistant answers. Training on the end-of-turn token can teach the model to return an empty reply."));
     }
+    if recipe.validate_dpo_rows {
+        // A held-out group can be the only valid pair. Explain the rejected
+        // rows even when the automatic split leaves nothing for training.
+        counts.usable += paired_rows;
+        if !examples.is_empty() {
+            return Err(invalid(format!(
+                "Only {} of {} records are usable by dpo ({}); for example {}.",
+                counts.usable,
+                records.len(),
+                reasons.join("; "),
+                examples.join(", ")
+            )));
+        }
+    }
     if counts.usable == 0 || counts.items == 0 {
         return Err(invalid(format!(
             "No usable training examples for '{}': {}",
@@ -748,7 +1166,7 @@ pub(super) fn measure_rows(
     if !examples.is_empty() {
         warnings.push(format!(
             "{} of {} records cannot be used by '{}' and will be skipped ({}); for example {}.",
-            records.len() - counts.usable,
+            records.len() - counts.usable - paired_rows,
             records.len(),
             recipe.kind,
             reasons.join("; "),

@@ -67,7 +67,9 @@ async fn prepare(ctx: &Ctx, args: &mut Value, dir: &Path) -> CliResult<Runtime> 
         crate::commands::data::snapshot(&path, &mut writer)?;
         grad_core::plan_sft_snapshot(&request, &snapshot, saved_rule.as_deref())
     } else {
-        let records = crate::commands::data::read_records(&path)?;
+        let dpo_snapshot = request["recipe"]["kind"] == "dpo"
+            && matches!(saved_rule.as_deref(), None | Some("auto@5"));
+        let records = crate::commands::data::read_records(&path, dpo_snapshot)?;
         if args["plan"] != true {
             serde_json::to_writer(&mut writer, &records).map_err(std::io::Error::other)?;
             writer.flush()?;
@@ -316,15 +318,6 @@ fn show_plan(ctx: &Ctx, data: &Value, config: &Value) {
         if let Some(peak) = local["previous_peak_rss_gib"].as_f64() {
             rows.push(("previous peak RSS", format!("{peak:.2} GiB")));
         }
-        if let Some(seconds) = local["estimated_seconds"].as_i64() {
-            rows.push((
-                "local duration",
-                format!(
-                    "~{} from previous runs",
-                    crate::commands::train::fmt_duration(seconds)
-                ),
-            ));
-        }
     }
     if let Some(memory) = device["memory_gib"]
         .as_f64()
@@ -342,7 +335,7 @@ fn show_plan(ctx: &Ctx, data: &Value, config: &Value) {
     out.kv(&rows);
     if let Some(warnings) = data["warnings"].as_array() {
         for warning in warnings.iter().filter_map(|w| w.as_str()) {
-            if !warning.starts_with("Cost and duration estimates are for Cloud.") {
+            if !warning.starts_with("Cost estimates are for Cloud.") {
                 out.line(warning);
             }
         }

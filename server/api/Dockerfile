@@ -28,7 +28,7 @@ COPY core core
 COPY tests/harness tests/harness
 COPY server/api/migrations server/api/migrations
 COPY server/store server/store
-COPY server/trainer/Cargo.toml server/trainer/build.rs server/trainer/requirements-*.lock server/trainer/
+COPY server/trainer/Cargo.toml server/trainer/build.rs server/trainer/requirements.txt server/trainer/requirements-*.lock server/trainer/
 COPY server/trainer/grad_trainer server/trainer/grad_trainer
 COPY server/trainer/src server/trainer/src
 COPY server/rust server/rust

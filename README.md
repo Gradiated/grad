@@ -45,9 +45,40 @@ This quickstart trains a small model with `grad`. Prefer to run locally? See [lo
 
 ### 1. Install the CLI
 
+**Native**
+
+```bash
+curl -fsSL https://gradiated.com/install.sh | sh
+```
+
+**Brew**
+
 ```bash
 brew install gradiated/tap/grad
 ```
+
+<details>
+<summary>npm, uv and Nix</summary>
+
+**npm**
+
+```bash
+npm install -g --allow-remote=all https://gradiated.com/grad-cli.tgz
+```
+
+**uv**
+
+```bash
+uv tool install --no-index -f https://gradiated.com/uv/ grad-cli
+```
+
+**Nix**
+
+```bash
+nix profile install github:Gradiated/grad/nix
+```
+
+</details>
 
 ### 2. Sign in
 
@@ -543,11 +574,11 @@ Plain `grad serve BUNDLE.grad.tar.gz` preserves the Python server and its `local
 
 Install the Grad release. The Rust CLI includes the training planner and Python trainer sources. Grad reuses uv when available. On Linux and macOS (x86-64 or arm64), it downloads a checksum-verified copy if needed, then caches Python and the dependencies for the selected device. A direct run needs no login, Docker, Node.js or Grad server.
 
-Use `grad train --local` (also available as `--direct`) with `--plan` to see device selection, estimated memory fit, record counts and steps. Add `--json` for `data.device` and Cloud estimates. Grad detects one local device automatically. Pin it with `--device cpu`, `--device mps`, `--device cuda:0` or `--device rocm:0`. The flag overrides `GRAD_TRAINER_DEVICE` and fails if the device is unavailable. GPU indices follow the runtime's visible device order. Use the same selection when starting the run.
+Use `grad train --local` (also available as `--direct`) with `--plan` to see device selection, estimated memory fit, record counts and steps. Add `--json` for `data.device` and Cloud pricing. Grad detects one local device automatically. Pin it with `--device cpu`, `--device mps`, `--device cuda:0` or `--device rocm:0`. The flag overrides `GRAD_TRAINER_DEVICE` and fails if the device is unavailable. GPU indices follow the runtime's visible device order. Use the same selection when starting the run.
 
-For direct SFT, `--plan` also shows estimated memory, sequence length, truncation and the micro-batch choice. Treat memory and time estimates as guidance. The effective batch stays fixed as Grad varies how many tokens it processes at once. Override the PyTorch budget with `--micro-batch-tokens 1024`. One long example can exceed that budget. Grad streams JSONL through a temporary snapshot and spills large token caches to temporary disk. Leave space for the input snapshot, encoded examples and checkpoint.
+For direct SFT, `--plan` also shows estimated memory, sequence length, truncation and the micro-batch choice. Memory estimates are approximate. Local plans omit duration because setup time and training speed vary by machine and workload. The effective batch stays fixed as Grad varies how many tokens it processes at once. Override the PyTorch budget with `--micro-batch-tokens 1024`. One long example can exceed that budget. Grad streams JSONL through a temporary snapshot and spills large token caches to temporary disk. Leave space for the input snapshot, encoded examples and checkpoint.
 
-Once the PyTorch runtime and original model weights are installed, run `grad optimize qwen/qwen3.5-0.8b --training` on an idle machine. It uses synthetic text, a zero learning rate and no network. The selected token budget applies to matching short local SFT workloads (batch up to four and estimated length up to 256). Explicit overrides take priority. Successful runs also inform duration estimates for similar batches and lengths. The local measurements database stores hashed settings and numbers only. Read `data.local_plan` and `data.local_data` with `--json`.
+Once the PyTorch runtime and original model weights are installed, run `grad optimize qwen/qwen3.5-0.8b --training` on an idle machine. It uses synthetic text, a zero learning rate and no network. The selected token budget applies to matching short local SFT workloads (batch up to four and estimated length up to 256). Explicit overrides take priority. On CPU, matching runs also inform peak memory estimates. The local measurements database stores hashed settings and numbers only. Read `data.local_plan` and `data.local_data` with `--json`.
 
 For SFT on a supported CUDA GPU, add `--qlora` to train a LoRA adapter on a frozen 4-bit NF4 base. This requires the CUDA dependencies and a compatible model. For Cloud, use `grad train --cloud` with a registered dataset and a Cloud login. Cloud assigns hardware automatically and estimates duration and cost. Explicit remote SFT submissions can stage a local file in the selected workspace. Use `--plan` to preview the transfer.
 
@@ -564,7 +595,7 @@ grad train --local --dataset demo.jsonl --recipe sft --name demo --model test/ti
 
 Signed-in local text SFT also saves recovery checkpoints when your account has artifact upload access. If you signed in before checkpoint backup was added, run `grad login` once to refresh permissions. While offline, Grad keeps up to three pending recovery steps per run. Once the run ends, Grad keeps the newest verified workspace checkpoint. If you repair a newer backup, the previous checkpoint returns to its original expiry unless you changed its retention. Leave space for those snapshots and the next save. Use `grad runs sync` to finish transfers. If a previously uploaded step has expired, Grad skips that step and prints the directory containing the retained local recovery files. On another machine signed into the same account, run `grad runs checkpoints RUN_ID`, then `grad checkpoints restore CHECKPOINT_ID --output ./resume`. Repeat the original local training command with `--resume ./resume`, the same input records, settings and engine. This starts a new run. Only the original account can restore the optimizer state. Other members can use the validated final model.
 
-Pass a JSONL file of Grad records or `hf://owner/dataset@revision` for the default configuration's train split. Records must fit in memory. Server-side labeling, checkpoint eval jobs and Cloud budgets require a queued run. The JSON plan includes Cloud estimates for comparison. Direct training incurs no Grad charges.
+Pass a JSONL file of Grad records or `hf://owner/dataset@revision` for the default configuration's train split. Records must fit in memory. Server-side labeling, checkpoint eval jobs and Cloud budgets require a queued run. The JSON plan includes Cloud pricing for comparison. Direct training incurs no Grad charges.
 
 The trainer prints the run directory before starting. After an interruption, repeat the same command with `--resume .grad/runs/<run-id>`. Grad checks the resolved configuration and ordered records, then starts a new run from the latest complete checkpoint. The original run stays intact. A successful export of the canonical bundle releases the new run's optimizer checkpoint.
 
@@ -628,7 +659,7 @@ Read through the [self-hosting guide](https://gradiated.com/docs/training/self-h
 | TypeScript | `npm install @gradiated/grad` ([npm](https://www.npmjs.com/package/@gradiated/grad)) | [`sdks/typescript/README.md`](sdks/typescript/README.md) |
 | Go | `go get github.com/Gradiated/grad/sdks/go@latest` ([pkg.go.dev](https://pkg.go.dev/github.com/Gradiated/grad/sdks/go)) | [`sdks/go/README.md`](sdks/go/README.md) |
 | Rust | `cargo add grad-sdk` ([crates.io](https://crates.io/crates/grad-sdk)) | [`sdks/rust/README.md`](sdks/rust/README.md) |
-| CLI | `brew install gradiated/tap/grad`, `cargo install --locked grad-cli@0.13.0`, or [GitHub Releases](https://github.com/Gradiated/grad/releases) | [CLI reference](https://gradiated.com/docs/reference/cli/) |
+| CLI | [Standalone installer](#1-install-the-cli), `brew install gradiated/tap/grad`, `cargo install --locked grad-cli`, or [GitHub Releases](https://github.com/Gradiated/grad/releases) | [CLI reference](https://gradiated.com/docs/reference/cli/) |
 
 The CLI is designed to be agent friendly, all commands support `--json` for scripts and running `--help` on any command will explain how to use it. The docs are also built in at `grad docs list`.
 

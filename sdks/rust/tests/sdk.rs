@@ -2034,6 +2034,8 @@ fn plan_readout_matches_the_other_sdks() {
     ] {
         assert!(text.contains(want), "readout lacks {:?}:\n{}", want, text);
     }
+    let local = PlanRunResponse::default();
+    assert!(!local.to_string().contains("Duration"));
     // The CPU test model needs no GPU.
     assert!(!text.contains("on one GPU"), "{}", text);
     let mut labeled = PlanRunResponse::default();

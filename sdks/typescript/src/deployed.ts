@@ -246,8 +246,13 @@ export class DeployedModel {
   async versions(): Promise<Record<string, unknown>[]> {
     const deadline = Date.now() + this.timeoutMs;
     const identity = await cloudIdentity(this.core, this.getter(), deadline);
-    const data = await this.getter()(`${this.taskPath(identity)}/versions`, deadline);
-    return Array.isArray(data.data) ? data.data.map(record) : [];
+    const data = await this.getter()(`${this.modelPath(identity)}/versions`, deadline);
+    if (!Array.isArray(data.data)) return [];
+
+    return data.data.map((item) => {
+      const version = record(item);
+      return { ...version, task: version.model };
+    });
   }
 
   // -- for shapes ------------------------------------------------------------------------
@@ -304,7 +309,7 @@ export class DeployedModel {
     if (this.ref.org !== undefined && this.ref.org !== identity.org) {
       throw new ModelNotFound(`${refString(this.ref)} belongs to another organization than this API key (${identity.org}).`, { code: "not_found" });
     }
-    const base = this.taskPath(identity);
+    const base = this.modelPath(identity);
     let reference = this.ref.version;
     if (reference === undefined) {
       const production = (await get(base, deadline)).production_version_id;
@@ -348,8 +353,8 @@ export class DeployedModel {
     };
   }
 
-  private taskPath(identity: Identity): string {
-    return `/api/v1/workspaces/${encodeURIComponent(identity.workspaceId)}/tasks/${encodeURIComponent(this.ref.model)}`;
+  private modelPath(identity: Identity): string {
+    return `/api/v1/workspaces/${encodeURIComponent(identity.workspaceId)}/models/${encodeURIComponent(this.ref.model)}`;
   }
 
   /** One inference request (idempotent): transient failures are retried while the deadline allows a backoff; failures throw typed errors. A 4xx drops the cached contract. */

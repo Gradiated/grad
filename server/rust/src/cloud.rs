@@ -1,7 +1,7 @@
 use crate::{
     auth::{unauthorized, Principal},
     error::{Problem, Result},
-    AppState, ServerError,
+    ServerError,
 };
 use axum::http::{header::AUTHORIZATION, HeaderMap, StatusCode};
 use grad_store::Store;
@@ -16,8 +16,6 @@ use std::sync::Arc;
 pub(crate) struct Cloud {
     db: Store,
     schema: String,
-    keys: Arc<Jwks>,
-    legacy_services: bool,
     verifier: Verifier,
     clients: Vec<String>,
 }
@@ -93,15 +91,8 @@ impl Cloud {
             return Err(ServerError::Configuration("Invalid cloud auth schema"));
         }
         let keys = Jwks::new(Arc::new(source));
-        let flag = |name| match get(name).as_deref() {
-            Some("true" | "1") | None => Ok(true),
-            Some("false" | "0") => Ok(false),
-            _ => Err(ServerError::Configuration("Invalid legacy auth option")),
-        };
         Ok(Self {
             schema,
-            keys: keys.clone(),
-            legacy_services: flag("GRAD_CLOUD_LEGACY_SERVICE_JWTS")?,
             db: Store::connect_auth_lazy(
                 &get("GRAD_CLOUD_AUTH_DATABASE_URL")
                     .ok_or(ServerError::Configuration("Missing cloud auth database"))?,
@@ -223,60 +214,183 @@ fn role_scopes(role: &str, requested: Option<Vec<String>>, mcp: bool) -> Result<
     }
 }
 
-/// Return the first authorized scope so callers can distinguish pinning from a read.
-fn service_scope(scopes: &[&'static str], allowed: impl Fn(&str) -> bool) -> Result<&'static str> {
-    scopes
-        .iter()
-        .copied()
-        .find(|scope| allowed(scope))
-        .ok_or_else(|| {
-            Problem::new(
-                StatusCode::FORBIDDEN,
-                "forbidden",
-                "Forbidden",
-                "Missing service scope.",
-            )
-        })
+pub(crate) enum ServiceRoute<'a> {
+    Artifact { workspace: &'a str, id: &'a str },
+    IntegrationUsage { workspace: &'a str, id: &'a str },
+    IntegrationRotated { workspace: &'a str, id: &'a str },
+    SharedRun { workspace: &'a str, id: &'a str },
+}
+
+fn forbidden_scope() -> Problem {
+    Problem::new(
+        StatusCode::FORBIDDEN,
+        "forbidden",
+        "Forbidden",
+        "The service grant does not authorize this request.",
+    )
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Resource {
+    workspace_id: String,
+    identifier: String,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(tag = "type")]
+enum AuthorizationDetail {
+    #[serde(rename = "gradiated_artifact")]
+    Artifact(Resource),
+    #[serde(rename = "gradiated_integration")]
+    Integration(Resource),
+    #[serde(rename = "gradiated_run")]
+    Run(Resource),
+}
+
+#[derive(serde::Deserialize)]
+struct ServiceClaims {
+    #[serde(deserialize_with = "one_authorization")]
+    authorization_details: AuthorizationDetail,
+}
+
+fn one_authorization<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<AuthorizationDetail, D::Error> {
+    // Serde also accepts positional arrays for tagged records. Require a JSON
+    // object and pass its entries directly to the typed decoder so duplicate
+    // keys are rejected instead of being overwritten in a map.
+    struct Object(AuthorizationDetail);
+    impl<'de> serde::Deserialize<'de> for Object {
+        fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+            struct Visitor;
+            impl<'de> serde::de::Visitor<'de> for Visitor {
+                type Value = Object;
+                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                    f.write_str("one authorization detail object")
+                }
+                fn visit_map<M: serde::de::MapAccess<'de>>(
+                    self,
+                    map: M,
+                ) -> std::result::Result<Object, M::Error> {
+                    serde::Deserialize::deserialize(serde::de::value::MapAccessDeserializer::new(
+                        map,
+                    ))
+                    .map(Object)
+                }
+            }
+            d.deserialize_map(Visitor)
+        }
+    }
+
+    let [Object(detail)] = serde::Deserialize::deserialize(d)?;
+    Ok(detail)
+}
+
+impl Cloud {
+    async fn verify_service(&self, jwt: &str, route: ServiceRoute<'_>) -> Result<&'static str> {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+
+        let principal = self.verify(jwt).await?;
+        service_identity(&principal)?;
+
+        // Principal omits RFC 9396 details. Read only the payload of the
+        // exact token whose signature, issuer and audience were just verified.
+        let payload = jwt.split('.').nth(1).ok_or_else(unauthorized)?;
+        let bytes = URL_SAFE_NO_PAD
+            .decode(payload)
+            .map_err(|_| unauthorized())?;
+        let claims: ServiceClaims =
+            serde_json::from_slice(&bytes).map_err(|_| forbidden_scope())?;
+
+        service_scope(&principal, &claims.authorization_details, route)
+    }
+}
+
+fn service_identity(p: &gradiated_auth::Principal) -> Result<()> {
+    if !matches!(p.subject, Subject::Service(_))
+        || p.act.is_some()
+        || p.ws.is_some()
+        || p.org.is_some()
+        || p.subject.sub() != p.client_id
+    {
+        return Err(unauthorized());
+    }
+    Ok(())
+}
+
+fn service_scope(
+    p: &gradiated_auth::Principal,
+    detail: &AuthorizationDetail,
+    route: ServiceRoute<'_>,
+) -> Result<&'static str> {
+    let [operation] = p.scopes.as_slice() else {
+        return Err(forbidden_scope());
+    };
+
+    use AuthorizationDetail::{Artifact, Integration, Run};
+    let (resource, ws, id, operation) =
+        match (route, detail, operation.as_str(), p.client_id.as_str()) {
+            (
+                ServiceRoute::Artifact { workspace, id },
+                Artifact(resource),
+                "artifacts:read",
+                "service:inference",
+            ) => (resource, workspace, id, "artifacts:read"),
+            (
+                ServiceRoute::Artifact { workspace, id },
+                Artifact(resource),
+                "artifacts:pin",
+                "service:inference",
+            ) => (resource, workspace, id, "artifacts:pin"),
+            (
+                ServiceRoute::IntegrationUsage { workspace, id },
+                Integration(resource),
+                "integrations:usage",
+                "service:api",
+            ) => (resource, workspace, id, "integrations:usage"),
+            (
+                ServiceRoute::IntegrationRotated { workspace, id },
+                Integration(resource),
+                "integrations:rotated",
+                "service:api",
+            ) => (resource, workspace, id, "integrations:rotated"),
+            (
+                ServiceRoute::SharedRun { workspace, id },
+                Run(resource),
+                "runs:share",
+                "service:api",
+            ) => (resource, workspace, id, "runs:share"),
+            _ => return Err(forbidden_scope()),
+        };
+
+    // Axum already decoded the path. Do not decode again or normalize a reference.
+    if resource.workspace_id != ws
+        || !uuid::Uuid::parse_str(ws).is_ok_and(|uuid| uuid.hyphenated().to_string() == ws)
+        || id.is_empty()
+        || resource.identifier != id
+    {
+        return Err(forbidden_scope());
+    }
+
+    Ok(operation)
 }
 
 pub(crate) async fn service(
-    state: &AppState,
+    cloud: Option<&Cloud>,
     headers: &HeaderMap,
-    workspace: &str,
-    scopes: &[&'static str],
+    route: ServiceRoute<'_>,
 ) -> Result<&'static str> {
-    let cloud = state.cloud.as_ref().ok_or_else(unauthorized)?;
+    let cloud = cloud.ok_or_else(unauthorized)?;
     let raw = token(headers)?;
-    if raw.kind == TokenKind::Unknown && cloud.legacy_services {
-        let c = cloud.legacy(raw.secret).await?;
-        if c.ws != workspace
-            || !c.sub.strip_prefix("service:").is_some_and(|s| {
-                !s.is_empty()
-                    && s.bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-            })
-        {
-            return Err(unauthorized());
-        }
-        return service_scope(scopes, |scope| {
-            c.scopes
-                .as_ref()
-                .is_some_and(|got| got.iter().any(|s| s == scope))
-        });
-    }
     if raw.kind != TokenKind::Access {
         return Err(unauthorized());
     }
-    let p = cloud.verify(raw.secret).await?;
-    if !matches!(p.subject, Subject::Service(_)) || p.act.is_some() {
-        return Err(unauthorized());
-    }
-    service_scope(scopes, |scope| p.has_scope(scope))
+    cloud.verify_service(raw.secret, route).await
 }
 
 mod deployments;
 pub(crate) mod keys;
-mod legacy;
 mod transport;
 pub(crate) use deployments::routes;
 pub(crate) use transport::{channel, request, traces};
@@ -288,24 +402,186 @@ pub(crate) fn is_session(headers: &HeaderMap) -> bool {
 mod tests {
     use super::*;
 
+    const WORKSPACE: &str = "38e54275-71af-451e-ae62-a3725b95809d";
+
+    fn resource(id: &str) -> Resource {
+        Resource {
+            workspace_id: WORKSPACE.into(),
+            identifier: id.into(),
+        }
+    }
+
+    fn service_principal(name: &str, scopes: &[&str]) -> gradiated_auth::Principal {
+        gradiated_auth::Principal {
+            subject: Subject::Service(name.into()),
+            client_id: format!("service:{name}"),
+            act: None,
+            scopes: scopes.iter().map(|s| (*s).into()).collect(),
+            ws: None,
+            org: None,
+            iat: 0,
+            exp: 300,
+            jti: None,
+        }
+    }
+
     #[test]
-    fn read_only_service_cannot_pin_releases() {
-        let scopes = &["artifacts:pin", "artifacts:read"];
+    fn artifact_grants_bind_one_operation_to_one_decoded_reference() {
+        let artifact = |id| ServiceRoute::Artifact {
+            workspace: WORKSPACE,
+            id,
+        };
+        let detail = AuthorizationDetail::Artifact(resource("demo@latest"));
+        let read = service_principal("inference", &["artifacts:read"]);
         assert_eq!(
-            service_scope(scopes, |s| s == "artifacts:read").unwrap(),
+            service_scope(&read, &detail, artifact("demo@latest")).unwrap(),
             "artifacts:read"
         );
-        assert_eq!(service_scope(scopes, |_| true).unwrap(), "artifacts:pin");
-        assert!(service_scope(scopes, |_| false).is_err());
+        let pin = service_principal("inference", &["artifacts:pin"]);
+        assert_eq!(
+            service_scope(&pin, &detail, artifact("demo@latest")).unwrap(),
+            "artifacts:pin"
+        );
+        for principal in [&read, &pin] {
+            for id in ["demo%40latest", "demo@other", "Demo@latest"] {
+                assert!(service_scope(principal, &detail, artifact(id)).is_err());
+            }
+            assert!(service_scope(
+                principal,
+                &detail,
+                ServiceRoute::Artifact {
+                    workspace: "38e54275-71af-451e-ae62-a3725b95809e",
+                    id: "demo@latest"
+                }
+            )
+            .is_err());
+        }
+        let old_scope = "resource:38e54275-71af-451e-ae62-a3725b95809d:ZGVtb0BsYXRlc3Q";
+        for scopes in [
+            vec![],
+            vec!["artifacts:read", old_scope],
+            vec!["artifacts:pin", "artifacts:read"],
+            vec!["artifacts:read", "artifacts:read"],
+            vec!["integrations:usage"],
+        ] {
+            let principal = service_principal("inference", &scopes);
+            assert_eq!(
+                service_scope(&principal, &detail, artifact("demo@latest"))
+                    .unwrap_err()
+                    .status,
+                StatusCode::FORBIDDEN
+            );
+        }
+        let wrong_client = service_principal("api", &["artifacts:pin"]);
+        assert!(service_scope(&wrong_client, &detail, artifact("demo@latest")).is_err());
+        let mismatch = gradiated_auth::Principal {
+            client_id: "service:inference".into(),
+            ..wrong_client
+        };
+        assert_eq!(
+            service_identity(&mismatch).unwrap_err().status,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+
+    #[test]
+    fn callbacks_check_the_operation_service_and_integration() {
+        let detail = AuthorizationDetail::Integration(resource("int_a"));
+        let usage = || ServiceRoute::IntegrationUsage {
+            workspace: WORKSPACE,
+            id: "int_a",
+        };
+        let rotated = || ServiceRoute::IntegrationRotated {
+            workspace: WORKSPACE,
+            id: "int_a",
+        };
+        let read = service_principal("api", &["integrations:usage"]);
+        let notify = service_principal("api", &["integrations:rotated"]);
+        assert!(service_scope(&read, &detail, usage()).is_ok());
+        assert!(service_scope(&notify, &detail, rotated()).is_ok());
+        assert!(service_scope(&read, &detail, rotated()).is_err());
+        assert!(service_scope(&notify, &detail, usage()).is_err());
+        assert!(service_scope(
+            &notify,
+            &detail,
+            ServiceRoute::IntegrationRotated {
+                workspace: WORKSPACE,
+                id: "int_b"
+            }
+        )
+        .is_err());
+        let other = service_principal("inference", &["integrations:usage"]);
+        assert!(service_scope(&other, &detail, usage()).is_err());
+        let mismatch = gradiated_auth::Principal {
+            client_id: "service:api".into(),
+            ..other
+        };
+        assert_eq!(
+            service_identity(&mismatch).unwrap_err().status,
+            StatusCode::UNAUTHORIZED
+        );
+
+        let share = service_principal("api", &["runs:share"]);
+        let artifact = AuthorizationDetail::Artifact(resource("int_a"));
+        assert!(service_scope(&read, &artifact, usage()).is_err());
+        assert!(service_scope(&share, &detail, usage()).is_err());
+    }
+
+    #[test]
+    fn shared_runs_require_the_api_and_only_the_share_scope() {
+        let detail = AuthorizationDetail::Run(resource("trn_demo"));
+        let shared = |p: &gradiated_auth::Principal| {
+            service_identity(p)?;
+            service_scope(
+                p,
+                &detail,
+                ServiceRoute::SharedRun {
+                    workspace: WORKSPACE,
+                    id: "trn_demo",
+                },
+            )
+        };
+        let mut caller = service_principal("api", &["runs:share"]);
+        assert_eq!(shared(&caller).unwrap(), "runs:share");
+        for invalid in [
+            service_principal("inference", &["runs:share"]),
+            service_principal("api", &["runs:share", "other:read"]),
+            service_principal("api", &["runs:read"]),
+        ] {
+            assert_eq!(shared(&invalid).unwrap_err().status, StatusCode::FORBIDDEN);
+        }
+        caller.act = Some("service:mcp".into());
+        assert_eq!(
+            shared(&caller).unwrap_err().status,
+            StatusCode::UNAUTHORIZED
+        );
+
+        caller.act = None;
+        caller.subject = Subject::User(uuid::Uuid::nil());
+        assert_eq!(
+            shared(&caller).unwrap_err().status,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+
+    #[test]
+    fn authorization_details_reject_duplicate_keys() {
+        for payload in [
+            r#"{"authorization_details":[{"type":"gradiated_artifact","workspace_id":"ws","identifier":"a","identifier":"b"}]}"#,
+            r#"{"authorization_details":[{"type":"gradiated_artifact","type":"gradiated_integration","workspace_id":"ws","identifier":"a"}]}"#,
+            r#"{"authorization_details":[{"type":"gradiated_artifact","workspace_id":"ws","identifier":"a"}],"authorization_details":[{"type":"gradiated_artifact","workspace_id":"ws","identifier":"b"}]}"#,
+        ] {
+            assert!(serde_json::from_str::<ServiceClaims>(payload).is_err());
+        }
     }
 
     #[tokio::test]
-    async fn signed_bare_user_jwt_is_rejected_even_with_retired_flag() {
-        let cloud = Cloud::read(&|key| match key {
+    async fn only_oauth_service_tokens_authorize_internal_routes() {
+        let mut cloud = Cloud::read(&|key| match key {
             "GRAD_CLOUD_JWT_ISSUER" => Some("https://issuer.test".into()),
             "GRAD_CLOUD_JWKS_URL" => Some("https://issuer.test/keys".into()),
             "GRAD_CLOUD_AUTH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
-            "GRAD_CLOUD_LEGACY_USER_JWTS" => Some("true".into()),
+            "GRAD_CLOUD_LEGACY_USER_JWTS" | "GRAD_CLOUD_LEGACY_SERVICE_JWTS" => Some("true".into()),
             _ => None,
         })
         .unwrap();
@@ -325,31 +601,214 @@ mod tests {
             "kid":"fixture", "alg":"ES256", "kty":"EC", "crv":"P-256", "use":"sig",
             "x": B64.encode(&point[1..33]), "y": B64.encode(&point[33..])
         }]});
-        cloud
-            .keys
-            .install(gradiated_auth::KeySet::parse(jwks.to_string().as_bytes()).unwrap());
+        let keys = Jwks::new(Arc::new(
+            HttpJwksSource::new("https://issuer.test/keys").unwrap(),
+        ));
+        keys.install(gradiated_auth::KeySet::parse(jwks.to_string().as_bytes()).unwrap());
+        cloud.verifier = Verifier::new(keys, cloud.verifier.expected().clone());
         let now = time::OffsetDateTime::now_utc().unix_timestamp();
-        let header = json!({"alg":"ES256","kid":"fixture","typ":"JWT"});
-        let claims = json!({
-            "iss":"https://issuer.test", "aud":"training", "sub":"user:fixture",
-            "org":"org", "ws":"workspace", "role":"member", "iat":now, "exp":now+600
-        });
-        let signed = format!(
-            "{}.{}",
-            B64.encode(header.to_string()),
-            B64.encode(claims.to_string())
+        let sign = |typ: &str, mut claims: serde_json::Value| {
+            let header = json!({"alg":"ES256","kid":"fixture","typ":typ});
+            claims["iss"] = json!("https://issuer.test");
+            claims["iat"] = json!(now);
+            claims["exp"] = json!(now + 300);
+            let signed = format!(
+                "{}.{}",
+                B64.encode(header.to_string()),
+                B64.encode(claims.to_string())
+            );
+            let signature = key.sign(&rng, signed.as_bytes()).unwrap();
+            format!("{signed}.{}", B64.encode(signature.as_ref()))
+        };
+        let bearer = |jwt: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(AUTHORIZATION, format!("Bearer {jwt}").parse().unwrap());
+            headers
+        };
+        let user = sign(
+            "JWT",
+            json!({
+                "aud":"training", "sub":"user:fixture", "org":"org", "ws":"workspace", "role":"member"
+            }),
         );
-        let signature = key.sign(&rng, signed.as_bytes()).unwrap();
-        let jwt = format!("{signed}.{}", B64.encode(signature.as_ref()));
-        // Prove the fixture passes the old signature, issuer and lifetime checks.
-        assert_eq!(cloud.legacy(&jwt).await.unwrap().sub, "user:fixture");
-        let mut headers = HeaderMap::new();
-        headers.insert(AUTHORIZATION, format!("Bearer {jwt}").parse().unwrap());
+        let headers = bearer(&user);
         assert!(!is_session(&headers));
         let Err(error) = cloud.authenticate(&headers).await else {
             panic!("bare JWT accepted")
         };
         assert_eq!(error.status, StatusCode::UNAUTHORIZED);
+
+        let legacy = sign(
+            "JWT",
+            json!({
+                "aud":"training", "sub":"service:inference", "ws":"workspace", "scopes":["artifacts:read"]
+            }),
+        );
+        let oauth = sign(
+            "at+jwt",
+            json!({
+                "aud":"https://issuer.test", "sub":"service:inference",
+                "client_id":"service:inference", "scope":"artifacts:read",
+                "authorization_details":[{"type":"gradiated_artifact", "workspace_id":WORKSPACE, "identifier":"demo"}]
+            }),
+        );
+        let login_claims = json!({
+            "aud":"https://issuer.test", "client_id":"grad-cli", "scope":"training artifacts:read",
+            "sub":"811ac169-bee2-42f0-a009-e999c9d21a53", "ws":"38e54275-71af-451e-ae62-a3725b95809d",
+            "org":"694dd000-f144-4084-bfa1-4139cd7757e3"
+        });
+        let login = sign("at+jwt", login_claims.clone());
+        let login = format!("grada_{login}");
+        assert!(cloud.is_login(&bearer(&login)).await.unwrap());
+        let route = |id| ServiceRoute::Artifact {
+            workspace: WORKSPACE,
+            id,
+        };
+        for jwt in [&legacy, &oauth, &format!("grada_{legacy}"), &login] {
+            assert_eq!(
+                service(Some(&cloud), &bearer(jwt), route("demo"))
+                    .await
+                    .unwrap_err()
+                    .status,
+                StatusCode::UNAUTHORIZED
+            );
+        }
+        let service_claims = json!({
+            "aud":"https://issuer.test", "sub":"service:inference",
+            "client_id":"service:inference", "scope":"artifacts:read"
+        });
+        let detail =
+            json!({"type":"gradiated_artifact", "workspace_id":WORKSPACE, "identifier":"demo"});
+        let signed_headers = |claims| bearer(&format!("grada_{}", sign("at+jwt", claims)));
+
+        // Invalid identities take precedence even when the grant is malformed.
+        let mut mismatch = service_claims.clone();
+        mismatch["sub"] = json!("service:api");
+        for mut invalid in [mismatch, login_claims] {
+            invalid["authorization_details"] = json!(null);
+            assert_eq!(
+                service(Some(&cloud), &signed_headers(invalid), route("demo"))
+                    .await
+                    .unwrap_err()
+                    .status,
+                StatusCode::UNAUTHORIZED
+            );
+        }
+
+        let share = json!({
+            "aud":"https://issuer.test", "sub":"service:api",
+            "client_id":"service:api", "scope":"runs:share"
+        });
+        let shared = |workspace, id| ServiceRoute::SharedRun { workspace, id };
+        let mut bound = share.clone();
+        bound["authorization_details"] = json!([{
+            "type":"gradiated_run", "workspace_id":WORKSPACE, "identifier":"run_demo"
+        }]);
+        let headers = signed_headers(bound.clone());
+        assert_eq!(
+            service(Some(&cloud), &headers, shared(WORKSPACE, "run_demo"))
+                .await
+                .unwrap(),
+            "runs:share"
+        );
+        for other in [
+            shared("38e54275-71af-451e-ae62-a3725b95809e", "run_demo"),
+            shared(WORKSPACE, "run_other"),
+            shared(WORKSPACE, "trn_demo"),
+            route("run_demo"),
+        ] {
+            assert_eq!(
+                service(Some(&cloud), &headers, other)
+                    .await
+                    .unwrap_err()
+                    .status,
+                StatusCode::FORBIDDEN
+            );
+        }
+        let mut wrong_type = bound.clone();
+        wrong_type["authorization_details"][0]["type"] = json!("gradiated_artifact");
+        for invalid in [share, wrong_type] {
+            assert_eq!(
+                service(
+                    Some(&cloud),
+                    &signed_headers(invalid),
+                    shared(WORKSPACE, "run_demo")
+                )
+                .await
+                .unwrap_err()
+                .status,
+                StatusCode::FORBIDDEN
+            );
+        }
+        bound["client_id"] = json!("product-api");
+        assert_eq!(
+            service(
+                Some(&cloud),
+                &signed_headers(bound),
+                shared(WORKSPACE, "run_demo")
+            )
+            .await
+            .unwrap_err()
+            .status,
+            StatusCode::UNAUTHORIZED
+        );
+
+        let missing = signed_headers(service_claims.clone());
+        assert_eq!(
+            service(Some(&cloud), &missing, route("demo"))
+                .await
+                .unwrap_err()
+                .status,
+            StatusCode::FORBIDDEN
+        );
+        for (i, details) in [
+            json!(null),
+            json!([]),
+            detail.clone(),
+            json!([detail, detail]),
+            json!([["gradiated_artifact", WORKSPACE, "demo"]]),
+            json!([{"type":"gradiated_integration", "workspace_id":WORKSPACE, "identifier":"demo"}]),
+            json!([{"type":"other", "workspace_id":WORKSPACE, "identifier":"demo"}]),
+            json!([{"type":"gradiated_artifact", "workspace_id":WORKSPACE, "identifier":"demo", "extra":true}]),
+            json!([{"type":"gradiated_artifact", "workspace_id":WORKSPACE}]),
+            json!([{"type":"gradiated_artifact", "workspace_id":WORKSPACE.to_uppercase(), "identifier":"demo"}]),
+        ].into_iter().enumerate() {
+            let mut claims = service_claims.clone();
+            claims["authorization_details"] = details;
+            assert_eq!(
+                service(Some(&cloud), &signed_headers(claims), route("demo"))
+                    .await
+                    .err().map(|error| error.status),
+                Some(StatusCode::FORBIDDEN),
+                "invalid authorization_details case {i}"
+            );
+        }
+
+        let mut claims = service_claims;
+        claims["authorization_details"] = json!([detail]);
+        claims["aud"] = json!("https://other.example");
+        assert_eq!(
+            service(Some(&cloud), &signed_headers(claims), route("demo"))
+                .await
+                .unwrap_err()
+                .status,
+            StatusCode::UNAUTHORIZED
+        );
+
+        let headers = bearer(&format!("grada_{oauth}"));
+        assert_eq!(
+            service(Some(&cloud), &headers, route("demo"))
+                .await
+                .unwrap(),
+            "artifacts:read"
+        );
+        assert_eq!(
+            service(Some(&cloud), &headers, route("other"))
+                .await
+                .unwrap_err()
+                .status,
+            StatusCode::FORBIDDEN
+        );
     }
 
     #[test]

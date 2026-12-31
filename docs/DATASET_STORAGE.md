@@ -471,6 +471,25 @@ keeps a JSONL path.
 | Concurrent pushes waiting for folds | Each push frees its body slot before waiting and polls one row. | Fold claims are never queued behind waiting pushes (tested). |
 | DuckDB memory on a big bucket | Fold fails. | `memory_limit` plus spill to the job dir; one bucket per query. |
 
+For a fold marked `Invalid dataset input`, verify the job workspace and dataset
+against the catalog. Check the original object owner and digest against a trusted
+manifest or backup. Have the catalog owner restore only verified references for
+that workspace. If provenance is unclear, reingest from a verified source into a
+new dataset. Never relabel a foreign object or disable key checks. Recovery
+retries pending versions automatically with a per-workspace, per-dataset backoff
+of one minute, doubling up to an hour. Each failed retry adds a job until
+the reference is repaired.
+
+A fold job holds the unique active slot for its dataset. Claims reject a
+workspace mismatch before planning. Recovery also retires a mismatched job
+after ten minutes unclaimed and any active lease expires. A URL refresh
+rejects invalid input without closing the lease. At completion a changed
+plan can appear as a result mismatch. Check ownership in all three cases.
+
+Exports from both the original worker and the server store files under
+`ws/{encoded workspace}/jobs/{job ID}/{successful attempt}/{SHA-256}`.
+Keep that exact attempt when restoring an export from backup.
+
 ## Not in v1 (future work)
 
 - **Retention.** Every ready version stays readable, so storage grows with ingest parts,

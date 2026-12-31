@@ -50,7 +50,7 @@ impl Store {
                    -- A fold that keeps failing backs off (1 min, doubling, at most an hour).
                    AND NOT EXISTS (SELECT 1 FROM (SELECT count(*) AS n,max(j.finished_at) AS last FROM grad_jobs j
                      WHERE j.kind='dataset' AND j.payload->>'op'='fold' AND j.status='failed'
-                       AND j.payload->>'dataset_id'=v.dataset_id AND j.finished_at>coalesce(
+                       AND j.workspace_id=d.workspace_id AND j.payload->>'dataset_id'=v.dataset_id AND j.finished_at>coalesce(
                          (SELECT max(f.created_at) FROM grad_dataset_folds f WHERE f.dataset_id=v.dataset_id),
                          'epoch'::timestamptz)) b
                      WHERE b.n>0 AND b.last>now()-make_interval(secs=>least(60*power(2,least(b.n-1,6)),3600)))
@@ -117,14 +117,20 @@ impl Store {
         // takes it, and this pass leaves it alone.
         let unclaimed = tx
             .query_opt(
-                "SELECT 1 FROM grad_jobs WHERE id=$1 AND kind='dataset'
+                "SELECT workspace_id FROM grad_jobs WHERE id=$1 AND kind='dataset'
+                   AND payload->>'op'='fold' AND payload->>'dataset_id'=$2
                    AND (status='queued' OR (status='running' AND lease_expires_at<=now()))
                  FOR UPDATE SKIP LOCKED",
-                &[&job],
+                &[&job, &id],
             )
             .await?;
-        if unclaimed.is_none() {
+        let Some(row) = unclaimed else {
             return Ok(());
+        };
+        if let Some((_, closed)) =
+            super::folds::finish_unowned_fold(&tx, job, row.try_get(0)?, id).await?
+        {
+            return outcomes::commit(tx, closed).await;
         }
         if self.fold_blocked(&tx, id).await? {
             tx.commit().await?;

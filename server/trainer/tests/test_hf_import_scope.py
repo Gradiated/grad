@@ -7,6 +7,7 @@ name (``http``, ``memory``, local files) records what it is asked for. No test o
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import shutil
@@ -19,7 +20,7 @@ from unittest import mock
 
 from helpers import TempDirCase, fake_hf_datasets
 
-from grad_trainer import sources
+from grad_trainer import local_hf, sources
 from grad_trainer.errors import SourceUnavailableError
 
 try:
@@ -160,6 +161,28 @@ class HubScopeTests(TempDirCase):
         self.assertEqual(set(self.tokens), {False}, "no secret: never the worker's own HF login")
         self.assertEqual(self.touched_outside(), [])
 
+    def test_local_reader_uses_public_hub_mapping_and_discards_extra_columns(self) -> None:
+        messages = [{"role": "user", "content": "Hello"}, {"role": "assistant", "content": "Hi"}]
+        row = json.dumps({"messages": messages, "category": "greeting"}) + "\n"
+        self.hub("org/chat", {"train.jsonl": row * 2})
+        source = {"kind": "hf", "repo": "org/chat", "split": "train", "limit": 1}
+        output = io.StringIO()
+        with mock.patch("sys.stdin", io.StringIO(json.dumps(source))), mock.patch("sys.stdout", output):
+            local_hf.main()
+        self.assertEqual(json.loads(output.getvalue()), {"id": "org/chat:train:0", "messages": messages})
+        self.assertEqual(set(self.tokens), {False})
+
+    def test_local_reader_normalizes_scores_and_preserves_explicit_ids(self) -> None:
+        row = {"key": "explicit", "text": "Hi", "ratings": [{"name": "quality", "value": 1}]}
+        self.hub("org/scores", {"train.jsonl": json.dumps(row) + "\n"})
+        source = {"repo": "org/scores", "columns": {"id": "key", "prompt": "text", "scores": "ratings"}}
+        output = io.StringIO()
+        with mock.patch("sys.stdin", io.StringIO(json.dumps(source))), mock.patch("sys.stdout", output):
+            local_hf.main()
+        record = json.loads(output.getvalue())
+        self.assertEqual(record["id"], "explicit")
+        self.assertEqual(record["scores"], {"quality": 1})
+
     def test_a_card_with_configs_splits_and_globs_loads(self) -> None:
         self.hub(
             "org/multi",
@@ -181,6 +204,11 @@ class HubScopeTests(TempDirCase):
                 "notes/train.jsonl": '{"prompt": "note0", "completion": "x"}\n',
             },
         )
+        def first_id(**options: Any) -> str:
+            return next(sources.hf_rows({"repo": "org/multi", **options}, scope_ids_by_config=True))[1]["id"]
+
+        self.assertEqual(first_id(), first_id(config="chat"))
+        self.assertNotEqual(first_id(), first_id(config="faq"))
         self.assertEqual([row["prompt"] for row in hf_rows({"repo": "org/multi"})], ["tr0", "tr1"])
         self.assertEqual([row["prompt"] for row in hf_rows({"repo": "org/multi", "split": "test"})], ["te0"])
         self.assertEqual([row["prompt"] for row in hf_rows({"repo": "org/multi", "config": "faq"})], ["faq0"])
@@ -385,6 +413,159 @@ class HubScopeContractTests(unittest.TestCase):
     def load(self, fake: Any, repo: str = "org/data") -> list[Any]:
         with mock.patch.dict(sys.modules, {"datasets": fake}), mock.patch.dict(os.environ, ONLINE):
             return hf_rows({"repo": repo})
+
+    def test_local_reader_prefers_chat_over_unmapped_text_pairs(self) -> None:
+        messages = [{"role": "user", "content": "Question"}, {"role": "assistant", "content": "Answer"}]
+        rows = [{"messages": messages, "input": "Other", "output": text} for text in ("", "Different")]
+        fake = fake_hf_datasets(lambda *a, **k: iter(rows))
+        output = io.StringIO()
+        with (
+            mock.patch.dict(sys.modules, {"datasets": fake}),
+            mock.patch.dict(os.environ, ONLINE),
+            mock.patch("sys.stdin", io.StringIO('{"repo":"org/data"}')),
+            mock.patch("sys.stdout", output),
+        ):
+            local_hf.main()
+        self.assertEqual(
+            list(map(json.loads, output.getvalue().splitlines())),
+            [{"id": f"org/data:train:{index}", "messages": messages} for index in range(2)],
+        )
+
+    def test_local_reader_uses_text_after_normalizing_empty_and_prompt_only_chat(self) -> None:
+        user = [{"role": "user", "content": "Question"}]
+        pair = {"input": "Question", "output": "Answer"}
+        rows = [
+            {**pair, "messages": [None]},
+            {**pair, "messages": {"messages": []}},
+            {**pair, "messages": ""},
+            {**pair, "messages": [{"role": "user", "content": "   "}]},
+            {**pair, "messages": user},
+            {**pair, "messages": user, "expected_output": "Gold"},
+            {**pair, "messages": user, "output": "  "},
+            {**pair, "messages": user, "input": "Unrelated"},
+            {**pair, "messages": user, "prompt": "Different"},
+            {**pair, "messages": user, "prompt": "Question"},
+        ]
+        fake = fake_hf_datasets(lambda *a, **k: iter(rows))
+        output = io.StringIO()
+        with (
+            mock.patch.dict(sys.modules, {"datasets": fake}),
+            mock.patch.dict(os.environ, ONLINE),
+            mock.patch("sys.stdin", io.StringIO('{"repo":"org/data"}')),
+            mock.patch("sys.stdout", output),
+        ):
+            local_hf.main()
+        records = list(map(json.loads, output.getvalue().splitlines()))
+        self.assertEqual(len(records), len(rows))
+        for index, record in enumerate(records):
+            self.assertEqual(record.pop("id"), f"org/data:train:{index}")
+        text = {"prompt": "Question", "completion": "Answer"}
+        self.assertEqual(records[:4], [text] * 4)
+        self.assertEqual(records[4], {"messages": user, "expected_output": "Answer"})
+        self.assertEqual(records[5], {"messages": user, "expected_output": "Gold"})
+        self.assertEqual(records[6:8], [{"messages": user}, {"messages": user}])
+        self.assertEqual(records[8], {"messages": user, "prompt": "Different"})
+        self.assertEqual(records[9], {"messages": user, "prompt": "Question", "expected_output": "Answer"})
+
+    def test_local_reader_matches_prompt_shapes_and_ignores_blank_inferred_answers(self) -> None:
+        user = [{"role": "user", "content": "Question"}]
+        other = [{"role": "user", "content": "Different"}]
+        parts = [{"role": "user", "content": [{"text": "Ques"}, {"text": "tion"}]}]
+        image = {"type": "image_url", "image_url": {"url": "https://example.invalid/question.png"}}
+        chat = [{"role": "user", "content": [image]}, *user]
+        audio = {"type": "input_audio", "input_audio": {"data": "AA==", "format": "wav"}, "text": ""}
+        audio_prompt = [{"role": "user", "content": [audio, {"type": "text", "text": "Question"}]}]
+        spaced = [{"role": "user", "content": [{"text": "red "}, {"text": "blue"}]}]
+        inkling = [{"role": "user", "content": [{"type": "input_text", "text": "Question"}]}]
+        system = [{"role": "system", "content": "Reply in French"}, *user]
+        system_parts = [{"role": "system", "content": [
+            {"type": "text", "text": "Reply in "}, {"type": "text", "text": "French"},
+        ]}, *user]
+        pair = {"input": "Question", "output": "Answer"}
+        cases = [
+            ({"messages": user, "prompt": user}, {"expected_output": "Answer"}),
+            ({"messages": user, "prompt": other}, {}),
+            ({"prompt": user}, {"completion": "Answer"}),
+            ({"prompt": parts}, {"completion": "Answer"}),
+            ({"prompt": inkling}, {"completion": "Answer"}),
+            ({"prompt": system_parts, "messages": system}, {"expected_output": "Answer"}),
+            ({"prompt": chat, "messages": chat}, {"expected_output": "Answer"}),
+            ({"prompt": chat}, {}),
+            ({"prompt": [{**user[0], "tool_calls": []}]}, {"completion": "Answer"}),
+            ({"prompt": [{**user[0], "tool_calls": [{"id": "call"}]}]}, {}),
+            ({"prompt": audio_prompt}, {}),
+            ({"prompt": spaced, "input": "red blue"}, {}),
+            ({"prompt": parts, "input": "Ques\ntion"}, {}),
+            ({"prompt": "Question", "expected_output": "Gold", "output": "  "}, {}),
+            ({"prompt": user, "expected_output": "Gold", "output": ""}, {}),
+        ]
+        rows = [{**pair, **fields} for fields, _ in cases]
+        fake = fake_hf_datasets(lambda *a, **k: iter(rows))
+        output = io.StringIO()
+        with (
+            mock.patch.dict(sys.modules, {"datasets": fake}),
+            mock.patch.dict(os.environ, ONLINE),
+            mock.patch("sys.stdin", io.StringIO('{"repo":"org/data"}')),
+            mock.patch("sys.stdout", output),
+        ):
+            local_hf.main()
+        records = list(map(json.loads, output.getvalue().splitlines()))
+        for index, (record, (fields, inferred)) in enumerate(zip(records, cases, strict=True)):
+            expected = {key: value for key, value in fields.items() if key not in ("input", "output")}
+            self.assertEqual(record, {"id": f"org/data:train:{index}", **expected, **inferred})
+
+    def test_local_reader_normalizes_plain_text_and_tags_fatal_errors(self) -> None:
+        rows = [
+            {"input": "Question", "output": "Answer"},
+            {"messages": []},
+            {"prompt": "Hi", "expected_output": float("nan")},
+        ]
+        fake = fake_hf_datasets(lambda *a, **k: iter(rows))
+        output = io.StringIO()
+        with (
+            mock.patch.dict(sys.modules, {"datasets": fake}),
+            mock.patch.dict(os.environ, ONLINE),
+            mock.patch("sys.stdin", io.StringIO('{"repo":"org/data"}')),
+            mock.patch("sys.stdout", output),
+            self.assertRaises(SystemExit),
+        ):
+            local_hf.main()
+        first, skip, fatal = output.getvalue().splitlines()
+        self.assertEqual(json.loads(first), {"id": "org/data:train:0", "prompt": "Question", "completion": "Answer"})
+        self.assertEqual(json.loads(skip), "row 1: grad_trajectories:no_messages")
+        self.assertEqual(fatal, 'ERROR "row 2: cannot encode record as JSON."')
+
+    def test_local_reader_preserves_structured_fields_and_skips_empty_rows(self) -> None:
+        row = {
+            "input": {"messages": [{"role": "user", "content": "Hi"}]},
+            "output": {"turns": [{"role": "assistant", "content": "Hello"}]},
+            "expected_output": "Hello",
+            "group_id": "g",
+        }
+        fake = fake_hf_datasets(lambda *a, **k: iter([row, {key: None for key in row}, row]))
+        source = {"repo": "org/data", "columns": {key: key for key in row}}
+        output = io.StringIO()
+        with mock.patch.dict(sys.modules, {"datasets": fake}), mock.patch.dict(os.environ, ONLINE), \
+                mock.patch("sys.stdin", io.StringIO(json.dumps(source))), mock.patch("sys.stdout", output):
+            local_hf.main()
+        first, reason, last = map(json.loads, output.getvalue().splitlines())
+        self.assertEqual(first, {**row, "id": "org/data:train:0"})
+        self.assertEqual(reason, "row 1: grad_trajectories:no_messages")
+        self.assertEqual(last, {**row, "id": "org/data:train:2"})
+
+    def test_local_generated_ids_are_bounded_and_config_specific(self) -> None:
+        fake = fake_hf_datasets(lambda *a, **k: iter([{"prompt": "p"}, {"prompt": "p", "id": "explicit"}]))
+
+        def ids(config: str) -> list[str]:
+            source = {"repo": "org/" + "a" * 60, "config": config}
+            with mock.patch.dict(sys.modules, {"datasets": fake}), mock.patch.dict(os.environ, ONLINE):
+                return [row["id"] for _, row, _ in sources.hf_rows(source, scope_ids_by_config=True)]
+
+        generated, explicit = ids("a" * 100)
+        self.assertLessEqual(len(generated), 160)
+        self.assertEqual(explicit, "explicit")
+        self.assertEqual(generated, ids("a" * 100)[0])
+        self.assertNotEqual(generated, ids("b" * 100)[0])
 
     def test_a_builder_inside_the_repo_streams(self) -> None:
         fake = fake_hf_datasets(lambda *a, **k: iter([{"prompt": "p", "completion": "c"}]))

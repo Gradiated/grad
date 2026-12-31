@@ -3,6 +3,8 @@ use serde_json::Value;
 
 const RECOMMENDED_STEPS: usize = 100;
 
+pub(crate) const DPO_RULE_VERSION: &str = "auto@5";
+
 pub struct Schedule {
     pub rule_version: &'static str,
     pub batch: usize,
@@ -38,7 +40,9 @@ impl Schedule {
         let kind = r.kind.as_str();
         let items = counts.items;
         let epochs = r.epochs.unwrap_or(1);
-        let rule_version = if r.image_grid {
+        let rule_version = if r.dpo_v5 {
+            DPO_RULE_VERSION
+        } else if r.image_grid {
             "auto@4"
         } else if r.sft_v3 {
             "auto@3"

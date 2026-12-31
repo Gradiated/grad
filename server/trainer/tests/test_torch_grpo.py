@@ -7,12 +7,14 @@ import math
 import time
 import tracemalloc
 import unittest
+from decimal import Inexact, localcontext
 from unittest import mock
 
 import numpy as np
 
 from helpers import QWEN_ID, Recorder, TorchCase, run_recipe
 
+from grad_trainer.benchmarks import CHOICE_INSTRUCTION, LETTERS
 from grad_trainer.bundles import bundle_directory, read_artifact_bundle
 from grad_trainer.engine import LoraEngine
 from grad_trainer.errors import RecipeConfigError, RecipeDataError
@@ -157,6 +159,7 @@ class ValidatorTests(unittest.TestCase):
             "unclosed boxed groups rescanned": lambda: math_equivalence_matches("1", unclosed),
             "choice asterisks backtracked": lambda: choice_matches("Answer" + "*" * 2_200 + "!", "A"),
             "choice spaces backtracked": lambda: choice_matches("Answer" + " " * 40_000 + "!", "A"),
+            "choice example padding": lambda: choice_matches("Example: " + "*" * 40_000 + "Final answer: !", "A"),
             "bare boxed tail copied": lambda: extract_math_answer("\\boxed" * 110_000) != "\\boxed",
             "tokenizer tail copied": lambda: len(validators._tokenize_math("1 " * 150_000 + letters) or ()) != 150_001,
         }
@@ -168,7 +171,9 @@ class ValidatorTests(unittest.TestCase):
         self.assertTrue(math_equivalence_matches(unclosed + "\\boxed{7}", "7"))
         self.assertEqual(extract_math_answer("\\boxed{3} " + "\\boxed ... " * 20_000), "3")
         self.assertTrue(choice_matches("Answer" + "*" * 1_000 + " " * 1_000 + ":**" + " " * 1_000 + "**B", "B"))
-        self.assertTrue(math_equivalence_matches("\\boxed{" + "1+" * 100_000 + "1}", "100001"))
+        # Keep exercising long, flat expressions independently of the scoring limit.
+        self.assertEqual(validators._eval_math("1+" * 100_000 + "1"), 100001)
+        self.assertFalse(math_equivalence_matches("\\boxed{" + "1+" * 100_000 + "1}", "100001"))
         self.assertEqual(extract_math_answer("\\boxed{2} " + "{" * 500_000), "2")
         self.assertEqual(extract_math_answer("\\boxed{" + "{" * 100_000 + "}" * 100_000 + "} \\boxed{"), "{" * 100_000 + "}" * 100_000)
         derivation = "\\boxed{1} " + "\\frac{a_{1}}{b^{2}} + \\{x\\} " * 10_000 + "\\boxed{2}"
@@ -210,6 +215,45 @@ class ValidatorTests(unittest.TestCase):
         for text, want in cases.items():
             self.assertEqual(validators._extract_last_boxed(text), want, text)
 
+    def test_final_number_keeps_the_exponent_with_its_mantissa(self) -> None:
+        _, score = build_validator("final_number")
+        self.assertEqual(score("Work\n#### 1.2e3", "1,200"), 1.0)
+        self.assertEqual(score("#### 1.2e3", "3"), 0.0)
+        self.assertEqual(score("-2.5E+3", "-2500"), 1.0)
+        self.assertEqual(score("1.2e3, then .5e2", "50"), 1.0)
+        self.assertEqual(score("1.e2", "100"), 1.0)
+        self.assertEqual(score("1e309", "309"), 0.0)
+
+        reference = extract_reference_text({"expected_output": 0.00001})
+        self.assertEqual(score("0.00001", reference), 1.0)
+        self.assertEqual(score("9e-5", reference), 0.0)
+
+    def test_final_number_tolerance_respects_scale(self) -> None:
+        _, score = build_validator("final_number")
+        for reply, reference in [
+            ("0", "6.626e-34"), ("6.626e-34", "0"), ("-1e-8", "1e-8"),
+            ("1e-7", "1e-8"), ("1e-999", "0"), ("1000001", "1e6"),
+            ("1e20", "100000000000000000001"), ("1e" + "9" * 100, "1"),
+        ]:
+            with self.subTest(reply=reply, reference=reference):
+                self.assertEqual(score(reply, reference), 0.0)
+        self.assertEqual(score("66.26e-35", "6.626e-34"), 1.0)
+        self.assertEqual(score("-0.0e-5", "0"), 1.0)
+        self.assertEqual(score("3.0000005", "3"), 1.0)
+        self.assertEqual(score("1,234.5E-2", "12.345"), 1.0)
+
+    def test_final_number_is_independent_of_decimal_context(self) -> None:
+        for precision in (3, 28, 64):
+            with self.subTest(precision=precision), localcontext() as ctx:
+                ctx.prec = precision
+                ctx.Emin = -9
+                ctx.traps[Inexact] = True
+                self.assertTrue(final_number_matches("3.000000" + "9" * 36, "3"))
+                self.assertFalse(final_number_matches("3.000001", "3"))
+                self.assertTrue(final_number_matches("1.0000001e-1000000", "1e-1000000"))
+                self.assertFalse(final_number_matches("1.000001e-1000000", "1e-1000000"))
+                self.assertEqual(ctx.prec, precision)
+
     def test_final_number_and_choice(self) -> None:
         self.assertTrue(final_number_matches("Work\n#### 1,234.5", "1234.5"))
         self.assertTrue(final_number_matches("Total is -7", "#### -7"))
@@ -240,6 +284,157 @@ class ValidatorTests(unittest.TestCase):
             "Answer : : B": None,
         }.items():
             self.assertEqual(choice_matches(text, want or "B"), want is not None, text)
+
+    def test_choice_prefers_final_answers_and_skips_quoted_examples(self) -> None:
+        _, score = build_validator("choice")
+        for text, want in (
+            ("Answer: B\nActually, I misread it. Final answer: C", "C"),
+            (CHOICE_INSTRUCTION + "\nAnswer: C", "C"),
+            (CHOICE_INSTRUCTION + "\nC", "C"),
+            (CHOICE_INSTRUCTION + "\n(C)", "C"),
+            (CHOICE_INSTRUCTION + "\nC.", "C"),
+            (CHOICE_INSTRUCTION + "\n`Answer: C`", "C"),
+            ("A. one\nB. two\nC. three\n" + CHOICE_INSTRUCTION + "\nC", "C"),
+            ("A. Mercury\nB. Venus\n" + CHOICE_INSTRUCTION + "\nC. Earth", "C"),
+            ("B. Venus\n```\n" + CHOICE_INSTRUCTION + "\nC. Earth\n```", "B"),
+            ("```\n" + CHOICE_INSTRUCTION + "\n```\nC. Earth", "C"),
+            (CHOICE_INSTRUCTION + "\nA. Canada\nB.U.S.", None),
+            (CHOICE_INSTRUCTION + "\nC. This rules out option **B**.", "C"),
+            ("A. Mercury B. The Moon.\nExample: " + CHOICE_INSTRUCTION, None),
+            ("B. Venus\n```\n" + CHOICE_INSTRUCTION + "\n``` C. Earth\n```", "B"),
+            (CHOICE_INSTRUCTION + "\nA. The most affordable option B. The fastest option", None),
+            (CHOICE_INSTRUCTION + "\nB. The capital is Washington,\nD.C.", "B"),
+            ("A. I cite B. Smith as the primary source.\nExample: " + CHOICE_INSTRUCTION, "A"),
+            ("A. To B. From.\nExample: " + CHOICE_INSTRUCTION, None),
+            (CHOICE_INSTRUCTION + "\nA. I ruled out option B. It is the only viable option.", "A"),
+            (CHOICE_INSTRUCTION + "\nA. Canada,\nB.U.S.,\nC.U.K.", None),
+            ("A. New York B. Los Angeles.\nExample: " + CHOICE_INSTRUCTION, None),
+            ("A. By B. Smith.\nExample: " + CHOICE_INSTRUCTION, "A"),
+            ("```\n" + CHOICE_INSTRUCTION + "\n```\rC. Earth", "C"),
+            (CHOICE_INSTRUCTION + "\nC. Washington, D.C.", "C"),
+            (CHOICE_INSTRUCTION + "\nA. Mercury\n**B.** Venus", None),
+            (CHOICE_INSTRUCTION + "\nA. Mercury __B__. Venus", None),
+            ("A. Per B. Smith, this is correct.\nExample: " + CHOICE_INSTRUCTION, "A"),
+            (CHOICE_INSTRUCTION + "\nD. because it fits", "D"),
+            (CHOICE_INSTRUCTION + "\nA. Mercury\nB. Venus", None),
+            (CHOICE_INSTRUCTION + "\nA. Mercury B. Venus", None),
+            ("A. one\nB. two\nC. three\n" + CHOICE_INSTRUCTION, None),
+            ("A. Mercury; B. Venus; C. Earth " + CHOICE_INSTRUCTION, None),
+            ("A. Mercury B. Venus C. Earth " + CHOICE_INSTRUCTION + "\nB", "B"),
+            ("For example (Answer: B).\nC", "C"),
+            ("Answer: C\nFinal answer: f'(x) = 2x.", "C"),
+            ("Answer: C\nFinal answer: f'", "C"),
+            ("Answer: C\nFinal answer: ‘f’ (frequency).", "F"),
+            ("A. Mercury\nB. Venus\nC. Earth\nFor example 'Answer: b'.\nC", "C"),
+            ("C. This rules out option B. The prompt says, for example 'Answer: B'.", "C"),
+            ('Answer: C\nFinal answer: "i\'m not sure."', "C"),
+            ("Answer: C\nFinal answer: 'i’m not sure.'", "C"),
+            ('Answer: B\nFinal answer: "c."', "C"),
+            ('Answer: B\nFinal answer: "**c**"', "C"),
+            ("Answer: B\n'Final answer: c' (correct)", "C"),
+            ("C. This rules out option D. For example 'Answer: B'.", "C"),
+            ("Answer: C\nFor example 'the final answer is b'.", "C"),
+            ('Answer: B\nAnother name is "Earth"\nFinal answer: c', "C"),
+            ('Answer: B\nAnother name is "Earth" Final answer: c', "C"),
+            ("Answer: C\nFor example:\n```\nFinal answer: B\n```", "C"),
+            ("For example:\n```text\nFinal answer: B\n```\nC", "C"),
+            ("A. Washington, D.C.\nB. Boston\nC. Chicago\n" + CHOICE_INSTRUCTION, None),
+            ("A. Washington, D.C. B. Boston C. Chicago " + CHOICE_INSTRUCTION, None),
+            ('Answer: C\nFor example "\nFinal answer: B\n"', "C"),
+            ("A.U.S.\nB.Canada\nC.Mexico\n" + CHOICE_INSTRUCTION, None),
+            ("C. Unlike A. Smith, D. Jones supports this result. For example 'Answer: B'.", "C"),
+            ("A. Mercury B. Venus " + CHOICE_INSTRUCTION, None),
+            ('Answer: B\nThe prompt uses the words "for example"\nFinal answer: C', "C"),
+            ("A. This coin dates to 44 B.C. For example 'Answer: B'.", "A"),
+            ("B. Venus C. Earth D. Mars " + CHOICE_INSTRUCTION, None),
+            ("B. Venus C. Earth " + CHOICE_INSTRUCTION, None),
+            ("B. Venus C. Earth D. Mars For example 'Answer: B'.", None),
+            ("A.U.S.\nB.Canada\nC.Mexico\nFor example 'Answer: B'.", None),
+            ('Answer: C\nFor example“Final answer: B”.', "C"),
+            ("Answer: C\nFor example‘Final answer: B’.", "C"),
+            ('C. The instructions say: "' + CHOICE_INSTRUCTION + '"', "C"),
+            ("B.\nBoth C. elegans and D. melanogaster are model organisms. For example 'Answer: A'.", "B"),
+            ("A. Canada B.U.S. C. Mexico For example 'Answer: B'.", None),
+            ("A. Mercury\n\n" + CHOICE_INSTRUCTION, None),
+            ("A. Mercury\n\n" + CHOICE_INSTRUCTION + "\nC", "C"),
+            ("A. It was built in 44 B.C. C. Smith dates it to the late Republic. For example 'Answer: B'.", "A"),
+            ("A. 400 B.C. B. 200 A.D. For example 'Answer: B'.", None),
+            ("A. 400 B.C.E. B. 200 A.D. For example 'Answer: B'.", None),
+            ("A) Canada B)U.S. For example 'Answer: B'.", None),
+            ("A. budding yeast B.C. elegans C.D. melanogaster " + CHOICE_INSTRUCTION, None),
+            ("A. budding yeast B.C. elegans C.D. melanogaster " + CHOICE_INSTRUCTION + "\nB", "B"),
+            ("A. This coin dates to 44 B.C.\nThe directions say: " + CHOICE_INSTRUCTION, "A"),
+            ("B. Venus C. Earth\t" + CHOICE_INSTRUCTION, None),
+            ("B. Venus C. Earth\t" + CHOICE_INSTRUCTION + "\nD", "D"),
+            ("A. Run the command below:\n```echo hello```\n" + CHOICE_INSTRUCTION, None),
+            ("B. Venus C. Earth\n(our home planet) " + CHOICE_INSTRUCTION, None),
+            ("B. Venus C. Earth\n(our home planet) " + CHOICE_INSTRUCTION + "\nD", "D"),
+            ("A. Print a literal \\` character.\n" + CHOICE_INSTRUCTION.replace("'", "`"), None),
+            ("B. I agree with C. Smith.\nThe directions say: " + CHOICE_INSTRUCTION, "B"),
+            ("A. I agree with B. Smith.\nThe directions say: " + CHOICE_INSTRUCTION, "A"),
+            ("A. Use `C:\\` as the root.\n" + CHOICE_INSTRUCTION.replace("'", "`"), None),
+            ("A. Dear Sir, B. Dear\nSir: " + CHOICE_INSTRUCTION, None),
+            ("A. Dear Sir, B. Dr.\nSmith: " + CHOICE_INSTRUCTION, None),
+            ("A. Use the template literal `` `a\\`b` ``.\n" + CHOICE_INSTRUCTION.replace("'", "`"), None),
+            ("A. Print:\n```text\none ` literal\n```\n" + CHOICE_INSTRUCTION.replace("'", "`"), None),
+            ("B. **I agree with C. Smith.**\nThe directions say: " + CHOICE_INSTRUCTION, "B"),
+            ("B. I agree with C. Smith\nThe directions say: " + CHOICE_INSTRUCTION, "B"),
+            ("B. **I agree with C. Smith.**\nThey wrote: " + CHOICE_INSTRUCTION, "B"),
+            ("B. I agree with C. Smith.\nReminder: " + CHOICE_INSTRUCTION, "B"),
+            ("A. Red B. Blue\nThe directions say: " + CHOICE_INSTRUCTION, None),
+            ("A. Mercury B. Venus.\nExample: " + CHOICE_INSTRUCTION, None),
+            ("A. I agree with B. Smith.\nExample: " + CHOICE_INSTRUCTION, "A"),
+            ("C. Mercury.\n```The `instructions` say:\n" + CHOICE_INSTRUCTION + "```", "C"),
+            ("A. Run:\n```The `instructions` say:```\n" + CHOICE_INSTRUCTION, None),
+            ("C. Mercury.\n````text\n```\n" + CHOICE_INSTRUCTION + "\n````", "C"),
+            ("C. Mercury.\n```\n" + CHOICE_INSTRUCTION + "\n```", "C"),
+            ("C. Mercury.\n~~~text\nThe directions read:\n" + CHOICE_INSTRUCTION + "\n~~~", "C"),
+            ("A.Mercury\nB.Venus\n" + CHOICE_INSTRUCTION, None),
+            ("A)One; B)Two " + CHOICE_INSTRUCTION, None),
+            ("Final answer: C", "C"),
+            ("Final answer: B\n**Final answer:** C", "C"),
+            ("Answer: B\nFinal answer: c", "C"),
+            ("Answer: B\nFiNaL AnSwEr: C", "C"),
+            ("Answer: B\nFINAL ANSWER IS C", "C"),
+            ('Answer: B\nFinal answer: "C".', "C"),
+            ("Answer: B\nMy final answer is `Answer: C`.", "C"),
+            ("Answer: B\nFinal answer is a possibility", "B"),
+            ("For this example, the answer is C.", "C"),
+            ("Answer: B\nIn this example, the final answer is C.", "C"),
+            ("This is a simple example\nFinal answer: C", "C"),
+            ("Answer: B\nFinal answer: **(C)**", "C"),
+            ("Example answer: B\nAnswer: C", "C"),
+            ("Example: ‘Final answer: B.’ Answer: C", "C"),
+            ("For example ' Answer: B '.\nAnswer: C", "C"),
+            ('Answer: C\nExample: "**Final answer: B**"', "C"),
+            ('Example:\n"Final answer: B"\nAnswer: C', "C"),
+            ("Answer: C\nThe example was 'Final answer: B '", "C"),
+            ("Answer: C\nFor example, the final answer is B.", "C"),
+            ("Answer: C\nAs an example, 'Final answer: B'.", "C"),
+            ("Answer: C\nFor example, (Final answer: B).", "C"),
+            ('C. The prompt uses this format, for example, the answer is "B".', "C"),
+            ('Answer: B\nFinal answer: "c" (Mercury).', "C"),
+            ("Answer: C\ne.g., `Final answer: B`", "C"),
+            ("My final answer is `Answer: C`.", "C"),
+            ("My response is 'Answer: C'.", "C"),
+            ("'Answer: C'.", "C"),
+            ("Answer: B\n'Final answer: C'.", "C"),
+            ("My answer is 'Answer: B'. Final answer: C", "C"),
+            ("Example: 'Answer: B'\nC is one option", None),
+            ("Example: 'Answer: B'\nA. first\nB. second", None),
+            ("Explanation only\nC", None),
+            ("Answer: B ... Answer: C", "B"),
+            ("Answer: B\nThe semifinal answer: C", "B"),
+            ("Answer: B\nFinal AnswerC", "B"),
+            ("'Answer: B'", "B"),
+            ("'Answer: I'", "I"),
+            ("Answer: I'm not sure", None),
+            ("Answer: i'm not sure", None),
+            (CHOICE_INSTRUCTION, None),
+        ):
+            with self.subTest(text=text):
+                for key in LETTERS:
+                    self.assertEqual(score(text, key), float(key == want))
 
     def test_math_equivalence(self) -> None:
         self.assertEqual(extract_math_answer(r"So $\boxed{\frac{1}{2}}$."), r"\frac{1}{2}")
@@ -287,6 +482,182 @@ class ValidatorTests(unittest.TestCase):
         _, m_scorer = build_validator("math")
         self.assertEqual(m_scorer("#### 72", "Natalia...\n#### 72"), 1.0)
         self.assertEqual(m_scorer("#### 70", "#### 72"), 0.0)
+
+    def test_math_accepts_the_answer_notation_evals_accept(self) -> None:
+        for output, reference in (
+            ("30", r"30^\circ"),
+            (r"30^{\circ}", "30"),
+            ("30°", "30 degrees"),
+            ("30 deg", "30"),
+            ("degrees", "degrees"),
+            (r"\frac{4}{3}", r"\frac43"),
+            (r"\frac{5}{9}", r"\frac 59"),
+            ("0.25", r"\dfrac14"),
+            (r"\frac{270}{7}", r"\frac{270}7\text{ degrees}"),
+            ("2.5", r"\frac 12 5"),
+            (r"2\frac12", "2.5"),
+            ("5", "x=5"),
+            ("y = -2x", "-2x"),
+            ("x_{1} = 3", "3"),
+            ("30", r"30\text{degrees}"),
+            ("2.5", r"2\dfrac1{ 2 }"),
+            ("0.25", r"\frac{\frac12}{2}"),
+            (r"2\pi", r"\frac\pi12"),
+            (r"3\sqrt{2}", r"\sqrt23"),
+            (r"\frac{\sqrt{3}}{2}3", r"\frac{\sqrt{3}}23"),
+            ("30", r"30\circ"),
+            (r"x=\frac12", "x=0.5"),
+            ("0.5 = x", "x=0.5"),
+            ("10", "√100"),
+            (r"\sqrt{2.5}", "√2.5"),
+            ("10", "√1e2"),
+            ("100", "√10,000"),
+            ("30", r"30\text{degrees}."),
+            ("0.5", r"\frac{ 2\frac{1}{2}}{5}"),
+            ("0.5", r"\frac١٢"),
+        ):
+            with self.subTest(output=output, reference=reference):
+                self.assertTrue(math_equivalence_matches(rf"\boxed{{{output}}}", reference))
+        for output, reference in (
+            ("30", "30degrees"),
+            ("30", "30deg"),
+            ("0.5", r"\frac12" + "+0" * 2_050),
+            ("31", r"30^\circ"),
+            ("30", r"30^\CIRC"),
+            ("2.4", r"\frac 12 5"),
+            (r"\frac{3}{4}", r"\frac43"),
+            ("x=5", "y=5"),
+            ("6", "x=5"),
+            ("5", "2x=5"),
+            ("5", "x=y=5"),
+            ("1", r"2\dfrac1{ 2 }"),
+            (r"\frac{\pi}{12}", r"\frac\pi12"),
+            (r"\sqrt{23}", r"\sqrt23"),
+            ("x=0.5", "y=0.5"),
+            ("0", "√100"),
+            ("fg", r"f\circ g"),
+            ("second", r"\text{second degree}"),
+            ("X = 0.5", "x = 1/2"),
+            ("X = 0.5", "x = 0.5"),
+            ("(f+g) h", r"(f+g)\circ h"),
+            ("0.5 = x <", "x <= 1/2"),
+            ("x = 2²", "x = 4"),
+        ):
+            with self.subTest(output=output, reference=reference):
+                self.assertFalse(math_equivalence_matches(rf"\boxed{{{output}}}", reference))
+
+    def test_math_limit_applies_to_the_extracted_answer(self) -> None:
+        exact = "1" + "+0" * 2046 + "+00"
+        self.assertEqual(len(exact), 4096)
+        self.assertTrue(math_equivalence_matches("reasoning " * 500 + rf"\boxed{{{exact}}}", "1"))
+        self.assertFalse(math_equivalence_matches(exact + "0", "1"))
+        self.assertFalse(math_equivalence_matches("1", exact + "0"))
+        nested = "1"
+        for _ in range(32):
+            nested = rf"\sqrt{{\frac{{{nested}}}{{1}}}}"
+        started = time.monotonic()
+        self.assertTrue(math_equivalence_matches(nested, nested))
+        self.assertLess(time.monotonic() - started, 5.0)
+
+    def test_coordinate_values_and_interval_boundaries(self) -> None:
+        for answer, reference, expected in (
+            ("[P(A|B)+1,100.5]", "[P(A|B)+1, 100.5]", True),
+            ("[P(A|B)+1,100.5]", "[P(A|B)+1100.5]", False),
+            ("[(1,100.5+0)]", "[(1,100.5)]", True),
+            ("[(1,100.5+0)]", "[(1100.5)]", False),
+            ("[(1,100.5+0)]", "(1,100.5)", False),
+            ("(X,)", "(x,)", False),
+            ("(X,)", "(X,)", True),
+            ("[(X,1)]", "[(x,1)]", False),
+            ("[|(2)+1,000|]", "[|(2)+1000|]", True),
+            ("[(1e-2,300)]", "[(1e-2, 300)]", True),
+            ("[(1e-2,300)]", "[(1e-2300)]", False),
+            (r"(1,000\frac{1}{\sqrt{4}})", "(1,0)", False),
+            (r"(1,000\frac{1}{\sqrt{4}})", r"1000\frac{1}{\sqrt{4}}", True),
+            ("(x_1E3, 2, 3)", "(x_1e3, 2, 3)", False),
+            ("(2.5E+3,123)", "(2500, 123)", True),
+            ("(1e2,300)", "(1e2300)", False),
+            ("(x_12E3, 2, 3)", "(x_12e3, 2, 3)", False),
+            ("(1E3x, 2, 3)", "(1e3x, 2, 3)", True),
+            ("[(1,100+0)]", "[(1100+0)]", True),
+            ("[(1, 100+0)]", "[(1,100)]", True),
+            ("[(1,234*2)]", "[(1234*2)]", True),
+            ("[(1,000.5*2)]", "[(1000.5*2)]", True),
+            ("[(1,000.5*2)]", "[(1, 1)]", False),
+            ("[(1,000*2)]", "[(1000*2)]", True),
+            ("[(1,000*2)]", "[(1, 0)]", False),
+            ("[(2+1,000)]", "[(2+1000)]", True),
+            ("(1,100.5+0)", "(1, 100.5)", True),
+            ("(1E-3, 2, 3)", "(1e-3, 2, 3)", True),
+            ("(1.25E+2, 2, X)", "(1.25e+2, 2, X)", True),
+            ("(1E-3, 2, X)", "(1e-3, 2, x)", False),
+            ("(E, 2, X)", "(e, 2, X)", False),
+            ("[(1,100.5)]", "[(1100.5)]", False),
+            ("[(1,100.5)]", "[(1, 100.5)]", True),
+            ("[(1,100)]", "[(1, 100)]", True),
+            ("[|1,000|]", "[|1000|]", True),
+            ("[|1|,100.5+0)", "[|1|,100.5)", True),
+            ("(-Infinity, 0]", "(-infinity, 0]", True),
+            ("[-INF,2)", r"[-\infty, 2)", True),
+            ("(-∞, 0]", "(-Infinity,0]", True),
+            ("(-Infinity,0]", "(Infinity,0]", False),
+            ("(1,)", "(1,)", True),
+            ("(1,)", "(1)", False),
+            ("(1,)", "(1,0)", False),
+            ("[1,100.5+0)", "[1,100.5)", True),
+            ("[1,100.5+0)", "[1,100.5]", False),
+            ("[1,100+1]", "[1,101]", True),
+            ("((1,100.5))", "((1,100.50))", True),
+            ("x=(([1,100.5+0)))", "[1,100.50)", True),
+            ("((1,100.5])", "(1, 100.5)", False),
+            ("((1,100.5))", "((1, 100.50))", True),
+            ("((1,100.5))", "(1, 100.50)", True),
+            ("((1,100.5))", "1100.5", False),
+            ("(X, 1/2)", "(x, 0.5)", False),
+            ("(X, 1/2)", "(X, 0.5)", True),
+            ("(X, 1/2)", "(x, 1/2)", False),
+            ("[1,100.5]", r"[1,100\frac{1}{2}]", True),
+            ("[1, 100.5]", r"[1,100\frac{1}{2}]", True),
+            (r"(1,100\frac{2}{4})", r"(1,100\frac{1}{2})", True),
+            ("x=(√4,300.5)", r"(2,300\frac12)", True),
+            ("[1,100.5)", "[1,1005e-1)", True),
+            ("[1,100.5]", "[1,100.5)", False),
+            ("(1,100.5)", "1100.5", False),
+            ("(1,100.5)", "(100.5,1)", False),
+            ("(1,100.5)", r"(1,100\frac13)", False),
+            ("((1,100))", "1100", False),
+            ("(2+1,000)", "1002", True),
+            ("(1,000*2)", "2000", True),
+            ("(1,100.5e0)", "(1, 100.5)", True),
+            ("1,100.5", "1100.5", True),
+            (r"(\frac{1,000}{2})", "500", True),
+        ):
+            with self.subTest(answer=answer, reference=reference):
+                self.assertEqual(math_equivalence_matches(answer, reference), expected)
+                self.assertEqual(math_equivalence_matches(reference, answer), expected)
+
+    def test_math_equivalence_preserves_compact_pairs(self) -> None:
+        _, reward = build_validator("math")
+        for output, reference, expected in (
+            (r"\boxed{(1, 100)}", "(1,100)", 1.0),
+            (r"\boxed{(1,100)}", "(1,100)", 1.0),
+            (r"\boxed{1100}", "(1,100)", 0.0),
+            ("x=(1,100)", "1100", 0.0),
+            ("(1,100)", "x=(1,100)", 1.0),
+            ("(1,100) = x", "x = (1, 100)", 1.0),
+            ("(- 1,100)", "x=(-1,100)", 1.0),
+            ("(√4,300)", "√4300", 0.0),
+            ("x = (√4,300)", "(√4, 300)", 1.0),
+            (r"√2\frac{1}{2}", r"\sqrt{2}/2", 1.0),
+            ("√9%", "0.03", 1.0),
+            (r"(1,100\frac{1}{2})", "1100.5", 0.0),
+            (r"x=(1,100\frac12)", r"(1, 100\frac{1}{2})", 1.0),
+            (r"√ 2\frac12", r"\sqrt{2}/2", 1.0),
+            (r"√10,000\frac12", "50", 1.0),
+            ("1100", "1,100", 1.0),
+        ):
+            with self.subTest(output=output, reference=reference):
+                self.assertEqual(reward(output, reference), expected)
 
 
 class GRPOUnitTests(unittest.TestCase):

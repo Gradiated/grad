@@ -466,6 +466,10 @@ class PlacementTests(TempDirCase):
             with self.assertRaisesRegex(RuntimeError, "missing framework"):
                 placement.preview_metal("mps")
 
+    def test_local_plan_suppresses_hosted_duration(self):
+        plan = direct.plan({"warnings": [], "estimated_duration_s": 42}, placement.Device("mps", "Apple Metal"))
+        self.assertEqual(plan["estimated_duration_s"], 0)
+
     def test_mac_local_estimate_takes_precedence_over_catalog_minimum(self):
         gpu = placement.Device("mps", "Apple Metal", 8)
         plan = direct.plan({"warnings": [], "min_gpu_memory_gb": 16, "local_data": {}}, gpu)

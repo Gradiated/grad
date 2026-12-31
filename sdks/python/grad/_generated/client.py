@@ -2069,6 +2069,7 @@ RouterSplitCounts = TypedDict(
 Run = TypedDict(
     "Run",
     {
+        "local_workspace": "NotRequired[bool]",
         "compute": "NotRequired[str]",
         "cancel_requested": "NotRequired[bool]",
         "dataset_sha256": "NotRequired[str]",
@@ -3610,7 +3611,7 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "RouterReport": frozenset({"backbone", "calibration", "data", "head", "training", "version"}),
     "RouterSessionSkew": frozenset({"max_session_records", "top_session_share", "unique_sessions"}),
     "RouterSplitCounts": frozenset({"heldout_groups", "selection_groups", "train_groups"}),
-    "Run": frozenset({"artifact_id", "attempt", "autoscaling", "cancel_requested", "checkpoint_evals", "compute", "console_url", "cost_usd", "created_at", "current_step", "dataset_id", "dataset_name", "dataset_sha256", "dataset_version", "error", "eval_report", "finished_at", "id", "last_interruption", "latest_metric", "max_attempts", "max_cost_usd", "min_gpu_memory_gb", "name", "phase", "phase_since", "price_per_million_tokens", "project_id", "queue_message", "queue_position", "recipe_kind", "resolved_config", "status", "tokens_processed", "total_steps", "updated_at", "warnings", "workers_online", "workspace_id"}),
+    "Run": frozenset({"artifact_id", "attempt", "autoscaling", "cancel_requested", "checkpoint_evals", "compute", "console_url", "cost_usd", "created_at", "current_step", "dataset_id", "dataset_name", "dataset_sha256", "dataset_version", "error", "eval_report", "finished_at", "id", "last_interruption", "latest_metric", "local_workspace", "max_attempts", "max_cost_usd", "min_gpu_memory_gb", "name", "phase", "phase_since", "price_per_million_tokens", "project_id", "queue_message", "queue_position", "recipe_kind", "resolved_config", "status", "tokens_processed", "total_steps", "updated_at", "warnings", "workers_online", "workspace_id"}),
     "RunCounts": frozenset({"by_status", "total"}),
     "RunEventsPage": frozenset({"data", "next_cursor", "run_id", "status", "tail_cursor"}),
     "RunExample": frozenset({"decision", "embedding", "fold", "id", "messages", "record_id", "router", "session_id", "truncated"}),
