@@ -1,21 +1,21 @@
 {
-  "version": "0.13.1",
+  "version": "0.14.0",
   "assets": {
     "x86_64-linux": {
       "name": "grad-x86_64-unknown-linux-musl.tar.gz",
-      "sha256": "15d6f7b5d1e0a2771a35a93d26c6459dc6f5fed7b87045c551d7bfdb0732969e"
+      "sha256": "e768f36100571bb8bec9103e7b801204dd903abe3236e44691aba94ebf1eaaae"
     },
     "aarch64-linux": {
       "name": "grad-aarch64-unknown-linux-musl.tar.gz",
-      "sha256": "5ac504f66886bf25807a7b2394755899802a65144982e02583b66aca2b9c4e0e"
+      "sha256": "0c9b5080f1dd6c54cda532aa50bb3c02f8a2e9ca6296ac866660e94b5fff7da0"
     },
     "x86_64-darwin": {
       "name": "grad-x86_64-apple-darwin.tar.gz",
-      "sha256": "0462bffee98e47c29198c214016be5c8373fc37a002c32bef1b71f1a618f13c1"
+      "sha256": "9655025d64a4166abedcdd2891f9c236e03e657799672630ad8ae820d08e6578"
     },
     "aarch64-darwin": {
       "name": "grad-aarch64-apple-darwin.tar.gz",
-      "sha256": "3f4cf1dfd3e68f22716532af6841e67d109229eac7275173fc51f884334a245e"
+      "sha256": "2706e1f7924fc49ac1773c02be37b22905611233d6ce97233cd1e70ce760b1b7"
     }
   }
 }
