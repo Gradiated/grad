@@ -284,9 +284,9 @@ services:
 
   # The observability profile runs Prometheus and Grafana with the grad
   # dashboards, on loopback only and memory-capped.
-  prometheus:
+  check-metrics-token:
     profiles: ["observability"]
-    image: prom/prometheus:v3.15.1@sha256:fa3302279710be2f21a8301ec17a8b4f2301fd829bd113839b3b6b02b6f191a2
+    image: &prometheus-image prom/prometheus:v3.15.1@sha256:fa3302279710be2f21a8301ec17a8b4f2301fd829bd113839b3b6b02b6f191a2
     entrypoint:
       - /bin/sh
       - -ec
@@ -295,8 +295,19 @@ services:
           echo "Set a non-empty GRAD_METRICS_TOKEN for the observability profile." >&2
           exit 1
         fi
-        exec /bin/prometheus "$$@"
-      - prometheus
+    secrets:
+      - metrics-token
+    network_mode: none
+    security_opt:
+      - no-new-privileges:true
+    restart: "no"
+
+  prometheus:
+    profiles: ["observability"]
+    image: *prometheus-image
+    depends_on:
+      check-metrics-token:
+        condition: service_completed_successfully
     command:
       - --config.file=/etc/prometheus/prometheus.yml
       - --storage.tsdb.path=/prometheus
@@ -314,7 +325,7 @@ services:
       - grad-prometheus:/prometheus
     security_opt:
       - no-new-privileges:true
-    restart: "on-failure:3"
+    restart: unless-stopped
 
   grafana:
     profiles: ["observability"]

@@ -453,11 +453,12 @@ Sign in from the CLI with `grad login --base-url https://grad.internal.example -
 
 Before upgrading a standalone server that serves `/metrics` or `/metrics/queue` on the API port, set `METRICS_TOKEN` and configure Prometheus and KEDA to send the same bearer token. For anonymous scrapes, set `METRICS_PORT` and restrict that listener to the monitoring network.
 
-**Compose:** Export a dedicated random `GRAD_METRICS_TOKEN` before starting the `observability` profile. Compose passes it to the server as `METRICS_TOKEN` and mounts it as a secret for the bundled Prometheus. External scrapers can keep the published API port and must send the same bearer token. Without the token, the default Compose stack serves neither metrics route. Compose requires the variable for the observability profile. Prometheus retries failed starts up to three times. After a Docker daemon restart, bring the profile up again.
+**Compose:** Export a dedicated random `GRAD_METRICS_TOKEN` before starting the `observability` profile. Compose passes it to the server as `METRICS_TOKEN` and mounts it as a secret for the bundled Prometheus. External scrapers can keep the published API port and must send the same bearer token. Without the token, the default Compose stack serves neither metrics route.
 
 To rotate `GRAD_METRICS_TOKEN`, export the new value and update any external scrapers. Recreate both running services so Prometheus reloads its mounted secret. A normal `up -d` can leave Prometheus using the old token and receiving HTTP 401. Reuse the original project name, Compose files in order, profiles, environment files and environment variables, including any overrides such as `-f server/docker-compose.dev-models.yml --profile dev-models`. For the base stack, run this from the repository root.
 
 ```bash
+docker compose -f server/docker-compose.yml --profile observability run --rm check-metrics-token &&
 docker compose -f server/docker-compose.yml --profile observability up -d --no-deps --force-recreate grad-server prometheus
 ```
 
