@@ -35,14 +35,14 @@ async fn forward(
     Path(params): Path<HashMap<String, String>>,
     input: Option<Json<Value>>,
 ) -> Result<(StatusCode, Json<Value>)> {
-    if state.cloud.is_none() {
+    let Some(cloud) = &state.cloud else {
         return Err(Problem::new(
             StatusCode::NOT_FOUND,
             "deploy_unavailable",
             "Deploy unavailable",
             "This server is self-hosted. Download the artifact to serve it.",
         ));
-    }
+    };
     let raw = token(&headers)?;
     if raw.kind != TokenKind::Access {
         return Err(Problem::new(
@@ -51,6 +51,10 @@ async fn forward(
             "Use the Cloud API",
             "Deploy using a login session or use your API key with the Cloud API.",
         ));
+    }
+    // A training delegation must never be exchanged for model access.
+    if !cloud.is_login(&headers).await? {
+        return Err(super::forbidden_scope());
     }
     let mut url = transport::internal("/api/internal/v1/training/workspaces")?;
     let route = path.as_str();

@@ -9,7 +9,9 @@ Cloud mode configures `grad-server` as the training plane for Gradiated Cloud. E
 | `AUTH_MODE=cloud` | auth | Validates API keys via a Cloud key lookup and `grada_` access tokens via JWKS and a membership lookup. `/v1/keys` manages product API keys ([API keys from the CLI](#api-keys-from-the-cli)). |
 | `GRAD_CLOUD_AUTH_DATABASE_URL` | `AUTH_MODE=cloud` | Postgres URL for the product database. The `grad_auth_reader` role needs schema usage and `EXECUTE` on the two lookup functions below. Verified by `PGSSLROOTCERT` like `DATABASE_URL` ([Postgres TLS](SELF_HOSTING.md#postgres-tls)). |
 | `GRAD_CLOUD_AUTH_POOL_SIZE` | Optional | Maximum product auth connections per API process (1–10, default 10 when unset or blank). Set this in Helm with `api.env.GRAD_CLOUD_AUTH_POOL_SIZE: "1"`. Budget for all replicas, including surge and draining pods, against the shared role limit. Startup validates the size. Connections open lazily. Cloud lookups use transaction-local PostgreSQL limits of 2.5s per statement and 3s idle in a transaction. The client also enforces a 3s deadline for the whole transaction after checkout. Timeouts return 503. A disconnected request retains its slot until cleanup completes or the deadline expires. Only connections without confirmed cleanup are discarded. This leaves the main database pool unchanged. |
-| `GRAD_CLOUD_JWKS_URL` | `AUTH_MODE=cloud` | The product API's JWKS (`/api/auth/jwks`), which signs every Cloud token. |
+| `GRAD_CLOUD_JWKS_URL` | `AUTH_MODE=cloud` | The product API's JWKS (`/api/auth/jwks`) for logins, service tokens and product-issued delegation. |
+| `GRAD_CLOUD_MCP_ISSUER_MODE` | Optional | `off` (default) accepts MCP delegation only from the product API. `compat` accepts either issuer during migration. `private-only` requires the private issuer for MCP delegation. |
+| `GRAD_CLOUD_MCP_JWKS_FILE` | `compat` or `private-only` | Absolute path to a read-only mount of the private issuer's public ES256 JWKS. Omit in `off` mode. Invalid configurations fail startup. |
 | `GRAD_CLOUD_JWT_ISSUER` | `AUTH_MODE=cloud` | Expected `iss` claim (the product API's URL, e.g. `https://api.gradiated.com`). |
 | `GRAD_CLOUD_TRAINING_AUDIENCE` | `AUTH_MODE=cloud` | The `aud` of access tokens for grad, its resource URI. Default: `GRAD_CLOUD_JWT_ISSUER`. |
 | `GRAD_CLOUD_USER_CLIENTS` | `AUTH_MODE=cloud` | Comma-separated client IDs for direct user tokens. When unset, grad-server allows `grad-cli` and `gradiated-console`. An explicitly empty environment variable rejects all direct clients. Helm omits the variable when `cloud.userClients` is empty. MCP delegation is checked separately. |
@@ -67,7 +69,7 @@ JWTs by default. The current image ignores this setting.
 Bearer tokens on `/v1` are resolved in order:
 
 1. **`gradr_` refresh tokens**: `401 invalid_token` before any lookup. Refresh tokens are only ever sent to the token endpoint.
-2. **`grada_` access tokens** for the training audience are verified locally against `GRAD_CLOUD_JWKS_URL`. For both direct and MCP-delegated user tokens, grad-server checks workspace membership and role through `public.grad_lookup_member_v1`. See the access token rules below.
+2. **`grada_` access tokens** for the training audience are verified locally against the configured issuer's keys. For both direct and MCP-delegated user tokens, grad-server checks workspace membership and role through `public.grad_lookup_member_v1`. See the access token rules below.
 3. **Bare JWTs** are no longer accepted as session credentials on `/v1`. The old `GRAD_CLOUD_LEGACY_USER_JWTS` setting has no effect. If a previous login returns `401`, run `grad login` again or refresh the console session.
 4. **Worker credentials** (`static`, `kubernetes`, or `lease`).
 5. **`grad_` API keys** looked up by digest with `public.grad_lookup_key_v1`.
@@ -103,11 +105,19 @@ After `grad login`, `grad keys create --name NAME [--expires-in 30d]`, `grad key
 - The product stores the `Idempotency-Key` on the key. A create retried with the same one (say, after a slow product response) gets `409 idempotency_replay_unavailable` and makes no second key; the first key's secret is gone, so list the keys and revoke it if you do not have it. Members may revoke only their own keys (`403`); a missing key, or one in another workspace, is `404 key_not_found`.
 - Product API errors pass through with their status and code. Unreachable, or a product 401 or 5xx, is `503`.
 
+### Migrating MCP delegation
+
+Only the `training:mcp` delegation can use `https://auth.gradiated.svc`. The private token must also have `azp=service:mcp`, a token ID, a start time and a lifetime of at most 300 seconds. A five-second clock allowance applies to start times only. Credentials with additional resource or sender restrictions are rejected. Direct logins and internal service grants continue to require the product issuer. Deployment and key management require a direct login.
+
+1. Mount dedicated public keys disjoint from the product keys and roll every Grad replica to `compat` before switching MCP. The private exchange must target the configured training audience, which is the product issuer URL for this exchange.
+2. Confirm delegated requests succeed with current members and fail with removed members. Switch MCP to private issuance. Drain all old senders and allow the last product tokens to expire, including clock skew, before rolling Grad to `private-only`.
+3. Rotate keys by rolling Grad with both public keys first, switching the signer, then removing the old key and restarting replicas after outstanding tokens expire. To roll back a healthy migration, restore `compat` on all replicas before switching MCP back. Do not restore trust in a compromised issuer.
+
 ### Access tokens (`grada_`) and roles
 
-The product API issues them ([`docs/AUTH_TOKENS.md`](https://github.com/Gradiated/gradiated/blob/main/docs/AUTH_TOKENS.md) §4 in Gradiated/gradiated); `grad login` stores them.
+The product API issues login tokens ([`docs/AUTH_TOKENS.md`](https://github.com/Gradiated/gradiated/blob/main/docs/AUTH_TOKENS.md) §4 in Gradiated/gradiated); `grad login` stores them.
 
-- `grada_` + a JWT, sent via `Authorization: Bearer` (never cookies). The header has `alg` exactly `ES256`, `typ` exactly `at+jwt` and a `kid`; then `iss = GRAD_CLOUD_JWT_ISSUER`, `aud` exactly `GRAD_CLOUD_TRAINING_AUDIENCE` (one audience), `exp` within 60 s skew, `iat` at most 60 s ahead, and `exp - iat` at most 600 s.
+- Product tokens use `grada_` + a JWT, sent via `Authorization: Bearer` (never cookies). The header has `alg` exactly `ES256`, `typ` exactly `at+jwt` and a `kid`; then `iss = GRAD_CLOUD_JWT_ISSUER`, `aud` exactly `GRAD_CLOUD_TRAINING_AUDIENCE` (one audience), `exp` within 60 s skew, `iat` at most 60 s ahead, and `exp - iat` at most 600 s.
 - Both direct and delegated user tokens require UUIDs for the user (`sub`), workspace (`ws`) and organization (`org`). Service subjects (`sub = service:<name>`) are rejected on the public API.
 - Direct tokens require a `client_id` allowed by `GRAD_CLOUD_USER_CLIENTS`, the `training` scope and no `act` claim.
 - The only accepted delegation has `client_id` and `act.sub` both set to `service:mcp` and exactly one token scope, `training:mcp`. Even for admins, this grants only `datasets:read`, `datasets:write`, `runs:read`, `runs:write` and `artifacts:read`. These permissions apply to every route that accepts them. For example, `runs:read` permits reading workspace usage and `runs:write` permits creating evals.
@@ -121,7 +131,7 @@ SELECT user_id::text, workspace_id::text, organization_id::text,
 
 No row is `401`; `status` other than `active` (membership or organization inactive, workspace archived) is `403 workspace_suspended`; an `organization_id` other than the token's `org` is `401`.
 
-- JWKS refreshes in the background every 10 min and on unknown `kid` (throttled to 30 s); one key set serves every verifier.
+- The product JWKS refreshes on unknown `kid` (throttled to 30 s). The private JWKS is loaded once at startup and has no network fallback.
 - tests/fixtures/auth-tokens/tokens.json holds valid tokens and every negative case, signed by a throwaway key, for any verifier to test against.
 
 | Role | Effective scopes |

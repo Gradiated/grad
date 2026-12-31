@@ -17,6 +17,7 @@ pub(crate) struct Cloud {
     db: Store,
     schema: String,
     verifier: Verifier,
+    delegation: delegation::Delegation,
     clients: Vec<String>,
 }
 
@@ -108,6 +109,7 @@ impl Cloud {
                         "GRAD_CLOUD_AUTH_POOL_SIZE must be an integer from 1 to 10",
                     ))?,
             )?,
+            delegation: delegation::Delegation::read(get, &issuer, &audience)?,
             verifier: Verifier::new(keys, Expected::new(issuer, audience)),
             clients: get("GRAD_CLOUD_USER_CLIENTS")
                 .unwrap_or_else(|| "grad-cli,gradiated-console".into())
@@ -136,27 +138,20 @@ impl Cloud {
     /// Whether the request carries a direct login (see `is_direct`).
     pub(crate) async fn is_login(&self, headers: &HeaderMap) -> Result<bool> {
         let raw = token(headers)?;
-        Ok(raw.kind == TokenKind::Access && self.is_direct(&self.verify(raw.secret).await?))
+        Ok(raw.kind == TokenKind::Access && self.verify_user(raw.secret).await?.act.is_none())
     }
     pub(crate) async fn authenticate(&self, headers: &HeaderMap) -> Result<Principal> {
         let raw = token(headers)?;
         let (row, limit) = match raw.kind {
             TokenKind::Access => {
-                let p = self.verify(raw.secret).await?;
+                let p = self.verify_user(raw.secret).await?;
                 let (Subject::User(user), Some(ws), Some(org)) = (&p.subject, p.ws, p.org) else {
                     return Err(unauthorized());
                 };
-                let direct = self.is_direct(&p);
-                let mcp = p.client_id == "service:mcp"
-                    && p.act.as_deref() == Some("service:mcp")
-                    && p.scopes == ["training:mcp"];
-                if !direct && !mcp {
-                    return Err(unauthorized());
-                }
                 let row=self.db.auth_query_opt(format!("SELECT workspace_id::text,role,status,NULL::text[],'user:'||user_id::text,workspace_name FROM {}.grad_lookup_member_v1($1::text::uuid,$2::text::uuid)
                     WHERE organization_id=$3::text::uuid AND user_id=$1::text::uuid AND workspace_id=$2::text::uuid LIMIT 1",self.schema),
                     [user.to_string(),ws.to_string(),org.to_string()]).await?;
-                (row, mcp)
+                (row, p.act.is_some())
             }
             TokenKind::Refresh => return Err(unauthorized()),
             TokenKind::Unknown
@@ -389,6 +384,7 @@ pub(crate) async fn service(
     cloud.verify_service(raw.secret, route).await
 }
 
+mod delegation;
 mod deployments;
 pub(crate) mod keys;
 mod transport;
