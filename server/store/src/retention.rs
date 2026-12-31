@@ -95,6 +95,9 @@ impl Store {
         if busy.get::<_, bool>(0) {
             return Ok(false);
         }
+        if crate::purge::enabled() && uuid::Uuid::parse_str(ws).is_ok() {
+            crate::purge::record_deletion(tx, ws, id).await?;
+        }
         tx.execute("INSERT INTO grad_content_cleanup(key)
           SELECT CASE WHEN position('/' in key)=0 THEN $2||'/'||key ELSE key END
           FROM grad_dataset_parts WHERE dataset_id=$1 AND key IS NOT NULL

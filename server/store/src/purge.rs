@@ -1,0 +1,144 @@
+//! Version destruction is deliberately separate from API maintenance. No
+//! caller can supply a key or a version ID to the worker.
+use crate::{db::Transaction, maintenance::owned_key, Objects, Store, StoreError};
+
+pub(crate) fn enabled() -> bool {
+    std::env::var("GRAD_QUEUE_VERSION_PURGE").as_deref() == Ok("true")
+        && std::env::var("S3_BUCKET").is_ok_and(|bucket| !bucket.trim().is_empty())
+}
+
+// Export files and source uploads would otherwise wait for an orphan scan.
+// Only derive keys from the retiring workspace and its own import/export jobs.
+// The normal collector rechecks shared references before hiding anything.
+pub(crate) async fn record_deletion(
+    tx: &Transaction<'_>,
+    ws: &str,
+    id: &str,
+) -> Result<(), StoreError> {
+    tx.execute(
+        "INSERT INTO grad_deleted_datasets(id,workspace_id) VALUES ($1,$2)",
+        &[&id, &ws],
+    )
+    .await?;
+    tx.execute(
+        "INSERT INTO grad_content_cleanup(key)
+        SELECT 'uploads/' || $1 || '/' || (payload#>>'{source,sha256}') FROM grad_jobs
+        WHERE workspace_id=$1 AND payload->>'dataset_id'=$2 AND kind='import'
+          AND payload#>>'{source,kind}'='upload' AND payload#>>'{source,sha256}' ~ '^[0-9a-f]{64}$'
+        UNION SELECT f->>'key' FROM grad_jobs j CROSS JOIN LATERAL
+          jsonb_array_elements(CASE WHEN jsonb_typeof(payload#>'{result,files}')='array'
+              THEN payload#>'{result,files}' ELSE '[]'::jsonb END) f
+        WHERE workspace_id=$1 AND payload->>'dataset_id'=$2 AND kind='dataset'
+          AND payload->>'op'='export' AND starts_with(f->>'key','ws/'||$1||'/jobs/'||j.id||'/')
+        ON CONFLICT (key) DO NOTHING",
+        &[&ws, &id],
+    )
+    .await?;
+    Ok(())
+}
+
+pub(crate) async fn eligible(tx: &Transaction<'_>, key: &str) -> Result<bool, StoreError> {
+    if !owned_key(key) {
+        return Ok(false);
+    }
+    let parts: Vec<_> = key.split('/').collect();
+    let (ws, id, query) = match parts.as_slice() {
+        ["ws", ws, "datasets", id, ..] => (
+            *ws,
+            *id,
+            "SELECT FROM grad_deleted_datasets WHERE workspace_id=$1 AND id=$2",
+        ),
+        ["evals", ws, id, "trajectories", _] => (
+            *ws,
+            *id,
+            "SELECT FROM grad_evals e JOIN grad_jobs j USING(id)
+                  WHERE j.workspace_id=$1 AND j.id=$2 AND j.kind='eval' AND e.outputs_expired",
+        ),
+        ["ws", ws, "jobs", id, _, _] => {
+            if uuid::Uuid::parse_str(ws).is_err() {
+                return Ok(false);
+            }
+            return Ok(tx
+                .query_opt(
+                    "SELECT FROM grad_jobs j
+                WHERE workspace_id=$1 AND id=$2 AND finished_at IS NOT NULL
+                  AND (kind IN ('dataset','import') OR (kind='train' AND EXISTS (
+                    SELECT FROM grad_artifacts WHERE workspace_id=$1 AND run_id=$2
+                      AND storage_key=$3 AND kind='checkpoint' AND expired_at IS NOT NULL
+                      AND NOT best AND NOT final)))
+                  AND NOT EXISTS (SELECT FROM grad_artifacts WHERE storage_key=$3 AND
+                    (kind <> 'checkpoint' OR best OR final OR expired_at IS NULL))",
+                    &[ws, id, &key],
+                )
+                .await?
+                .is_some());
+        }
+        ["uploads", ws, sha] => (
+            *ws,
+            *sha,
+            "SELECT FROM grad_jobs WHERE workspace_id=$1
+            AND kind='import' AND finished_at IS NOT NULL AND payload ? 'dataset_id'
+            AND payload#>>'{source,kind}'='upload' AND payload->'source'->>'sha256'=$2 LIMIT 1",
+        ),
+        _ => return Ok(false),
+    };
+    Ok(uuid::Uuid::parse_str(ws).is_ok() && tx.query_opt(query, &[&ws, &id]).await?.is_some())
+}
+
+impl Store {
+    /// One bounded invocation, scheduled independently of the API.
+    pub async fn purge_versions(&self) -> Result<(), StoreError> {
+        let Objects::S3(s3) = self.objects()? else {
+            return Err(StoreError::Configuration);
+        };
+        let mut client = self.db().await?;
+        // A spike requires operator investigation. Never drain it in small
+        // batches that would silently defeat the circuit breaker.
+        let rows = client
+            .query(
+                "SELECT key,retry_at<=now() FROM grad_version_purge ORDER BY retry_at LIMIT 1001",
+                &[],
+            )
+            .await?;
+        if rows.len() > 1000 {
+            eprintln!("version_purge paused: queue exceeds 1000 keys");
+            return Err(StoreError::Configuration);
+        }
+        let mut failed = false;
+        for row in rows.iter().take(32) {
+            if !row.get::<_, bool>(1) {
+                break;
+            }
+            let key: &str = row.get(0);
+            let tx = client.transaction().await?;
+            if !tx.query_one("SELECT pg_try_advisory_xact_lock(hashtextextended($1,0))",
+                &[&format!("blob:{key}")]).await?.get::<_,bool>(0)
+                || tx.query_opt("SELECT FROM grad_version_purge WHERE key=$1 AND retry_at<=now() FOR UPDATE SKIP LOCKED",&[&key]).await?.is_none() {
+                continue;
+            }
+            let digest = crate::blobs::hash(key);
+            if tx
+                .query_one(include_str!("referenced.sql"), &[&key])
+                .await?
+                .get::<_, bool>(0)
+            {
+                eprintln!("version_purge referenced key_sha256={digest}");
+            } else if !eligible(&tx, key).await? || s3.purge_hidden(key).await.is_err() {
+                tx.execute("UPDATE grad_version_purge SET retry_at=now()+interval '5 minutes' WHERE key=$1",&[&key]).await?;
+                tx.commit().await?;
+                eprintln!("version_purge deferred key_sha256={digest}");
+                failed = true;
+                continue;
+            } else {
+                eprintln!("version_purge verified key_sha256={digest}");
+            }
+            tx.execute("DELETE FROM grad_version_purge WHERE key=$1", &[&key])
+                .await?;
+            tx.commit().await?;
+        }
+        if failed {
+            return Err(StoreError::Storage);
+        }
+        Ok(())
+    }
+}

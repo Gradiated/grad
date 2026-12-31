@@ -9,6 +9,7 @@ macro_rules! report {
 
 mod transfers;
 mod upload;
+mod versions;
 pub use upload::SignedUpload;
 
 use crate::{

@@ -6735,3 +6735,54 @@ async fn retention_keeps_in_use_eval_outputs_then_removes_the_trajectory() {
     drop(c);
     db.cleanup().await;
 }
+
+#[tokio::test]
+async fn version_purge_requires_the_owners_deletion_and_protects_saved_artifacts() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    let ws = uuid::Uuid::new_v4().to_string();
+    s.push_records(
+        &ws,
+        "train",
+        &[json!({"id":"one","prompt":"abc"})],
+        json!({}),
+        None,
+    )
+    .await
+    .unwrap();
+    let ds = s
+        .dataset_records(&ws, "train", None)
+        .await
+        .unwrap()
+        .unwrap();
+    let hash = "a".repeat(64);
+    let key = format!("ws/{ws}/datasets/{}/{hash}.parquet", ds.id);
+    let mut c = s.db().await.unwrap();
+    let tx = c.transaction().await.unwrap();
+    assert!(!purge::eligible(&tx, &key).await.unwrap());
+    tx.commit().await.unwrap();
+    let tx = c.transaction().await.unwrap();
+    purge::record_deletion(&tx, ws.as_str(), &ds.id)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert!(s.delete_dataset(&ws, "train").await.unwrap());
+    let tx = c.transaction().await.unwrap();
+    assert!(purge::eligible(&tx, &key).await.unwrap());
+    for denied in [
+        key.replace(&ws, &uuid::Uuid::new_v4().to_string()),
+        format!("artifacts/{ws}/{hash}"),
+        format!("ws/{ws}/jobs/run_unknown/1/{hash}"),
+        format!("evals/{ws}/eval_unknown/trajectories/{hash}.json"),
+        format!("uploads/{ws}/{hash}"),
+        format!("ws/{ws}/datasets/{}/../../{hash}.parquet", ds.id),
+    ] {
+        assert!(!purge::eligible(&tx, &denied).await.unwrap());
+    }
+    tx.commit().await.unwrap();
+    drop(c);
+    db.cleanup().await;
+}

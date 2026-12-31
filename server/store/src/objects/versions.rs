@@ -1,0 +1,132 @@
+use super::{Objects, S3Clients, StoreError};
+use http::Method;
+use object_store::{path::Path, signer::Signer};
+use std::time::Duration;
+
+// Never delete a marker: even an interrupted purge must leave old data hidden.
+// Oversized histories require investigation rather than partial pagination.
+fn hidden_versions(xml: &str, key: &str) -> Result<Vec<String>, StoreError> {
+    let doc = roxmltree::Document::parse(xml).map_err(|_| StoreError::Storage)?;
+    let root = doc.root_element();
+    let mut hidden = false;
+    let mut versions = Vec::new();
+    if root.tag_name().name() != "ListVersionsResult"
+        || !root
+            .children()
+            .any(|e| e.has_tag_name("IsTruncated") && e.text() == Some("false"))
+    {
+        return Err(StoreError::Storage);
+    }
+    for entry in root
+        .children()
+        .filter(|e| e.has_tag_name("Version") || e.has_tag_name("DeleteMarker"))
+    {
+        let field = |name: &str| {
+            entry
+                .children()
+                .find(|e| e.has_tag_name(name))
+                .and_then(|e| e.text())
+                .ok_or(StoreError::Storage)
+        };
+        if field("Key")? != key {
+            continue;
+        }
+        match (entry.tag_name().name(), field("IsLatest")?) {
+            ("DeleteMarker", "true") => hidden = true,
+            ("DeleteMarker", "false") => (),
+            ("Version", "false") => {
+                let id = field("VersionId")?;
+                if id.is_empty() || id == "null" {
+                    return Err(StoreError::Storage);
+                }
+                versions.push(id.to_owned());
+            }
+            _ => return Err(StoreError::Storage),
+        }
+    }
+    if versions.len() > 32 || (!hidden && !versions.is_empty()) {
+        return Err(StoreError::Storage);
+    }
+    Ok(versions)
+}
+
+impl S3Clients {
+    async fn version_request(
+        &self,
+        method: Method,
+        path: &Path,
+        params: &[(&str, &str)],
+    ) -> Result<reqwest::Response, StoreError> {
+        let mut url = self
+            .internal
+            .signed_url(method.clone(), path, Duration::from_secs(60))
+            .await
+            .map_err(super::err)?;
+        url.set_query(None);
+        url.query_pairs_mut().extend_pairs(params);
+        self.sign_query(
+            &self.internal,
+            method.as_str(),
+            &mut url,
+            &Default::default(),
+            Duration::from_secs(60),
+        )
+        .await?;
+        self.http
+            .request(method, url)
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(|_| StoreError::Storage)
+    }
+
+    async fn hidden(&self, key: &str) -> Result<Vec<String>, StoreError> {
+        let xml = self
+            .version_request(
+                Method::GET,
+                &Path::default(),
+                &[("versions", ""), ("prefix", key), ("max-keys", "100")],
+            )
+            .await?
+            .text()
+            .await
+            .map_err(|_| StoreError::Storage)?;
+        hidden_versions(&xml, key)
+    }
+
+    pub(crate) async fn purge_hidden(&self, key: &str) -> Result<(), StoreError> {
+        let path = Objects::path(key)?;
+        for id in self.hidden(key).await? {
+            self.version_request(Method::DELETE, &path, &[("versionId", &id)])
+                .await?;
+        }
+        if !self.hidden(key).await?.is_empty() {
+            return Err(StoreError::Storage);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn purge_only_exact_hidden_versions() {
+        let xml = "<ListVersionsResult><IsTruncated>false</IsTruncated>
+        <DeleteMarker><Key>k</Key><IsLatest>true</IsLatest></DeleteMarker>
+        <Version><Key>k</Key><VersionId>old</VersionId><IsLatest>false</IsLatest></Version>
+        <Version><Key>k2</Key><VersionId>other</VersionId><IsLatest>true</IsLatest></Version>
+        </ListVersionsResult>";
+        assert_eq!(hidden_versions(xml, "k").unwrap(), ["old"]);
+        for bad in [
+            xml.replace("false", "true"),
+            xml.replace("true", "false"),
+            xml.replace("old", "null"),
+            xml.replace("k2", "k"),
+            xml.replace("IsTruncated>false", "IsTruncated>true"),
+        ] {
+            assert!(hidden_versions(&bad, "k").is_err());
+        }
+    }
+}

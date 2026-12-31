@@ -588,3 +588,33 @@ To match the hash in the log to a row in `grad_content_cleanup`, compare it with
 - **Trainer checkpoints:** expire according to `ttl_s` / `checkpoint_ttl_s` (`PATCH /v1/checkpoints/{id}` updates TTL or makes them permanent).
 - **Released artifacts:** immutable and never expire (promoting a checkpoint copies it under `artifacts/`).
 - **Events & staged uploads:** run events retain for `JOB_EVENT_RETENTION_DAYS` (90); unused uploads and orphan blobs sweep after 7 days.
+
+## Permanent S3 version cleanup
+
+On versioned S3, ordinary deletes hide files. A successful dataset DELETE
+confirms the catalog change. It does not confirm destruction of every copy.
+For UUID workspaces, opt in with `GRAD_QUEUE_VERSION_PURGE=true` on all
+servers and run `grad-server purge-versions` once a minute with no overlapping
+invocations. Run migrations first. Use the same database, bucket and region
+as the API and a separate identity with ListBucketVersions and
+DeleteObjectVersion only on the approved prefixes. Never grant the API those
+permissions. Test with disposable data before enabling this irreversible mode.
+
+After a successful S3 delete, maintenance queues eligible keys. The worker
+checks the workspace against dataset deletion records, expired evaluations,
+finished dataset jobs, completed import uploads or expired intermediate run
+checkpoints. It locks and checks references again, requires a current delete
+marker before deleting any data versions and verifies the exact key afterward.
+A reused key with a live version blocks deletion. Released artifacts and best
+and final checkpoints are excluded. Objects deleted before activation, unused
+uploads without an import and files without ownership evidence keep the
+bucket lifecycle. Orphan scans still control when untracked files are found.
+
+Monitor nonzero exits and the age of the oldest queued request in
+`grad_version_purge`. Each run considers 32 keys. Failed keys retry after five
+minutes. A queue above 1,000 keys stops all work. Truncated listings and keys
+with more than 32 data versions require investigation. Compare logged key
+hashes to the database before approving larger limits. Stop the worker to
+pause destruction. Removing the API flag stops new requests. Neither action
+restores erased versions. This does not purge PostgreSQL backups or external
+copies.

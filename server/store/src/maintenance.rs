@@ -79,7 +79,7 @@ fn dataset_file(file: &str) -> bool {
         .is_some_and(digest)
 }
 
-fn owned_key(key: &str) -> bool {
+pub(crate) fn owned_key(key: &str) -> bool {
     let parts: Vec<_> = key.split('/').collect();
     let sha = match parts.as_slice() {
         ["artifacts" | "uploads", ws, sha] if !ws.is_empty() => sha,
@@ -273,6 +273,19 @@ impl Store {
                 // also needs a retry (S3 accepts deletes of absent keys).
                 Err(e) => return Err(e),
             }
+        }
+        // Commit the handoff only after the ordinary deletion succeeded. A
+        // rolled-back transaction must never authorize irreversible work.
+        if !referenced
+            && matches!(objects, Objects::S3(_))
+            && crate::purge::enabled()
+            && crate::purge::eligible(&tx, key).await?
+        {
+            tx.execute(
+                "INSERT INTO grad_version_purge(key) VALUES ($1) ON CONFLICT (key) DO NOTHING",
+                &[&key],
+            )
+            .await?;
         }
         if queued {
             tx.execute("DELETE FROM grad_content_cleanup WHERE key=$1", &[&key])

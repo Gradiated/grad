@@ -84,6 +84,24 @@ impl S3Clients {
             url.query_pairs_mut()
                 .append_pair("x-amz-request-payer", "requester");
         }
+        let now = self
+            .sign_query(client, "PUT", &mut url, &headers, TTL)
+            .await?;
+        Ok(SignedUpload {
+            url: url.into(),
+            headers,
+            expires_at: OffsetDateTime::from(now + TTL),
+        })
+    }
+
+    pub(super) async fn sign_query(
+        &self,
+        client: &object_store::aws::AmazonS3,
+        method: &str,
+        url: &mut url::Url,
+        headers: &BTreeMap<&str, String>,
+        ttl: Duration,
+    ) -> Result<SystemTime, StoreError> {
         let credentials = client.credentials().get_credential().await.map_err(err)?;
         let identity = Credentials::new(
             &credentials.key_id,
@@ -98,7 +116,7 @@ impl S3Clients {
         settings.percent_encoding_mode = PercentEncodingMode::Single;
         settings.uri_path_normalization_mode = UriPathNormalizationMode::Disabled;
         settings.signature_location = SignatureLocation::QueryParams;
-        settings.expires_in = Some(TTL);
+        settings.expires_in = Some(ttl);
         let params = v4::SigningParams::builder()
             .identity(&identity)
             .region(&self.region)
@@ -108,7 +126,7 @@ impl S3Clients {
             .build()
             .map_err(|_| StoreError::Storage)?;
         let request = SignableRequest::new(
-            "PUT",
+            method,
             url.as_str(),
             headers.iter().map(|(key, value)| (*key, value.as_str())),
             SignableBody::UnsignedPayload,
@@ -119,10 +137,6 @@ impl S3Clients {
             .into_parts()
             .0;
         url.query_pairs_mut().extend_pairs(instructions.params());
-        Ok(SignedUpload {
-            url: url.into(),
-            headers,
-            expires_at: OffsetDateTime::from(now + TTL),
-        })
+        Ok(now)
     }
 }
