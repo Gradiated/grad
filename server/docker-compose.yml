@@ -110,7 +110,7 @@ services:
     environment:
       HOST: "0.0.0.0"
       PORT: "8787"
-      METRICS_PORT: "9464"
+      METRICS_TOKEN: "${GRAD_METRICS_TOKEN:-}"
       GRAD_PUBLIC_URL: "http://127.0.0.1:${GRAD_PORT:-18787}"
       DATABASE_URL: "postgres://grad:${GRAD_POSTGRES_PASSWORD:-grad_local_dev_only}@postgres:5432/grad"
       REDIS_URL: "redis://valkey:6379"
@@ -292,6 +292,8 @@ services:
       - --storage.tsdb.path=/prometheus
       - --storage.tsdb.retention.time=7d
       - --storage.tsdb.retention.size=1GB
+    secrets:
+      - metrics-token
     configs:
       - source: grad-prometheus
         target: /etc/prometheus/prometheus.yml
@@ -341,6 +343,10 @@ volumes:
   grad-prometheus:
   grad-grafana:
 
+secrets:
+  metrics-token:
+    environment: GRAD_METRICS_TOKEN
+
 configs:
   # SeaweedFS's S3 identities: one key shared with grad-server.
   grad-s3:
@@ -354,8 +360,10 @@ configs:
         # `pod` and `pool` match the labels Kubernetes scrapes add, so the
         # dashboard's legends and pool variable work here too.
         - job_name: grad-server
+          authorization:
+            credentials_file: /run/secrets/metrics-token
           static_configs:
-            - targets: ["grad-server:9464"]
+            - targets: ["grad-server:8787"]
               labels: {pod: grad-server}
         # Worker metrics (GRAD_WORKER_METRICS_PORT); the GPU worker when its profile runs.
         - job_name: grad-trainer

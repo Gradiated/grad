@@ -9,8 +9,8 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ### Breaking changes
 
-- **Metrics.** Before upgrading, set `METRICS_TOKEN` and configure bearer authentication in Prometheus and KEDA if they scrape the API port. Alternatively, set `METRICS_PORT` on a restricted network. Compose and Helm use a dedicated port.
-- **Cloud internal calls.** Upgrade the product issuer first. Verify every caller uses OAuth client credentials for the training audience and sends one scope and one workspace-bound resource grant for artifact, integration and shared-run calls. Drain older issuer replicas and let outstanding unbound tokens expire before upgrading Grad. Bare service JWTs are no longer accepted. [Cloud rollout guide](https://github.com/Gradiated/grad/blob/main/docs/CLOUD_MODE.md#the-internal-listener)
+- **Metrics.** Before upgrading, set `METRICS_TOKEN` and configure bearer authentication in Prometheus and KEDA if they scrape the API port. Alternatively, set `METRICS_PORT` on a restricted network. For Compose, export `GRAD_METRICS_TOKEN` for the server and bundled Prometheus. Helm uses a dedicated port. Explicit `METRICS_ENABLED=true` now requires a token or dedicated port.
+- **Cloud internal calls.** Upgrade the product issuer first. Verify every caller uses OAuth client credentials for the training audience and sends one scope and one workspace-bound resource grant for artifact, integration and shared-run calls. Drain older issuer replicas and let outstanding unbound tokens expire before upgrading Grad. Bare service JWTs are no longer accepted. [Cloud rollout guide](https://github.com/Gradiated/grad/blob/v0.14.0/docs/CLOUD_MODE.md#the-internal-listener) ([#368](https://github.com/Gradiated/grad/pull/368)).
 
 ### Changed
 

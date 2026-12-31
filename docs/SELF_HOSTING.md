@@ -212,9 +212,9 @@ the compatibility, template and drain checks on rollback.
 | `SHUTDOWN_DRAIN_SECONDS` | `0` | Grace window on SIGTERM where `/health/ready` returns 503 while in-flight requests finish (Helm: `5`). |
 | `JOB_EVENT_RETENTION_DAYS` | `90` | Days to retain run metrics and job events. |
 | `ORPHAN_BLOB_DAYS` | `7` | Days before unreferenced job blobs and staged uploads are deleted. |
-| `METRICS_ENABLED` | `true` | Allow `/metrics` and `/metrics/queue` when a token or dedicated port is configured. Set to `false` to disable both. |
+| `METRICS_ENABLED` | auto | Without a token or dedicated port, the server warns and disables both routes. Explicit `true` requires one of those settings at startup. Set `false` to disable metrics without a warning. |
 | `METRICS_PORT` | unset | Serve metrics on a separate port instead of the API port. Restrict access to your monitoring network if you omit the token. |
-| `METRICS_TOKEN` | none | Require `Authorization: Bearer <token>` on both endpoints. Without a token, neither endpoint is available on the API port. |
+| `METRICS_TOKEN` | none | Require `Authorization: Bearer <token>` on both endpoints. Surrounding whitespace is trimmed. Without a token, neither endpoint is available on the API port. |
 | `METRICS_WORKSPACE_LABEL` | `false` | Emit per-workspace `grad_workspace_jobs{workspace}` gauge (use only with small workspace counts). |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | none (tracing off) | Enable OpenTelemetry OTLP/HTTP tracing (supports standard `OTEL_*` env vars). |
 | `UI_ENABLED` | `true` (`false` with `AUTH_MODE=cloud`) | Serve the built-in Web UI at `/`. |
@@ -449,7 +449,11 @@ Sign in from the CLI with `grad login --base-url https://grad.internal.example -
 
 ## Monitoring
 
-`grad-server` exports `grad_*` Prometheus metrics at `/metrics` (full reference: [METRICS.md](METRICS.md)) on dedicated port `9464` in Helm and Compose. If you previously scraped the API port anonymously, set `METRICS_TOKEN` and configure bearer authentication in Prometheus and KEDA before upgrading. Trainer workers export `grad_trainer_*` metrics (step latency, tokens/s, NVML GPU utilization/memory, setup timing, checkpoints) on `GRAD_WORKER_METRICS_PORT` (`9465`).
+`grad-server` exports `grad_*` Prometheus metrics at `/metrics` (full reference: [METRICS.md](METRICS.md)) on dedicated port `9464` in Helm. Trainer workers export `grad_trainer_*` metrics (step latency, tokens/s, NVML GPU utilization/memory, setup timing, checkpoints) on `GRAD_WORKER_METRICS_PORT` (`9465`).
+
+Before upgrading a standalone server that serves `/metrics` or `/metrics/queue` on the API port, set `METRICS_TOKEN` and configure Prometheus and KEDA to send the same bearer token. For anonymous scrapes, set `METRICS_PORT` and restrict that listener to the monitoring network.
+
+**Compose:** Export a dedicated random `GRAD_METRICS_TOKEN` before starting the `observability` profile. Compose passes it to the server as `METRICS_TOKEN` and mounts it as a secret for the bundled Prometheus. External scrapers can keep the published API port and must send the same bearer token. Without the token, the default Compose stack serves neither metrics route.
 
 Enable the full monitoring bundle with `kube-prometheus-stack`:
 

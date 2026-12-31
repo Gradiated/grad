@@ -59,10 +59,26 @@ impl Settings {
                     .ok_or(Invalid("METRICS_PORT must be between 1 and 65535"))
             })
             .transpose()?;
-        let token = value("METRICS_TOKEN").filter(|s| !s.is_empty());
+        let raw_token = value("METRICS_TOKEN");
+        let token = raw_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if port.is_some() && raw_token.as_deref().is_some_and(|s| !s.is_empty()) && token.is_none()
+        {
+            return Err(Invalid("METRICS_TOKEN cannot contain only whitespace."));
+        }
         let by_workspace = flag("METRICS_WORKSPACE_LABEL", false)?;
         // Only a dedicated listener may serve anonymous scrapes.
-        if port.is_none() && token.as_deref().is_none_or(|s| s.trim().is_empty()) {
+        if port.is_none() && token.is_none() {
+            const MISSING: &str =
+                "Set METRICS_TOKEN for API-port scrapes or METRICS_PORT for a dedicated listener.";
+            if value("METRICS_ENABLED").is_some() {
+                return Err(Invalid(MISSING));
+            }
+            eprintln!(
+                "Metrics disabled. {MISSING} Set METRICS_ENABLED=false to silence this warning."
+            );
             return Ok(None);
         }
         Ok(Some(Self {
@@ -1442,14 +1458,18 @@ mod tests {
     fn api_metrics_require_a_token() {
         assert!(Settings::read(|_| None).unwrap().is_none());
         for token in ["", "  "] {
-            assert!(Settings::read(|k| match k {
-                "METRICS_ENABLED" => Some("true".into()),
-                "METRICS_TOKEN" => Some(token.into()),
-                _ => None,
-            })
-            .unwrap()
-            .is_none());
+            assert!(
+                Settings::read(|k| (k == "METRICS_TOKEN").then(|| token.into()))
+                    .unwrap()
+                    .is_none()
+            );
         }
+        assert!(Settings::read(|k| match k {
+            "METRICS_PORT" => Some("9464".into()),
+            "METRICS_TOKEN" => Some("  ".into()),
+            _ => None,
+        })
+        .is_err());
         let dedicated = Settings::read(|k| (k == "METRICS_PORT").then(|| "9464".into()))
             .unwrap()
             .unwrap();
@@ -1461,6 +1481,8 @@ mod tests {
     fn settings_validate_ports_and_flags() {
         for (name, value) in [
             ("METRICS_ENABLED", "maybe"),
+            ("METRICS_ENABLED", "true"),
+            ("METRICS_ENABLED", "1"),
             ("METRICS_PORT", "0"),
             ("METRICS_PORT", "65536"),
             ("METRICS_WORKSPACE_LABEL", "?"),

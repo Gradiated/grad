@@ -198,6 +198,8 @@ fn server_command(
         .env("GRAD_DEV_MODELS", "1")
         .env("GRAD_STORAGE_DIR", scratch.join("storage"))
         .env("GRAD_JUDGE_MODELS_JSON", serde_json::to_string(&judges)?)
+        .env_remove("METRICS_PORT")
+        .env("METRICS_ENABLED", "true")
         .env("METRICS_TOKEN", METRICS_TOKEN)
         .env("TRAINER_API_KEY", TRAINER_KEY)
         .env("GRAD_WORKER_AUTH", "static,lease")

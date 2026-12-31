@@ -696,7 +696,9 @@ async fn exercise(url: String, refs: BTreeMap<String, BTreeSet<String>>) {
     let tmp = tempfile::tempdir().unwrap();
     let cloud = tempfile::tempdir().unwrap();
     let token = Uuid::new_v4().to_string();
-    for mode in ["separate", "public", "default", "disabled"] {
+    let ui = tempfile::tempdir().unwrap();
+    std::fs::write(ui.path().join("index.html"), "fixture").unwrap();
+    for mode in ["separate", "public", "default", "disabled", "anonymous"] {
         let public = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let private = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = public.local_addr().unwrap();
@@ -707,7 +709,8 @@ async fn exercise(url: String, refs: BTreeMap<String, BTreeSet<String>>) {
             .envs(std::env::vars_os().filter(|(k, _)| k == "LLVM_PROFILE_FILE"))
             .env("DATABASE_URL", &url)
             .env("PORT", addr.port().to_string())
-            .env("UI_ENABLED", "0")
+            .env("UI_ENABLED", "1")
+            .env("UI_DIR", ui.path())
             .env("GRAD_STORAGE_DIR", tmp.path())
             .env("AUTH_MODE", "none")
             .env("DEFAULT_WORKSPACE_ID", "example")
@@ -740,7 +743,9 @@ async fn exercise(url: String, refs: BTreeMap<String, BTreeSet<String>>) {
                 .env("GRAD_CLOUD_BILLING_URL", &billing)
                 .env("GRAD_CLOUD_PRICES_URL", format!("{billing}/prices"));
         } else if mode == "public" {
-            command.env("METRICS_TOKEN", &token);
+            command.env("METRICS_TOKEN", format!(" {token}\n"));
+        } else if mode == "anonymous" {
+            command.env("METRICS_PORT", internal.port().to_string());
         } else if mode == "disabled" {
             command
                 .env("METRICS_ENABLED", "0")
@@ -793,15 +798,33 @@ async fn exercise(url: String, refs: BTreeMap<String, BTreeSet<String>>) {
         );
         let url = format!("http://{addr}/metrics");
         if mode != "public" {
-            assert_eq!(http.get(&url).send().await.unwrap().status(), 404);
-            assert_eq!(
-                http.get(format!("{url}/queue"))
-                    .send()
-                    .await
-                    .unwrap()
-                    .status(),
-                404
-            );
+            for route in ["", "/queue"] {
+                for accept in ["*/*", "text/html"] {
+                    assert_eq!(
+                        http.get(format!("{url}{route}"))
+                            .header("accept", accept)
+                            .send()
+                            .await
+                            .unwrap()
+                            .status(),
+                        404
+                    );
+                }
+            }
+        }
+        if mode == "anonymous" {
+            for route in ["", "/queue"] {
+                assert_eq!(
+                    http.get(format!("http://{internal}/metrics{route}"))
+                        .send()
+                        .await
+                        .unwrap()
+                        .status(),
+                    200
+                );
+            }
+            worker.kill().await.unwrap();
+            continue;
         }
         if matches!(mode, "disabled" | "default") {
             worker.kill().await.unwrap();
