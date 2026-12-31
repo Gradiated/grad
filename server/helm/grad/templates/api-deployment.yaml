@@ -3,6 +3,16 @@
 {{- $hpa := .Values.api.autoscaling -}}
 {{- $multi := or (gt (int .Values.api.replicaCount) 1) (and $hpa.enabled (gt (int $hpa.maxReplicas) 1)) -}}
 {{- $env := .Values.api.env | default dict -}}
+{{- $mcp := ne .Values.cloud.mcpIssuerMode "off" -}}
+{{- if or (hasKey $env "GRAD_CLOUD_MCP_ISSUER_MODE") (hasKey $env "GRAD_CLOUD_MCP_JWKS_FILE") -}}
+{{- fail "Use cloud.mcpIssuerMode and cloud.mcpJwksConfigMap instead of api.env for MCP delegation" -}}
+{{- end -}}
+{{- if ne $mcp (not (empty .Values.cloud.mcpJwksConfigMap)) -}}
+{{- fail "cloud.mcpJwksConfigMap must be set exactly when cloud.mcpIssuerMode is compat or private-only" -}}
+{{- end -}}
+{{- if and $mcp (ne .Values.api.authMode "cloud") -}}
+{{- fail "Private MCP delegation requires api.authMode=cloud" -}}
+{{- end -}}
 {{- $requiresRedis := or $multi (has (toString (get $env "REDIS_REQUIRED_AT_STARTUP")) (list "true" "1")) -}}
 {{- /* An externally managed main Secret must provide redis-url when no other source is set. */ -}}
 {{- $redisURL := .Values.redis.url | default .Values.secrets.redisUrl -}}
@@ -169,6 +179,10 @@ spec:
             - {name: GRAD_CLOUD_CLIENT_ID, value: {{ required "cloud.clientId is required with cloud.tokenUrl" $.Values.cloud.clientId | quote }}}
             - {name: GRAD_CLOUD_CLIENT_ASSERTION_FILE, value: /var/run/secrets/gradiated/token-endpoint/token}
             {{- end }}
+            {{- if $mcp }}
+            - {name: GRAD_CLOUD_MCP_ISSUER_MODE, value: {{ .Values.cloud.mcpIssuerMode | quote }}}
+            - {name: GRAD_CLOUD_MCP_JWKS_FILE, value: /etc/grad/mcp/jwks.json}
+            {{- end }}
             {{- with .Values.cloud.userClients }}
             - {name: GRAD_CLOUD_USER_CLIENTS, value: {{ . | quote }}}
             {{- end }}
@@ -247,9 +261,18 @@ spec:
             {{- if .Values.cloud.tokenUrl }}
             - {name: token-endpoint, mountPath: /var/run/secrets/gradiated/token-endpoint, readOnly: true}
             {{- end }}
+            {{- if $mcp }}
+            - {name: mcp-jwks, mountPath: /etc/grad/mcp, readOnly: true}
+            {{- end }}
       volumes:
         - name: tmp
           emptyDir: {}
+        {{- if $mcp }}
+        - name: mcp-jwks
+          configMap:
+            name: {{ .Values.cloud.mcpJwksConfigMap | quote }}
+            items: [{key: jwks.json, path: jwks.json}]
+        {{- end }}
         {{- if .Values.cloud.tokenUrl }}
         # The client assertion for the product's token endpoint: a projected
         # service-account token with its audience, rotated by the kubelet.

@@ -394,6 +394,15 @@
         "jwtIssuer": {
           "type": "string"
         },
+        "mcpIssuerMode": {
+          "type": "string",
+          "enum": ["off", "compat", "private-only"]
+        },
+        "mcpJwksConfigMap": {
+          "type": "string",
+          "maxLength": 253,
+          "pattern": "^([a-z0-9]([-a-z0-9]*[a-z0-9])?([.][a-z0-9]([-a-z0-9]*[a-z0-9])?)*)?$"
+        },
         "billingUrl": {
           "type": "string"
         },

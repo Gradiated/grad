@@ -663,6 +663,18 @@ jobs:
             echo "ok: refuses $why: ${out##*error calling fail: }"
           }
           base=(--set storage.s3Bucket=artifacts --set secrets.databaseUrl="$db")
+          mcp=("${base[@]}" --set api.authMode=cloud,cloud.mcpJwksConfigMap=mcp-public-r1)
+          refuses "MCP keys in off mode" "${mcp[@]}"
+          refuses "MCP without keys" "${base[@]}" --set api.authMode=cloud,cloud.mcpIssuerMode=compat
+          refuses "MCP outside Cloud" "${mcp[@]}" --set api.authMode=api_key,cloud.mcpIssuerMode=compat
+          refuses "MCP override" "${mcp[@]}" --set cloud.mcpIssuerMode=private-only --set-string api.env.GRAD_CLOUD_MCP_ISSUER_MODE=compat
+          for mode in compat private-only; do
+            helm template grad "$chart" "${mcp[@]}" --set cloud.mcpIssuerMode="$mode" --show-only templates/api-deployment.yaml > "$RUNNER_TEMP/mcp.yaml"
+            grep -Fq "GRAD_CLOUD_MCP_ISSUER_MODE, value: \"$mode\"" "$RUNNER_TEMP/mcp.yaml"
+            grep -Fq "GRAD_CLOUD_MCP_JWKS_FILE, value: /etc/grad/mcp/jwks.json" "$RUNNER_TEMP/mcp.yaml"
+            grep -Fq "mountPath: /etc/grad/mcp, readOnly: true" "$RUNNER_TEMP/mcp.yaml"
+            grep -Fq 'name: "mcp-public-r1"' "$RUNNER_TEMP/mcp.yaml"
+          done
           pin="registry.example.org/worker@sha256:$(printf '%064d' 1)"
           purge=("${base[@]}" --set versionPurgeEnabled=true,versionPurgeDatabaseSecret=purge-db --set-string versionPurgeImage="$pin")
           refuses "purge with a custom S3 endpoint" "${purge[@]}" --set storage.s3Endpoint=https://objects.example.org
@@ -881,6 +893,7 @@ jobs:
               --set storage.s3Bucket=cloud-artifacts \
               --set secrets.databaseUrl="$db" \
               --set api.authMode=cloud \
+              --set cloud.mcpIssuerMode=compat,cloud.mcpJwksConfigMap=mcp-public-r1 \
               --set cloud.internalApiUrl=http://api-training-internal.gradiated.svc:3005 \
               --set cloud.tokenUrl=http://api-training-internal.gradiated.svc:3005/api/auth/oauth2/token \
               --set cloud.jwtIssuer=https://api.gradiated.com
