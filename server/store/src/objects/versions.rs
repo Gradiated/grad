@@ -1,6 +1,7 @@
 use super::{Objects, S3Clients, StoreError};
 use http::Method;
 use object_store::{path::Path, signer::Signer};
+use std::ops::ControlFlow::{self, Break as Done, Continue as Next};
 use std::time::Duration;
 
 #[derive(Debug, PartialEq)]
@@ -22,10 +23,16 @@ pub(crate) enum PurgeOutcome {
 // Re-list from the beginning after a batch. Deleting the exact immutable
 // versions advances the first page without relying on a stale cursor.
 const VERSION_BATCH: usize = 32;
-fn hidden_versions(xml: &str, key: &str) -> Result<History, StoreError> {
+fn history_page(
+    xml: &str,
+    key: &str,
+    continued: bool,
+) -> Result<ControlFlow<History, String>, StoreError> {
     let doc = roxmltree::Document::parse(xml).map_err(|_| StoreError::Storage)?;
     let root = doc.root_element();
-    let mut hidden = false;
+    // Only follow cursors after seeing the latest exact-key delete marker.
+    let mut hidden = continued;
+    let mut saw_marker = false;
     let mut live = false;
     let mut versions = Vec::new();
     if root.tag_name().name() != "ListVersionsResult" {
@@ -60,6 +67,7 @@ fn hidden_versions(xml: &str, key: &str) -> Result<History, StoreError> {
         if field("Key")? != key {
             continue;
         }
+        saw_marker |= entry.has_tag_name("DeleteMarker");
         match (entry.tag_name().name(), field("IsLatest")?) {
             ("DeleteMarker", "true") if !hidden && !live => hidden = true,
             ("Version", "true") if !hidden && !live => live = true,
@@ -75,15 +83,25 @@ fn hidden_versions(xml: &str, key: &str) -> Result<History, StoreError> {
         }
     }
     if live {
-        return Ok(History::Live);
+        return Ok(Done(History::Live));
     }
-    if (!hidden && !versions.is_empty()) || (truncated && versions.is_empty()) {
+    if !hidden && (!versions.is_empty() || truncated) {
         return Err(StoreError::Storage);
     }
-    if truncated || versions.len() > VERSION_BATCH {
-        return Ok(History::Partial(versions));
+    if truncated && versions.is_empty() {
+        if !saw_marker {
+            return Err(StoreError::Storage);
+        }
+        return Ok(Next(
+            field("NextVersionIdMarker")
+                .ok_or(StoreError::Storage)?
+                .to_owned(),
+        ));
     }
-    Ok(History::Hidden(versions))
+    if truncated || versions.len() > VERSION_BATCH {
+        return Ok(Done(History::Partial(versions)));
+    }
+    Ok(Done(History::Hidden(versions)))
 }
 
 impl S3Clients {
@@ -125,17 +143,25 @@ impl S3Clients {
     }
 
     async fn hidden(&self, key: &str) -> Result<History, StoreError> {
-        let xml = self
-            .version_request(
-                Method::GET,
-                &Path::default(),
-                &[("versions", ""), ("prefix", key), ("max-keys", "100")],
-            )
-            .await?
-            .text()
-            .await
-            .map_err(|_| StoreError::Storage)?;
-        hidden_versions(&xml, key)
+        let mut cursors = std::collections::HashSet::new();
+        let mut cursor: Option<String> = None;
+        loop {
+            let mut params = vec![("versions", ""), ("prefix", key), ("max-keys", "100")];
+            if let Some(id) = cursor.as_deref() {
+                params.extend([("key-marker", key), ("version-id-marker", id)]);
+            }
+            let xml = self
+                .version_request(Method::GET, &Path::default(), &params)
+                .await?
+                .text()
+                .await
+                .map_err(|_| StoreError::Storage)?;
+            match history_page(&xml, key, cursor.is_some())? {
+                Done(history) => return Ok(history),
+                Next(id) if cursors.insert(id.clone()) => cursor = Some(id),
+                Next(_) => return Err(StoreError::Storage),
+            }
+        }
     }
 
     pub(crate) async fn purge_hidden(
@@ -182,6 +208,12 @@ impl S3Clients {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn hidden_versions(xml: &str, key: &str) -> Result<History, StoreError> {
+        history_page(xml, key, false)?
+            .break_value()
+            .ok_or(StoreError::Storage)
+    }
+
     #[test]
     fn purge_only_exact_hidden_versions() {
         let xml = "<ListVersionsResult><IsTruncated>false</IsTruncated>

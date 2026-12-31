@@ -100,11 +100,13 @@ pub(super) async fn expire(
     days: i32,
     queue_version_purge: bool,
 ) -> Result<(), StoreError> {
+    let encoded_ws = workspace_key(ws);
     let candidates=tx.query("SELECT m.id FROM grad_media m WHERE workspace_id=$1
+        AND storage_key='media/'||$3||'/'||sha256
         AND coalesce(last_upload_at,created_at)<=now()-make_interval(days=>$2)
         AND NOT EXISTS (SELECT FROM grad_trainer_ops WHERE cardinality(media_ids)>0
             AND media_ids @> ARRAY[m.id] AND (finished_at IS NULL OR finished_at>now()-make_interval(days=>$2)))
-        ORDER BY m.id LIMIT 64 FOR UPDATE SKIP LOCKED", &[&ws,&days]).await?;
+        ORDER BY m.id LIMIT 64 FOR UPDATE SKIP LOCKED", &[&ws,&days,&encoded_ws]).await?;
     if candidates.is_empty() {
         return Ok(());
     }
@@ -120,6 +122,6 @@ pub(super) async fn expire(
         ON CONFLICT DO NOTHING
     ) INSERT INTO grad_content_cleanup(key) SELECT storage_key FROM removed
       ON CONFLICT (key) DO UPDATE SET queued_at=now(),orphan_before=NULL,missing_since=NULL",
-      &[&ws,&days,&ids,&workspace_key(ws),&queue_version_purge]).await?;
+      &[&ws,&days,&ids,&encoded_ws,&queue_version_purge]).await?;
     Ok(())
 }

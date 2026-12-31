@@ -6784,6 +6784,43 @@ async fn version_purge_requires_the_owners_deletion_and_protects_saved_artifacts
 }
 
 #[tokio::test]
+async fn media_expiry_skips_noncanonical_keys_before_the_batch_limit() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    let c = s.db().await.unwrap();
+    // The first 64 rows belong to an unsupported storage layout. Only
+    // the final row has the canonical key for this encoded workspace.
+    c.batch_execute(
+        "INSERT INTO grad_media(id,workspace_id,kind,mime,sha256,size_bytes,storage_key,created_at)
+         SELECT 'med_'||lpad(n::text,2,'0'), 'a/b', 'audio','audio/wav', lpad(n::text,64,'0'), 1,
+                (CASE WHEN n=65 THEN 'media/a%2Fb/' ELSE 'media/other/' END)||lpad(n::text,64,'0'),
+                now()-interval '8 days' FROM generate_series(1,65) n",
+    )
+    .await
+    .unwrap();
+    s.expire_content("a/b", 7).await.unwrap();
+    assert_eq!(
+        c.query_one("SELECT count(*) FROM grad_media", &[])
+            .await
+            .unwrap()
+            .get::<_, i64>(0),
+        64
+    );
+    assert_eq!(
+        c.query_one("SELECT key FROM grad_content_cleanup", &[])
+            .await
+            .unwrap()
+            .get::<_, String>(0),
+        format!("media/a%2Fb/{:064}", 65)
+    );
+    drop(c);
+    db.cleanup().await;
+}
+
+#[tokio::test]
 async fn workspace_media_expiry_respects_live_ops_reuse_and_other_workspaces() {
     let Some(db) = Database::new().await else {
         return;
@@ -7462,10 +7499,31 @@ async fn exercise_large_history(replace: bool) {
                 }
             }
             let listing = line.starts_with("GET ");
+            let continuation = listing && line.contains("version-id-marker=");
+            if continuation {
+                let url = url::Url::parse(&format!(
+                    "http://fixture{}",
+                    line.split_whitespace().nth(1).unwrap()
+                ))
+                .unwrap();
+                assert!(url
+                    .query_pairs()
+                    .any(|(k, v)| k == "key-marker" && v == key));
+                assert!(url
+                    .query_pairs()
+                    .any(|(k, v)| k == "version-id-marker" && v == "m99"));
+            }
             let replaced = replace && listing && deleted == 32;
             let body = if replaced {
                 lists.push(deleted);
                 format!("<ListVersionsResult><IsTruncated>false</IsTruncated><Version><Key>{key}</Key><IsLatest>true</IsLatest><VersionId>new</VersionId></Version></ListVersionsResult>")
+            } else if listing && !continuation {
+                let mut body = format!("<ListVersionsResult><IsTruncated>true</IsTruncated><NextKeyMarker>{key}</NextKeyMarker><NextVersionIdMarker>m99</NextVersionIdMarker>");
+                for n in 0..100 {
+                    body.push_str(&format!("<DeleteMarker><Key>{key}</Key><IsLatest>{}</IsLatest><VersionId>m{n}</VersionId></DeleteMarker>", n == 0));
+                }
+                body.push_str("</ListVersionsResult>");
+                body
             } else if listing {
                 // The first batch gets 200s but the server retains every version.
                 if lists.len() == 1 {
@@ -7474,7 +7532,7 @@ async fn exercise_large_history(replace: bool) {
                 }
                 lists.push(deleted);
                 let end = (deleted + 99).min(105);
-                let mut body=format!("<ListVersionsResult><IsTruncated>{}</IsTruncated><DeleteMarker><Key>{key}</Key><IsLatest>true</IsLatest></DeleteMarker>",end<105);
+                let mut body=format!("<ListVersionsResult><IsTruncated>{}</IsTruncated><DeleteMarker><Key>{key}</Key><IsLatest>false</IsLatest></DeleteMarker>",end<105);
                 if end < 105 {
                     body.push_str(&format!("<NextKeyMarker>{key}</NextKeyMarker><NextVersionIdMarker>v98</NextVersionIdMarker>"));
                 }
@@ -7505,7 +7563,7 @@ async fn exercise_large_history(replace: bool) {
                 .write_all(response.as_bytes())
                 .await
                 .unwrap();
-            if replaced || (listing && deleted == 105) {
+            if replaced || (continuation && deleted == 105) {
                 return lists;
             }
         }
