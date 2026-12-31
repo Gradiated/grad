@@ -124,6 +124,7 @@ async fn serve_until(
     config: Config,
     shutdown: impl std::future::Future<Output = ()>,
 ) -> Result<(), ServerError> {
+    let metrics_settings = metrics::Settings::read(|key| std::env::var(key).ok())?;
     let store = Store::connect_lazy(&config.database_url)?
         .with_job_policy(config.policy)
         .with_queue_limits(config.limits)
@@ -176,7 +177,7 @@ async fn serve_until(
     let origins = std::env::var("GRAD_CORS_ORIGINS").unwrap_or_default();
     let billing = Arc::new(billing::Billing::start(store.clone())?);
     let (app, internal) = router(store.clone(), config, &origins, billing.clone())?;
-    let (app, metrics) = metrics::attach(app, store, billing, health)?;
+    let (app, metrics) = metrics::attach(app, store, billing, health, metrics_settings);
     // Keep the worker API online until the embedded trainer has checkpointed
     // and returned its lease. The listener then finishes its normal drain.
     let retiring = draining.clone();
