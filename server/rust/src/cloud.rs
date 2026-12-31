@@ -292,6 +292,7 @@ impl Cloud {
         use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 
         let principal = self.verify(jwt).await?;
+        service_identity(&principal, &route)?;
 
         // Principal omits RFC 9396 details. Read only the payload of the
         // exact token whose signature, issuer and audience were just verified.
@@ -306,25 +307,27 @@ impl Cloud {
     }
 }
 
+fn service_identity(p: &gradiated_auth::Principal, route: &ServiceRoute<'_>) -> Result<()> {
+    if !matches!(p.subject, Subject::Service(_))
+        || p.act.is_some()
+        || p.ws.is_some()
+        || p.org.is_some()
+        || (!matches!(route, ServiceRoute::SharedRun) && p.subject.sub() != p.client_id)
+    {
+        return Err(unauthorized());
+    }
+    Ok(())
+}
+
 fn service_scope(
     p: &gradiated_auth::Principal,
     detail: Option<&AuthorizationDetail>,
     route: ServiceRoute<'_>,
 ) -> Result<&'static str> {
-    if !matches!(p.subject, Subject::Service(_))
-        || p.act.is_some()
-        || p.ws.is_some()
-        || p.org.is_some()
-    {
-        return Err(unauthorized());
-    }
     if matches!(route, ServiceRoute::SharedRun) {
         return (detail.is_none() && p.has_scope("runs:share"))
             .then_some("runs:share")
             .ok_or_else(forbidden_scope);
-    }
-    if p.subject.sub() != p.client_id {
-        return Err(unauthorized());
     }
 
     let [operation] = p.scopes.as_slice() else {
@@ -476,7 +479,7 @@ mod tests {
             ..wrong_client
         };
         assert_eq!(
-            service_scope(&mismatch, Some(&detail), artifact("demo@latest"))
+            service_identity(&mismatch, &artifact("demo@latest"))
                 .unwrap_err()
                 .status,
             StatusCode::UNAUTHORIZED
@@ -516,9 +519,7 @@ mod tests {
             ..other
         };
         assert_eq!(
-            service_scope(&mismatch, Some(&detail), usage())
-                .unwrap_err()
-                .status,
+            service_identity(&mismatch, &usage()).unwrap_err().status,
             StatusCode::UNAUTHORIZED
         );
 
@@ -535,8 +536,10 @@ mod tests {
     fn shared_runs_keep_their_separate_service_scope() {
         let mut caller = service_principal("api", &["runs:share"]);
         caller.client_id = "product-api".into();
-        let shared =
-            |p: &gradiated_auth::Principal| service_scope(p, None, ServiceRoute::SharedRun);
+        let shared = |p: &gradiated_auth::Principal| {
+            service_identity(p, &ServiceRoute::SharedRun)?;
+            service_scope(p, None, ServiceRoute::SharedRun)
+        };
 
         assert_eq!(shared(&caller).unwrap(), "runs:share");
         caller.scopes.push("other:read".into());
@@ -643,14 +646,12 @@ mod tests {
                 "authorization_details":[{"type":"gradiated_artifact", "workspace_id":WORKSPACE, "identifier":"demo"}]
             }),
         );
-        let login = sign(
-            "at+jwt",
-            json!({
-                "aud":"https://issuer.test", "client_id":"grad-cli", "scope":"training artifacts:read",
-                "sub":"811ac169-bee2-42f0-a009-e999c9d21a53", "ws":"38e54275-71af-451e-ae62-a3725b95809d",
-                "org":"694dd000-f144-4084-bfa1-4139cd7757e3"
-            }),
-        );
+        let login_claims = json!({
+            "aud":"https://issuer.test", "client_id":"grad-cli", "scope":"training artifacts:read",
+            "sub":"811ac169-bee2-42f0-a009-e999c9d21a53", "ws":"38e54275-71af-451e-ae62-a3725b95809d",
+            "org":"694dd000-f144-4084-bfa1-4139cd7757e3"
+        });
+        let login = sign("at+jwt", login_claims.clone());
         let login = format!("grada_{login}");
         assert!(cloud.is_login(&bearer(&login)).await.unwrap());
         let route = |id| ServiceRoute::Artifact {
@@ -673,6 +674,20 @@ mod tests {
         let detail =
             json!({"type":"gradiated_artifact", "workspace_id":WORKSPACE, "identifier":"demo"});
         let signed_headers = |claims| bearer(&format!("grada_{}", sign("at+jwt", claims)));
+
+        // Invalid identities take precedence even when the grant is malformed.
+        let mut mismatch = service_claims.clone();
+        mismatch["sub"] = json!("service:api");
+        for mut invalid in [mismatch, login_claims] {
+            invalid["authorization_details"] = json!(null);
+            assert_eq!(
+                service(Some(&cloud), &signed_headers(invalid), route("demo"))
+                    .await
+                    .unwrap_err()
+                    .status,
+                StatusCode::UNAUTHORIZED
+            );
+        }
 
         let mut share = json!({
             "aud":"https://issuer.test", "sub":"service:api",
