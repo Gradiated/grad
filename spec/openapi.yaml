@@ -15,9 +15,11 @@ info:
     receive HTTP 401. Run grad login again to replace an old user session.
     Internal product routes on Gradiated Cloud require a scoped grada_ OAuth
     client-credentials access token for the training audience with a service
-    subject equal to client_id and no act claim. Artifact resolution requires
-    service:inference and integration callbacks require service:api. For these
-    calls the only scopes are the operation and resource:<workspace_uuid>:<encoded_id>,
+    subject and no act claim. Shared-run reads require runs:share and allow
+    a distinct client_id. Artifact resolution requires service:inference
+    and integration callbacks require service:api. For these two grant types,
+    client_id must equal the service subject. The only scopes are the
+    operation and resource:<workspace_uuid>:<encoded_id>,
     using the lowercase hyphenated workspace UUID and the unpadded base64url
     encoding of the decoded path ID in UTF-8. Bare service JWTs receive HTTP
     401. Missing service scopes return HTTP 403. Self-hosted authentication is unchanged.

@@ -233,12 +233,10 @@ fn forbidden_scope() -> Problem {
 fn service_scope(p: &gradiated_auth::Principal, route: ServiceRoute<'_>) -> Result<&'static str> {
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 
-    if !matches!(p.subject, Subject::Service(_))
-        || p.act.is_some()
-        || p.subject.sub() != p.client_id
-    {
+    if !matches!(p.subject, Subject::Service(_)) || p.act.is_some() {
         return Err(unauthorized());
     }
+
     let (client, operations, ws, id): (_, &[&str], _, _) = match route {
         ServiceRoute::Artifact { workspace, id } => (
             "service:inference",
@@ -259,6 +257,11 @@ fn service_scope(p: &gradiated_auth::Principal, route: ServiceRoute<'_>) -> Resu
                 .ok_or_else(forbidden_scope)
         }
     };
+
+    if p.subject.sub() != p.client_id {
+        return Err(unauthorized());
+    }
+
     if p.client_id != client
         || p.scopes.len() != 2
         || id.is_empty()
@@ -370,6 +373,16 @@ mod tests {
         }
         let wrong_client = service_principal("api", &["artifacts:pin", resource]);
         assert!(service_scope(&wrong_client, artifact("demo@latest")).is_err());
+        let mismatch = gradiated_auth::Principal {
+            client_id: "service:inference".into(),
+            ..wrong_client
+        };
+        assert_eq!(
+            service_scope(&mismatch, artifact("demo@latest"))
+                .unwrap_err()
+                .status,
+            StatusCode::UNAUTHORIZED
+        );
     }
 
     #[test]
@@ -412,6 +425,27 @@ mod tests {
         assert!(service_scope(&share, ServiceRoute::SharedRun).is_ok());
         assert!(service_scope(&share, usage()).is_err());
         assert!(service_scope(&read, ServiceRoute::SharedRun).is_err());
+    }
+
+    #[test]
+    fn shared_runs_keep_their_separate_service_scope() {
+        let mut caller = service_principal("api", &["runs:share"]);
+        caller.client_id = "product-api".into();
+        let shared = |p: &gradiated_auth::Principal| service_scope(p, ServiceRoute::SharedRun);
+
+        assert_eq!(shared(&caller).unwrap(), "runs:share");
+        caller.act = Some("service:mcp".into());
+        assert_eq!(
+            shared(&caller).unwrap_err().status,
+            StatusCode::UNAUTHORIZED
+        );
+
+        caller.act = None;
+        caller.subject = Subject::User(uuid::Uuid::nil());
+        assert_eq!(
+            shared(&caller).unwrap_err().status,
+            StatusCode::UNAUTHORIZED
+        );
     }
 
     #[tokio::test]
