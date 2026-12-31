@@ -534,7 +534,7 @@ pub(super) async fn enqueue(
     if matches!(kind, "forward" | "forward_backward" | "sample") {
         state.billing.token_operation(ws).await?;
     }
-    let media_ids = media::validate(state, ws, &trainer, &body).await?;
+    let media_kinds = media::validate(&trainer, &body)?;
     let mut snapshot = snapshot;
     let mut adapter = None;
     if let Some(weights) = body["weights"]
@@ -598,7 +598,7 @@ pub(super) async fn enqueue(
         deadline_s,
         tokens,
         body,
-        media_ids,
+        media_kinds,
         adapter,
     };
     let (mut value, created) = state
@@ -607,6 +607,10 @@ pub(super) async fn enqueue(
         .await
         .map_err(|error| match error {
             SubmitError::Store(e) => Problem::from(e),
+            SubmitError::Refused("invalid_media") => media::invalid_media(),
+            SubmitError::Refused("media_not_found") => {
+                Problem::missing("media", "media_not_found", "referenced media")
+            }
             SubmitError::Refused("sample_queue_full") => Problem::new(
                 StatusCode::TOO_MANY_REQUESTS,
                 "sample_queue_full",

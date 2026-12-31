@@ -599,3 +599,109 @@ To match the hash in the log to a row in `grad_content_cleanup`, compare it with
 - **Trainer checkpoints:** expire according to `ttl_s` / `checkpoint_ttl_s` (`PATCH /v1/checkpoints/{id}` updates TTL or makes them permanent).
 - **Released artifacts:** immutable and never expire (promoting a checkpoint copies it under `artifacts/`).
 - **Events & staged uploads:** run events retain for `JOB_EVENT_RETENTION_DAYS` (90); unused uploads and orphan blobs sweep after 7 days.
+
+### Uploaded training media
+
+Images and WAV audio uploaded via `POST /v1/media` follow the workspace
+retention period when workspace retention is configured. The clock starts
+at the latest upload or completion of a trainer operation using the file,
+whichever came later. Pending operations keep their media available.
+Uploading the same file again refreshes its lifetime within that workspace.
+
+## Permanent S3 version cleanup
+
+On versioned S3, ordinary deletes hide files. A successful dataset DELETE
+confirms the catalog change. It does not confirm destruction of every copy.
+For UUID workspaces, opt in with `GRAD_QUEUE_VERSION_PURGE=true` on all
+servers and run `grad-server purge-versions` once a minute with no overlapping
+invocations. Run migrations first. Use the same database, bucket and region
+as the API and a separate identity with ListBucketVersions and
+DeleteObjectVersion only on the approved prefixes. Never grant the API those
+permissions. Test with disposable data before enabling this irreversible mode.
+
+After a successful S3 delete, maintenance queues eligible keys. The worker
+checks the workspace against dataset deletion records, expired evaluations,
+retired training media,
+finished dataset and import job outputs or expired intermediate run
+checkpoints. It locks and checks references again, requires a current delete
+marker before deleting any data versions and verifies the exact key afterward.
+A reused key with a live version blocks deletion. Released artifacts and best
+and final checkpoints are excluded. Objects deleted before activation, all
+staged uploads and files without ownership evidence keep the
+bucket lifecycle. Orphan scans still control when untracked files are found.
+
+Monitor nonzero exits and the age of the oldest queued request in
+`grad_version_purge`. Each run considers at most 32 keys and deletes up
+to 32 immutable versions per key. Longer histories stay queued. Each batch
+starts at the latest delete marker and rechecks ownership and references.
+Only a final listing without data versions confirms deletion. Incomplete
+listings without a safe continuation require investigation. Failed keys
+retry after five minutes.
+
+By default, more than 1,000 queued keys stops the worker. Requests waiting
+on unfinished training runs are excluded. Before raising the threshold,
+verify the backlog against expected deletions and compare logged key hashes
+with the database. For a reviewed recovery, set `versionPurgeQueueLimit`
+in Helm or `GRAD_VERSION_PURGE_QUEUE_LIMIT` on the worker to a finite
+integer from 1 to 100000 covering the verified backlog. The next invocation
+can drain existing requests without database edits. This does not change
+batch sizes. Remove the override after recovery and before rolling back to
+an older chart. Stop the worker to pause destruction. Disabling `GRAD_QUEUE_VERSION_PURGE` stops new purge
+requests. Ordinary deletion continues in the original bucket, including
+pending cleanup. Noncurrent versions from those deletes follow bucket
+lifecycle. Existing purge requests remain queued for the worker. Neither
+action restores erased versions. This does not purge PostgreSQL backups or external
+copies.
+
+The Helm switch `versionPurgeEnabled` requires AWS S3 without a custom
+endpoint and separate AWS workload identities. In this mode the API does
+not read static AWS credentials from the runtime Secret. Set `versionPurgeImage` to
+a reviewed `repository@sha256:<digest>` after the API rollout passes. API
+image changes leave this pin untouched. Set `versionPurgeDatabaseSecret`
+to a separate Secret containing `database-url`. The worker needs SELECT,
+DELETE and UPDATE (retry_at) on `grad_version_purge`, plus read access to
+the ownership and reference columns queried in `server/store/src/purge.rs`
+and `server/store/src/referenced.sql`. Do not reuse the API or migration
+role. Bind the S3 identity to `<release>-version-purge`. With chart-managed
+networking, configure `networkPolicy.workerDnsTo` and explicit
+`networkPolicy.versionPurgeEgress` destinations and ports for PostgreSQL,
+Pod Identity and S3. With external networking, enforce equivalent isolation.
+
+The worker retries hidden versions while a temporary reference exists.
+A live replacement retires the stale request without erasing any versions.
+Never grant the worker access to `uploads/`. A presigned PUT can replace a
+staged file between the age check and the ordinary S3 delete. The delete
+can hide that replacement. The worker excludes all staged uploads from
+permanent deletion, even after a completed import. The ordinary orphan
+sweep defaults to seven days. Configure bucket lifecycle expiration for
+noncurrent versions separately. Workspace retention does not shorten it.
+
+**Upgrading an existing purge deployment requires a coordinated pause.**
+Before starting the Helm upgrade or running migration 0063, stop every old
+API collector, suspend the CronJob and wait for running purge Jobs to exit.
+Helm runs the migration hook before replacing API pods. Older collectors
+use the old queue key and older workers ignore the bucket. Keep the feature
+disabled through migrations 0063 and 0064 and the API rollout. After the
+API passes its health checks, pin a compatible worker and re-enable purge.
+Do not start old binaries against the migrated database with purge enabled.
+
+Before changing buckets, stop new writes and drain **both**
+`grad_content_cleanup` and `grad_version_purge` against the original bucket.
+Then pause collectors and Jobs for the switch. Pending orphan replays with
+no `purge_bucket` and legacy purge requests with an empty `bucket` need
+independent evidence of the original bucket before
+an operator fills it in. A missing object in a new bucket proves nothing
+about the original delete.
+Mismatched or unknown buckets and mutable `null` versions require operator
+review. Restore the original bucket configuration or reconcile the affected
+keys independently. Never retarget queued requests to a replacement bucket.
+The worker does not delete `null` versions, which a PUT can replace if
+versioning is suspended.
+
+The CronJob schedules only on nodes labelled
+`gradiated.com.node-restriction.kubernetes.io/purge-egress=verified`.
+Use NodeRestriction and grant this label only after verifying that egress
+is denied from pod creation until policies take effect. Standard-mode VPC
+CNI alone does not meet that requirement. Keep the feature off unless
+the startup isolation check passes, and remove the label before changing
+the verified network configuration.

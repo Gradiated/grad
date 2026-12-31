@@ -663,6 +663,32 @@ jobs:
             echo "ok: refuses $why: ${out##*error calling fail: }"
           }
           base=(--set storage.s3Bucket=artifacts --set secrets.databaseUrl="$db")
+          pin="registry.example.org/worker@sha256:$(printf '%064d' 1)"
+          purge=("${base[@]}" --set versionPurgeEnabled=true,versionPurgeDatabaseSecret=purge-db --set-string versionPurgeImage="$pin")
+          refuses "purge with a custom S3 endpoint" "${purge[@]}" --set storage.s3Endpoint=https://objects.example.org
+          refuses "purge with static keys" "${purge[@]}" --set secrets.awsAccessKeyId=example,secrets.awsSecretAccessKey=example
+          refuses "an unpinned purge image" "${purge[@]}" --set-string versionPurgeImage=worker:latest
+          refuses "a shared purge Secret" "${purge[@]}" --set versionPurgeDatabaseSecret=grad-grad
+          refuses "a disabled queue breaker" "${purge[@]}" --set versionPurgeQueueLimit=0
+          refuses "an excessive queue limit" "${purge[@]}" --set versionPurgeQueueLimit=100001
+          refuses "unconfigured purge egress" "${purge[@]}" --set networkPolicy.enabled=true
+          helm template grad "$chart" "${purge[@]}" --set api.image.tag=canary > "$RUNNER_TEMP/purge.yaml"
+          if grep -Fq GRAD_VERSION_PURGE_QUEUE_LIMIT "$RUNNER_TEMP/purge.yaml"; then exit 1; fi
+          grep -Fq "$pin" "$RUNNER_TEMP/purge.yaml"
+          if grep -Eq 'AWS_ACCESS_KEY_ID|AWS_SECRET_ACCESS_KEY' "$RUNNER_TEMP/purge.yaml"; then exit 1; fi
+          grep -Fq "mountPath: /tmp" "$RUNNER_TEMP/purge.yaml"
+          grep -Fq "purge-db" "$RUNNER_TEMP/purge.yaml"
+          helm template other "$chart" "${purge[@]}" --set networkPolicy.enabled=true,api.env.API_ONLY=example,versionPurgeQueueLimit=1500 --set-string api.env.AWS_REQUEST_PAYER=true \
+            --set 'networkPolicy.workerDnsTo[0].ipBlock.cidr=10.1.1.1/32,networkPolicy.versionPurgeEgress[0].to[0].ipBlock.cidr=10.2.2.2/32,networkPolicy.versionPurgeEgress[0].ports[0].port=5432' \
+            --show-only templates/version-purge.yaml > "$RUNNER_TEMP/purge-policy.yaml"
+          grep -Fq "kind: NetworkPolicy" "$RUNNER_TEMP/purge-policy.yaml"
+          grep -Fq 'GRAD_VERSION_PURGE_QUEUE_LIMIT, value: "1500"' "$RUNNER_TEMP/purge-policy.yaml"
+          grep -Fq 'AWS_REQUEST_PAYER, value: "true"' "$RUNNER_TEMP/purge-policy.yaml"
+          if grep -Fq API_ONLY "$RUNNER_TEMP/purge-policy.yaml"; then exit 1; fi
+          grep -Fq "serviceAccountName: other-version-purge" "$RUNNER_TEMP/purge-policy.yaml"
+          grep -Fq "purge-versions" "$RUNNER_TEMP/purge.yaml"
+          grep -Fq "GRAD_QUEUE_VERSION_PURGE" "$RUNNER_TEMP/purge.yaml"
+          grep -Fq "node-restriction.kubernetes.io/purge-egress" "$RUNNER_TEMP/purge.yaml"
           # A dedicated migration Secret must change only the hook's database reference.
           migration_case=(--set storage.s3Bucket=artifacts,secrets.create=false,secrets.existingSecret=runtime-db,database.caBundle.configMap.name=postgres-ca)
           helm template grad "$chart" "${migration_case[@]}" > "$RUNNER_TEMP/shared-db.yaml"

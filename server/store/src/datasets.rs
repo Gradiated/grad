@@ -767,7 +767,7 @@ impl Store {
             &[&ws, &id],
         )
         .await?;
-        if !Self::remove_dataset(&tx, ws, id, None).await? {
+        if !self.remove_dataset(&tx, ws, id, None).await? {
             return Err(StoreError::Conflict);
         }
         tx.commit().await?;

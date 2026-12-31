@@ -6735,3 +6735,874 @@ async fn retention_keeps_in_use_eval_outputs_then_removes_the_trajectory() {
     drop(c);
     db.cleanup().await;
 }
+
+#[tokio::test]
+async fn version_purge_requires_the_owners_deletion_and_protects_saved_artifacts() {
+    let Some(mut db) = Database::new().await else {
+        return;
+    };
+    db.store.queue_version_purge = true;
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    let ws = uuid::Uuid::new_v4().to_string();
+    s.push_records(
+        &ws,
+        "train",
+        &[json!({"id":"one","prompt":"abc"})],
+        json!({}),
+        None,
+    )
+    .await
+    .unwrap();
+    let ds = s
+        .dataset_records(&ws, "train", None)
+        .await
+        .unwrap()
+        .unwrap();
+    let hash = "a".repeat(64);
+    let key = format!("ws/{ws}/datasets/{}/{hash}.parquet", ds.id);
+    let mut c = s.db().await.unwrap();
+    let tx = c.transaction().await.unwrap();
+    assert!(!purge::eligible(&tx, &key).await.unwrap());
+    tx.commit().await.unwrap();
+    assert!(s.delete_dataset(&ws, "train").await.unwrap());
+    let tx = c.transaction().await.unwrap();
+    assert!(purge::eligible(&tx, &key).await.unwrap());
+    for denied in [
+        key.replace(&ws, &uuid::Uuid::new_v4().to_string()),
+        format!("artifacts/{ws}/{hash}"),
+        format!("ws/{ws}/jobs/run_unknown/1/{hash}"),
+        format!("evals/{ws}/eval_unknown/trajectories/{hash}.json"),
+        format!("uploads/{ws}/{hash}"),
+        format!("ws/{ws}/datasets/{}/../../{hash}.parquet", ds.id),
+    ] {
+        assert!(!purge::eligible(&tx, &denied).await.unwrap());
+    }
+    tx.commit().await.unwrap();
+    drop(c);
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn media_expiry_skips_noncanonical_keys_before_the_batch_limit() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    let c = s.db().await.unwrap();
+    // The first 64 rows belong to an unsupported storage layout. Only
+    // the final row has the canonical key for this encoded workspace.
+    c.batch_execute(
+        "INSERT INTO grad_media(id,workspace_id,kind,mime,sha256,size_bytes,storage_key,created_at)
+         SELECT 'med_'||lpad(n::text,2,'0'), 'a/b', 'audio','audio/wav', lpad(n::text,64,'0'), 1,
+                (CASE WHEN n=65 THEN 'media/a%2Fb/' ELSE 'media/other/' END)||lpad(n::text,64,'0'),
+                now()-interval '8 days' FROM generate_series(1,65) n",
+    )
+    .await
+    .unwrap();
+    s.expire_content("a/b", 7).await.unwrap();
+    assert_eq!(
+        c.query_one("SELECT count(*) FROM grad_media", &[])
+            .await
+            .unwrap()
+            .get::<_, i64>(0),
+        64
+    );
+    assert_eq!(
+        c.query_one("SELECT key FROM grad_content_cleanup", &[])
+            .await
+            .unwrap()
+            .get::<_, String>(0),
+        format!("media/a%2Fb/{:064}", 65)
+    );
+    drop(c);
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn workspace_media_expiry_respects_live_ops_reuse_and_other_workspaces() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    let save = |ws| s.save_media(ws, "audio", "audio/wav", vec![42]);
+    let a = save("a").await.unwrap();
+    let b = save("b").await.unwrap();
+    let id = a["id"].as_str().unwrap();
+    let key = format!("media/a/{}", a["sha256"].as_str().unwrap());
+    assert_eq!(
+        s.next_retention_workspace("").await.unwrap().as_deref(),
+        Some("a")
+    );
+    let c = s.db().await.unwrap();
+    c.batch_execute("UPDATE grad_media SET created_at=now()-interval '10 days';
+        INSERT INTO grad_jobs(id,workspace_id,kind,status,max_attempts,created_at,updated_at)
+        VALUES ('t','a','trainer','queued',1,now(),now());
+        INSERT INTO grad_trainers(id,name,model,adapter,max_cost_usd,idle_timeout_s,max_seq_len,price_per_million_tokens)
+        VALUES ('t','trainer','test','{}',1,60,512,1);
+        ").await.unwrap();
+    let mut op = trainers::Operation {
+        kind: "sample".into(),
+        seq: Some(1),
+        snapshot: None,
+        client_key: None,
+        deadline_s: 0,
+        tokens: 1,
+        body: json!({"media_id":id}),
+        media_kinds: [(id.to_string(), "image")].into(),
+        adapter: None,
+    };
+    assert!(matches!(
+        s.submit_trainer_op("a", "t", &op).await,
+        Err(trainers::SubmitError::Refused("invalid_media"))
+    ));
+    op.media_kinds.insert(id.to_string(), "audio");
+    let (submitted, created) = s.submit_trainer_op("a", "t", &op).await.unwrap();
+    assert!(created);
+    s.expire_content("a", 7).await.unwrap();
+    assert!(s.media("a", id).await.unwrap().is_some());
+    c.batch_execute("UPDATE grad_trainer_ops SET status='done',finished_at=now()")
+        .await
+        .unwrap();
+    s.expire_content("a", 7).await.unwrap();
+    assert!(s.media("a", id).await.unwrap().is_some());
+    c.batch_execute("UPDATE grad_trainer_ops SET finished_at=now()-interval '8 days'")
+        .await
+        .unwrap();
+    assert_eq!(save("a").await.unwrap()["id"], id);
+    s.expire_content("a", 7).await.unwrap();
+    assert!(s.media("a", id).await.unwrap().is_some());
+    c.batch_execute("UPDATE grad_media SET last_upload_at=created_at")
+        .await
+        .unwrap();
+    s.expire_content("a", 7).await.unwrap();
+    assert!(s.media("a", id).await.unwrap().is_none());
+    assert!(s
+        .media("b", b["id"].as_str().unwrap())
+        .await
+        .unwrap()
+        .is_some());
+    let (replayed, created) = s.submit_trainer_op("a", "t", &op).await.unwrap();
+    assert!(!created);
+    assert_eq!(replayed["id"], submitted["id"]);
+    op.seq = Some(2);
+    assert!(matches!(
+        s.submit_trainer_op("a", "t", &op).await,
+        Err(trainers::SubmitError::Refused("media_not_found"))
+    ));
+    let replacement = save("a").await.unwrap();
+    assert_ne!(replacement["id"], id);
+    s.sweep_objects(&mut Sweep::default()).await.unwrap();
+    assert!(s.objects().unwrap().head(&key).await.is_ok());
+    c.batch_execute("UPDATE grad_media SET created_at=now()-interval '8 days'")
+        .await
+        .unwrap();
+    s.expire_content("a", 7).await.unwrap();
+    s.sweep_objects(&mut Sweep::default()).await.unwrap();
+    assert!(matches!(
+        s.objects().unwrap().head(&key).await,
+        Err(StoreError::NotFound)
+    ));
+    drop(c);
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn purge_keeps_shared_staging_age_gate_and_expired_checkpoint_intents() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    let mut c = s.db().await.unwrap();
+    let ws = uuid::Uuid::new_v4().to_string();
+    let hash = "a".repeat(64);
+    let key = format!("ws/{ws}/jobs/run_1/1/{hash}");
+    c.execute("INSERT INTO grad_jobs(id,workspace_id,kind,status,attempt,max_attempts,created_at,updated_at,payload)
+        VALUES ('run_1',$1,'train','queued',2,3,now(),now(),'{}'),('imp_1',$1,'import','completed',1,1,now(),now(),$2)",
+        &[&ws,&json!({"dataset_id":"ds_1","source":{"kind":"upload","sha256":hash}})]).await.unwrap();
+    c.batch_execute("INSERT INTO grad_runs(id,name,dataset_name,dataset_version,recipe_kind,resolved_config,price_per_million_tokens,total_steps)
+        VALUES ('run_1','t','local',0,'sft','{}',0,10)").await.unwrap();
+    c.execute("INSERT INTO grad_artifacts(id,workspace_id,kind,run_id,attempt,step,base_model,recipe_kind,storage_key,sha256,size_bytes,created_at,expires_at,expired_at)
+        VALUES ('ck',$1,'checkpoint','run_1',1,10,'base','sft',$2,'digest',1,now(),now(),now())",&[&ws,&key]).await.unwrap();
+    let tx = c.transaction().await.unwrap();
+    purge::record_deletion(&tx, &ws, "ds_1").await.unwrap();
+    assert!(!purge::eligible(&tx, &format!("uploads/{ws}/{hash}"))
+        .await
+        .unwrap());
+    assert!(tx
+        .query("SELECT FROM grad_content_cleanup", &[])
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(purge::eligible(&tx, &key).await.unwrap());
+    tx.execute("UPDATE grad_artifacts SET best=true", &[])
+        .await
+        .unwrap();
+    assert!(!purge::eligible(&tx, &key).await.unwrap());
+    tx.commit().await.unwrap();
+    drop(c);
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn orphan_replay_rechecks_age_and_recovers_a_lost_delete_commit() {
+    use object_store::aws::AmazonS3Builder;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let Some(mut db) = Database::new().await else {
+        return;
+    };
+    let s = &mut db.store;
+    s.migrate().await.unwrap();
+    let ws = uuid::Uuid::new_v4().to_string();
+    let digest = "d".repeat(64);
+    let upload = format!("uploads/{ws}/{digest}");
+    let key = format!("media/{ws}/{digest}");
+    let c = s.db().await.unwrap();
+    c.execute("INSERT INTO grad_jobs(id,workspace_id,kind,status,max_attempts,created_at,updated_at,finished_at,payload)
+        VALUES ('imp_1',$1,'import','completed',1,now(),now(),now(),$2)",
+        &[&ws,&json!({"dataset_id":"ds_1","source":{"kind":"upload","sha256":digest}})]).await.unwrap();
+    c.execute(
+        "INSERT INTO grad_deleted_media(workspace_id,sha256) VALUES ($1,$2)",
+        &[&ws, &digest],
+    )
+    .await
+    .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let builder = AmazonS3Builder::new()
+        .with_access_key_id("fixture")
+        .with_secret_access_key("fixture")
+        .with_bucket_name("grad")
+        .with_region("us-east-1")
+        .with_request_payer(true)
+        .with_allow_http(true)
+        .with_endpoint(format!("http://{}", listener.local_addr().unwrap()))
+        .with_proxy_url("http://127.0.0.1:9")
+        .with_proxy_excludes("127.0.0.1");
+    let other_bucket = Objects::s3(builder.clone().with_bucket_name("other"), None).unwrap();
+    s.objects = Some(Objects::s3(builder, None).unwrap());
+    s.queue_version_purge = true;
+    // A legacy or stale queue entry must be discarded without contacting S3,
+    // even if a completed import matches the digest and workspace.
+    c.execute(
+        "INSERT INTO grad_version_purge(key,bucket) VALUES ($1,'grad')",
+        &[&upload],
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), s.purge_versions())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(c
+        .query("SELECT FROM grad_version_purge", &[])
+        .await
+        .unwrap()
+        .is_empty());
+    c.execute(
+        "INSERT INTO grad_version_purge(key,bucket) VALUES ($1,'previous')",
+        &[&key],
+    )
+    .await
+    .unwrap();
+    assert!(matches!(s.purge_versions().await, Err(StoreError::Storage)));
+    assert!(c
+        .query_one(
+            "SELECT retry_at>now() FROM grad_version_purge WHERE bucket='previous'",
+            &[]
+        )
+        .await
+        .unwrap()
+        .get::<_, bool>(0));
+    c.execute(
+        "DELETE FROM grad_version_purge WHERE bucket='previous'",
+        &[],
+    )
+    .await
+    .unwrap();
+    let marker = format!("<DeleteMarker><Key>{key}</Key><IsLatest>true</IsLatest></DeleteMarker>");
+    let version = format!(
+        "<Version><Key>{key}</Key><IsLatest>false</IsLatest><VersionId>old</VersionId></Version>"
+    );
+    let server = tokio::spawn(async move {
+        let mut requests = vec![];
+        for n in 0..12 {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = BufReader::new(socket);
+            let mut line = String::new();
+            socket.read_line(&mut line).await.unwrap();
+            requests.push(line);
+            loop {
+                let mut header = String::new();
+                if socket.read_line(&mut header).await.unwrap() == 0 || header == "\r\n" {
+                    break;
+                }
+            }
+            let mut status = "200 OK";
+            let mut date = "Wed, 01 Jan 2020 00:00:00 GMT";
+            let mut body = String::new();
+            match n {
+                1=>date="Wed, 01 Jan 2025 00:00:00 GMT",
+                3|4=>status="404 Not Found",
+                5|6|8=>body=format!("<ListVersionsResult><IsTruncated>false</IsTruncated>{marker}{}</ListVersionsResult>",if n<=6{&version}else{""}),
+                7|11=>status="204 No Content",
+                10=>body=format!("<ListVersionsResult><IsTruncated>false</IsTruncated>{marker}{}</ListVersionsResult>",version.replace("old","null")),
+                9=>body=format!("<ListVersionsResult><IsTruncated>false</IsTruncated>{}</ListVersionsResult>",version.replace("false","true")) ,
+                _=>()
+            }
+            let reply=format!("HTTP/1.1 {status}\r\nLast-Modified: {date}\r\nETag: \"test\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len());
+            socket.get_mut().write_all(reply.as_bytes()).await.unwrap();
+        }
+        requests
+    });
+    let objects = s.objects().unwrap();
+    let cutoff = Some(1_700_000_000);
+    // First pass must persist the cutoff without issuing a DELETE.
+    s.collect_blob(objects, &key, cutoff).await.unwrap();
+    assert_eq!(
+        c.query_one("SELECT orphan_before FROM grad_content_cleanup", &[])
+            .await
+            .unwrap()
+            .get::<_, Option<i64>>(0),
+        cutoff
+    );
+    // A replacement appeared after the scan. Drop only the stale intent.
+    let hold_media =
+        "INSERT INTO grad_media(id,workspace_id,kind,mime,sha256,size_bytes,storage_key,created_at)
+        VALUES ('media_1',$1,'audio','audio/wav',$2,1,$3,now())";
+    c.execute(hold_media, &[&ws, &digest, &key]).await.unwrap();
+    s.collect_blob(objects, &key, None).await.unwrap();
+    assert!(c
+        .query("SELECT FROM grad_content_cleanup", &[])
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(c
+        .query("SELECT FROM grad_version_purge", &[])
+        .await
+        .unwrap()
+        .is_empty());
+    c.execute("DELETE FROM grad_media WHERE id='media_1'", &[])
+        .await
+        .unwrap();
+    // Simulate a crash after the S3 delete but before its DB commit. The
+    // persisted intent is sufficient even though the next HEAD returns 404.
+    s.collect_blob(objects, &key, cutoff).await.unwrap();
+    // A changed target must not even issue a HEAD, or mistake a 404
+    // for a successful deletion in the original bucket.
+    let mut paused = s.clone();
+    paused.queue_version_purge = false;
+    for (store, target, bucket) in [
+        (&*s, &other_bucket, Some("grad")),
+        (&*s, objects, None),
+        (&paused, objects, None),
+        (&paused, &other_bucket, Some("grad")),
+    ] {
+        c.execute(
+            "UPDATE grad_content_cleanup SET purge_bucket=$2,queued_at=now() WHERE key=$1",
+            &[&key, &bucket],
+        )
+        .await
+        .unwrap();
+        store.collect_blob(target, &key, cutoff).await.unwrap();
+        let held = c
+            .query_one(
+                "SELECT purge_bucket,queued_at>now() FROM grad_content_cleanup WHERE key=$1",
+                &[&key],
+            )
+            .await
+            .unwrap();
+        assert_eq!(held.get::<_, Option<&str>>(0), bucket);
+        assert!(held.get::<_, bool>(1));
+    }
+    c.execute(
+        "UPDATE grad_content_cleanup SET queued_at=now() WHERE key=$1",
+        &[&key],
+    )
+    .await
+    .unwrap();
+    c.execute(hold_media, &[&ws, &digest, &key]).await.unwrap();
+    s.collect_blob(objects, &key, None).await.unwrap();
+    assert!(c
+        .query_one(
+            "SELECT queued_at>now() FROM grad_content_cleanup WHERE key=$1",
+            &[&key]
+        )
+        .await
+        .unwrap()
+        .get::<_, bool>(0));
+    c.execute("DELETE FROM grad_media WHERE id='media_1'", &[])
+        .await
+        .unwrap();
+    s.collect_blob(objects, &key, None).await.unwrap();
+    assert_eq!(
+        c.query_one("SELECT key FROM grad_version_purge", &[])
+            .await
+            .unwrap()
+            .get::<_, String>(0),
+        key
+    );
+    c.execute("INSERT INTO grad_jobs(id,workspace_id,kind,status,max_attempts,created_at,updated_at,payload)
+        VALUES ('imp_2',$1,'import','queued',1,now(),now(),$2)",
+        &[&ws,&json!({"source":{"kind":"upload","sha256":digest}})]).await.unwrap();
+    assert!(c
+        .query_one(include_str!("referenced.sql"), &[&upload])
+        .await
+        .unwrap()
+        .get::<_, bool>(0));
+    c.execute(
+        "UPDATE grad_jobs SET workspace_id='other' WHERE id='imp_2'",
+        &[],
+    )
+    .await
+    .unwrap();
+    assert!(!c
+        .query_one(include_str!("referenced.sql"), &[&upload])
+        .await
+        .unwrap()
+        .get::<_, bool>(0));
+    c.execute(hold_media, &[&ws, &digest, &key]).await.unwrap();
+    s.purge_versions().await.unwrap();
+    assert_eq!(
+        c.query_one(
+            "SELECT key FROM grad_version_purge WHERE retry_at>now()",
+            &[]
+        )
+        .await
+        .unwrap()
+        .get::<_, String>(0),
+        key
+    );
+    // Drop the temporary media reference. The hidden versions must still be queued.
+    c.execute("DELETE FROM grad_media WHERE id='media_1'", &[])
+        .await
+        .unwrap();
+    c.execute("UPDATE grad_version_purge SET retry_at=now()", &[])
+        .await
+        .unwrap();
+    s.purge_versions().await.unwrap();
+    // A replacement is live. Retire only the stale request.
+    c.execute(
+        "INSERT INTO grad_version_purge(key,bucket) VALUES ($1,'grad')",
+        &[&key],
+    )
+    .await
+    .unwrap();
+    s.purge_versions().await.unwrap();
+    assert!(c
+        .query("SELECT FROM grad_version_purge", &[])
+        .await
+        .unwrap()
+        .is_empty());
+    c.execute(
+        "INSERT INTO grad_version_purge(key,bucket) VALUES ($1,'grad')",
+        &[&key],
+    )
+    .await
+    .unwrap();
+    assert!(matches!(s.purge_versions().await, Err(StoreError::Storage)));
+    assert!(c
+        .query_one("SELECT retry_at>now() FROM grad_version_purge", &[])
+        .await
+        .unwrap()
+        .get::<_, bool>(0));
+    // Bind another eligible key, then disable purging before its first DELETE.
+    // The existing null-version request must remain untouched.
+    let other_digest = "a".repeat(64);
+    let ordinary_key = format!("media/{ws}/{other_digest}");
+    c.execute(
+        "INSERT INTO grad_deleted_media(workspace_id,sha256) VALUES ($1,$2)",
+        &[&ws, &other_digest],
+    )
+    .await
+    .unwrap();
+    c.execute(
+        "INSERT INTO grad_content_cleanup(key) VALUES ($1)",
+        &[&ordinary_key],
+    )
+    .await
+    .unwrap();
+    s.collect_blob(objects, &ordinary_key, None).await.unwrap();
+    paused
+        .collect_blob(&other_bucket, &ordinary_key, None)
+        .await
+        .unwrap();
+    assert!(c
+        .query_one(
+            "SELECT queued_at>now() AND purge_bucket='grad' FROM grad_content_cleanup WHERE key=$1",
+            &[&ordinary_key]
+        )
+        .await
+        .unwrap()
+        .get::<_, bool>(0));
+    c.execute(
+        "UPDATE grad_content_cleanup SET queued_at=now() WHERE key=$1",
+        &[&ordinary_key],
+    )
+    .await
+    .unwrap();
+    paused
+        .collect_blob(objects, &ordinary_key, None)
+        .await
+        .unwrap();
+    assert!(c
+        .query("SELECT FROM grad_content_cleanup", &[])
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        c.query_one("SELECT key FROM grad_version_purge", &[])
+            .await
+            .unwrap()
+            .get::<_, String>(0),
+        key
+    );
+    let requests = tokio::time::timeout(std::time::Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(requests[..5].iter().all(|r| r.starts_with("HEAD ")));
+    assert!(requests[5..11]
+        .iter()
+        .all(|r| r.contains("x-amz-request-payer=requester")));
+    assert!(requests[7].starts_with("DELETE ") && requests[7].contains("versionId=old"));
+    assert!(requests[11].starts_with(&format!("DELETE /grad/{ordinary_key} ")));
+    // Waiting checkpoints must neither consume a batch nor trip the
+    // circuit breaker until the owning run actually finishes.
+    c.execute(
+        "INSERT INTO grad_jobs(id,workspace_id,kind,status,max_attempts,created_at,updated_at)
+        VALUES ('run_wait',$1,'train','queued',1,now(),now())",
+        &[&ws],
+    )
+    .await
+    .unwrap();
+    c.execute(
+        "INSERT INTO grad_version_purge(key,bucket)
+        SELECT 'ws/'||$1::text||'/jobs/run_wait/1/'||n,'grad' FROM generate_series(1,1001) n",
+        &[&ws],
+    )
+    .await
+    .unwrap();
+    c.execute(
+        "INSERT INTO grad_version_purge(key,bucket) VALUES ($1,'grad')",
+        &[&upload],
+    )
+    .await
+    .unwrap();
+    s.purge_versions().await.unwrap();
+    assert!(c
+        .query("SELECT FROM grad_version_purge WHERE key=$1", &[&upload])
+        .await
+        .unwrap()
+        .is_empty());
+    c.execute(
+        "UPDATE grad_jobs SET finished_at=now(),status='completed' WHERE id='run_wait'",
+        &[],
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        s.purge_versions().await,
+        Err(StoreError::Configuration)
+    ));
+    for invalid in [0, -1, 100_001] {
+        assert!(matches!(
+            s.purge_versions_with_limit(invalid).await,
+            Err(StoreError::Configuration)
+        ));
+    }
+    // A reviewed higher ceiling can resume this existing queue. The per-run
+    // batch remains 32, including when a deferred row is counted.
+    s.purge_versions_with_limit(1500).await.unwrap();
+    assert_eq!(
+        c.query_one("SELECT count(*) FROM grad_version_purge", &[])
+            .await
+            .unwrap()
+            .get::<_, i64>(0),
+        1002 - 32
+    );
+    drop(c);
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn stalled_media_and_signers_share_the_transfer_budget() {
+    use tokio::time::{timeout, Duration};
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    let capacity = s.pool.status().max_size;
+    let mut warm = Vec::new();
+    for _ in 0..capacity {
+        warm.push(s.client().await.unwrap());
+    }
+    drop(warm);
+    let uploads = s.media_slots.available_permits();
+    let transfers = s.signer_slots.available_permits();
+    assert!(uploads < transfers);
+    assert_eq!(transfers, capacity - 2);
+    let mut admin = db.admin.client().await.unwrap();
+    let lock = admin.transaction().await.unwrap();
+    let ws = uuid::Uuid::new_v4().to_string();
+    let key = format!("blob:media/{ws}/{}", crate::blobs::hash([42u8]));
+    lock.query_one(
+        "SELECT pg_advisory_xact_lock(hashtextextended($1,0))",
+        &[&key],
+    )
+    .await
+    .unwrap();
+    let burst = futures_util::future::join_all(
+        (0..capacity * 2).map(|_| s.save_media(&ws, "audio", "audio/wav", vec![42])),
+    );
+    let probe = async {
+        // Wait until every admitted upload really is blocked in PostgreSQL.
+        loop {
+            let waiting: i64 = lock
+                .query_one(
+                    "SELECT count(*) FROM pg_locks held JOIN pg_locks blocked
+                 USING (locktype, database, classid, objid, objsubid)
+                 WHERE held.pid=pg_backend_pid() AND held.locktype='advisory'
+                   AND held.granted AND NOT blocked.granted",
+                    &[],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            if waiting == uploads as i64 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(s.transfer_signer(&[1; 32]).await.unwrap().is_none());
+        let first = s.client().await.unwrap();
+        let second = s.client().await.unwrap();
+        first.simple_query("SELECT 1").await.unwrap();
+        second.simple_query("SELECT 1").await.unwrap();
+    };
+    tokio::select! {
+        biased;
+        _=burst=>panic!("uploads completed despite the exclusive lock"),
+        result=timeout(Duration::from_millis(1500),probe)=>result.unwrap(),
+    }
+    // Dropping every caller must leave the blocked transactions in charge
+    // of their permits, even while the collector still owns the blob lock.
+    assert_eq!(s.media_slots.available_permits(), 0);
+    assert_eq!(s.signer_slots.available_permits(), transfers - uploads);
+    let drained = timeout(
+        Duration::from_secs(5),
+        s.media_slots.clone().acquire_many_owned(uploads as u32),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(s.signer_slots.available_permits(), transfers);
+    assert!(s.media(&ws, "missing").await.unwrap().is_none());
+    lock.rollback().await.unwrap();
+    drop(drained);
+    assert!(s
+        .save_media(&ws, "audio", "audio/wav", vec![42])
+        .await
+        .is_ok());
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn media_refresh_can_wait_for_a_trainer_row_lock() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    let ws = uuid::Uuid::new_v4().to_string();
+    let save = || s.save_media(&ws, "audio", "audio/wav", vec![42]);
+    let first = save().await.unwrap();
+    let mut client = s.db().await.unwrap();
+    let tx = client.transaction().await.unwrap();
+    tx.query_one(
+        "SELECT id FROM grad_media WHERE workspace_id=$1 FOR SHARE",
+        &[&ws],
+    )
+    .await
+    .unwrap();
+    let mut refresh = Box::pin(save());
+    tokio::select! {
+        result = &mut refresh => panic!("refresh returned while the trainer held the row: {result:?}"),
+        _ = tokio::time::sleep(std::time::Duration::from_millis(2300)) => {}
+    }
+    tx.commit().await.unwrap();
+    assert_eq!(refresh.await.unwrap()["id"], first["id"]);
+    drop(client);
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn version_purge_drains_large_histories_in_bounded_batches() {
+    exercise_large_history(false).await;
+}
+
+#[tokio::test]
+async fn version_purge_preserves_replacement_during_partial_batch() {
+    exercise_large_history(true).await;
+}
+
+async fn exercise_large_history(replace: bool) {
+    use object_store::aws::AmazonS3Builder;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let Some(mut db) = Database::new().await else {
+        return;
+    };
+    let s = &mut db.store;
+    s.migrate().await.unwrap();
+    let ws = uuid::Uuid::new_v4().to_string();
+    let digest = "d".repeat(64);
+    let key = format!("media/{ws}/{digest}");
+    let c = s.db().await.unwrap();
+    c.execute(
+        "INSERT INTO grad_deleted_media(workspace_id,sha256) VALUES ($1,$2)",
+        &[&ws, &digest],
+    )
+    .await
+    .unwrap();
+    c.execute(
+        "INSERT INTO grad_version_purge(key,bucket) VALUES ($1,'grad')",
+        &[&key],
+    )
+    .await
+    .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let builder = AmazonS3Builder::new()
+        .with_access_key_id("fixture")
+        .with_secret_access_key("fixture")
+        .with_bucket_name("grad")
+        .with_region("us-east-1")
+        .with_allow_http(true)
+        .with_endpoint(format!("http://{}", listener.local_addr().unwrap()))
+        .with_proxy_url("http://127.0.0.1:9")
+        .with_proxy_excludes("127.0.0.1");
+    s.objects = Some(Objects::s3(builder, None).unwrap());
+    let server = tokio::spawn(async move {
+        let mut deleted = 0;
+        let mut lists = vec![];
+        loop {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = BufReader::new(socket);
+            let mut line = String::new();
+            socket.read_line(&mut line).await.unwrap();
+            loop {
+                let mut header = String::new();
+                if socket.read_line(&mut header).await.unwrap() == 0 || header == "\r\n" {
+                    break;
+                }
+            }
+            let listing = line.starts_with("GET ");
+            let continuation = listing && line.contains("version-id-marker=");
+            if continuation {
+                let url = url::Url::parse(&format!(
+                    "http://fixture{}",
+                    line.split_whitespace().nth(1).unwrap()
+                ))
+                .unwrap();
+                assert!(url
+                    .query_pairs()
+                    .any(|(k, v)| k == "key-marker" && v == key));
+                assert!(url
+                    .query_pairs()
+                    .any(|(k, v)| k == "version-id-marker" && v == "m99"));
+            }
+            let replaced = replace && listing && deleted == 32;
+            let body = if replaced {
+                lists.push(deleted);
+                format!("<ListVersionsResult><IsTruncated>false</IsTruncated><Version><Key>{key}</Key><IsLatest>true</IsLatest><VersionId>new</VersionId></Version></ListVersionsResult>")
+            } else if listing && !continuation {
+                let mut body = format!("<ListVersionsResult><IsTruncated>true</IsTruncated><NextKeyMarker>{key}</NextKeyMarker><NextVersionIdMarker>m99</NextVersionIdMarker>");
+                for n in 0..100 {
+                    body.push_str(&format!("<DeleteMarker><Key>{key}</Key><IsLatest>{}</IsLatest><VersionId>m{n}</VersionId></DeleteMarker>", n == 0));
+                }
+                body.push_str("</ListVersionsResult>");
+                body
+            } else if listing {
+                // The first batch gets 200s but the server retains every version.
+                if lists.len() == 1 {
+                    assert_eq!(deleted, 32);
+                    deleted = 0;
+                }
+                lists.push(deleted);
+                let end = (deleted + 99).min(105);
+                let mut body=format!("<ListVersionsResult><IsTruncated>{}</IsTruncated><DeleteMarker><Key>{key}</Key><IsLatest>false</IsLatest></DeleteMarker>",end<105);
+                if end < 105 {
+                    body.push_str(&format!("<NextKeyMarker>{key}</NextKeyMarker><NextVersionIdMarker>v98</NextVersionIdMarker>"));
+                }
+                for n in deleted..end {
+                    body.push_str(&format!("<Version><Key>{key}</Key><IsLatest>false</IsLatest><VersionId>v{n}</VersionId></Version>"));
+                }
+                body.push_str("</ListVersionsResult>");
+                body
+            } else {
+                assert!(line.starts_with(&format!("DELETE /grad/{key}?")));
+                let url = url::Url::parse(&format!(
+                    "http://fixture{}",
+                    line.split_whitespace().nth(1).unwrap()
+                ))
+                .unwrap();
+                assert!(url
+                    .query_pairs()
+                    .any(|(k, v)| k == "versionId" && v == format!("v{deleted}")));
+                deleted += 1;
+                String::new()
+            };
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket
+                .get_mut()
+                .write_all(response.as_bytes())
+                .await
+                .unwrap();
+            if replaced || (continuation && deleted == 105) {
+                return lists;
+            }
+        }
+    });
+    if replace {
+        s.purge_versions().await.unwrap();
+        assert_eq!(server.await.unwrap(), [0, 32]);
+        assert!(c
+            .query_opt("SELECT FROM grad_version_purge", &[])
+            .await
+            .unwrap()
+            .is_none());
+        drop(c);
+        db.cleanup().await;
+        return;
+    }
+    assert!(matches!(s.purge_versions().await, Err(StoreError::Storage)));
+    assert!(c
+        .query_one("SELECT retry_at > now() FROM grad_version_purge", &[])
+        .await
+        .unwrap()
+        .get::<_, bool>(0));
+    c.execute("UPDATE grad_version_purge SET retry_at=now()", &[])
+        .await
+        .unwrap();
+    for pending in [true, true, true, false] {
+        s.purge_versions().await.unwrap();
+        assert_eq!(
+            c.query_opt("SELECT FROM grad_version_purge", &[])
+                .await
+                .unwrap()
+                .is_some(),
+            pending
+        );
+    }
+    assert_eq!(
+        server.await.unwrap(),
+        [0, 0, 0, 32, 32, 64, 64, 96, 96, 105]
+    );
+    drop(c);
+    db.cleanup().await;
+}
