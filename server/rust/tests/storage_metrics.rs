@@ -13,6 +13,7 @@ async fn storage_calls_count_by_op() {
     let Ok(url) = std::env::var("GRAD_TEST_DATABASE_URL") else {
         return;
     };
+    grad_test_stack::enable_test_metrics();
     if std::env::var("GRAD_SKIP_LIVE").as_deref() == Ok("1") {
         eprintln!("skipping the test bucket: GRAD_SKIP_LIVE=1");
         return;
@@ -22,25 +23,6 @@ async fn storage_calls_count_by_op() {
     assert!(
         std::env::var("S3_BUCKET").map_or(true, |b| b.trim().is_empty()),
         "unset S3_BUCKET: the test server would sweep that bucket"
-    );
-    // The test scrapes its server's own /metrics on the API port, without a token.
-    let enabled = std::env::var("METRICS_ENABLED");
-    assert!(
-        enabled
-            .as_deref()
-            .map_or(true, |v| matches!(v, "true" | "1")),
-        "unset METRICS_ENABLED: the test reads the server's /metrics"
-    );
-    // The server rejects even an empty port, but ignores an empty token.
-    let port = std::env::var_os("METRICS_PORT");
-    assert!(
-        port.is_none(),
-        "unset METRICS_PORT: the test scrapes /metrics on the API port"
-    );
-    let token = std::env::var("METRICS_TOKEN").unwrap_or_default();
-    assert!(
-        token.is_empty(),
-        "unset METRICS_TOKEN: the test scrapes /metrics without one"
     );
     let bucket = grad_test_stack::bucket()
         .await
@@ -131,7 +113,12 @@ async fn exercise(addr: std::net::SocketAddr, s3: grad_test_stack::Bucket) {
         let http = reqwest::Client::builder().no_proxy().build().unwrap();
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
-                if let Ok(res) = http.get(format!("http://{addr}/metrics")).send().await {
+                if let Ok(res) = http
+                    .get(format!("http://{addr}/metrics"))
+                    .bearer_auth(grad_test_stack::METRICS_TOKEN)
+                    .send()
+                    .await
+                {
                     if res.status().is_success() {
                         break res.text().await.unwrap();
                     }

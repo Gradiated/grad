@@ -696,7 +696,7 @@ async fn exercise(url: String, refs: BTreeMap<String, BTreeSet<String>>) {
     let tmp = tempfile::tempdir().unwrap();
     let cloud = tempfile::tempdir().unwrap();
     let token = Uuid::new_v4().to_string();
-    for mode in ["separate", "public", "disabled"] {
+    for mode in ["separate", "public", "default", "disabled"] {
         let public = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let private = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = public.local_addr().unwrap();
@@ -739,8 +739,12 @@ async fn exercise(url: String, refs: BTreeMap<String, BTreeSet<String>>) {
                 .env("GRAD_CLOUD_JWT_ISSUER", "https://issuer.test")
                 .env("GRAD_CLOUD_BILLING_URL", &billing)
                 .env("GRAD_CLOUD_PRICES_URL", format!("{billing}/prices"));
+        } else if mode == "public" {
+            command.env("METRICS_TOKEN", &token);
         } else if mode == "disabled" {
-            command.env("METRICS_ENABLED", "0");
+            command
+                .env("METRICS_ENABLED", "0")
+                .env("METRICS_TOKEN", &token);
         }
         let proxy = if mode == "public" {
             valkey_proxy(&mut command).await
@@ -799,7 +803,7 @@ async fn exercise(url: String, refs: BTreeMap<String, BTreeSet<String>>) {
                 404
             );
         }
-        if mode == "disabled" {
+        if matches!(mode, "disabled" | "default") {
             worker.kill().await.unwrap();
             continue;
         }
@@ -817,32 +821,25 @@ async fn exercise(url: String, refs: BTreeMap<String, BTreeSet<String>>) {
                     .status(),
                 404
             );
-            for route in ["", "/queue"] {
-                let denied = http.get(format!("{base}{route}")).send().await.unwrap();
-                assert_eq!(denied.status(), 401);
-                assert_eq!(
-                    denied.headers()["www-authenticate"],
-                    "Bearer realm=\"metrics\""
-                );
-                assert_eq!(
-                    http.get(format!("{base}{route}"))
-                        .bearer_auth("invalid")
-                        .send()
-                        .await
-                        .unwrap()
-                        .status(),
-                    401
-                );
-            }
         }
-        let get = |route: &str| {
-            let req = http.get(format!("{base}{route}"));
-            if mode == "separate" {
-                req.bearer_auth(&token)
-            } else {
-                req
-            }
-        };
+        for route in ["", "/queue"] {
+            let denied = http.get(format!("{base}{route}")).send().await.unwrap();
+            assert_eq!(denied.status(), 401);
+            assert_eq!(
+                denied.headers()["www-authenticate"],
+                "Bearer realm=\"metrics\""
+            );
+            assert_eq!(
+                http.get(format!("{base}{route}"))
+                    .bearer_auth("invalid")
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                401
+            );
+        }
+        let get = |route: &str| http.get(format!("{base}{route}")).bearer_auth(&token);
         let res = get("").send().await.unwrap();
         assert_eq!(res.status(), 200);
         assert!(res.headers()["content-type"]

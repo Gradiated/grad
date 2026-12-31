@@ -44,5 +44,5 @@ The image listens on `0.0.0.0:8787` as the `node` user. The main settings (the [
 | `S3_BUCKET`, `S3_REGION`, `S3_ENDPOINT` | required, AWS default, AWS S3 | S3-compatible storage (AWS S3, SeaweedFS, MinIO, R2); workers and SDKs use presigned URLs. |
 | `GRAD_INFERENCE_BASE_URL`, `GRAD_INFERENCE_API_KEY` | none | OpenAI-compatible endpoint for evals. |
 | `GRAD_JUDGE_BASE_URL`, `GRAD_JUDGE_API_KEY` | the inference endpoint | Endpoint for judge rubric items. |
-| `METRICS_ENABLED`, `METRICS_PORT`, `METRICS_TOKEN` | `true`, the API port, none | Prometheus metrics at `/metrics`. |
+| `METRICS_ENABLED`, `METRICS_PORT`, `METRICS_TOKEN` | `true`, unset, none | Set a bearer token to serve `/metrics` and `/metrics/queue` on the API port, or set a dedicated port on a restricted network. A configured token applies to either listener. |
 | `UI_ENABLED` | `true` | Serve the web UI at `/`. |

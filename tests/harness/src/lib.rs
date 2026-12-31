@@ -28,6 +28,15 @@ use tokio::{
 };
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+pub const METRICS_TOKEN: &str = "grad_e2e_metrics_token";
+
+/// Configure the in-process server in single-test integration binaries.
+pub fn enable_test_metrics() {
+    env::remove_var("METRICS_PORT");
+    env::set_var("METRICS_ENABLED", "true");
+    env::set_var("METRICS_TOKEN", METRICS_TOKEN);
+}
+
 const API_KEY: &str = "grad_e2e_admin_key";
 const TRAINER_KEY: &str = "grad_e2e_trainer_key";
 const ORCHESTRATOR_KEY: &str = "grad_e2e_orchestrator_key";
@@ -189,6 +198,7 @@ fn server_command(
         .env("GRAD_DEV_MODELS", "1")
         .env("GRAD_STORAGE_DIR", scratch.join("storage"))
         .env("GRAD_JUDGE_MODELS_JSON", serde_json::to_string(&judges)?)
+        .env("METRICS_TOKEN", METRICS_TOKEN)
         .env("TRAINER_API_KEY", TRAINER_KEY)
         .env("GRAD_WORKER_AUTH", "static,lease")
         .env("GRAD_ORCHESTRATOR_KEYS_JSON", orchestrators.to_string())

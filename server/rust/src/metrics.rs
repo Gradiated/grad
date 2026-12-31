@@ -59,13 +59,16 @@ impl Settings {
                     .ok_or(Invalid("METRICS_PORT must be between 1 and 65535"))
             })
             .transpose()?;
-        let token = value("METRICS_TOKEN")
-            .filter(|s| !s.is_empty())
-            .map(|s| Sha256::digest(s).into());
+        let token = value("METRICS_TOKEN").filter(|s| !s.is_empty());
+        let by_workspace = flag("METRICS_WORKSPACE_LABEL", false)?;
+        // Only a dedicated listener may serve anonymous scrapes.
+        if port.is_none() && token.as_deref().is_none_or(|s| s.trim().is_empty()) {
+            return Ok(None);
+        }
         Ok(Some(Self {
             port,
-            token,
-            by_workspace: flag("METRICS_WORKSPACE_LABEL", false)?,
+            token: token.map(|s| Sha256::digest(s).into()),
+            by_workspace,
         }))
     }
 }
@@ -1436,9 +1439,26 @@ mod tests {
     }
 
     #[test]
+    fn api_metrics_require_a_token() {
+        assert!(Settings::read(|_| None).unwrap().is_none());
+        for token in ["", "  "] {
+            assert!(Settings::read(|k| match k {
+                "METRICS_ENABLED" => Some("true".into()),
+                "METRICS_TOKEN" => Some(token.into()),
+                _ => None,
+            })
+            .unwrap()
+            .is_none());
+        }
+        let dedicated = Settings::read(|k| (k == "METRICS_PORT").then(|| "9464".into()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(dedicated.port, Some(9464));
+        assert!(dedicated.token.is_none() && !dedicated.by_workspace);
+    }
+
+    #[test]
     fn settings_validate_ports_and_flags() {
-        let settings = Settings::read(|_| None).unwrap().unwrap();
-        assert!(settings.port.is_none() && settings.token.is_none() && !settings.by_workspace);
         for (name, value) in [
             ("METRICS_ENABLED", "maybe"),
             ("METRICS_PORT", "0"),

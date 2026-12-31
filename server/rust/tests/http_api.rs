@@ -1101,6 +1101,7 @@ async fn worker(url: String) {
         .env("DATABASE_URL", &url)
         .env("ADMIN_API_KEY_HASH", hex::encode(Sha256::digest(&api.key)))
         .env("GRAD_STORAGE_DIR", tmp.path())
+        .env("METRICS_TOKEN", grad_test_stack::METRICS_TOKEN)
         .env("GRAD_LOCAL_WORKER", "1")
         .env("GRAD_DEV_MODELS", "1")
         .env("GRAD_TRAINER_PYTHON", &trainer)
@@ -1188,6 +1189,7 @@ async fn worker(url: String) {
     let metrics = api
         .client
         .get(format!("{}/metrics", api.url))
+        .bearer_auth(grad_test_stack::METRICS_TOKEN)
         .send()
         .await
         .unwrap()
