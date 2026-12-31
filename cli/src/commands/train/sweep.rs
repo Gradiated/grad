@@ -494,11 +494,15 @@ pub(super) async fn run(ctx: &Ctx, args: &TrainArgs, file: RunFile, grid: Value)
         }
         let cost = estimate(&plan, response.estimated_cost_usd, cloud);
         plan.estimated_cost_usd = cost.usd;
-        let already_warned = plan
-            .warnings
-            .iter()
-            .any(|w| w.starts_with("Estimated training cost ("));
-        if let Some(cap) = limit.filter(|&cap| !already_warned && cost.exceeds_share(cap)) {
+        // A matched key replays the original job. Today's quote cannot
+        // predict whether that job will stop at its original budget.
+        let accepted = plan.existing_run_config.is_some();
+        let budget_warning = |w: &String| w.starts_with("Estimated training cost (");
+        if accepted {
+            plan.warnings.retain(|w| !budget_warning(w));
+        }
+        let check_share = !accepted && !plan.warnings.iter().any(budget_warning);
+        if let Some(cap) = limit.filter(|&cap| check_share && cost.exceeds_share(cap)) {
             let warning = if (cost.usd * 1e9).round() <= (cap * 1e9).round() {
                 "The token cost exceeds this run's budget share even though the displayed estimate fits. Training may stop early."
             } else {

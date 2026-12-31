@@ -201,9 +201,10 @@ impl DatasetSnapshot {
 
 // Plan outside the HTTP reactor. Creation must pin this exact dataset version,
 // even when another upload finishes while the CPU-bound planner is running.
-pub(super) enum Execution {
+pub(super) enum Execution<'a> {
     Managed,
     Private,
+    Requote(&'a str),
     Replay((u64, String)),
 }
 
@@ -211,12 +212,13 @@ pub(super) async fn resolve(
     state: &AppState,
     ws: &str,
     mut request: Value,
-    execution: Execution,
+    execution: Execution<'_>,
 ) -> Result<(DatasetRecords, Value, Option<Labeling>)> {
     let private = matches!(execution, Execution::Private);
-    let legacy = match execution {
-        Execution::Replay(version) => Some(version),
-        _ => None,
+    let (legacy, expected_id) = match execution {
+        Execution::Replay(version) => (Some(version), None),
+        Execution::Requote(id) => (None, Some(id)),
+        _ => (None, None),
     };
     check_managed_adapter(&request["recipe"]["adapter"])?;
     let pin = DatasetSnapshot::take(&mut request)?;
@@ -234,18 +236,18 @@ pub(super) async fn resolve(
         None
     };
     let version = legacy.as_ref().map(|(version, _)| *version);
-    let dataset = match pin {
-        Some(pin) => {
-            if version.is_some_and(|version| version != pin.version) {
-                return Err(Problem::invalid(
-                    "The saved dataset version is unavailable.",
-                ));
-            }
-            state
-                .store
-                .snapshot_records(ws, name, &pin.id, pin.version)
-                .await?
+    let (expected_id, version) = if let Some(pin) = &pin {
+        if version.is_some_and(|version| version != pin.version) {
+            return Err(Problem::invalid(
+                "The saved dataset version is unavailable.",
+            ));
         }
+        (Some(pin.id.as_str()), Some(pin.version))
+    } else {
+        (expected_id, version)
+    };
+    let dataset = match expected_id {
+        Some(id) => state.store.snapshot_records(ws, name, id, version).await?,
         None => state.store.dataset_records(ws, name, version).await?,
     }
     .ok_or_else(|| Problem::missing("dataset", "dataset_not_found", name))?;
@@ -354,8 +356,13 @@ pub(super) async fn plan(
         Some(key) => replay(&state, ws, &key, &run_digest(query, &raw), &raw).await?,
         None => None,
     };
-    let pinned = request["dataset_snapshot"].is_object();
-    let quote = resolve(&state, ws, request, Execution::Managed).await;
+    // Even a create by name pinned a dataset ID. Quote its latest version
+    // when no version was requested, but never read a replacement's parts.
+    let execution = match &existing {
+        Some(run) => Execution::Requote(run["dataset_id"].as_str().ok_or_else(Problem::internal)?),
+        None => Execution::Managed,
+    };
+    let quote = resolve(&state, ws, request, execution).await;
     let mut plan = match (quote, existing) {
         (Ok((_, mut plan, _)), existing) => {
             if let Some(mut run) = existing {
@@ -363,7 +370,7 @@ pub(super) async fn plan(
             }
             plan
         }
-        (Err(error), Some(run)) if pinned => {
+        (Err(error), Some(run)) => {
             // Project or model validation may fail before the dataset lookup.
             // Only a verified replay whose original dataset is gone can skip the quote.
             let id = run["dataset_id"].as_str().ok_or_else(Problem::internal)?;

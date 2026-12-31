@@ -605,6 +605,57 @@ fn invalid_split_input_with_cli_overrides_is_a_usage_error() {
 }
 
 #[test]
+fn retry_plan_distinguishes_new_spend_and_skips_budget_alerts_for_accepted_runs() {
+    let server = MockServer::start(|r| {
+        if r.path() != PLAN {
+            return reply(r);
+        }
+        let req = r.json();
+        let seed = req["recipe"]["seed"].as_i64().unwrap();
+        let config = resolved_config(&req);
+        let mut plan = json!({
+            "dataset_version":3, "resolved_config":config, "estimated_cost_usd":4.0
+        });
+        if seed < 3 {
+            plan["existing_run_config"] = config;
+        }
+        if seed == 2 {
+            plan["warnings"] = json!([
+                "Estimated training cost ($4.00) exceeds max_cost_usd ($2.67).",
+                "Small dataset."
+            ]);
+        }
+        Reply::json(200, plan)
+    });
+    let grid = "sweep: {seed: [1, 2, 3]}";
+    let args = ["--plan", "--idempotency-key", "partial", "--json"];
+    let out = train(&server, grid, &args).success();
+    let result: Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+    let report = &result["data"];
+    assert_eq!(report["estimated_cost_usd"], 12.0);
+    assert_eq!(report["estimated_new_cost_usd"], 4.0);
+    assert_eq!(report["runs"][0]["already_accepted"], true);
+    assert_eq!(report["runs"][2]["already_accepted"], false);
+    let warnings = result["warnings"].to_string();
+    assert!(!warnings.contains("trial-001") && !warnings.contains("exceeds max_cost_usd"));
+    assert!(
+        warnings.contains("trial-002 · Small dataset."),
+        "{warnings}"
+    );
+    assert!(
+        warnings.contains("trial-003 · The estimate exceeds"),
+        "{warnings}"
+    );
+    let out = train(&server, grid, &args[..3]).success();
+    let text = String::from_utf8_lossy(&out.get_output().stdout);
+    assert!(
+        text.contains("2 already accepted") && text.contains("$4.00 for new runs"),
+        "{text}"
+    );
+    assert_eq!(server.count("POST", CREATE), 0);
+}
+
+#[test]
 fn replay_only_trials_require_a_match_and_preflight_for_every_other_slot() {
     let grid = "dataset_snapshot: {id: ds_demo, version: 3}\nsweep: {seed: [1, 2]}";
     let args = ["--json", "--idempotency-key", "pinned"];
@@ -642,6 +693,7 @@ fn replay_only_trials_require_a_match_and_preflight_for_every_other_slot() {
             assert_eq!(report["runs"][1]["run_id"], "run_2");
             assert_eq!(report["runs"][0]["estimated_cost_usd"], Value::Null);
             assert_eq!(report["estimated_cost_usd"], Value::Null);
+            assert_eq!(report["estimated_new_cost_usd"], 0.0);
             let plan = train(&server, grid, &["--plan", "--idempotency-key", "pinned"]).success();
             assert!(String::from_utf8_lossy(&plan.get_output().stdout).contains("replay only"));
             assert_eq!(server.count("POST", CREATE), 2);
@@ -1025,6 +1077,65 @@ fn contradictory_saved_seeds_stop_further_creates_and_preserve_the_run_id() {
         assert_eq!(result["error"]["details"]["runs"][0]["run_id"], "run_1");
         assert_eq!(server.count("POST", CREATE), 1);
     }
+}
+
+#[test]
+fn wait_separates_dpo_rules_that_filter_different_preference_pairs() {
+    let server = MockServer::start(|r| {
+        if !matches!(r.path(), PLAN | CREATE) {
+            return reply(r);
+        }
+        let req = r.json();
+        assert_eq!(req["recipe"]["kind"], "dpo");
+        let seed = req["recipe"]["seed"].as_i64().unwrap();
+        let mut config = resolved_config(&req);
+        config["recipe_kind"] = json!("dpo");
+        config["rule_version"] = json!("auto@5");
+        if r.path() == PLAN {
+            let mut plan = json!({"dataset_version":3, "resolved_config":config});
+            if seed <= 2 {
+                config["rule_version"] = json!("auto@2");
+                plan["existing_run_config"] = config;
+            }
+            return Reply::json(200, plan);
+        }
+        if seed == 1 {
+            // A partial replay may omit the already confirmed rule.
+            config.as_object_mut().unwrap().remove("rule_version");
+        } else if seed == 2 {
+            config["rule_version"] = json!("auto@2");
+        }
+        let response = Reply::json(
+            202,
+            json!({
+                "id":format!("run_{seed}"), "status":"completed", "resolved_config":config,
+                "eval_report":{"metric_name":"preference_accuracy", "preference_accuracy":0.2 * seed as f64}
+            }),
+        );
+        if seed <= 2 {
+            response.with_header("Idempotent-Replayed", "true")
+        } else {
+            response
+        }
+    });
+    let result = data(train(
+        &server,
+        "sweep: {seed: [1, 2, 3, 4]}",
+        &[
+            "--recipe",
+            "dpo",
+            "--idempotency-key",
+            "study",
+            "--wait",
+            "--json",
+        ],
+    ));
+    let metrics = result["metrics"].as_array().unwrap();
+    assert_eq!(metrics.len(), 2);
+    assert_eq!(metrics[0]["parameters"]["rule_version"], "auto@2");
+    assert_eq!(metrics[0]["run_ids"], json!(["run_1", "run_2"]));
+    assert_eq!(metrics[1]["parameters"]["rule_version"], "auto@5");
+    assert_eq!(metrics[1]["run_ids"], json!(["run_3", "run_4"]));
 }
 
 #[test]

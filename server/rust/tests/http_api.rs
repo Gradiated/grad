@@ -769,11 +769,37 @@ async fn replay_after_dataset_deletion(api: &Api, db: &tokio_postgres::Client) {
     let plan = "/v1/runs/plan";
     let run = data(request("/v1/runs", key), 202).await;
     let id = run["id"].as_str().unwrap();
-    data(
-        api.request(Method::POST, &format!("/v1/runs/{id}/cancel")),
-        200,
+    // A create by name alone pins the same immutable dataset on the server.
+    let mut by_name = body.clone();
+    by_name.as_object_mut().unwrap().remove("dataset_snapshot");
+    by_name["name"] = json!("implicit");
+    let implicit = |path: &str| {
+        api.request(Method::POST, path)
+            .header("idempotency-key", "implicit-expiry")
+            .json(&by_name)
+    };
+    let mut accepted = data(implicit("/v1/runs"), 202).await;
+    let implicit_id = accepted["id"].as_str().unwrap().to_owned();
+    // Both live quotes and replay-only plans must use the public run projection.
+    let loggers = json!([{"kind":"wandb","integration":"team","integration_id":"hidden"}]);
+    db.execute(
+        "UPDATE grad_runs SET resolved_config=jsonb_set(resolved_config,'{loggers}',$2) WHERE id=$1",
+        &[&implicit_id, &loggers],
     )
-    .await;
+    .await
+    .unwrap();
+    accepted["resolved_config"]["loggers"] = json!([{"kind":"wandb","integration":"team"}]);
+    assert_eq!(
+        data(implicit(plan), 200).await["existing_run_config"],
+        accepted["resolved_config"]
+    );
+    for run_id in [id, &implicit_id] {
+        data(
+            api.request(Method::POST, &format!("/v1/runs/{run_id}/cancel")),
+            200,
+        )
+        .await;
+    }
     assert_eq!(
         api.request(Method::DELETE, path)
             .send()
@@ -797,6 +823,11 @@ async fn replay_after_dataset_deletion(api: &Api, db: &tokio_postgres::Client) {
         assert_eq!(retry["estimated_cost_usd"].as_f64(), Some(0.0));
         assert!(!retry["warnings"].as_array().unwrap().is_empty());
         assert_eq!(data(request("/v1/runs", key), 202).await["id"], id);
+        let retry = data(implicit(plan), 200).await;
+        assert_eq!(retry["replay_only"], true);
+        assert_eq!(retry["existing_run_config"], accepted["resolved_config"]);
+        assert_eq!(retry["resolved_config"], accepted["resolved_config"]);
+        assert_eq!(data(implicit("/v1/runs"), 202).await["id"], implicit_id);
     }
 
     // Break only the replacement's storage. A matching replay must not read it.
@@ -812,6 +843,7 @@ async fn replay_after_dataset_deletion(api: &Api, db: &tokio_postgres::Client) {
     let mut fresh = body.clone();
     fresh["dataset_snapshot"]["id"] = replacement["id"].clone();
     assert_eq!(api.post(plan, &fresh, 500).await["code"], "internal_error");
+    assert_eq!(data(implicit(plan), 200).await["replay_only"], true);
     assert_eq!(
         data(request(plan, "fresh"), 422).await["code"],
         "validation_error"

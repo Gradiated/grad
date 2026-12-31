@@ -69,6 +69,8 @@ Use `--seeds` on its own or alongside a sweep, or set a `seed` axis in the YAML.
 
 The summary groups completed runs by the resolved settings, including the split, and reports the selection metric's mean and sample standard deviation across training seeds. Each group shows the resolved values of the swept fields, including defaults. For `lr: auto` or `lr_scale`, the summary shows the actual learning rate as `lr`. In JSON, `data.metrics[].run_ids` lists the runs that contributed to each summary. Each run's `parameters` keeps the original sweep values. Grad reports the `learning_rate` alias as `lr` in JSON, including `--count --json`.
 
+For DPO, the summary also shows `rule_version` and groups runs with different rules separately. For example, `auto@5` excludes blank preference responses, so it can score different pairs than `auto@2` even with the same split and learning rate.
+
 A `null` summary value means the server did not provide a usable value for that setting. Grad uses the expanded request, including inherited settings, to keep different values in separate groups. It lists the contributing run IDs alongside incomplete or ambiguous summaries.
 
 If a later status update omits the value for the same selection metric, Grad keeps the last reported value. An explicit `null` or a change of metric clears it. When an update identifies a selected checkpoint, Grad can reuse only a value reported for that same step.
@@ -106,6 +108,8 @@ grad train -f study.yaml --seeds 42,123,999 --max-cost-usd 9 --idempotency-key s
 `--omit-project` skips project lookup and ignores `GRAD_PROJECT` and `grad.toml`. If the workspace now has multiple projects, the server may reject a plan without an explicit project.
 
 When you supply `--idempotency-key`, planning checks each trial against its original submission. Grad compares saved settings for accepted trials with current plans for the remaining ones. For example, an accepted `lr: auto` run at 0.0001 stays distinct from a pending 0.0002 run even if today's automatic rate is 0.0002. A new trial that would duplicate an accepted run still stops the sweep before submission. Older servers that omit `existing_run_config` compare only current plans. Estimates use current prices and defaults.
+
+On retry, `estimated_cost_usd` quotes the full sweep at current prices. Use `estimated_new_cost_usd` for the cost of starting the remaining runs. Grad excludes trials marked `already_accepted` from that estimate and from budget warnings. An accepted run can still incur charges while it finishes. Older servers that cannot identify accepted trials count every trial as new.
 
 If the pinned dataset expires or is deleted, you can recover a fully accepted sweep with the original key, dataset snapshot, project and settings. **For a continuation, replace `model: base@latest` with the original versioned reference** (for example `model: base@1`) from `data.model` or the retry hint. The submitted request used that version. Resolving `@latest` again requires the dataset and could select different weights.
 

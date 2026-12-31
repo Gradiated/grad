@@ -584,15 +584,15 @@ impl Store {
     }
 
     /// Validate the pin against the same ID used to read the parts. A
-    /// replacement dataset can have the same name and version.
+    /// missing version selects the latest data from that same dataset.
     pub async fn snapshot_records(
         &self,
         workspace: &str,
         reference: &str,
         id: &str,
-        version: u64,
+        version: Option<u64>,
     ) -> Result<Option<DatasetRecords>, StoreError> {
-        self.read_dataset_records(workspace, reference, Some(version), Some(id), false)
+        self.read_dataset_records(workspace, reference, version, Some(id), false)
             .await
     }
 

@@ -3,7 +3,7 @@ use super::settings;
 use crate::output::{num, opt, usd, CliError, CliResult, Out};
 use crate::tui::inline::sanitize_inline_text;
 use grad_sdk::{
-    DatasetSnapshot, PlanRunRequest, PlanRunResponse, ResolvedRunConfig, RunStatus,
+    DatasetSnapshot, PlanRunRequest, PlanRunResponse, RecipeKind, ResolvedRunConfig, RunStatus,
     RunWithRawConfig,
 };
 use serde::Serialize;
@@ -27,6 +27,7 @@ pub(super) struct Report {
     project: Option<String>,
     run_count: usize,
     estimated_cost_usd: Option<f64>,
+    estimated_new_cost_usd: f64,
     max_cost_usd: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retry_key: Option<String>,
@@ -44,7 +45,7 @@ pub(super) struct Trial {
     training_seed: i64,
     #[serde(skip)]
     planned_seed: Option<i64>,
-    #[serde(skip)]
+    #[serde(rename = "already_accepted")]
     accepted: bool,
     #[serde(skip)]
     planned_split_seed: i64,
@@ -105,6 +106,9 @@ fn summary_parameters(
     let requested = std::cell::LazyCell::new(|| json!(req.recipe));
     let mut reported = json!({});
     let mut fallback = json!({});
+    if req.recipe.kind == RecipeKind::Dpo || config.recipe_kind == RecipeKind::Dpo {
+        reported["rule_version"] = raw["rule_version"].clone();
+    }
     for axis in axes.iter().map(String::as_str) {
         let value = match axis {
             "beta" => &resolved["recipe_params"]["loss"]["beta"],
@@ -170,7 +174,10 @@ impl Trial {
         // rate provenance and training seed. Keep the split in the group.
         config.name.clear();
         config.lr_source.clear();
-        config.rule_version.clear();
+        // DPO rules also determine which preference pairs are eligible.
+        if config.recipe_kind != RecipeKind::Dpo {
+            config.rule_version.clear();
+        }
         config.loggers = None;
         self.split_seed = config.split.seed;
         self.training_seed = config.seed.take().unwrap_or(self.split_seed);
@@ -315,6 +322,7 @@ impl Report {
             run_count: 0,
             max_cost_usd,
             estimated_cost_usd: Some(0.0),
+            estimated_new_cost_usd: 0.0,
             runs: vec![],
             metrics: vec![],
             retry_key: None,
@@ -340,6 +348,11 @@ impl Report {
             max_cost_usd: req.max_cost_usd,
             ..Default::default()
         };
+        // A matched plan contains the run's saved rule. A partial replay
+        // can omit it, and today's fresh plan may use a different rule.
+        if accepted && config.recipe_kind == RecipeKind::Dpo && !config.rule_version.is_empty() {
+            trial.saved = json!({"rule_version": config.rule_version});
+        }
         trial.set_config(config);
         // Two existing runs can be replayed safely even if their saved
         // settings coincide. Never create a new duplicate of either one.
@@ -360,7 +373,11 @@ impl Report {
             ));
         }
         self.run_count += 1;
-        // A replay adds no work, but we have no current quote for that trial.
+        // A replay adds no new work even if the server can also quote a
+        // fresh run. Preserve the full-sweep quote separately when available.
+        if !accepted {
+            self.estimated_new_cost_usd += plan.estimated_cost_usd;
+        }
         self.estimated_cost_usd = self
             .estimated_cost_usd
             .zip(trial.estimated_cost_usd)
@@ -534,7 +551,7 @@ impl Report {
             out.line(format!("Model · {}", sanitize_inline_text(model)));
         }
         out.line(format!(
-            "Sweep · {} runs · dataset {} v{} · estimated {}{}",
+            "Sweep · {} runs · dataset {} v{} · full estimate {}{}",
             self.runs.len(),
             sanitize_inline_text(&self.dataset_snapshot.id),
             self.dataset_snapshot.version,
@@ -545,6 +562,13 @@ impl Report {
                 .map(|cap| format!(" · total limit {}", amount(cap)))
                 .unwrap_or_default()
         ));
+        let accepted = self.runs.iter().filter(|r| r.accepted).count();
+        if accepted > 0 {
+            out.line(format!(
+                "Retry · {accepted} already accepted · {} for new runs",
+                amount(self.estimated_new_cost_usd)
+            ));
+        }
         out.table(
             &["NAME", "PARAMETERS", "ESTIMATE", "LIMIT"],
             self.runs
@@ -553,9 +577,11 @@ impl Report {
                     vec![
                         r.name.clone(),
                         compact_json(&r.parameters),
-                        r.estimated_cost_usd
-                            .map(amount)
-                            .unwrap_or_else(|| "replay only".into()),
+                        match r.estimated_cost_usd {
+                            Some(cost) if r.accepted => format!("{} (accepted)", amount(cost)),
+                            Some(cost) => amount(cost),
+                            None => "replay only".into(),
+                        },
                         opt(&r.max_cost_usd.map(amount)),
                     ]
                 })
