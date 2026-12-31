@@ -128,6 +128,9 @@ spec:
             {{- end }}
             - {name: UI_ENABLED, value: {{ .Values.ui.enabled | quote }}}
             - {name: MIGRATE_ON_BOOT, value: {{ ternary "false" "true" .Values.migrations.enabled | quote }}}
+            {{- if .Values.versionPurgeEnabled }}
+            - {name: GRAD_QUEUE_VERSION_PURGE, value: "true"}
+            {{- end }}
             - {name: S3_BUCKET, value: {{ .Values.storage.s3Bucket | quote }}}
             - {name: S3_REGION, value: {{ .Values.storage.s3Region | quote }}}
             {{- with .Values.storage.s3Endpoint }}

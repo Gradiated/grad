@@ -36,7 +36,9 @@ fn hidden_versions(xml: &str, key: &str) -> Result<Vec<String>, StoreError> {
             ("DeleteMarker", "false") => (),
             ("Version", "false") => {
                 let id = field("VersionId")?;
-                if id.is_empty() || id == "null" {
+                // S3 uses the literal ID "null" for pre-versioning data. Always
+                // pass it explicitly, just like every other hidden version.
+                if id.is_empty() {
                     return Err(StoreError::Storage);
                 }
                 versions.push(id.to_owned());
@@ -62,7 +64,14 @@ impl S3Clients {
             .signed_url(method.clone(), path, Duration::from_secs(60))
             .await
             .map_err(super::err)?;
+        let requester = url
+            .query_pairs()
+            .any(|(key, _)| key == "x-amz-request-payer");
         url.set_query(None);
+        if requester {
+            url.query_pairs_mut()
+                .append_pair("x-amz-request-payer", "requester");
+        }
         url.query_pairs_mut().extend_pairs(params);
         self.sign_query(
             &self.internal,
@@ -119,10 +128,14 @@ mod tests {
         <Version><Key>k2</Key><VersionId>other</VersionId><IsLatest>true</IsLatest></Version>
         </ListVersionsResult>";
         assert_eq!(hidden_versions(xml, "k").unwrap(), ["old"]);
+        assert_eq!(
+            hidden_versions(&xml.replace("old", "null"), "k").unwrap(),
+            ["null"]
+        );
         for bad in [
             xml.replace("false", "true"),
             xml.replace("true", "false"),
-            xml.replace("old", "null"),
+            xml.replace("old", ""),
             xml.replace("k2", "k"),
             xml.replace("IsTruncated>false", "IsTruncated>true"),
         ] {

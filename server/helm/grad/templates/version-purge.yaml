@@ -1,0 +1,60 @@
+{{- if .Values.versionPurgeEnabled }}
+{{- if or .Values.storage.s3Endpoint (hasKey .Values.api.env "S3_ENDPOINT") (hasKey .Values.api.env "AWS_ENDPOINT_URL") (hasKey .Values.api.env "AWS_ENDPOINT_URL_S3") }}
+{{- fail "versionPurgeEnabled requires AWS S3 without a custom storage.s3Endpoint or API endpoint override" }}
+{{- end }}
+{{- $ca := include "grad.postgresCa" . }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: grad-version-purge
+automountServiceAccountToken: false
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: grad-version-purge
+spec:
+  schedule: "* * * * *"
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 30
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      activeDeadlineSeconds: 120
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/component: version-purge
+        spec:
+          restartPolicy: Never
+          # An operator labels only nodes with verified default-deny at pod creation.
+          nodeSelector:
+            gradiated.com.node-restriction.kubernetes.io/purge-egress: "verified"
+          serviceAccountName: grad-version-purge
+          automountServiceAccountToken: false
+          securityContext:
+            {{- include "grad.podSecurity" (list 1000) | nindent 12 }}
+          containers:
+            - name: purge
+              image: "{{ .Values.api.image.repository }}:{{ .Values.api.image.tag }}"
+              args: ["grad-server", "purge-versions"]
+              securityContext:
+                {{- include "grad.containerSecurity" . | nindent 16 }}
+              resources:
+                requests: {cpu: 50m, memory: 64Mi}
+                limits: {cpu: 500m, memory: 256Mi}
+              env:
+                {{- include "grad.secretEnv" (list . "DATABASE_URL" "database-url" false) | nindent 16 }}
+                - {name: S3_BUCKET, value: {{ .Values.storage.s3Bucket | quote }}}
+                - {name: S3_REGION, value: {{ .Values.storage.s3Region | quote }}}
+                {{- if $ca }}
+                - {name: PGSSLROOTCERT, value: /etc/grad/postgres-ca/ca.pem}
+              volumeMounts:
+                - {name: postgres-ca, mountPath: /etc/grad/postgres-ca, readOnly: true}
+          volumes:
+            - name: postgres-ca
+              configMap:
+                name: {{ $ca }}
+                items: [{key: {{ include "grad.postgresCaKey" . }}, path: ca.pem}]
+                {{- end }}
+{{- end }}

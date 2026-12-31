@@ -9,6 +9,8 @@ impl Store {
             "SELECT workspace_id FROM (
              (SELECT workspace_id FROM grad_datasets WHERE workspace_id>$1 ORDER BY workspace_id LIMIT 1)
              UNION ALL
+             (SELECT workspace_id FROM grad_media WHERE workspace_id>$1 ORDER BY workspace_id LIMIT 1)
+             UNION ALL
              (SELECT workspace_id FROM grad_jobs WHERE workspace_id>$1 AND kind IN ('eval','train') ORDER BY workspace_id LIMIT 1)
              ) w ORDER BY workspace_id LIMIT 1", &[&after]).await?;
         Ok(row.map(|r| r.get(0)))
@@ -49,17 +51,19 @@ impl Store {
             tx.execute(include_str!("expire_evals.sql"), &[&id, &ws])
                 .await?;
         }
+        crate::media::expire(&tx, ws, days, self.queue_version_purge).await?;
         let candidates = tx
             .query(include_str!("expired_datasets.sql"), &[&ws, &days])
             .await?;
         for row in candidates {
-            Self::remove_dataset(&tx, ws, row.get(0), Some(days)).await?;
+            self.remove_dataset(&tx, ws, row.get(0), Some(days)).await?;
         }
         tx.commit().await?;
         Ok(())
     }
 
     pub(crate) async fn remove_dataset(
+        &self,
         tx: &Transaction<'_>,
         ws: &str,
         id: &str,
@@ -95,7 +99,7 @@ impl Store {
         if busy.get::<_, bool>(0) {
             return Ok(false);
         }
-        if crate::purge::enabled() && uuid::Uuid::parse_str(ws).is_ok() {
+        if self.queue_version_purge && uuid::Uuid::parse_str(ws).is_ok() {
             crate::purge::record_deletion(tx, ws, id).await?;
         }
         tx.execute("INSERT INTO grad_content_cleanup(key)

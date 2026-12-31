@@ -82,7 +82,7 @@ fn dataset_file(file: &str) -> bool {
 pub(crate) fn owned_key(key: &str) -> bool {
     let parts: Vec<_> = key.split('/').collect();
     let sha = match parts.as_slice() {
-        ["artifacts" | "uploads", ws, sha] if !ws.is_empty() => sha,
+        ["artifacts" | "uploads" | "media", ws, sha] if !ws.is_empty() => sha,
         ["ws", ws, "jobs", id, attempt, sha]
             if !ws.is_empty() && !id.is_empty() && attempt.parse::<u32>().is_ok() =>
         {
@@ -176,7 +176,8 @@ impl Store {
             return Ok(());
         }
         if sweep.listing.is_none() {
-            sweep.listing = Some(objects.list(&["uploads", "ws", "artifacts", "evals"])?);
+            sweep.listing =
+                Some(objects.list(&["uploads", "ws", "artifacts", "evals", "media"])?);
         }
         let cutoff = time::OffsetDateTime::now_utc().unix_timestamp()
             - i64::from(self.policy.orphan_days) * 86400;
@@ -202,7 +203,7 @@ impl Store {
         Ok(())
     }
 
-    async fn collect_blob(
+    pub(super) async fn collect_blob(
         &self,
         objects: &Objects,
         key: &str,
@@ -222,13 +223,16 @@ impl Store {
         }
         // A visible orphan may be a queued file on a remounted disk.
         // Lock only an existing entry so a concurrent enqueue survives.
-        let queued = tx
+        let pending = tx
             .query_opt(
-                "SELECT FROM grad_content_cleanup WHERE key=$1 FOR UPDATE",
+                "SELECT orphan_before FROM grad_content_cleanup WHERE key=$1 FOR UPDATE",
                 &[&key],
             )
-            .await?
-            .is_some();
+            .await?;
+        let queued = pending.is_some();
+        let replay = pending
+            .as_ref()
+            .and_then(|row| row.get::<_, Option<i64>>(0));
         if !queued && before.is_none() {
             return Ok(());
         }
@@ -238,15 +242,50 @@ impl Store {
             .try_get(0)?;
         if !referenced {
             // A new PUT may have reused the same digest while listing was in progress.
-            if let Some(cutoff) = before {
+            let mut already_hidden = false;
+            if let Some(cutoff) = replay.or(before) {
                 match objects.head_meta(key).await {
-                    Ok(meta) if meta.last_modified.timestamp() >= cutoff => return Ok(()),
+                    Ok(meta) if meta.last_modified.timestamp() >= cutoff => {
+                        if replay.is_some() {
+                            tx.execute("DELETE FROM grad_content_cleanup WHERE key=$1", &[&key])
+                                .await?;
+                            tx.commit().await?;
+                        }
+                        return Ok(());
+                    }
                     Ok(_) => (),
+                    // A previous attempt may already have hidden the key.
+                    Err(StoreError::NotFound) if replay.is_some() => already_hidden = true,
                     Err(StoreError::NotFound) => return Ok(()),
                     Err(e) => return Err(e),
                 }
             }
-            match objects.delete(key).await {
+            if let Some(cutoff) = before {
+                if !queued
+                    && matches!(objects, Objects::S3(_))
+                    && self.queue_version_purge
+                    && crate::purge::eligible(&tx, key).await?
+                {
+                    // A delete marker hides the key from future scans. Commit
+                    // the retry record first and let clean_content do the I/O.
+                    tx.execute(
+                        "INSERT INTO grad_content_cleanup(key,orphan_before) VALUES ($1,$2)
+                        ON CONFLICT (key) DO NOTHING",
+                        &[&key, &cutoff],
+                    )
+                    .await?;
+                    tx.commit().await?;
+                    return Ok(());
+                }
+            }
+            // Do not issue another unversioned delete after a lost response.
+            // A fresh upload may already be replacing the missing key.
+            let deletion = if already_hidden {
+                Ok(())
+            } else {
+                objects.delete(key).await
+            };
+            match deletion {
                 Ok(()) => (),
                 Err(StoreError::NotFound) if before.is_some() => return Ok(()),
                 Err(StoreError::NotFound)
@@ -278,7 +317,7 @@ impl Store {
         // rolled-back transaction must never authorize irreversible work.
         if !referenced
             && matches!(objects, Objects::S3(_))
-            && crate::purge::enabled()
+            && self.queue_version_purge
             && crate::purge::eligible(&tx, key).await?
         {
             tx.execute(

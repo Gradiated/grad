@@ -663,6 +663,11 @@ jobs:
             echo "ok: refuses $why: ${out##*error calling fail: }"
           }
           base=(--set storage.s3Bucket=artifacts --set secrets.databaseUrl="$db")
+          refuses "purge with a custom S3 endpoint" "${base[@]}" --set versionPurgeEnabled=true,storage.s3Endpoint=https://objects.example.org
+          helm template grad "$chart" "${base[@]}" --set versionPurgeEnabled=true > "$RUNNER_TEMP/purge.yaml"
+          grep -Fq "purge-versions" "$RUNNER_TEMP/purge.yaml"
+          grep -Fq "GRAD_QUEUE_VERSION_PURGE" "$RUNNER_TEMP/purge.yaml"
+          grep -Fq "node-restriction.kubernetes.io/purge-egress" "$RUNNER_TEMP/purge.yaml"
           # A dedicated migration Secret must change only the hook's database reference.
           migration_case=(--set storage.s3Bucket=artifacts,secrets.create=false,secrets.existingSecret=runtime-db,database.caBundle.configMap.name=postgres-ca)
           helm template grad "$chart" "${migration_case[@]}" > "$RUNNER_TEMP/shared-db.yaml"

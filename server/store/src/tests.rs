@@ -6786,3 +6786,217 @@ async fn version_purge_requires_the_owners_deletion_and_protects_saved_artifacts
     drop(c);
     db.cleanup().await;
 }
+
+#[tokio::test]
+async fn workspace_media_expiry_respects_live_ops_reuse_and_other_workspaces() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    let save = |ws| s.save_media(ws, "audio", "audio/wav", vec![42]);
+    let a = save("a").await.unwrap();
+    let b = save("b").await.unwrap();
+    let id = a["id"].as_str().unwrap();
+    let key = format!("media/a/{}", a["sha256"].as_str().unwrap());
+    assert_eq!(
+        s.next_retention_workspace("").await.unwrap().as_deref(),
+        Some("a")
+    );
+    let c = s.db().await.unwrap();
+    c.batch_execute("UPDATE grad_media SET created_at=now()-interval '10 days';
+        INSERT INTO grad_jobs(id,workspace_id,kind,status,max_attempts,created_at,updated_at)
+        VALUES ('t','a','trainer','queued',1,now(),now());
+        INSERT INTO grad_trainers(id,name,model,adapter,max_cost_usd,idle_timeout_s,max_seq_len,price_per_million_tokens)
+        VALUES ('t','trainer','test','{}',1,60,512,1);
+        INSERT INTO grad_trainer_ops(trainer_id,seq,id,type,status,max_tokens,request_hash,created_at,media_ids)
+        SELECT 't',1,'op','sample','queued',1,'hash',now(),ARRAY[id] FROM grad_media WHERE workspace_id='a'").await.unwrap();
+    s.expire_content("a", 7).await.unwrap();
+    assert!(s.media("a", id).await.unwrap().is_some());
+    c.batch_execute("UPDATE grad_trainer_ops SET status='done',finished_at=now()")
+        .await
+        .unwrap();
+    s.expire_content("a", 7).await.unwrap();
+    assert!(s.media("a", id).await.unwrap().is_some());
+    c.batch_execute("UPDATE grad_trainer_ops SET finished_at=now()-interval '8 days'")
+        .await
+        .unwrap();
+    assert_eq!(save("a").await.unwrap()["id"], id);
+    s.expire_content("a", 7).await.unwrap();
+    assert!(s.media("a", id).await.unwrap().is_some());
+    c.batch_execute("UPDATE grad_media SET last_upload_at=created_at")
+        .await
+        .unwrap();
+    s.expire_content("a", 7).await.unwrap();
+    assert!(s.media("a", id).await.unwrap().is_none());
+    assert!(s
+        .media("b", b["id"].as_str().unwrap())
+        .await
+        .unwrap()
+        .is_some());
+    let replacement = save("a").await.unwrap();
+    assert_ne!(replacement["id"], id);
+    s.sweep_objects(&mut Sweep::default()).await.unwrap();
+    assert!(s.objects().unwrap().head(&key).await.is_ok());
+    c.batch_execute("UPDATE grad_media SET created_at=now()-interval '8 days'")
+        .await
+        .unwrap();
+    s.expire_content("a", 7).await.unwrap();
+    s.sweep_objects(&mut Sweep::default()).await.unwrap();
+    assert!(matches!(
+        s.objects().unwrap().head(&key).await,
+        Err(StoreError::NotFound)
+    ));
+    drop(c);
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn purge_keeps_shared_staging_age_gate_and_expired_checkpoint_intents() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    let mut c = s.db().await.unwrap();
+    let ws = uuid::Uuid::new_v4().to_string();
+    let hash = "a".repeat(64);
+    let key = format!("ws/{ws}/jobs/run_1/1/{hash}");
+    c.execute("INSERT INTO grad_jobs(id,workspace_id,kind,status,attempt,max_attempts,created_at,updated_at,payload)
+        VALUES ('run_1',$1,'train','queued',2,3,now(),now(),'{}'),('imp_1',$1,'import','completed',1,1,now(),now(),$2)",
+        &[&ws,&json!({"dataset_id":"ds_1","source":{"kind":"upload","sha256":hash}})]).await.unwrap();
+    c.batch_execute("INSERT INTO grad_runs(id,name,dataset_name,dataset_version,recipe_kind,resolved_config,price_per_million_tokens,total_steps)
+        VALUES ('run_1','t','local',0,'sft','{}',0,10)").await.unwrap();
+    c.execute("INSERT INTO grad_artifacts(id,workspace_id,kind,run_id,attempt,step,base_model,recipe_kind,storage_key,sha256,size_bytes,created_at,expires_at,expired_at)
+        VALUES ('ck',$1,'checkpoint','run_1',1,10,'base','sft',$2,'digest',1,now(),now(),now())",&[&ws,&key]).await.unwrap();
+    let tx = c.transaction().await.unwrap();
+    purge::record_deletion(&tx, &ws, "ds_1").await.unwrap();
+    assert!(tx
+        .query("SELECT FROM grad_content_cleanup", &[])
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(purge::eligible(&tx, &key).await.unwrap());
+    tx.execute("UPDATE grad_artifacts SET best=true", &[])
+        .await
+        .unwrap();
+    assert!(!purge::eligible(&tx, &key).await.unwrap());
+    tx.commit().await.unwrap();
+    drop(c);
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn orphan_replay_rechecks_age_and_recovers_a_lost_delete_commit() {
+    use object_store::aws::AmazonS3Builder;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let Some(mut db) = Database::new().await else {
+        return;
+    };
+    let s = &mut db.store;
+    s.migrate().await.unwrap();
+    let ws = uuid::Uuid::new_v4().to_string();
+    let digest = "d".repeat(64);
+    let key = format!("uploads/{ws}/{digest}");
+    let c = s.db().await.unwrap();
+    c.execute("INSERT INTO grad_jobs(id,workspace_id,kind,status,max_attempts,created_at,updated_at,finished_at,payload)
+        VALUES ('imp_1',$1,'import','completed',1,now(),now(),now(),$2)",
+        &[&ws,&json!({"dataset_id":"ds_1","source":{"kind":"upload","sha256":digest}})]).await.unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let builder = AmazonS3Builder::new()
+        .with_access_key_id("fixture")
+        .with_secret_access_key("fixture")
+        .with_bucket_name("grad")
+        .with_region("us-east-1")
+        .with_request_payer(true)
+        .with_allow_http(true)
+        .with_endpoint(format!("http://{}", listener.local_addr().unwrap()))
+        .with_proxy_url("http://127.0.0.1:9")
+        .with_proxy_excludes("127.0.0.1");
+    s.objects = Some(Objects::s3(builder, None).unwrap());
+    s.queue_version_purge = true;
+    let marker = format!("<DeleteMarker><Key>{key}</Key><IsLatest>true</IsLatest></DeleteMarker>");
+    let version = format!(
+        "<Version><Key>{key}</Key><IsLatest>false</IsLatest><VersionId>null</VersionId></Version>"
+    );
+    let server = tokio::spawn(async move {
+        let mut requests = vec![];
+        for n in 0..7 {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = BufReader::new(socket);
+            let mut line = String::new();
+            socket.read_line(&mut line).await.unwrap();
+            requests.push(line);
+            loop {
+                let mut header = String::new();
+                if socket.read_line(&mut header).await.unwrap() == 0 || header == "\r\n" {
+                    break;
+                }
+            }
+            let mut status = "200 OK";
+            let mut date = "Wed, 01 Jan 2020 00:00:00 GMT";
+            let mut body = String::new();
+            match n {
+                1=>date="Wed, 01 Jan 2025 00:00:00 GMT",
+                3=>status="404 Not Found",
+                4|6=>body=format!("<ListVersionsResult><IsTruncated>false</IsTruncated>{marker}{}</ListVersionsResult>",if n==4{&version}else{""}),
+                5=>status="204 No Content",
+                _=>()
+            }
+            let reply=format!("HTTP/1.1 {status}\r\nLast-Modified: {date}\r\nETag: \"test\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len());
+            socket.get_mut().write_all(reply.as_bytes()).await.unwrap();
+        }
+        requests
+    });
+    let objects = s.objects().unwrap();
+    let cutoff = Some(1_700_000_000);
+    // First pass must persist the cutoff without issuing a DELETE.
+    s.collect_blob(objects, &key, cutoff).await.unwrap();
+    assert_eq!(
+        c.query_one("SELECT orphan_before FROM grad_content_cleanup", &[])
+            .await
+            .unwrap()
+            .get::<_, Option<i64>>(0),
+        cutoff
+    );
+    // A replacement appeared after the scan. Drop only the stale intent.
+    s.collect_blob(objects, &key, None).await.unwrap();
+    assert!(c
+        .query("SELECT FROM grad_content_cleanup", &[])
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(c
+        .query("SELECT FROM grad_version_purge", &[])
+        .await
+        .unwrap()
+        .is_empty());
+    // Simulate a crash after the S3 delete but before its DB commit. The
+    // persisted intent is sufficient even though the next HEAD returns 404.
+    s.collect_blob(objects, &key, cutoff).await.unwrap();
+    s.collect_blob(objects, &key, None).await.unwrap();
+    assert_eq!(
+        c.query_one("SELECT key FROM grad_version_purge", &[])
+            .await
+            .unwrap()
+            .get::<_, String>(0),
+        key
+    );
+    s.purge_versions().await.unwrap();
+    assert!(c
+        .query("SELECT FROM grad_version_purge", &[])
+        .await
+        .unwrap()
+        .is_empty());
+    let requests = tokio::time::timeout(std::time::Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(requests[..4].iter().all(|r| r.starts_with("HEAD ")));
+    assert!(requests[4..]
+        .iter()
+        .all(|r| r.contains("x-amz-request-payer=requester")));
+    assert!(requests[5].starts_with("DELETE ") && requests[5].contains("versionId=null"));
+    drop(c);
+    db.cleanup().await;
+}

@@ -539,3 +539,7 @@ ingress:
         - path: /
           pathType: Prefix
   tls: []
+
+# AWS only. Requires a separate Pod Identity and nodes verified to deny
+# traffic before network policy programming (see docs/SELF_HOSTING.md).
+versionPurgeEnabled: false

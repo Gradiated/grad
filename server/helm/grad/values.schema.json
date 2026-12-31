@@ -3,6 +3,7 @@
   "type": "object",
   "additionalProperties": false,
   "properties": {
+    "versionPurgeEnabled": {"type": "boolean"},
     "global": {
       "type": "object",
       "description": "Helm's values shared with every chart of an umbrella release (Helm always passes it to a dependency); grad reads none."

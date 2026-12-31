@@ -122,6 +122,8 @@ impl Store {
                 }
                 let public = std::env::var("S3_PUBLIC_ENDPOINT").ok();
                 self.objects = Some(Objects::s3(builder, public)?);
+                self.queue_version_purge =
+                    std::env::var("GRAD_QUEUE_VERSION_PURGE").as_deref() == Ok("true");
             }
         }
         Ok(self)

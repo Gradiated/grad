@@ -137,6 +137,7 @@ pub struct Store {
     updates: tokio::sync::broadcast::Sender<std::sync::Arc<str>>,
     blob_dir: Option<PathBuf>,
     objects: Option<Objects>,
+    queue_version_purge: bool,
     /// Where maintenance's next batches start: pending datasets, unclaimed folds.
     fold_cursor: std::sync::Arc<std::sync::Mutex<(String, String)>>,
 }
@@ -178,6 +179,7 @@ impl Store {
             updates: tokio::sync::broadcast::Sender::new(256),
             blob_dir: None,
             objects: None,
+            queue_version_purge: false,
             fold_cursor: Default::default(),
         })
     }
@@ -185,6 +187,7 @@ impl Store {
     pub fn with_blob_dir(mut self, directory: impl Into<PathBuf>) -> Self {
         self.blob_dir = Some(directory.into());
         self.objects = self.blob_dir.clone().map(Objects::local);
+        self.queue_version_purge = false;
         self
     }
 

@@ -607,6 +607,9 @@ pub(super) async fn enqueue(
         .await
         .map_err(|error| match error {
             SubmitError::Store(e) => Problem::from(e),
+            SubmitError::Refused("media_not_found") => {
+                Problem::missing("media", "media_not_found", "referenced media")
+            }
             SubmitError::Refused("sample_queue_full") => Problem::new(
                 StatusCode::TOO_MANY_REQUESTS,
                 "sample_queue_full",

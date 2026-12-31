@@ -158,6 +158,12 @@ impl Store {
             } else {
                 None
             };
+        if !op.media_ids.is_empty() {
+            let ids: std::collections::BTreeSet<_> = op.media_ids.iter().collect();
+            if tx.query("SELECT id FROM grad_media WHERE workspace_id=$1 AND id=ANY($2) ORDER BY id FOR SHARE",&[&ws,&op.media_ids]).await?.len()!=ids.len(){
+                return Err(Refused("media_not_found"));
+            }
+        }
         let (body, key) = payload(self, ws, id, &op.body).await?;
         let op_id = new_id("op");
         tx.execute("INSERT INTO grad_trainer_ops(trainer_id,seq,id,type,status,request,request_key,max_tokens,request_hash,created_at,

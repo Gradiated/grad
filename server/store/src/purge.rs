@@ -2,13 +2,8 @@
 //! caller can supply a key or a version ID to the worker.
 use crate::{db::Transaction, maintenance::owned_key, Objects, Store, StoreError};
 
-pub(crate) fn enabled() -> bool {
-    std::env::var("GRAD_QUEUE_VERSION_PURGE").as_deref() == Ok("true")
-        && std::env::var("S3_BUCKET").is_ok_and(|bucket| !bucket.trim().is_empty())
-}
-
-// Export files and source uploads would otherwise wait for an orphan scan.
-// Only derive keys from the retiring workspace and its own import/export jobs.
+// Export keys belong to a single job. Staged uploads are reused by digest
+// across datasets, so only the age-checked orphan scanner may retire them.
 // The normal collector rechecks shared references before hiding anything.
 pub(crate) async fn record_deletion(
     tx: &Transaction<'_>,
@@ -22,10 +17,7 @@ pub(crate) async fn record_deletion(
     .await?;
     tx.execute(
         "INSERT INTO grad_content_cleanup(key)
-        SELECT 'uploads/' || $1 || '/' || (payload#>>'{source,sha256}') FROM grad_jobs
-        WHERE workspace_id=$1 AND payload->>'dataset_id'=$2 AND kind='import'
-          AND payload#>>'{source,kind}'='upload' AND payload#>>'{source,sha256}' ~ '^[0-9a-f]{64}$'
-        UNION SELECT f->>'key' FROM grad_jobs j CROSS JOIN LATERAL
+        SELECT f->>'key' FROM grad_jobs j CROSS JOIN LATERAL
           jsonb_array_elements(CASE WHEN jsonb_typeof(payload#>'{result,files}')='array'
               THEN payload#>'{result,files}' ELSE '[]'::jsonb END) f
         WHERE workspace_id=$1 AND payload->>'dataset_id'=$2 AND kind='dataset'
@@ -61,8 +53,8 @@ pub(crate) async fn eligible(tx: &Transaction<'_>, key: &str) -> Result<bool, St
             return Ok(tx
                 .query_opt(
                     "SELECT FROM grad_jobs j
-                WHERE workspace_id=$1 AND id=$2 AND finished_at IS NOT NULL
-                  AND (kind IN ('dataset','import') OR (kind='train' AND EXISTS (
+                WHERE workspace_id=$1 AND id=$2
+                  AND ((finished_at IS NOT NULL AND kind IN ('dataset','import')) OR (kind='train' AND EXISTS (
                     SELECT FROM grad_artifacts WHERE workspace_id=$1 AND run_id=$2
                       AND storage_key=$3 AND kind='checkpoint' AND expired_at IS NOT NULL
                       AND NOT best AND NOT final)))
@@ -73,6 +65,11 @@ pub(crate) async fn eligible(tx: &Transaction<'_>, key: &str) -> Result<bool, St
                 .await?
                 .is_some());
         }
+        ["media", ws, sha] => (
+            *ws,
+            *sha,
+            "SELECT FROM grad_deleted_media WHERE workspace_id=$1 AND sha256=$2",
+        ),
         ["uploads", ws, sha] => (
             *ws,
             *sha,
@@ -114,6 +111,23 @@ impl Store {
             if !tx.query_one("SELECT pg_try_advisory_xact_lock(hashtextextended($1,0))",
                 &[&format!("blob:{key}")]).await?.get::<_,bool>(0)
                 || tx.query_opt("SELECT FROM grad_version_purge WHERE key=$1 AND retry_at<=now() FOR UPDATE SKIP LOCKED",&[&key]).await?.is_none() {
+                continue;
+            }
+            // Older attempts can expire while the next attempt is running.
+            // Keep the intent until the run finishes, without treating it as a failure.
+            if tx
+                .execute(
+                    "UPDATE grad_version_purge SET retry_at=now()+interval '5 minutes'
+                WHERE key=$1 AND split_part(key,'/',3)='jobs' AND EXISTS (
+                    SELECT FROM grad_jobs WHERE id=split_part($1,'/',4)
+                    AND workspace_id=split_part($1,'/',2) AND kind='train' AND finished_at IS NULL
+                )",
+                    &[&key],
+                )
+                .await?
+                > 0
+            {
+                tx.commit().await?;
                 continue;
             }
             let digest = crate::blobs::hash(key);

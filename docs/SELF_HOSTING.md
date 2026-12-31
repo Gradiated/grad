@@ -589,6 +589,14 @@ To match the hash in the log to a row in `grad_content_cleanup`, compare it with
 - **Released artifacts:** immutable and never expire (promoting a checkpoint copies it under `artifacts/`).
 - **Events & staged uploads:** run events retain for `JOB_EVENT_RETENTION_DAYS` (90); unused uploads and orphan blobs sweep after 7 days.
 
+### Uploaded training media
+
+Images and WAV audio uploaded via `POST /v1/media` follow the workspace
+retention period when workspace retention is configured. The clock starts
+at the latest upload or completion of a trainer operation using the file,
+whichever came later. Pending operations keep their media available.
+Uploading the same file again refreshes its lifetime within that workspace.
+
 ## Permanent S3 version cleanup
 
 On versioned S3, ordinary deletes hide files. A successful dataset DELETE
@@ -602,6 +610,7 @@ permissions. Test with disposable data before enabling this irreversible mode.
 
 After a successful S3 delete, maintenance queues eligible keys. The worker
 checks the workspace against dataset deletion records, expired evaluations,
+retired training media,
 finished dataset jobs, completed import uploads or expired intermediate run
 checkpoints. It locks and checks references again, requires a current delete
 marker before deleting any data versions and verifies the exact key afterward.
@@ -618,3 +627,16 @@ hashes to the database before approving larger limits. Stop the worker to
 pause destruction. Removing the API flag stops new requests. Neither action
 restores erased versions. This does not purge PostgreSQL backups or external
 copies.
+
+The Helm switch `versionPurgeEnabled` requires AWS S3 without a custom
+endpoint. Shared staging keys remain on age-checked orphan cleanup, even
+when a dataset is deleted. The worker can purge a hidden pre-versioning
+object by its explicit S3 version ID `null`.
+
+The CronJob schedules only on nodes labelled
+`gradiated.com.node-restriction.kubernetes.io/purge-egress=verified`.
+Use NodeRestriction and grant this label only after verifying that egress
+is denied from pod creation until policies take effect. Standard-mode VPC
+CNI alone does not meet that requirement. Keep the feature off unless
+the startup isolation check passes, and remove the label before changing
+the verified network configuration.
