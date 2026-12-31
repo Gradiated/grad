@@ -71,9 +71,9 @@ The summary groups completed runs by the resolved settings, including the split,
 
 A `null` summary value means the server did not provide a usable value for that setting. Grad uses the expanded request, including inherited settings, to keep different values in separate groups. It lists the contributing run IDs alongside incomplete or ambiguous summaries.
 
-If a later status update omits the value for the same selection metric, Grad keeps the last reported value. An explicit `null` clears it. Grad also clears the old value when the metric name or selected checkpoint changes.
+If a later status update omits the value for the same selection metric, Grad keeps the last reported value. An explicit `null` or a change of metric clears it. When an update identifies a selected checkpoint, Grad can reuse only a value reported for that same step.
 
-Grad requires a run ID and status at submission. With `--wait`, a later poll that omits the status keeps the last known state and counts toward that run’s transient retry limit. Grad still records the cost, settings and artifact ID returned by the poll. An omitted artifact ID preserves the last known ID. A response with a status and a null or blank artifact ID clears it. Grad keeps the last error when a progress update omits it. An explicit `error: null` or successful completion without an error clears it.
+Grad requires a run ID and status at submission. With `--wait`, a later poll that omits the status keeps the last known state and counts toward that run’s transient retry limit. Grad still records the cost, settings and artifact ID returned by the poll. An omitted artifact ID preserves the last known ID. A response with a status and a null or blank artifact ID clears it. Grad keeps the last error when a progress update omits it. An explicit `error: null` or a terminal status without an error clears it.
 
 Omitted fields and interim nulls preserve earlier settings. A final null clears optional settings such as `max_seq_len` or `reasoning_effort`. Nulls never erase saved seeds, optimizer or adapter values, or required fields. Grad keeps each reported optimizer beta until the server supplies a new number for that position. To disable gradient clipping, set `optimizer.grad_clip: 0`.
 
@@ -95,7 +95,7 @@ Grad checks up to five runs at a time. If a status check fails permanently, Grad
 
 Grad pins the selected project or the workspace’s only project. If you have several projects, select one with `--project NAME`, `GRAD_PROJECT` or `grad.toml`. In an empty workspace, submission creates `default-project` after all plans pass and before sending the first run. The project remains if the first run fails. Neither `--count` nor `--plan` creates a project.
 
-The plan and retry details include `project` when available. On retry, pass that name with `--project NAME` even if you have since added more projects. If the project lookup endpoint is unavailable, Grad keeps the explicit name with the retry key and asks the run planner to validate it. Replaying a run returns its current status and any artifact ID, even without `--wait`.
+The plan and retry details include `project` when available. On retry, pass that name with `--project NAME` even if you have since added more projects. With an idempotency key, Grad sends the explicit name to the run planner even if the project is no longer listed. Replaying a run returns its current status and any artifact ID, even without `--wait`.
 
 If project lookup was unavailable and you did not select a project, Grad omitted the project from the original requests. In that case the retry hint includes `--omit-project`. Use it with the original key, seeds and budget to keep the requests identical even if lookup works again. For the example above, after applying the retry hint to `study.yaml`, run
 
@@ -107,7 +107,9 @@ grad train -f study.yaml --seeds 42,123,999 --max-cost-usd 9 --idempotency-key s
 
 When you supply `--idempotency-key`, planning checks each trial against its original submission. Grad compares saved settings for accepted trials with current plans for the remaining ones. For example, an accepted `lr: auto` run at 0.0001 stays distinct from a pending 0.0002 run even if today's automatic rate is 0.0002. A new trial that would duplicate an accepted run still stops the sweep before submission. Older servers that omit `existing_run_config` compare only current plans. Estimates use current prices and defaults.
 
-If the pinned dataset expires or is deleted, retrying with the original key and snapshot can still recover a fully accepted sweep. Grad marks these runs as `replay only`. No new training starts. The CLI reports `estimated_cost_usd: null` for these runs and the sweep total because a fresh quote is unavailable. Use `cost_usd` for the recorded cost. If any trial still needs the missing dataset, preflight stops the sweep before any submissions.
+If the pinned dataset expires or is deleted, you can recover a fully accepted sweep with the original key, dataset snapshot, project and settings. **For a continuation, replace `model: base@latest` with the original versioned reference** (for example `model: base@1`) from `data.model` or the retry hint. The submitted request used that version. Resolving `@latest` again requires the dataset and could select different weights.
+
+Grad marks these runs as `replay only`. No new training starts. The CLI reports `estimated_cost_usd: null` for these runs and the sweep total because a fresh quote is unavailable. Use `cost_usd` for the recorded cost. If any trial still needs the missing dataset, preflight stops the sweep before any submissions. Older servers that hashed the resolved plan require the original data to verify a retry. If that data is gone, inspect the saved run IDs with `grad runs get RUN_ID`.
 
 If two accepted trials have the same settings and training seed, Grad names both in a warning during planning, even without `--wait`. Retrying replays both runs. All trials remain visible in `data.runs`.
 

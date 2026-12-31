@@ -653,6 +653,69 @@ fn replay_only_trials_require_a_match_and_preflight_for_every_other_slot() {
 }
 
 #[test]
+fn expired_continuation_needs_the_submitted_model_and_project() {
+    let server = MockServer::start(|r| {
+        let req = r.json();
+        match r.path() {
+            "/v1/projects" => Reply::json(200, json!({"projects":[]})),
+            PLAN if req["recipe"]["model"] == "base@latest" => {
+                Reply::problem(404, "dataset_not_found", "Expired")
+            }
+            PLAN if req["project"] == "original" && req["recipe"]["model"] == "base@1" => {
+                let mut saved = resolved_config(&req);
+                saved["base_artifact"] = json!({"id":"base@1"});
+                Reply::json(
+                    200,
+                    json!({
+                        "dataset_version":3, "resolved_config":saved, "existing_run_config":saved,
+                        "replay_only":true, "estimated_cost_usd":0
+                    }),
+                )
+            }
+            PLAN => Reply::problem(422, "validation_error", "Unknown project"),
+            CREATE => reply(r).with_header("Idempotent-Replayed", "true"),
+            _ => reply(r),
+        }
+    });
+    let grid =
+        "dataset_snapshot: {id: ds_demo, version: 3}\nsweep: {seed: [1, 2]}\nmodel: base@latest";
+    let args = [
+        "--json",
+        "--idempotency-key",
+        "pinned",
+        "--project",
+        "original",
+    ];
+    let failed = train(&server, grid, &args).code(4);
+    let err: Value = serde_json::from_slice(&failed.get_output().stderr).unwrap();
+    assert!(err["error"]["hint"]
+        .as_str()
+        .unwrap()
+        .contains("versioned model"));
+    let pinned = grid.replace("@latest", "@1");
+    let mut wrong = args;
+    wrong[4] = "unknown";
+    train(&server, &pinned, &wrong).code(5);
+    assert_eq!(server.count("POST", CREATE), 0);
+
+    let recovered = data(train(&server, &pinned, &args));
+    assert_eq!(recovered["model"], "base@1");
+    assert_eq!(recovered["project"], "original");
+    assert_eq!(recovered["runs"][1]["run_id"], "run_2");
+    let requests = server.requests();
+    let plans: Vec<_> = requests.iter().filter(|r| r.path() == PLAN).collect();
+    let creates: Vec<_> = requests.iter().filter(|r| r.path() == CREATE).collect();
+    assert_eq!((plans.len(), creates.len()), (4, 2));
+    for (plan, create) in plans[2..].iter().zip(creates) {
+        assert_eq!(plan.body, create.body);
+        assert_eq!(
+            plan.header("idempotency-key"),
+            create.header("idempotency-key")
+        );
+    }
+}
+
+#[test]
 fn failure_on_the_second_plan_prevents_all_creates() {
     let server = MockServer::start(|r| {
         if r.path() == PLAN && r.json()["recipe"]["seed"] == 123 {

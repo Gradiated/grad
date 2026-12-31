@@ -93,6 +93,8 @@ pub enum StoreError {
     SourceRemoved,
     #[error("the original dataset was deleted")]
     DatasetDeleted,
+    #[error("the dataset reference no longer matches the pinned ID")]
+    DatasetSnapshotMismatch,
     #[error("dataset publication is pending")]
     DatasetBusy,
     #[error("dataset exceeds preview limits")]

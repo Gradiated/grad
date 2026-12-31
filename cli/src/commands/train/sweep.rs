@@ -252,24 +252,27 @@ async fn plan_trial(
     req: &mut PlanRunRequest,
     options: &CreateOptions,
 ) -> CliResult<PlanWithRawFields> {
+    let alias = req
+        .recipe
+        .model
+        .as_deref()
+        .filter(|s| options.idempotency_key.is_some() && s.ends_with("@latest"));
+    let recovery = if alias.is_some() {
+        " On retry, replace @latest with the original versioned model from data.model or the retry hint, and keep the original dataset_snapshot."
+    } else {
+        ""
+    };
     let failure = |e| {
         response_error(e, &req.name).hint(format!(
-            "Could not plan {}. No runs were submitted.",
+            "Could not plan {}. No runs were submitted.{recovery}",
             req.name
         ))
     };
     // The creation request uses the pinned ID. Resolve a moving alias
     // before comparing the exact request bytes with an earlier submission.
-    if options.idempotency_key.is_some() {
-        if let Some(alias) = req
-            .recipe
-            .model
-            .as_deref()
-            .filter(|s| s.ends_with("@latest"))
-        {
-            let initial = client.runs().plan(req).await.map_err(failure)?;
-            req.recipe.model = Some(planned_artifact(alias, &initial)?);
-        }
+    if let Some(alias) = alias {
+        let initial = client.runs().plan(req).await.map_err(failure)?;
+        req.recipe.model = Some(planned_artifact(alias, &initial)?);
     }
     let response = client
         .runs()
@@ -436,22 +439,15 @@ pub(super) async fn run(ctx: &Ctx, args: &TrainArgs, file: RunFile, grid: Value)
     let project = if args.omit_project {
         SweepProject::Omitted
     } else {
-        let selected =
-            match projects::submission(ctx, &client, args.spec.project.clone(), path).await {
-                // A retry can pin a project originally discovered from grad.toml
-                // even when an older replica cannot list projects. Never drop it.
-                Err(e)
-                    if args.idempotency_key.is_some()
-                        && args.spec.project.is_some()
-                        && matches!(e.status, Some(404 | 501)) =>
-                {
-                    ctx.out.warn(
-                        "Project lookup is unavailable. Checking --project with the run planner.",
-                    );
-                    args.spec.project.clone()
-                }
-                result => result?,
-            };
+        // A replay must send the original project name even if it is no
+        // longer listed. The keyed planner validates every unaccepted slot.
+        let selected = if args.idempotency_key.is_some()
+            && (args.spec.project.is_some() || first.dataset_snapshot.is_some())
+        {
+            projects::selection(args.spec.project.clone(), path)?
+        } else {
+            projects::submission(ctx, &client, args.spec.project.clone(), path).await?
+        };
         SweepProject::resolve(&client, selected).await?
     };
     let pin = snapshot(&client, first).await?;

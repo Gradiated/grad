@@ -292,7 +292,7 @@ async fn exercise(url: String) {
     });
     legacy_filter_retries(&api, &store, &client).await;
     run_retries(&api, &client).await;
-    replay_after_dataset_deletion(&api).await;
+    replay_after_dataset_deletion(&api, &client).await;
     data(submit("temporary", "deleted", &source), 202).await;
     assert_eq!(
         api.request(Method::DELETE, "/v1/datasets/temporary")
@@ -750,15 +750,14 @@ async fn dataset_push_retries(api: &Api, storage: &std::path::Path, sha: &str) {
     );
 }
 
-// A retry must identify its original job, even if a newer dataset version
-// has since become available or a different replica accepts the retry.
-async fn replay_after_dataset_deletion(api: &Api) {
+async fn replay_after_dataset_deletion(api: &Api, db: &tokio_postgres::Client) {
     let path = "/v1/datasets/expired";
     let records = json!({"records":[{"prompt":"q","completion":"a"}]});
     api.post(&format!("{path}/records"), &records, 200).await;
     let dataset = api.get(path).await;
     let body = json!({
         "dataset":"expired", "name":"pinned", "recipe":{"kind":"sft","model":"Test/Tiny-Qwen3"},
+        "project":"default-project",
         "dataset_snapshot":{"id":dataset["id"], "version":dataset["version"]}
     });
     let request = |path: &str, key: &str| {
@@ -799,8 +798,52 @@ async fn replay_after_dataset_deletion(api: &Api) {
         assert!(!retry["warnings"].as_array().unwrap().is_empty());
         assert_eq!(data(request("/v1/runs", key), 202).await["id"], id);
     }
+
+    // Break only the replacement's storage. A matching replay must not read it.
+    let replacement = api.get(path).await;
+    let replacement_id = replacement["id"].as_str().unwrap();
+    let part = "UPDATE grad_dataset_parts SET format=$2 WHERE dataset_id=$1 AND version=1";
+    assert_eq!(
+        db.execute(part, &[&replacement_id, &"jsonl"])
+            .await
+            .unwrap(),
+        1
+    );
+    let mut fresh = body.clone();
+    fresh["dataset_snapshot"]["id"] = replacement["id"].clone();
+    assert_eq!(api.post(plan, &fresh, 500).await["code"], "internal_error");
+    assert_eq!(
+        data(request(plan, "fresh"), 422).await["code"],
+        "validation_error"
+    );
+    let recovered = data(request(plan, key), 200).await;
+    assert_eq!(recovered["replay_only"], true);
+    assert_eq!(recovered["existing_run_config"], run["resolved_config"]);
+    db.execute(part, &[&replacement_id, &"parquet"])
+        .await
+        .unwrap();
+
+    // A project lookup may fail before the planner can check the dataset.
+    let project = run["project_id"].as_str().unwrap();
+    let rename = "UPDATE grad_projects SET name=$2 WHERE id=$1";
+    assert_eq!(
+        db.execute(rename, &[&project, &"renamed"]).await.unwrap(),
+        1
+    );
+    let invalid = data(request(plan, "fresh"), 422).await;
+    assert!(invalid["detail"]
+        .as_str()
+        .unwrap()
+        .contains("Unknown project"));
+    assert_eq!(data(request(plan, key), 200).await["replay_only"], true);
+    assert_eq!(data(request("/v1/runs", key), 202).await["id"], id);
+    db.execute(rename, &[&project, &"default-project"])
+        .await
+        .unwrap();
 }
 
+// A retry must identify its original job, even if a newer dataset version
+// has since become available or a different replica accepts the retry.
 async fn run_retries(api: &Api, db: &tokio_postgres::Client) {
     let path = "/v1/runs?request=one";
     let preview = "/v1/runs/plan?request=one";

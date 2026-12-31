@@ -67,7 +67,7 @@ pub(super) struct Trial {
     metric_name: Option<String>,
     metric_value: Option<f64>,
     #[serde(skip)]
-    selected_step: Option<i64>,
+    metric_step: Option<i64>,
 }
 
 #[derive(Serialize)]
@@ -262,10 +262,10 @@ impl Trial {
     fn record_status(&mut self, response: RunWithRawConfig) {
         let run = response.run;
         self.run_id = Some(run.id);
-        self.status = Some(run.status);
-        if response.error_reported || self.status == Some(RunStatus::Completed) {
+        if response.error_reported || run.status.is_terminal() {
             self.error = run.error;
         }
+        self.status = Some(run.status);
         match run.artifact_id {
             Some(id) if !id.trim().is_empty() => self.artifact_id = Some(id),
             _ if response.status_reported && response.artifact_id_reported => {
@@ -279,10 +279,10 @@ impl Trial {
             self.cost_usd = Some(self.cost_usd.map_or(cost, |previous| previous.max(cost)));
         }
         if let Some(report) = run.eval_report {
-            let changed_step = self
-                .selected_step
-                .zip(response.selected_step)
-                .is_some_and(|(previous, current)| previous != current);
+            // A score without a step cannot be attributed to a checkpoint
+            // identified later. Only bind steps supplied with the score.
+            let changed_step =
+                response.selected_step.is_some() && response.selected_step != self.metric_step;
             if response.metric_value_reported
                 || changed_step
                 || self.metric_name.as_ref() != Some(&report.metric_name)
@@ -292,9 +292,9 @@ impl Trial {
                     "eval_reward" => report.eval_reward,
                     _ => report.metric(),
                 };
+                self.metric_step = response.selected_step;
             }
             self.metric_name = Some(report.metric_name);
-            self.selected_step = response.selected_step.or(self.selected_step);
         }
     }
 }

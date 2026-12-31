@@ -645,12 +645,16 @@ fn polling_distinguishes_an_omitted_metric_from_a_null_or_changed_metric() {
     let server = MockServer::start(|r| {
         if r.path() == CREATE {
             let seed = r.json()["recipe"]["seed"].as_i64().unwrap();
+            let mut report = json!({"metric_name":"eval_loss","eval_loss":0.4});
+            if !matches!(seed, 6 | 7 | 9) {
+                report["selected_step"] = json!(1);
+            }
             return Reply::json(
                 202,
                 json!({
                     "id":format!("run_{seed}"), "status":"running",
                     "resolved_config":{"seed":seed,"lr":0.0002,"split":{"seed":7}},
-                    "eval_report":{"metric_name":"eval_loss","eval_loss":0.4,"selected_step":1}
+                    "eval_report":report
                 }),
             );
         }
@@ -663,6 +667,10 @@ fn polling_distinguishes_an_omitted_metric_from_a_null_or_changed_metric() {
             "run_3" => json!({"metric_name":"preference_accuracy"}),
             "run_4" => json!({"metric_name":"eval_loss","eval_loss":0.0}),
             "run_5" => json!({"metric_name":"eval_loss","selected_step":2}),
+            "run_6" => json!({"metric_name":"eval_loss","selected_step":20}),
+            "run_7" => json!({"metric_name":"eval_loss","selected_step":0}),
+            "run_8" => json!({"metric_name":"eval_loss","selected_step":1}),
+            "run_9" => json!({"metric_name":"eval_loss"}),
             _ => return reply(r),
         };
         Reply::json(
@@ -670,7 +678,12 @@ fn polling_distinguishes_an_omitted_metric_from_a_null_or_changed_metric() {
             json!({"id":id,"status":"completed","eval_report":report}),
         )
     });
-    let result = train(&server, "sweep: {seed: [1, 2, 3, 4, 5]}", &["--wait"], 0);
+    let result = train(
+        &server,
+        "sweep: {seed: [1, 2, 3, 4, 5, 6, 7, 8, 9]}",
+        &["--wait"],
+        0,
+    );
     let runs = &result["data"]["runs"];
     assert_eq!(runs[0]["metric_value"], 0.4);
     assert!(runs[1]["metric_value"].is_null());
@@ -678,11 +691,18 @@ fn polling_distinguishes_an_omitted_metric_from_a_null_or_changed_metric() {
     assert!(runs[2]["metric_value"].is_null());
     assert_eq!(runs[3]["metric_value"], 0.0);
     assert!(runs[4]["metric_value"].is_null());
+    assert!(runs[5]["metric_value"].is_null());
+    assert!(runs[6]["metric_value"].is_null());
+    assert_eq!(runs[7]["metric_value"], 0.4);
+    assert_eq!(runs[8]["metric_value"], 0.4);
     let metrics = &result["data"]["metrics"];
     assert_eq!(metrics.as_array().unwrap().len(), 1);
-    assert_eq!(metrics[0]["run_ids"], json!(["run_1", "run_4"]));
-    assert_eq!(metrics[0]["count"], 2);
-    assert_eq!(metrics[0]["mean"], 0.2);
+    assert_eq!(
+        metrics[0]["run_ids"],
+        json!(["run_1", "run_4", "run_8", "run_9"])
+    );
+    assert_eq!(metrics[0]["count"], 4);
+    assert!((metrics[0]["mean"].as_f64().unwrap() - 0.3).abs() < 1e-10);
 }
 
 #[test]
@@ -1893,12 +1913,12 @@ fn explicit_artifact_nulls_remove_stale_references_but_omissions_keep_them() {
             Reply::json(
                 202,
                 json!({"id":format!("run_{seed}"),"status":"running",
-                "artifact_id":format!("study@{seed}")}),
+                "artifact_id":format!("study@{seed}"),"error":"retrying"}),
             )
         }
         "/v1/runs/run_1" => Reply::json(
             200,
-            json!({"id":"run_1","status":"failed","artifact_id":null}),
+            json!({"id":"run_1","status":"failed","artifact_id":null,"error":"out of memory"}),
         ),
         "/v1/runs/run_2" if first.swap(false, Ordering::SeqCst) => Reply::json(
             200,
@@ -1918,6 +1938,9 @@ fn explicit_artifact_nulls_remove_stale_references_but_omissions_keep_them() {
     assert!(runs[1]["artifact_id"].is_null());
     assert_eq!(runs[2]["artifact_id"], "study@3");
     assert!(runs[3]["artifact_id"].is_null());
+    assert_eq!(runs[0]["error"], "out of memory");
+    assert!(runs[1]["error"].is_null());
+    assert!(runs[2]["error"].is_null());
 }
 
 #[test]

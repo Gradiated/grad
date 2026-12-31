@@ -193,7 +193,7 @@ impl DatasetSnapshot {
 
     pub fn check_id(&self, id: &str) -> Result<()> {
         if self.id != id {
-            return Err(Problem::invalid("The saved dataset snapshot is unavailable in this workspace. Specify --dataset to intentionally select new data."));
+            return Err(StoreError::DatasetSnapshotMismatch.into());
         }
         Ok(())
     }
@@ -233,26 +233,22 @@ pub(super) async fn resolve(
     } else {
         None
     };
-    let dataset = state
-        .store
-        .dataset_records(
-            ws,
-            name,
-            legacy
-                .as_ref()
-                .map(|(version, _)| *version)
-                .or_else(|| pin.as_ref().map(|p| p.version)),
-        )
-        .await?
-        .ok_or_else(|| Problem::missing("dataset", "dataset_not_found", name))?;
-    if let Some(pin) = pin {
-        pin.check_id(&dataset.id)?;
-        if pin.version != dataset.version {
-            return Err(Problem::invalid(
-                "The saved dataset version is unavailable.",
-            ));
+    let version = legacy.as_ref().map(|(version, _)| *version);
+    let dataset = match pin {
+        Some(pin) => {
+            if version.is_some_and(|version| version != pin.version) {
+                return Err(Problem::invalid(
+                    "The saved dataset version is unavailable.",
+                ));
+            }
+            state
+                .store
+                .snapshot_records(ws, name, &pin.id, pin.version)
+                .await?
         }
+        None => state.store.dataset_records(ws, name, version).await?,
     }
+    .ok_or_else(|| Problem::missing("dataset", "dataset_not_found", name))?;
     // Project selection is metadata, outside the executable recipe.
     if let Some(fields) = request.as_object_mut() {
         fields.remove("project");
@@ -367,11 +363,9 @@ pub(super) async fn plan(
             }
             plan
         }
-        (Err(error), Some(run))
-            if pinned && matches!(error.code(), "dataset_not_found" | "validation_error") =>
-        {
-            // A deleted dataset can be recreated at the same name and version.
-            // Only a verified replay can proceed without the original input.
+        (Err(error), Some(run)) if pinned => {
+            // Project or model validation may fail before the dataset lookup.
+            // Only a verified replay whose original dataset is gone can skip the quote.
             let id = run["dataset_id"].as_str().ok_or_else(Problem::internal)?;
             let dataset = state.store.dataset(ws, id).await.map_err(Problem::from)?;
             if dataset.is_some_and(|d| d["id"] == id) {

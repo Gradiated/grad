@@ -187,6 +187,9 @@ impl From<StoreError> for Problem {
                 "Dataset deleted",
                 "The original dataset was deleted. Use a new idempotency key for a new write.",
             ),
+            StoreError::DatasetSnapshotMismatch => Self::invalid(
+                "The saved dataset snapshot is unavailable in this workspace. Specify --dataset to intentionally select new data.",
+            ),
             StoreError::DatasetBusy => Self::new(
                 StatusCode::CONFLICT,
                 "dataset_busy",
