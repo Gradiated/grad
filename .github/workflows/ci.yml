@@ -674,10 +674,12 @@ jobs:
           grep -Fq "$pin" "$RUNNER_TEMP/purge.yaml"
           grep -Fq "mountPath: /tmp" "$RUNNER_TEMP/purge.yaml"
           grep -Fq "purge-db" "$RUNNER_TEMP/purge.yaml"
-          helm template other "$chart" "${purge[@]}" --set networkPolicy.enabled=true \
+          helm template other "$chart" "${purge[@]}" --set networkPolicy.enabled=true,api.env.AWS_REQUEST_PAYER=requester,api.env.API_ONLY=example \
             --set 'networkPolicy.workerDnsTo[0].ipBlock.cidr=10.1.1.1/32,networkPolicy.versionPurgeEgress[0].to[0].ipBlock.cidr=10.2.2.2/32,networkPolicy.versionPurgeEgress[0].ports[0].port=5432' \
             --show-only templates/version-purge.yaml > "$RUNNER_TEMP/purge-policy.yaml"
           grep -Fq "kind: NetworkPolicy" "$RUNNER_TEMP/purge-policy.yaml"
+          grep -Fq 'AWS_REQUEST_PAYER, value: "requester"' "$RUNNER_TEMP/purge-policy.yaml"
+          if grep -Fq API_ONLY "$RUNNER_TEMP/purge-policy.yaml"; then exit 1; fi
           grep -Fq "serviceAccountName: other-version-purge" "$RUNNER_TEMP/purge-policy.yaml"
           grep -Fq "purge-versions" "$RUNNER_TEMP/purge.yaml"
           grep -Fq "GRAD_QUEUE_VERSION_PURGE" "$RUNNER_TEMP/purge.yaml"

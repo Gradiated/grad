@@ -240,6 +240,17 @@ impl Store {
             .query_one(include_str!("referenced.sql"), &[&key])
             .await?
             .try_get(0)?;
+        if referenced && replay.is_some() {
+            // The orphan may already be hidden after a lost commit. A
+            // reference by itself does not prove that the bytes returned.
+            tx.execute(
+                "UPDATE grad_content_cleanup SET queued_at=now()+interval '5 minutes' WHERE key=$1",
+                &[&key],
+            )
+            .await?;
+            tx.commit().await?;
+            return Ok(());
+        }
         if !referenced {
             // A new PUT may have reused the same digest while listing was in progress.
             let mut already_hidden = false;

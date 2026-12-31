@@ -7045,6 +7045,22 @@ async fn orphan_replay_rechecks_age_and_recovers_a_lost_delete_commit() {
     // Simulate a crash after the S3 delete but before its DB commit. The
     // persisted intent is sufficient even though the next HEAD returns 404.
     s.collect_blob(objects, &key, cutoff).await.unwrap();
+    let hold_media =
+        "INSERT INTO grad_media(id,workspace_id,kind,mime,sha256,size_bytes,storage_key,created_at)
+        VALUES ('media_1',$1,'audio','audio/wav',$2,1,$3,now())";
+    c.execute(hold_media, &[&ws, &digest, &key]).await.unwrap();
+    s.collect_blob(objects, &key, None).await.unwrap();
+    assert!(c
+        .query_one(
+            "SELECT queued_at>now() FROM grad_content_cleanup WHERE key=$1",
+            &[&key]
+        )
+        .await
+        .unwrap()
+        .get::<_, bool>(0));
+    c.execute("DELETE FROM grad_media WHERE id='media_1'", &[])
+        .await
+        .unwrap();
     s.collect_blob(objects, &key, None).await.unwrap();
     assert_eq!(
         c.query_one("SELECT key FROM grad_version_purge", &[])
@@ -7072,13 +7088,7 @@ async fn orphan_replay_rechecks_age_and_recovers_a_lost_delete_commit() {
         .await
         .unwrap()
         .get::<_, bool>(0));
-    c.execute(
-        "INSERT INTO grad_media(id,workspace_id,kind,mime,sha256,size_bytes,storage_key,created_at)
-        VALUES ('media_1',$1,'audio','audio/wav',$2,1,$3,now())",
-        &[&ws, &digest, &key],
-    )
-    .await
-    .unwrap();
+    c.execute(hold_media, &[&ws, &digest, &key]).await.unwrap();
     s.purge_versions().await.unwrap();
     assert_eq!(
         c.query_one(

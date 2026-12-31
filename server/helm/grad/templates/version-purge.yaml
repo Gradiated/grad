@@ -75,6 +75,9 @@ spec:
                 - {name: GRAD_STORAGE_DIR, value: /tmp/grad-storage}
                 - {name: S3_BUCKET, value: {{ .Values.storage.s3Bucket | quote }}}
                 - {name: S3_REGION, value: {{ .Values.storage.s3Region | quote }}}
+                {{- if hasKey .Values.api.env "AWS_REQUEST_PAYER" }}
+                - {name: AWS_REQUEST_PAYER, value: {{ .Values.api.env.AWS_REQUEST_PAYER | quote }}}
+                {{- end }}
                 {{- if $ca }}
                 - {name: PGSSLROOTCERT, value: /etc/grad/postgres-ca/ca.pem}
                 {{- end }}
