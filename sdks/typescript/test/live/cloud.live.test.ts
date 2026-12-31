@@ -156,12 +156,12 @@ describe.skipIf(skipTorch !== undefined)("live: cloud distillation and reward mo
 
     // Either OAuth scope permits resolving an immutable artifact.
     const ws = stack.info.workspace_id;
-    const resource = `resource:${ws}:${Buffer.from(art.id).toString("base64url")}`;
+    const detail = { type: "gradiated_artifact", workspace_id: ws, identifier: art.id };
     for (const scope of ["artifacts:read", "artifacts:pin"]) {
       const service = await fetch(`${stack.info.cloud_url}/_control/service-access-token`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ workspace_id: ws, service: "service:inference", scopes: [scope, resource] }),
+        body: JSON.stringify({ workspace_id: ws, service: "service:inference", scopes: [scope], authorization_details: [detail] }),
       }).then((r) => r.json() as Promise<{ token: string }>);
       const res = await fetch(`${stack.info.internal_url}/internal/v1/workspaces/${ws}/artifacts/${encodeURIComponent(art.id)}`, {
         headers: { Authorization: `Bearer ${service.token}` },

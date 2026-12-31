@@ -294,9 +294,11 @@ impl App {
             }
             "/_control/service-access-token" => {
                 let service = body["service"].as_str().unwrap_or("service:inference");
-                let token =
-                    self.issuer
-                        .access(service, &scopes.join(" "), json!({"sub":service}))?;
+                let mut claims = json!({"sub":service});
+                if let Some(details) = body.get("authorization_details") {
+                    claims["authorization_details"] = details.clone();
+                }
+                let token = self.issuer.access(service, &scopes.join(" "), claims)?;
                 json!({"token":token})
             }
             "/_control/service-token" => json!({"token":self.issuer.legacy(workspace,&scopes)?}),

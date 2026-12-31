@@ -1305,11 +1305,17 @@ async fn live_cloud_login_deployment_and_service_channels() {
     )
     .await;
 
-    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
     let grant = |service: &str, scope: &str, id: &str| {
-        let resource = format!("resource:{ws}:{}", URL_SAFE_NO_PAD.encode(id));
+        let kind = match service {
+            "service:inference" => "gradiated_artifact",
+            "service:api" => "gradiated_integration",
+            _ => panic!("unexpected fixture service"),
+        };
         http.post(format!("{cloud}/_control/service-access-token"))
-            .json(&json!({"workspace_id":ws,"service":service,"scopes":[scope,resource]}))
+            .json(&json!({
+                "workspace_id":ws, "service":service, "scopes":[scope],
+                "authorization_details":[{"type":kind, "workspace_id":ws, "identifier":id}]
+            }))
     };
     let unbound = request(issue("service-access-token", &["artifacts:read"]), 200).await;
     request(

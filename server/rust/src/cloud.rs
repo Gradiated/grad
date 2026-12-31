@@ -230,55 +230,147 @@ fn forbidden_scope() -> Problem {
     )
 }
 
-fn service_scope(p: &gradiated_auth::Principal, route: ServiceRoute<'_>) -> Result<&'static str> {
-    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Resource {
+    workspace_id: String,
+    identifier: String,
+}
 
-    if !matches!(p.subject, Subject::Service(_)) || p.act.is_some() {
-        return Err(unauthorized());
+#[derive(serde::Deserialize)]
+#[serde(tag = "type")]
+enum AuthorizationDetail {
+    #[serde(rename = "gradiated_artifact")]
+    Artifact(Resource),
+    #[serde(rename = "gradiated_integration")]
+    Integration(Resource),
+}
+
+#[derive(serde::Deserialize)]
+struct ServiceClaims {
+    #[serde(default, deserialize_with = "one_authorization")]
+    authorization_details: Option<AuthorizationDetail>,
+}
+
+// An omitted claim is valid for shared runs. An explicit null or an array
+// with any length other than one is never a valid resource grant.
+fn one_authorization<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<AuthorizationDetail>, D::Error> {
+    // Serde also accepts positional arrays for tagged records. Require a JSON
+    // object and pass its entries directly to the typed decoder so duplicate
+    // keys are rejected instead of being overwritten in a map.
+    struct Object(AuthorizationDetail);
+    impl<'de> serde::Deserialize<'de> for Object {
+        fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+            struct Visitor;
+            impl<'de> serde::de::Visitor<'de> for Visitor {
+                type Value = Object;
+                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                    f.write_str("one authorization detail object")
+                }
+                fn visit_map<M: serde::de::MapAccess<'de>>(
+                    self,
+                    map: M,
+                ) -> std::result::Result<Object, M::Error> {
+                    serde::Deserialize::deserialize(serde::de::value::MapAccessDeserializer::new(
+                        map,
+                    ))
+                    .map(Object)
+                }
+            }
+            d.deserialize_map(Visitor)
+        }
     }
 
-    let (client, operations, ws, id): (_, &[&str], _, _) = match route {
-        ServiceRoute::Artifact { workspace, id } => (
-            "service:inference",
-            &["artifacts:pin", "artifacts:read"],
-            workspace,
-            id,
-        ),
-        ServiceRoute::IntegrationUsage { workspace, id } => {
-            ("service:api", &["integrations:usage"], workspace, id)
-        }
-        ServiceRoute::IntegrationRotated { workspace, id } => {
-            ("service:api", &["integrations:rotated"], workspace, id)
-        }
-        ServiceRoute::SharedRun => {
-            return p
-                .has_scope("runs:share")
-                .then_some("runs:share")
-                .ok_or_else(forbidden_scope)
-        }
-    };
+    let [Object(detail)] = serde::Deserialize::deserialize(d)?;
+    Ok(Some(detail))
+}
 
+impl Cloud {
+    async fn verify_service(&self, jwt: &str, route: ServiceRoute<'_>) -> Result<&'static str> {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+
+        let principal = self.verify(jwt).await?;
+
+        // Principal omits RFC 9396 details. Read only the payload of the
+        // exact token whose signature, issuer and audience were just verified.
+        let payload = jwt.split('.').nth(1).ok_or_else(unauthorized)?;
+        let bytes = URL_SAFE_NO_PAD
+            .decode(payload)
+            .map_err(|_| unauthorized())?;
+        let claims: ServiceClaims =
+            serde_json::from_slice(&bytes).map_err(|_| forbidden_scope())?;
+
+        service_scope(&principal, claims.authorization_details.as_ref(), route)
+    }
+}
+
+fn service_scope(
+    p: &gradiated_auth::Principal,
+    detail: Option<&AuthorizationDetail>,
+    route: ServiceRoute<'_>,
+) -> Result<&'static str> {
+    if !matches!(p.subject, Subject::Service(_))
+        || p.act.is_some()
+        || p.ws.is_some()
+        || p.org.is_some()
+    {
+        return Err(unauthorized());
+    }
+    if matches!(route, ServiceRoute::SharedRun) {
+        return (detail.is_none() && p.has_scope("runs:share"))
+            .then_some("runs:share")
+            .ok_or_else(forbidden_scope);
+    }
     if p.subject.sub() != p.client_id {
         return Err(unauthorized());
     }
 
-    if p.client_id != client
-        || p.scopes.len() != 2
-        || id.is_empty()
+    let [operation] = p.scopes.as_slice() else {
+        return Err(forbidden_scope());
+    };
+
+    use AuthorizationDetail::{Artifact, Integration};
+    let (resource, ws, id, operation) =
+        match (route, detail, operation.as_str(), p.client_id.as_str()) {
+            (
+                ServiceRoute::Artifact { workspace, id },
+                Some(Artifact(resource)),
+                "artifacts:read",
+                "service:inference",
+            ) => (resource, workspace, id, "artifacts:read"),
+            (
+                ServiceRoute::Artifact { workspace, id },
+                Some(Artifact(resource)),
+                "artifacts:pin",
+                "service:inference",
+            ) => (resource, workspace, id, "artifacts:pin"),
+            (
+                ServiceRoute::IntegrationUsage { workspace, id },
+                Some(Integration(resource)),
+                "integrations:usage",
+                "service:api",
+            ) => (resource, workspace, id, "integrations:usage"),
+            (
+                ServiceRoute::IntegrationRotated { workspace, id },
+                Some(Integration(resource)),
+                "integrations:rotated",
+                "service:api",
+            ) => (resource, workspace, id, "integrations:rotated"),
+            _ => return Err(forbidden_scope()),
+        };
+
+    // Axum already decoded the path. Do not decode again or normalize a reference.
+    if resource.workspace_id != ws
         || !uuid::Uuid::parse_str(ws).is_ok_and(|uuid| uuid.hyphenated().to_string() == ws)
+        || id.is_empty()
+        || resource.identifier != id
     {
         return Err(forbidden_scope());
     }
-    // Axum has already decoded the path. Compare the signed scope to these exact bytes.
-    let resource = format!("resource:{ws}:{}", URL_SAFE_NO_PAD.encode(id));
-    if !p.has_scope(&resource) {
-        return Err(forbidden_scope());
-    }
-    operations
-        .iter()
-        .copied()
-        .find(|scope| p.has_scope(scope))
-        .ok_or_else(forbidden_scope)
+
+    Ok(operation)
 }
 
 pub(crate) async fn service(
@@ -291,7 +383,7 @@ pub(crate) async fn service(
     if raw.kind != TokenKind::Access {
         return Err(unauthorized());
     }
-    service_scope(&cloud.verify(raw.secret).await?, route)
+    cloud.verify_service(raw.secret, route).await
 }
 
 mod deployments;
@@ -308,6 +400,13 @@ mod tests {
     use super::*;
 
     const WORKSPACE: &str = "38e54275-71af-451e-ae62-a3725b95809d";
+
+    fn resource(id: &str) -> Resource {
+        Resource {
+            workspace_id: WORKSPACE.into(),
+            identifier: id.into(),
+        }
+    }
 
     fn service_principal(name: &str, scopes: &[&str]) -> gradiated_auth::Principal {
         gradiated_auth::Principal {
@@ -329,23 +428,24 @@ mod tests {
             workspace: WORKSPACE,
             id,
         };
-        let resource = "resource:38e54275-71af-451e-ae62-a3725b95809d:ZGVtb0BsYXRlc3Q";
-        let read = service_principal("inference", &["artifacts:read", resource]);
+        let detail = AuthorizationDetail::Artifact(resource("demo@latest"));
+        let read = service_principal("inference", &["artifacts:read"]);
         assert_eq!(
-            service_scope(&read, artifact("demo@latest")).unwrap(),
+            service_scope(&read, Some(&detail), artifact("demo@latest")).unwrap(),
             "artifacts:read"
         );
-        let pin = service_principal("inference", &[resource, "artifacts:pin"]);
+        let pin = service_principal("inference", &["artifacts:pin"]);
         assert_eq!(
-            service_scope(&pin, artifact("demo@latest")).unwrap(),
+            service_scope(&pin, Some(&detail), artifact("demo@latest")).unwrap(),
             "artifacts:pin"
         );
         for principal in [&read, &pin] {
             for id in ["demo%40latest", "demo@other", "Demo@latest"] {
-                assert!(service_scope(principal, artifact(id)).is_err());
+                assert!(service_scope(principal, Some(&detail), artifact(id)).is_err());
             }
             assert!(service_scope(
                 principal,
+                Some(&detail),
                 ServiceRoute::Artifact {
                     workspace: "38e54275-71af-451e-ae62-a3725b95809e",
                     id: "demo@latest"
@@ -353,32 +453,30 @@ mod tests {
             )
             .is_err());
         }
-        let padded = format!("{resource}=");
+        let old_scope = "resource:38e54275-71af-451e-ae62-a3725b95809d:ZGVtb0BsYXRlc3Q";
         for scopes in [
-            vec!["artifacts:read"],
-            vec!["artifacts:pin"],
+            vec![],
+            vec!["artifacts:read", old_scope],
             vec!["artifacts:pin", "artifacts:read"],
-            vec!["artifacts:read", &padded],
-            vec![resource, resource],
-            vec![resource, "artifacts:read", "artifacts:pin"],
-            vec![resource, "artifacts:pin", "resource:other:aWQ"],
+            vec!["artifacts:read", "artifacts:read"],
+            vec!["integrations:usage"],
         ] {
             let principal = service_principal("inference", &scopes);
             assert_eq!(
-                service_scope(&principal, artifact("demo@latest"))
+                service_scope(&principal, Some(&detail), artifact("demo@latest"))
                     .unwrap_err()
                     .status,
                 StatusCode::FORBIDDEN
             );
         }
-        let wrong_client = service_principal("api", &["artifacts:pin", resource]);
-        assert!(service_scope(&wrong_client, artifact("demo@latest")).is_err());
+        let wrong_client = service_principal("api", &["artifacts:pin"]);
+        assert!(service_scope(&wrong_client, Some(&detail), artifact("demo@latest")).is_err());
         let mismatch = gradiated_auth::Principal {
             client_id: "service:inference".into(),
             ..wrong_client
         };
         assert_eq!(
-            service_scope(&mismatch, artifact("demo@latest"))
+            service_scope(&mismatch, Some(&detail), artifact("demo@latest"))
                 .unwrap_err()
                 .status,
             StatusCode::UNAUTHORIZED
@@ -387,7 +485,7 @@ mod tests {
 
     #[test]
     fn callbacks_check_the_operation_service_and_integration() {
-        let resource = "resource:38e54275-71af-451e-ae62-a3725b95809d:aW50X2E";
+        let detail = AuthorizationDetail::Integration(resource("int_a"));
         let usage = || ServiceRoute::IntegrationUsage {
             workspace: WORKSPACE,
             id: "int_a",
@@ -396,43 +494,52 @@ mod tests {
             workspace: WORKSPACE,
             id: "int_a",
         };
-        let read = service_principal("api", &["integrations:usage", resource]);
-        let notify = service_principal("api", &[resource, "integrations:rotated"]);
-        assert!(service_scope(&read, usage()).is_ok());
-        assert!(service_scope(&notify, rotated()).is_ok());
-        assert!(service_scope(&read, rotated()).is_err());
-        assert!(service_scope(&notify, usage()).is_err());
+        let read = service_principal("api", &["integrations:usage"]);
+        let notify = service_principal("api", &["integrations:rotated"]);
+        assert!(service_scope(&read, Some(&detail), usage()).is_ok());
+        assert!(service_scope(&notify, Some(&detail), rotated()).is_ok());
+        assert!(service_scope(&read, Some(&detail), rotated()).is_err());
+        assert!(service_scope(&notify, Some(&detail), usage()).is_err());
         assert!(service_scope(
             &notify,
+            Some(&detail),
             ServiceRoute::IntegrationRotated {
                 workspace: WORKSPACE,
                 id: "int_b"
             }
         )
         .is_err());
-        let other = service_principal("inference", &["integrations:usage", resource]);
-        assert!(service_scope(&other, usage()).is_err());
+        let other = service_principal("inference", &["integrations:usage"]);
+        assert!(service_scope(&other, Some(&detail), usage()).is_err());
         let mismatch = gradiated_auth::Principal {
             client_id: "service:api".into(),
             ..other
         };
         assert_eq!(
-            service_scope(&mismatch, usage()).unwrap_err().status,
+            service_scope(&mismatch, Some(&detail), usage())
+                .unwrap_err()
+                .status,
             StatusCode::UNAUTHORIZED
         );
 
         let share = service_principal("api", &["runs:share"]);
-        assert!(service_scope(&share, ServiceRoute::SharedRun).is_ok());
-        assert!(service_scope(&share, usage()).is_err());
-        assert!(service_scope(&read, ServiceRoute::SharedRun).is_err());
+        assert!(service_scope(&share, None, ServiceRoute::SharedRun).is_ok());
+        assert!(service_scope(&share, Some(&detail), ServiceRoute::SharedRun).is_err());
+        let artifact = AuthorizationDetail::Artifact(resource("int_a"));
+        assert!(service_scope(&read, Some(&artifact), usage()).is_err());
+        assert!(service_scope(&share, Some(&detail), usage()).is_err());
+        assert!(service_scope(&read, None, ServiceRoute::SharedRun).is_err());
     }
 
     #[test]
     fn shared_runs_keep_their_separate_service_scope() {
         let mut caller = service_principal("api", &["runs:share"]);
         caller.client_id = "product-api".into();
-        let shared = |p: &gradiated_auth::Principal| service_scope(p, ServiceRoute::SharedRun);
+        let shared =
+            |p: &gradiated_auth::Principal| service_scope(p, None, ServiceRoute::SharedRun);
 
+        assert_eq!(shared(&caller).unwrap(), "runs:share");
+        caller.scopes.push("other:read".into());
         assert_eq!(shared(&caller).unwrap(), "runs:share");
         caller.act = Some("service:mcp".into());
         assert_eq!(
@@ -446,6 +553,17 @@ mod tests {
             shared(&caller).unwrap_err().status,
             StatusCode::UNAUTHORIZED
         );
+    }
+
+    #[test]
+    fn authorization_details_reject_duplicate_keys() {
+        for payload in [
+            r#"{"authorization_details":[{"type":"gradiated_artifact","workspace_id":"ws","identifier":"a","identifier":"b"}]}"#,
+            r#"{"authorization_details":[{"type":"gradiated_artifact","type":"gradiated_integration","workspace_id":"ws","identifier":"a"}]}"#,
+            r#"{"authorization_details":[{"type":"gradiated_artifact","workspace_id":"ws","identifier":"a"}],"authorization_details":[{"type":"gradiated_artifact","workspace_id":"ws","identifier":"b"}]}"#,
+        ] {
+            assert!(serde_json::from_str::<ServiceClaims>(payload).is_err());
+        }
     }
 
     #[tokio::test]
@@ -521,7 +639,8 @@ mod tests {
             "at+jwt",
             json!({
                 "aud":"https://issuer.test", "sub":"service:inference",
-                "client_id":"service:inference", "scope":format!("artifacts:read resource:{WORKSPACE}:ZGVtbw")
+                "client_id":"service:inference", "scope":"artifacts:read",
+                "authorization_details":[{"type":"gradiated_artifact", "workspace_id":WORKSPACE, "identifier":"demo"}]
             }),
         );
         let login = sign(
@@ -547,6 +666,85 @@ mod tests {
                 StatusCode::UNAUTHORIZED
             );
         }
+        let service_claims = json!({
+            "aud":"https://issuer.test", "sub":"service:inference",
+            "client_id":"service:inference", "scope":"artifacts:read"
+        });
+        let detail =
+            json!({"type":"gradiated_artifact", "workspace_id":WORKSPACE, "identifier":"demo"});
+        let signed_headers = |claims| bearer(&format!("grada_{}", sign("at+jwt", claims)));
+
+        let mut share = json!({
+            "aud":"https://issuer.test", "sub":"service:api",
+            "client_id":"product-api", "scope":"other:read runs:share"
+        });
+        assert_eq!(
+            service(
+                Some(&cloud),
+                &signed_headers(share.clone()),
+                ServiceRoute::SharedRun
+            )
+            .await
+            .unwrap(),
+            "runs:share"
+        );
+        for details in [json!([detail]), json!(null)] {
+            share["authorization_details"] = details;
+            assert_eq!(
+                service(
+                    Some(&cloud),
+                    &signed_headers(share.clone()),
+                    ServiceRoute::SharedRun
+                )
+                .await
+                .unwrap_err()
+                .status,
+                StatusCode::FORBIDDEN
+            );
+        }
+
+        let missing = signed_headers(service_claims.clone());
+        assert_eq!(
+            service(Some(&cloud), &missing, route("demo"))
+                .await
+                .unwrap_err()
+                .status,
+            StatusCode::FORBIDDEN
+        );
+        for (i, details) in [
+            json!(null),
+            json!([]),
+            detail.clone(),
+            json!([detail, detail]),
+            json!([["gradiated_artifact", WORKSPACE, "demo"]]),
+            json!([{"type":"gradiated_integration", "workspace_id":WORKSPACE, "identifier":"demo"}]),
+            json!([{"type":"other", "workspace_id":WORKSPACE, "identifier":"demo"}]),
+            json!([{"type":"gradiated_artifact", "workspace_id":WORKSPACE, "identifier":"demo", "extra":true}]),
+            json!([{"type":"gradiated_artifact", "workspace_id":WORKSPACE}]),
+            json!([{"type":"gradiated_artifact", "workspace_id":WORKSPACE.to_uppercase(), "identifier":"demo"}]),
+        ].into_iter().enumerate() {
+            let mut claims = service_claims.clone();
+            claims["authorization_details"] = details;
+            assert_eq!(
+                service(Some(&cloud), &signed_headers(claims), route("demo"))
+                    .await
+                    .err().map(|error| error.status),
+                Some(StatusCode::FORBIDDEN),
+                "invalid authorization_details case {i}"
+            );
+        }
+
+        let mut claims = service_claims;
+        claims["authorization_details"] = json!([detail]);
+        claims["aud"] = json!("https://other.example");
+        assert_eq!(
+            service(Some(&cloud), &signed_headers(claims), route("demo"))
+                .await
+                .unwrap_err()
+                .status,
+            StatusCode::UNAUTHORIZED
+        );
+
         let headers = bearer(&format!("grada_{oauth}"));
         assert_eq!(
             service(Some(&cloud), &headers, route("demo"))
