@@ -288,17 +288,17 @@ services:
     profiles: ["observability"]
     image: &prometheus-image prom/prometheus:v3.15.1@sha256:fa3302279710be2f21a8301ec17a8b4f2301fd829bd113839b3b6b02b6f191a2
     mem_limit: 16m
-    entrypoint: &validate-metrics-token
-      - /bin/sh
-      - -ec
-      - |
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - &validate-metrics-token |
+        if [ ! -r /run/secrets/metrics-token ]; then
+          echo "Cannot read /run/secrets/metrics-token. Check the GRAD_METRICS_TOKEN secret mount." >&2
+          exit 1
+        fi
         if ! grep -q '[^[:space:]]' /run/secrets/metrics-token; then
           echo "Set a non-empty GRAD_METRICS_TOKEN for the observability profile." >&2
           exit 1
         fi
-        exec "$$@"
-      - validate-metrics-token
-    command: ["/bin/true"]
     secrets:
       - metrics-token
     network_mode: none
@@ -312,10 +312,14 @@ services:
     depends_on:
       check-metrics-token:
         condition: service_completed_successfully
-    # Also validate this container's own secret on restarts and --no-deps.
-    entrypoint: *validate-metrics-token
+    # A --no-deps start can skip the preflight or mount a different secret.
+    # Report that as unhealthy without restarting Prometheus in a loop.
+    healthcheck:
+      test: ["CMD-SHELL", *validate-metrics-token]
+      interval: 10s
+      timeout: 3s
+      retries: 1
     command:
-      - /bin/prometheus
       - --config.file=/etc/prometheus/prometheus.yml
       - --storage.tsdb.path=/prometheus
       - --storage.tsdb.retention.time=7d

@@ -459,7 +459,7 @@ To rotate `GRAD_METRICS_TOKEN`, export the new value and update any external scr
 
 ```bash
 docker compose -f server/docker-compose.yml --profile observability run --rm check-metrics-token &&
-docker compose -f server/docker-compose.yml --profile observability up -d --no-deps --force-recreate grad-server prometheus
+docker compose -f server/docker-compose.yml --profile observability up -d --wait --no-deps --force-recreate grad-server prometheus
 ```
 
 Enable the full monitoring bundle with `kube-prometheus-stack`:
