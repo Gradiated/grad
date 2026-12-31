@@ -314,7 +314,7 @@ services:
       - grad-prometheus:/prometheus
     security_opt:
       - no-new-privileges:true
-    restart: unless-stopped
+    restart: "on-failure:3"
 
   grafana:
     profiles: ["observability"]

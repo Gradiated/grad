@@ -19,6 +19,26 @@ use tokio::{
 };
 use uuid::Uuid;
 
+#[test]
+fn invalid_metrics_settings_fail_before_database_access() {
+    let addr = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_grad-server"))
+        .env_clear()
+        .envs(std::env::vars_os().filter(|(k, _)| k == "LLVM_PROFILE_FILE"))
+        .env("PORT", addr.port().to_string())
+        .env("AUTH_MODE", "none")
+        .env("DATABASE_URL", "invalid database configuration")
+        .env("METRICS_ENABLED", "true")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("Set METRICS_TOKEN"), "{stderr}");
+}
+
 const NOT_RESTORED: &str = "not restored, so the panels that read it stay empty";
 
 /// Series the chart's alerts or the dashboard read that grad-server does not
@@ -861,6 +881,15 @@ async fn exercise(url: String, refs: BTreeMap<String, BTreeSet<String>>) {
                     .status(),
                 401
             );
+        }
+        for separator in ["  ", "\t"] {
+            let response = http
+                .get(format!("{base}/queue"))
+                .header("authorization", format!("Bearer{separator}{token}"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200);
         }
         let get = |route: &str| http.get(format!("{base}{route}")).bearer_auth(&token);
         let res = get("").send().await.unwrap();

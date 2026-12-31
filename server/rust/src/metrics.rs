@@ -34,14 +34,16 @@ use std::{
 use subtle::ConstantTimeEq;
 use time::OffsetDateTime;
 
-struct Settings {
+pub(crate) struct Settings {
     token: Option<[u8; 32]>,
     by_workspace: bool,
     port: Option<u16>,
 }
 
 impl Settings {
-    fn read(value: impl Fn(&str) -> Option<String>) -> Result<Option<Self>, ServerError> {
+    pub(crate) fn read(
+        value: impl Fn(&str) -> Option<String>,
+    ) -> Result<Option<Self>, ServerError> {
         let flag = |name, default| match value(name).as_deref() {
             Some("true" | "1") => Ok(true),
             Some("false" | "0") => Ok(false),
@@ -293,9 +295,10 @@ pub(crate) fn attach(
     store: Store,
     billing: Arc<crate::billing::Billing>,
     health: Arc<crate::maintenance::Health>,
-) -> Result<Listeners, ServerError> {
-    let Some(settings) = Settings::read(|key| std::env::var(key).ok())? else {
-        return Ok((app, None));
+    settings: Option<Settings>,
+) -> Listeners {
+    let Some(settings) = settings else {
+        return (app, None);
     };
     let port = settings.port;
     let probe = Arc::new(Probe::default());
@@ -318,10 +321,10 @@ pub(crate) fn attach(
         .route("/metrics/queue", get(queue))
         .route_layer(middleware::from_fn_with_state(state.clone(), authorize))
         .with_state(state);
-    Ok(match port {
+    match port {
         Some(port) => (app, Some((port, metrics))),
         None => (app.merge(metrics), None),
-    })
+    }
 }
 
 async fn authorize(State(state): State<Arc<Metrics>>, req: Request, next: Next) -> Response {
@@ -330,7 +333,8 @@ async fn authorize(State(state): State<Arc<Metrics>>, req: Request, next: Next) 
         let valid = headers
             .next()
             .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.split_once(' '))
+            .and_then(|s| s.split_once([' ', '\t']))
+            .map(|(scheme, token)| (scheme, token.trim()))
             .filter(|(scheme, token)| scheme.eq_ignore_ascii_case("bearer") && !token.is_empty())
             .is_some_and(|(_, token)| bool::from(expected.ct_eq(&Sha256::digest(token))));
         if !valid || headers.next().is_some() {
