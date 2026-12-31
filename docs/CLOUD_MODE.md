@@ -198,7 +198,26 @@ With `GRAD_CLOUD_GATEWAY_URL` set, eval workers send completions to `{GRAD_CLOUD
 
 `INTERNAL_PORT` (Helm `api.internalPort`, Service `<fullname>-internal`) serves internal product routes. Keep this listener off Ingress and restrict callers with `networkPolicy.internalIngressFrom`.
 
-Callers must use a `grada_` OAuth client-credentials access token for `GRAD_CLOUD_TRAINING_AUDIENCE`. Grad requires a service subject (`sub = service:<name>`) with no `act` claim. The request path selects the workspace. Service tokens carry no `ws` or `org` claim. Bare JWTs and user tokens receive `401`. A service token missing the required scope receives `403`.
+Callers must use a `grada_` OAuth client-credentials access token for `GRAD_CLOUD_TRAINING_AUDIENCE`. Grad requires a service subject (`sub = service:<name>`) with an identical `client_id` and no `act`, `ws` or `org` claim. Bare JWTs, user tokens and mismatched client identities receive `401`. A verified service without the required grant receives `403`.
+
+Artifact resolution requires `service:inference`. Integration callbacks and shared-run reads require `service:api`. The issuer signs one operation in `scope` and one object in the OAuth `authorization_details` array (RFC 9396). An artifact read uses these claims.
+
+```json
+{
+  "scope": "artifacts:read",
+  "authorization_details": [
+    {
+      "type": "gradiated_artifact",
+      "workspace_id": "38e54275-71af-451e-ae62-a3725b95809d",
+      "identifier": "demo@latest"
+    }
+  ]
+}
+```
+
+The object contains exactly those three fields. Use `gradiated_artifact` for artifact reads and pins, `gradiated_integration` for integration callbacks and `gradiated_run` for shared-run reads. Grad compares the canonical lowercase, hyphenated workspace UUID and the exact decoded artifact reference, integration ID, run ID or trainer ID to the path before accessing storage. Missing or extra details, combined scopes and legacy `resource:` scopes receive `403`.
+
+**Deploy the product issuer first.** Verify every caller sends bound grants, including `runs:share` if sharing is enabled. Drain older replicas and let outstanding unbound tokens expire before upgrading Grad. The previous Grad release ignores the additional claim. Roll back Grad before rolling back the issuer.
 
 | Route | Scope | Behavior |
 | --- | --- | --- |

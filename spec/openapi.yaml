@@ -15,8 +15,17 @@ info:
     receive HTTP 401. Run grad login again to replace an old user session.
     Internal product routes on Gradiated Cloud require a scoped grada_ OAuth
     client-credentials access token for the training audience with a service
-    subject and no act claim. Bare service JWTs receive HTTP 401. Missing
-    service scopes return HTTP 403. Self-hosted authentication is unchanged.
+    subject, an identical client_id and no act, ws or org claim. Bare service
+    JWTs, user tokens and mismatched client identities receive HTTP 401.
+    Artifact resolution requires service:inference. Integration callbacks and
+    shared-run reads require service:api. The signed scope names one operation
+    (runs:share for shared-run reads). The signed OAuth authorization_details
+    array contains exactly one object with only three fields. Its type is
+    gradiated_artifact, gradiated_integration or gradiated_run according to
+    the route. workspace_id is the lowercase hyphenated workspace UUID and
+    identifier is the exact decoded artifact reference, integration ID,
+    run ID or trainer ID. Missing or mismatched grants receive HTTP 403.
+    Self-hosted authentication is unchanged.
 components:
   securitySchemes:
     RegisteredWorker:

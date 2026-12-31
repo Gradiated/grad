@@ -1,4 +1,5 @@
 use super::*;
+use crate::cloud::{service, ServiceRoute};
 use axum::{
     extract::{Path, State},
     http::header::CACHE_CONTROL,
@@ -44,7 +45,15 @@ async fn usage(
     Path((ws, id)): Path<(String, String)>,
 ) -> Result<impl IntoResponse> {
     identifier(&ws)?;
-    crate::cloud::service(s.cloud.as_deref(), &headers, &["integrations:usage"]).await?;
+    service(
+        s.cloud.as_deref(),
+        &headers,
+        ServiceRoute::IntegrationUsage {
+            workspace: &ws,
+            id: &id,
+        },
+    )
+    .await?;
     identifier(&id)?;
     let used = s.store.integration_usage(&ws, &id).await?;
     Ok(([(CACHE_CONTROL, "no-store")], Json(json!({"used_by":used}))))
@@ -56,7 +65,15 @@ async fn rotated(
     Path((ws, id)): Path<(String, String)>,
 ) -> Result<Json<Value>> {
     identifier(&ws)?;
-    crate::cloud::service(s.cloud.as_deref(), &headers, &["integrations:rotated"]).await?;
+    service(
+        s.cloud.as_deref(),
+        &headers,
+        ServiceRoute::IntegrationRotated {
+            workspace: &ws,
+            id: &id,
+        },
+    )
+    .await?;
     identifier(&id)?;
     let resumed = s.store.resume_sources(&ws, &id).await?;
     Ok(Json(json!({"resumed":resumed})))
@@ -68,10 +85,13 @@ async fn resolve(
     Path((ws, id)): Path<(String, String)>,
 ) -> Result<impl IntoResponse> {
     identifier(&ws)?;
-    let scope = crate::cloud::service(
+    let scope = service(
         s.cloud.as_deref(),
         &headers,
-        &["artifacts:pin", "artifacts:read"],
+        ServiceRoute::Artifact {
+            workspace: &ws,
+            id: &id,
+        },
     )
     .await?;
     let missing = || Problem::missing("Artifact", "artifact_not_found", &id);
