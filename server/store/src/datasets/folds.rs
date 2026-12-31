@@ -435,7 +435,7 @@ pub(super) async fn finish_unowned_fold(
 ) -> Result<Option<(&'static str, Finished)>> {
     if tx
         .query_opt(
-            "SELECT FROM grad_datasets WHERE id=$1 AND workspace_id=$2 FOR UPDATE",
+            "SELECT FROM grad_datasets WHERE id=$1 AND workspace_id=$2 FOR NO KEY UPDATE",
             &[&dataset, &ws],
         )
         .await?
@@ -741,7 +741,7 @@ impl Store {
                    WHERE d.id=j.payload->>'dataset_id' AND d.workspace_id=j.workspace_id)
                  AND NOT EXISTS (SELECT FROM grad_datasets d
                    WHERE d.id=j.payload->>'dataset_id' AND d.workspace_id=j.workspace_id
-                   FOR UPDATE SKIP LOCKED)
+                   FOR NO KEY UPDATE SKIP LOCKED)
                  FROM grad_jobs j WHERE j.id=$1",
                     &[&id],
                 )
@@ -751,6 +751,15 @@ impl Store {
                 break id;
             }
             if replay {
+                // held_job locked this worker's live attempt. Renew only its
+                // lease until we can recheck ownership and return the plan.
+                tx.execute(
+                    "UPDATE grad_jobs SET lease_seconds=$2,updated_at=now(),
+                       lease_expires_at=greatest(lease_expires_at,now()+make_interval(secs=>$2::int))
+                     WHERE id=$1 AND payload->>'op'='fold'",
+                    &[&id, &lease],
+                )
+                .await?;
                 outcomes::commit(tx, done).await?;
                 return Ok(None);
             }
@@ -1346,7 +1355,7 @@ async fn commit_fold(
     // its inline order, so a fold of it only records a checkpoint.
     let Some(dataset) = tx
         .query_opt(
-            "SELECT ready_version,workspace_id FROM grad_datasets WHERE id=$1 FOR UPDATE",
+            "SELECT ready_version,workspace_id FROM grad_datasets WHERE id=$1 FOR NO KEY UPDATE",
             &[&input.dataset_id],
         )
         .await?

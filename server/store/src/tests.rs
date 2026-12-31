@@ -5018,7 +5018,16 @@ async fn fold_claim_skips_a_busy_dataset_without_using_an_attempt() {
     );
     lock.rollback().await.unwrap();
 
-    // A replay must not take another eligible job while its leased dataset is busy.
+    // Replaying the final attempt while its dataset is busy must renew
+    // the same lease without handing out a plan or taking another job.
+    let id = claim["id"].as_str().unwrap();
+    client
+        .execute(
+            "UPDATE grad_jobs SET max_attempts=attempt,lease_expires_at=now()+interval '10 seconds' WHERE id=$1",
+            &[&id],
+        )
+        .await
+        .unwrap();
     let lock = client.transaction().await.unwrap();
     lock.query_one(
         "SELECT FROM grad_datasets WHERE workspace_id='available' FOR UPDATE",
@@ -5033,13 +5042,38 @@ async fn fold_claim_skips_a_busy_dataset_without_using_an_attempt() {
             .unwrap()
             .is_none()
     );
+    let renewed: bool = lock
+        .query_one(
+            "SELECT status='running' AND attempt=1 AND worker_id='w1' AND worker_key='key'
+                 AND lease_expires_at>now()+interval '60 seconds' FROM grad_jobs WHERE id=$1",
+            &[&id],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert!(renewed);
     lock.rollback().await.unwrap();
-    let replay = s.claim_fold(&first).await.unwrap().unwrap();
+
+    // A reader pin protects against deletion but allows claims and replays.
+    let pins = client.transaction().await.unwrap();
+    pins.query("SELECT FROM grad_datasets FOR KEY SHARE", &[])
+        .await
+        .unwrap();
+    let replay = tokio::time::timeout(std::time::Duration::from_secs(2), s.claim_fold(&first))
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
     assert_eq!(replay["id"], claim["id"]);
     assert_eq!(replay["attempt"], 1);
-    let claim = s.claim_fold(&second).await.unwrap().unwrap();
+    let claim = tokio::time::timeout(std::time::Duration::from_secs(2), s.claim_fold(&second))
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
     assert_eq!(claim["dataset_job"]["workspace_id"], "busy");
     assert_eq!(claim["attempt"], 1);
+    pins.rollback().await.unwrap();
     drop(client);
     db.cleanup().await;
 }
