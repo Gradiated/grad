@@ -7,8 +7,23 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
-- Require one scope and one workspace-bound resource for Cloud artifact, integration and shared-run calls. [Upgrade the issuer first](docs/CLOUD_MODE.md#the-internal-listener) ([#368](https://github.com/Gradiated/grad/pull/368)).
-- Require OAuth service access tokens for internal Cloud product routes.
+## [0.14.0] - 2026-12-31
+
+- Require a metrics token on the API listener ([#371](https://github.com/Gradiated/grad/pull/371))
+- Check dataset ownership before issuing storage grants ([#367](https://github.com/Gradiated/grad/pull/367))
+- Require the signed workspace and resource on internal Grad calls ([#368](https://github.com/Gradiated/grad/pull/368))
+- Pin AI review and reply workflows to v1.8.0 ([#364](https://github.com/Gradiated/grad/pull/364))
+- Remove legacy service JWT authentication from Grad Cloud ([#358](https://github.com/Gradiated/grad/pull/358))
+- Hide unreliable duration estimates for local training ([#357](https://github.com/Gradiated/grad/pull/357))
+- Use workspace model endpoints in the CLI, SDKs and Grad server ([#355](https://github.com/Gradiated/grad/pull/355))
+
+### Breaking changes
+
+- **Metrics.** Before upgrading, set `METRICS_TOKEN` and configure bearer authentication in Prometheus and KEDA if they scrape the API port. Alternatively, set `METRICS_PORT` on a restricted network. For Compose, export `GRAD_METRICS_TOKEN` for the server and bundled Prometheus. Helm uses a dedicated port. Explicit `METRICS_ENABLED=true` now requires a token or dedicated port.
+- **Cloud internal calls.** Upgrade the product issuer first. Verify every caller uses OAuth client credentials for the training audience and sends one scope and one workspace-bound resource grant for artifact, integration and shared-run calls. Drain older issuer replicas and let outstanding unbound tokens expire before upgrading Grad. Bare service JWTs are no longer accepted. [Cloud rollout guide](https://github.com/Gradiated/grad/blob/95d8fce859bec0cc64166519966d02773757c0c5/docs/CLOUD_MODE.md#the-internal-listener) ([#368](https://github.com/Gradiated/grad/pull/368)).
+
+### Changed
+
 - Local training no longer shows unreliable duration estimates or countdowns.
 
 ## [0.13.1] - 2026-12-30

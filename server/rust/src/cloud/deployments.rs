@@ -26,7 +26,7 @@ pub(crate) fn routes() -> Router<AppState> {
         .route("/deployments/playground-credential", post(forward))
 }
 
-const PLAYGROUND_SCOPE: &str = "playground:issue";
+pub(super) const PLAYGROUND_SCOPE: &str = "playground:issue";
 
 fn delegated_scope(method: &Method, route: &str) -> &'static str {
     if method == Method::POST && route.ends_with("/deployments/playground-credential") {

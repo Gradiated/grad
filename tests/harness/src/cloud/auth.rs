@@ -252,6 +252,11 @@ impl Issuer {
                     return error("invalid_grant");
                 };
                 if subject["aud"] != self.url
+                    || !subject["scope"].as_str().is_some_and(|scopes| {
+                        scopes
+                            .split_ascii_whitespace()
+                            .any(|scope| scope == "training")
+                    })
                     || !subject["ws"].is_string()
                     || subject.get("act").is_some()
                     || !matches!(
@@ -291,11 +296,10 @@ mod tests {
     use crate::cloud::{authorized, deploy::Deployments};
     use axum::http::Method;
 
-    fn delegated_claims(scope: &str) -> Result<Value> {
-        let issuer = Issuer::new("http://fixture.local")?;
+    fn delegated_exchange(issuer: &Issuer, login: &str, scope: &str) -> Result<Reply> {
         let subject = issuer.access(
-            "gradiated-console",
-            "training",
+            "grad-cli",
+            login,
             json!({"sub":"user", "ws":"a", "org":ORG_ID}),
         )?;
         let form = url::form_urlencoded::Serializer::new(String::new())
@@ -316,10 +320,29 @@ mod tests {
                 ("scope", scope),
             ])
             .finish();
-        let (status, axum::Json(response)) = issuer.exchange(form.as_bytes())?;
+        issuer.exchange(form.as_bytes())
+    }
+
+    fn delegated_claims(scope: &str) -> Result<Value> {
+        let issuer = Issuer::new("http://fixture.local")?;
+        let (status, axum::Json(response)) = delegated_exchange(&issuer, "training", scope)?;
         assert_eq!(status, 200);
         let token = response["access_token"].as_str().expect("access token");
         Ok(issuer.internal_claims(token).expect("delegation"))
+    }
+
+    #[test]
+    fn playground_exchange_requires_training_and_a_single_requested_scope() -> Result<()> {
+        let issuer = Issuer::new("http://fixture.local")?;
+        for (login, scope, error) in [
+            ("inference", "playground:issue", "invalid_grant"),
+            ("training", "models:read playground:issue", "invalid_scope"),
+        ] {
+            let (status, axum::Json(response)) = delegated_exchange(&issuer, login, scope)?;
+            assert_eq!(status, 400);
+            assert_eq!(response["error"], error);
+        }
+        Ok(())
     }
 
     #[test]

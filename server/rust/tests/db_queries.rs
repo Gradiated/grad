@@ -23,6 +23,7 @@ async fn queries_and_failed_queries_reach_metrics() {
     let Ok(url) = std::env::var("GRAD_TEST_DATABASE_URL") else {
         return;
     };
+    grad_test_stack::enable_test_metrics();
     let (db, conn) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
         .await
         .unwrap();
@@ -52,7 +53,12 @@ fn value(text: &str, series: &str) -> f64 {
 async fn scrape_until(http: &reqwest::Client, url: &str, done: impl Fn(&str) -> bool) -> String {
     tokio::time::timeout(Duration::from_secs(60), async {
         loop {
-            let res = http.get(url).send().await.unwrap();
+            let res = http
+                .get(url)
+                .bearer_auth(grad_test_stack::METRICS_TOKEN)
+                .send()
+                .await
+                .unwrap();
             assert_eq!(res.status(), 200);
             let text = res.text().await.unwrap();
             if done(&text) {
@@ -153,7 +159,12 @@ async fn exercise(url: String) {
     let metrics = format!("http://{addr}/metrics");
     let fresh = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
-            if let Ok(res) = http.get(&metrics).send().await {
+            if let Ok(res) = http
+                .get(&metrics)
+                .bearer_auth(grad_test_stack::METRICS_TOKEN)
+                .send()
+                .await
+            {
                 break res.text().await.unwrap();
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -178,6 +189,7 @@ async fn exercise(url: String) {
     }
     let scrape = || async {
         http.get(&metrics)
+            .bearer_auth(grad_test_stack::METRICS_TOKEN)
             .send()
             .await
             .unwrap()
@@ -228,6 +240,7 @@ async fn exercise(url: String) {
     let start = std::time::Instant::now();
     let stale = http
         .get(&metrics)
+        .bearer_auth(grad_test_stack::METRICS_TOKEN)
         .header("X-Prometheus-Scrape-Timeout-Seconds", "2")
         .send()
         .await
@@ -245,6 +258,7 @@ async fn exercise(url: String) {
     let start = std::time::Instant::now();
     let depth: serde_json::Value = http
         .get(format!("http://{addr}/metrics/queue?kinds=train"))
+        .bearer_auth(grad_test_stack::METRICS_TOKEN)
         .send()
         .await
         .unwrap()

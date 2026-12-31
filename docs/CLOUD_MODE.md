@@ -34,7 +34,23 @@ Plain `http://` Cloud URLs are permitted only for loopback and in-cluster Servic
 
 ## Authentication
 
-`POST /v1/deployments/playground-credential` exchanges the user's token for `playground:issue` in the same workspace. Before promoting this Grad release, verify that every Cloud token endpoint and playground receiver supports this scope. Grad never retries with `models:read` or service credentials. Retire the receiver's old permission once older Grad replicas have drained. A rollback to a Grad version that uses the old scope requires a coordinated receiver change.
+`POST /v1/deployments/playground-credential` exchanges a member's existing
+`training` login for `playground:issue` in the same workspace. Grad never
+retries with `models:read` or service credentials.
+
+**Manual Cloud release gate.** Hold Grad on the previous build until all
+issuer and receiver replicas support the new scope. After all older API
+replicas drain, refresh the shared client registration from the new API
+build and prevent older builds from starting. Verify that a training-only
+CLI login and the Grad workload can exchange for the single scope and use
+it for the matching workspace POST in an authorized test workspace.
+If the check fails or an older API restarts, keep the hold and repeat the
+registration and verification steps. Do not rely on pod readiness alone.
+
+After promotion, drain older Grad replicas and wait out the delegated
+token lifetime and clock skew before retiring the old receiver permission.
+For rollback, restore receiver compatibility first, roll back and drain
+Grad, then revert API support if necessary.
 
 Before deploying this client, install `public.grad_lookup_key_v1(bytea)` and
 `public.grad_lookup_member_v1(uuid, uuid)` in the product database and verify
