@@ -715,6 +715,27 @@ sweep:
             if i < 2 { 7 } else { 19 }
         );
     }
+    // Retry from the saved plan after the original input has expired.
+    let study = home.dir.join("study.yaml");
+    let settings = std::fs::read_to_string(&study).unwrap();
+    std::fs::write(
+        study,
+        format!(
+            "{settings}dataset_snapshot: {}\n",
+            report["dataset_snapshot"]
+        ),
+    )
+    .unwrap();
+    invoke(&["--json", "datasets", "delete", "demo"]);
+    let recovered = invoke(&train);
+    assert_eq!(recovered["estimated_cost_usd"], Value::Null);
+    assert_eq!(recovered["metrics"], report["metrics"]);
+    for (i, row) in report["runs"].as_array().unwrap().iter().enumerate() {
+        let saved = &recovered["runs"][i];
+        assert_eq!(saved["run_id"], row["run_id"]);
+        assert_eq!(saved["artifact_id"], row["artifact_id"]);
+        assert_eq!(saved["cost_usd"], row["cost_usd"]);
+    }
     let listed = invoke(&["--json", "runs", "list"]);
     assert_eq!(listed["data"].as_array().unwrap().len(), 4);
 }

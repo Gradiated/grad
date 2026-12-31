@@ -1050,7 +1050,7 @@
     {
       "name": "grad_runs_plan",
       "title": "Dry-run a training recipe at zero cost",
-      "description": "Planning never reserves an idempotency key. If POST /v1/runs would replay an existing run for this request and Idempotency-Key, a successful plan also includes existing_run_config. A key conflict returns 422 idempotency_key_reused. For portable retries, preserve the original query string and JSON bytes. PostgreSQL uses both for new runs. Local SQLite workspaces reserialize the parsed JSON and ignore the query string.",
+      "description": "Planning never reserves an idempotency key. If POST /v1/runs would replay an existing run for this request and Idempotency-Key, a successful plan also includes existing_run_config. If the pinned dataset is gone, PostgreSQL returns replay_only with the saved settings and zero additional work for that exact match. New requests still require a usable dataset. A key conflict returns 422 idempotency_key_reused. For portable retries, preserve the original query string and JSON bytes. PostgreSQL uses both for new runs. Local SQLite workspaces reserialize the parsed JSON and ignore the query string.",
       "operationId": "planRun",
       "cli": "grad train --plan",
       "method": "post",

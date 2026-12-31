@@ -1728,6 +1728,10 @@ pub struct RunWithRawConfig {
     pub artifact_id_reported: bool,
     /// True if the response supplied `error`, including an explicit null.
     pub error_reported: bool,
+    /// True if the named selection metric was supplied, including an explicit null.
+    pub metric_value_reported: bool,
+    /// Selected checkpoint, without defaulting an omitted step to zero.
+    pub selected_step: Option<i64>,
     /// Saved configuration before applying SDK defaults or removing placeholders.
     pub raw_config: Value,
     /// The reported cost, including an explicit zero. Omitted or null costs are unknown.
@@ -1788,6 +1792,11 @@ impl<'de> serde::Deserialize<'de> for RunPoll {
         };
         let artifact_id_reported = response.get("artifact_id").is_some();
         let error_reported = response.get("error").is_some();
+        let report = &response["eval_report"];
+        let metric_value_reported = report["metric_name"]
+            .as_str()
+            .is_some_and(|name| report.get(name).is_some());
+        let selected_step = report["selected_step"].as_i64();
         let reported_cost_usd = response["cost_usd"].as_f64();
         let run = Run::deserialize(&response);
         let config = response
@@ -1816,6 +1825,8 @@ impl<'de> serde::Deserialize<'de> for RunPoll {
             status_reported,
             artifact_id_reported,
             error_reported,
+            metric_value_reported,
+            selected_step,
             raw_config: config,
             reported_cost_usd,
         }))

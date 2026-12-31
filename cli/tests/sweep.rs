@@ -605,6 +605,54 @@ fn invalid_split_input_with_cli_overrides_is_a_usage_error() {
 }
 
 #[test]
+fn replay_only_trials_require_a_match_and_preflight_for_every_other_slot() {
+    let grid = "dataset_snapshot: {id: ds_demo, version: 3}\nsweep: {seed: [1, 2]}";
+    let args = ["--json", "--idempotency-key", "pinned"];
+    for mode in ["accepted", "unsubmitted", "missing-config"] {
+        let server = MockServer::start(move |r| {
+            let req = r.json();
+            if r.path() == PLAN {
+                let saved = resolved_config(&req);
+                let mut plan = json!({
+                    "dataset_version":3, "resolved_config":saved, "existing_run_config":saved,
+                    "replay_only":true, "estimated_cost_usd":0, "warnings":["Replay only"]
+                });
+                if req["recipe"]["seed"] == 2 {
+                    match mode {
+                        "unsubmitted" => {
+                            return Reply::problem(404, "dataset_not_found", "Expired")
+                        }
+                        "missing-config" => plan["existing_run_config"] = Value::Null,
+                        _ => {}
+                    }
+                }
+                return Reply::json(200, plan);
+            }
+            if r.path() == CREATE {
+                return reply(r).with_header("Idempotent-Replayed", "true");
+            }
+            reply(r)
+        });
+        let result = train(&server, grid, &args);
+        assert_eq!(server.count("GET", "/v1/datasets/demo"), 0);
+        assert_eq!(server.count("POST", PLAN), 2);
+        if mode == "accepted" {
+            let report = data(result);
+            assert_eq!(report["runs"][0]["run_id"], "run_1");
+            assert_eq!(report["runs"][1]["run_id"], "run_2");
+            assert_eq!(report["runs"][0]["estimated_cost_usd"], Value::Null);
+            assert_eq!(report["estimated_cost_usd"], Value::Null);
+            let plan = train(&server, grid, &["--plan", "--idempotency-key", "pinned"]).success();
+            assert!(String::from_utf8_lossy(&plan.get_output().stdout).contains("replay only"));
+            assert_eq!(server.count("POST", CREATE), 2);
+        } else {
+            result.failure();
+            assert_eq!(server.count("POST", CREATE), 0);
+        }
+    }
+}
+
+#[test]
 fn failure_on_the_second_plan_prevents_all_creates() {
     let server = MockServer::start(|r| {
         if r.path() == PLAN && r.json()["recipe"]["seed"] == 123 {

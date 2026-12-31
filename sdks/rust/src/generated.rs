@@ -2325,9 +2325,12 @@ pub struct PlanRunRequest {
 #[serde(default)]
 pub struct PlanRunResponse {
     pub resolved_config: ResolvedRunConfig,
-    /// Saved settings of the run that POST /v1/runs would replay for this request and Idempotency-Key. The resolved_config and estimates still describe a new run.
+    /// Saved settings of the run that POST /v1/runs would replay for this request and Idempotency-Key. Unless replay_only is true, resolved_config and estimates describe a new run.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub existing_run_config: Option<ResolvedRunConfig>,
+    /// True when the accepted run's pinned dataset has expired or been deleted. Both configuration fields contain the saved settings. No new training is possible. Counts and estimates are zero for the additional work, pricing and resource fields are zero or null, and warnings explain why. Use the run's cost_usd for historical cost.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replay_only: Option<bool>,
     /// The dataset version the run would pin.
     pub dataset_version: i64,
     /// Records eligible for the recipe. For SFT, this counts records with a trained target before truncation. Warnings identify uncertain estimates. The trainer checks the actual tokenized context.

@@ -112,8 +112,9 @@ async fn plan(
     headers: HeaderMap,
     Json(req): Json<Value>,
 ) -> Result<Json<Value>> {
-    let existing = s.db.replay(&Identity::new(&headers, "run", &req)?).await?;
+    let identity = Identity::new(&headers, "run", &req)?;
     s.db.transaction(move |db| {
+        let existing = identity.replay(db)?;
         select_project(db, req.get("project"))?;
         let (_, mut plan) = resolve(db, req)?;
         if let Some(cached) = existing {

@@ -130,6 +130,13 @@ impl Identity {
         Ok(Self(Some((key.to_owned(), hex::encode(digest.finalize())))))
     }
 
+    pub fn replay(&self, db: &Connection) -> Result<Option<Value>> {
+        match &self.0 {
+            Some((key, digest)) => replay(db, key, digest),
+            None => Ok(None),
+        }
+    }
+
     // Called inside a Store transaction so the caller can also read the
     // current state of a replayed resource before releasing the connection.
     pub fn write(

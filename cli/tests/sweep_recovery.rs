@@ -641,6 +641,51 @@ fn polling_server(statuses: &'static [&'static str]) -> MockServer {
 }
 
 #[test]
+fn polling_distinguishes_an_omitted_metric_from_a_null_or_changed_metric() {
+    let server = MockServer::start(|r| {
+        if r.path() == CREATE {
+            let seed = r.json()["recipe"]["seed"].as_i64().unwrap();
+            return Reply::json(
+                202,
+                json!({
+                    "id":format!("run_{seed}"), "status":"running",
+                    "resolved_config":{"seed":seed,"lr":0.0002,"split":{"seed":7}},
+                    "eval_report":{"metric_name":"eval_loss","eval_loss":0.4,"selected_step":1}
+                }),
+            );
+        }
+        let Some(id) = r.path().strip_prefix("/v1/runs/") else {
+            return reply(r);
+        };
+        let report = match id {
+            "run_1" => json!({"metric_name":"eval_loss"}),
+            "run_2" => json!({"metric_name":"eval_loss","eval_loss":null}),
+            "run_3" => json!({"metric_name":"preference_accuracy"}),
+            "run_4" => json!({"metric_name":"eval_loss","eval_loss":0.0}),
+            "run_5" => json!({"metric_name":"eval_loss","selected_step":2}),
+            _ => return reply(r),
+        };
+        Reply::json(
+            200,
+            json!({"id":id,"status":"completed","eval_report":report}),
+        )
+    });
+    let result = train(&server, "sweep: {seed: [1, 2, 3, 4, 5]}", &["--wait"], 0);
+    let runs = &result["data"]["runs"];
+    assert_eq!(runs[0]["metric_value"], 0.4);
+    assert!(runs[1]["metric_value"].is_null());
+    assert_eq!(runs[2]["metric_name"], "preference_accuracy");
+    assert!(runs[2]["metric_value"].is_null());
+    assert_eq!(runs[3]["metric_value"], 0.0);
+    assert!(runs[4]["metric_value"].is_null());
+    let metrics = &result["data"]["metrics"];
+    assert_eq!(metrics.as_array().unwrap().len(), 1);
+    assert_eq!(metrics[0]["run_ids"], json!(["run_1", "run_4"]));
+    assert_eq!(metrics[0]["count"], 2);
+    assert_eq!(metrics[0]["mean"], 0.2);
+}
+
+#[test]
 fn polling_recovers_missing_settings_and_preserves_known_fields() {
     let server = MockServer::start(|r| {
         if r.path() == CREATE {
@@ -1888,11 +1933,13 @@ fn repeated_missing_status_respects_timeout_and_retains_running_state() {
         }
         "/v1/runs/run_1" => Reply::json(200, json!({"id":"run_1","status":null})),
         "/v1/runs/run_2" => Reply::json(200, json!({"id":"run_2","error":null})),
+        "/v1/runs/run_3" => Reply::json(200, json!({"id":"run_3","status":"running"})),
+        "/v1/runs/run_4" => Reply::json(200, json!({"id":"run_4","status":"completed"})),
         _ => reply(r),
     });
     let result = train(
         &server,
-        "sweep: {seed: [1,2]}",
+        "sweep: {seed: [1,2,3,4]}",
         &["--wait", "--timeout", "1"],
         1,
     );
@@ -1904,6 +1951,8 @@ fn repeated_missing_status_respects_timeout_and_retains_running_state() {
     );
     assert_eq!(result["error"]["details"]["runs"][0]["error"], "retrying");
     assert!(result["error"]["details"]["runs"][1]["error"].is_null());
+    assert_eq!(result["error"]["details"]["runs"][2]["error"], "retrying");
+    assert!(result["error"]["details"]["runs"][3]["error"].is_null());
     assert_eq!(
         result["error"]["details"]["runs"][1]["artifact_id"],
         "study@2"

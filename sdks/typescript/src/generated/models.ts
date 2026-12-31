@@ -1701,8 +1701,10 @@ export interface PlanRunRequest {
 
 export interface PlanRunResponse {
   resolvedConfig: ResolvedRunConfig;
-  /** Saved settings of the run that POST /v1/runs would replay for this request and Idempotency-Key. The resolved_config and estimates still describe a new run. */
+  /** Saved settings of the run that POST /v1/runs would replay for this request and Idempotency-Key. Unless replay_only is true, resolved_config and estimates describe a new run. */
   existingRunConfig?: ResolvedRunConfig | undefined;
+  /** True when the accepted run's pinned dataset has expired or been deleted. Both configuration fields contain the saved settings. No new training is possible. Counts and estimates are zero for the additional work, pricing and resource fields are zero or null, and warnings explain why. Use the run's cost_usd for historical cost. */
+  replayOnly?: boolean | undefined;
   /** The dataset version the run would pin. */
   datasetVersion: number;
   /** Records eligible for the recipe. For SFT, this counts records with a trained target before truncation. Warnings identify uncertain estimates. The trainer checks the actual tokenized context. */

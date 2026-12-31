@@ -292,6 +292,7 @@ async fn exercise(url: String) {
     });
     legacy_filter_retries(&api, &store, &client).await;
     run_retries(&api, &client).await;
+    replay_after_dataset_deletion(&api).await;
     data(submit("temporary", "deleted", &source), 202).await;
     assert_eq!(
         api.request(Method::DELETE, "/v1/datasets/temporary")
@@ -751,6 +752,55 @@ async fn dataset_push_retries(api: &Api, storage: &std::path::Path, sha: &str) {
 
 // A retry must identify its original job, even if a newer dataset version
 // has since become available or a different replica accepts the retry.
+async fn replay_after_dataset_deletion(api: &Api) {
+    let path = "/v1/datasets/expired";
+    let records = json!({"records":[{"prompt":"q","completion":"a"}]});
+    api.post(&format!("{path}/records"), &records, 200).await;
+    let dataset = api.get(path).await;
+    let body = json!({
+        "dataset":"expired", "name":"pinned", "recipe":{"kind":"sft","model":"Test/Tiny-Qwen3"},
+        "dataset_snapshot":{"id":dataset["id"], "version":dataset["version"]}
+    });
+    let request = |path: &str, key: &str| {
+        api.request(Method::POST, path)
+            .header("idempotency-key", key)
+            .json(&body)
+    };
+    let key = "pinned-expiry";
+    let plan = "/v1/runs/plan";
+    let run = data(request("/v1/runs", key), 202).await;
+    let id = run["id"].as_str().unwrap();
+    data(
+        api.request(Method::POST, &format!("/v1/runs/{id}/cancel")),
+        200,
+    )
+    .await;
+    assert_eq!(
+        api.request(Method::DELETE, path)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        204
+    );
+    for (status, code) in [(404, "dataset_not_found"), (422, "validation_error")] {
+        if status == 422 {
+            // Reusing the name and version cannot make the original snapshot available.
+            api.post(&format!("{path}/records"), &records, 200).await;
+            assert_ne!(api.get(path).await["id"], dataset["id"]);
+        }
+        assert_eq!(data(request(plan, "fresh"), status).await["code"], code);
+        let retry = data(request(plan, key), 200).await;
+        assert_eq!(retry["replay_only"], true);
+        assert_eq!(retry["existing_run_config"], run["resolved_config"]);
+        assert_eq!(retry["resolved_config"], run["resolved_config"]);
+        assert_eq!(retry["dataset_version"], dataset["version"]);
+        assert_eq!(retry["estimated_cost_usd"].as_f64(), Some(0.0));
+        assert!(!retry["warnings"].as_array().unwrap().is_empty());
+        assert_eq!(data(request("/v1/runs", key), 202).await["id"], id);
+    }
+}
+
 async fn run_retries(api: &Api, db: &tokio_postgres::Client) {
     let path = "/v1/runs?request=one";
     let preview = "/v1/runs/plan?request=one";

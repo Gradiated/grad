@@ -1525,6 +1525,7 @@ PlanRunResponse = TypedDict(
     {
         "resolved_config": "ResolvedRunConfig",
         "existing_run_config": "NotRequired[ResolvedRunConfig]",
+        "replay_only": "NotRequired[bool]",
         "dataset_version": "int",
         "usable_records": "int",
         "total_records": "int",
@@ -3568,7 +3569,7 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "PlanEvalRequest": frozenset({"baseline", "baseline_eval", "dataset", "dataset_version", "env", "gate", "limit", "max_tokens", "models", "name", "pass_threshold", "rubric", "samples", "temperature"}),
     "PlanEvalResponse": frozenset({"dataset_version", "estimated_cost_usd", "estimated_judge_calls", "estimated_model_calls", "estimated_tasks", "judge_models", "local_scorers", "pass_threshold", "task_source_kind", "warnings"}),
     "PlanRunRequest": frozenset({"dataset", "dataset_snapshot", "max_cost_usd", "name", "project", "recipe", "split"}),
-    "PlanRunResponse": frozenset({"cost_breakdown", "dataset_version", "estimated_cost_usd", "estimated_duration_s", "estimated_steps", "estimated_tokens", "existing_run_config", "labeling", "min_gpu_memory_gb", "price_per_million_tokens", "resolved_config", "router_summary", "teacher", "total_records", "trained_token_fraction", "usable_records", "warnings"}),
+    "PlanRunResponse": frozenset({"cost_breakdown", "dataset_version", "estimated_cost_usd", "estimated_duration_s", "estimated_steps", "estimated_tokens", "existing_run_config", "labeling", "min_gpu_memory_gb", "price_per_million_tokens", "replay_only", "resolved_config", "router_summary", "teacher", "total_records", "trained_token_fraction", "usable_records", "warnings"}),
     "PoolingSpec": frozenset({"kind"}),
     "PostEvalOutputsRequest": frozenset({"outputs"}),
     "PostEvalOutputsResponse": frozenset({"accepted", "generated"}),

@@ -350,7 +350,7 @@ pub(super) async fn plan(
     let (parts, body) = req.into_parts();
     let raw: Bytes = Request::from_parts(parts.clone(), body).extract().await?;
     let key = idempotency(&parts.headers)?.map(str::to_owned);
-    let Json(request) = Request::from_parts(parts, raw.clone().into())
+    let Json(request): Json<Value> = Request::from_parts(parts, raw.clone().into())
         .extract()
         .await?;
     let ws = user.require("runs:read")?;
@@ -358,10 +358,29 @@ pub(super) async fn plan(
         Some(key) => replay(&state, ws, &key, &run_digest(query, &raw), &raw).await?,
         None => None,
     };
-    let (_, mut plan, _) = resolve(&state, ws, request, Execution::Managed).await?;
-    if let Some(mut run) = existing {
-        plan["existing_run_config"] = run["resolved_config"].take();
-    }
+    let pinned = request["dataset_snapshot"].is_object();
+    let quote = resolve(&state, ws, request, Execution::Managed).await;
+    let mut plan = match (quote, existing) {
+        (Ok((_, mut plan, _)), existing) => {
+            if let Some(mut run) = existing {
+                plan["existing_run_config"] = run["resolved_config"].take();
+            }
+            plan
+        }
+        (Err(error), Some(run))
+            if pinned && matches!(error.code(), "dataset_not_found" | "validation_error") =>
+        {
+            // A deleted dataset can be recreated at the same name and version.
+            // Only a verified replay can proceed without the original input.
+            let id = run["dataset_id"].as_str().ok_or_else(Problem::internal)?;
+            let dataset = state.store.dataset(ws, id).await.map_err(Problem::from)?;
+            if dataset.is_some_and(|d| d["id"] == id) {
+                return Err(error.into());
+            }
+            return Ok(Json(replay_plan(&run)));
+        }
+        (Err(error), _) => return Err(error.into()),
+    };
     if let Some(loggers) = plan["resolved_config"]
         .get_mut("loggers")
         .and_then(Value::as_array_mut)
@@ -376,6 +395,22 @@ pub(super) async fn plan(
     fields.remove("project_id");
     fields.remove("price_version");
     Ok(Json(plan))
+}
+
+// A replay starts no training. The zero estimates describe additional work,
+// never the historical cost or the price of training on a different dataset.
+fn replay_plan(run: &Value) -> Value {
+    serde_json::json!({
+        "replay_only": true,
+        "existing_run_config": run["resolved_config"],
+        "resolved_config": run["resolved_config"],
+        "dataset_version": run["dataset_version"],
+        "usable_records": 0, "total_records": 0, "estimated_steps": 0, "estimated_tokens": 0,
+        "estimated_cost_usd": 0, "estimated_duration_s": 0, "min_gpu_memory_gb": null,
+        "price_per_million_tokens": 0, "trained_token_fraction": 0, "labeling": null, "teacher": null,
+        "cost_breakdown": {"train_usd":0,"teacher_usd":0,"eval_usd":0},
+        "warnings": ["The pinned dataset is gone. This key can only replay the accepted run. No new training cost is estimated."]
+    })
 }
 
 fn run_digest(query: Option<String>, raw: &[u8]) -> String {

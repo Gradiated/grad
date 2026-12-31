@@ -279,6 +279,12 @@ async fn plan_trial(
     if let Some(reference) = req.recipe.model.as_deref().filter(|s| s.contains('@')) {
         req.recipe.model = Some(planned_artifact(reference, &response.plan)?);
     }
+    if response.plan.replay_only == Some(true) && response.plan.existing_run_config.is_none() {
+        return Err(CliError::usage(format!(
+            "The replay-only plan for {} omitted the saved configuration. No runs were submitted.",
+            req.name
+        )));
+    }
     if let Some(saved) = &response.plan.existing_run_config {
         // Generated defaults (especially split seed zero) must not turn a
         // partial response into evidence that a new trial is distinct.

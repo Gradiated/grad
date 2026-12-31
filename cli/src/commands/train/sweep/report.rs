@@ -26,7 +26,7 @@ pub(super) struct Report {
     #[serde(skip_serializing_if = "Option::is_none")]
     project: Option<String>,
     run_count: usize,
-    estimated_cost_usd: f64,
+    estimated_cost_usd: Option<f64>,
     max_cost_usd: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retry_key: Option<String>,
@@ -38,7 +38,7 @@ pub(super) struct Report {
 pub(super) struct Trial {
     name: String,
     parameters: Value,
-    estimated_cost_usd: f64,
+    estimated_cost_usd: Option<f64>,
     max_cost_usd: Option<f64>,
     split_seed: i64,
     training_seed: i64,
@@ -66,6 +66,8 @@ pub(super) struct Trial {
     artifact_id: Option<String>,
     metric_name: Option<String>,
     metric_value: Option<f64>,
+    #[serde(skip)]
+    selected_step: Option<i64>,
 }
 
 #[derive(Serialize)]
@@ -261,7 +263,7 @@ impl Trial {
         let run = response.run;
         self.run_id = Some(run.id);
         self.status = Some(run.status);
-        if response.status_reported || response.error_reported {
+        if response.error_reported || self.status == Some(RunStatus::Completed) {
             self.error = run.error;
         }
         match run.artifact_id {
@@ -276,13 +278,23 @@ impl Trial {
         if let Some(cost) = response.reported_cost_usd {
             self.cost_usd = Some(self.cost_usd.map_or(cost, |previous| previous.max(cost)));
         }
-        if let Some(report) = &run.eval_report {
-            self.metric_name = Some(report.metric_name.clone());
-            self.metric_value = match report.metric_name.as_str() {
-                "mrr" => report.mrr,
-                "eval_reward" => report.eval_reward,
-                _ => report.metric(),
-            };
+        if let Some(report) = run.eval_report {
+            let changed_step = self
+                .selected_step
+                .zip(response.selected_step)
+                .is_some_and(|(previous, current)| previous != current);
+            if response.metric_value_reported
+                || changed_step
+                || self.metric_name.as_ref() != Some(&report.metric_name)
+            {
+                self.metric_value = match report.metric_name.as_str() {
+                    "mrr" => report.mrr,
+                    "eval_reward" => report.eval_reward,
+                    _ => report.metric(),
+                };
+            }
+            self.metric_name = Some(report.metric_name);
+            self.selected_step = response.selected_step.or(self.selected_step);
         }
     }
 }
@@ -302,7 +314,7 @@ impl Report {
             project,
             run_count: 0,
             max_cost_usd,
-            estimated_cost_usd: 0.0,
+            estimated_cost_usd: Some(0.0),
             runs: vec![],
             metrics: vec![],
             retry_key: None,
@@ -321,7 +333,7 @@ impl Report {
         let mut trial = Trial {
             name: req.name.clone(),
             parameters,
-            estimated_cost_usd: plan.estimated_cost_usd,
+            estimated_cost_usd: (plan.replay_only != Some(true)).then_some(plan.estimated_cost_usd),
             accepted,
             planned_seed: config.seed,
             planned_split_seed: config.split.seed,
@@ -348,7 +360,11 @@ impl Report {
             ));
         }
         self.run_count += 1;
-        self.estimated_cost_usd += plan.estimated_cost_usd;
+        // A replay adds no work, but we have no current quote for that trial.
+        self.estimated_cost_usd = self
+            .estimated_cost_usd
+            .zip(trial.estimated_cost_usd)
+            .map(|(total, cost)| total + cost);
         self.runs.push(trial);
         Ok(())
     }
@@ -522,7 +538,9 @@ impl Report {
             self.runs.len(),
             sanitize_inline_text(&self.dataset_snapshot.id),
             self.dataset_snapshot.version,
-            amount(self.estimated_cost_usd),
+            self.estimated_cost_usd
+                .map(amount)
+                .unwrap_or_else(|| "unavailable".into()),
             self.max_cost_usd
                 .map(|cap| format!(" · total limit {}", amount(cap)))
                 .unwrap_or_default()
@@ -535,7 +553,9 @@ impl Report {
                     vec![
                         r.name.clone(),
                         compact_json(&r.parameters),
-                        amount(r.estimated_cost_usd),
+                        r.estimated_cost_usd
+                            .map(amount)
+                            .unwrap_or_else(|| "replay only".into()),
                         opt(&r.max_cost_usd.map(amount)),
                     ]
                 })
