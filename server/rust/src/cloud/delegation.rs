@@ -7,6 +7,21 @@ use std::{io::Read, path::Path};
 
 const ISSUER: &str = "https://auth.gradiated.svc";
 const MCP: &str = "service:mcp";
+const PRIVATE_FIELDS: &[&str] = &[
+    "iss",
+    "aud",
+    "sub",
+    "ws",
+    "org",
+    "client_id",
+    "azp",
+    "act",
+    "scope",
+    "jti",
+    "iat",
+    "nbf",
+    "exp",
+];
 
 pub(super) enum Delegation {
     Product,
@@ -95,11 +110,16 @@ impl Cloud {
                     || p.exp <= now
                     || p.jti.as_deref().is_none_or(str::is_empty)
                     || !claims["nbf"]
-                        .as_i64()
-                        .is_some_and(|start| (p.iat..p.exp).contains(&start))
-                    || ["authorization_details", "cnf", "may_act", "resource"]
-                        .iter()
-                        .any(|key| claims.get(key).is_some())
+                        .as_f64()
+                        .is_some_and(|start| (p.iat as f64..p.exp as f64).contains(&start))
+                    || claims["act"]
+                        .as_object()
+                        .is_none_or(|actor| actor.len() != 1)
+                    || claims.as_object().is_none_or(|fields| {
+                        fields
+                            .keys()
+                            .any(|key| !PRIVATE_FIELDS.contains(&key.as_str()))
+                    })
                 {
                     return Err(unauthorized());
                 }
@@ -225,6 +245,9 @@ mod tests {
             }
             let user = cloud.verify_user(&delegated).await.unwrap();
             assert!(mcp(&user));
+            let mut decimal = grant.clone();
+            decimal["nbf"] = json!(now as f64);
+            assert!(cloud.verify_user(&sign(&private, &decimal)).await.is_ok());
             assert_eq!(json!(user.ws.unwrap().to_string()), grant["ws"]);
             assert_eq!(json!(user.org.unwrap().to_string()), grant["org"]);
             assert!(!cloud.is_login(&headers).await.unwrap());
@@ -267,6 +290,9 @@ mod tests {
                 ("exp", json!(now + 301)),
                 ("authorization_details", json!([])),
                 ("cnf", json!({})),
+                ("dataset_id", json!("limited")),
+                ("act", json!({"sub":MCP,"limit":"dataset"})),
+                ("nbf", json!(now as f64 + 0.5)),
             ] {
                 let mut bad = grant.clone();
                 bad[name] = value;
