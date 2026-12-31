@@ -6,6 +6,49 @@ use crate::{blobs::hash, segments, workspace_key};
 use crate::{new_id, text, RunQuery, Store, StoreError};
 use serde_json::{json, Value};
 
+/// Database references are not authority to read or sign another workspace's
+/// objects. Older local parts use a hashed directory rather than the S3 prefix.
+pub(crate) fn check_dataset_key(
+    objects: Option<&crate::Objects>,
+    ws: &str,
+    key: &str,
+) -> Result<(), StoreError> {
+    crate::Objects::path(key).map_err(|_| StoreError::InvalidPart)?;
+    if key
+        .strip_prefix(&format!("ws/{}/", workspace_key(ws)))
+        .is_some_and(|tail| !tail.is_empty())
+    {
+        return Ok(());
+    }
+    if matches!(objects, Some(crate::Objects::Local(_))) {
+        if let Some((dir, file)) = key.split_once('/') {
+            let digest = file
+                .strip_suffix(".parquet")
+                .or_else(|| file.strip_suffix(".jsonl.gz"));
+            if dir == hash(ws) && digest.is_some_and(is_digest) {
+                return Ok(());
+            }
+        }
+    }
+    Err(StoreError::InvalidPart)
+}
+
+fn is_digest(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn check_export_files(ws: &str, id: &str, attempt: i32, files: &Value) -> Result<(), StoreError> {
+    for file in files.as_array().ok_or(StoreError::InvalidRecord)? {
+        let key = text(file, "key")?;
+        let (_, sha) = key.rsplit_once('/').ok_or(StoreError::InvalidRecord)?;
+        if !is_digest(sha) || key != crate::queue::job_blob(ws, id, attempt, sha) {
+            return Err(StoreError::InvalidRecord);
+        }
+        crate::Objects::path(key)?;
+    }
+    Ok(())
+}
+
 /// A content match can still carry new metadata. Only a key replay
 /// must leave the dataset untouched.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -444,11 +487,16 @@ impl Store {
             let Some(key) = row.try_get::<_, Option<String>>("key")? else {
                 continue;
             };
-            match row.try_get::<_, &str>("format")? {
+            let format = row.try_get::<_, &str>("format")?;
+            // Bare legacy JSONL names are validated and rooted by object_path.
+            let local = format == "jsonl" && key.ends_with(".jsonl.gz") && !key.contains('/');
+            if !local {
+                check_dataset_key(self.objects.as_ref(), ws, &key)?;
+            }
+            match format {
                 "jsonl" if budget.is_some() => {
                     use std::io::Read;
                     let limit = budget.unwrap_or_default();
-                    let local = key.ends_with(".jsonl.gz") && !key.contains('/');
                     let digest: Option<String> = row.try_get("sha256")?;
                     let bytes = if local {
                         let path = self.object_path(
@@ -484,7 +532,7 @@ impl Store {
                         records.push(item.map_err(|_| StoreError::InvalidPart)?);
                     }
                 }
-                "jsonl" if key.ends_with(".jsonl.gz") && !key.contains('/') => {
+                "jsonl" if local => {
                     records.extend(
                         self.read_parts(ws, vec![(key, row.try_get("sha256")?)])
                             .await?,
@@ -618,7 +666,14 @@ impl Store {
                AND (v.base_fold IS NOT NULL OR v.delta_fold IS NOT NULL)
                AND v.base_fold IS NOT DISTINCT FROM b.id AND v.delta_fold IS NOT DISTINCT FROM d.id",
             &[&ws,&id,&version]).await?;
-        Ok(plan.map(|row| row.try_get(0)).transpose()?)
+        let Some(row) = plan else { return Ok(None) };
+        let plan: Value = row.try_get(0)?;
+        for field in ["base", "deltas"] {
+            for file in plan[field].as_array().ok_or(StoreError::InvalidRecord)? {
+                check_dataset_key(self.objects.as_ref(), ws, text(file, "key")?)?;
+            }
+        }
+        Ok(Some(plan))
     }
 
     pub async fn dataset_plan(
@@ -933,7 +988,7 @@ impl Store {
         digest: &str,
         records: Option<&[Value]>,
     ) -> Result<Option<Value>, StoreError> {
-        if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if !is_digest(digest) {
             return Err(StoreError::InvalidRecord);
         }
         let name = format!("input-{}", &digest[..48]);
@@ -1062,9 +1117,56 @@ impl Store {
         let row=self.db().await?.query_opt("SELECT jsonb_build_object('id',j.id,'dataset',d.name,'version',j.payload->'params'->'version',
             'format',j.payload->'params'->'format','include_raw',coalesce(j.payload->'params'->'include_raw','false'),
             'status',j.status,'files',coalesce(j.payload->'result'->'files','[]'),'error',j.last_error,
-            'created_at',j.created_at,'finished_at',j.finished_at)
+            'created_at',j.created_at,'finished_at',j.finished_at),j.attempt
             FROM grad_jobs j JOIN grad_datasets d ON d.id=j.payload->>'dataset_id' AND d.workspace_id=j.workspace_id
             WHERE j.id=$1 AND j.workspace_id=$2 AND d.name=$3 AND j.kind='dataset' AND j.payload->>'op'='export'",&[&id,&ws,&name]).await?;
-        Ok(row.map(|row| row.try_get(0)).transpose()?)
+        let Some(row) = row else { return Ok(None) };
+        let export: Value = row.try_get(0)?;
+        check_export_files(ws, id, row.try_get(1)?, &export["files"])?;
+        Ok(Some(export))
+    }
+}
+
+#[test]
+fn dataset_objects_belong_to_the_exact_workspace() {
+    let local = crate::Objects::Local(".".into());
+    let part = format!("{}/{}.parquet", hash("team/blue"), hash("part"));
+    let job = crate::queue::job_blob("team/blue", "job", 1, &hash("part"));
+    assert!(check_dataset_key(None, "team/blue", &job).is_ok());
+    assert!(check_dataset_key(Some(&local), "team/blue", &part).is_ok());
+    assert!(check_dataset_key(None, "team/blue", &part).is_err());
+    let jsonl = format!("{}/{}.jsonl.gz", hash("team/blue"), hash("part"));
+    assert!(check_dataset_key(Some(&local), "team/blue", &jsonl).is_ok());
+    assert!(check_dataset_key(Some(&local), "another", &jsonl).is_err());
+    assert!(check_dataset_key(None, "team/blue", &jsonl).is_err());
+    assert!(check_dataset_key(Some(&local), "another", &part).is_err());
+    for key in [
+        "ws/a-b/file",
+        "ws/a/../b/file",
+        "ws/b/file",
+        "ws/a/",
+        "uploads/a/file",
+    ] {
+        assert!(check_dataset_key(Some(&local), "a", key).is_err(), "{key}");
+    }
+}
+
+#[test]
+fn export_files_are_bound_to_the_workspace_job_and_attempt() {
+    let key = |ws, id, attempt| crate::queue::job_blob(ws, id, attempt, &hash("data"));
+    let good = key("a", "export", 2);
+    assert!(check_export_files("a", "export", 2, &json!([{"key":good}])).is_ok());
+    for bad in [
+        key("b", "export", 2),
+        key("a", "other", 2),
+        key("a", "export", 1),
+        format!("{good}/extra"),
+        crate::queue::job_blob("a", "export", 2, &"z".repeat(64)),
+    ] {
+        let files = json!([{"key":good},{"key":bad}]);
+        assert!(matches!(
+            check_export_files("a", "export", 2, &files),
+            Err(StoreError::InvalidRecord)
+        ));
     }
 }

@@ -235,6 +235,7 @@ impl Store {
                 let mut left = 32 * 1024 * 1024;
                 for part in active {
                     if let Some(key) = part.try_get::<_, Option<&str>>(0)? {
+                        crate::datasets::check_dataset_key(self.objects.as_ref(), ws, key)?;
                         let (batch, remaining) = crate::segments::matching_records(
                             self.objects()?,
                             key,

@@ -949,6 +949,30 @@ async fn snapshots_merge_score_patches_and_export_the_pinned_version() {
     assert!(!s.save_view("a", "empty", &view, &[]).await.unwrap().0);
     assert!(!s.delete_dataset("b", "empty").await.unwrap());
     assert!(s.delete_dataset("a", "empty").await.unwrap());
+
+    // A row owned by a must not grant access to b's objects.
+    let foreign = crate::queue::job_blob("b", id, 1, &blobs::hash("other"));
+    let client = s.client().await.unwrap();
+    client.execute(
+        "UPDATE grad_jobs SET payload=jsonb_set(payload,'{result,files,0,key}',to_jsonb($2::text)) WHERE id=$1",
+        &[&id, &foreign],
+    ).await.unwrap();
+    assert!(matches!(
+        s.export("a", "train", id).await,
+        Err(StoreError::InvalidRecord)
+    ));
+    client
+        .execute(
+            "UPDATE grad_dataset_parts SET key=$1 WHERE version=1",
+            &[&foreign],
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        s.preview_records("a", "train", Some(1)).await,
+        Err(StoreError::InvalidPart)
+    ));
+    drop(client);
     db.cleanup().await;
 }
 
@@ -1413,6 +1437,77 @@ async fn overlapping_imports(reset: bool) {
 }
 
 #[tokio::test]
+async fn local_legacy_jsonl_reads_stay_rooted_in_the_workspace() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    s.create_dataset("a", "legacy", &json!({})).await.unwrap();
+    let row = json!({"id":"one","prompt":"before"});
+    let raw = format!("{row}\n");
+    let sha = blobs::hash(&raw);
+    let name = format!("{sha}.jsonl.gz");
+    let client = s.client().await.unwrap();
+    client
+        .batch_execute(
+            "UPDATE grad_datasets SET version=1,ready_version=1,record_count=1;
+        INSERT INTO grad_dataset_versions(dataset_id,version,state,created_at,ready_at)
+        SELECT id,1,'ready',now(),now() FROM grad_datasets",
+        )
+        .await
+        .unwrap();
+    client
+        .execute(
+            "INSERT INTO grad_dataset_parts(dataset_id,version,key,sha256,count,created_at,format)
+        SELECT id,1,$1,$2,1,now(),'jsonl' FROM grad_datasets",
+            &[&name, &sha],
+        )
+        .await
+        .unwrap();
+    let mut gz = GzEncoder::new(Vec::new(), Compression::fast());
+    gz.write_all(raw.as_bytes()).unwrap();
+    let bytes = gz.finish().unwrap();
+    for ws in ["b", "a"] {
+        let path = s.object_path(ws, &sha, &name, "jsonl.gz").unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, &bytes).unwrap();
+        let preview = s.preview_records("a", "legacy", None).await;
+        let full = s.dataset_records("a", "legacy", None).await;
+        if ws == "b" {
+            assert!(preview.is_err() && full.is_err());
+        } else {
+            assert_eq!(preview.unwrap().unwrap().records, vec![row.clone()]);
+            assert_eq!(full.unwrap().unwrap().records, vec![row.clone()]);
+        }
+    }
+    // Older catalogs also stored paths relative to the local object root.
+    for ws in ["b", "a"] {
+        let path = format!("{}/{name}", blobs::hash(ws));
+        s.objects()
+            .unwrap()
+            .put(&path, bytes.clone())
+            .await
+            .unwrap();
+        client
+            .execute("UPDATE grad_dataset_parts SET key=$1", &[&path])
+            .await
+            .unwrap();
+        let preview = s.preview_records("a", "legacy", None).await;
+        let full = s.dataset_records("a", "legacy", None).await;
+        if ws == "b" {
+            assert!(matches!(preview, Err(StoreError::InvalidPart)));
+            assert!(matches!(full, Err(StoreError::InvalidPart)));
+        } else {
+            assert_eq!(preview.unwrap().unwrap().records, vec![row.clone()]);
+            assert_eq!(full.unwrap().unwrap().records, vec![row.clone()]);
+        }
+    }
+    drop(client);
+    db.cleanup().await;
+}
+
+#[tokio::test]
 async fn a_legacy_append_converts_the_existing_part_before_claim() {
     use std::io::Write;
     let Some(db) = Database::new().await else {
@@ -1856,12 +1951,12 @@ async fn expanded_delta_compacts_before_leasing_the_next_version() {
         INSERT INTO grad_dataset_folds(id,dataset_id,kind,version,bucket_bits,rows,records,bytes,created_at)
         VALUES('delta','ds_a','delta',1,0,1,1,57600000001,now());
         INSERT INTO grad_dataset_fold_files(fold_id,bucket,ordinal,key,rows,records,bytes)
-        VALUES('delta',0,0,'delta.parquet',1,1,57600000001);
+        VALUES('delta',0,0,'ws/a/delta.parquet',1,1,57600000001);
         INSERT INTO grad_dataset_versions(dataset_id,version,state,record_count,created_at,ready_at,delta_fold)
         VALUES('ds_a',1,'ready',1,now(),now(),'delta');
         INSERT INTO grad_dataset_versions(dataset_id,version,created_at) VALUES('ds_a',2,now());
         INSERT INTO grad_dataset_parts(dataset_id,version,key,count,rows,bytes,format,created_at)
-        VALUES('ds_a',2,'later.parquet',1,1,100,'parquet',now())").await.unwrap();
+        VALUES('ds_a',2,'ws/a/later.parquet',1,1,100,'parquet',now())").await.unwrap();
     assert!(request_fold(s, &mut client, "ds_a").await);
     let req = json!({"worker_id":"folder","worker_key":"k","lease_seconds":60});
     let claim = s.claim_fold(&req).await.unwrap().unwrap();
@@ -1889,7 +1984,28 @@ async fn expanded_delta_compacts_before_leasing_the_next_version() {
     assert_eq!(next["dataset_job"]["delta"], json!([]));
     assert_eq!(
         s.folded_plan("a", "ds_a", 1).await.unwrap().unwrap()["deltas"][0]["key"],
-        "delta.parquet"
+        "ws/a/delta.parquet"
+    );
+    // A worker holding a valid lease cannot publish a plan whose owner changed.
+    let next_id = next["id"].as_str().unwrap();
+    client.execute(
+        "UPDATE grad_jobs SET payload=jsonb_set(payload,'{fold,workspace_id}',to_jsonb('b'::text)) WHERE id=$1",
+        &[&next_id],
+    ).await.unwrap();
+    let kind = if next["dataset_job"]["mode"] == "major" {
+        "base"
+    } else {
+        "delta"
+    };
+    let done = json!({"worker_id":"folder","worker_key":"k","attempt":1,"status":"completed",
+        "fold":{"kind":kind,"bucket_bits":0,"rows":0,"records":0,"files":[]}});
+    assert_eq!(
+        s.fold_complete(next_id, &done).await.unwrap()["status"],
+        "failed"
+    );
+    assert_eq!(
+        s.dataset("a", "wide").await.unwrap().unwrap()["ready_version"],
+        1
     );
     drop(client);
     db.cleanup().await;
@@ -1942,6 +2058,27 @@ async fn provider_queries_only_retain_requested_records() {
         s.source_records("a", id, 1, Some(&keys)).await.unwrap(),
         vec![rows[1].clone()]
     );
+    // Without a fold, filtered reads must still check the part before opening it.
+    let original: String = client
+        .query_one("SELECT key FROM grad_dataset_parts", &[])
+        .await
+        .unwrap()
+        .get(0);
+    let bytes = segments::encode(&rows, false).unwrap();
+    let foreign = format!("{}/{}.parquet", blobs::hash("b"), blobs::hash(&bytes));
+    s.objects().unwrap().put(&foreign, bytes).await.unwrap();
+    client
+        .execute("UPDATE grad_dataset_parts SET key=$1", &[&foreign])
+        .await
+        .unwrap();
+    assert!(matches!(
+        s.source_records("a", id, 1, Some(&keys)).await,
+        Err(StoreError::InvalidPart)
+    ));
+    client
+        .execute("UPDATE grad_dataset_parts SET key=$1", &[&original])
+        .await
+        .unwrap();
     // Same pin after compaction. Now the raw inputs must not be read.
     client.batch_execute("UPDATE grad_datasets SET ready_version=0; UPDATE grad_dataset_versions SET state='pending',ready_at=NULL").await.unwrap();
     s.recover_pending_datasets().await.unwrap();
@@ -2622,8 +2759,8 @@ async fn folded_dataset_plan_uses_pinned_files_without_reading_ingest_parts() {
          VALUES('base','ds_a','base',1,6,94000000,94000000,123,now()),
                ('delta','ds_a','delta',2,6,1,1,20,now());
          INSERT INTO grad_dataset_fold_files(fold_id,bucket,ordinal,key,rows,records,bytes)
-         VALUES('base',2,0,'third',8,8,88),('base',0,1,'second',2,2,11),('base',0,0,'first',1,1,10),
-               ('delta',2,0,'update',1,1,20);
+         VALUES('base',2,0,'ws/a/third',8,8,88),('base',0,1,'ws/a/second',2,2,11),('base',0,0,'ws/a/first',1,1,10),
+               ('delta',2,0,'ws/a/update',1,1,20);
          INSERT INTO grad_dataset_versions(dataset_id,version,state,record_count,base_fold,delta_fold,created_at)
          VALUES('ds_a',1,'ready',94000000,'base',NULL,now()),('ds_a',2,'ready',94000001,'base','delta',now()),
                ('ds_a',3,'ready',94000000,NULL,NULL,now());
@@ -2636,13 +2773,13 @@ async fn folded_dataset_plan_uses_pinned_files_without_reading_ingest_parts() {
     assert_eq!(plan["version"], 2);
     assert_eq!(
         plan["base"][0],
-        json!({"key":"first","bucket":0,"rows":1,"bytes":10})
+        json!({"key":"ws/a/first","bucket":0,"rows":1,"bytes":10})
     );
-    assert_eq!(plan["base"][1]["key"], "second");
-    assert_eq!(plan["base"][2]["key"], "third");
+    assert_eq!(plan["base"][1]["key"], "ws/a/second");
+    assert_eq!(plan["base"][2]["key"], "ws/a/third");
     assert_eq!(
         plan["deltas"],
-        json!([{"key":"update","bucket":2,"rows":1,"bytes":20}])
+        json!([{"key":"ws/a/update","bucket":2,"rows":1,"bytes":20}])
     );
     assert_eq!(
         s.dataset_plan("a", "ds_a", 1).await.unwrap()["deltas"],
@@ -2651,6 +2788,14 @@ async fn folded_dataset_plan_uses_pinned_files_without_reading_ingest_parts() {
     assert!(matches!(
         s.dataset_plan("b", "ds_a", 2).await,
         Err(StoreError::NotFound)
+    ));
+    client
+        .batch_execute("UPDATE grad_dataset_fold_files SET key='ws/b/update' WHERE fold_id='delta'")
+        .await
+        .unwrap();
+    assert!(matches!(
+        s.dataset_plan("a", "ds_a", 2).await,
+        Err(StoreError::InvalidPart)
     ));
     db.cleanup().await;
 }
@@ -4682,7 +4827,7 @@ async fn local_folds_accept_more_than_256_inputs_and_need_their_uploads() {
         .batch_execute(&format!(
             "UPDATE grad_datasets SET version=600 WHERE id='{id}';
              INSERT INTO grad_dataset_parts(dataset_id,version,key,count,rows,bytes,created_at,format)
-               SELECT '{id}',v,'part-'||v,1,1,1,now(),'parquet' FROM generate_series(1,600) v;"
+               SELECT '{id}',v,'ws/a/part-'||v,1,1,1,now(),'parquet' FROM generate_series(1,600) v;"
         ))
         .await
         .unwrap();
@@ -4821,6 +4966,54 @@ async fn a_fold_chunk_takes_whole_versions_within_the_row_limit() {
         assert_eq!(input.parts.len(), parts, "{name}: the chunk's parts only");
         tx.rollback().await.unwrap();
     }
+    drop(client);
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn a_foreign_fold_failure_does_not_delay_the_dataset_owner() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    let ds = s.create_dataset("a", "traces", &json!({})).await.unwrap();
+    let id = ds["id"].as_str().unwrap();
+    s.append_records("a", "traces", &[json!({"id":"one","prompt":"a"})], None)
+        .await
+        .unwrap();
+    let mut client = s.db().await.unwrap();
+    client
+        .batch_execute(
+            "UPDATE grad_dataset_versions SET state='pending',ready_at=NULL,record_count=NULL;
+             UPDATE grad_datasets SET ready_version=0",
+        )
+        .await
+        .unwrap();
+    assert!(request_fold(s, &mut client, id).await);
+    client
+        .execute(
+            "UPDATE grad_jobs SET workspace_id='b' WHERE kind='dataset'",
+            &[],
+        )
+        .await
+        .unwrap();
+    let worker = json!({"worker_id":"w","worker_key":"key"});
+    assert!(s.claim_fold(&worker).await.unwrap().is_none());
+    let rejected = client
+        .query_one(
+            "SELECT status,payload->'fold' FROM grad_jobs WHERE workspace_id='b'",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(rejected.get::<_, &str>(0), "failed");
+    assert_eq!(rejected.get::<_, Value>(1), Value::Null);
+    // Both recovery selection and request_fold must ignore the foreign failure.
+    s.recover_pending_datasets().await.unwrap();
+    let claim = s.claim_fold(&worker).await.unwrap().unwrap();
+    assert_eq!(claim["dataset_job"]["workspace_id"], "a");
+    assert_eq!(claim["dataset_job"]["dataset_id"], id);
     drop(client);
     db.cleanup().await;
 }
@@ -5104,6 +5297,23 @@ async fn a_replayed_fold_claim_keeps_the_version_it_planned() {
         1,
         "version 2 folds next"
     );
+    // Changing a stored input after the lease must not grant fresh URLs.
+    let next = s.claim_fold(&worker).await.unwrap().unwrap();
+    let next_id = next["id"].as_str().unwrap();
+    client.execute(
+        "UPDATE grad_jobs SET payload=jsonb_set(payload,'{fold,parts,0,key}',to_jsonb('ws/b/part'::text)) WHERE id=$1",
+        &[&next_id],
+    ).await.unwrap();
+    assert!(matches!(
+        s.fold_inputs(next_id, 1, "key").await,
+        Err(StoreError::InvalidPart)
+    ));
+    assert!(s.claim_fold(&worker).await.unwrap().is_none());
+    let failed = client
+        .query_one("SELECT status FROM grad_jobs WHERE id=$1", &[&next_id])
+        .await
+        .unwrap();
+    assert_eq!(failed.get::<_, &str>(0), "failed");
     drop(client);
     db.cleanup().await;
 }

@@ -50,7 +50,7 @@ impl Store {
                    -- A fold that keeps failing backs off (1 min, doubling, at most an hour).
                    AND NOT EXISTS (SELECT 1 FROM (SELECT count(*) AS n,max(j.finished_at) AS last FROM grad_jobs j
                      WHERE j.kind='dataset' AND j.payload->>'op'='fold' AND j.status='failed'
-                       AND j.payload->>'dataset_id'=v.dataset_id AND j.finished_at>coalesce(
+                       AND j.workspace_id=d.workspace_id AND j.payload->>'dataset_id'=v.dataset_id AND j.finished_at>coalesce(
                          (SELECT max(f.created_at) FROM grad_dataset_folds f WHERE f.dataset_id=v.dataset_id),
                          'epoch'::timestamptz)) b
                      WHERE b.n>0 AND b.last>now()-make_interval(secs=>least(60*power(2,least(b.n-1,6)),3600)))
