@@ -59,13 +59,9 @@ impl Settings {
                     .ok_or(Invalid("METRICS_PORT must be between 1 and 65535"))
             })
             .transpose()?;
-        let raw_token = value("METRICS_TOKEN");
-        let token = raw_token
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        if port.is_some() && raw_token.as_deref().is_some_and(|s| !s.is_empty()) && token.is_none()
-        {
+        let raw_token = value("METRICS_TOKEN").filter(|s| !s.is_empty());
+        let token = raw_token.as_deref().map(str::trim);
+        if token == Some("") {
             return Err(Invalid("METRICS_TOKEN cannot contain only whitespace."));
         }
         let by_workspace = flag("METRICS_WORKSPACE_LABEL", false)?;
@@ -1457,19 +1453,19 @@ mod tests {
     #[test]
     fn api_metrics_require_a_token() {
         assert!(Settings::read(|_| None).unwrap().is_none());
-        for token in ["", "  "] {
-            assert!(
-                Settings::read(|k| (k == "METRICS_TOKEN").then(|| token.into()))
-                    .unwrap()
-                    .is_none()
-            );
+        assert!(Settings::read(|k| (k == "METRICS_TOKEN").then(String::new))
+            .unwrap()
+            .is_none());
+        for port in [None, Some("9464")] {
+            assert!(matches!(
+                Settings::read(|k| match k {
+                    "METRICS_PORT" => port.map(str::to_owned),
+                    "METRICS_TOKEN" => Some("  ".into()),
+                    _ => None,
+                }),
+                Err(Invalid("METRICS_TOKEN cannot contain only whitespace."))
+            ));
         }
-        assert!(Settings::read(|k| match k {
-            "METRICS_PORT" => Some("9464".into()),
-            "METRICS_TOKEN" => Some("  ".into()),
-            _ => None,
-        })
-        .is_err());
         let dedicated = Settings::read(|k| (k == "METRICS_PORT").then(|| "9464".into()))
             .unwrap()
             .unwrap();

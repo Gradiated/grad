@@ -214,7 +214,7 @@ the compatibility, template and drain checks on rollback.
 | `ORPHAN_BLOB_DAYS` | `7` | Days before unreferenced job blobs and staged uploads are deleted. |
 | `METRICS_ENABLED` | auto | Without a token or dedicated port, the server warns and disables both routes. Explicit `true` requires one of those settings at startup. Set `false` to disable metrics without a warning. |
 | `METRICS_PORT` | unset | Serve metrics on a separate port instead of the API port. Restrict access to your monitoring network if you omit the token. |
-| `METRICS_TOKEN` | none | Require `Authorization: Bearer <token>` on both endpoints. Surrounding whitespace is trimmed. Without a token, neither endpoint is available on the API port. |
+| `METRICS_TOKEN` | none | Require `Authorization: Bearer <token>` on both endpoints. Surrounding whitespace is trimmed. Whitespace-only values fail startup. Without a token, neither endpoint is available on the API port. |
 | `METRICS_WORKSPACE_LABEL` | `false` | Emit per-workspace `grad_workspace_jobs{workspace}` gauge (use only with small workspace counts). |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | none (tracing off) | Enable OpenTelemetry OTLP/HTTP tracing (supports standard `OTEL_*` env vars). |
 | `UI_ENABLED` | `true` (`false` with `AUTH_MODE=cloud`) | Serve the built-in Web UI at `/`. |
@@ -455,7 +455,7 @@ Before upgrading a standalone server that serves `/metrics` or `/metrics/queue` 
 
 **Compose:** Export a dedicated random `GRAD_METRICS_TOKEN` before starting the `observability` profile. Compose passes it to the server as `METRICS_TOKEN` and mounts it as a secret for the bundled Prometheus. External scrapers can keep the published API port and must send the same bearer token. Without the token, the default Compose stack serves neither metrics route.
 
-To rotate `GRAD_METRICS_TOKEN`, export the new value and update any external scrapers. From the repository root, recreate both running services so Prometheus reloads its mounted secret. A normal `up -d` can leave Prometheus using the old token and receiving HTTP 401.
+To rotate `GRAD_METRICS_TOKEN`, export the new value and update any external scrapers. Recreate both running services so Prometheus reloads its mounted secret. A normal `up -d` can leave Prometheus using the old token and receiving HTTP 401. Reuse the original project name, Compose files in order, profiles, environment files and environment variables, including any overrides such as `-f server/docker-compose.dev-models.yml --profile dev-models`. For the base stack, run this from the repository root.
 
 ```bash
 docker compose -f server/docker-compose.yml --profile observability up -d --no-deps --force-recreate grad-server prometheus

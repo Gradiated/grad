@@ -287,6 +287,16 @@ services:
   prometheus:
     profiles: ["observability"]
     image: prom/prometheus:v3.15.1@sha256:fa3302279710be2f21a8301ec17a8b4f2301fd829bd113839b3b6b02b6f191a2
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        if ! grep -q '[^[:space:]]' /run/secrets/metrics-token; then
+          echo "Set a non-empty GRAD_METRICS_TOKEN for the observability profile." >&2
+          exit 1
+        fi
+        exec /bin/prometheus "$$@"
+      - prometheus
     command:
       - --config.file=/etc/prometheus/prometheus.yml
       - --storage.tsdb.path=/prometheus
