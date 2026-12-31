@@ -521,6 +521,41 @@ class ImportRunnerTests(TempDirCase):
             )
             self.assertEqual((batches[0][0]["prompt"], batches[0][0]["completion"]), ("custom-q", "custom-a"))
 
+    def test_huggingface_auto_detect_reports_ignored_columns(self) -> None:
+        note = (
+            "non-empty columns ignored by auto-detection (keep them with --keep-extra-metadata, or map every "
+            "column you need with --column): "
+        )
+        qa = {"question": "q", "answer": "a", "context": "CREATE TABLE t", "source": "s", "topic": None, "notes": "", "tags": []}
+        rows = [qa, {**qa, "topic": {"name": "sql"}}]
+        fake = fake_hf_datasets(lambda *a, **k: iter(rows))
+        with mock.patch.dict(sys.modules, {"datasets": fake}), mock.patch.dict(os.environ, {"GRAD_OFFLINE": "", "HF_HUB_OFFLINE": ""}):
+            source = {"type": "hf", "repo": "org/qa"}
+            summary, _ = self.run_import(source)
+            self.assertEqual((summary.records, summary.skipped), (2, 0))
+            self.assertEqual(summary.errors, [note + "'context', 'topic'"])
+            for options, ignored in (
+                ({"limit": 1}, [note + "'context'"]),  # only the rows that were read count
+                ({"metadata_columns": ["context"]}, [note + "'topic'"]),
+                ({"keep_extra_metadata": True}, []),
+                ({"columns": {"prompt": "question", "completion": "answer"}}, []),
+            ):
+                with self.subTest(options=options):
+                    self.assertEqual(self.run_import({**source, **options})[0].errors, ignored)
+
+            # A row that matches no layout doesn't make the columns other rows used look ignored.
+            blank = {**qa, "answer": None, "source": None}
+            for rows in ([qa, blank], [blank, qa]):
+                summary, _ = self.run_import(source)
+                self.assertEqual((summary.records, summary.skipped), (1, 1))
+                self.assertEqual(summary.errors[0], note + "'context'")
+
+            # Native grad fields are auto-detected too, and part of a nested column can be kept.
+            rows = [{"query": "q", "positive": "d", "junk": 1, "meta": {"lang": "en"}}]
+            self.assertEqual(self.run_import(source)[0].errors, [note + "'junk', 'meta'"])
+            nested = {**source, "metadata_columns": {"lang": "meta.lang"}}
+            self.assertEqual(self.run_import(nested)[0].errors, [note + "'junk'"])
+
 
 class FileFormatDetectionTests(TempDirCase):
     """Uploads reach the worker without an extension, so formats are detected by content."""
