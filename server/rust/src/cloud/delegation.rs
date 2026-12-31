@@ -7,7 +7,7 @@ use std::{io::Read, path::Path};
 
 const ISSUER: &str = "https://auth.gradiated.svc";
 const MCP: &str = "service:mcp";
-const PRIVATE_FIELDS: &[&str] = &[
+const MCP_FIELDS: &[&str] = &[
     "iss",
     "aud",
     "sub",
@@ -85,52 +85,77 @@ fn mcp(p: &Principal) -> bool {
         && p.scopes == ["training:mcp"]
 }
 
+fn payload(jwt: &str) -> Result<Value> {
+    if jwt.len() > gradiated_auth::token::MAX_TOKEN_BYTES {
+        return Err(unauthorized());
+    }
+    let encoded = jwt.split('.').nth(1).ok_or_else(unauthorized)?;
+    let bytes = URL_SAFE_NO_PAD
+        .decode(encoded)
+        .map_err(|_| unauthorized())?;
+    serde_json::from_slice(&bytes).map_err(|_| unauthorized())
+}
+
+// Neither issuer may narrow a grant in a way this workspace-only receiver
+// would silently discard. Apply this only to verified MCP delegations.
+fn workspace_grant(p: &Principal, claims: &Value) -> bool {
+    mcp(p)
+        && claims["act"]
+            .as_object()
+            .is_some_and(|actor| actor.len() == 1)
+        && claims
+            .as_object()
+            .is_some_and(|fields| fields.keys().all(|key| MCP_FIELDS.contains(&key.as_str())))
+        && claims.get("azp").is_none_or(|party| party == MCP)
+        && claims.get("nbf").is_none_or(|value| {
+            value
+                .as_f64()
+                .is_some_and(|start| (p.iat as f64..p.exp as f64).contains(&start))
+        })
+}
+
 impl Cloud {
     pub(super) async fn verify_user(&self, jwt: &str) -> Result<Principal> {
-        if let Delegation::Compat(private) | Delegation::Private(private) = &self.delegation {
-            // The untrusted issuer only selects a pinned verifier. Never fetch
-            // a key based on the payload or retry under another issuer.
-            if jwt.len() > gradiated_auth::token::MAX_TOKEN_BYTES {
-                return Err(unauthorized());
-            }
-            let payload = jwt.split('.').nth(1).ok_or_else(unauthorized)?;
-            let bytes = URL_SAFE_NO_PAD
-                .decode(payload)
-                .map_err(|_| unauthorized())?;
-            let claims: Value = serde_json::from_slice(&bytes).map_err(|_| unauthorized())?;
-            if claims["iss"] == ISSUER {
-                let now = time::OffsetDateTime::now_utc().unix_timestamp();
-                let p = private
-                    .verify(&format!("grada_{jwt}"), now)
-                    .await
-                    .map_err(|_| unauthorized())?;
-                // Never extend expiry or drop a restriction this workspace grant cannot represent.
-                if !mcp(&p)
-                    || claims["azp"] != MCP
-                    || p.exp <= now
-                    || p.jti.as_deref().is_none_or(str::is_empty)
-                    || !claims["nbf"]
-                        .as_f64()
-                        .is_some_and(|start| (p.iat as f64..p.exp as f64).contains(&start))
-                    || claims["act"]
-                        .as_object()
-                        .is_none_or(|actor| actor.len() != 1)
-                    || claims.as_object().is_none_or(|fields| {
-                        fields
-                            .keys()
-                            .any(|key| !PRIVATE_FIELDS.contains(&key.as_str()))
-                    })
-                {
-                    return Err(unauthorized());
+        let claims = match &self.delegation {
+            Delegation::Product => None,
+            Delegation::Compat(private) | Delegation::Private(private) => {
+                // Untrusted iss only selects a pinned verifier. Never retry
+                // a private delegation under the product issuer.
+                let claims = payload(jwt)?;
+                if claims["iss"] == ISSUER {
+                    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+                    let p = private
+                        .verify(&format!("grada_{jwt}"), now)
+                        .await
+                        .map_err(|_| unauthorized())?;
+                    if !workspace_grant(&p, &claims)
+                        || claims["azp"] != MCP
+                        || claims.get("nbf").is_none()
+                        || p.exp <= now
+                        || p.jti.as_deref().is_none_or(str::is_empty)
+                    {
+                        return Err(unauthorized());
+                    }
+                    return Ok(p);
                 }
-                return Ok(p);
+                Some(claims)
             }
-        }
+        };
         let p = self.verify(jwt).await?;
-        if self.is_direct(&p) || (!matches!(self.delegation, Delegation::Private(_)) && mcp(&p)) {
+        if self.is_direct(&p) {
             return Ok(p);
         }
-        Err(unauthorized())
+        if matches!(self.delegation, Delegation::Private(_)) {
+            return Err(unauthorized());
+        }
+        let claims = match claims {
+            Some(claims) => claims,
+            None => payload(jwt)?,
+        };
+        if !workspace_grant(&p, &claims) {
+            return Err(unauthorized());
+        }
+        Ok(p)
     }
 }
 
@@ -186,6 +211,7 @@ mod tests {
         assert!(read(Some("off"), None).is_ok());
         assert!(read(Some("typo"), None).is_err());
         assert!(read(None, path).is_err());
+        assert!(read(Some("off"), path).is_err());
         assert!(read(Some("compat"), None).is_err());
         assert!(read(Some("private-only"), Some("relative")).is_err());
         assert!(read(Some("private-only"), path).is_err());
@@ -213,6 +239,8 @@ mod tests {
         let delegated = sign(&private, &grant);
         let mut old = grant.clone();
         old["iss"] = json!(PRODUCT);
+        // The product exchange signs iat and exp without an explicit nbf.
+        old.as_object_mut().unwrap().remove("nbf");
         let mut direct = old.clone();
         direct["client_id"] = json!("grad-cli");
         direct["azp"] = json!("grad-cli");
@@ -239,12 +267,37 @@ mod tests {
                 cloud.verify_user(&sign(&product, &old)).await.is_ok(),
                 mode != Some("private-only")
             );
+            for (field, value) in [
+                ("dataset_id", json!("limited")),
+                ("authorization_details", json!([])),
+                ("cnf", json!({})),
+                ("resource", json!("dataset")),
+                ("may_act", json!({"sub":MCP})),
+                ("act", json!({"sub":MCP,"limit":"dataset"})),
+                ("azp", json!("service:grad")),
+                ("nbf", json!(now - 1)),
+            ] {
+                let mut restricted = old.clone();
+                restricted[field] = value;
+                assert_eq!(
+                    cloud
+                        .verify_user(&sign(&product, &restricted))
+                        .await
+                        .unwrap_err()
+                        .status,
+                    StatusCode::UNAUTHORIZED,
+                    "{field}"
+                );
+            }
             if mode.is_none() {
                 assert!(cloud.verify_user(&delegated).await.is_err());
                 continue;
             }
             let user = cloud.verify_user(&delegated).await.unwrap();
             assert!(mcp(&user));
+            let mut no_start = grant.clone();
+            no_start.as_object_mut().unwrap().remove("nbf");
+            assert!(cloud.verify_user(&sign(&private, &no_start)).await.is_err());
             let mut decimal = grant.clone();
             decimal["nbf"] = json!(now as f64);
             assert!(cloud.verify_user(&sign(&private, &decimal)).await.is_ok());

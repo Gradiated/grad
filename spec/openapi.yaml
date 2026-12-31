@@ -10,14 +10,18 @@ info:
     grad-cli and gradiated-console). Other direct clients receive HTTP 401.
     MCP delegation requires service:mcp as both client_id and actor (act.sub)
     with training:mcp as the only scope. GRAD_CLOUD_MCP_ISSUER_MODE defaults
-    to off (product issuer only). During migration compat accepts either
+    to off (product issuer only). Leave GRAD_CLOUD_MCP_JWKS_FILE unset
+    in off mode or startup fails. During migration compat accepts either
     issuer for MCP delegation. In private-only mode product-issued MCP
     delegations receive HTTP 401. Direct logins always use the product issuer.
     Private delegations require https://auth.gradiated.svc and its separate
     mounted public keys, azp=service:mcp, a nonempty jti, iat <= nbf < exp
-    and a lifetime of at most 300 seconds. The only payload fields are
+    and a lifetime of at most 300 seconds. The jti identifies a bearer token
+    that can be used repeatedly until expiry. Both issuers are limited to
+    workspace grants with only the following payload fields
     iss, aud, sub, ws, org, client_id, azp, act (sub only), scope, jti,
-    iat, nbf and exp. Unknown restrictions are rejected.
+    iat, nbf and exp. The product issuer may omit nbf. Unknown restrictions
+    are rejected on both delegation paths.
     Both paths check current membership
     in the token's workspace and organization. MCP permissions are limited
     even for admins. Bare training JWTs and gradr_ refresh tokens
