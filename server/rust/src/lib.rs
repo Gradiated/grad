@@ -1,5 +1,6 @@
 //! Native Grad HTTP application. The same router serves an embedded local
 //! listener or the standalone process. Storage owns all SQL and migrations.
+mod access_audit;
 mod artifacts;
 mod auth;
 mod billing;
@@ -58,10 +59,13 @@ pub enum ServerError {
     Store(#[from] StoreError),
     #[error("HTTP listener error: {0}")]
     Listener(#[from] std::io::Error),
+    #[error("Incomplete access audit drain")]
+    AuditDrain,
 }
 
 #[derive(Clone)]
 struct AppState {
+    audit: access_audit::Writer,
     store: Store,
     local_unauthed: bool,
     draining: Arc<std::sync::atomic::AtomicBool>,
@@ -176,7 +180,14 @@ async fn serve_until(
     let grace = config.drain;
     let origins = std::env::var("GRAD_CORS_ORIGINS").unwrap_or_default();
     let billing = Arc::new(billing::Billing::start(store.clone())?);
-    let (app, internal) = router(store.clone(), config, &origins, billing.clone())?;
+    let audit = access_audit::Writer::start()?;
+    let (app, internal) = router(
+        store.clone(),
+        config,
+        &origins,
+        billing.clone(),
+        audit.clone(),
+    )?;
     let (app, metrics) = metrics::attach(app, store, billing, health, metrics_settings);
     // Keep the worker API online until the embedded trainer has checkpointed
     // and returned its lease. The listener then finishes its normal drain.
@@ -188,14 +199,18 @@ async fn serve_until(
             tokio::join!(executor.drain(), evaluator.drain());
         }
     };
-    listeners::serve(
+    let result = listeners::serve(
         (listener, app),
         [("internal", internal), ("metrics", metrics)],
         draining,
         grace,
         shutdown,
     )
-    .await
+    .await;
+    // Even a concurrent listener failure must not trigger stderr reporting
+    // when the audit thread may still hold the lock.
+    audit.drain().await?;
+    result
 }
 
 type Listeners = (Router, Option<(u16, Router)>);
@@ -205,6 +220,7 @@ fn router(
     config: Config,
     origins: &str,
     billing: Arc<billing::Billing>,
+    audit: access_audit::Writer,
 ) -> Result<Listeners, ServerError> {
     let catalog = grad_core::Catalog::configured(
         config.include_dev,
@@ -212,6 +228,7 @@ fn router(
     )
     .map_err(|_| ServerError::Configuration("Invalid GRAD_EXTRA_MODELS_JSON"))?;
     let state = AppState {
+        audit,
         billing,
         local_notice: config.local_notice().map(Into::into),
         store,

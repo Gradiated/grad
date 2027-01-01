@@ -447,6 +447,11 @@ fn process_metrics(requests: &Requests) -> String {
         "# TYPE grad_http_requests_total counter\ngrad_http_requests_in_flight {}",
         requests.active.load(Ordering::Relaxed)
     );
+    let _ = writeln!(
+        out,
+        "# TYPE grad_access_audit_lost_total counter\ngrad_access_audit_lost_total {}",
+        crate::access_audit::LOST_TOTAL.load(Ordering::Relaxed)
+    );
     if let Ok(totals) = requests.totals.lock() {
         for ((method, route, status), (count, sum)) in totals.iter() {
             let tags = format!(

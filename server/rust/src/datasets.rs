@@ -220,7 +220,7 @@ pub(super) async fn records(
     Extension(user): Extension<Principal>,
     Path(name): Path<String>,
     Query(q): Query<Records>,
-) -> Result<Json<Value>> {
+) -> Result<crate::access_audit::Page> {
     let ws = user.require("datasets:read")?;
     check_slug(&name)?;
     let page = q.page()?;
@@ -229,7 +229,9 @@ pub(super) async fn records(
         .preview_records(ws, &name, page.version)
         .await?
         .ok_or_else(|| missing(&name))?;
-    page.slice_snapshot(&dataset.name, &dataset.id, dataset.version, dataset.records)
+    let result =
+        page.slice_snapshot(&dataset.name, &dataset.id, dataset.version, dataset.records)?;
+    Ok(crate::access_audit::page(result, "data"))
 }
 
 #[derive(Deserialize)]

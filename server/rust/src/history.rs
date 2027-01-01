@@ -170,7 +170,7 @@ async fn examples(
     Extension(user): Extension<Principal>,
     Path(id): Path<String>,
     Query(mut q): Query<Examples>,
-) -> Result<Json<Value>> {
+) -> Result<crate::access_audit::Page> {
     let start = position(q.cursor.as_deref())?;
     let limit = q.limit.unwrap_or(50);
     if !(1..=500).contains(&limit)
@@ -192,8 +192,11 @@ async fn examples(
     let total = matching.len();
     let end = start.saturating_add(limit).min(total);
     let data: Vec<_> = matching.drain(start.min(total)..end).collect();
-    Ok(Json(
-        json!({"run_id":id,"available":available,"total":total,"data":data,"next_cursor":(end<total).then(||cursor(end as u64))}),
+    Ok(crate::access_audit::page(
+        Json(
+            json!({"run_id":id,"available":available,"total":total,"data":data,"next_cursor":(end<total).then(||cursor(end as u64))}),
+        ),
+        "data",
     ))
 }
 
