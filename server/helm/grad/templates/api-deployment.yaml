@@ -4,8 +4,15 @@
 {{- $multi := or (gt (int .Values.api.replicaCount) 1) (and $hpa.enabled (gt (int $hpa.maxReplicas) 1)) -}}
 {{- $env := .Values.api.env | default dict -}}
 {{- $delegation := .Values.cloud.delegationCAConfigMap -}}
-{{- if and .Values.cloud.tokenUrl (regexMatch `(?i)^https?://auth\.gradiated(\.svc(\.cluster\.local)?)?\.?([:/?#]|$)` (trim (default "" .Values.cloud.tokenEndpointAudience))) -}}
+{{- $audience := trim (default "" .Values.cloud.tokenEndpointAudience) -}}
+{{- if and .Values.cloud.tokenUrl (regexMatch `(?i)^https?:` $audience) -}}
+{{- /* Require a literal host before comparing it. Rust normalizes encoded hostnames. */ -}}
+{{- if not (regexMatch `(?i)^https?://([a-z0-9._-]+|\[[0-9a-f:.]+\])(:[0-9]+)?([/?#]|$)` $audience) -}}
+{{- fail "Use a plain DNS name or IP address in cloud.tokenEndpointAudience" -}}
+{{- end -}}
+{{- if regexMatch `(?i)^https?://auth\.gradiated(\.svc(\.cluster\.local)?)?\.*([:/?#]|$)` $audience -}}
 {{- fail "Keep cloud.tokenEndpointAudience on the product issuer" -}}
+{{- end -}}
 {{- end -}}
 {{- if or (hasKey $env "GRAD_CLOUD_DELEGATION_CA_FILE") (hasKey $env "GRAD_CLOUD_DELEGATION_ASSERTION_FILE") -}}
 {{- fail "Use cloud.delegationCAConfigMap instead of api.env for private deployment exchange" -}}

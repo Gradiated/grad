@@ -664,8 +664,8 @@ jobs:
           }
           base=(--set storage.s3Bucket=artifacts --set secrets.databaseUrl="$db")
           product=("${base[@]}" --set cloud.tokenUrl=https://api.gradiated.com/api/auth/oauth2/token)
-          helm template grad "$chart" "${product[@]}" --set cloud.tokenEndpointAudience=https://example.org/token >/dev/null
-          for host in auth.gradiated.svc auth.gradiated.svc.cluster.local.:3445; do
+          helm template grad "$chart" "${product[@]}" --set cloud.tokenEndpointAudience=https://example.org/token%20path >/dev/null
+          for host in auth.gradiated.svc auth.gradiated.svc.cluster.local.:3445 %61uth.gradiated.svc; do
             refuses "private audience on product-only installs" "${product[@]}" --set "cloud.tokenEndpointAudience=https://$host/api/auth/oauth2/token"
           done
           mcp=("${base[@]}" --set api.authMode=cloud,cloud.mcpJwksConfigMap=mcp-public-r1)
@@ -684,7 +684,7 @@ jobs:
           refuses "private exchange without product issuer" "${delegation[@]}" --set cloud.tokenUrl=
           refuses "private exchange with another identity" "${delegation[@]}" --set serviceAccount.name=other
           refuses "private audience for product credentials" "${delegation[@]}" --set cloud.tokenEndpointAudience=https://auth.gradiated.svc/api/auth/oauth2/token
-          refuses "private service as login issuer" "${delegation[@]}" --set cloud.jwtIssuer=https://auth.gradiated.svc,cloud.tokenEndpointAudience=https://auth.gradiated.svc/api/auth/oauth2/token
+          refuses "private service as login issuer" "${delegation[@]}" --set cloud.jwtIssuer=https://auth.gradiated.svc
           for host in auth.gradiated auth.gradiated.svc.cluster.local auth.gradiated.svc.corp.internal 192.0.2.1; do
             refuses "private endpoint alias $host" "${delegation[@]}" --set "cloud.internalApiUrl=https://$host:3445,cloud.tokenUrl=https://$host:3445/api/auth/oauth2/token"
           done
