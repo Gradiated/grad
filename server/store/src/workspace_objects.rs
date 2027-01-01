@@ -47,9 +47,16 @@ pub trait WorkspaceObjects: Send + Sync {
 
 impl Store {
     /// Install trusted object access. Ordinary writes keep their existing format.
-    pub fn with_workspace_objects(mut self, objects: Arc<dyn WorkspaceObjects>) -> Self {
+    /// Auth-only stores cannot publish objects or borrow transfer capacity.
+    pub fn with_workspace_objects(
+        mut self,
+        objects: Arc<dyn WorkspaceObjects>,
+    ) -> Result<Self, StoreError> {
+        if self.intent_pool.is_none() {
+            return Err(StoreError::Configuration);
+        }
         self.workspace_objects = Some(objects);
-        self
+        Ok(self)
     }
 }
 
@@ -150,19 +157,22 @@ impl Store {
             Uuid::new_v4(),
             serde_json::to_string(&object).map_err(|_| StoreError::Unavailable)?
         );
-        crate::db::watchdog(std::time::Duration::from_secs(2), async {
-            crate::db::checkout(pool)
+        {
+            // Queueing and cold TLS setup have their own pool timeouts. Only
+            // the SQL operation spends the insert budget. Release before PUT.
+            let client = crate::db::checkout(pool)
                 .await
-                .map_err(|_| StoreError::Unavailable)?
-                .execute(
+                .map_err(|_| StoreError::Unavailable)?;
+            crate::db::watchdog(
+                std::time::Duration::from_secs(2),
+                client.execute(
                     "INSERT INTO grad_content_cleanup(key,queued_at) VALUES ($1,'infinity')",
                     &[&intent],
-                )
-                .await?;
-            Ok::<_, StoreError>(())
-        })
-        .await
-        .ok_or(StoreError::Unavailable)??;
+                ),
+            )
+            .await
+            .ok_or(StoreError::Unavailable)??;
+        }
         let version = tokio::time::timeout(TRANSFER_TIMEOUT, port.put(&object, plaintext))
             .await
             .map_err(|_| StoreError::Unavailable)?
@@ -241,7 +251,10 @@ pub enum ModelDownload {
 
 impl Store {
     /// Enable publication only on a trusted store with compatible model consumers.
-    pub fn with_encrypted_model_writes(mut self, objects: Arc<dyn WorkspaceObjects>) -> Self {
+    pub fn with_encrypted_model_writes(
+        mut self,
+        objects: Arc<dyn WorkspaceObjects>,
+    ) -> Result<Self, StoreError> {
         self.encrypt_model_writes = true;
         self.with_workspace_objects(objects)
     }

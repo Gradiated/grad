@@ -57,6 +57,21 @@ impl WorkspaceObjects for Memory {
 }
 
 #[tokio::test]
+async fn auth_only_store_rejects_encrypted_storage_at_setup() {
+    let store = crate::Store::connect_auth_lazy("postgres://localhost/unused", 1).unwrap();
+    assert!(matches!(
+        store
+            .clone()
+            .with_encrypted_model_writes(Arc::new(Memory::default())),
+        Err(StoreError::Configuration)
+    ));
+    assert!(matches!(
+        store.with_workspace_objects(Arc::new(Memory::default())),
+        Err(StoreError::Configuration)
+    ));
+}
+
+#[tokio::test]
 async fn trusted_reads_require_bound_identity_version_and_plaintext() {
     use ObjectKind::*;
     let Some(db) = Database::new().await else {
@@ -64,7 +79,11 @@ async fn trusted_reads_require_bound_identity_version_and_plaintext() {
     };
     db.store.migrate().await.unwrap();
     let port = Arc::new(Memory::default());
-    let cloud = db.store.clone().with_workspace_objects(port.clone());
+    let cloud = db
+        .store
+        .clone()
+        .with_workspace_objects(port.clone())
+        .unwrap();
     let mut client = cloud.db().await.unwrap();
     let tx = client.transaction().await.unwrap();
     let data = b"synthetic";
@@ -126,10 +145,14 @@ async fn stalled_upload_releases_the_dataset_and_preserves_its_cleanup_intent() 
         return;
     };
     db.store.migrate().await.unwrap();
-    let cloud = db.store.clone().with_workspace_objects(Arc::new(Memory {
-        stall_write: true,
-        ..Memory::default()
-    }));
+    let cloud = db
+        .store
+        .clone()
+        .with_workspace_objects(Arc::new(Memory {
+            stall_write: true,
+            ..Memory::default()
+        }))
+        .unwrap();
     let rows = [json!({"id":"first","prompt":"synthetic"})];
     let write = cloud.push_encrypted_batch(WS, "stalled", &rows, json!({}), (None, None));
     assert!(matches!(
@@ -148,6 +171,7 @@ async fn stalled_upload_releases_the_dataset_and_preserves_its_cleanup_intent() 
     db.store
         .clone()
         .with_workspace_objects(Arc::new(Memory::default()))
+        .unwrap()
         .push_encrypted_batch(WS, "stalled", &rows, json!({}), (None, None))
         .await
         .unwrap();
@@ -163,7 +187,8 @@ async fn encrypted_writes_can_record_intents_with_every_publisher_connection_in_
     let cloud = db
         .store
         .clone()
-        .with_workspace_objects(Arc::new(Memory::default()));
+        .with_workspace_objects(Arc::new(Memory::default()))
+        .unwrap();
     let intents = cloud.intent_pool.as_ref().unwrap();
     assert_eq!(intents.status().size, 0);
     let mut clients = Vec::new();
@@ -184,8 +209,18 @@ async fn encrypted_writes_can_record_intents_with_every_publisher_connection_in_
             tx.commit().await.unwrap();
         }
     });
-    futures_util::future::join_all(writes).await;
-    assert_eq!(intents.status().size, 1);
+    // A cold or busy pool can take longer than the INSERT budget. Make
+    // all publishers wait, then leave one slot occupied during the burst.
+    let held = intents.get().await.unwrap();
+    let busy = intents.get().await.unwrap();
+    let release = async move {
+        tokio::time::sleep(std::time::Duration::from_millis(2200)).await;
+        drop(busy);
+    };
+    tokio::join!(futures_util::future::join_all(writes), release);
+    assert_eq!(intents.status().size, 2);
+    assert_eq!(intents.status().available, 1);
+    drop(held);
     assert!(clients[0]
         .query("SELECT FROM grad_content_cleanup", &[])
         .await
@@ -202,7 +237,11 @@ async fn failed_publication_retains_content_identity_for_reconciliation() {
     };
     db.store.migrate().await.unwrap();
     let port = Arc::new(Memory::default());
-    let cloud = db.store.clone().with_workspace_objects(port.clone());
+    let cloud = db
+        .store
+        .clone()
+        .with_workspace_objects(port.clone())
+        .unwrap();
     let mut client = cloud.db().await.unwrap();
     let tx = client.transaction().await.unwrap();
     let data = b"synthetic";
@@ -251,15 +290,23 @@ async fn inline_parts_round_trip_without_worker_or_plaintext_fallback() {
     };
     db.store.migrate().await.unwrap();
     let port = Arc::new(Memory::default());
-    let cloud = db.store.clone().with_workspace_objects(port.clone());
+    let cloud = db
+        .store
+        .clone()
+        .with_workspace_objects(port.clone())
+        .unwrap();
     let rows = [
         json!({"id":"one","prompt":"first"}),
         json!({"id":"two","prompt":"second"}),
     ];
-    let failing = db.store.clone().with_workspace_objects(Arc::new(Memory {
-        fail_write: true,
-        ..Memory::default()
-    }));
+    let failing = db
+        .store
+        .clone()
+        .with_workspace_objects(Arc::new(Memory {
+            fail_write: true,
+            ..Memory::default()
+        }))
+        .unwrap();
     assert!(matches!(
         failing
             .push_encrypted_batch(WS, "mixed", &rows, json!({}), (None, None))
@@ -395,7 +442,11 @@ async fn installing_an_adapter_keeps_training_snapshots_and_plaintext_imports_us
     };
     db.store.migrate().await.unwrap();
     let port = Arc::new(Memory::default());
-    let cloud = db.store.clone().with_workspace_objects(port.clone());
+    let cloud = db
+        .store
+        .clone()
+        .with_workspace_objects(port.clone())
+        .unwrap();
     let records = [json!({"id":"one","prompt":"first"})];
     let input = cloud
         .training_input(WS, &"a".repeat(64), Some(&records))
@@ -480,7 +531,11 @@ async fn encrypted_parts_reject_worker_imports_before_queueing_and_allow_inline_
     };
     db.store.migrate().await.unwrap();
     let port = Arc::new(Memory::default());
-    let cloud = db.store.clone().with_workspace_objects(port.clone());
+    let cloud = db
+        .store
+        .clone()
+        .with_workspace_objects(port.clone())
+        .unwrap();
     let rows = [json!({"id":"one","prompt":"first"})];
     let (dataset, _) = cloud
         .push_encrypted_batch(WS, "sealed", &rows, json!({}), (None, None))
@@ -518,7 +573,11 @@ async fn over_budget_appends_never_upload_or_advance_the_ready_version() {
     };
     db.store.migrate().await.unwrap();
     let port = Arc::new(Memory::default());
-    let cloud = db.store.clone().with_workspace_objects(port.clone());
+    let cloud = db
+        .store
+        .clone()
+        .with_workspace_objects(port.clone())
+        .unwrap();
     // Each batch compresses well, but together they exceed the reader's decoded budget.
     let rows = |start: usize| {
         (start..start + 18)
@@ -572,7 +631,8 @@ async fn source_sync_and_encryption_are_mutually_exclusive_without_stalling_othe
     let cloud = db
         .store
         .clone()
-        .with_workspace_objects(Arc::new(Memory::default()));
+        .with_workspace_objects(Arc::new(Memory::default()))
+        .unwrap();
     let spec = json!({"provider":{"kind":"gradiated","filters":{}},"schedule":"*/5 * * * *"});
     let (sealed, _) = cloud.add_source(WS, "sealed", &spec, None).await.unwrap();
     let (plain, _) = cloud.add_source(WS, "plain", &spec, None).await.unwrap();
@@ -620,7 +680,11 @@ async fn encryption_waits_for_eval_writeback_and_rejects_late_evals() {
     };
     db.store.migrate().await.unwrap();
     let port = Arc::new(Memory::default());
-    let cloud = db.store.clone().with_workspace_objects(port.clone());
+    let cloud = db
+        .store
+        .clone()
+        .with_workspace_objects(port.clone())
+        .unwrap();
     let rows = [json!({"id":"one","prompt":"first"})];
     let dataset = cloud
         .push_records(WS, "train", &rows, json!({}), None)
@@ -680,7 +744,11 @@ async fn a_racing_source_and_encrypted_push_cannot_both_commit() {
     };
     db.store.migrate().await.unwrap();
     let port = Arc::new(Memory::default());
-    let cloud = db.store.clone().with_workspace_objects(port.clone());
+    let cloud = db
+        .store
+        .clone()
+        .with_workspace_objects(port.clone())
+        .unwrap();
     let spec = json!({"provider":{"kind":"gradiated","filters":{}}});
     let (source, _) = db.store.add_source(WS, "sync", &spec, None).await.unwrap();
     let rows = [json!({"id":"one","prompt":"first"})];
@@ -908,7 +976,10 @@ async fn model_uploads_and_promotion_bind_each_kind_to_the_catalog() {
     let legacy = &db.store;
     legacy.migrate().await.unwrap();
     let port = Arc::new(Memory::default());
-    let cloud = legacy.clone().with_encrypted_model_writes(port.clone());
+    let cloud = legacy
+        .clone()
+        .with_encrypted_model_writes(port.clone())
+        .unwrap();
     legacy
         .push_batch(
             WS,
@@ -954,10 +1025,13 @@ async fn model_uploads_and_promotion_bind_each_kind_to_the_catalog() {
         .await
         .is_err());
     objects.put(&stage, data.clone()).await.unwrap();
-    let failing = legacy.clone().with_encrypted_model_writes(Arc::new(Memory {
-        fail_write: true,
-        ..Memory::default()
-    }));
+    let failing = legacy
+        .clone()
+        .with_encrypted_model_writes(Arc::new(Memory {
+            fail_write: true,
+            ..Memory::default()
+        }))
+        .unwrap();
     assert!(failing
         .record_checkpoint(&lease, &req, &stage, size)
         .await
@@ -1030,7 +1104,7 @@ async fn model_uploads_and_promotion_bind_each_kind_to_the_catalog() {
         .is_none());
     let mut old = req.clone();
     old["step"] = json!(2);
-    let reader = legacy.clone().with_workspace_objects(port.clone());
+    let reader = legacy.clone().with_workspace_objects(port.clone()).unwrap();
     assert!(matches!(
         reader.artifact_download(WS, release_id).await.unwrap(),
         Some((_, ModelDownload::Verified(_)))
@@ -1102,7 +1176,11 @@ async fn device_recovery_checks_ownership_and_imports_publish_separate_objects()
     };
     db.store.migrate().await.unwrap();
     let port = Arc::new(Memory::default());
-    let cloud = db.store.clone().with_encrypted_model_writes(port.clone());
+    let cloud = db
+        .store
+        .clone()
+        .with_encrypted_model_writes(port.clone())
+        .unwrap();
     let data = b"synthetic bundle";
     let sha = hash(data);
     let stage = format!("uploads/{WS}/{sha}");
@@ -1181,7 +1259,11 @@ async fn trainer_state_and_exports_use_different_objects_for_the_same_upload() {
     };
     db.store.migrate().await.unwrap();
     let port = Arc::new(Memory::default());
-    let cloud = db.store.clone().with_encrypted_model_writes(port.clone());
+    let cloud = db
+        .store
+        .clone()
+        .with_encrypted_model_writes(port.clone())
+        .unwrap();
     let client = cloud.client().await.unwrap();
     client.execute("INSERT INTO grad_jobs(id,workspace_id,kind,status,max_attempts,created_at,updated_at,attempt,worker_id,worker_key,lease_expires_at)
         VALUES ('trainer',$1,'trainer','running',3,now(),now(),1,'w','key',now()+interval '60 seconds')", &[&WS]).await.unwrap();
