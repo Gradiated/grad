@@ -128,6 +128,9 @@ async fn serve_until(
     config: Config,
     shutdown: impl std::future::Future<Output = ()>,
 ) -> Result<(), ServerError> {
+    // A caller can enable the embedded worker after reading the environment.
+    config.validate_worker()?;
+    let cloud = config.cloud.is_some();
     let metrics_settings = metrics::Settings::read(|key| std::env::var(key).ok())?;
     let store = Store::connect_lazy(&config.database_url)?
         .with_job_policy(config.policy)
@@ -188,7 +191,7 @@ async fn serve_until(
         billing.clone(),
         audit.clone(),
     )?;
-    let (app, metrics) = metrics::attach(app, store, billing, health, metrics_settings);
+    let (app, metrics) = metrics::attach(app, store, billing, health, metrics_settings, cloud);
     // Keep the worker API online until the embedded trainer has checkpointed
     // and returned its lease. The listener then finishes its normal drain.
     let retiring = draining.clone();

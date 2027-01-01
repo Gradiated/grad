@@ -114,6 +114,15 @@ impl Config {
         self
     }
 
+    pub(crate) fn validate_worker(&self) -> Result<(), ServerError> {
+        if self.worker && self.cloud.is_some() {
+            return Err(Invalid(
+                "GRAD_LOCAL_WORKER cannot run in Cloud mode. Configure separate training and import workers.",
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) fn local_notice(&self) -> Option<String> {
         if !self.worker {
             return None;
@@ -302,6 +311,7 @@ impl Config {
         config.include_dev = flag("GRAD_DEV_MODELS", false)?;
         config.migrate = flag("MIGRATE_ON_BOOT", true)?;
         config.worker = flag("GRAD_LOCAL_WORKER", false)?;
+        config.validate_worker()?;
         config.device = value("GRAD_TRAINER_DEVICE");
         if config.worker {
             if let Some(raw) = value("GRAD_LOCAL_DEVICE_INFO") {
@@ -336,6 +346,25 @@ mod tests {
                 .unwrap();
             assert_eq!(config.redis_required, url == Some("redis://valkey"));
         }
+    }
+
+    #[tokio::test]
+    async fn cloud_rejects_embedded_workers() {
+        let read = |worker: &str| {
+            Config::read(|key| match key {
+                "AUTH_MODE" => Some("cloud".into()),
+                "DATABASE_URL" | "GRAD_CLOUD_AUTH_DATABASE_URL" => {
+                    Some("postgres://localhost/unused".into())
+                }
+                "GRAD_CLOUD_JWT_ISSUER" => Some("https://issuer.test".into()),
+                "GRAD_CLOUD_JWKS_URL" => Some("https://issuer.test/keys".into()),
+                "GRAD_LOCAL_WORKER" => Some(worker.into()),
+                _ => None,
+            })
+        };
+        assert!(matches!(read("1"), Err(Invalid(msg)) if msg.contains("GRAD_LOCAL_WORKER")));
+        let config = read("0").unwrap();
+        assert!(config.with_worker(true).validate_worker().is_err());
     }
 
     #[test]

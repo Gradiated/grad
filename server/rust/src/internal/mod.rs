@@ -160,19 +160,21 @@ impl WorkerAuth {
         })
     }
 
-    // Existing leases may predate the Cloud restriction. Trust only a current,
-    // dedicated source issuer for imports and folds, even on a split lease.
-    fn scope_lease(&self, mut grant: Grant, cloud: bool) -> Grant {
-        if cloud && grant.kinds.iter().any(|k| source_kind(k)) {
+    // Intersect existing Cloud leases with the issuer's current authority.
+    // Narrowing a mixed issuer to imports must never turn a GPU lease into an importer.
+    fn scope_lease(&self, mut grant: Grant, cloud: bool) -> Option<Grant> {
+        if cloud {
+            let training = training_capable(&grant.kinds);
             let issuer = grant
                 .issuer
                 .strip_prefix("orchestrator:")
                 .and_then(|label| self.orchestrators.iter().find(|o| o.label == label));
             grant.kinds.retain(|k| {
-                !source_kind(k) || issuer.is_some_and(|o| grants_kind(&o.kinds, k, cloud))
+                !(training && source_kind(k))
+                    && issuer.is_some_and(|o| grants_kind(&o.kinds, k, cloud))
             });
         }
-        grant
+        (!grant.kinds.is_empty()).then_some(grant)
     }
 
     pub(crate) async fn authenticate(
@@ -201,7 +203,10 @@ impl WorkerAuth {
                     .store
                     .worker_grant(&hex::encode(digest))
                     .await
-                    .map(|g| g.map(|grant| Worker::leased(self.scope_lease(grant, cloud), digest)))
+                    .map(|g| {
+                        g.and_then(|grant| self.scope_lease(grant, cloud))
+                            .map(|grant| Worker::leased(grant, digest))
+                    })
                     .map_err(|_| Problem::unavailable()),
                 Mode::Lease => continue,
                 Mode::Kubernetes(reviewer) => reviewer.authenticate(token, digest).await,
@@ -365,24 +370,30 @@ mod tests {
                 })
                 .collect(),
         };
-        let scope = |issuer: &str, cloud| {
+        let scope = |issuer: &str, cloud, kinds: &[&str]| {
             auth.scope_lease(
                 Grant {
                     issuer: format!("orchestrator:{issuer}"),
                     host: "fixture".into(),
                     lease: "prior".into(),
-                    kinds: vec!["import".into(), "dataset".into()],
+                    kinds: kinds.iter().map(|k| k.to_string()).collect(),
                     gpu_memory_gb: None,
                 },
                 cloud,
             )
-            .kinds
+            .map(|grant| grant.kinds)
         };
+        let source = &["import", "dataset"];
         for issuer in ["train", "trainer", "removed"] {
-            assert!(scope(issuer, true).is_empty());
-            assert_eq!(scope(issuer, false), ["import", "dataset"]);
+            assert!(scope(issuer, true, source).is_none());
+            assert_eq!(scope(issuer, false, source).unwrap(), *source);
         }
-        assert_eq!(scope("import", true), ["import"]);
-        assert_eq!(scope("dataset", true), ["dataset"]);
+        assert_eq!(scope("import", true, source).unwrap(), ["import"]);
+        assert_eq!(scope("dataset", true, source).unwrap(), ["dataset"]);
+        let previous = &["train", "trainer", "eval", "import"];
+        assert!(scope("removed", true, previous).is_none());
+        assert!(scope("import", true, previous).is_none());
+        assert_eq!(scope("train", true, previous).unwrap(), ["train"]);
+        assert_eq!(scope("removed", false, previous).unwrap(), *previous);
     }
 }

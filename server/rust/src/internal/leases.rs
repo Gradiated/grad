@@ -158,7 +158,7 @@ fn active_kinds(grant: &[String], cloud: bool) -> Vec<String> {
         .cloned()
         .collect();
     for (from, to) in [("train", "trainer"), ("import", "dataset")] {
-        if kinds.iter().any(|k| k == from) {
+        if kinds.iter().any(|k| k == from) && !kinds.iter().any(|k| k == to) {
             kinds.push(to.to_owned());
         }
     }
@@ -194,6 +194,9 @@ mod tests {
 
     #[test]
     fn active_workers_follow_the_issuers_effective_grant() {
+        for pair in [["train", "trainer"], ["import", "dataset"]] {
+            assert_eq!(active_kinds(&pair.map(String::from), true), pair);
+        }
         let mixed = ["train".into(), "import".into()];
         assert_eq!(active_kinds(&mixed, true), ["train", "trainer"]);
         assert_eq!(

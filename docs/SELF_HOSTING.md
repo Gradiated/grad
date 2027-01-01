@@ -249,9 +249,17 @@ In Cloud mode, any credential granting `train` or `trainer` loses `import` and
 `dataset` access, including the legacy all-kinds worker key. This applies to
 static, Kubernetes and leased workers regardless of the job kinds they request.
 Cloud also rejects import and fold leases from training-capable orchestrators,
-even for a separate lease on the same host. Existing source leases require a
-currently configured issuer with the matching kind and no training permissions.
+even for a separate lease on the same host. Each request using a Cloud lease
+can use only kinds still granted to its issuer. Removing an issuer invalidates
+its leases when replicas load the new configuration. Drain affected work before
+narrowing or removing an issuer. Revoke old leases before reusing its label.
 Self-hosted workers keep their configured job kinds.
+
+Cloud rejects `GRAD_LOCAL_WORKER=1` at startup because the embedded worker
+combines training and imports. Disable it and provision separate pools before
+upgrading. Set GPU autoscalers to `/metrics/queue?kinds=train` and CPU import
+autoscalers to `/metrics/queue?kinds=import`. Without a filter, Cloud counts
+training jobs only. The self-hosted default remains `train,import`.
 
 Before upgrading Cloud, provision a separate trusted CPU identity for imports
 and dataset folds. For leases, use a dedicated orchestrator with a distinct
@@ -260,7 +268,7 @@ pool can claim both kinds. Stop new imports and folds on mixed workers, then
 wait for all their in-flight imports and folds to finish, including those on
 split leases from training orchestrators. Roll the API only after both counts
 reach zero. Otherwise the upgraded API rejects their heartbeats and completions
-with HTTP 403, leaving jobs pending until lease expiry.
+with HTTP 401 or 403, leaving jobs pending until lease expiry.
 
 For a host with a prior mixed lease, drain all its jobs, revoke the old lease
 and issue a fresh training-only lease with a new ID. Retirement checks every
