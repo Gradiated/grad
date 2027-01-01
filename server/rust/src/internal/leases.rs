@@ -172,25 +172,83 @@ async fn active(
 ) -> Result<impl axum::response::IntoResponse> {
     let kinds = active_kinds(&grant, state.cloud.is_some());
     let ids = state.store.active_worker_ids(&kinds).await?;
-    // Keep active job ownership available when the optional readiness
-    // lookup fails. An empty set pauses replacement and retirement.
-    let ready = tokio::time::timeout(
-        std::time::Duration::from_secs(1),
-        state.store.ready_trainer_leases(&issuer.0),
-    )
-    .await
-    .ok()
-    .and_then(|r| r.ok())
-    .unwrap_or_default();
+    let ready = ready_leases(&state.store, &issuer.0, &grant, state.cloud.is_some()).await;
     Ok((
         [(CACHE_CONTROL, "no-store")],
         Json(json!({"worker_ids":ids,"ready_lease_ids":ready})),
     ))
 }
 
+async fn ready_leases(
+    store: &grad_store::Store,
+    issuer: &str,
+    grant: &[String],
+    cloud: bool,
+) -> Vec<String> {
+    // GPU sightings can predate an issuer change. Ownership expands train to
+    // trainer for draining, but readiness requires both explicit permissions.
+    if cloud
+        && !["train", "trainer"]
+            .iter()
+            .all(|kind| grants_kind(grant, kind, cloud))
+    {
+        return Vec::new();
+    }
+    tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        store.ready_trainer_leases(issuer),
+    )
+    .await
+    .ok()
+    .and_then(|r| r.ok())
+    .unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn narrowing_cloud_issuer_overrides_cached_gpu_readiness() {
+        crate::tests::isolated_database(|url, _| async move {
+            let store = grad_store::Store::connect(&url).await.unwrap();
+            store.migrate().await.unwrap();
+            let issuer = "orchestrator:fleet";
+            let grant = Grant {
+                issuer: issuer.into(),
+                lease: "replacement".into(),
+                host: "gpu".into(),
+                kinds: vec!["train".into(), "trainer".into()],
+                gpu_memory_gb: Some(80.0),
+            };
+            let digest = "a".repeat(64);
+            store
+                .issue_worker_token(&digest, &grant, "2099-01-01")
+                .await
+                .unwrap();
+            let request = json!({
+                "worker_id":grant.host, "gpu":{"memory_gb":79},
+                "worker_key":grad_store::internal::worker_key(issuer, &grant.host, &grant.lease)
+            });
+            let mut claim = store.worker_claim(&request).unwrap();
+            claim.gpu_grant = Some(hex::encode(Sha256::digest(&digest)));
+            store.observe_worker(&claim, &grant.kinds).await;
+            assert_eq!(
+                ready_leases(&store, issuer, &grant.kinds, true).await,
+                ["replacement"]
+            );
+            for narrowed in grant.kinds.chunks(1) {
+                assert!(ready_leases(&store, issuer, narrowed, true)
+                    .await
+                    .is_empty());
+                assert_eq!(
+                    ready_leases(&store, issuer, narrowed, false).await,
+                    ["replacement"]
+                );
+            }
+        })
+        .await;
+    }
 
     #[test]
     fn active_workers_follow_the_issuers_effective_grant() {

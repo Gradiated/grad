@@ -286,7 +286,7 @@ Authorization: Bearer <orchestrator key>
 DELETE /internal/v1/worker-tokens/lease-8c1f
 ```
 
-For rolling GPU upgrades, `GET /internal/v1/workers/active` also returns `ready_lease_ids`. These leases belong to the caller, are valid and reported GPU capacity for both training and interactive jobs within the past 15 seconds. Use a distinct lease ID for each host. Grad omits IDs shared by multiple live hosts. Wait for the replacement to report readiness across multiple polls. A missing or empty list cannot establish readiness.
+For rolling GPU upgrades, `GET /internal/v1/workers/active` also returns `ready_lease_ids`. These leases belong to the caller, are valid and reported GPU capacity for both training and interactive jobs within the past 15 seconds. In Cloud, the caller must still have both `train` and `trainer` permissions. Removing either clears the readiness list even if a recent GPU report covers both. Use a distinct lease ID for each host. Grad omits IDs shared by multiple live hosts. Wait for the replacement to report readiness across multiple polls. A missing or empty list cannot establish readiness.
 
 Upgrade all API replicas and at least one training worker before submitting embedding runs or creating interactive encoder sessions. Both require a worker advertising `encoder_trainer_v1`. Older workers can still claim other recipes and LoRA sessions during the rollout.
 
