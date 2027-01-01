@@ -171,7 +171,10 @@ async fn active(
     Extension(grant): Extension<Vec<String>>,
 ) -> Result<impl axum::response::IntoResponse> {
     let kinds = active_kinds(&grant, state.cloud.is_some());
-    let ids = state.store.active_worker_ids(&kinds).await?;
+    let ids = state
+        .store
+        .active_worker_ids(&kinds, state.cloud.as_ref().map(|_| issuer.0.as_str()))
+        .await?;
     let ready = ready_leases(&state.store, &issuer.0, &grant, state.cloud.is_some()).await;
     Ok((
         [(CACHE_CONTROL, "no-store")],
@@ -207,6 +210,27 @@ async fn ready_leases(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn draining_issuer_sees_its_busy_source_workers_only_until_release() {
+        crate::tests::isolated_database(|url, _| async move {
+            let store = grad_store::Store::connect(&url).await.unwrap();
+            store.migrate().await.unwrap();
+            let client = store.client().await.unwrap();
+            client.batch_execute(
+                "INSERT INTO grad_jobs (id,workspace_id,kind,status,worker_key,worker_id,max_attempts,created_at,updated_at)
+                 VALUES ('i','w','import','running','lease:gpu/a/old','a',3,now(),now()),
+                        ('f','w','dataset','cancelled','lease:gpu/b/old','b',3,now(),now()),
+                        ('x','w','import','running','lease:gpu2/c/old','c',3,now(),now())"
+            ).await.unwrap();
+            let kinds = active_kinds(&["train".into(), "import".into()], true);
+            let issuer = Some("orchestrator:gpu");
+            assert_eq!(store.active_worker_ids(&kinds, issuer).await.unwrap(), ["a", "b"]);
+            assert!(store.active_worker_ids(&kinds, None).await.unwrap().is_empty());
+            client.batch_execute("UPDATE grad_jobs SET worker_id=NULL,worker_key=NULL WHERE id IN ('i','f')").await.unwrap();
+            assert!(store.active_worker_ids(&kinds, issuer).await.unwrap().is_empty());
+        }).await;
+    }
 
     #[tokio::test]
     async fn narrowing_cloud_issuer_overrides_cached_gpu_readiness() {

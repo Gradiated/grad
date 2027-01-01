@@ -257,10 +257,12 @@ Self-hosted workers keep their configured job kinds.
 
 Before upgrading a Cloud deployment with `lease` in `GRAD_WORKER_AUTH`,
 configure the same `GRAD_ORCHESTRATOR_KEYS_JSON` on **every API replica**,
-including those without `INTERNAL_PORT`. Each replica verifies the issuer
-label and permissions on claims and heartbeats. A replica missing the issuer
-rejects its leases with HTTP 401. Keep the issuance listener private and
-enable it only where needed.
+including those without `INTERNAL_PORT`. Cloud lease mode refuses to start
+with an empty or missing issuer list. Disable lease mode when removing the
+last issuer. Each replica verifies the issuer label and permissions on
+claims and heartbeats. A partial list still causes HTTP 401 for omitted
+issuers. Check all active issuer labels before rolling any replica. Keep
+the issuance listener private and enable it only where needed.
 
 For local Cloud storage, a dedicated `import` grant on an enabled static
 key, Kubernetes service account or lease issuer tells the API to queue
@@ -272,15 +274,17 @@ Verify a cold import from zero and monitor the backlog with the
 [GradNoWorkersForQueuedJobs](#gradnoworkersforqueuedjobs) alert. Jobs wait for an
 authorized CPU worker even if a previous lease expires or is revoked.
 
-Without a configured import pool, eligible local uploads use inline
-validation (128 MiB limit, no worker normalization). Queued imports keep
-worker normalization and do not have this inline limit.
+Without a configured import pool, Cloud logs a startup warning. Eligible
+local uploads use inline validation (128 MiB limit, no worker normalization).
+Queued imports, including uploads to object storage, need a CPU worker even
+when small. They keep worker normalization and do not have this inline limit.
+Enable the chart's Prometheus rules or equivalent queue monitoring before rollout.
 
 Cloud rejects `GRAD_LOCAL_WORKER=1` at startup because the embedded worker
 combines training and imports. Disable it and provision separate pools before
 upgrading. Set GPU autoscalers to `/metrics/queue?kinds=train` and CPU import
-autoscalers to `/metrics/queue?kinds=import`. Without a filter, Cloud counts
-training jobs only. The self-hosted default remains `train,import`.
+autoscalers to `/metrics/queue?kinds=import`. Without a filter, the default
+remains `train,import` in both Cloud and self-hosted deployments.
 
 Before upgrading Cloud, provision a separate trusted CPU identity for imports
 and dataset folds. For leases, use a dedicated orchestrator with a distinct
@@ -294,8 +298,10 @@ with HTTP 401 or 403, leaving jobs pending until lease expiry.
 For a host with a prior mixed lease, drain all its jobs, revoke the old lease
 and issue a fresh training-only lease with a new ID. Retirement checks every
 grant issued for the host and lease pair, including revoked grants. Reusing the
-old ID will keep returning `retired: false`. After the upgrade, a training
-orchestrator's active-worker list excludes imports and dataset folds.
+old ID will keep returning `retired: false`. The Cloud active-worker list includes
+busy leases issued by the caller until ownership clears, even after its
+permissions narrow. This lets the pool drain safely. It does not authorize
+a heartbeat, completion or new claim for a removed job kind.
 
 Lease token API (on `INTERNAL_PORT` with an orchestrator bearer key from `GRAD_ORCHESTRATOR_KEYS_JSON`):
 

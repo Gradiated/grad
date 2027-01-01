@@ -11,7 +11,7 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 - **Cloud training loggers.** Metrics stay in Grad while W&B and MLflow export is paused to keep credentials off GPU workers. [#378](https://github.com/Gradiated/grad/pull/378)
 - **Run planning.** `POST /v1/runs/plan` now checks `Idempotency-Key`. A conflicting key returns 422. Omit the header for an independent quote.
-- **Cloud workers.** Training credentials can no longer claim imports or dataset folds. Use a separate trusted CPU pool and disable the embedded worker before upgrading. Cloud queue metrics default to training.
+- **Cloud workers.** Training credentials can no longer claim imports or dataset folds. Use a separate trusted CPU pool and disable the embedded worker before upgrading. Cloud lease mode requires issuer configuration on every API replica.
 
 ### Added
 

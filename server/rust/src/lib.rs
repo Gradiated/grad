@@ -130,7 +130,6 @@ async fn serve_until(
 ) -> Result<(), ServerError> {
     // A caller can enable the embedded worker after reading the environment.
     config.validate_worker()?;
-    let cloud = config.cloud.is_some();
     let metrics_settings = metrics::Settings::read(|key| std::env::var(key).ok())?;
     let store = Store::connect_lazy(&config.database_url)?
         .with_job_policy(config.policy)
@@ -191,7 +190,7 @@ async fn serve_until(
         billing.clone(),
         audit.clone(),
     )?;
-    let (app, metrics) = metrics::attach(app, store, billing, health, metrics_settings, cloud);
+    let (app, metrics) = metrics::attach(app, store, billing, health, metrics_settings);
     // Keep the worker API online until the embedded trainer has checkpointed
     // and returned its lease. The listener then finishes its normal drain.
     let retiring = draining.clone();
@@ -230,6 +229,10 @@ fn router(
         std::env::var("GRAD_EXTRA_MODELS_JSON").ok().as_deref(),
     )
     .map_err(|_| ServerError::Configuration("Invalid GRAD_EXTRA_MODELS_JSON"))?;
+    let worker_auth = internal::WorkerAuth::from_env()?;
+    if config.cloud.is_some() {
+        worker_auth.validate_cloud(&config.workers)?;
+    }
     let state = AppState {
         audit,
         billing,
@@ -240,7 +243,7 @@ fn router(
         admin_hash: config.admin_hash,
         cloud: config.cloud,
         workers: Arc::new(config.workers),
-        worker_auth: Arc::new(internal::WorkerAuth::from_env()?),
+        worker_auth: Arc::new(worker_auth),
         trainer_cache: Default::default(),
         workspace: config.workspace.into(),
         models: Arc::new(catalog.public()),

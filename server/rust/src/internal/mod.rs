@@ -141,6 +141,23 @@ impl WorkerAuth {
         })
     }
 
+    pub(crate) fn validate_cloud(
+        &self,
+        keys: &[WorkerKey],
+    ) -> std::result::Result<(), ServerError> {
+        if self.orchestrators.is_empty()
+            && self.modes.iter().any(|mode| matches!(mode, Mode::Lease))
+        {
+            return Err(ServerError::Configuration(
+                "Cloud lease authentication requires GRAD_ORCHESTRATOR_KEYS_JSON with at least one issuer on every API replica, including replicas without INTERNAL_PORT.",
+            ));
+        }
+        if !self.has_importer(keys, true) {
+            eprintln!("WARNING: No dedicated Cloud import worker is configured. Queued imports and source syncs will stall. Configure a trusted CPU pool with import permission and no train or trainer permission.");
+        }
+        Ok(())
+    }
+
     // Queued demand starts a scaled-down pool before its first lease exists.
     // Routing uses configuration only. Claims still require a current grant.
     pub(crate) fn has_importer(&self, keys: &[WorkerKey], cloud: bool) -> bool {
@@ -314,6 +331,26 @@ pub(crate) fn listener(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cloud_lease_mode_requires_issuer_configuration_on_all_replicas() {
+        let mut auth = WorkerAuth {
+            modes: vec![Mode::Static],
+            orchestrators: vec![],
+        };
+        assert!(auth.validate_cloud(&[]).is_ok());
+        auth.modes.push(Mode::Lease);
+        assert!(matches!(
+            auth.validate_cloud(&[]),
+            Err(ServerError::Configuration(_))
+        ));
+        auth.orchestrators.push(Orchestrator {
+            label: "gpu".into(),
+            sha256: String::new(),
+            kinds: vec!["train".into()],
+        });
+        assert!(auth.validate_cloud(&[]).is_ok());
+    }
 
     #[test]
     fn cloud_uploads_recognize_dedicated_importers_across_enabled_modes() {

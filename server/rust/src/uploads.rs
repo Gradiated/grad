@@ -121,10 +121,13 @@ impl Uploads {
         let format = format.unwrap_or("auto").to_owned();
         let sha = sha.to_owned();
         tokio::task::spawn_blocking(move || {
-            let file = std::fs::File::open(path)
-                .map_err(|_| Problem::missing("upload", "upload_not_found", &sha))?;
-            let size = file.metadata().map_err(|_| Problem::internal())?.len();
-            let bytes = read_inline(file, size)?;
+            let missing = |_| Problem::missing("upload", "upload_not_found", &sha);
+            let file = std::fs::File::open(path).map_err(missing)?;
+            let metadata = file.metadata().map_err(missing)?;
+            if !metadata.is_file() {
+                return Err(Problem::missing("upload", "upload_not_found", &sha));
+            }
+            let bytes = read_inline(file, metadata.len(), &sha)?;
             if hex::encode(Sha256::digest(&bytes)) != sha {
                 return Err(Problem::invalid(
                     "Staged content does not match the ticket.",
@@ -137,7 +140,7 @@ impl Uploads {
     }
 }
 
-fn read_inline(reader: impl Read, size: u64) -> Result<Vec<u8>> {
+fn read_inline(reader: impl Read, size: u64, sha: &str) -> Result<Vec<u8>> {
     if size > MAX_BYTES {
         return Err(Problem::invalid(
             "Local inline processing supports staged uploads up to 128 MiB.",
@@ -148,7 +151,7 @@ fn read_inline(reader: impl Read, size: u64) -> Result<Vec<u8>> {
     reader
         .take(size + 1)
         .read_to_end(&mut bytes)
-        .map_err(|_| Problem::internal())?;
+        .map_err(|_| Problem::missing("upload", "upload_not_found", sha))?;
     if bytes.len() as u64 != size {
         return Err(Problem::invalid(
             "Staged content does not match the ticket.",
@@ -669,15 +672,30 @@ fn invalid() -> Problem {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn missing_or_non_file_staging_paths_report_upload_not_found() {
+        let root = tempfile::tempdir().unwrap();
+        let uploads = Uploads::new(root.path().to_owned());
+        let sha = "a".repeat(64);
+        for directory in [false, true] {
+            if directory {
+                std::fs::create_dir_all(uploads.location("w", &sha).unwrap()).unwrap();
+            }
+            let error = uploads.read("w", &sha, None).await.unwrap_err();
+            assert_eq!(error.status, StatusCode::NOT_FOUND);
+            assert_eq!(error.code(), "upload_not_found");
+        }
+    }
+
     #[test]
     fn inline_read_checks_size_before_reading_and_bounds_growth() {
         let mut input = &b"abcdef"[..];
-        let error = read_inline(&mut input, MAX_BYTES + 1).unwrap_err();
+        let error = read_inline(&mut input, MAX_BYTES + 1, "fixture").unwrap_err();
         assert_eq!(error.status, StatusCode::UNPROCESSABLE_ENTITY);
         assert_eq!(input, b"abcdef");
-        assert!(read_inline(&mut input, 2).is_err());
+        assert!(read_inline(&mut input, 2, "fixture").is_err());
         assert_eq!(input, b"def");
-        assert_eq!(read_inline(input, 3).unwrap(), b"def");
-        assert!(read_inline(input, 4).is_err());
+        assert_eq!(read_inline(input, 3, "fixture").unwrap(), b"def");
+        assert!(read_inline(input, 4, "fixture").is_err());
     }
 }

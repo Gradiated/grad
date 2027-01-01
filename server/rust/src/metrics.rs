@@ -136,7 +136,6 @@ struct BacklogSample {
 }
 
 struct Metrics {
-    cloud: bool,
     backlog: tokio::sync::Mutex<Option<BacklogSample>>,
     billing: Arc<crate::billing::Billing>,
     health: Arc<crate::maintenance::Health>,
@@ -297,7 +296,6 @@ pub(crate) fn attach(
     billing: Arc<crate::billing::Billing>,
     health: Arc<crate::maintenance::Health>,
     settings: Option<Settings>,
-    cloud: bool,
 ) -> Listeners {
     let Some(settings) = settings else {
         return (app, None);
@@ -305,7 +303,6 @@ pub(crate) fn attach(
     let port = settings.port;
     let probe = Arc::new(Probe::default());
     let state = Arc::new(Metrics {
-        cloud,
         backlog: Default::default(),
         billing,
         health,
@@ -391,8 +388,8 @@ struct Filter {
     kinds: Option<String>,
 }
 
-fn depth(sample: &Sample, kinds: Option<&str>, cloud: bool) -> Value {
-    let filter = kinds.unwrap_or(if cloud { "train" } else { "train,import" });
+fn depth(sample: &Sample, kinds: Option<&str>) -> Value {
+    let filter = kinds.unwrap_or("train,import");
     let mut desired = BTreeSet::new();
     for kind in filter.split(',').map(str::trim) {
         match kind {
@@ -426,7 +423,7 @@ async fn queue(
         .current(QUEUE_BUDGET)
         .await
         .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-    Ok(Json(depth(&snapshot, filter.kinds.as_deref(), state.cloud)))
+    Ok(Json(depth(&snapshot, filter.kinds.as_deref())))
 }
 
 fn label(s: &str) -> String {
@@ -1503,7 +1500,7 @@ mod tests {
     }
 
     #[test]
-    fn cloud_queue_defaults_to_training_and_preserves_explicit_pool_filters() {
+    fn queue_preserves_combined_default_and_separate_pool_filters() {
         let mut sample = Sample {
             at: Instant::now(),
             timestamp: String::new(),
@@ -1518,13 +1515,14 @@ mod tests {
                 .jobs
                 .insert("queued".into(), 1);
         }
-        assert_eq!(depth(&sample, None, true)["queued"], 2);
-        assert_eq!(depth(&sample, None, false)["queued"], 5);
-        assert_eq!(depth(&sample, Some("import"), true)["queued"], 3);
-        assert_eq!(depth(&sample, Some("train,import"), true)["queued"], 5);
+        assert_eq!(depth(&sample, Some("train"))["queued"], 2);
+        assert_eq!(depth(&sample, None)["queued"], 5);
+        assert_eq!(depth(&sample, Some("import"))["queued"], 3);
+        assert_eq!(depth(&sample, Some("train,import"))["queued"], 5);
         sample.data.kinds.remove("train");
         sample.data.kinds.remove("trainer");
-        assert_eq!(depth(&sample, None, true)["queued"], 0);
+        assert_eq!(depth(&sample, Some("train"))["queued"], 0);
+        assert_eq!(depth(&sample, None)["queued"], 3);
     }
 
     #[test]
