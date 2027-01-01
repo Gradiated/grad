@@ -505,7 +505,7 @@ impl Store {
                 segments::preview_rows(bytes.clone(), remaining.ok_or(StoreError::InvalidPart)?)
                     .await
                     .map_err(append_error)?;
-                // Checkout, intent insert and upload each have their own timeouts.
+                // Checkout, intent insert, upload and publication each have their own timeout.
                 let key = self
                     .stage_workspace_object(workspace, ObjectKind::Dataset, bytes)
                     .await?

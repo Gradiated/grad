@@ -105,13 +105,23 @@ extra PostgreSQL connections per encrypted writer pool. They open on demand
 and are shared by all clones, independently of publishing transactions.
 The two-second insert timeout starts after the pool supplies a connection.
 Publication clears the entry in the transaction that saves the version reference.
-A failed upload, lost response or rollback leaves a reconciliation candidate.
-A candidate is not permission to delete content. Resolve the immutable version
-and check all live references first. Both pending entries and deleted object
-references stay in the cleanup queue with an infinite deadline
-so legacy maintenance never processes them. Before rollout, Cloud needs a service
-adapter, trusted version cleanup and reconciliation of failed publications. Upload
-staging, artifact and checkpoint storage still use their existing paths.
+A failed upload, lost response, publication timeout or rollback leaves a
+pending entry. Legacy maintenance skips both pending entries and deleted
+encrypted version references because their queue deadlines are infinite.
+No automatic cleanup currently processes these entries. An uploaded object
+can remain in storage indefinitely.
+
+Before rollout, the trusted Cloud storage service must reconcile these entries.
+It must match the workspace, kind, digest and length to the upload result,
+identify the exact immutable version, and rule out in-flight publications
+and live references, including retries of the same content. If the version
+or ownership is uncertain, keep the entry and the object. Age alone cannot
+establish that a version is safe to delete. Only clear an orphan's entry
+after confirming the exact version is gone. Never send these entries to
+legacy path-based deletion.
+
+Cloud also needs the service adapter. Upload staging, artifact and checkpoint
+storage still use their existing paths.
 
 ## Records and the merge rule
 
