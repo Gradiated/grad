@@ -384,7 +384,7 @@ pub(super) async fn plan(
             if dataset.is_some_and(|d| d["id"] == id) {
                 return Err(error.into());
             }
-            replay_plan(&run, state.cloud.is_some())
+            replay_plan(&run, state.cloud.is_some(), state.local_notice.as_deref())
         }
         (Err(error), _) => return Err(error.into()),
     };
@@ -421,16 +421,18 @@ fn redact_plan_loggers(plan: &mut Value) {
 fn plans_omit_internal_logger_bindings_without_mutating_the_run() {
     use serde_json::json;
     let run = json!({"resolved_config":{"loggers":[{"kind":"wandb","integration_id":"old"}]}});
-    let mut plan = replay_plan(&run, true);
+    let mut plan = replay_plan(&run, true, None);
     let warnings = plan["warnings"].as_array().unwrap();
     assert_eq!(warnings.len(), 2);
     assert!(warnings[0].as_str().unwrap().contains("pinned dataset"));
     assert!(warnings[1].as_str().unwrap().contains("export is paused"));
+    let local = replay_plan(&run, false, Some("Local training"));
+    assert_eq!(local["warnings"], json!(["Local training", warnings[0]]));
     for other in [
-        replay_plan(&run, false),
-        replay_plan(&json!({"resolved_config":{}}), true),
+        replay_plan(&run, false, None),
+        replay_plan(&json!({"resolved_config":{}}), true, None),
     ] {
-        assert_eq!(other["warnings"].as_array().unwrap().len(), 1);
+        assert_eq!(other["warnings"], json!([warnings[0]]));
     }
     redact_plan_loggers(&mut plan);
     for field in ["existing_run_config", "resolved_config"] {
@@ -448,8 +450,10 @@ fn plans_omit_internal_logger_bindings_without_mutating_the_run() {
 
 // A replay starts no training. The zero estimates describe additional work,
 // never the historical cost or the price of training on a different dataset.
-fn replay_plan(run: &Value, cloud: bool) -> Value {
-    let mut warnings = vec!["The pinned dataset is gone. This key can only replay the accepted run. No new training cost is estimated."];
+fn replay_plan(run: &Value, cloud: bool, local_notice: Option<&str>) -> Value {
+    let mut warnings = Vec::new();
+    warnings.extend(local_notice);
+    warnings.push("The pinned dataset is gone. This key can only replay the accepted run. No new training cost is estimated.");
     warnings.extend(cloud_logger_warning(
         cloud,
         &run["resolved_config"]["loggers"],
