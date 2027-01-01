@@ -75,11 +75,19 @@ transaction holds the cleanup row, publication fails immediately and leaves
 the intent for reconciliation. The adapter must enforce any earlier grant expiry.
 
 Each append writes only the incoming batch. It still reads the active parts
-in order to merge feedback and calculate the visible count. Very long or
-slow histories can exhaust the push budget. This returns HTTP 422 with
-`encrypted_history_budget_exceeded` before upload. Do not retry automatically.
-Shorten the active history or move the records to a new encrypted dataset.
-Individual transfer failures and database timeouts still return unavailable.
+in order to merge feedback and calculate the visible count. Only successful
+history operations count toward the aggregate budget. If they exhaust it,
+the push returns HTTP 422 with `encrypted_history_budget_exceeded` before
+upload. Avoid automatic retries. Shorten the active history or move the
+records to a new encrypted dataset if this persists.
+
+The last operation can run past the remaining allowance by up to ten
+seconds so its own deadline can decide the outcome. A transfer or catalog
+watchdog expiry or a PostgreSQL statement timeout during this phase
+returns HTTP 503 even for long histories. Use bounded retries with backoff.
+A slow query can keep hitting its per-statement limit before the aggregate
+budget runs out.
+
 Appending neither compacts nor migrates earlier versions. Any pre-existing
 plaintext remains. New native Parquet parts keep increasing sequence numbers
 across Arrow batches. Published versions retain their existing traversal

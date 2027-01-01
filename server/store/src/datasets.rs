@@ -38,23 +38,42 @@ impl AppendIo {
     where
         StoreError: From<E>,
     {
-        let Some(left) = self.0 else {
+        if self.0.is_none() {
             return work.await.map_err(StoreError::from);
+        }
+        self.charge(async {
+            crate::db::watchdog(workspace_objects::TRANSFER_TIMEOUT, work)
+                .await
+                .ok_or(StoreError::Unavailable)?
+                .map_err(StoreError::from)
+        })
+        .await
+    }
+
+    // Give each bounded operation its own deadline. A timeout is retryable,
+    // even if the remaining history allowance was shorter than that deadline.
+    async fn charge<T>(
+        &mut self,
+        bounded: impl std::future::Future<Output = Result<T, StoreError>>,
+    ) -> Result<T, StoreError> {
+        let Some(left) = &mut self.0 else {
+            return bounded.await;
         };
         if left.is_zero() {
             return Err(StoreError::EncryptedHistoryBudget);
         }
         let start = std::time::Instant::now();
-        let result = crate::db::watchdog(left, work).await;
-        self.0 = Some(left.saturating_sub(start.elapsed()));
-        result
-            .ok_or(StoreError::EncryptedHistoryBudget)?
-            .map_err(StoreError::from)
+        let value = bounded.await?;
+        *left = left.saturating_sub(start.elapsed());
+        if left.is_zero() {
+            return Err(StoreError::EncryptedHistoryBudget);
+        }
+        Ok(value)
     }
 
     fn allow_parts(&mut self, parts: impl Iterator) {
-        // Allow for per-object latency without granting another full transfer
-        // timeout for each small part. History I/O stays capped at 60 seconds.
+        // Allow up to 60 seconds for successful history I/O. The last
+        // operation can finish under its own deadline before we charge it.
         if let Some(left) = &mut self.0 {
             *left += std::time::Duration::from_millis(100 * parts.take(450).count() as u64);
         }
@@ -731,7 +750,8 @@ impl Store {
                             .workspace_objects
                             .as_deref()
                             .ok_or(StoreError::Unavailable)?;
-                        io.wait(workspace_objects::get(
+                        // The workspace adapter already enforces the transfer timeout.
+                        io.charge(workspace_objects::get(
                             port,
                             ws,
                             ObjectKind::Dataset,
@@ -1439,6 +1459,17 @@ fn export_files_are_bound_to_the_workspace_job_and_attempt() {
 }
 
 #[tokio::test]
+async fn stalled_history_operation_is_retryable_even_near_the_budget_limit() {
+    let mut budget = AppendIo(Some(std::time::Duration::from_millis(5)));
+    assert!(matches!(
+        budget
+            .wait(std::future::pending::<Result<(), StoreError>>())
+            .await,
+        Err(StoreError::Unavailable)
+    ));
+}
+
+#[tokio::test]
 async fn append_io_charges_only_waits_and_caps_long_histories() {
     use std::time::Duration;
     for (mode, encrypted) in [
@@ -1470,10 +1501,24 @@ async fn append_io_charges_only_waits_and_caps_long_histories() {
     assert_eq!(capped.0, Some(Duration::from_secs(15)));
     capped.allow_parts(0..usize::MAX);
     assert_eq!(capped.0, Some(Duration::from_secs(60)));
-    budget.0 = Some(Duration::from_millis(10));
+    // A transfer can time out after the allowance runs out. Its own
+    // error must win, even when the remaining budget is only 1 ms.
+    budget.0 = Some(Duration::from_millis(1));
     assert!(matches!(
         budget
-            .wait(std::future::pending::<Result<(), StoreError>>())
+            .charge(async {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                Err::<(), _>(StoreError::Unavailable)
+            })
+            .await,
+        Err(StoreError::Unavailable)
+    ));
+    assert!(matches!(
+        budget
+            .wait(async {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                Ok::<_, StoreError>(())
+            })
             .await,
         Err(StoreError::EncryptedHistoryBudget)
     ));

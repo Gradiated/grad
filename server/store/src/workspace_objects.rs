@@ -65,7 +65,7 @@ const PREFIX: &str = "/encrypted/v1/";
 // These bounded inline transfers can run while a publishing transaction
 // holds a row lock. The adapter must also respect earlier grant deadlines.
 const INTENT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
-const TRANSFER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+pub(crate) const TRANSFER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
