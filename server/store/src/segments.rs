@@ -305,6 +305,10 @@ pub(crate) fn merge_for_source(rows: Vec<Value>) -> Vec<Value> {
 }
 
 pub(crate) fn columns(records: &[Value], export: bool) -> Result<RecordBatch> {
+    columns_at(records, export, 0)
+}
+
+fn columns_at(records: &[Value], export: bool, offset: i64) -> Result<RecordBatch> {
     let mut ids = StringBuilder::new();
     let mut hashes = Vec::new();
     let mut ts = Vec::new();
@@ -374,7 +378,9 @@ pub(crate) fn columns(records: &[Value], export: bool) -> Result<RecordBatch> {
     if !export {
         cols.push((
             "seq",
-            Arc::new(Int64Array::from_iter_values(0..records.len() as i64)),
+            Arc::new(Int64Array::from_iter_values(
+                offset..offset + records.len() as i64,
+            )),
             false,
         ));
         cols.push((
@@ -426,8 +432,13 @@ pub(crate) fn encode(records: &[Value], export: bool) -> Result<Vec<u8>> {
     let first = columns(chunks.next().unwrap_or_default(), export)?;
     let mut writer = ArrowWriter::try_new(&mut buf, first.schema(), Some(props)).map_err(bad)?;
     writer.write(&first).map_err(bad)?;
+    // Decoders sort by seq across the entire part, including reset parts.
+    let mut offset = first.num_rows() as i64;
     for chunk in chunks {
-        writer.write(&columns(chunk, export)?).map_err(bad)?;
+        writer
+            .write(&columns_at(chunk, export, offset)?)
+            .map_err(bad)?;
+        offset += chunk.len() as i64;
     }
     writer.close().map_err(bad)?;
     Ok(buf)
@@ -459,6 +470,12 @@ segments.write_table(segments.rows_table([segments.record_to_row(r,n) for n,r in
             .arg(path).arg(&output).arg(json!(data).to_string()).status().unwrap();
         assert!(result.success());
         assert_eq!(parquet_rows(std::fs::read(output).unwrap()).unwrap(), data);
+    }
+
+    #[test]
+    fn arrival_order_survives_multiple_arrow_batches() {
+        let rows: Vec<_> = (0..16_385).map(|id| json!({"id":id.to_string()})).collect();
+        assert_eq!(parquet_rows(encode(&rows, false).unwrap()).unwrap(), rows);
     }
 
     #[tokio::test]

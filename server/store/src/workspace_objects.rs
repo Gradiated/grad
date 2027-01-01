@@ -154,8 +154,8 @@ impl Store {
             serde_json::to_string(&object).map_err(|_| StoreError::Unavailable)?
         );
         {
-            // Queueing and cold TLS setup have their own pool timeouts. Only
-            // the SQL operation spends the insert budget. Release before PUT.
+            // Only SQL spends the two-second insert budget. The encrypted
+            // append budget also covers checkout and TLS. Release before PUT.
             let client = crate::db::checkout(pool)
                 .await
                 .map_err(|_| StoreError::Unavailable)?;

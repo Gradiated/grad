@@ -59,11 +59,21 @@ read mixed histories. Missing adapters, invalid references, and mismatched plain
 fail the read. A missing pinned object or failed integrity check is an invalid
 part internally. The API returns a generic internal error to avoid exposing
 storage details. Each adapter read or write times out after ten seconds and
-returns unavailable. For encrypted appends, history reads and staging the new
-part share a 15-second budget, including time spent waiting for an intent
-connection. This bounds storage waits under the dataset lock. It does not
-limit the initial lock wait, synchronous CPU work or final database commit.
+returns unavailable. Encrypted appends share a 15-second I/O budget across
+history size and part queries, object reads, the projected-size check,
+staging (including intent checkout) and clearing the intent. With less than
+one second left, the writer stops before creating an intent. Cancellation
+during an in-flight database operation can count as a failed database
+query and retire its connection. Initial lock acquisition, Parquet decoding,
+merging, encoding, preview and final catalog commit are outside this budget.
 The adapter must enforce any earlier grant expiry.
+
+After 32 active parts, the next encrypted append packs the raw sequence
+and incoming records into one resetting Parquet part. Keeping raw rows
+preserves pending feedback and ordering. The original batch digest still
+controls retries. Earlier versions retain their original parts. Converting
+an existing long history still needs one successful read of that history
+before the first reset. This does not migrate or erase earlier plaintext.
 
 PostgreSQL retains the visible record count for each ready version after merging
 updates. Reading that count, readiness or version needs no object access. Dataset

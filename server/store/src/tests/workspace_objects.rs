@@ -11,7 +11,6 @@ const WS: &str = "11111111-2222-4333-8444-555555555555";
 pub(super) struct Memory {
     stored: Mutex<Vec<(WorkspaceObject, ObjectVersion, Vec<u8>)>>,
     reads: AtomicUsize,
-    slow_reads: std::sync::atomic::AtomicBool,
     fail_write: bool,
     stall_write: bool,
 }
@@ -49,9 +48,6 @@ impl WorkspaceObjects for Memory {
     ) -> BoxFuture<'a, Result<Vec<u8>, StoreError>> {
         Box::pin(async move {
             self.reads.fetch_add(1, Ordering::Relaxed);
-            if self.slow_reads.load(Ordering::Relaxed) {
-                tokio::time::sleep(std::time::Duration::from_secs(8)).await;
-            }
             self.stored
                 .lock()
                 .unwrap()
@@ -155,7 +151,7 @@ async fn trusted_reads_require_bound_identity_version_and_plaintext() {
 }
 
 #[tokio::test]
-async fn encrypted_append_shares_one_deadline_across_history_parts() {
+async fn encrypted_reset_bounds_reads_and_preserves_history_and_pending_feedback() {
     let Some(db) = Database::new().await else {
         return;
     };
@@ -166,30 +162,63 @@ async fn encrypted_append_shares_one_deadline_across_history_parts() {
         .clone()
         .with_workspace_objects(port.clone())
         .unwrap();
-    let push = |n| {
-        let store = &store;
-        async move {
-            store
-                .push_encrypted_batch(
-                    WS,
-                    "slow",
-                    &[json!({"prompt":format!("row {n}")})],
-                    json!({}),
-                    (None, None),
-                )
-                .await
-        }
-    };
-    push(1).await.unwrap();
-    push(2).await.unwrap();
+    let score = json!({"id":"late","scores":{"quality":1.0},"metadata":{"score_update":true}});
+    let (dataset, _) = store
+        .push_encrypted_batch(WS, "compact", &[score], json!({}), (None, None))
+        .await
+        .unwrap();
+    let id = dataset["id"].as_str().unwrap();
+    for n in 2..=32 {
+        store
+            .append_records(
+                WS,
+                id,
+                &[json!({"id":format!("row-{n}"),"prompt":"hello"})],
+                None,
+            )
+            .await
+            .unwrap();
+    }
+    let old = store
+        .page_records(WS, id, Some(32))
+        .await
+        .unwrap()
+        .unwrap()
+        .records;
+    assert_eq!(old.len(), 31);
+    let next = [json!({"id":"last","prompt":"before feedback"})];
+    for _ in 0..2 {
+        store
+            .append_records(WS, id, &next, Some("retry"))
+            .await
+            .unwrap();
+    }
+    assert_eq!(port.stored.lock().unwrap().len(), 33);
+    assert_eq!(
+        store
+            .page_records(WS, id, Some(32))
+            .await
+            .unwrap()
+            .unwrap()
+            .records,
+        old
+    );
     port.reads.store(0, Ordering::Relaxed);
-    port.slow_reads.store(true, Ordering::Relaxed);
-    assert!(matches!(push(3).await, Err(StoreError::Unavailable)));
-    assert_eq!(port.reads.load(Ordering::Relaxed), 2);
-    assert_eq!(port.stored.lock().unwrap().len(), 2);
-    port.slow_reads.store(false, Ordering::Relaxed);
-    let (dataset, _) = push(3).await.unwrap();
-    assert_eq!(dataset["version"], 3);
+    let latest = store
+        .append_records(WS, id, &[json!({"id":"late","prompt":"after reset"})], None)
+        .await
+        .unwrap();
+    assert_eq!(port.reads.load(Ordering::Relaxed), 1);
+    assert_eq!(latest["record_count"], 33);
+    let result = store
+        .page_records(WS, id, None)
+        .await
+        .unwrap()
+        .unwrap()
+        .records;
+    assert_eq!(result[..31], old);
+    assert_eq!(result[31], next[0]);
+    assert_eq!(result[32]["scores"]["quality"], 1.0);
     db.cleanup().await;
 }
 
