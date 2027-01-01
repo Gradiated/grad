@@ -27,6 +27,21 @@ pub(crate) struct StagedBlob {
 }
 
 impl StagedBlob {
+    pub async fn commit_artifact(
+        &mut self,
+        port: &dyn crate::workspace_objects::WorkspaceObjects,
+        ws: &str,
+    ) -> Result<(), StoreError> {
+        use crate::workspace_objects::{model_size, put, ObjectKind};
+        let size = model_size(self.meta.bytes)?;
+        let data = tokio::fs::read(self.file.path()).await?;
+        if data.len() != size || hash(&data) != self.meta.sha256 {
+            return Err(StoreError::Storage);
+        }
+        self.meta.key = put(port, ws, ObjectKind::Artifact, data).await?;
+        Ok(())
+    }
+
     pub fn publish(self) -> Result<(), StoreError> {
         self.file
             .persist(self.destination)

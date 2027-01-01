@@ -1026,21 +1026,22 @@ impl Objects {
         key: &str,
         seconds: u64,
     ) -> Result<Option<String>, StoreError> {
-        let Self::S3(s) = self else { return Ok(None) };
-        self.sign(&s.internal, key, seconds).await
+        self.sign(key, seconds, |s| &s.internal).await
     }
     pub async fn public_get(&self, key: &str, seconds: u64) -> Result<Option<String>, StoreError> {
-        let Self::S3(s) = self else { return Ok(None) };
-        self.sign(&s.public, key, seconds).await
+        self.sign(key, seconds, |s| &s.public).await
     }
     async fn sign(
         &self,
-        client: &AmazonS3,
         key: &str,
         seconds: u64,
+        select: impl FnOnce(&S3Clients) -> &AmazonS3,
     ) -> Result<Option<String>, StoreError> {
         use object_store::signer::Signer;
+        // Local callers turn None into a transfer ticket. Check paths first.
         let path = Self::path(key)?;
+        let Self::S3(s) = self else { return Ok(None) };
+        let client = select(s);
         let ttl = std::time::Duration::from_secs(seconds);
         observe("presignDownload", async {
             let url = client

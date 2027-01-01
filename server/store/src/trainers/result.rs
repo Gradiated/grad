@@ -2,6 +2,7 @@ use super::{
     worker::{int, leased},
     *,
 };
+use crate::workspace_objects::ObjectKind;
 use futures_util::TryStreamExt;
 use sha2::{Digest, Sha256};
 
@@ -31,13 +32,24 @@ struct Blob {
 }
 
 impl Store {
-    async fn trainer_upload(&self, id: &str, request: &Value) -> Result<Blob> {
+    async fn trainer_upload(&self, id: &str, request: &Value, kind: ObjectKind) -> Result<Blob> {
         let workspace = self.trainer_lease(id, request).await?;
         let sha = text(request, "upload_id")?;
         if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(StoreError::InvalidFilter);
         }
         let key = crate::queue::job_blob(&workspace, id, int(request, "attempt")?, sha);
+        if self.workspace_objects.is_some() {
+            let size = self.objects()?.head(&key).await? as i64;
+            let key = self
+                .commit_upload(&workspace, kind, &key, sha, size)
+                .await?;
+            return Ok(Blob {
+                key,
+                sha: sha.into(),
+                size,
+            });
+        }
         let mut chunks = self.objects()?.stream(&key).await?;
         let mut hash = Sha256::new();
         let mut size = 0u64;
@@ -56,7 +68,9 @@ impl Store {
     }
 
     pub async fn save_trainer_state(&self, id: &str, body: &Value) -> Result<Value> {
-        let blob = self.trainer_upload(id, body).await?;
+        let blob = self
+            .trainer_upload(id, body, ObjectKind::Checkpoint)
+            .await?;
         let mut client = self.db().await?;
         let tx = client.transaction().await?;
         let ws = leased(&tx, id, body).await?;
@@ -113,7 +127,7 @@ impl Store {
         }
         let attempt = int(body, "attempt")?;
         let blob = if status == "done" && body["upload_id"].is_string() {
-            Some(self.trainer_upload(id, body).await?)
+            Some(self.trainer_upload(id, body, ObjectKind::Artifact).await?)
         } else {
             None
         };

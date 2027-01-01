@@ -1,6 +1,10 @@
 //! Reports append observations to a run. There is deliberately no claim,
 //! billing, retry or scheduling operation in this write path.
-use crate::{events::event, Store, StoreError};
+use crate::{
+    events::event,
+    workspace_objects::{ModelDownload, ObjectKind},
+    Store, StoreError,
+};
 use serde_json::{json, Value};
 
 #[derive(serde::Deserialize)]
@@ -304,15 +308,26 @@ impl Store {
             .map_err(|_| StoreError::InvalidRecord)?
             .try_into()
             .map_err(|_| StoreError::InvalidRecord)?;
-        let key = crate::queue::job_blob(ws, &run, 1, &sha);
         let objects = self.objects()?;
         let size = objects.head(staged).await?;
-        objects.copy(staged, &key).await?;
-        objects.verify_release(&key, &digest, size).await?;
+        let key = if self.workspace_objects.is_some() {
+            if staged != format!("uploads/{}/{sha}", crate::workspace_key(ws)) {
+                return Err(StoreError::InvalidRecord);
+            }
+            self.commit_upload(ws, ObjectKind::Checkpoint, staged, &sha, size as i64)
+                .await?
+        } else {
+            let key = crate::queue::job_blob(ws, &run, 1, &sha);
+            objects.copy(staged, &key).await?;
+            objects.verify_release(&key, &digest, size).await?;
+            key
+        };
         let mut client = self.db().await?;
         let tx = client.transaction().await?;
-        crate::maintenance::protect_blob(&tx, &key).await?;
-        objects.head(&key).await?;
+        if self.workspace_objects.is_none() {
+            crate::maintenance::protect_blob(&tx, &key).await?;
+            objects.head(&key).await?;
+        }
         let state = tx
             .query_one(
                 "SELECT status FROM grad_jobs WHERE id=$1 FOR UPDATE",
@@ -354,18 +369,34 @@ impl Store {
         ws: &str,
         owner: &str,
         id: &str,
-    ) -> Result<(Value, String), StoreError> {
+    ) -> Result<(Value, ModelDownload), StoreError> {
         let row = self
             .db()
             .await?
             .query_opt(
-                "SELECT a.storage_key FROM grad_artifacts a JOIN grad_jobs j ON j.id=a.run_id
+                "SELECT a.storage_key, a.sha256, a.size_bytes FROM grad_artifacts a JOIN grad_jobs j ON j.id=a.run_id
            WHERE a.workspace_id=$1 AND a.id=$2 AND a.kind='checkpoint' AND j.workspace_id=$1
            AND j.payload->>'owner'=$3 AND j.payload->>'executor'='device'",
                 &[&ws, &id, &owner],
             )
             .await?
             .ok_or(StoreError::NotFound)?;
-        Ok((self.checkpoint(ws, id, None).await?, row.try_get(0)?))
+        let meta = self.checkpoint(ws, id, None).await?;
+        let key: String = row.try_get(0)?;
+        let source = if key.starts_with('/') {
+            ModelDownload::Verified(
+                self.read_model(
+                    ws,
+                    ObjectKind::Checkpoint,
+                    &key,
+                    row.try_get(1)?,
+                    row.try_get(2)?,
+                )
+                .await?,
+            )
+        } else {
+            ModelDownload::Legacy(key)
+        };
+        Ok((meta, source))
     }
 }

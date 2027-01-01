@@ -687,9 +687,21 @@ impl Store {
                 let sha = digest(req, "upload_id")?;
                 let key = job_blob(ws, id, attempt, &sha);
                 let bytes = self.objects()?.head(&key).await? as i64;
-                let dest = format!("artifacts/{}/{sha}", workspace_key(ws));
-                crate::maintenance::protect_blob(&tx, &dest).await?;
-                self.objects()?.copy(&key, &dest).await?;
+                let dest = if self.workspace_objects.is_some() {
+                    self.commit_upload(
+                        ws,
+                        crate::workspace_objects::ObjectKind::Artifact,
+                        &key,
+                        &sha,
+                        bytes,
+                    )
+                    .await?
+                } else {
+                    let dest = format!("artifacts/{}/{sha}", workspace_key(ws));
+                    crate::maintenance::protect_blob(&tx, &dest).await?;
+                    self.objects()?.copy(&key, &dest).await?;
+                    dest
+                };
                 if payload["artifact"]["source"]["kind"] == "hf" {
                     let uri = text(&req["manifest"]["provenance"], "uri")?;
                     let repo = text(&payload["artifact"]["source"], "repo")?;

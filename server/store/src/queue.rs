@@ -438,6 +438,28 @@ impl Store {
         let mut client = self.db().await?;
         let tx = client.transaction().await?;
         fence(&tx, &claim.id, req).await?;
+        let ws = &claim.workspace_id;
+        let storage = if self.workspace_objects.is_some() {
+            if storage != job_blob(ws, &claim.id, claim.attempt, sha) {
+                return Err(StoreError::InvalidRecord);
+            }
+            // The fence serializes retries. Reuse the pinned version instead
+            // of orphaning a fresh one on every repeated registration.
+            if let Some(row) = tx.query_opt(
+                "SELECT storage_key,sha256 FROM grad_artifacts WHERE workspace_id=$1 AND run_id=$2
+                 AND attempt=$3 AND step=$4 AND kind='checkpoint'",
+                &[ws, &claim.id, &claim.attempt, &step],
+            ).await? {
+                if row.try_get::<_, &str>(1)? != sha {
+                    return Err(StoreError::Conflict);
+                }
+                row.try_get(0)?
+            } else {
+                self.commit_upload(ws, crate::workspace_objects::ObjectKind::Checkpoint, storage, sha, bytes).await?
+            }
+        } else {
+            storage.to_owned()
+        };
         let recipe = text(&claim.config, "recipe_kind")?;
         record_reported_usage(&tx, &claim.id, req).await?;
         let row=tx.query_opt("INSERT INTO grad_artifacts (workspace_id,id,kind,run_id,attempt,step,eval_score,base_model,recipe_kind,format,

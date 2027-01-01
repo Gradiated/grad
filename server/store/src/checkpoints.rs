@@ -1,6 +1,7 @@
 //! Checkpoints are mutable until expiry. Promotions create independent,
 //! immutable releases. Both operations serialize on the checkpoint row.
 use crate::db::Transaction;
+use crate::workspace_objects::{self, ObjectKind};
 use crate::{artifacts::RELEASE, workspace_key, Store, StoreError};
 use serde_json::Value;
 
@@ -77,7 +78,7 @@ impl Store {
         let row=tx.query_opt("SELECT a.storage_key, a.sha256, a.size_bytes, a.format, a.run_id,
             r.name, r.resolved_config->>'model', r.recipe_kind, a.manifest || jsonb_build_object(
             'schema','grad.artifact/1','run_id',a.run_id,'provenance',jsonb_build_object('source','run','run_id',a.run_id),
-            'promoted_from_checkpoint',a.id,'step',a.step,'attempt',a.attempt,'resolved_config',r.resolved_config)
+            'promoted_from_checkpoint',a.id,'step',a.step,'attempt',a.attempt,'resolved_config',r.resolved_config), a.attempt
             FROM grad_artifacts a LEFT JOIN grad_runs r ON r.id=a.run_id
             WHERE a.workspace_id=$1 AND a.id=$2 AND a.kind='checkpoint'
             AND a.expired_at IS NULL AND (a.expires_at IS NULL OR a.expires_at>now()) FOR UPDATE OF a",
@@ -100,9 +101,29 @@ impl Store {
             return Ok(release.try_get(0)?);
         }
         let sha: &str = row.try_get(1)?;
-        let key = format!("artifacts/{}/{sha}", workspace_key(ws));
-        crate::maintenance::protect_blob(&tx, &key).await?;
-        self.objects()?.copy(row.try_get(0)?, &key).await?;
+        let source: &str = row.try_get(0)?;
+        let size = row.try_get(2)?;
+        let key = if source.starts_with('/') {
+            let bytes = self
+                .read_model(ws, ObjectKind::Checkpoint, source, sha, size)
+                .await?;
+            let port = self
+                .workspace_objects
+                .as_deref()
+                .ok_or(StoreError::Unsupported)?;
+            workspace_objects::put(port, ws, ObjectKind::Artifact, bytes).await?
+        } else if self.workspace_objects.is_some() {
+            if source != crate::queue::job_blob(ws, run, row.try_get(9)?, sha) {
+                return Err(StoreError::InvalidRecord);
+            }
+            self.commit_upload(ws, ObjectKind::Artifact, source, sha, size)
+                .await?
+        } else {
+            let key = format!("artifacts/{}/{sha}", workspace_key(ws));
+            crate::maintenance::protect_blob(&tx, &key).await?;
+            self.objects()?.copy(source, &key).await?;
+            key
+        };
         let release = Release {
             name,
             model: row.try_get(6)?,
@@ -110,7 +131,7 @@ impl Store {
             format,
             key: &key,
             sha,
-            size: row.try_get(2)?,
+            size,
             manifest: &row.try_get(8)?,
             source: Some((run, id)),
         }

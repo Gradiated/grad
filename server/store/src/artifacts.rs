@@ -1,4 +1,5 @@
 use crate::db::Transaction;
+use crate::workspace_objects::{ModelDownload, ObjectKind};
 use serde_json::Value;
 use std::path::PathBuf;
 
@@ -94,6 +95,30 @@ impl Store {
             .release(workspace, reference)
             .await?
             .map(|(value, _)| value))
+    }
+
+    /// Resolve metadata and contents from the same immutable release, even for @latest.
+    pub async fn artifact_download(
+        &self,
+        workspace: &str,
+        reference: &str,
+    ) -> Result<Option<(Value, ModelDownload)>, StoreError> {
+        let Some((meta, key)) = self.release(workspace, reference).await? else {
+            return Ok(None);
+        };
+        let sha = text(&meta, "sha256")?;
+        let source = if key.starts_with('/') {
+            let size = meta["size_bytes"]
+                .as_i64()
+                .ok_or(StoreError::InvalidRecord)?;
+            ModelDownload::Verified(
+                self.read_model(workspace, ObjectKind::Artifact, &key, sha, size)
+                    .await?,
+            )
+        } else {
+            ModelDownload::Legacy(self.resolve_artifact_key(workspace, sha, key)?)
+        };
+        Ok(Some((meta, source)))
     }
 
     pub async fn artifact_key(

@@ -659,7 +659,11 @@ impl Store {
             ),
             None => None,
         };
-        if let (Some((staged, _, _)), Some(path), Ok(objects @ crate::Objects::S3(_))) =
+        let port = self.workspace_objects.as_deref();
+        if let (Some((staged, _, _)), Some(port)) = (&mut bundle, port) {
+            self.renew_while(claim, staged.commit_artifact(port, &claim.workspace_id))
+                .await?;
+        } else if let (Some((staged, _, _)), Some(path), Ok(objects @ crate::Objects::S3(_))) =
             (&mut bundle, path, self.objects())
         {
             let key = format!(
@@ -682,7 +686,7 @@ impl Store {
             if let Some(examples) = examples {
                 tx.execute("INSERT INTO grad_run_examples (run_id,examples) VALUES ($1,$2) ON CONFLICT(run_id) DO UPDATE SET examples=excluded.examples",&[&claim.id,examples]).await?;
             }
-            if let Ok(objects @ crate::Objects::S3(_)) = self.objects() {
+            if let (None, Ok(objects @ crate::Objects::S3(_))) = (port, self.objects()) {
                 crate::maintenance::protect_blob(&tx, &blob.meta.key).await?;
                 objects.head(&blob.meta.key).await?;
             }
@@ -694,8 +698,8 @@ impl Store {
             .await?;
         }
         let done = finish_attempt(&tx, claim, status, error).await?;
-        if let Some((staged, _, _)) =
-            bundle.filter(|_| !matches!(self.objects(), Ok(crate::Objects::S3(_))))
+        if let Some((staged, _, _)) = bundle
+            .filter(|_| port.is_none() && !matches!(self.objects(), Ok(crate::Objects::S3(_))))
         {
             staged.publish()?;
         }

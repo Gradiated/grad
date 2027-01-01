@@ -127,6 +127,7 @@ impl Store {
                    INSERT INTO grad_content_cleanup(key)
                    -- One-slash keys are reserved for legacy local dataset parts.
                    SELECT DISTINCT storage_key FROM expired WHERE storage_key LIKE '%/%/%'
+                     AND NOT starts_with(storage_key,'/')
                    ORDER BY storage_key
                    ON CONFLICT (key) DO UPDATE SET orphan_before=NULL,missing_since=NULL
                    RETURNING key,queued_at

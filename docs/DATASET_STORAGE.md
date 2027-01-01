@@ -46,9 +46,27 @@ and the records endpoint can read mixed histories within preview limits. Missing
 adapters, invalid references, and mismatched plaintext fail the read. Worker folds,
 worker imports into these datasets, exports and training plans cannot use this path.
 
-Before rollout, Cloud needs a service adapter, version cleanup on deletion or failed
-publication, and trusted delivery for workers and derived objects. Upload staging,
-artifact and checkpoint storage still use their existing paths.
+## Model storage on the same isolated store
+
+With the adapter injected, training results, artifact imports, trainer exports and
+run, trainer and device checkpoints store immutable references in
+`grad_artifacts.storage_key`. The catalog digest and size describe the actual
+bundle. The port buffers whole objects, so this path rejects empty objects and
+objects over 64 MiB. Existing self-hosted and legacy objects keep their usual
+streaming paths.
+
+Authenticated artifact downloads and owner-authorized device restores check
+the reference against the workspace, kind, digest and size before returning
+verified bytes. Promotion reads the pinned checkpoint and writes a new artifact
+version, even for identical bytes. On an opted-in store, promotion of a legacy
+run checkpoint verifies its job path and contents before publication.
+Encrypted references cannot be used for download tickets, serving pins or
+worker URLs, including resume and base-model downloads.
+
+There is no startup wiring. Upload staging and temporary files still contain
+plaintext. Before rollout, Cloud needs a service adapter, protected staging,
+streaming for larger bundles, trusted worker and serving delivery, and cleanup
+of expired, unreferenced and failed-publication versions.
 
 ## Records and the merge rule
 

@@ -1,7 +1,7 @@
 //! Optional trusted Cloud adapter. Only the service behind this port has keys
 //! and bucket access. Workers never receive this capability or an object URL.
 use crate::{blobs::hash, Store, StoreError};
-use futures_util::future::BoxFuture;
+use futures_util::{future::BoxFuture, TryStreamExt};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use uuid::Uuid;
@@ -46,7 +46,7 @@ pub trait WorkspaceObjects: Send + Sync {
 }
 
 impl Store {
-    /// Opt in for inline dataset writes and record pages on this store only.
+    /// Opt in for inline datasets and committed model objects on this store only.
     pub fn with_workspace_objects(mut self, objects: Arc<dyn WorkspaceObjects>) -> Self {
         self.workspace_objects = Some(objects);
         self
@@ -111,12 +111,24 @@ pub(crate) async fn get(
     key: &str,
     bytes: i64,
 ) -> Result<Vec<u8>, StoreError> {
+    read(port, ws, kind, key, bytes, None).await
+}
+
+async fn read(
+    port: &dyn WorkspaceObjects,
+    ws: &str,
+    kind: ObjectKind,
+    key: &str,
+    bytes: i64,
+    expected_sha: Option<&str>,
+) -> Result<Vec<u8>, StoreError> {
     let raw = key.strip_prefix(PREFIX).ok_or(StoreError::InvalidPart)?;
     let Reference { object, version } =
         serde_json::from_str(raw).map_err(|_| StoreError::InvalidPart)?;
     version.validate()?;
     if object.workspace_id.to_string() != ws
         || object.kind != kind
+        || expected_sha.is_some_and(|sha| sha != object.sha256)
         || u64::try_from(bytes).ok() != Some(object.bytes)
         || object.sha256.len() != 64
         || !object
@@ -134,4 +146,68 @@ pub(crate) async fn get(
         return Err(StoreError::InvalidPart);
     }
     Ok(plaintext)
+}
+
+// The port buffers whole objects. Larger bundles need a streaming adapter.
+pub(crate) fn model_size(bytes: i64) -> Result<usize, StoreError> {
+    if !(1..=64 * 1024 * 1024).contains(&bytes) {
+        return Err(StoreError::Unsupported);
+    }
+    Ok(bytes as usize)
+}
+
+/// Only authenticated downloads may consume verified bytes. The legacy key
+/// remains streamable through the normal object store.
+pub enum ModelDownload {
+    Legacy(String),
+    Verified(Vec<u8>),
+}
+
+impl Store {
+    pub(crate) async fn read_model(
+        &self,
+        ws: &str,
+        kind: ObjectKind,
+        key: &str,
+        sha: &str,
+        bytes: i64,
+    ) -> Result<Vec<u8>, StoreError> {
+        model_size(bytes)?;
+        let port = self
+            .workspace_objects
+            .as_deref()
+            .ok_or(StoreError::Unsupported)?;
+        read(port, ws, kind, key, bytes, Some(sha))
+            .await
+            .map_err(|_| StoreError::Storage)
+    }
+
+    /// The upload is untrusted staging. Verify the same bytes we commit, even
+    /// if a previous validation succeeded before the object was replaced.
+    pub(crate) async fn commit_upload(
+        &self,
+        ws: &str,
+        kind: ObjectKind,
+        key: &str,
+        sha: &str,
+        bytes: i64,
+    ) -> Result<String, StoreError> {
+        let port = self
+            .workspace_objects
+            .as_deref()
+            .ok_or(StoreError::Unsupported)?;
+        let size = model_size(bytes)?;
+        let mut stream = self.objects()?.stream(key).await?;
+        let mut data = Vec::with_capacity(size);
+        while let Some(chunk) = stream.try_next().await.map_err(|_| StoreError::Storage)? {
+            if chunk.len() > size - data.len() {
+                return Err(StoreError::Conflict);
+            }
+            data.extend_from_slice(&chunk);
+        }
+        if data.len() != size || hash(&data) != sha {
+            return Err(StoreError::Conflict);
+        }
+        put(port, ws, kind, data).await
+    }
 }
