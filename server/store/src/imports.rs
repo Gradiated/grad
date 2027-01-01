@@ -139,6 +139,11 @@ impl Store {
         }
         let (id, outcome) = self.insert_import(&tx, ws, payload, key).await?;
         if outcome == WriteOutcome::Created {
+            if let Some(ds) = payload["dataset_id"].as_str() {
+                if Self::inline_only(&tx, ds).await? {
+                    return Err(StoreError::EncryptedDataset);
+                }
+            }
             self.check_admission(&tx, ws, "import").await?;
         }
         tx.commit().await?;
@@ -227,7 +232,14 @@ impl Store {
         let finished = if let (WriteOutcome::Created, Some(rows)) = (outcome, rows) {
             // The import job already owns the retry key.
             let (dataset, append) = self
-                .append_batch(&tx, ws, &ds, rows, (None, None), false)
+                .append_batch(
+                    &tx,
+                    ws,
+                    &ds,
+                    rows,
+                    (None, None),
+                    crate::datasets::Append::Inline,
+                )
                 .await?;
             // Wait for the matching rows, even if a newer push owns the head.
             let version = match append {
@@ -268,6 +280,9 @@ impl Store {
             Some(Finished::read(&saved, Failure::JobError)?)
         } else {
             if outcome == WriteOutcome::Created {
+                if Self::inline_only(&tx, &ds).await? {
+                    return Err(StoreError::EncryptedDataset);
+                }
                 self.check_admission(&tx, ws, "import").await?;
             } else if outcome == WriteOutcome::Duplicate
                 && payload.get("dataset_metadata").is_some()
@@ -780,6 +795,11 @@ impl Store {
                     scores.extend(p.try_get::<_, Vec<String>>(4)?);
                 }
                 if !parts.is_empty() {
+                    if Self::inline_only(&tx, &ds).await? {
+                        status = "failed";
+                        error = Some("This dataset only supports inline writes.");
+                        break 'dataset;
+                    }
                     // Keep the published count until a worker has resolved duplicate IDs.
                     version += 1;
                     let stage = tx.transaction().await?;

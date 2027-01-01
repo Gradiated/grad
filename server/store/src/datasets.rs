@@ -2,9 +2,32 @@ mod folds;
 pub(crate) use folds::import_fits;
 mod recovery;
 use crate::db::Transaction;
+use crate::workspace_objects::{self, ObjectKind};
 use crate::{blobs::hash, segments, workspace_key};
 use crate::{new_id, text, RunQuery, Store, StoreError};
 use serde_json::{json, Value};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Append {
+    Inline,
+    Push,
+    EncryptedPush,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum PartRead {
+    Full,
+    Preview,
+    // Only the records endpoint and inline merge may open encrypted parts.
+    Records,
+}
+
+fn append_error(error: StoreError) -> StoreError {
+    match error {
+        StoreError::PreviewTooLarge => StoreError::EncryptedAppendTooLarge,
+        other => other,
+    }
+}
 
 /// Database references are not authority to read or sign another workspace's
 /// objects. Older local parts use a hashed directory rather than the S3 prefix.
@@ -285,9 +308,29 @@ impl Store {
         idempotency_key: Option<&str>,
     ) -> Result<Value, StoreError> {
         Ok(self
-            .append_batch(tx, workspace, id, records, (idempotency_key, None), false)
+            .append_batch(
+                tx,
+                workspace,
+                id,
+                records,
+                (idempotency_key, None),
+                Append::Inline,
+            )
             .await?
             .0)
+    }
+
+    // New admissions pin the dataset. Provider follow-ups still have an
+    // active consumer until commit, which also prevents first-time opt-in.
+    pub(crate) async fn inline_only(tx: &Transaction<'_>, id: &str) -> Result<bool, StoreError> {
+        Ok(tx
+            .query_opt(
+                "SELECT FROM grad_dataset_parts WHERE dataset_id=$1 AND version IS NOT NULL
+             AND starts_with(key,'/encrypted/') LIMIT 1",
+                &[&id],
+            )
+            .await?
+            .is_some())
     }
 
     pub(crate) async fn append_batch(
@@ -297,7 +340,7 @@ impl Store {
         id: &str,
         records: &[Value],
         (idempotency_key, request_hash): (Option<&str>, Option<&str>),
-        push: bool,
+        mode: Append,
     ) -> Result<(Value, WriteOutcome), StoreError> {
         let row=tx.query_opt("SELECT version,ready_version,metadata ? 'view' FROM grad_datasets WHERE workspace_id=$1 AND id=$2 FOR UPDATE",
             &[&workspace,&id]).await?.ok_or(StoreError::NotFound)?;
@@ -307,7 +350,9 @@ impl Store {
         let fingerprint = hash(serde_json::to_vec(&data).map_err(|_| StoreError::InvalidRecord)?);
         let previous = tx
             .query(
-                "SELECT push_sha256,idempotency_key,request_hash,version FROM grad_dataset_parts WHERE dataset_id=$1
+                "SELECT push_sha256,idempotency_key,request_hash,version,
+                 coalesce(starts_with(key,'/encrypted/'),false) AS encrypted
+                 FROM grad_dataset_parts WHERE dataset_id=$1
             AND (idempotency_key=$2 OR push_sha256=$3)",
                 &[&id, &idempotency_key, &fingerprint],
             )
@@ -317,7 +362,7 @@ impl Store {
             outcome = WriteOutcome::Created;
             // Each accepted write can pin its own version. Bound the outstanding
             // queue rather than silently skipping versions promised to callers.
-            if current.saturating_sub(ready) >= 32 && push {
+            if current.saturating_sub(ready) >= 32 && mode != Append::Inline {
                 return Err(StoreError::DatasetBusy);
             }
             for (i, r) in data.iter_mut().enumerate() {
@@ -328,18 +373,45 @@ impl Store {
                     r["id"] = json!(format!("rec_{}", &hash(format!("{fingerprint}:{i}"))[..16]));
                 }
             }
-            let history = if current != ready {
-                None
+            // Installing the Cloud reader must not change the format of ordinary
+            // pushes or training snapshots. Once opted in, never downgrade.
+            let inline_only = Self::inline_only(tx, id).await?;
+            let encrypted = inline_only || mode == Append::EncryptedPush;
+            if encrypted && self.workspace_objects.is_none() {
+                return Err(StoreError::Unavailable);
+            }
+            if encrypted && current != ready {
+                return Err(StoreError::DatasetBusy);
+            }
+            // The dataset lock serializes the first encrypted part with worker
+            // admission. In particular, an eval may still need to write scores.
+            if encrypted && !inline_only {
+                let active = tx
+                    .query_opt(
+                        "SELECT FROM grad_dataset_consumers WHERE workspace_id=$1
+                         AND dataset_id=$2 AND last_use='infinity' LIMIT 1",
+                        &[&workspace, &id],
+                    )
+                    .await?;
+                if active.is_some() {
+                    return Err(StoreError::DatasetBusy);
+                }
+            }
+            let (history, remaining) = if current != ready {
+                (None, None)
             } else {
                 let read = async {
                     Self::check_read_size(tx, id, current).await?;
-                    self.read_parts_for_version(tx, workspace, id, current, Some(32 * 1024 * 1024))
+                    self.read_parts_budgeted(tx, workspace, id, current, PartRead::Records)
                         .await
                 }
                 .await;
                 match read {
-                    Ok(rows) => Some(rows),
-                    Err(StoreError::PreviewTooLarge) => None,
+                    Ok((rows, remaining)) => (Some(rows), remaining),
+                    Err(StoreError::PreviewTooLarge) if encrypted => {
+                        return Err(StoreError::EncryptedAppendTooLarge)
+                    }
+                    Err(StoreError::PreviewTooLarge) => (None, None),
                     Err(err) => return Err(err),
                 }
             };
@@ -368,20 +440,41 @@ impl Store {
             .await
             .map_err(|_| StoreError::Storage)??;
             let (sha, total) = content;
-            let key = match self.objects()? {
-                crate::Objects::Local(_) => format!("{}/{}.parquet", hash(workspace), hash(&bytes)),
-                crate::Objects::S3(_) => format!(
-                    "ws/{}/datasets/{id}/{}.parquet",
-                    workspace_key(workspace),
-                    hash(&bytes)
-                ),
-            };
-            if !import_fits(1, n, bytes.len() as i64) {
+            let size = bytes.len() as i64;
+            if !import_fits(1, n, size) {
                 return Err(StoreError::InvalidRecord);
             }
+            let (key, legacy) = if encrypted {
+                // Check the same stored and decoded limits as page_records before
+                // the first external side effect. Compression can hide large rows.
+                Self::check_projected_size(tx, id, current, n, size)
+                    .await
+                    .map_err(append_error)?;
+                segments::preview_rows(bytes.clone(), remaining.ok_or(StoreError::InvalidPart)?)
+                    .await
+                    .map_err(append_error)?;
+                let key = self
+                    .stage_workspace_object(workspace, ObjectKind::Dataset, bytes)
+                    .await?
+                    .publish(tx)
+                    .await?;
+                (key, None)
+            } else {
+                let key = match self.objects()? {
+                    crate::Objects::Local(_) => {
+                        format!("{}/{}.parquet", hash(workspace), hash(&bytes))
+                    }
+                    crate::Objects::S3(_) => format!(
+                        "ws/{}/datasets/{id}/{}.parquet",
+                        workspace_key(workspace),
+                        hash(&bytes)
+                    ),
+                };
+                (key, Some(bytes))
+            };
             tx.execute("INSERT INTO grad_dataset_parts (dataset_id,version,key,count,rows,sha256,push_sha256,bytes,idempotency_key,format,updates,created_at,request_hash)
                    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'parquet',$10,now(),$11)",
-                   &[&id,&version,&key,&(n-updates),&n,&sha,&fingerprint,&(bytes.len() as i64),&idempotency_key,&updates,&request_hash]).await?;
+                   &[&id,&version,&key,&(n-updates),&n,&sha,&fingerprint,&size,&idempotency_key,&updates,&request_hash]).await?;
             if let Some(total) = total {
                 tx.execute("UPDATE grad_datasets SET version=$2,ready_version=$2,record_count=$3,updated_at=now() WHERE id=$1",&[&id,&version,&total]).await?;
                 tx.execute("INSERT INTO grad_dataset_versions(dataset_id,version,state,record_count,created_at,ready_at)
@@ -402,8 +495,10 @@ impl Store {
                 }
                 tx.control("RELEASE SAVEPOINT enqueue_append").await?;
             }
-            crate::maintenance::protect_blob(tx, &key).await?;
-            self.objects()?.put(&key, bytes).await?;
+            if let Some(bytes) = legacy {
+                crate::maintenance::protect_blob(tx, &key).await?;
+                self.objects()?.put(&key, bytes).await?;
+            }
         } else if let Some(hit) = previous.iter().find(|r| {
             idempotency_key.is_some()
                 && r.get::<_, Option<&str>>("idempotency_key") == idempotency_key
@@ -423,9 +518,15 @@ impl Store {
                     StoreError::Conflict
                 });
             }
+            if mode == Append::EncryptedPush && !hit.try_get::<_, bool>("encrypted")? {
+                return Err(StoreError::Conflict);
+            }
             outcome = WriteOutcome::Replay;
         } else {
             // With no key match, the unique push digest identifies the part.
+            if mode == Append::EncryptedPush && !previous[0].try_get::<_, bool>("encrypted")? {
+                return Err(StoreError::Conflict);
+            }
             let version: i32 = previous[0].try_get("version")?;
             if version > ready {
                 outcome = WriteOutcome::PendingDuplicate(version);
@@ -445,7 +546,8 @@ impl Store {
         id: &str,
         version: i32,
     ) -> Result<Vec<Value>, StoreError> {
-        self.read_parts_for_version(tx, ws, id, version, None).await
+        self.read_parts_for_version(tx, ws, id, version, PartRead::Full)
+            .await
     }
 
     pub(crate) async fn check_read_size(
@@ -453,15 +555,25 @@ impl Store {
         id: &str,
         version: i32,
     ) -> Result<(), StoreError> {
+        Self::check_projected_size(tx, id, version, 0, 0).await
+    }
+
+    async fn check_projected_size(
+        tx: &Transaction<'_>,
+        id: &str,
+        version: i32,
+        rows: i64,
+        bytes: i64,
+    ) -> Result<(), StoreError> {
         let large: bool = tx.query_one(
                 "WITH active AS (SELECT version,batch,id,bytes,rows,count,resets FROM grad_dataset_parts
                    WHERE dataset_id=$1 AND version<=$2),
                  reset AS (SELECT version,coalesce(batch,2147483647) AS batch,id FROM active WHERE resets
                    ORDER BY version DESC,2 DESC,id DESC LIMIT 1)
-                 SELECT coalesce(sum(greatest(rows,count)),0)>100000 OR coalesce(sum(bytes),0)>33554432
+                 SELECT coalesce(sum(greatest(rows,count)),0)+$3::bigint>100000 OR coalesce(sum(bytes),0)+$4::bigint>33554432
                  FROM active a LEFT JOIN reset r ON true WHERE r.id IS NULL OR
                    (a.version,coalesce(a.batch,2147483647),a.id)>=(r.version,r.batch,r.id)",
-                &[&id,&version]).await?.try_get(0)?;
+                &[&id,&version,&rows,&bytes]).await?.try_get(0)?;
         if large {
             return Err(StoreError::PreviewTooLarge);
         }
@@ -474,9 +586,21 @@ impl Store {
         ws: &str,
         id: &str,
         version: i32,
-        mut budget: Option<usize>,
+        mode: PartRead,
     ) -> Result<Vec<Value>, StoreError> {
-        let rows=tx.query("SELECT key,sha256,format,resets FROM grad_dataset_parts WHERE dataset_id=$1 AND version<=$2 ORDER BY version,batch,id",
+        Ok(self.read_parts_budgeted(tx, ws, id, version, mode).await?.0)
+    }
+
+    async fn read_parts_budgeted(
+        &self,
+        tx: &Transaction<'_>,
+        ws: &str,
+        id: &str,
+        version: i32,
+        mode: PartRead,
+    ) -> Result<(Vec<Value>, Option<usize>), StoreError> {
+        let mut budget = (!matches!(mode, PartRead::Full)).then_some(32 * 1024 * 1024usize);
+        let rows=tx.query("SELECT key,sha256,format,resets,bytes FROM grad_dataset_parts WHERE dataset_id=$1 AND version<=$2 ORDER BY version,batch,id",
                   &[&id,&version]).await?;
         let mut records = Vec::new();
         let offset = rows
@@ -490,7 +614,8 @@ impl Store {
             let format = row.try_get::<_, &str>("format")?;
             // Bare legacy JSONL names are validated and rooted by object_path.
             let local = format == "jsonl" && key.ends_with(".jsonl.gz") && !key.contains('/');
-            if !local {
+            let encrypted = format == "parquet" && key.starts_with("/encrypted/");
+            if !local && !encrypted {
                 check_dataset_key(self.objects.as_ref(), ws, &key)?;
             }
             match format {
@@ -546,7 +671,25 @@ impl Store {
                     }
                 }
                 "parquet" => {
-                    let bytes = self.objects()?.get(&key).await?;
+                    let bytes = if encrypted {
+                        if !matches!(mode, PartRead::Records) {
+                            return Err(StoreError::EncryptedDataset);
+                        }
+                        let port = self
+                            .workspace_objects
+                            .as_deref()
+                            .ok_or(StoreError::Unavailable)?;
+                        workspace_objects::get(
+                            port,
+                            ws,
+                            ObjectKind::Dataset,
+                            &key,
+                            row.try_get("bytes")?,
+                        )
+                        .await?
+                    } else {
+                        self.objects()?.get(&key).await?
+                    };
                     if let Some(left) = budget {
                         let (part, remaining) = segments::preview_rows(bytes, left).await?;
                         budget = Some(remaining);
@@ -558,7 +701,19 @@ impl Store {
                 _ => return Err(StoreError::Unsupported),
             }
         }
-        Ok(records)
+        Ok((records, budget))
+    }
+
+    /// Authorized record pages only. Derived exports and worker snapshots
+    /// must not republish decrypted records to the legacy object store.
+    pub async fn page_records(
+        &self,
+        workspace: &str,
+        reference: &str,
+        version: Option<u64>,
+    ) -> Result<Option<DatasetRecords>, StoreError> {
+        self.read_dataset_records(workspace, reference, version, None, PartRead::Records)
+            .await
     }
 
     /// The HTTP preview still merges raw parts. Check its working set
@@ -569,7 +724,7 @@ impl Store {
         reference: &str,
         version: Option<u64>,
     ) -> Result<Option<DatasetRecords>, StoreError> {
-        self.read_dataset_records(workspace, reference, version, None, true)
+        self.read_dataset_records(workspace, reference, version, None, PartRead::Preview)
             .await
     }
 
@@ -579,7 +734,7 @@ impl Store {
         reference: &str,
         version: Option<u64>,
     ) -> Result<Option<DatasetRecords>, StoreError> {
-        self.read_dataset_records(workspace, reference, version, None, false)
+        self.read_dataset_records(workspace, reference, version, None, PartRead::Full)
             .await
     }
 
@@ -592,7 +747,7 @@ impl Store {
         id: &str,
         version: Option<u64>,
     ) -> Result<Option<DatasetRecords>, StoreError> {
-        self.read_dataset_records(workspace, reference, version, Some(id), false)
+        self.read_dataset_records(workspace, reference, version, Some(id), PartRead::Full)
             .await
     }
 
@@ -602,7 +757,7 @@ impl Store {
         reference: &str,
         version: Option<u64>,
         expected_id: Option<&str>,
-        preview: bool,
+        mode: PartRead,
     ) -> Result<Option<DatasetRecords>, StoreError> {
         let Some(dataset) = self.dataset(workspace, reference).await? else {
             return Ok(None);
@@ -621,18 +776,12 @@ impl Store {
         }
         let mut client = self.db().await?;
         let tx = client.transaction().await?;
-        if preview {
+        if !matches!(mode, PartRead::Full) {
             Self::check_read_size(&tx, &id, version as i32).await?;
         }
         let records = segments::merge(
-            self.read_parts_for_version(
-                &tx,
-                workspace,
-                &id,
-                version as i32,
-                preview.then_some(32 * 1024 * 1024),
-            )
-            .await?,
+            self.read_parts_for_version(&tx, workspace, &id, version as i32, mode)
+                .await?,
         );
         tx.commit().await?;
         Ok(Some(DatasetRecords {
@@ -922,6 +1071,7 @@ impl Store {
             | Err(
                 StoreError::PreviewTooLarge
                 | StoreError::InvalidPart
+                | StoreError::EncryptedDataset
                 | StoreError::Unsupported
                 | StoreError::NotFound,
             ) => Ok(None),
@@ -1023,7 +1173,14 @@ impl Store {
                 .await?;
             if inserted == 1 {
                 let (dataset, _) = self
-                    .append_batch(&tx, ws, &id, records, (Some(&key), Some(digest)), true)
+                    .append_batch(
+                        &tx,
+                        ws,
+                        &id,
+                        records,
+                        (Some(&key), Some(digest)),
+                        Append::Push,
+                    )
                     .await?;
                 tx.commit().await?;
                 return Ok(Some(dataset));
@@ -1057,13 +1214,42 @@ impl Store {
         metadata: Value,
         identity: (Option<&str>, Option<&str>),
     ) -> Result<(Value, bool), StoreError> {
+        self.push_with_mode(ws, name, records, metadata, identity, Append::Push)
+            .await
+    }
+
+    /// Trusted Cloud rollout entry point. This decision never comes from client metadata.
+    pub async fn push_encrypted_batch(
+        &self,
+        ws: &str,
+        name: &str,
+        records: &[Value],
+        metadata: Value,
+        identity: (Option<&str>, Option<&str>),
+    ) -> Result<(Value, bool), StoreError> {
+        if self.workspace_objects.is_none() {
+            return Err(StoreError::Unavailable);
+        }
+        self.push_with_mode(ws, name, records, metadata, identity, Append::EncryptedPush)
+            .await
+    }
+
+    async fn push_with_mode(
+        &self,
+        ws: &str,
+        name: &str,
+        records: &[Value],
+        metadata: Value,
+        identity: (Option<&str>, Option<&str>),
+        mode: Append,
+    ) -> Result<(Value, bool), StoreError> {
         let mut client = self.db().await?;
         let tx = client.transaction().await?;
         let id:String=tx.query_one("INSERT INTO grad_datasets AS d(id,workspace_id,name,metadata,created_at,updated_at)
             VALUES($1,$2,$3,$4,now(),now()) ON CONFLICT(workspace_id,name) DO UPDATE SET name=EXCLUDED.name RETURNING id",
             &[&new_id("ds"),&ws,&name,&metadata]).await?.try_get(0)?;
         let (mut result, outcome) = self
-            .append_batch(&tx, ws, &id, records, identity, true)
+            .append_batch(&tx, ws, &id, records, identity, mode)
             .await?;
         let replayed = outcome == WriteOutcome::Replay;
         if !replayed && metadata.as_object().is_some_and(|m| !m.is_empty()) {

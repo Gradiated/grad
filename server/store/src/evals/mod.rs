@@ -156,6 +156,9 @@ impl Store {
         }
         let dataset = config["dataset_id"].as_str().ok_or(StoreError::NotFound)?;
         crate::datasets::lock_input(tx, workspace, dataset).await?;
+        if Self::inline_only(tx, dataset).await? {
+            return Err(StoreError::EncryptedDataset);
+        }
         if let Some(base) = config["baseline_eval"]["id"].as_str() {
             tx.query_opt(
                 "SELECT e.id FROM grad_evals e JOIN grad_jobs j USING(id)

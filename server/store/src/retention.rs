@@ -102,9 +102,19 @@ impl Store {
         if self.queue_version_purge && uuid::Uuid::parse_str(ws).is_ok() {
             crate::purge::record_deletion(tx, ws, id).await?;
         }
+        // Preserve the immutable version for trusted cleanup. Legacy blob
+        // maintenance selects only due entries and cannot delete these objects.
+        tx.execute(
+            "INSERT INTO grad_content_cleanup(key,queued_at)
+             SELECT key,'infinity'::timestamptz FROM grad_dataset_parts
+             WHERE dataset_id=$1 AND starts_with(key,'/encrypted/')
+             ON CONFLICT (key) DO NOTHING",
+            &[&id],
+        )
+        .await?;
         tx.execute("INSERT INTO grad_content_cleanup(key)
           SELECT CASE WHEN position('/' in key)=0 THEN $2||'/'||key ELSE key END
-          FROM grad_dataset_parts WHERE dataset_id=$1 AND key IS NOT NULL
+          FROM grad_dataset_parts WHERE dataset_id=$1 AND key IS NOT NULL AND NOT starts_with(key,'/encrypted/')
           UNION SELECT key FROM grad_dataset_fold_files f JOIN grad_dataset_folds d ON d.id=f.fold_id WHERE d.dataset_id=$1
           ON CONFLICT (key) DO UPDATE SET queued_at=now(),orphan_before=NULL,missing_since=NULL", &[&id,&crate::blobs::hash(ws)]).await?;
         tx.execute("UPDATE grad_jobs SET input_expired=true WHERE id IN (SELECT id FROM grad_runs WHERE dataset_id=$1)",&[&id]).await?;

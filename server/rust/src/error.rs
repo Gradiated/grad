@@ -177,6 +177,16 @@ impl From<StoreError> for Problem {
                 "Source removed",
                 "The source no longer owns this sync.",
             ),
+            StoreError::EncryptedDataset => Self::new(
+                StatusCode::CONFLICT,
+                "encrypted_dataset",
+                "Encrypted dataset",
+                "This operation does not yet support encrypted dataset parts.",
+            ),
+            StoreError::EncryptedAppendTooLarge => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY, "encrypted_dataset_too_large", "Encrypted dataset limit exceeded",
+                "This write exceeds the encrypted dataset limit of 100,000 input rows or 32 MiB of stored or decoded data.",
+            ),
             StoreError::PreviewTooLarge => Self::new(
                 StatusCode::UNPROCESSABLE_ENTITY, "dataset_preview_too_large", "Dataset preview unavailable",
                 "This version exceeds the preview limit of 100,000 input rows or 32 MiB of stored parts.",
@@ -323,4 +333,14 @@ fn invalid_usage_and_unreadable_records_have_distinct_responses() {
     let record = Problem::from(StoreError::InvalidRecord);
     assert_eq!(record.status, StatusCode::INTERNAL_SERVER_ERROR);
     assert_eq!(record.code(), "internal_error");
+}
+
+#[test]
+fn encrypted_dataset_requires_a_compatible_operation() {
+    let problem = Problem::from(StoreError::EncryptedDataset);
+    assert_eq!(problem.status, StatusCode::CONFLICT);
+    assert_eq!(problem.code(), "encrypted_dataset");
+    let limit = Problem::from(StoreError::EncryptedAppendTooLarge);
+    assert_eq!(limit.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(limit.code(), "encrypted_dataset_too_large");
 }

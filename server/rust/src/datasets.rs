@@ -226,7 +226,7 @@ pub(super) async fn records(
     let page = q.page()?;
     let dataset = state
         .store
-        .preview_records(ws, &name, page.version)
+        .page_records(ws, &name, page.version)
         .await?
         .ok_or_else(|| missing(&name))?;
     let result =

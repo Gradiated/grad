@@ -31,6 +31,62 @@ with a pure-JS Parquet reader (`hyparquet`) using S3 range reads.
 - JSONL exists only at the edges: push, import and download. Downloads default to JSONL and
   take `format="parquet"`.
 
+## Optional Cloud storage for inline parts
+
+A trusted Cloud caller can inject `WorkspaceObjects` with `Store::with_workspace_objects`
+on an isolated store. Auth-only stores reject this at setup. No server configuration enables it. The adapter handles encryption
+and authentication outside Grad. It receives the workspace UUID, object kind, lowercase
+SHA-256 and length of the plaintext Parquet bytes. Reads also require the workspace key
+version and immutable S3 version ID returned by the write.
+
+Only an explicit `Store::push_encrypted_batch` starts encrypted writes to a dataset.
+Installing the adapter leaves ordinary pushes, training snapshots and worker imports
+unchanged. Wait for pending versions and active consumers, including eval writebacks,
+to finish before opting in. Replaying a plaintext batch through the encrypted
+writer returns a conflict. An existing plaintext part cannot serve as proof
+of encrypted publication. Migrate existing parts separately.
+Once a dataset has encrypted parts, every new inline part must use the adapter.
+Worker imports, provider syncs and evals are rejected before queueing. A scheduled
+sync pauses its source without blocking other sources.
+The writer checks the combined preview budget (100,000 rows, 32 MiB stored and
+32 MiB decoded) before publishing an object. Exceeding the limit returns
+HTTP 422 with code `encrypted_dataset_too_large`.
+
+For these parts, `grad_dataset_parts.key` holds `/encrypted/v1/` followed by a JSON
+reference. The leading slash excludes it from regular object access and signing.
+The row digest still identifies records for deduplication. The records endpoint can
+read mixed histories. Missing adapters, invalid references, and mismatched plaintext
+fail the read. A missing pinned object or failed integrity check is an invalid
+part internally. The API returns a generic internal error to avoid exposing
+storage details. Each adapter read or write times out after ten seconds and
+returns unavailable. The adapter must enforce any earlier grant expiry.
+
+PostgreSQL retains the visible record count for each ready version after merging
+updates. Reading that count, readiness or version needs no object access. Dataset
+names, arbitrary dataset metadata and object sizes and digests also remain visible
+in the catalog. Treat user-supplied metadata as potentially sensitive. Do not copy
+row payloads or row attributes there to accelerate queries.
+
+Filtered counts and folds need the underlying Parquet data. DuckDB cannot read these
+encrypted objects directly. Keep encrypted writes disabled for production until
+authorized workers can read pinned Parquet through a trusted decrypting reader,
+protect temporary spill and encrypt derived output. Worker folds, training plans
+and exports currently reject encrypted parts.
+
+Before upload, the writer commits a unique `/encrypted/pending/` entry to
+`grad_content_cleanup` with the workspace, kind, length and digest. Budget up to two
+extra PostgreSQL connections per encrypted writer pool. They open on demand
+and are shared by all clones, independently of publishing transactions.
+The two-second insert timeout starts after the pool supplies a connection.
+Publication clears the entry in the transaction that saves the version reference.
+A failed upload, lost response or rollback leaves a reconciliation candidate.
+A candidate is not permission to delete content. Resolve the immutable version
+and check all live references first. Both pending entries and deleted object
+references stay in the cleanup queue with an infinite deadline
+so legacy maintenance never processes them. Before rollout, Cloud needs a service
+adapter, trusted version cleanup and reconciliation of failed publications. Upload
+staging, artifact and checkpoint storage still use their existing paths.
+
 ## Records and the merge rule
 
 A `DatasetRecord` (`spec/openapi.yaml`) can include versioned provider data in
