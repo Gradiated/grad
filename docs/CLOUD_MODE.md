@@ -318,7 +318,8 @@ Use `artifacts:pin` when publishing to Cloud. For interactive trainer exports up
 ## Integrations
 
 Cloud training continues to report metrics to Grad. W&B and MLflow export is paused.
-Plans and new runs that specify loggers include a warning. The server keeps the
+Plans and new runs that specify loggers still require a matching integration and
+include a warning. Omit loggers to skip this validation. The server keeps the
 integration references with the run and removes logger configuration from every
 GPU training claim, including retries of older jobs. It skips credential resolution
 for these claims. Self-hosted managed workers retain direct export.

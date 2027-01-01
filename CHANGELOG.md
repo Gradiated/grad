@@ -9,8 +9,7 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ### Breaking changes
 
-- Cloud training keeps metrics in Grad and pauses W&B and MLflow export to keep integration credentials off GPU workers.
-
+- **Cloud training loggers.** Metrics stay in Grad while W&B and MLflow export is paused to keep credentials off GPU workers. [#378](https://github.com/Gradiated/grad/pull/378)
 - **Run planning.** `POST /v1/runs/plan` now checks `Idempotency-Key`. A conflicting key returns 422. Omit the header for an independent quote.
 
 ### Added

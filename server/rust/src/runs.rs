@@ -387,24 +387,50 @@ pub(super) async fn plan(
             if dataset.is_some_and(|d| d["id"] == id) {
                 return Err(error.into());
             }
-            return Ok(Json(replay_plan(&run)));
+            replay_plan(&run)
         }
         (Err(error), _) => return Err(error.into()),
     };
-    if let Some(loggers) = plan["resolved_config"]
-        .get_mut("loggers")
-        .and_then(Value::as_array_mut)
-    {
-        for entry in loggers {
-            if let Some(spec) = entry.as_object_mut() {
-                spec.remove("integration_id");
-            }
-        }
-    }
+    redact_plan_loggers(&mut plan);
     let fields = plan.as_object_mut().ok_or_else(Problem::internal)?;
     fields.remove("project_id");
     fields.remove("price_version");
     Ok(Json(plan))
+}
+
+fn redact_plan_loggers(plan: &mut Value) {
+    for field in ["resolved_config", "existing_run_config"] {
+        if let Some(loggers) = plan
+            .get_mut(field)
+            .and_then(|config| config.get_mut("loggers"))
+            .and_then(Value::as_array_mut)
+        {
+            for entry in loggers {
+                if let Some(spec) = entry.as_object_mut() {
+                    spec.remove("integration_id");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn plans_omit_internal_logger_bindings_without_mutating_the_run() {
+    use serde_json::json;
+    let run = json!({"resolved_config":{"loggers":[{"kind":"wandb","integration_id":"old"}]}});
+    let mut plan = replay_plan(&run);
+    redact_plan_loggers(&mut plan);
+    for field in ["existing_run_config", "resolved_config"] {
+        assert_eq!(plan[field]["loggers"], json!([{"kind":"wandb"}]));
+    }
+    assert_eq!(
+        run["resolved_config"]["loggers"][0]["integration_id"],
+        "old"
+    );
+    let mut quote = json!({"resolved_config":run["resolved_config"]});
+    redact_plan_loggers(&mut quote);
+    assert!(quote.get("existing_run_config").is_none());
+    assert_eq!(quote["resolved_config"], plan["resolved_config"]);
 }
 
 // A replay starts no training. The zero estimates describe additional work,
