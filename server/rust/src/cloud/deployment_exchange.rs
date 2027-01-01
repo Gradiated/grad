@@ -88,7 +88,7 @@ fn product_audience_allowed(raw: &str) -> bool {
         LazyLock::new(|| Regex::new(r"(?i)^([a-z0-9._-]+|\[[0-9a-f:.]+\])(:[0-9]*)?$").unwrap());
 
     let value = raw.trim();
-    if value.is_empty() || value.chars().any(char::is_control) {
+    if value.is_empty() || value != raw || raw.chars().any(char::is_control) {
         return false;
     }
     let scheme = SCHEME.find(value);

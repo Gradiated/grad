@@ -140,6 +140,16 @@ multiple audiences and reserves the private service name across cluster
 domains. The product API requires a pod binding and expiration. A legacy
 service-account Secret cannot authenticate this flow.
 
+Before upgrading a product-only installation, check the exact audience in
+`cloud.tokenEndpointAudience` or the manually mounted projection against the
+issuer configuration. Helm and Grad reject surrounding whitespace and control
+characters. Use literal ASCII hostnames without userinfo or percent encoding
+to avoid ambiguous spellings of the private service. For an internationalized
+domain, configure the same ASCII (Punycode) audience on both sides before
+upgrading. Bare names containing `@`, `%` or backslashes are also rejected.
+Opaque URIs such as `mailto:svc@example.org` and `urn:service:product` remain
+valid. The default product audience needs no change.
+
 For the `training/grad-server` ServiceAccount, set Helm
 `cloud.delegationCAConfigMap` to an immutable ConfigMap containing the
 private service's public `ca.crt`. Helm mounts it with a separate 600-second

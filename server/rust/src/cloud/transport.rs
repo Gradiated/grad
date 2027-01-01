@@ -100,9 +100,15 @@ pub(super) async fn request_token(
         .await
         .map_err(|_| Problem::unavailable())?;
     if !projection_allowed(&assertion, expected) {
-        static WARN: std::sync::Once = std::sync::Once::new();
-        WARN.call_once(|| {
-            eprintln!("Cloud rejected a local assertion before exchange. Check the projected token and its single destination audience.");
+        static PRODUCT_WARN: std::sync::Once = std::sync::Once::new();
+        static PRIVATE_WARN: std::sync::Once = std::sync::Once::new();
+        let (warning, destination) = if private {
+            (&PRIVATE_WARN, "private")
+        } else {
+            (&PRODUCT_WARN, "product")
+        };
+        warning.call_once(|| {
+            eprintln!("Grad refused to send the {destination} assertion. Check the projected token and its single destination audience.");
         });
         return Err(Problem::unavailable());
     }

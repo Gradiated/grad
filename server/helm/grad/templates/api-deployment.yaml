@@ -6,7 +6,10 @@
 {{- $delegation := .Values.cloud.delegationCAConfigMap -}}
 {{- if .Values.cloud.tokenUrl -}}
 {{- /* Match product_audience_allowed in Grad. Check the name independently of the port. */ -}}
-{{- $audience := trim (default "" .Values.cloud.tokenEndpointAudience) -}}
+{{- $audience := default "" .Values.cloud.tokenEndpointAudience -}}
+{{- if not $audience -}}
+{{- fail "Invalid cloud.tokenEndpointAudience (required with cloud.tokenUrl)" -}}
+{{- end -}}
 {{- $scheme := regexFind `^[A-Za-z][A-Za-z0-9+.-]*:` $audience -}}
 {{- $prefix := ternary (printf "%s//" $scheme) "" (hasPrefix "//" (trimPrefix $scheme $audience)) -}}
 {{- $authority := regexFind `^[^/?#]*` (trimPrefix $prefix $audience) -}}
@@ -17,7 +20,7 @@
 {{- $missingHost := and (regexMatch `(?i)^(https?|wss?|ftp):` $audience) (or (not $prefix) (not $authority)) -}}
 {{- $badHost := and $prefix $authority (not (regexMatch `^([A-Za-z0-9._-]+|\[[0-9A-Fa-f:.]+\])(:[0-9]*)?$` $authority)) -}}
 {{- $badBare := and (not $prefix) (not $scheme) (regexMatch `[^\x00-\x7f]|[%@\\]` $authority) -}}
-{{- if or (not $audience) (regexMatch `\p{Cc}` $audience) $missingHost $badHost $badBare -}}
+{{- if or (ne $audience (trim $audience)) (regexMatch `\p{Cc}` $audience) $missingHost $badHost $badBare -}}
 {{- fail "Invalid cloud.tokenEndpointAudience" -}}
 {{- end -}}
 {{- end -}}
@@ -358,7 +361,7 @@ spec:
           projected:
             sources:
               - serviceAccountToken:
-                  audience: {{ required "cloud.tokenEndpointAudience is required with cloud.tokenUrl" .Values.cloud.tokenEndpointAudience | quote }}
+                  audience: {{ .Values.cloud.tokenEndpointAudience | quote }}
                   expirationSeconds: 3600
                   path: token
         {{- end }}
