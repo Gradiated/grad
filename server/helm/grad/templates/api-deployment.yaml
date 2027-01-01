@@ -3,6 +3,26 @@
 {{- $hpa := .Values.api.autoscaling -}}
 {{- $multi := or (gt (int .Values.api.replicaCount) 1) (and $hpa.enabled (gt (int $hpa.maxReplicas) 1)) -}}
 {{- $env := .Values.api.env | default dict -}}
+{{- $delegation := .Values.cloud.delegationCAConfigMap -}}
+{{- if or (hasKey $env "GRAD_CLOUD_DELEGATION_CA_FILE") (hasKey $env "GRAD_CLOUD_DELEGATION_ASSERTION_FILE") -}}
+{{- fail "Use cloud.delegationCAConfigMap instead of api.env for private deployment exchange" -}}
+{{- end -}}
+{{- if $delegation -}}
+{{- if or (ne .Values.api.authMode "cloud") (not .Values.cloud.internalApiUrl) (not .Values.cloud.jwtIssuer) (ne .Values.cloud.clientId "service:grad") -}}
+{{- fail "Private deployment exchange requires Cloud mode, cloud.internalApiUrl, cloud.jwtIssuer and service:grad" -}}
+{{- end -}}
+{{- if or (ne .Release.Namespace "training") (ne (include "grad.apiServiceAccount" .) "grad-server") -}}
+{{- fail "Private deployment exchange requires the training/grad-server ServiceAccount" -}}
+{{- end -}}
+{{- if eq .Values.cloud.tokenEndpointAudience "https://auth.gradiated.svc/api/auth/oauth2/token" -}}
+{{- fail "Keep cloud.tokenEndpointAudience on the product issuer" -}}
+{{- end -}}
+{{- range $key := list "AUTH_MODE" "GRAD_CLOUD_CLIENT_ID" "GRAD_CLOUD_CLIENT_ASSERTION_FILE" "GRAD_CLOUD_TOKEN_URL" "GRAD_CLOUD_JWT_ISSUER" "CLOUD_INTERNAL_API_URL" -}}
+{{- if hasKey $env $key -}}
+{{- fail (printf "Private deployment exchange does not support api.env.%s overrides" $key) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
 {{- $mcp := ne (default "off" .Values.cloud.mcpIssuerMode) "off" -}}
 {{- if or (hasKey $env "GRAD_CLOUD_MCP_ISSUER_MODE") (hasKey $env "GRAD_CLOUD_MCP_JWKS_FILE") -}}
 {{- fail "Use cloud.mcpIssuerMode and cloud.mcpJwksConfigMap instead of api.env for MCP delegation" -}}
@@ -182,6 +202,10 @@ spec:
             - {name: GRAD_CLOUD_CLIENT_ID, value: {{ required "cloud.clientId is required with cloud.tokenUrl" $.Values.cloud.clientId | quote }}}
             - {name: GRAD_CLOUD_CLIENT_ASSERTION_FILE, value: /var/run/secrets/gradiated/token-endpoint/token}
             {{- end }}
+            {{- if $delegation }}
+            - {name: GRAD_CLOUD_DELEGATION_CA_FILE, value: /var/run/secrets/gradiated/delegation/ca.crt}
+            - {name: GRAD_CLOUD_DELEGATION_ASSERTION_FILE, value: /var/run/secrets/gradiated/delegation/token}
+            {{- end }}
             {{- if $mcp }}
             - {name: GRAD_CLOUD_MCP_ISSUER_MODE, value: {{ .Values.cloud.mcpIssuerMode | quote }}}
             - {name: GRAD_CLOUD_MCP_JWKS_FILE, value: /etc/grad/mcp/jwks.json}
@@ -264,12 +288,27 @@ spec:
             {{- if .Values.cloud.tokenUrl }}
             - {name: token-endpoint, mountPath: /var/run/secrets/gradiated/token-endpoint, readOnly: true}
             {{- end }}
+            {{- if $delegation }}
+            - {name: delegation, mountPath: /var/run/secrets/gradiated/delegation, readOnly: true}
+            {{- end }}
             {{- if $mcp }}
             - {name: mcp-jwks, mountPath: /etc/grad/mcp, readOnly: true}
             {{- end }}
       volumes:
         - name: tmp
           emptyDir: {}
+        {{- if $delegation }}
+        - name: delegation
+          projected:
+            sources:
+              - configMap:
+                  name: {{ $delegation | quote }}
+                  items: [{key: ca.crt, path: ca.crt}]
+              - serviceAccountToken:
+                  audience: "https://auth.gradiated.svc/api/auth/oauth2/token"
+                  expirationSeconds: 600
+                  path: token
+        {{- end }}
         {{- if $mcp }}
         - name: mcp-jwks
           configMap:

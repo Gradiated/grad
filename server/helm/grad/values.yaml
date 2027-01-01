@@ -238,6 +238,9 @@ cloud:
   # Use a new immutable ConfigMap name per public jwks.json revision.
   mcpIssuerMode: "off"
   mcpJwksConfigMap: ""
+  # Only after the private issuer and product receivers are ready. Use a
+  # versioned, immutable ConfigMap with ca.crt for deployment exchanges.
+  delegationCAConfigMap: ""
   # Billing base URL (/check, /usage-events) and the price list URL.
   billingUrl: ""
   pricesUrl: ""

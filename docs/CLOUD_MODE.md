@@ -15,9 +15,10 @@ Cloud mode configures `grad-server` as the training plane for Gradiated Cloud. E
 | `GRAD_CLOUD_JWT_ISSUER` | `AUTH_MODE=cloud` | Expected `iss` claim (the product API's URL, e.g. `https://api.gradiated.com`). |
 | `GRAD_CLOUD_TRAINING_AUDIENCE` | `AUTH_MODE=cloud` | The `aud` of access tokens for grad, its resource URI. Default: `GRAD_CLOUD_JWT_ISSUER`. |
 | `GRAD_CLOUD_USER_CLIENTS` | `AUTH_MODE=cloud` | Comma-separated client IDs for direct user tokens. When unset, grad-server allows `grad-cli` and `gradiated-console`. An explicitly empty environment variable rejects all direct clients. Helm omits the variable when `cloud.userClients` is empty. MCP delegation is checked separately. |
-| `GRAD_CLOUD_TOKEN_URL` | service tokens | The product API's OAuth token endpoint, on its private in-cluster training listener, because the product accepts a service-account assertion only there: `http://api-training-internal.gradiated.svc:3005/api/auth/oauth2/token`. grad-server gets a client-credentials token there for every call to the product's internal API, one scope per call, on the internal resource `GRAD_CLOUD_INTERNAL_AUDIENCE` (see [Service tokens to the product](#service-tokens-to-the-product)). `BILLING_MODE=cloud` requires it. It also exchanges a first-party user's token (`grad-cli`, the console) there for a delegated one (`models:read` for deployment reads, `models:deploy` for model changes, `playground:issue` for playground credentials, `keys:manage` for `/v1/keys`). Set with `GRAD_CLOUD_CLIENT_ASSERTION_FILE`: a kubelet-projected, pod-bound token with audience `https://api.gradiated.com/api/auth/oauth2/token`. Helm `cloud.tokenUrl`. |
+| `GRAD_CLOUD_TOKEN_URL` | service tokens | The product API's OAuth token endpoint, on its private in-cluster training listener, because the product accepts a service-account assertion only there: `http://api-training-internal.gradiated.svc:3005/api/auth/oauth2/token`. grad-server gets a client-credentials token there for every call to the product's internal API, one scope per call, on the internal resource `GRAD_CLOUD_INTERNAL_AUDIENCE` (see [Service tokens to the product](#service-tokens-to-the-product)). `BILLING_MODE=cloud` requires it. By default it also exchanges a first-party user's token (`grad-cli`, the console) there for a delegated one (`models:read` for deployment reads, `models:deploy` for model changes, `playground:issue` for playground credentials, `keys:manage` for `/v1/keys`). Set with `GRAD_CLOUD_CLIENT_ASSERTION_FILE`: a kubelet-projected, pod-bound token with audience `https://api.gradiated.com/api/auth/oauth2/token`. Helm `cloud.tokenUrl`. |
 | `GRAD_CLOUD_CLIENT_ID` | service tokens | grad-server's OAuth client, default `service:grad` (Helm `cloud.clientId`). |
 | `GRAD_CLOUD_CLIENT_ASSERTION_FILE` | service tokens | The projected service-account token grad-server authenticates with (audience: the token endpoint), re-read on every request because the kubelet rotates it. Helm mounts it with `cloud.tokenEndpointAudience`. No stored secret. |
+| `GRAD_CLOUD_DELEGATION_CA_FILE`, `GRAD_CLOUD_DELEGATION_ASSERTION_FILE` | Optional pair | Absolute paths to a dedicated TLS CA bundle and a separate, rotating pod assertion for [private deployment exchanges](#private-deployment-exchanges). Omit both to keep using product OAuth. |
 | `GRAD_CLOUD_INTERNAL_AUDIENCE` | service tokens | The product's internal routes' resource URI. Default: `GRAD_CLOUD_JWT_ISSUER` + `/internal`. |
 | `BILLING_MODE=cloud` | billing | Enables balance checks, price list sync, and usage event export. |
 | `GRAD_CLOUD_BILLING_URL` | `BILLING_MODE=cloud` | Internal billing API base URL (`POST /check` and `POST /usage-events`). |
@@ -123,9 +124,35 @@ After `grad login`, `grad keys create --name NAME [--expires-in 30d]`, `grad key
 - The product stores the `Idempotency-Key` on the key. A create retried with the same one (say, after a slow product response) gets `409 idempotency_replay_unavailable` and makes no second key; the first key's secret is gone, so list the keys and revoke it if you do not have it. Members may revoke only their own keys (`403`); a missing key, or one in another workspace, is `404 key_not_found`.
 - Product API errors pass through with their status and code. Unreachable, or a product 401 or 5xx, is `503`.
 
+### Private deployment exchanges
+
+Enable only after every private issuer replica supports `models:read`,
+`models:deploy` and `playground:issue`, and every product receiver accepts
+these private grants. Verify that network policy permits the Grad API to
+reach `https://auth.gradiated.svc:3445/api/auth/oauth2/token`. The training
+audience must equal the product issuer and the resource must be that issuer
+plus `/internal`. Keep the existing product OAuth settings for `keys:manage`
+and all client credentials.
+
+For the `training/grad-server` ServiceAccount, set Helm
+`cloud.delegationCAConfigMap` to an immutable ConfigMap containing the
+private service's public `ca.crt`. Helm mounts it with a separate 600-second
+assertion for audience `https://auth.gradiated.svc/api/auth/oauth2/token`.
+Grad reads the CA at startup and the assertion on every exchange. The client
+uses only this CA and never follows redirects, uses a proxy or falls back to
+the product endpoint on failure. A partial or unreadable pair fails startup.
+
+Canary all three operations with a direct login in a test workspace and
+check key management and service calls separately. Rotate the CA with
+overlapping trust bundles and a new ConfigMap name per rollout. To roll
+back while product exchange still supports all three scopes, clear
+`cloud.delegationCAConfigMap` and drain private senders before removing
+private verification. If product exchange has been retired, restore and
+verify product support on the issuer and receivers first.
+
 ### Migrating MCP delegation
 
-Only the `training:mcp` delegation can use `https://auth.gradiated.svc`. The private token must also have `azp=service:mcp`, a token ID, a start time and a lifetime of at most 300 seconds. A five-second clock allowance applies to start times only. Credentials with additional resource or sender restrictions are rejected. Direct logins and internal service grants continue to require the product issuer. Deployment and key management require a direct login.
+For inbound requests, only the `training:mcp` delegation can use `https://auth.gradiated.svc`. The private token must also have `azp=service:mcp`, a token ID, a start time and a lifetime of at most 300 seconds. A five-second clock allowance applies to start times only. Credentials with additional resource or sender restrictions are rejected. Direct logins and internal service grants continue to require the product issuer. Deployment and key management require a direct login.
 
 With Helm, set `api.authMode=cloud`, `cloud.mcpIssuerMode` and `cloud.mcpJwksConfigMap` together. The ConfigMap in the Grad namespace must contain only the private issuer's **public** key set under `jwks.json`. Use a new immutable ConfigMap name for each revision so the API pods restart and load it. Leave the mode at `"off"` and the name empty until the verifier is deployed.
 
