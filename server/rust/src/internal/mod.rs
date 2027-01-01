@@ -153,7 +153,13 @@ impl WorkerAuth {
             ));
         }
         if !self.has_importer(keys, true) {
-            eprintln!("WARNING: No dedicated Cloud import worker is configured. Queued imports and source syncs will stall. Configure a trusted CPU pool with import permission and no train or trainer permission.");
+            use std::io::Write;
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "WARNING: No dedicated Cloud import worker is configured. \
+                 Queued imports and source syncs will stall. Configure a trusted CPU pool \
+                 with import permission and no train or trainer permission."
+            );
         }
         Ok(())
     }
