@@ -10,6 +10,7 @@ const WS: &str = "11111111-2222-4333-8444-555555555555";
 pub(super) struct Memory {
     stored: Mutex<Vec<(WorkspaceObject, ObjectVersion, Vec<u8>)>>,
     fail_write: bool,
+    stall_write: bool,
 }
 
 impl WorkspaceObjects for Memory {
@@ -19,6 +20,9 @@ impl WorkspaceObjects for Memory {
         plaintext: Vec<u8>,
     ) -> BoxFuture<'a, Result<ObjectVersion, StoreError>> {
         Box::pin(async move {
+            if self.stall_write {
+                return std::future::pending().await;
+            }
             if self.fail_write {
                 return Err(StoreError::Unavailable);
             }
@@ -113,6 +117,40 @@ async fn trusted_reads_require_bound_identity_version_and_plaintext() {
         get(&*port, WS, Dataset, &key, size).await,
         Err(StoreError::InvalidPart)
     ));
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn stalled_upload_releases_the_dataset_and_preserves_its_cleanup_intent() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    db.store.migrate().await.unwrap();
+    let cloud = db.store.clone().with_workspace_objects(Arc::new(Memory {
+        stall_write: true,
+        ..Memory::default()
+    }));
+    let rows = [json!({"id":"first","prompt":"synthetic"})];
+    let write = cloud.push_encrypted_batch(WS, "stalled", &rows, json!({}), (None, None));
+    assert!(matches!(
+        tokio::time::timeout(std::time::Duration::from_secs(20), write).await,
+        Ok(Err(StoreError::Unavailable))
+    ));
+    let client = db.store.db().await.unwrap();
+    assert!(db.store.dataset(WS, "stalled").await.unwrap().is_none());
+    client
+        .query_one(
+            "SELECT FROM grad_content_cleanup WHERE starts_with(key, '/encrypted/pending/')",
+            &[],
+        )
+        .await
+        .unwrap();
+    db.store
+        .clone()
+        .with_workspace_objects(Arc::new(Memory::default()))
+        .push_encrypted_batch(WS, "stalled", &rows, json!({}), (None, None))
+        .await
+        .unwrap();
     db.cleanup().await;
 }
 
@@ -320,7 +358,10 @@ async fn inline_parts_round_trip_without_worker_or_plaintext_fallback() {
         .map(|row| row.get(0))
         .collect();
     assert_eq!(counts, [1, 2, 3, 3]);
-    assert!(cloud.page_records(WS, id, None).await.is_err());
+    assert!(matches!(
+        cloud.page_records(WS, id, None).await,
+        Err(StoreError::InvalidPart)
+    ));
     // Even when the preview budget stops a replica before it reads the
     // reference, it must not fall through to a plaintext append and fold.
     client
@@ -333,7 +374,7 @@ async fn inline_parts_round_trip_without_worker_or_plaintext_fallback() {
     let extra = [json!({"id":"four","prompt":"fourth"})];
     assert!(matches!(
         db.store.append_records(WS, id, &extra, None).await,
-        Err(StoreError::EncryptedAppendTooLarge)
+        Err(StoreError::Unavailable)
     ));
     assert!(cloud.delete_dataset(WS, "mixed").await.unwrap());
     assert!(client

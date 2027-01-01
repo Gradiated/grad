@@ -13564,7 +13564,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/Problem"
         "422":
-          description: Validation failed.
+          description: Validation failed. An encrypted dataset that would exceed the inline write limits returns encrypted_dataset_too_large.
           content:
             application/problem+json:
               schema:
