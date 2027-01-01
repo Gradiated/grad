@@ -41,9 +41,11 @@ version and immutable S3 version ID returned by the write.
 
 Only an explicit `Store::push_encrypted_batch` starts encrypted writes to a dataset.
 Installing the adapter leaves ordinary pushes, training snapshots and worker imports
-unchanged. Wait for pending versions and imports to finish before opting in. Replaying a
-plaintext batch does not migrate it. Once a dataset has encrypted parts, every new
-inline part must use the adapter. Worker imports are rejected before queueing.
+unchanged. Wait for pending versions and active consumers, including eval writebacks,
+to finish before opting in. Replaying a plaintext batch does not migrate it.
+Once a dataset has encrypted parts, every new inline part must use the adapter.
+Worker imports, provider syncs and evals are rejected before queueing. A scheduled
+sync pauses its source without blocking other sources.
 The writer checks the combined preview budget (100,000 rows, 32 MiB stored and
 32 MiB decoded) before publishing an object.
 

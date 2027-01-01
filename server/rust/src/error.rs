@@ -177,7 +177,10 @@ impl From<StoreError> for Problem {
                 "Source removed",
                 "The source no longer owns this sync.",
             ),
-            StoreError::EncryptedDataset => Self::unsupported(
+            StoreError::EncryptedDataset => Self::new(
+                StatusCode::CONFLICT,
+                "encrypted_dataset",
+                "Encrypted dataset",
                 "This operation does not yet support encrypted dataset parts.",
             ),
             StoreError::EncryptedAppendTooLarge => Self::invalid(
@@ -329,4 +332,11 @@ fn invalid_usage_and_unreadable_records_have_distinct_responses() {
     let record = Problem::from(StoreError::InvalidRecord);
     assert_eq!(record.status, StatusCode::INTERNAL_SERVER_ERROR);
     assert_eq!(record.code(), "internal_error");
+}
+
+#[test]
+fn encrypted_dataset_requires_a_compatible_operation() {
+    let problem = Problem::from(StoreError::EncryptedDataset);
+    assert_eq!(problem.status, StatusCode::CONFLICT);
+    assert_eq!(problem.code(), "encrypted_dataset");
 }

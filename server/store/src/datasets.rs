@@ -322,11 +322,7 @@ impl Store {
 
     // Called with the dataset locked. Worker imports and pending appends cannot
     // replace or fold encrypted history, even on a replica without the adapter.
-    pub(crate) async fn inline_only(
-        &self,
-        tx: &Transaction<'_>,
-        id: &str,
-    ) -> Result<bool, StoreError> {
+    pub(crate) async fn inline_only(tx: &Transaction<'_>, id: &str) -> Result<bool, StoreError> {
         Ok(tx
             .query_opt(
                 "SELECT FROM grad_dataset_parts WHERE dataset_id=$1 AND version IS NOT NULL
@@ -379,19 +375,22 @@ impl Store {
             }
             // Installing the Cloud reader must not change the format of ordinary
             // pushes or training snapshots. Once opted in, never downgrade.
-            let encrypted = mode == Append::EncryptedPush || self.inline_only(tx, id).await?;
+            let inline_only = Self::inline_only(tx, id).await?;
+            let encrypted = inline_only || mode == Append::EncryptedPush;
             if encrypted && current != ready {
                 return Err(StoreError::DatasetBusy);
             }
-            if mode == Append::EncryptedPush {
-                let importing = tx
+            // The dataset lock serializes the first encrypted part with worker
+            // admission. In particular, an eval may still need to write scores.
+            if encrypted && !inline_only {
+                let active = tx
                     .query_opt(
-                        "SELECT FROM grad_jobs WHERE workspace_id=$1 AND kind='import'
-                     AND status IN ('queued','running') AND payload->>'dataset_id'=$2 LIMIT 1",
+                        "SELECT FROM grad_dataset_consumers WHERE workspace_id=$1
+                         AND dataset_id=$2 AND last_use='infinity' LIMIT 1",
                         &[&workspace, &id],
                     )
                     .await?;
-                if importing.is_some() {
+                if active.is_some() {
                     return Err(StoreError::DatasetBusy);
                 }
             }
@@ -677,7 +676,7 @@ impl Store {
                         let port = self
                             .workspace_objects
                             .as_deref()
-                            .ok_or(StoreError::Storage)?;
+                            .ok_or(StoreError::Unavailable)?;
                         workspace_objects::get(
                             port,
                             ws,
@@ -1070,6 +1069,7 @@ impl Store {
             | Err(
                 StoreError::PreviewTooLarge
                 | StoreError::InvalidPart
+                | StoreError::EncryptedDataset
                 | StoreError::Unsupported
                 | StoreError::NotFound,
             ) => Ok(None),

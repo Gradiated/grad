@@ -140,7 +140,7 @@ impl Store {
         let (id, outcome) = self.insert_import(&tx, ws, payload, key).await?;
         if outcome == WriteOutcome::Created {
             if let Some(ds) = payload["dataset_id"].as_str() {
-                if self.inline_only(&tx, ds).await? {
+                if Self::inline_only(&tx, ds).await? {
                     return Err(StoreError::EncryptedDataset);
                 }
             }
@@ -280,7 +280,7 @@ impl Store {
             Some(Finished::read(&saved, Failure::JobError)?)
         } else {
             if outcome == WriteOutcome::Created {
-                if self.inline_only(&tx, &ds).await? {
+                if Self::inline_only(&tx, &ds).await? {
                     return Err(StoreError::EncryptedDataset);
                 }
                 self.check_admission(&tx, ws, "import").await?;
@@ -807,7 +807,7 @@ impl Store {
                     scores.extend(p.try_get::<_, Vec<String>>(4)?);
                 }
                 if !parts.is_empty() {
-                    if self.inline_only(&tx, &ds).await? {
+                    if Self::inline_only(&tx, &ds).await? {
                         status = "failed";
                         error = Some("This dataset only supports inline writes.");
                         break 'dataset;
