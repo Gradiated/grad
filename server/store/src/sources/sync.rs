@@ -9,7 +9,11 @@ async fn enqueue(
     max_attempts: i32,
 ) -> Result<String> {
     let source=tx.query_one("SELECT j.provider,j.dataset_id,d.name,j.pending_full FROM grad_sources j JOIN grad_datasets d ON d.id=j.dataset_id
-        WHERE j.workspace_id=$1 AND j.id=$2 FOR UPDATE OF j",&[&ws,&id]).await?;
+        WHERE j.workspace_id=$1 AND j.id=$2 AND d.workspace_id=$1
+        FOR UPDATE OF j FOR KEY SHARE OF d",&[&ws,&id]).await?;
+    if Store::inline_only(tx, source.try_get(1)?).await? {
+        return Err(StoreError::EncryptedDataset);
+    }
     let explicit =
         spec.get("from").is_some() || spec["replay"] == true || spec.get("manifest").is_some();
     let full = spec["full"] == true || !explicit && source.try_get::<_, bool>(3)?;
@@ -86,14 +90,28 @@ impl Store {
                 .await?
                 .is_some_and(|job| job.active)
             {
-                enqueue(
+                match enqueue(
                     &tx,
                     row.try_get(1)?,
                     id,
                     json!({"scheduled":true}),
                     self.policy.max_attempts,
                 )
-                .await?;
+                .await
+                {
+                    Ok(_) => {}
+                    Err(StoreError::EncryptedDataset) => {
+                        tx.execute(
+                            "UPDATE grad_sources SET status='paused',
+                            paused_reason='Encrypted dataset does not support source sync',
+                            next_sync_at=NULL, updated_at=now() WHERE id=$1",
+                            &[&id],
+                        )
+                        .await?;
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                }
             }
             tx.execute("UPDATE grad_sources SET next_sync_at=$2::text::timestamptz,updated_at=now() WHERE id=$1",&[&id,&next]).await?;
         }
@@ -235,6 +253,9 @@ impl Store {
                 let mut left = 32 * 1024 * 1024;
                 for part in active {
                     if let Some(key) = part.try_get::<_, Option<&str>>(0)? {
+                        if key.starts_with("/encrypted/") {
+                            return Err(StoreError::EncryptedDataset);
+                        }
                         crate::datasets::check_dataset_key(self.objects.as_ref(), ws, key)?;
                         let (batch, remaining) = crate::segments::matching_records(
                             self.objects()?,

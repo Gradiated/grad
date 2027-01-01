@@ -160,7 +160,10 @@ async fn inline_parts_round_trip_without_worker_or_plaintext_fallback() {
         .unwrap()
         .get(0);
     assert!(crate::datasets::check_dataset_key(cloud.objects.as_ref(), WS, &key).is_err());
-    assert!(db.store.page_records(WS, id, None).await.is_err());
+    assert!(matches!(
+        db.store.page_records(WS, id, None).await,
+        Err(StoreError::Unavailable)
+    ));
     assert!(cloud.preview_records(WS, id, None).await.is_err());
     assert!(cloud.dataset_plan(WS, id, 2).await.is_err());
     let next = [json!({"id":"three","prompt":"third"})];
@@ -397,5 +400,142 @@ async fn over_budget_appends_never_upload_or_advance_the_ready_version() {
     assert_eq!(port.stored.lock().unwrap().len(), 1);
     assert_eq!(cloud.dataset(WS, id).await.unwrap().unwrap()["version"], 1);
     drop(client);
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn source_sync_and_encryption_are_mutually_exclusive_without_stalling_other_sources() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    db.store.migrate().await.unwrap();
+    let cloud = db
+        .store
+        .clone()
+        .with_workspace_objects(Arc::new(Memory::default()));
+    let spec = json!({"provider":{"kind":"gradiated","filters":{}},"schedule":"*/5 * * * *"});
+    let (sealed, _) = cloud.add_source(WS, "sealed", &spec, None).await.unwrap();
+    let (plain, _) = cloud.add_source(WS, "plain", &spec, None).await.unwrap();
+    let sealed_id = sealed["id"].as_str().unwrap();
+    let rows = [json!({"id":"one","prompt":"first"})];
+    cloud
+        .push_encrypted_batch(WS, "sealed", &rows, json!({}), (None, None))
+        .await
+        .unwrap();
+    assert!(matches!(
+        db.store.sync_source(WS, sealed_id, json!({})).await,
+        Err(StoreError::EncryptedDataset)
+    ));
+    let client = cloud.client().await.unwrap();
+    client
+        .execute("UPDATE grad_sources SET next_sync_at=now()", &[])
+        .await
+        .unwrap();
+    db.store.schedule_sources().await.unwrap();
+    let paused = db.store.source(WS, sealed_id).await.unwrap();
+    assert_eq!(paused["status"], "paused");
+    let jobs = client
+        .query(
+            "SELECT payload->'source'->>'source_id' FROM grad_jobs WHERE kind='import'",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].get::<_, &str>(0), plain["id"]);
+    assert!(matches!(
+        cloud
+            .push_encrypted_batch(WS, "plain", &rows, json!({}), (None, None))
+            .await,
+        Err(StoreError::DatasetBusy)
+    ));
+    drop(client);
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn encryption_waits_for_eval_writeback_and_rejects_late_evals() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    db.store.migrate().await.unwrap();
+    let port = Arc::new(Memory::default());
+    let cloud = db.store.clone().with_workspace_objects(port.clone());
+    let rows = [json!({"id":"one","prompt":"first"})];
+    let dataset = cloud
+        .push_records(WS, "train", &rows, json!({}), None)
+        .await
+        .unwrap();
+    let config = json!({"name":"scoring","models":["record"],"model_targets":{},"dataset_id":dataset["id"],
+        "dataset_name":"train","dataset_version":1,"rubric":[],"mode":"score","samples":1,
+        "temperature":0,"max_tokens":10,"pass_threshold":0.5,"judge_models":[],"judge_targets":{},
+        "local_scorers":[],"total_outputs":1});
+    let (id, _) = db
+        .store
+        .create_eval(WS, &config, None, "test")
+        .await
+        .unwrap();
+    let next = [json!({"id":"two","prompt":"second"})];
+    assert!(matches!(
+        cloud
+            .push_encrypted_batch(WS, "train", &next, json!({}), (None, None))
+            .await,
+        Err(StoreError::DatasetBusy)
+    ));
+    assert!(port.stored.lock().unwrap().is_empty());
+    let guard = crate::evals::Guard::Client {
+        workspace: WS,
+        status: "queued",
+    };
+    let report = json!({"patches":[{"id":"one","metadata":{"score_update":true},"scores":{"s":0.75}}],"scores":[],"summary":{}});
+    db.store
+        .transition_eval(&id, &guard, "completed", None, Some(&report))
+        .await
+        .unwrap();
+    let (saved, _) = cloud
+        .push_encrypted_batch(WS, "train", &next, json!({}), (None, None))
+        .await
+        .unwrap();
+    assert_eq!(saved["ready_version"], 3);
+    assert_eq!(
+        cloud
+            .page_records(WS, "train", None)
+            .await
+            .unwrap()
+            .unwrap()
+            .records[0]["scores"]["s"],
+        0.75
+    );
+    assert!(matches!(
+        db.store.create_eval(WS, &config, None, "late").await,
+        Err(StoreError::EncryptedDataset)
+    ));
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn a_racing_source_and_encrypted_push_cannot_both_commit() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    db.store.migrate().await.unwrap();
+    let port = Arc::new(Memory::default());
+    let cloud = db.store.clone().with_workspace_objects(port.clone());
+    let spec = json!({"provider":{"kind":"gradiated","filters":{}}});
+    let (source, _) = db.store.add_source(WS, "sync", &spec, None).await.unwrap();
+    let rows = [json!({"id":"one","prompt":"first"})];
+    let (sync, push) = tokio::join!(
+        db.store
+            .sync_source(WS, source["id"].as_str().unwrap(), json!({})),
+        cloud.push_encrypted_batch(WS, "sync", &rows, json!({}), (None, None))
+    );
+    assert!(
+        matches!(
+            (&sync, &push),
+            (Ok(_), Err(StoreError::DatasetBusy)) | (Err(StoreError::EncryptedDataset), Ok(_))
+        ),
+        "sync={sync:?} push={push:?}"
+    );
+    assert_eq!(port.stored.lock().unwrap().len(), usize::from(push.is_ok()));
     db.cleanup().await;
 }
