@@ -2622,7 +2622,7 @@ pub struct RecipeSpec {
     /// Extra evals on each checkpoint during training (the eval executor, billed like any eval). Results are in run.checkpoint_evals, the run's checkpoint_eval events and eval_report.checkpoint_evals.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub evals: Option<Vec<RecipeEval>>,
-    /// Experiment trackers that receive the run's metrics. A tracker that fails is reported and dropped; it never fails the run.
+    /// Self-hosted managed workers export metrics to these trackers. Tracker failures do not fail training. Cloud still validates integration references and warns that export is paused. Metrics remain available in Grad.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub loggers: Option<Vec<LoggerSpec>>,
 }

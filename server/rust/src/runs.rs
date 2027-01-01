@@ -319,6 +319,12 @@ pub(super) async fn resolve(
         plan["resolved_config"]["base_artifact"] = base;
     }
     if let Some(loggers) = loggers {
+        if let Some(warning) = cloud_logger_warning(state.cloud.is_some(), &loggers) {
+            plan["warnings"]
+                .as_array_mut()
+                .ok_or_else(Problem::internal)?
+                .push(Value::from(warning));
+        }
         plan["resolved_config"]["loggers"] = loggers;
         crate::sources::bind_loggers(&state.store, ws, &mut plan["resolved_config"]).await?;
     }
@@ -378,29 +384,82 @@ pub(super) async fn plan(
             if dataset.is_some_and(|d| d["id"] == id) {
                 return Err(error.into());
             }
-            return Ok(Json(replay_plan(&run)));
+            // This endpoint replays managed /v1/runs only. Private submissions
+            // use /v1/workers/{id}/runs and a separate, owner-bound digest.
+            replay_plan(&run, state.cloud.is_some(), state.local_notice.as_deref())
         }
         (Err(error), _) => return Err(error.into()),
     };
-    if let Some(loggers) = plan["resolved_config"]
-        .get_mut("loggers")
-        .and_then(Value::as_array_mut)
-    {
-        for entry in loggers {
-            if let Some(spec) = entry.as_object_mut() {
-                spec.remove("integration_id");
-            }
-        }
-    }
+    redact_plan_loggers(&mut plan);
     let fields = plan.as_object_mut().ok_or_else(Problem::internal)?;
     fields.remove("project_id");
     fields.remove("price_version");
     Ok(Json(plan))
 }
 
+fn cloud_logger_warning(cloud: bool, loggers: &Value) -> Option<&'static str> {
+    (cloud && loggers.as_array().is_some_and(|entries| !entries.is_empty())).then_some(
+        "Cloud training reports metrics to Grad only. W&B and MLflow export is paused to keep integration credentials off GPU workers.",
+    )
+}
+
+fn redact_plan_loggers(plan: &mut Value) {
+    for field in ["resolved_config", "existing_run_config"] {
+        if let Some(loggers) = plan
+            .get_mut(field)
+            .and_then(|config| config.get_mut("loggers"))
+            .and_then(Value::as_array_mut)
+        {
+            for entry in loggers {
+                if let Some(spec) = entry.as_object_mut() {
+                    spec.remove("integration_id");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn plans_omit_internal_logger_bindings_without_mutating_the_run() {
+    use serde_json::json;
+    let run = json!({"resolved_config":{"loggers":[{"kind":"wandb","integration_id":"old"}]}});
+    let mut plan = replay_plan(&run, true, None);
+    let warnings = plan["warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 2);
+    assert!(warnings[0].as_str().unwrap().contains("pinned dataset"));
+    assert!(warnings[1].as_str().unwrap().contains("export is paused"));
+    let local = replay_plan(&run, false, Some("Local training"));
+    assert_eq!(local["warnings"], json!(["Local training", warnings[0]]));
+    for other in [
+        replay_plan(&run, false, None),
+        replay_plan(&json!({"resolved_config":{}}), true, None),
+    ] {
+        assert_eq!(other["warnings"], json!([warnings[0]]));
+    }
+    redact_plan_loggers(&mut plan);
+    for field in ["existing_run_config", "resolved_config"] {
+        assert_eq!(plan[field]["loggers"], json!([{"kind":"wandb"}]));
+    }
+    assert_eq!(
+        run["resolved_config"]["loggers"][0]["integration_id"],
+        "old"
+    );
+    let mut quote = json!({"resolved_config":run["resolved_config"]});
+    redact_plan_loggers(&mut quote);
+    assert!(quote.get("existing_run_config").is_none());
+    assert_eq!(quote["resolved_config"], plan["resolved_config"]);
+}
+
 // A replay starts no training. The zero estimates describe additional work,
 // never the historical cost or the price of training on a different dataset.
-fn replay_plan(run: &Value) -> Value {
+fn replay_plan(run: &Value, cloud: bool, local_notice: Option<&str>) -> Value {
+    let mut warnings = Vec::new();
+    warnings.extend(local_notice);
+    warnings.push("The pinned dataset is gone. This key can only replay the accepted run. No new training cost is estimated.");
+    warnings.extend(cloud_logger_warning(
+        cloud,
+        &run["resolved_config"]["loggers"],
+    ));
     serde_json::json!({
         "replay_only": true,
         "existing_run_config": run["resolved_config"],
@@ -410,7 +469,7 @@ fn replay_plan(run: &Value) -> Value {
         "estimated_cost_usd": 0, "estimated_duration_s": 0, "min_gpu_memory_gb": null,
         "price_per_million_tokens": 0, "trained_token_fraction": 0, "labeling": null, "teacher": null,
         "cost_breakdown": {"train_usd":0,"teacher_usd":0,"eval_usd":0},
-        "warnings": ["The pinned dataset is gone. This key can only replay the accepted run. No new training cost is estimated."]
+        "warnings": warnings
     })
 }
 

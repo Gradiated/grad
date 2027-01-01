@@ -3358,8 +3358,8 @@ components:
             $ref: "#/components/schemas/LoggerSpec"
           minItems: 1
           maxItems: 4
-          description: Experiment trackers that receive the run's metrics. A tracker that fails is reported and dropped; it never
-            fails the run.
+          description: Self-hosted managed workers export metrics to these trackers. Tracker failures do not fail training.
+            Cloud still validates integration references and warns that export is paused. Metrics remain available in Grad.
       required:
         - kind
       additionalProperties: false
@@ -6497,7 +6497,7 @@ components:
           items:
             type: object
             additionalProperties: {}
-          description: "Train jobs: the run's recipe.loggers with each integration resolved: `host` (W&B) or `tracking_uri`
+          description: "Omitted on Cloud and registered workers. Self-hosted managed train jobs include recipe.loggers with each integration resolved: `host` (W&B) or `tracking_uri`
             (MLflow), and its key as `api_key`. A logger whose integration was deleted or can't be read is left out."
         eval:
           type:

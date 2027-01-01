@@ -4,7 +4,9 @@ An **integration** is a workspace's connection to a provider: Langfuse, LangSmit
 
 - **trace sources** (Langfuse, LangSmith, Braintrust, PostHog): an integration plus one dataset, filters, a schedule and sampling. One integration can feed many datasets.
 - **Hugging Face imports** of private or gated datasets and artifacts.
-- **training loggers** (W&B, MLflow).
+- **training loggers** (W&B, MLflow) for self-hosted managed workers.
+
+Cloud training reports metrics to Grad only. W&B and MLflow export is paused. Cloud still validates any logger integrations you specify.
 
 Credentials are write-only. They are stored encrypted, sent only to the integration's host, and never returned by any endpoint, SDK or CLI command.
 
