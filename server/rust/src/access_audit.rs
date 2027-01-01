@@ -53,7 +53,7 @@ impl Writer {
         Self::with_sink(std::io::stderr(), 4096)
     }
 
-    fn with_sink(mut sink: impl Write + Send + 'static, capacity: usize) -> std::io::Result<Self> {
+    fn with_sink(sink: impl Write + Send + 'static, capacity: usize) -> std::io::Result<Self> {
         let (tx, mut rx) = mpsc::channel(capacity);
         let writer = Self {
             tx,
@@ -63,11 +63,12 @@ impl Writer {
         std::thread::Builder::new()
             .name("access-audit".into())
             .spawn(move || {
+                let mut output = AuditOutput::new(sink, &lost);
                 while let Some(message) = rx.blocking_recv() {
                     match message {
-                        Message::Event(event) => write_event(&mut sink, event, &lost),
+                        Message::Event(event) => output.write_event(event),
                         Message::Drain(done) => {
-                            if report_final_gap(&mut sink, &lost) {
+                            if output.report_final_gap() {
                                 let _ = done.send(());
                             }
                         }
@@ -105,39 +106,60 @@ impl Writer {
     }
 }
 
-fn report_final_gap(output: &mut impl Write, lost: &AtomicU64) -> bool {
-    if lost.load(Ordering::Relaxed) == 0 {
-        return true;
-    }
-    // This marker is not a request. Never assign lost events to the last workspace.
-    let gap = json!({
-        "timestamp": OffsetDateTime::now_utc().format(&Rfc3339).ok(), "service": "grad-server",
-        "audit": true, "event": "training_access", "operation": "audit.gap", "level": "warn",
-    });
-    write_line(output, gap, lost)
+struct AuditOutput<'a, W> {
+    sink: W,
+    lost: &'a AtomicU64,
+    needs_delimiter: bool,
 }
 
-fn write_event(output: &mut impl Write, event: Value, lost: &AtomicU64) {
-    if !write_line(output, event, lost) {
-        count_loss(lost);
+impl<'a, W: Write> AuditOutput<'a, W> {
+    fn new(sink: W, lost: &'a AtomicU64) -> Self {
+        Self {
+            sink,
+            lost,
+            needs_delimiter: false,
+        }
     }
-}
 
-fn write_line(output: &mut impl Write, mut event: Value, lost: &AtomicU64) -> bool {
-    let count = lost.load(Ordering::Relaxed);
-    event["suppressed_events"] = json!(count);
-    let Ok(mut line) = serde_json::to_vec(&event) else {
-        return false;
-    };
-    line.push(b'\n');
-    if output.write_all(&line).is_ok() {
-        // A single consumer subtracts only gaps included in this line.
-        lost.fetch_sub(count, Ordering::Relaxed);
-        true
-    } else {
-        // Best effort to delimit a partial write before the next record.
-        let _ = output.write_all(b"\n");
-        false
+    fn report_final_gap(&mut self) -> bool {
+        if self.lost.load(Ordering::Relaxed) == 0 {
+            return true;
+        }
+        // This marker is not a request. Never assign lost events to the last workspace.
+        let gap = json!({
+            "timestamp": OffsetDateTime::now_utc().format(&Rfc3339).ok(), "service": "grad-server",
+            "audit": true, "event": "training_access", "operation": "audit.gap", "level": "warn",
+        });
+        self.write_line(gap)
+    }
+
+    fn write_event(&mut self, event: Value) {
+        if !self.write_line(event) {
+            count_loss(self.lost);
+        }
+    }
+
+    fn write_line(&mut self, mut event: Value) -> bool {
+        let count = self.lost.load(Ordering::Relaxed);
+        event["suppressed_events"] = json!(count);
+        let Ok(mut line) = serde_json::to_vec(&event) else {
+            return false;
+        };
+        line.push(b'\n');
+        // A previous record and its cleanup newline may both have failed.
+        // Retry the boundary before emitting either a request or a gap marker.
+        if self.needs_delimiter && self.sink.write_all(b"\n").is_err() {
+            return false;
+        }
+        if self.sink.write_all(&line).is_ok() {
+            self.needs_delimiter = false;
+            // A single consumer subtracts only gaps included in this line.
+            self.lost.fetch_sub(count, Ordering::Relaxed);
+            true
+        } else {
+            self.needs_delimiter = self.sink.write_all(b"\n").is_err();
+            false
+        }
     }
 }
 
@@ -263,14 +285,70 @@ mod tests {
         assert_eq!(identifier("key", local), identifier("key", local));
         assert_ne!(identifier("key", local), identifier("workspace", local));
         let lost = AtomicU64::new(2);
-        write_event(&mut &mut [0u8; 0][..], json!({}), &lost);
+        AuditOutput::new(&mut [0u8; 0][..], &lost).write_event(json!({}));
         let mut out = vec![];
-        write_event(&mut out, json!({}), &lost);
+        AuditOutput::new(&mut out, &lost).write_event(json!({}));
         assert_eq!(
             serde_json::from_slice::<Value>(&out).unwrap()["suppressed_events"],
             3
         );
         assert_eq!(lost.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn partial_write_requires_a_delimiter_before_recovery() {
+        use std::sync::Mutex;
+
+        #[derive(Default, Clone)]
+        struct Sink(Arc<Mutex<(Vec<u8>, bool)>>);
+        impl Write for Sink {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                let mut state = self.0.lock().unwrap();
+                if state.0.is_empty() {
+                    state.0.push(data[0]);
+                    return Ok(1);
+                }
+                if !state.1 {
+                    return Err(std::io::Error::other("sink full"));
+                }
+                state.0.extend_from_slice(data);
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        for recover_on_request in [false, true] {
+            let sink = Sink::default();
+            let writer = Writer::with_sink(sink.clone(), 2).unwrap();
+            writer.submit(json!({"index": 1}));
+            assert!(matches!(
+                writer.drain().await,
+                Err(crate::ServerError::AuditDrain)
+            ));
+            assert_eq!(writer.lost.load(Ordering::Relaxed), 1);
+            sink.0.lock().unwrap().1 = true;
+            if recover_on_request {
+                writer.submit(json!({"operation": "dataset.records"}));
+            }
+            writer.drain().await.unwrap();
+            let bytes = sink.0.lock().unwrap();
+            let mut lines = std::str::from_utf8(&bytes.0).unwrap().lines();
+            assert_eq!(lines.next(), Some("{"));
+            let record: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+            assert_eq!(
+                record["operation"],
+                if recover_on_request {
+                    "dataset.records"
+                } else {
+                    "audit.gap"
+                }
+            );
+            assert_eq!(record["suppressed_events"], 1);
+            assert!(lines.next().is_none());
+            assert_eq!(writer.lost.load(Ordering::Relaxed), 0);
+        }
     }
 
     #[tokio::test]
