@@ -229,7 +229,6 @@ pub(super) async fn ticket(
 ) -> Result<(StatusCode, Json<Value>)> {
     if body
         .execution_identity
-        .as_deref()
         .is_some_and(|id| id != user.execution_identity())
     {
         return Err(Problem::invalid(
@@ -248,11 +247,6 @@ pub(super) async fn ticket(
         return Err(Problem::invalid(
             "Expected a filename and a non-empty upload of at most 5 GiB.",
         ));
-    }
-    // The device SDK stages both checkpoints and final bundles as owner-bound
-    // artifact imports. Ordinary imports can be transformed before publication.
-    if body.purpose == "artifact_import" && body.execution_identity.is_some() {
-        state.store.check_model_upload_size(body.size_bytes)?;
     }
     let key = staging(ws, &body.sha256)?;
     let ticket = issue(&state, &key, &body.sha256, body.size_bytes, true).await?;

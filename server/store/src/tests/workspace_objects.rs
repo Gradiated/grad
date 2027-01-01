@@ -1332,6 +1332,64 @@ async fn model_uploads_and_promotion_bind_each_kind_to_the_catalog() {
 }
 
 #[tokio::test]
+async fn device_import_checks_the_repacked_model_size() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    db.store.migrate().await.unwrap();
+    let cloud = db
+        .store
+        .clone()
+        .with_encrypted_model_writes(Arc::new(Memory::default()))
+        .unwrap();
+    let run = "run_012345678901234567890123";
+    cloud.report_device(WS, crate::device::DeviceReport {
+        id: run,
+        identity: "owner",
+        project: None,
+        digest: "abc",
+        steps: 4,
+        offset: 0,
+        metrics: &[],
+        status: "completed",
+        config: &json!({"name":"repacked","recipe_kind":"sft","model":"tiny","adapter":{"kind":"lora"}}),
+    }).await.unwrap();
+    // Simulate the staging HEAD and the importer's smaller validated output.
+    let input = "a".repeat(64);
+    cloud
+        .save_device_model(
+            WS,
+            "owner",
+            run,
+            &input,
+            &format!("uploads/{WS}/{input}"),
+            64 * 1024 * 1024 + 1,
+        )
+        .await
+        .unwrap();
+    let data = b"synthetic repacked model";
+    let sha = hash(data);
+    let req = json!({"worker_id":"w","worker_key":"key","attempt":1,"status":"completed",
+        "upload_id":sha,"manifest":{"format":"peft_lora","base_model":"tiny"}});
+    let job = cloud.claim_import(&req).await.unwrap().unwrap();
+    let job = job["id"].as_str().unwrap();
+    cloud
+        .objects()
+        .unwrap()
+        .put(&crate::queue::job_blob(WS, job, 1, &sha), data.to_vec())
+        .await
+        .unwrap();
+    cloud.import_complete(job, &req).await.unwrap();
+    let (_, source) = cloud
+        .artifact_download(WS, "repacked")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(source, ModelDownload::Verified(bytes) if bytes.as_ref() == data));
+    db.cleanup().await;
+}
+
+#[tokio::test]
 async fn device_recovery_checks_ownership_and_imports_publish_separate_objects() {
     use crate::device::{DeviceCheckpoint, DeviceReport};
     let Some(db) = Database::new().await else {
@@ -1373,7 +1431,7 @@ async fn device_recovery_checks_ownership_and_imports_publish_separate_objects()
         step: 1,
         upload_id: sha.clone(),
     };
-    // A pre-upgrade or generic ticket can still leave an oversized staged file.
+    // The shared staging endpoint accepts archives larger than a checkpoint.
     std::fs::OpenOptions::new()
         .write(true)
         .open(db.blobs.path().join(&stage))
