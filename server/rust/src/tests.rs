@@ -275,7 +275,7 @@ async fn upload_ticket_is_bound_to_the_authenticated_workspace_size_and_digest()
     isolated_database(exercise_upload).await;
 }
 
-async fn isolated_database<F: std::future::Future<Output = ()> + Send + 'static>(
+pub(crate) async fn isolated_database<F: std::future::Future<Output = ()> + Send + 'static>(
     exercise: fn(String, String) -> F,
 ) {
     let Ok(url) = std::env::var("GRAD_TEST_DATABASE_URL") else {

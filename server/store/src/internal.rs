@@ -122,6 +122,22 @@ impl Store {
         Ok(true)
     }
 
+    /// Routing hint for local Cloud uploads, never authorization to claim work.
+    pub async fn has_live_import_lease(&self, issuers: &[String]) -> Result<bool, StoreError> {
+        Ok(self
+            .db()
+            .await?
+            .query_opt(
+                "SELECT 1 FROM grad_worker_tokens
+             WHERE created_by = ANY($1) AND revoked_at IS NULL AND expires_at > now()
+               AND 'import' = ANY(kinds) AND NOT (kinds && ARRAY['train', 'trainer']::text[])
+             LIMIT 1",
+                &[&issuers],
+            )
+            .await?
+            .is_some())
+    }
+
     pub async fn worker_grant(&self, digest: &str) -> Result<Option<Grant>, StoreError> {
         let row=self.db().await?.query_opt(
             "SELECT created_by,lease_id,host_id,kinds,gpu_memory_gb

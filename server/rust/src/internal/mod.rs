@@ -56,6 +56,7 @@ fn grants_kind(kinds: &[String], requested: &str, cloud: bool) -> bool {
 }
 
 pub(crate) struct WorkerAuth {
+    internal_port: Option<u16>,
     modes: Vec<Mode>,
     orchestrators: Vec<Orchestrator>,
 }
@@ -135,29 +136,56 @@ impl WorkerAuth {
         if !unique.contains("lease") {
             orchestrators.clear();
         }
+        let internal_port = std::env::var("INTERNAL_PORT")
+            .ok()
+            .map(|port| {
+                port.parse::<u16>()
+                    .ok()
+                    .filter(|n| *n > 0)
+                    .ok_or(ServerError::Configuration(
+                        "INTERNAL_PORT must be between 1 and 65535",
+                    ))
+            })
+            .transpose()?;
         Ok(Self {
+            internal_port,
             modes,
             orchestrators,
         })
     }
 
-    pub(crate) fn has_importer(&self, keys: &[WorkerKey], cloud: bool) -> bool {
+    pub(crate) async fn has_importer(
+        &self,
+        keys: &[WorkerKey],
+        cloud: bool,
+        store: &grad_store::Store,
+    ) -> Result<bool> {
         let static_importer = || {
             keys.iter()
                 .any(|key| grants_kind(&key.kinds, "import", cloud))
         };
         // Preserve the self-hosted local store's original inline fallback.
         if !cloud {
-            return static_importer();
+            return Ok(static_importer());
         }
-        self.modes.iter().any(|mode| match mode {
-            Mode::Static => static_importer(),
-            Mode::Lease => self
-                .orchestrators
-                .iter()
-                .any(|o| grants_kind(&o.kinds, "import", cloud)),
-            Mode::Kubernetes(reviewer) => reviewer.has_importer(),
-        })
+        let mut issuers = Vec::new();
+        for mode in &self.modes {
+            match mode {
+                Mode::Static if static_importer() => return Ok(true),
+                Mode::Kubernetes(reviewer) if reviewer.has_importer() => return Ok(true),
+                Mode::Lease => issuers.extend(
+                    self.orchestrators
+                        .iter()
+                        .filter(|o| grants_kind(&o.kinds, "import", cloud))
+                        .map(|o| format!("orchestrator:{}", o.label)),
+                ),
+                _ => {}
+            }
+        }
+        // A replica without the issuance listener can still accept a lease
+        // minted by another replica sharing the store.
+        Ok(!issuers.is_empty()
+            && (self.internal_port.is_some() || store.has_live_import_lease(&issuers).await?))
     }
 
     // Intersect existing Cloud leases with the issuer's current authority.
@@ -274,16 +302,9 @@ impl Worker {
 pub(crate) fn listener(
     state: &AppState,
 ) -> std::result::Result<Option<(u16, Router)>, ServerError> {
-    let Ok(port) = std::env::var("INTERNAL_PORT") else {
+    let Some(port) = state.worker_auth.internal_port else {
         return Ok(None);
     };
-    let port = port
-        .parse::<u16>()
-        .ok()
-        .filter(|n| *n > 0)
-        .ok_or(ServerError::Configuration(
-            "INTERNAL_PORT must be between 1 and 65535",
-        ))?;
     let lease = !state.worker_auth.orchestrators.is_empty();
     if !lease && state.cloud.is_none() {
         return Err(ServerError::Configuration(
@@ -313,8 +334,9 @@ pub(crate) fn listener(
 mod tests {
     use super::*;
 
-    #[test]
-    fn cloud_uploads_recognize_dedicated_importers_across_enabled_modes() {
+    #[tokio::test]
+    async fn cloud_uploads_recognize_dedicated_importers_across_enabled_modes() {
+        let store = grad_store::Store::connect_lazy("postgres://127.0.0.1:1/unused").unwrap();
         let legacy = [WorkerKey {
             hash: [0; 32],
             kinds: vec!["train".into(), "import".into()],
@@ -327,15 +349,16 @@ mod tests {
             let accounts = serde_json::json!({"cpu/importer": kinds});
             let reviewer = kubernetes::Reviewer::new(&accounts.to_string()).unwrap();
             let mut auth = WorkerAuth {
+                internal_port: Some(9000),
                 modes: vec![Mode::Static, Mode::Kubernetes(Arc::new(reviewer))],
                 orchestrators: vec![],
             };
             assert_eq!(
-                auth.has_importer(&legacy, true),
+                auth.has_importer(&legacy, true, &store).await.unwrap(),
                 expected,
                 "Kubernetes {kinds:?}"
             );
-            assert!(!auth.has_importer(&[], false));
+            assert!(!auth.has_importer(&[], false, &store).await.unwrap());
             auth.modes = vec![Mode::Static, Mode::Lease];
             auth.orchestrators.push(Orchestrator {
                 label: "cpu".into(),
@@ -343,19 +366,63 @@ mod tests {
                 kinds: kinds.iter().map(|k| k.to_string()).collect(),
             });
             assert_eq!(
-                auth.has_importer(&legacy, true),
+                auth.has_importer(&legacy, true, &store).await.unwrap(),
                 expected,
                 "lease {kinds:?}"
             );
-            assert!(!auth.has_importer(&[], false));
+            assert!(!auth.has_importer(&[], false, &store).await.unwrap());
             auth.modes = vec![Mode::Static];
-            assert!(!auth.has_importer(&legacy, true));
+            assert!(!auth.has_importer(&legacy, true, &store).await.unwrap());
         }
+    }
+
+    #[tokio::test]
+    async fn local_uploads_without_issuance_require_a_live_import_lease() {
+        crate::tests::isolated_database(|url, _| async move {
+            let store = grad_store::Store::connect(&url).await.unwrap();
+            store.migrate().await.unwrap();
+            let auth = WorkerAuth {
+                internal_port: None,
+                modes: vec![Mode::Lease],
+                orchestrators: vec![Orchestrator {
+                    label: "cpu".into(),
+                    sha256: String::new(),
+                    kinds: vec!["import".into()],
+                }],
+            };
+            assert!(!auth.has_importer(&[], true, &store).await.unwrap());
+            for (id, label, kinds, expiry) in [
+                (1, "other", vec!["import"], "2099-01-01"),
+                (2, "cpu", vec!["import", "train"], "2099-01-01"),
+                (3, "cpu", vec!["import"], "2000-01-01"),
+                (4, "cpu", vec!["import"], "2099-01-01"),
+            ] {
+                let grant = Grant {
+                    issuer: format!("orchestrator:{label}"),
+                    host: "fixture".into(),
+                    lease: id.to_string(),
+                    kinds: kinds.into_iter().map(String::from).collect(),
+                    gpu_memory_gb: None,
+                };
+                store
+                    .issue_worker_token(&format!("{id:064x}"), &grant, expiry)
+                    .await
+                    .unwrap();
+                assert_eq!(auth.has_importer(&[], true, &store).await.unwrap(), id == 4);
+            }
+            store
+                .revoke_worker_tokens("orchestrator:cpu", "4")
+                .await
+                .unwrap();
+            assert!(!auth.has_importer(&[], true, &store).await.unwrap());
+        })
+        .await;
     }
 
     #[test]
     fn cloud_source_leases_require_a_current_non_training_issuer() {
         let auth = WorkerAuth {
+            internal_port: None,
             modes: vec![Mode::Lease],
             orchestrators: ["train", "trainer", "import", "dataset"]
                 .into_iter()
