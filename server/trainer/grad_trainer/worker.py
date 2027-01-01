@@ -1647,10 +1647,16 @@ class TrainerWorker:
                 f"The {kind} bundle is {size / 1e9:.1f} GB, over the {MAX_UPLOAD_BYTES // 1024**3} GiB "
                 "an upload may be."
             )
-        ticket = self._post(
-            state, "uploads", {"kind": kind, "sha256": sha256, "size_bytes": size},
-            deadline=deadline, attempts=1 if deadline is not None else 3,
-        )
+        try:
+            ticket = self._post(
+                state, "uploads", {"kind": kind, "sha256": sha256, "size_bytes": size},
+                deadline=deadline, attempts=1 if deadline is not None else 3,
+            )
+        except ServerError as exc:
+            # The server may enforce a smaller limit than the worker's upload cap.
+            if exc.status == 422 and exc.code == "encrypted_model_too_large":
+                raise BundleTooLarge(f"The {kind} bundle exceeds the encrypted storage limit.") from exc
+            raise
         if ticket.get("method", "PUT") != "PUT":
             raise RuntimeError(f"Unsupported upload method {ticket.get('method')!r}.")
         headers = {str(k): str(v) for k, v in (ticket.get("headers") or {}).items()}

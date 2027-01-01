@@ -2490,6 +2490,38 @@ sys.exit(worker.serve_forever())
 
         self.assertEqual(self.worker(srv, Gone()).run_once()["status"], "failed")
 
+    def test_encrypted_artifact_size_rejection_is_terminal(self) -> None:
+        imported = {**import_job({}), "artifact_import": {"format": "peft_lora"}}
+        for job in (train_job(), imported):
+            with self.subTest(kind=job["kind"]):
+                srv = self.server(jobs=[job], fail_next={"uploads": [422]})
+                worker = self.worker(srv, StubRunner(checkpoint_at=None))
+                problem = srv._problem(422, "encrypted_model_too_large")
+                with (
+                    mock.patch.object(srv, "_problem", return_value=problem),
+                    mock.patch.object(worker_module.artifact_import, "run") as bundle,
+                ):
+                    bundle.return_value = mock.Mock(sha256="a" * 64, size_bytes=64 * 1024**2 + 1)
+                    result = worker.run_once()
+                self.assertEqual(result["status"], "failed")
+                [done] = srv.bodies("complete")
+                self.assertEqual(done["status"], "failed")
+                self.assertIn("storage limit", done["error"])
+                self.assertEqual(len(srv.bodies("uploads")), 1)
+                self.assertFalse(srv.uploads)
+                if job["kind"] == "train":
+                    self.assertEqual(done["tokens_processed"], 300)
+                else:
+                    self.assertEqual(done["error_code"], "invalid_artifact")
+
+    def test_other_upload_validation_errors_keep_their_server_error(self) -> None:
+        srv = self.server(fail_next={"uploads": [422]})
+        worker = self.worker(srv)
+        state = worker_module._JobState(job_id="run_1", attempt=1)
+        with self.assertRaises(ServerError) as raised:
+            worker._upload(state, "artifact", Path(self.tmp.name), "a" * 64, 1)
+        self.assertEqual(raised.exception.code, "injected")
+
     def test_a_bundle_over_the_upload_cap_fails_the_run_and_warns_on_checkpoints(self) -> None:
         # grad-server refuses tickets over 5 GiB: no attempt could upload it, so don't retry.
         srv = self.server(jobs=[train_job()])
