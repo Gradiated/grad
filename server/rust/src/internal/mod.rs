@@ -90,7 +90,7 @@ fn unauthorized() -> Problem {
 }
 
 impl WorkerAuth {
-    pub(crate) fn from_env() -> std::result::Result<Self, ServerError> {
+    pub(crate) fn from_env(config: &crate::Config) -> std::result::Result<Self, ServerError> {
         let raw = std::env::var("GRAD_WORKER_AUTH").unwrap_or_else(|_| "static".into());
         let mut unique = BTreeSet::new();
         let mut modes = Vec::new();
@@ -135,16 +135,17 @@ impl WorkerAuth {
         if !unique.contains("lease") {
             orchestrators.clear();
         }
-        Ok(Self {
+        let auth = Self {
             modes,
             orchestrators,
-        })
+        };
+        if config.cloud.is_some() {
+            auth.validate_cloud(&config.workers)?;
+        }
+        Ok(auth)
     }
 
-    pub(crate) fn validate_cloud(
-        &self,
-        keys: &[WorkerKey],
-    ) -> std::result::Result<(), ServerError> {
+    fn validate_cloud(&self, keys: &[WorkerKey]) -> std::result::Result<(), ServerError> {
         if self.orchestrators.is_empty()
             && self.modes.iter().any(|mode| matches!(mode, Mode::Lease))
         {

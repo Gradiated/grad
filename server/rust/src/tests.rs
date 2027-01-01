@@ -49,6 +49,7 @@ impl Fixture {
         let draining = config.draining.clone();
         let (app, _) = router(
             store,
+            internal::WorkerAuth::from_env(&config).unwrap(),
             config,
             origins,
             Default::default(),
@@ -516,6 +517,7 @@ async fn release_assets_are_served_without_a_ui_directory() {
     .unwrap();
     let (app, _) = router(
         Store::connect_lazy(&config.database_url).unwrap(),
+        internal::WorkerAuth::from_env(&config).unwrap(),
         config,
         "",
         Default::default(),

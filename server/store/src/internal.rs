@@ -159,8 +159,8 @@ impl Store {
         kinds: &[String],
         draining_issuer: Option<&str>,
     ) -> Result<Vec<String>, StoreError> {
-        // A Cloud issuer must still see its own busy leases after permissions
-        // narrow. Match the exact issuer component, including the separator.
+        // Only the extra visibility for previously authorized work expires.
+        // Retirement still requires ownership to clear, even after expiry.
         let prefix = draining_issuer
             .and_then(|issuer| issuer.strip_prefix("orchestrator:"))
             .map(|label| format!("lease:{label}/"));
@@ -170,7 +170,7 @@ impl Store {
             .query(
                 "SELECT DISTINCT worker_id FROM grad_jobs
              WHERE worker_id IS NOT NULL AND status IN ('running','cancelled')
-               AND (kind=ANY($1) OR starts_with(worker_key, $2))
+               AND (kind=ANY($1) OR (lease_expires_at > now() AND starts_with(worker_key, $2)))
              ORDER BY worker_id",
                 &[&kinds, &prefix],
             )

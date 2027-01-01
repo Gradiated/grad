@@ -130,6 +130,7 @@ async fn serve_until(
 ) -> Result<(), ServerError> {
     // A caller can enable the embedded worker after reading the environment.
     config.validate_worker()?;
+    let worker_auth = internal::WorkerAuth::from_env(&config)?;
     let metrics_settings = metrics::Settings::read(|key| std::env::var(key).ok())?;
     let store = Store::connect_lazy(&config.database_url)?
         .with_job_policy(config.policy)
@@ -185,6 +186,7 @@ async fn serve_until(
     let audit = access_audit::Writer::start()?;
     let (app, internal) = router(
         store.clone(),
+        worker_auth,
         config,
         &origins,
         billing.clone(),
@@ -219,6 +221,7 @@ type Listeners = (Router, Option<(u16, Router)>);
 
 fn router(
     store: Store,
+    worker_auth: internal::WorkerAuth,
     config: Config,
     origins: &str,
     billing: Arc<billing::Billing>,
@@ -229,10 +232,6 @@ fn router(
         std::env::var("GRAD_EXTRA_MODELS_JSON").ok().as_deref(),
     )
     .map_err(|_| ServerError::Configuration("Invalid GRAD_EXTRA_MODELS_JSON"))?;
-    let worker_auth = internal::WorkerAuth::from_env()?;
-    if config.cloud.is_some() {
-        worker_auth.validate_cloud(&config.workers)?;
-    }
     let state = AppState {
         audit,
         billing,

@@ -252,13 +252,16 @@ Cloud also rejects import and fold leases from training-capable orchestrators,
 even for a separate lease on the same host. Each request using a Cloud lease
 can use only kinds still granted to its issuer. Removing an issuer invalidates
 its leases when replicas load the new configuration. Drain affected work before
-narrowing or removing an issuer. Revoke old leases before reusing its label.
+narrowing or removing an issuer and revoke its old leases. The issuer label
+identifies the orchestrator across key rotations and in job ownership records.
+Never reassign a label to a different orchestrator.
 Self-hosted workers keep their configured job kinds.
 
 Before upgrading a Cloud deployment with `lease` in `GRAD_WORKER_AUTH`,
 configure the same `GRAD_ORCHESTRATOR_KEYS_JSON` on **every API replica**,
 including those without `INTERNAL_PORT`. Cloud lease mode refuses to start
-with an empty or missing issuer list. Disable lease mode when removing the
+with an empty or missing issuer list. The API checks this before opening
+the job store or running migrations. Disable lease mode when removing the
 last issuer. Each replica verifies the issuer label and permissions on
 claims and heartbeats. A partial list still causes HTTP 401 for omitted
 issuers. Check all active issuer labels before rolling any replica. Keep
@@ -298,10 +301,11 @@ with HTTP 401 or 403, leaving jobs pending until lease expiry.
 For a host with a prior mixed lease, drain all its jobs, revoke the old lease
 and issue a fresh training-only lease with a new ID. Retirement checks every
 grant issued for the host and lease pair, including revoked grants. Reusing the
-old ID will keep returning `retired: false`. The Cloud active-worker list includes
-busy leases issued by the caller until ownership clears, even after its
-permissions narrow. This lets the pool drain safely. It does not authorize
-a heartbeat, completion or new claim for a removed job kind.
+old ID will keep returning `retired: false`. For job kinds the issuer has
+lost, the Cloud active-worker list shows its own busy workers until the job
+lease expires or ownership clears. This does not authorize further claims,
+heartbeats or completions. For kinds still granted, the active list continues
+to report ownership past lease expiry. Always check retirement before release.
 
 Lease token API (on `INTERNAL_PORT` with an orchestrator bearer key from `GRAD_ORCHESTRATOR_KEYS_JSON`):
 

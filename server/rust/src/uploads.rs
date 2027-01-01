@@ -121,9 +121,9 @@ impl Uploads {
         let format = format.unwrap_or("auto").to_owned();
         let sha = sha.to_owned();
         tokio::task::spawn_blocking(move || {
-            let missing = |_| Problem::missing("upload", "upload_not_found", &sha);
-            let file = std::fs::File::open(path).map_err(missing)?;
-            let metadata = file.metadata().map_err(missing)?;
+            let io_error = |error| upload_io_error(error, &sha);
+            let file = std::fs::File::open(path).map_err(io_error)?;
+            let metadata = file.metadata().map_err(io_error)?;
             if !metadata.is_file() {
                 return Err(Problem::missing("upload", "upload_not_found", &sha));
             }
@@ -140,6 +140,14 @@ impl Uploads {
     }
 }
 
+fn upload_io_error(error: std::io::Error, sha: &str) -> Problem {
+    if error.kind() == std::io::ErrorKind::NotFound {
+        Problem::missing("upload", "upload_not_found", sha)
+    } else {
+        Problem::internal()
+    }
+}
+
 fn read_inline(reader: impl Read, size: u64, sha: &str) -> Result<Vec<u8>> {
     if size > MAX_BYTES {
         return Err(Problem::invalid(
@@ -151,7 +159,7 @@ fn read_inline(reader: impl Read, size: u64, sha: &str) -> Result<Vec<u8>> {
     reader
         .take(size + 1)
         .read_to_end(&mut bytes)
-        .map_err(|_| Problem::missing("upload", "upload_not_found", sha))?;
+        .map_err(|error| upload_io_error(error, sha))?;
     if bytes.len() as u64 != size {
         return Err(Problem::invalid(
             "Staged content does not match the ticket.",
@@ -685,6 +693,20 @@ mod tests {
             assert_eq!(error.status, StatusCode::NOT_FOUND);
             assert_eq!(error.code(), "upload_not_found");
         }
+    }
+
+    #[test]
+    fn inline_storage_failures_do_not_report_a_missing_upload() {
+        struct Broken;
+        impl Read for Broken {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("simulated disk failure"))
+            }
+        }
+        let error = read_inline(Broken, 1, "fixture").unwrap_err();
+        assert_eq!(error.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(error.code(), "internal_error");
+        assert!(!error.detail().contains("simulated disk failure"));
     }
 
     #[test]

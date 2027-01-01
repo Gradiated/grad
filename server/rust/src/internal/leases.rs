@@ -212,23 +212,29 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn draining_issuer_sees_its_busy_source_workers_only_until_release() {
+    async fn draining_issuer_sees_source_workers_until_release_or_lease_expiry() {
         crate::tests::isolated_database(|url, _| async move {
             let store = grad_store::Store::connect(&url).await.unwrap();
             store.migrate().await.unwrap();
             let client = store.client().await.unwrap();
             client.batch_execute(
-                "INSERT INTO grad_jobs (id,workspace_id,kind,status,worker_key,worker_id,max_attempts,created_at,updated_at)
-                 VALUES ('i','w','import','running','lease:gpu/a/old','a',3,now(),now()),
-                        ('f','w','dataset','cancelled','lease:gpu/b/old','b',3,now(),now()),
-                        ('x','w','import','running','lease:gpu2/c/old','c',3,now(),now())"
+                "INSERT INTO grad_jobs (id,workspace_id,kind,status,worker_key,worker_id,max_attempts,created_at,updated_at,lease_expires_at)
+                 VALUES ('i','w','import','running','lease:gpu/a/old','a',3,now(),now(),now()+interval '1 hour'),
+                        ('f','w','dataset','cancelled','lease:gpu/b/old','b',3,now(),now(),now()+interval '1 hour'),
+                        ('x','w','import','running','lease:gpu2/c/old','c',3,now(),now(),now()+interval '1 hour'),
+                        ('t','w','train','running','lease:gpu/d/new','d',3,now(),now(),now()-interval '1 hour')"
             ).await.unwrap();
             let kinds = active_kinds(&["train".into(), "import".into()], true);
             let issuer = Some("orchestrator:gpu");
-            assert_eq!(store.active_worker_ids(&kinds, issuer).await.unwrap(), ["a", "b"]);
-            assert!(store.active_worker_ids(&kinds, None).await.unwrap().is_empty());
-            client.batch_execute("UPDATE grad_jobs SET worker_id=NULL,worker_key=NULL WHERE id IN ('i','f')").await.unwrap();
-            assert!(store.active_worker_ids(&kinds, issuer).await.unwrap().is_empty());
+            let active = || store.active_worker_ids(&kinds, issuer);
+            assert_eq!(active().await.unwrap(), ["a", "b", "d"]);
+            assert_eq!(store.active_worker_ids(&kinds, None).await.unwrap(), ["d"]);
+            client.batch_execute("UPDATE grad_jobs SET worker_id=NULL,worker_key=NULL WHERE id='i'").await.unwrap();
+            assert_eq!(active().await.unwrap(), ["b", "d"]);
+            // A missing CPU pool may leave the old worker ID on an expired job.
+            client.batch_execute("UPDATE grad_jobs SET worker_id='a',worker_key='lease:gpu/a/old' WHERE id='i';
+                UPDATE grad_jobs SET lease_expires_at=now() WHERE id IN ('i','f')").await.unwrap();
+            assert_eq!(active().await.unwrap(), ["d"]);
         }).await;
     }
 
