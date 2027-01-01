@@ -3,6 +3,78 @@
 {{- $hpa := .Values.api.autoscaling -}}
 {{- $multi := or (gt (int .Values.api.replicaCount) 1) (and $hpa.enabled (gt (int $hpa.maxReplicas) 1)) -}}
 {{- $env := .Values.api.env | default dict -}}
+{{- $delegation := .Values.cloud.delegationCAConfigMap -}}
+{{- if .Values.cloud.tokenUrl -}}
+{{- /* Match product_audience_allowed in Grad. Check the name independently of the port. */ -}}
+{{- $audience := default "" .Values.cloud.tokenEndpointAudience -}}
+{{- if not $audience -}}
+{{- fail "Invalid cloud.tokenEndpointAudience (required with cloud.tokenUrl)" -}}
+{{- end -}}
+{{- $scheme := regexFind `^[A-Za-z][A-Za-z0-9+.-]*:` $audience -}}
+{{- $prefix := ternary (printf "%s//" $scheme) "" (hasPrefix "//" (trimPrefix $scheme $audience)) -}}
+{{- $authority := regexFind `^[^/?#]*` (trimPrefix $prefix $audience) -}}
+{{- $literal := `^([A-Za-z0-9._-]+|\[[0-9A-Fa-f:.]+\])(:[0-9]*)?$` -}}
+{{- $missingHost := and (regexMatch `(?i)^(https?|wss?|ftp):` $audience) (or (not $prefix) (not $authority)) -}}
+{{- $badBare := and (not $prefix) (not $scheme) (regexMatch `[^\x00-\x7f]|%` $authority) -}}
+{{- if or (ne $audience (trim $audience)) (regexMatch `[\p{Cc}\\]` $audience) $missingHost $badBare -}}
+{{- fail "Invalid cloud.tokenEndpointAudience" -}}
+{{- end -}}
+{{- /* A scheme-like prefix can also be a username. Check the domain separately. */ -}}
+{{- $parts := splitList "@" $authority -}}
+{{- if and (contains "@" $authority) (or $prefix (not $scheme) (ne (len $parts) 2) (not (regexMatch $literal (last $parts)))) -}}
+{{- fail "Invalid cloud.tokenEndpointAudience" -}}
+{{- end -}}
+{{- range $parts -}}
+{{- $name := first (splitList ":" .) -}}
+{{- if not (regexMatch `[^\x00-\x7f]` $name) -}}
+{{- $host := lower (regexReplaceAll `\.+$` $name "") -}}
+{{- if or (eq $host "auth.gradiated") (eq $host "auth.gradiated.svc") (hasPrefix "auth.gradiated.svc." $host) -}}
+{{- fail "Keep cloud.tokenEndpointAudience on the product issuer" -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- if and $prefix $authority (not (regexMatch $literal $authority)) -}}
+{{- fail "Invalid cloud.tokenEndpointAudience" -}}
+{{- end -}}
+{{- end -}}
+{{- if or (hasKey $env "GRAD_CLOUD_DELEGATION_CA_FILE") (hasKey $env "GRAD_CLOUD_DELEGATION_ASSERTION_FILE") -}}
+{{- fail "Use cloud.delegationCAConfigMap instead of api.env for private deployment exchange" -}}
+{{- end -}}
+{{- if $delegation -}}
+{{- if or (ne .Values.api.authMode "cloud") (not .Values.cloud.internalApiUrl) (not .Values.cloud.jwtIssuer) (ne .Values.cloud.clientId "service:grad") -}}
+{{- fail "Private deployment exchange requires Cloud mode, cloud.internalApiUrl, cloud.jwtIssuer and service:grad" -}}
+{{- end -}}
+{{- if or (ne .Release.Namespace "training") (ne (include "grad.apiServiceAccount" .) "grad-server") -}}
+{{- fail "Private deployment exchange requires the training/grad-server ServiceAccount" -}}
+{{- end -}}
+{{- if ne .Values.cloud.jwtIssuer "https://api.gradiated.com" -}}
+{{- fail "Private exchange requires cloud.jwtIssuer=https://api.gradiated.com without a trailing slash" -}}
+{{- end -}}
+{{- if ne .Values.cloud.tokenEndpointAudience "https://api.gradiated.com/api/auth/oauth2/token" -}}
+{{- fail "Keep cloud.tokenEndpointAudience on the product issuer" -}}
+{{- end -}}
+{{- $training := "api-training-internal.gradiated.svc" -}}
+{{- $https := printf "https://%s" $training -}}
+{{- $http := printf "http://%s:3005" $training -}}
+{{- $internal := trimSuffix "/" .Values.cloud.internalApiUrl -}}
+{{- $token := .Values.cloud.tokenUrl -}}
+{{- if eq $internal $http -}}
+{{- if ne $token (printf "%s/api/auth/oauth2/token" $http) -}}
+{{- fail "Private exchange requires the product token endpoint on the training listener" -}}
+{{- end -}}
+{{- else if or (eq $internal $https) (eq $internal (printf "%s:443" $https)) -}}
+{{- if not (has $token (list (printf "%s/api/auth/oauth2/token" $https) (printf "%s:443/api/auth/oauth2/token" $https))) -}}
+{{- fail "Private exchange requires the HTTPS product token endpoint on the training listener" -}}
+{{- end -}}
+{{- else -}}
+{{- fail "Private exchange requires the product training listener for cloud.internalApiUrl" -}}
+{{- end -}}
+{{- range $key := list "AUTH_MODE" "GRAD_CLOUD_INTERNAL_AUDIENCE" "GRAD_CLOUD_TRAINING_AUDIENCE" "GRAD_CLOUD_CLIENT_ID" "GRAD_CLOUD_CLIENT_ASSERTION_FILE" "GRAD_CLOUD_TOKEN_URL" "GRAD_CLOUD_JWT_ISSUER" "CLOUD_INTERNAL_API_URL" -}}
+{{- if hasKey $env $key -}}
+{{- fail (printf "Private deployment exchange does not support api.env.%s overrides" $key) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
 {{- $mcp := ne (default "off" .Values.cloud.mcpIssuerMode) "off" -}}
 {{- if or (hasKey $env "GRAD_CLOUD_MCP_ISSUER_MODE") (hasKey $env "GRAD_CLOUD_MCP_JWKS_FILE") -}}
 {{- fail "Use cloud.mcpIssuerMode and cloud.mcpJwksConfigMap instead of api.env for MCP delegation" -}}
@@ -182,6 +254,10 @@ spec:
             - {name: GRAD_CLOUD_CLIENT_ID, value: {{ required "cloud.clientId is required with cloud.tokenUrl" $.Values.cloud.clientId | quote }}}
             - {name: GRAD_CLOUD_CLIENT_ASSERTION_FILE, value: /var/run/secrets/gradiated/token-endpoint/token}
             {{- end }}
+            {{- if $delegation }}
+            - {name: GRAD_CLOUD_DELEGATION_CA_FILE, value: /var/run/secrets/gradiated/delegation/ca.crt}
+            - {name: GRAD_CLOUD_DELEGATION_ASSERTION_FILE, value: /var/run/secrets/gradiated/delegation/token}
+            {{- end }}
             {{- if $mcp }}
             - {name: GRAD_CLOUD_MCP_ISSUER_MODE, value: {{ .Values.cloud.mcpIssuerMode | quote }}}
             - {name: GRAD_CLOUD_MCP_JWKS_FILE, value: /etc/grad/mcp/jwks.json}
@@ -264,12 +340,27 @@ spec:
             {{- if .Values.cloud.tokenUrl }}
             - {name: token-endpoint, mountPath: /var/run/secrets/gradiated/token-endpoint, readOnly: true}
             {{- end }}
+            {{- if $delegation }}
+            - {name: delegation, mountPath: /var/run/secrets/gradiated/delegation, readOnly: true}
+            {{- end }}
             {{- if $mcp }}
             - {name: mcp-jwks, mountPath: /etc/grad/mcp, readOnly: true}
             {{- end }}
       volumes:
         - name: tmp
           emptyDir: {}
+        {{- if $delegation }}
+        - name: delegation
+          projected:
+            sources:
+              - configMap:
+                  name: {{ $delegation | quote }}
+                  items: [{key: ca.crt, path: ca.crt}]
+              - serviceAccountToken:
+                  audience: "https://auth.gradiated.svc/api/auth/oauth2/token"
+                  expirationSeconds: 600
+                  path: token
+        {{- end }}
         {{- if $mcp }}
         - name: mcp-jwks
           configMap:
@@ -283,7 +374,7 @@ spec:
           projected:
             sources:
               - serviceAccountToken:
-                  audience: {{ required "cloud.tokenEndpointAudience is required with cloud.tokenUrl" .Values.cloud.tokenEndpointAudience | quote }}
+                  audience: {{ .Values.cloud.tokenEndpointAudience | quote }}
                   expirationSeconds: 3600
                   path: token
         {{- end }}

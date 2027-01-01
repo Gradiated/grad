@@ -18,6 +18,7 @@ pub(crate) struct Cloud {
     schema: String,
     verifier: Verifier,
     delegation: delegation::Delegation,
+    deployment_exchange: Option<deployment_exchange::DeploymentExchange>,
     clients: Vec<String>,
 }
 
@@ -110,6 +111,9 @@ impl Cloud {
                     ))?,
             )?,
             delegation: delegation::Delegation::read(get, &issuer, &audience)?,
+            deployment_exchange: deployment_exchange::DeploymentExchange::read(
+                get, &issuer, &audience,
+            )?,
             verifier: Verifier::new(keys, Expected::new(issuer, audience)),
             clients: get("GRAD_CLOUD_USER_CLIENTS")
                 .unwrap_or_else(|| "grad-cli,gradiated-console".into())
@@ -385,6 +389,7 @@ pub(crate) async fn service(
 }
 
 mod delegation;
+mod deployment_exchange;
 mod deployments;
 pub(crate) mod keys;
 mod transport;

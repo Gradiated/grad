@@ -2,7 +2,9 @@ use super::base;
 use crate::error::{Problem, Result};
 use reqwest::{Client, Method, StatusCode, Url};
 use serde_json::Value;
-use std::{env, sync::OnceLock, time::Duration};
+use std::{env, path::Path, sync::OnceLock, time::Duration};
+
+pub(super) const ACCESS_TYPE: &str = "urn:ietf:params:oauth:token-type:access_token";
 
 fn client() -> Result<&'static Client> {
     static CLIENT: OnceLock<Option<Client>> = OnceLock::new();
@@ -46,21 +48,78 @@ pub(super) async fn authorize(scope: &str, subject: Option<&str>) -> Result<Stri
             setting("GRAD_CLOUD_JWT_ISSUER")?.trim_end_matches('/')
         ),
     };
-    let assertion = tokio::fs::read_to_string(setting("GRAD_CLOUD_CLIENT_ASSERTION_FILE")?)
+    let assertion = setting("GRAD_CLOUD_CLIENT_ASSERTION_FILE")?;
+    let id = env::var("GRAD_CLOUD_CLIENT_ID").unwrap_or_else(|_| "service:grad".to_owned());
+    let paired = env::var_os("GRAD_CLOUD_DELEGATION_ASSERTION_FILE").is_some()
+        || env::var_os("GRAD_CLOUD_DELEGATION_CA_FILE").is_some();
+    let expected = if paired {
+        if !super::deployment_exchange::product_endpoint(&endpoint) {
+            return Err(Problem::unavailable());
+        }
+        Some(super::deployment_exchange::PRODUCT_AUDIENCE)
+    } else {
+        None
+    };
+    let data = request_token(
+        client()?.post(endpoint),
+        Assertion::Product(Path::new(&assertion), expected),
+        &id,
+        &resource,
+        scope,
+        subject,
+    )
+    .await?;
+    data["access_token"]
+        .as_str()
+        .filter(|s| s.starts_with("grada_"))
+        .map(str::to_owned)
+        .ok_or_else(Problem::unavailable)
+}
+
+pub(super) enum Assertion<'a> {
+    Product(&'a Path, Option<&'a str>),
+    Private(&'a Path),
+}
+
+pub(super) async fn request_token(
+    request: reqwest::RequestBuilder,
+    projection: Assertion<'_>,
+    id: &str,
+    resource: &str,
+    scope: &str,
+    subject: Option<&str>,
+) -> Result<Value> {
+    // Reopen the projection on every exchange to pick up kubelet rotation.
+    use super::deployment_exchange::{projection_allowed, PRIVATE_AUDIENCE};
+    let private = matches!(projection, Assertion::Private(_));
+    let (assertion_file, expected) = match projection {
+        Assertion::Product(path, audience) => (path, audience),
+        Assertion::Private(path) => (path, Some(PRIVATE_AUDIENCE)),
+    };
+    let assertion = tokio::fs::read_to_string(assertion_file)
         .await
         .map_err(|_| Problem::unavailable())?;
-    if assertion.trim().is_empty() {
+    if !projection_allowed(&assertion, expected) {
+        static PRODUCT_WARN: std::sync::Once = std::sync::Once::new();
+        static PRIVATE_WARN: std::sync::Once = std::sync::Once::new();
+        let (warning, destination) = if private {
+            (&PRIVATE_WARN, "private")
+        } else {
+            (&PRODUCT_WARN, "product")
+        };
+        warning.call_once(|| {
+            eprintln!("Grad refused to send the {destination} assertion. Check the projected token and its single destination audience.");
+        });
         return Err(Problem::unavailable());
     }
-    let id = env::var("GRAD_CLOUD_CLIENT_ID").unwrap_or_else(|_| "service:grad".to_owned());
     let mut form = vec![
-        ("client_id", id.as_str()),
+        ("client_id", id),
         (
             "client_assertion_type",
             "urn:gradiated:params:oauth:client-assertion-type:kubernetes-service-account",
         ),
         ("client_assertion", assertion.trim()),
-        ("resource", resource.as_str()),
+        ("resource", resource),
         ("scope", scope),
     ];
     match subject {
@@ -70,15 +129,11 @@ pub(super) async fn authorize(scope: &str, subject: Option<&str>) -> Result<Stri
                 "urn:ietf:params:oauth:grant-type:token-exchange",
             ),
             ("subject_token", jwt),
-            (
-                "subject_token_type",
-                "urn:ietf:params:oauth:token-type:access_token",
-            ),
+            ("subject_token_type", ACCESS_TYPE),
         ]),
         None => form.push(("grant_type", "client_credentials")),
     }
-    let response = client()?
-        .post(endpoint)
+    let response = request
         .form(&form)
         .send()
         .await
@@ -97,6 +152,8 @@ pub(super) async fn authorize(scope: &str, subject: Option<&str>) -> Result<Stri
                 "Forbidden",
                 if scope == super::deployments::PLAYGROUND_SCOPE {
                     "Cloud declined the playground credential scope. Check the Cloud service configuration."
+                } else if private {
+                    "Cloud declined the requested deployment scope."
                 } else {
                     "The login does not allow this operation."
                 },
@@ -104,11 +161,7 @@ pub(super) async fn authorize(scope: &str, subject: Option<&str>) -> Result<Stri
             _ => Problem::unavailable(),
         });
     }
-    data["access_token"]
-        .as_str()
-        .filter(|s| s.starts_with("grada_"))
-        .map(str::to_owned)
-        .ok_or_else(Problem::unavailable)
+    Ok(data)
 }
 
 #[derive(Clone, Copy, PartialEq)]

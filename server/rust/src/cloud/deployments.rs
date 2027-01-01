@@ -126,7 +126,10 @@ async fn forward(
             return Err(Problem::invalid("Invalid deployment request."));
         }
     }
-    let secret = transport::authorize(scope, Some(raw.secret)).await?;
+    let secret = match &cloud.deployment_exchange {
+        Some(exchange) => exchange.authorize(scope, raw.secret).await?,
+        None => transport::authorize(scope, Some(raw.secret)).await?,
+    };
     let (status, response) = transport::send(
         method,
         url,

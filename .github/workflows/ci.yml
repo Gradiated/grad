@@ -663,6 +663,20 @@ jobs:
             echo "ok: refuses $why: ${out##*error calling fail: }"
           }
           base=(--set storage.s3Bucket=artifacts --set secrets.databaseUrl="$db")
+          product=("${base[@]}" --set cloud.tokenUrl=https://api.gradiated.com/api/auth/oauth2/token)
+          # Run the same product audience cases as grad-server, including exact Helm errors.
+          while read -r expected audience; do
+            if out=$(helm template grad "$chart" "${product[@]}" --set-json "cloud.tokenEndpointAudience=$audience" --show-only templates/api-deployment.yaml 2>&1); then
+              [[ $expected == allow && $out == *"audience: $audience"* ]] || { echo "unexpected projection for $audience"; exit 1; }
+            else
+              case "$expected" in
+                private) reason="Keep cloud.tokenEndpointAudience on the product issuer" ;;
+                invalid) reason="Invalid cloud.tokenEndpointAudience" ;;
+                *) echo "unexpected rejection of $audience"; exit 1 ;;
+              esac
+              [[ $out == *"$reason"* ]] || { echo "wrong rejection for $audience"; exit 1; }
+            fi
+          done < server/rust/tests/fixtures/product-audiences.txt
           mcp=("${base[@]}" --set api.authMode=cloud,cloud.mcpJwksConfigMap=mcp-public-r1)
           refuses "MCP keys in off mode" "${mcp[@]}"
           refuses "MCP without keys" "${base[@]}" --set api.authMode=cloud,cloud.mcpIssuerMode=compat
@@ -671,6 +685,27 @@ jobs:
           refuses "MCP auth mode override" "${mcp[@]}" --set cloud.mcpIssuerMode=compat --set-string api.env.AUTH_MODE=api_key
           helm template grad "$chart" "${base[@]}" --set cloud.mcpIssuerMode=null --show-only templates/api-deployment.yaml > "$RUNNER_TEMP/mcp-off.yaml"
           if grep -Fq 'GRAD_CLOUD_MCP_' "$RUNNER_TEMP/mcp-off.yaml"; then echo "Missing MCP mode must default to off"; exit 1; fi
+          if grep -Fq 'GRAD_CLOUD_DELEGATION_' "$RUNNER_TEMP/mcp-off.yaml"; then echo "Private deployment exchange must default to off"; exit 1; fi
+          delegation=("${base[@]}" --namespace training --set serviceAccount.name=grad-server,api.authMode=cloud,cloud.delegationCAConfigMap=delegation-ca-r1 \
+            --set cloud.internalApiUrl=http://api-training-internal.gradiated.svc:3005,cloud.jwtIssuer=https://api.gradiated.com \
+            --set cloud.tokenUrl=http://api-training-internal.gradiated.svc:3005/api/auth/oauth2/token)
+          refuses "private deployment exchange outside Cloud" "${delegation[@]}" --set api.authMode=api_key
+          refuses "private exchange without product issuer" "${delegation[@]}" --set cloud.tokenUrl=
+          refuses "private exchange with another identity" "${delegation[@]}" --set serviceAccount.name=other
+          refuses "private audience for product credentials" "${delegation[@]}" --set cloud.tokenEndpointAudience=https://auth.gradiated.svc/api/auth/oauth2/token
+          refuses "private service as login issuer" "${delegation[@]}" --set cloud.jwtIssuer=https://auth.gradiated.svc
+          for host in auth.gradiated auth.gradiated.svc.cluster.local auth.gradiated.svc.corp.internal 192.0.2.1; do
+            refuses "private endpoint alias $host" "${delegation[@]}" --set "cloud.internalApiUrl=https://$host:3445,cloud.tokenUrl=https://$host:3445/api/auth/oauth2/token"
+          done
+          helm template grad "$chart" "${delegation[@]}" --set cloud.internalApiUrl=https://api-training-internal.gradiated.svc,cloud.tokenUrl=https://api-training-internal.gradiated.svc:443/api/auth/oauth2/token >/dev/null
+          refuses "private audience alias for product credentials" "${delegation[@]}" --set cloud.tokenEndpointAudience=https://auth.gradiated.svc:3445/api/auth/oauth2/token
+          for key in GRAD_CLOUD_INTERNAL_AUDIENCE GRAD_CLOUD_TRAINING_AUDIENCE GRAD_CLOUD_DELEGATION_ASSERTION_FILE GRAD_CLOUD_DELEGATION_CA_FILE GRAD_CLOUD_CLIENT_ASSERTION_FILE AUTH_MODE; do
+            refuses "private exchange override $key" "${delegation[@]}" --set-string api.env."$key"=other
+          done
+          helm template grad "$chart" "${delegation[@]}" --show-only templates/api-deployment.yaml > "$RUNNER_TEMP/delegation.yaml"
+          for want in 'GRAD_CLOUD_DELEGATION_CA_FILE, value: /var/run/secrets/gradiated/delegation/ca.crt' 'GRAD_CLOUD_DELEGATION_ASSERTION_FILE, value: /var/run/secrets/gradiated/delegation/token' 'mountPath: /var/run/secrets/gradiated/delegation, readOnly: true' 'name: "delegation-ca-r1"' 'audience: "https://auth.gradiated.svc/api/auth/oauth2/token"' 'expirationSeconds: 600' 'audience: "https://api.gradiated.com/api/auth/oauth2/token"'; do
+            grep -qF "$want" "$RUNNER_TEMP/delegation.yaml" || { echo "missing delegation setting $want"; exit 1; }
+          done
           for mode in compat private-only; do
             helm template grad "$chart" "${mcp[@]}" --set cloud.mcpIssuerMode="$mode" --show-only templates/api-deployment.yaml > "$RUNNER_TEMP/mcp.yaml"
             grep -Fq "GRAD_CLOUD_MCP_ISSUER_MODE, value: \"$mode\"" "$RUNNER_TEMP/mcp.yaml"
@@ -896,6 +931,7 @@ jobs:
               --set storage.s3Bucket=cloud-artifacts \
               --set secrets.databaseUrl="$db" \
               --set api.authMode=cloud \
+              --namespace training --set serviceAccount.name=grad-server,cloud.delegationCAConfigMap=delegation-ca-r1 \
               --set cloud.mcpIssuerMode=compat,cloud.mcpJwksConfigMap=mcp-public-r1 \
               --set cloud.internalApiUrl=http://api-training-internal.gradiated.svc:3005 \
               --set cloud.tokenUrl=http://api-training-internal.gradiated.svc:3005/api/auth/oauth2/token \

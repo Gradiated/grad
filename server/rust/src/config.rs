@@ -46,6 +46,17 @@ pub struct Config {
     pub(crate) port: u16,
 }
 
+// A present but unreadable delegation setting must fail validation just like
+// an empty path. Runtime credential routing also checks for presence.
+fn environment(key: &str) -> Option<String> {
+    match key {
+        "GRAD_CLOUD_DELEGATION_ASSERTION_FILE" | "GRAD_CLOUD_DELEGATION_CA_FILE" => {
+            env::var_os(key).map(|value| value.into_string().unwrap_or_default())
+        }
+        _ => env::var(key).ok(),
+    }
+}
+
 impl Config {
     pub fn new(database_url: String, admin_hash_hex: &str) -> Result<Self, ServerError> {
         if database_url.trim().is_empty() {
@@ -126,12 +137,12 @@ impl Config {
     }
 
     pub fn from_env() -> Result<Self, ServerError> {
-        Self::read(|key| env::var(key).ok())
+        Self::read(environment)
     }
 
     /// Use a provisioned database without exporting its URL to child processes.
     pub fn local_from_env(database_url: String) -> Result<Self, ServerError> {
-        Self::local_settings(database_url, |key| env::var(key).ok())
+        Self::local_settings(database_url, environment)
     }
 
     fn local_settings(
@@ -228,6 +239,12 @@ impl Config {
         }
         if cloud {
             config.cloud = Some(std::sync::Arc::new(crate::cloud::Cloud::read(&value)?));
+        } else if value("GRAD_CLOUD_DELEGATION_ASSERTION_FILE").is_some()
+            || value("GRAD_CLOUD_DELEGATION_CA_FILE").is_some()
+        {
+            return Err(Invalid(
+                "Private deployment exchange requires AUTH_MODE=cloud",
+            ));
         }
         config.workers = crate::auth::worker_keys(&value)?;
         if let Some(raw) = value("GRAD_PUBLIC_URL") {
@@ -381,6 +398,14 @@ mod tests {
             ("MAINTENANCE_INTERVAL_MS", "99"),
             ("AUTH_MODE", "invalid"),
             ("AUTH_MODE", "cloud"),
+            (
+                "GRAD_CLOUD_DELEGATION_ASSERTION_FILE",
+                "/var/run/delegation/token",
+            ),
+            (
+                "GRAD_CLOUD_DELEGATION_CA_FILE",
+                "/var/run/delegation/ca.crt",
+            ),
             ("ADMIN_API_KEY_HASH", "bad"),
             ("DATABASE_URL", " "),
             ("HOST", ""),
