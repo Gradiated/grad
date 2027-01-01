@@ -42,7 +42,14 @@ impl Fixture {
                 .unwrap();
         config.ui_dir = Some(ui);
         let draining = config.draining.clone();
-        let (app, _) = router(store, config, origins, Default::default()).unwrap();
+        let (app, _) = router(
+            store,
+            config,
+            origins,
+            Default::default(),
+            access_audit::Writer::start().unwrap(),
+        )
+        .unwrap();
         Self { app, draining, tmp }
     }
 
@@ -73,6 +80,35 @@ impl Fixture {
 
 async fn data(response: Response) -> Value {
     serde_json::from_slice(&to_bytes(response.into_body(), 1024 * 1024).await.unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn authenticated_reads_reach_the_outer_audit_writer_with_final_status() {
+    let fixture = Fixture::new();
+    for (path, operation) in [
+        (
+            "/v1/datasets/private/records?limit=invalid",
+            "dataset.records",
+        ),
+        ("/v1/trainers/private/sessions", "trainer.sessions"),
+        (
+            "/v1/trainers/private/sessions/private/trajectories",
+            "trainer.trajectories",
+        ),
+    ] {
+        let response = fixture.api(path, Value::Null).await;
+        let event = response
+            .extensions()
+            .get::<Value>()
+            .expect("missing audit event");
+        assert_eq!(event["operation"], operation);
+        assert_eq!(event["status"], response.status().as_u16());
+        if operation == "dataset.records" {
+            assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        }
+        assert!(event["returned_workspace_id"].is_null());
+        assert!(!event.to_string().contains("private"));
+    }
 }
 
 #[tokio::test]
@@ -393,6 +429,7 @@ async fn release_assets_are_served_without_a_ui_directory() {
         config,
         "",
         Default::default(),
+        access_audit::Writer::start().unwrap(),
     )
     .unwrap();
     let dist = std::path::Path::new(dist);

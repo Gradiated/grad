@@ -183,7 +183,7 @@ pub(super) async fn outputs(
     Extension(user): Extension<Principal>,
     Path(id): Path<String>,
     Query(q): Query<Filter>,
-) -> Result<Json<Value>> {
+) -> Result<crate::access_audit::Page> {
     let ws = user.require("runs:read")?;
     let eval = load(&state.store, ws, &id).await?;
     let page = q.page()?;
@@ -221,7 +221,7 @@ pub(super) async fn outputs(
             row.as_object_mut().unwrap().remove("trajectory");
         }
     }
-    Ok(Json(response))
+    Ok(crate::access_audit::page(Json(response), "data"))
 }
 
 pub(super) async fn results(
@@ -229,7 +229,7 @@ pub(super) async fn results(
     Extension(user): Extension<Principal>,
     Path(id): Path<String>,
     Query(q): Query<Filter>,
-) -> Result<Json<Value>> {
+) -> Result<crate::access_audit::Page> {
     outcomes(&state, user.require("runs:read")?, &id, &q, false).await
 }
 
@@ -238,7 +238,7 @@ pub(super) async fn failures(
     Extension(user): Extension<Principal>,
     Path(id): Path<String>,
     Query(q): Query<Filter>,
-) -> Result<Json<Value>> {
+) -> Result<crate::access_audit::Page> {
     outcomes(&state, user.require("runs:read")?, &id, &q, true).await
 }
 
@@ -248,7 +248,7 @@ async fn outcomes(
     id: &str,
     q: &Filter,
     failures: bool,
-) -> Result<Json<Value>> {
+) -> Result<crate::access_audit::Page> {
     let eval = load(&state.store, ws, id).await?;
     if eval["status"] != "completed" {
         return Err(conflict(
@@ -268,7 +268,7 @@ async fn outcomes(
     if failures {
         response["eval_id"] = json!(id);
     }
-    Ok(Json(response))
+    Ok(crate::access_audit::page(Json(response), "data"))
 }
 
 fn client_env(eval: &Value) -> Result<()> {
