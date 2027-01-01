@@ -110,10 +110,15 @@ impl PendingObject {
         self,
         tx: &crate::db::Transaction<'_>,
     ) -> Result<String, StoreError> {
+        // A dropped request cannot cancel a DELETE already waiting in
+        // PostgreSQL. Never wait for a busy intent while holding dataset locks.
         let deleted = crate::db::watchdog(
             INTENT_TIMEOUT,
             tx.execute(
-                "DELETE FROM grad_content_cleanup WHERE key=$1 AND queued_at='infinity'",
+                "DELETE FROM grad_content_cleanup WHERE key=(
+                    SELECT key FROM grad_content_cleanup
+                    WHERE key=$1 AND queued_at='infinity' FOR UPDATE SKIP LOCKED
+                )",
                 &[&self.intent],
             ),
         )

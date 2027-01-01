@@ -67,8 +67,9 @@ storage key, capped at 60 seconds total. Parquet decoding, merging and
 encoding are outside that budget. Other writes, including internal score
 updates, keep their existing per-operation timeouts. Pool checkout, the
 ten-second upload and both cleanup intent queries have independent
-limits. Each intent insert or publication delete has two seconds. The
-adapter must enforce any earlier grant expiry.
+limits. Each intent insert or publication delete has two seconds. If another
+transaction holds the cleanup row, publication fails immediately and leaves
+the intent for reconciliation. The adapter must enforce any earlier grant expiry.
 
 Each append writes only the incoming batch. It still reads the active parts
 in order to merge feedback and calculate the visible count. Very long or

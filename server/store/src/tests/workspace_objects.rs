@@ -383,7 +383,7 @@ async fn encrypted_writes_can_record_intents_with_every_publisher_connection_in_
 }
 
 #[tokio::test]
-async fn blocked_publication_times_out_and_preserves_cleanup_intent() {
+async fn busy_intent_does_not_keep_dataset_locked_after_failed_publication() {
     let Some(db) = Database::new().await else {
         return;
     };
@@ -392,6 +392,10 @@ async fn blocked_publication_times_out_and_preserves_cleanup_intent() {
         .store
         .clone()
         .with_workspace_objects(Arc::new(Memory::default()))
+        .unwrap();
+    store
+        .create_dataset(WS, "publication", &json!({}))
+        .await
         .unwrap();
     let pending = store
         .stage_workspace_object(WS, ObjectKind::Dataset, b"synthetic".to_vec())
@@ -408,11 +412,23 @@ async fn blocked_publication_times_out_and_preserves_cleanup_intent() {
     {
         let mut client = store.db().await.unwrap();
         let tx = client.transaction().await.unwrap();
+        tx.query_one("SELECT id FROM grad_datasets FOR UPDATE", &[])
+            .await
+            .unwrap();
         assert!(matches!(
             tokio::time::timeout(std::time::Duration::from_secs(6), pending.publish(&tx)).await,
             Ok(Err(StoreError::Unavailable))
         ));
+        tokio::time::timeout(std::time::Duration::from_secs(3), tx.rollback())
+            .await
+            .unwrap()
+            .unwrap();
     }
+    // A client-side deadline alone can leave a DELETE waiting on the server
+    // and holding the dataset row until the intent blocker releases it.
+    lock.query_one("SELECT id FROM grad_datasets FOR UPDATE NOWAIT", &[])
+        .await
+        .unwrap();
     lock.rollback().await.unwrap();
     assert_eq!(
         blocker
