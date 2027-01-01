@@ -73,15 +73,18 @@ collector to retain these events.
 The event includes a UTC timestamp, operation, status, HEAD flag and the
 available request, workspace, user or API key UUIDs. The key ID is a public
 identifier. Dataset names, file paths, URLs, credentials, request and response
-bodies, and unrecognized identifiers are omitted. Cloud UUIDs are preserved. For self-hosted non-UUID workspace IDs
+bodies, and unrecognized identifiers are omitted. Cloud UUIDs are preserved.
+For self-hosted non-UUID workspace IDs
 and public key IDs the server emits stable UUIDv8 aliases derived from the
 first 16 bytes of SHA-256 over `grad-audit:workspace:<id>` or
 `grad-audit:key:<id>` with the UUID version and variant bits set.
 Aliases are installation-local leads. The same local ID on another server
-can produce the same alias. Never use an API key secret for this lookup. Treat request IDs as caller-controlled correlation hints.
+can produce the same alias. Never use an API key secret for this lookup.
+Treat request IDs as caller-controlled correlation hints.
 
 `scoped_workspace_id` identifies the authenticated workspace even on an
-authorization denial. Only nonempty successful pages of records, previews, examples, trajectories or evaluation data
+authorization denial. Only nonempty successful pages of records, previews,
+examples, trajectories or evaluation data
 carry a `returned_workspace_id` and positive `returned_rows`. Empty pages,
 HEAD requests and failures do not establish that any record was returned.
 A successful grant or export request does not prove that the file was read.
@@ -89,8 +92,8 @@ For streams, status describes response setup. Check object-store access logs
 separately for downloads. These events do not cover direct SQL, worker reads,
 unauthenticated requests or later redemption of a download link.
 
-
-No-auth mode skips these events. A separate writer drains a bounded queue
-of 1,024 records. The next successful write reports queue overflow and
-write errors in `suppressed_events`. A process exit may lose queued records
-or pending counts. A successful write cannot guarantee collector delivery.
+No-auth mode skips these events. The server awaits each stderr write before
+returning the response. A slow collector can delay audited responses. The
+next successful write reports prior write failures in `suppressed_events`.
+A process exit can lose pending counts. A successful write cannot guarantee
+collector delivery.

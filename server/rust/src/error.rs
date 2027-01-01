@@ -295,7 +295,7 @@ pub(crate) async fn envelope(mut req: Request, next: Next) -> Response {
         res = rendered;
     }
     if let Some(audit) = audit {
-        audit.finish(&res);
+        audit.finish(&mut res).await;
     }
     let headers = res.headers_mut();
     headers.insert("x-request-id", id);

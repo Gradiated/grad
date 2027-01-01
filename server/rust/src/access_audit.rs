@@ -8,11 +8,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     io::Write,
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        mpsc::{sync_channel, SyncSender},
-        LazyLock,
-    },
+    sync::atomic::{AtomicU64, Ordering},
 };
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 use uuid::Uuid;
@@ -31,18 +27,8 @@ pub(crate) fn page(body: axum::Json<Value>, field: &str) -> Page {
 }
 
 static LOST: AtomicU64 = AtomicU64::new(0);
-static WRITER: LazyLock<Option<SyncSender<Value>>> = LazyLock::new(|| {
-    let (sender, receiver) = sync_channel(1024);
-    std::thread::Builder::new()
-        .name("access-audit".into())
-        .spawn(move || {
-            for event in receiver {
-                write_event(std::io::stderr().lock(), event, &LOST);
-            }
-        })
-        .ok()?;
-    Some(sender)
-});
+// Allow only one blocking stderr job at once. Other requests wait asynchronously.
+static WRITER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn write_event(mut output: impl Write, mut event: Value, lost: &AtomicU64) {
     let count = lost.swap(0, Ordering::Relaxed);
@@ -133,10 +119,17 @@ impl Access {
         })
     }
 
-    pub fn finish(self, response: &Response) {
-        if !WRITER
-            .as_ref()
-            .is_some_and(|writer| writer.try_send(self.record(response)).is_ok())
+    pub async fn finish(self, response: &mut Response) {
+        let event = self.record(response);
+        #[cfg(test)]
+        response.extensions_mut().insert(event.clone());
+        let guard = WRITER.lock().await;
+        if tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            write_event(std::io::stderr().lock(), event, &LOST);
+        })
+        .await
+        .is_err()
         {
             LOST.fetch_add(1, Ordering::Relaxed);
         }
