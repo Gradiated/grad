@@ -508,11 +508,10 @@ pub(super) async fn import(
     if let Some(upload) = upload {
         // Only workerless local stores need an inline fallback.
         if matches!(state.store.objects()?, grad_store::Objects::Local(_))
-            && !state
-                .workers
-                .iter()
-                .any(|w| w.kinds.iter().any(|k| k == "import"))
             && matches!(connector, "auto" | "grad_trajectories" | "openai_chat")
+            && !state
+                .worker_auth
+                .has_importer(&state.workers, state.cloud.is_some())
         {
             let sha = source["sha256"].as_str().ok_or_else(Problem::internal)?;
             let records =

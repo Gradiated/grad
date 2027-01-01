@@ -128,6 +128,9 @@ async fn serve_until(
     config: Config,
     shutdown: impl std::future::Future<Output = ()>,
 ) -> Result<(), ServerError> {
+    // A caller can enable the embedded worker after reading the environment.
+    config.validate_worker()?;
+    let worker_auth = internal::WorkerAuth::from_env(&config)?;
     let metrics_settings = metrics::Settings::read(|key| std::env::var(key).ok())?;
     let store = Store::connect_lazy(&config.database_url)?
         .with_job_policy(config.policy)
@@ -183,6 +186,7 @@ async fn serve_until(
     let audit = access_audit::Writer::start()?;
     let (app, internal) = router(
         store.clone(),
+        worker_auth,
         config,
         &origins,
         billing.clone(),
@@ -217,6 +221,7 @@ type Listeners = (Router, Option<(u16, Router)>);
 
 fn router(
     store: Store,
+    worker_auth: internal::WorkerAuth,
     config: Config,
     origins: &str,
     billing: Arc<billing::Billing>,
@@ -237,7 +242,7 @@ fn router(
         admin_hash: config.admin_hash,
         cloud: config.cloud,
         workers: Arc::new(config.workers),
-        worker_auth: Arc::new(internal::WorkerAuth::from_env()?),
+        worker_auth: Arc::new(worker_auth),
         trainer_cache: Default::default(),
         workspace: config.workspace.into(),
         models: Arc::new(catalog.public()),

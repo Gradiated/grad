@@ -118,13 +118,17 @@ impl Uploads {
         format: Option<&str>,
     ) -> Result<Vec<Value>> {
         let path = self.location(workspace, sha)?;
-        let bytes = tokio::fs::read(path)
-            .await
-            .map_err(|_| Problem::missing("upload", "upload_not_found", sha))?;
         let format = format.unwrap_or("auto").to_owned();
         let sha = sha.to_owned();
         tokio::task::spawn_blocking(move || {
-            if bytes.len() as u64 > MAX_BYTES || hex::encode(Sha256::digest(&bytes)) != sha {
+            let io_error = |error| upload_io_error(error, &sha);
+            let file = std::fs::File::open(path).map_err(io_error)?;
+            let metadata = file.metadata().map_err(io_error)?;
+            if !metadata.is_file() {
+                return Err(Problem::missing("upload", "upload_not_found", &sha));
+            }
+            let bytes = read_inline(file, metadata.len(), &sha)?;
+            if hex::encode(Sha256::digest(&bytes)) != sha {
                 return Err(Problem::invalid(
                     "Staged content does not match the ticket.",
                 ));
@@ -134,6 +138,34 @@ impl Uploads {
         .await
         .map_err(|_| Problem::internal())?
     }
+}
+
+fn upload_io_error(error: std::io::Error, sha: &str) -> Problem {
+    if error.kind() == std::io::ErrorKind::NotFound {
+        Problem::missing("upload", "upload_not_found", sha)
+    } else {
+        Problem::internal()
+    }
+}
+
+fn read_inline(reader: impl Read, size: u64, sha: &str) -> Result<Vec<u8>> {
+    if size > MAX_BYTES {
+        return Err(Problem::invalid(
+            "Local inline processing supports staged uploads up to 128 MiB.",
+        ));
+    }
+    // Read one extra byte to detect growth without buffering the rest.
+    let mut bytes = Vec::with_capacity(size as usize + 1);
+    reader
+        .take(size + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| upload_io_error(error, sha))?;
+    if bytes.len() as u64 != size {
+        return Err(Problem::invalid(
+            "Staged content does not match the ticket.",
+        ));
+    }
+    Ok(bytes)
 }
 
 pub(crate) fn decode(mut bytes: Vec<u8>, format: &str) -> Result<Vec<Value>> {
@@ -642,4 +674,50 @@ fn invalid() -> Problem {
         "Invalid transfer ticket",
         "Request a new transfer ticket.",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn missing_or_non_file_staging_paths_report_upload_not_found() {
+        let root = tempfile::tempdir().unwrap();
+        let uploads = Uploads::new(root.path().to_owned());
+        let sha = "a".repeat(64);
+        for directory in [false, true] {
+            if directory {
+                std::fs::create_dir_all(uploads.location("w", &sha).unwrap()).unwrap();
+            }
+            let error = uploads.read("w", &sha, None).await.unwrap_err();
+            assert_eq!(error.status, StatusCode::NOT_FOUND);
+            assert_eq!(error.code(), "upload_not_found");
+        }
+    }
+
+    #[test]
+    fn inline_storage_failures_do_not_report_a_missing_upload() {
+        struct Broken;
+        impl Read for Broken {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("simulated disk failure"))
+            }
+        }
+        let error = read_inline(Broken, 1, "fixture").unwrap_err();
+        assert_eq!(error.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(error.code(), "internal_error");
+        assert!(!error.detail().contains("simulated disk failure"));
+    }
+
+    #[test]
+    fn inline_read_checks_size_before_reading_and_bounds_growth() {
+        let mut input = &b"abcdef"[..];
+        let error = read_inline(&mut input, MAX_BYTES + 1, "fixture").unwrap_err();
+        assert_eq!(error.status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(input, b"abcdef");
+        assert!(read_inline(&mut input, 2, "fixture").is_err());
+        assert_eq!(input, b"def");
+        assert_eq!(read_inline(input, 3, "fixture").unwrap(), b"def");
+        assert!(read_inline(input, 4, "fixture").is_err());
+    }
 }

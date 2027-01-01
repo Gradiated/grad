@@ -126,15 +126,43 @@ pub(crate) async fn principal(state: &AppState, headers: &HeaderMap) -> Result<P
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn import_workers_also_run_dataset_jobs() {
-        let worker = |kinds: &[&str]| Worker {
+    fn worker(kinds: &[&str]) -> Worker {
+        Worker {
             grant_fingerprint: None,
             host: None,
             gpu_memory_gb: None,
             key: "key".into(),
             kinds: kinds.iter().map(|k| k.to_string()).collect(),
-        };
+        }
+    }
+
+    #[test]
+    fn cloud_training_identities_cannot_receive_import_or_fold_jobs() {
+        for kind in ["train", "trainer"] {
+            for source in ["import", "dataset"] {
+                let mixed = worker(&[kind, source]);
+                assert!(mixed.clone().for_deployment(false).allows(source));
+                let scoped = mixed.for_deployment(true);
+                assert!(scoped.allows(kind));
+                for denied in ["import", "dataset"] {
+                    assert_eq!(
+                        scoped.require(denied).unwrap_err().status,
+                        StatusCode::FORBIDDEN
+                    );
+                }
+            }
+        }
+        let legacy =
+            worker(&["train", "trainer", "eval", "import", "dataset"]).for_deployment(true);
+        assert_eq!(legacy.kinds, ["train", "trainer", "eval"]);
+        let cpu = worker(&["import"]).for_deployment(true);
+        assert!(cpu.allows("import") && cpu.allows("dataset"));
+        assert!(!cpu.allows("train") && !cpu.allows("trainer"));
+        assert!(worker(&["dataset"]).for_deployment(true).allows("dataset"));
+    }
+
+    #[test]
+    fn import_workers_also_run_dataset_jobs() {
         assert!(worker(&["import", "eval"]).require("dataset").is_ok());
         assert!(worker(&["dataset"]).require("dataset").is_ok());
         assert!(worker(&["dataset"]).require("import").is_err());
@@ -172,7 +200,26 @@ pub(crate) struct Worker {
     pub kinds: Vec<String>,
 }
 
+pub(crate) fn training_capable(kinds: &[String]) -> bool {
+    kinds
+        .iter()
+        .any(|k| matches!(k.as_str(), "train" | "trainer"))
+}
+
+pub(crate) fn source_kind(kind: &str) -> bool {
+    matches!(kind, "import" | "dataset")
+}
+
 impl Worker {
+    // Use the entire authenticated grant before considering any request fields.
+    // An import also implies dataset access, so remove both permissions together.
+    pub(crate) fn for_deployment(mut self, cloud: bool) -> Self {
+        if cloud && training_capable(&self.kinds) {
+            self.kinds.retain(|kind| !source_kind(kind));
+        }
+        self
+    }
+
     pub fn registered(&self) -> bool {
         self.key.starts_with("registered:")
     }

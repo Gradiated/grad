@@ -49,6 +49,7 @@ impl Fixture {
         let draining = config.draining.clone();
         let (app, _) = router(
             store,
+            internal::WorkerAuth::from_env(&config).unwrap(),
             config,
             origins,
             Default::default(),
@@ -275,7 +276,7 @@ async fn upload_ticket_is_bound_to_the_authenticated_workspace_size_and_digest()
     isolated_database(exercise_upload).await;
 }
 
-async fn isolated_database<F: std::future::Future<Output = ()> + Send + 'static>(
+pub(crate) async fn isolated_database<F: std::future::Future<Output = ()> + Send + 'static>(
     exercise: fn(String, String) -> F,
 ) {
     let Ok(url) = std::env::var("GRAD_TEST_DATABASE_URL") else {
@@ -296,6 +297,91 @@ async fn isolated_database<F: std::future::Future<Output = ()> + Send + 'static>
         .await
         .unwrap();
     outcome.unwrap();
+}
+
+#[tokio::test]
+async fn local_uploads_queue_only_for_eligible_import_workers() {
+    isolated_database(exercise_local_import).await;
+}
+
+async fn exercise_local_import(url: String, schema: String) {
+    let store = Store::connect(&url).await.unwrap();
+    store.migrate().await.unwrap();
+    store.client().await.unwrap().batch_execute(
+        "CREATE FUNCTION grad_lookup_key_v1(bytea)
+         RETURNS TABLE(workspace_id text,role text,status text,scopes text[],actor text,expires_at timestamptz)
+         LANGUAGE sql AS $$ SELECT 'local'::text,'admin'::text,'active'::text,NULL::text[],
+         'fixture'::text,NULL::timestamptz WHERE $1=sha256('fixture-key'::bytea) $$"
+    ).await.unwrap();
+    for (name, cloud_mode, cpu_worker, expected) in [
+        ("legacy-cloud", true, false, "completed"),
+        ("cpu-cloud", true, true, "queued"),
+        ("legacy-local", false, false, "queued"),
+    ] {
+        let fixture = Fixture::configured("", &url, |config| {
+            if cloud_mode {
+                config.cloud = Some(Arc::new(
+                    cloud::Cloud::read(&|key| match key {
+                        "GRAD_CLOUD_JWT_ISSUER" => Some("https://issuer.test".into()),
+                        "GRAD_CLOUD_JWKS_URL" => Some("https://issuer.test/keys".into()),
+                        "GRAD_CLOUD_AUTH_DATABASE_URL" => Some(url.clone()),
+                        "GRAD_CLOUD_AUTH_SCHEMA" => Some(schema.clone()),
+                        _ => None,
+                    })
+                    .unwrap(),
+                ));
+            }
+            if cpu_worker {
+                config.workers.push(auth::WorkerKey {
+                    hash: Sha256::digest("import-fixture").into(),
+                    kinds: vec!["import".into()],
+                });
+            }
+        });
+        let content = format!("{}\n", json!({"prompt":name,"completion":"answer"}));
+        let sha = hex::encode(Sha256::digest(&content));
+        let ticket = data(fixture.api("/v1/uploads", json!({
+            "purpose":"dataset_import","filename":"input.jsonl","size_bytes":content.len(),"sha256":sha
+        })).await).await;
+        let put = Request::put(ticket["url"].as_str().unwrap())
+            .body(Body::from(content))
+            .unwrap();
+        assert_eq!(fixture.send(put).await.status(), StatusCode::OK);
+        let source = json!({"source":{"kind":"upload","upload_id":sha}});
+        let reply = fixture
+            .api(&format!("/v1/datasets/{name}/imports"), source)
+            .await;
+        assert_eq!(reply.status(), StatusCode::ACCEPTED);
+        assert_eq!(data(reply).await["status"], expected, "{name}");
+
+        if cloud_mode {
+            // A sparse file stands in for a large staged upload. Only the
+            // inline path should apply the local decoding limit.
+            let large_sha = "b".repeat(64);
+            let path = fixture
+                .tmp
+                .path()
+                .join(uploads::staging("local", &large_sha).unwrap());
+            fs::File::create(path)
+                .unwrap()
+                .set_len(uploads::MAX_BYTES + 1)
+                .unwrap();
+            let source = json!({"source":{"kind":"upload","upload_id":large_sha}});
+            let reply = fixture
+                .api("/v1/datasets/large-upload/imports", source)
+                .await;
+            if cpu_worker {
+                assert_eq!(reply.status(), StatusCode::ACCEPTED);
+                assert_eq!(data(reply).await["status"], "queued");
+            } else {
+                assert_eq!(reply.status(), StatusCode::UNPROCESSABLE_ENTITY);
+                assert!(data(reply).await["detail"]
+                    .as_str()
+                    .unwrap()
+                    .contains("128 MiB"));
+            }
+        }
+    }
 }
 
 async fn exercise_upload(url: String, schema: String) {
@@ -431,6 +517,7 @@ async fn release_assets_are_served_without_a_ui_directory() {
     .unwrap();
     let (app, _) = router(
         Store::connect_lazy(&config.database_url).unwrap(),
+        internal::WorkerAuth::from_env(&config).unwrap(),
         config,
         "",
         Default::default(),

@@ -154,9 +154,27 @@ impl Store {
         Ok(count)
     }
 
-    pub async fn active_worker_ids(&self, kinds: &[String]) -> Result<Vec<String>, StoreError> {
-        let rows=self.db().await?.query("SELECT DISTINCT worker_id FROM grad_jobs
-            WHERE worker_id IS NOT NULL AND status IN ('running','cancelled') AND kind=ANY($1) ORDER BY worker_id",&[&kinds]).await?;
+    pub async fn active_worker_ids(
+        &self,
+        kinds: &[String],
+        draining_issuer: Option<&str>,
+    ) -> Result<Vec<String>, StoreError> {
+        // Only the extra visibility for previously authorized work expires.
+        // Retirement still requires ownership to clear, even after expiry.
+        let prefix = draining_issuer
+            .and_then(|issuer| issuer.strip_prefix("orchestrator:"))
+            .map(|label| format!("lease:{label}/"));
+        let rows = self
+            .db()
+            .await?
+            .query(
+                "SELECT DISTINCT worker_id FROM grad_jobs
+             WHERE worker_id IS NOT NULL AND status IN ('running','cancelled')
+               AND (kind=ANY($1) OR (lease_expires_at > now() AND starts_with(worker_key, $2)))
+             ORDER BY worker_id",
+                &[&kinds, &prefix],
+            )
+            .await?;
         rows.iter()
             .map(|r| r.try_get(0).map_err(Into::into))
             .collect()

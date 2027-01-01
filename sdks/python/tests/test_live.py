@@ -23,6 +23,7 @@ import tempfile
 import textwrap
 import unittest
 import urllib.request
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, ClassVar
 from unittest import mock
@@ -469,6 +470,50 @@ class CloudReferenceLiveTests(_LiveCase):
 
     cloud = True
     worker = "reference"
+
+    def test_cloud_training_orchestrator_cannot_split_lease_kinds(self) -> None:
+        headers = {"Authorization": f"Bearer {self.stack.info['orchestrator_key']}"}
+        expires = (datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat()
+        endpoint = f"{self.stack.info['internal_url']}/internal/v1/worker-tokens"
+
+        def revoke(lease_id: str) -> None:
+            reply = httpx.delete(f"{endpoint}/{lease_id}", headers=headers)
+            self.assertEqual(reply.status_code, 200)
+            self.assertEqual(reply.json()["revoked"], 1)
+
+        with httpx.Client(headers=headers) as issuer:
+            for kinds in (["train"], ["import"], ["train", "import"]):
+                lease_id = "split-test-" + "-".join(kinds)
+                reply = issuer.post(endpoint, json={
+                    "host_id": "test-gpu", "lease_id": lease_id,
+                    "kinds": kinds, "expires_at": expires,
+                })
+                if reply.status_code == 201:
+                    self.addCleanup(revoke, lease_id)
+                if kinds == ["train"]:
+                    self.assertEqual(reply.status_code, 201)
+                    self.assertEqual(reply.json()["kinds"], kinds)
+                else:
+                    self.assertEqual(reply.status_code, 403)
+                    self.assertEqual(reply.json()["code"], "job_kind_forbidden")
+
+    def test_cloud_training_identity_cannot_claim_imports_or_folds(self) -> None:
+        # The synthetic legacy key is still accepted for training. Requesting
+        # only an import or a fold must not recover those permissions.
+        headers = {"Authorization": f"Bearer {self.stack.info['trainer_key']}"}
+        with httpx.Client(base_url=self.stack.base_url, headers=headers) as worker:
+            for kind in ("import", "dataset"):
+                reply = worker.post("/v1/trainer-jobs/claim", json={
+                    "worker_id": "test-training-worker", "kinds": [kind],
+                    "capabilities": ["dataset_provider_snapshots"],
+                })
+                self.assertEqual(reply.status_code, 403)
+                self.assertEqual(reply.json()["code"], "job_kind_forbidden")
+        path = self.tmp / "cloud-import.jsonl"
+        path.write_text("".join(json.dumps(record) + "\n" for record in SQL_RECORDS))
+        with Grad() as client:
+            dataset = client.datasets.create("separate-import")
+            self.assertEqual(dataset.import_file(path).wait(timeout=120).status, "completed")
 
     def test_cloud_run_and_auth(self) -> None:
         client = Grad()

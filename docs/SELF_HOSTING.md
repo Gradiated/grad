@@ -176,7 +176,7 @@ the compatibility, template and drain checks on rollback.
 | `AUTH_MODE` | `api_key` | `api_key` (requires `ADMIN_API_KEY_HASH`), `none` (dev only; enforces loopback/private `Host` and CORS guards), or `cloud` ([CLOUD_MODE.md](CLOUD_MODE.md)). |
 | `AUTH_MODE_NONE_ALLOW_REMOTE` | `false` | Allows `AUTH_MODE=none` on a non-loopback `HOST` (private networks only). |
 | `ADMIN_API_KEY_HASH` | none | SHA-256 hex of the bootstrap admin key used to mint workspace keys via `/v1/keys`. |
-| `TRAINER_API_KEY` or `TRAINER_API_KEY_HASH` | none | Platform worker key (all job kinds) for `GRAD_WORKER_AUTH=static`. |
+| `TRAINER_API_KEY` or `TRAINER_API_KEY_HASH` | none | Platform worker key for `GRAD_WORKER_AUTH=static`. Grants all kinds when self-hosted. Cloud excludes imports and dataset folds. |
 | `TRAINER_KEYS_JSON` | none | Scoped static worker keys by job kind: `[{"label": "gpu", "sha256": "<hex>", "kinds": ["train", "trainer"]}]`. |
 | `GRAD_WORKER_AUTH` | `static` | Comma-separated worker auth modes tried in order: `static`, `kubernetes`, `lease`. |
 | `GRAD_WORKER_K8S_SERVICE_ACCOUNTS` | none | `kubernetes` mode map of `namespace/serviceaccount` to allowed job kinds. |
@@ -245,6 +245,68 @@ Platform workers authenticate `/v1/trainer-jobs/*` requests using `GRAD_WORKER_T
 | `kubernetes` | Projected 1-hour ServiceAccount JWT (`aud: grad`) verified via Kubernetes `TokenReview` and mapped via `GRAD_WORKER_K8S_SERVICE_ACCOUNTS`. Zero static secrets to rotate; tolerates 15-min API server blips for previously verified tokens. | Production Kubernetes (Helm chart default). |
 | `lease` | Short-lived `gradwt_` tokens (max 7 days) minted by an external fleet orchestrator on `INTERNAL_PORT`, bound to `host_id`, `kinds`, and `gpu_memory_gb`. | Elastic/borrowed GPU fleets outside the cluster. |
 
+In Cloud mode, any credential granting `train` or `trainer` loses `import` and
+`dataset` access, including the legacy all-kinds worker key. This applies to
+static, Kubernetes and leased workers regardless of the job kinds they request.
+Cloud also rejects import and fold leases from training-capable orchestrators,
+even for a separate lease on the same host. Each request using a Cloud lease
+can use only kinds still granted to its issuer. Removing an issuer invalidates
+its leases when replicas load the new configuration. Drain affected work before
+narrowing or removing an issuer and revoke its old leases. The issuer label
+identifies the orchestrator across key rotations and in job ownership records.
+Never reassign a label to a different orchestrator.
+Self-hosted workers keep their configured job kinds.
+
+Before upgrading a Cloud deployment with `lease` in `GRAD_WORKER_AUTH`,
+configure the same `GRAD_ORCHESTRATOR_KEYS_JSON` on **every API replica**,
+including those without `INTERNAL_PORT`. Cloud lease mode refuses to start
+with an empty or missing issuer list. The API checks this before opening
+the job store or running migrations. Disable lease mode when removing the
+last issuer. Each replica verifies the issuer label and permissions on
+claims and heartbeats. A partial list still causes HTTP 401 for omitted
+issuers. Check all active issuer labels before rolling any replica. Keep
+the issuance listener private and enable it only where needed.
+
+For local Cloud storage, a dedicated `import` grant on an enabled static
+key, Kubernetes service account or lease issuer tells the API to queue
+uploads. Configure the same import pool on every replica. HTTP 202 can
+mean queued even with zero workers, so an autoscaler can see demand.
+Only configure a pool you operate. For leased imports, ensure the
+orchestrator can reach a private issuance listener on at least one replica.
+Verify a cold import from zero and monitor the backlog with the
+[GradNoWorkersForQueuedJobs](#gradnoworkersforqueuedjobs) alert. Jobs wait for an
+authorized CPU worker even if a previous lease expires or is revoked.
+
+Without a configured import pool, Cloud logs a startup warning. Eligible
+local uploads use inline validation (128 MiB limit, no worker normalization).
+Queued imports, including uploads to object storage, need a CPU worker even
+when small. They keep worker normalization and do not have this inline limit.
+Enable the chart's Prometheus rules or equivalent queue monitoring before rollout.
+
+Cloud rejects `GRAD_LOCAL_WORKER=1` at startup because the embedded worker
+combines training and imports. Disable it and provision separate pools before
+upgrading. Set GPU autoscalers to `/metrics/queue?kinds=train` and CPU import
+autoscalers to `/metrics/queue?kinds=import`. Without a filter, the default
+remains `train,import` in both Cloud and self-hosted deployments.
+
+Before upgrading Cloud, provision a separate trusted CPU identity for imports
+and dataset folds. For leases, use a dedicated orchestrator with a distinct
+label. Keep its credentials and grants off external GPUs. Verify that the CPU
+pool can claim both kinds. Stop new imports and folds on mixed workers, then
+wait for all their in-flight imports and folds to finish, including those on
+split leases from training orchestrators. Roll the API only after both counts
+reach zero. Otherwise the upgraded API rejects their heartbeats and completions
+with HTTP 401 or 403, leaving jobs pending until lease expiry.
+
+For a host with a prior mixed lease, drain all its jobs, revoke the old lease
+and issue a fresh training-only lease with a new ID. Retirement checks every
+grant issued for the host and lease pair, including revoked grants. Reusing the
+old ID will keep returning `retired: false`. For job kinds the issuer has
+lost, the Cloud active-worker list shows its own busy workers until the job
+lease expires or ownership clears. This does not authorize further claims,
+heartbeats or completions. For kinds still granted, the active list continues
+to report ownership past lease expiry. Always check retirement before release.
+
 Lease token API (on `INTERNAL_PORT` with an orchestrator bearer key from `GRAD_ORCHESTRATOR_KEYS_JSON`):
 
 ```http
@@ -255,7 +317,7 @@ Authorization: Bearer <orchestrator key>
 DELETE /internal/v1/worker-tokens/lease-8c1f
 ```
 
-For rolling GPU upgrades, `GET /internal/v1/workers/active` also returns `ready_lease_ids`. These leases belong to the caller, are valid and reported GPU capacity for both training and interactive jobs within the past 15 seconds. Use a distinct lease ID for each host. Grad omits IDs shared by multiple live hosts. Wait for the replacement to report readiness across multiple polls. A missing or empty list cannot establish readiness.
+For rolling GPU upgrades, `GET /internal/v1/workers/active` also returns `ready_lease_ids`. These leases belong to the caller, are valid and reported GPU capacity for both training and interactive jobs within the past 15 seconds. In Cloud, the caller must still have both `train` and `trainer` permissions. Removing either clears the readiness list even if a recent GPU report covers both. Use a distinct lease ID for each host. Grad omits IDs shared by multiple live hosts. Wait for the replacement to report readiness across multiple polls. A missing or empty list cannot establish readiness.
 
 Upgrade all API replicas and at least one training worker before submitting embedding runs or creating interactive encoder sessions. Both require a worker advertising `encoder_trainer_v1`. Older workers can still claim other recipes and LoRA sessions during the rollout.
 

@@ -8,7 +8,7 @@ mod shared_run;
 pub(crate) use kubernetes::{token_reviews, TokenReviews};
 
 use crate::{
-    auth::Worker,
+    auth::{source_kind, training_capable, Worker, WorkerKey},
     error::{Problem, Result},
     AppState, ServerError,
 };
@@ -49,6 +49,12 @@ fn valid_kinds(kinds: &[String]) -> bool {
         })
 }
 
+// Check the full configured grant before selecting a subset for a lease or job.
+fn grants_kind(kinds: &[String], requested: &str, cloud: bool) -> bool {
+    kinds.iter().any(|k| k == requested)
+        && !(cloud && source_kind(requested) && training_capable(kinds))
+}
+
 pub(crate) struct WorkerAuth {
     modes: Vec<Mode>,
     orchestrators: Vec<Orchestrator>,
@@ -84,7 +90,7 @@ fn unauthorized() -> Problem {
 }
 
 impl WorkerAuth {
-    pub(crate) fn from_env() -> std::result::Result<Self, ServerError> {
+    pub(crate) fn from_env(config: &crate::Config) -> std::result::Result<Self, ServerError> {
         let raw = std::env::var("GRAD_WORKER_AUTH").unwrap_or_else(|_| "static".into());
         let mut unique = BTreeSet::new();
         let mut modes = Vec::new();
@@ -129,10 +135,72 @@ impl WorkerAuth {
         if !unique.contains("lease") {
             orchestrators.clear();
         }
-        Ok(Self {
+        let auth = Self {
             modes,
             orchestrators,
+        };
+        if config.cloud.is_some() {
+            auth.validate_cloud(&config.workers)?;
+        }
+        Ok(auth)
+    }
+
+    fn validate_cloud(&self, keys: &[WorkerKey]) -> std::result::Result<(), ServerError> {
+        if self.orchestrators.is_empty()
+            && self.modes.iter().any(|mode| matches!(mode, Mode::Lease))
+        {
+            return Err(ServerError::Configuration(
+                "Cloud lease authentication requires GRAD_ORCHESTRATOR_KEYS_JSON with at least one issuer on every API replica, including replicas without INTERNAL_PORT.",
+            ));
+        }
+        if !self.has_importer(keys, true) {
+            use std::io::Write;
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "WARNING: No dedicated Cloud import worker is configured. \
+                 Queued imports and source syncs will stall. Configure a trusted CPU pool \
+                 with import permission and no train or trainer permission."
+            );
+        }
+        Ok(())
+    }
+
+    // Queued demand starts a scaled-down pool before its first lease exists.
+    // Routing uses configuration only. Claims still require a current grant.
+    pub(crate) fn has_importer(&self, keys: &[WorkerKey], cloud: bool) -> bool {
+        let static_importer = || {
+            keys.iter()
+                .any(|key| grants_kind(&key.kinds, "import", cloud))
+        };
+        // Preserve the self-hosted local store's original inline fallback.
+        if !cloud {
+            return static_importer();
+        }
+        self.modes.iter().any(|mode| match mode {
+            Mode::Static => static_importer(),
+            Mode::Lease => self
+                .orchestrators
+                .iter()
+                .any(|o| grants_kind(&o.kinds, "import", cloud)),
+            Mode::Kubernetes(reviewer) => reviewer.has_importer(),
         })
+    }
+
+    // Intersect existing Cloud leases with the issuer's current authority.
+    // Narrowing a mixed issuer to imports must never turn a GPU lease into an importer.
+    fn scope_lease(&self, mut grant: Grant, cloud: bool) -> Option<Grant> {
+        if cloud {
+            let training = training_capable(&grant.kinds);
+            let issuer = grant
+                .issuer
+                .strip_prefix("orchestrator:")
+                .and_then(|label| self.orchestrators.iter().find(|o| o.label == label));
+            grant.kinds.retain(|k| {
+                !(training && source_kind(k))
+                    && issuer.is_some_and(|o| grants_kind(&o.kinds, k, cloud))
+            });
+        }
+        (!grant.kinds.is_empty()).then_some(grant)
     }
 
     pub(crate) async fn authenticate(
@@ -142,6 +210,7 @@ impl WorkerAuth {
     ) -> Result<Worker> {
         let token = token(headers)?;
         let digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+        let cloud = state.cloud.is_some();
         let mut failure = None;
         for mode in &self.modes {
             let result = match mode {
@@ -160,13 +229,16 @@ impl WorkerAuth {
                     .store
                     .worker_grant(&hex::encode(digest))
                     .await
-                    .map(|g| g.map(|grant| Worker::leased(grant, digest)))
+                    .map(|g| {
+                        g.and_then(|grant| self.scope_lease(grant, cloud))
+                            .map(|grant| Worker::leased(grant, digest))
+                    })
                     .map_err(|_| Problem::unavailable()),
                 Mode::Lease => continue,
                 Mode::Kubernetes(reviewer) => reviewer.authenticate(token, digest).await,
             };
             match result {
-                Ok(Some(worker)) => return Ok(worker),
+                Ok(Some(worker)) => return Ok(worker.for_deployment(cloud)),
                 Ok(None) => {}
                 Err(e) => failure = Some(e),
             }
@@ -228,12 +300,12 @@ impl Worker {
 pub(crate) fn listener(
     state: &AppState,
 ) -> std::result::Result<Option<(u16, Router)>, ServerError> {
-    let Ok(port) = std::env::var("INTERNAL_PORT") else {
+    let Some(port) = std::env::var_os("INTERNAL_PORT") else {
         return Ok(None);
     };
     let port = port
-        .parse::<u16>()
-        .ok()
+        .to_str()
+        .and_then(|p| p.parse::<u16>().ok())
         .filter(|n| *n > 0)
         .ok_or(ServerError::Configuration(
             "INTERNAL_PORT must be between 1 and 65535",
@@ -261,4 +333,114 @@ pub(crate) fn listener(
             .layer(middleware::from_fn(crate::error::envelope))
             .with_state(state.clone()),
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cloud_lease_mode_requires_issuer_configuration_on_all_replicas() {
+        let mut auth = WorkerAuth {
+            modes: vec![Mode::Static],
+            orchestrators: vec![],
+        };
+        assert!(auth.validate_cloud(&[]).is_ok());
+        auth.modes.push(Mode::Lease);
+        assert!(matches!(
+            auth.validate_cloud(&[]),
+            Err(ServerError::Configuration(_))
+        ));
+        auth.orchestrators.push(Orchestrator {
+            label: "gpu".into(),
+            sha256: String::new(),
+            kinds: vec!["train".into()],
+        });
+        assert!(auth.validate_cloud(&[]).is_ok());
+    }
+
+    #[test]
+    fn cloud_uploads_recognize_dedicated_importers_across_enabled_modes() {
+        let legacy = [WorkerKey {
+            hash: [0; 32],
+            kinds: vec!["train".into(), "import".into()],
+        }];
+        for (kinds, expected) in [
+            (vec!["import"], true),
+            (vec!["trainer", "import"], false),
+            (vec!["dataset"], false),
+        ] {
+            let accounts = serde_json::json!({"cpu/importer": kinds});
+            let reviewer = kubernetes::Reviewer::new(&accounts.to_string()).unwrap();
+            let mut auth = WorkerAuth {
+                modes: vec![Mode::Static, Mode::Kubernetes(Arc::new(reviewer))],
+                orchestrators: vec![],
+            };
+            assert_eq!(
+                auth.has_importer(&legacy, true),
+                expected,
+                "Kubernetes {kinds:?}"
+            );
+            assert!(!auth.has_importer(&[], false));
+            auth.modes = vec![Mode::Lease];
+            auth.orchestrators.push(Orchestrator {
+                label: "cpu".into(),
+                sha256: String::new(),
+                kinds: kinds.iter().map(|k| k.to_string()).collect(),
+            });
+            assert_eq!(
+                auth.has_importer(&[], true),
+                expected,
+                "scale from zero with lease issuer {kinds:?}"
+            );
+            assert!(!auth.has_importer(&[], false));
+            auth.modes = vec![Mode::Static];
+            assert!(!auth.has_importer(&legacy, true));
+            assert!(auth.has_importer(&legacy, false));
+        }
+    }
+
+    #[test]
+    fn cloud_source_leases_require_a_current_non_training_issuer() {
+        let auth = WorkerAuth {
+            modes: vec![Mode::Lease],
+            orchestrators: ["train", "trainer", "import", "dataset"]
+                .into_iter()
+                .map(|kind| Orchestrator {
+                    label: kind.into(),
+                    sha256: String::new(),
+                    kinds: if matches!(kind, "train" | "trainer") {
+                        vec![kind.into(), "import".into(), "dataset".into()]
+                    } else {
+                        vec![kind.into()]
+                    },
+                })
+                .collect(),
+        };
+        let scope = |issuer: &str, cloud, kinds: &[&str]| {
+            auth.scope_lease(
+                Grant {
+                    issuer: format!("orchestrator:{issuer}"),
+                    host: "fixture".into(),
+                    lease: "prior".into(),
+                    kinds: kinds.iter().map(|k| k.to_string()).collect(),
+                    gpu_memory_gb: None,
+                },
+                cloud,
+            )
+            .map(|grant| grant.kinds)
+        };
+        let source = &["import", "dataset"];
+        for issuer in ["train", "trainer", "removed"] {
+            assert!(scope(issuer, true, source).is_none());
+            assert_eq!(scope(issuer, false, source).unwrap(), *source);
+        }
+        assert_eq!(scope("import", true, source).unwrap(), ["import"]);
+        assert_eq!(scope("dataset", true, source).unwrap(), ["dataset"]);
+        let previous = &["train", "trainer", "eval", "import"];
+        assert!(scope("removed", true, previous).is_none());
+        assert!(scope("import", true, previous).is_none());
+        assert_eq!(scope("train", true, previous).unwrap(), ["train"]);
+        assert_eq!(scope("removed", false, previous).unwrap(), *previous);
+    }
 }
