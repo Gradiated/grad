@@ -789,10 +789,9 @@ async fn replay_after_dataset_deletion(api: &Api, db: &tokio_postgres::Client) {
     .await
     .unwrap();
     accepted["resolved_config"]["loggers"] = json!([{"kind":"wandb","integration":"team"}]);
-    assert_eq!(
-        data(implicit(plan), 200).await["existing_run_config"],
-        accepted["resolved_config"]
-    );
+    let requote = data(implicit(plan), 200).await;
+    assert_ne!(requote["replay_only"], true);
+    assert_eq!(requote["existing_run_config"], accepted["resolved_config"]);
     for run_id in [id, &implicit_id] {
         data(
             api.request(Method::POST, &format!("/v1/runs/{run_id}/cancel")),
@@ -821,10 +820,15 @@ async fn replay_after_dataset_deletion(api: &Api, db: &tokio_postgres::Client) {
         assert_eq!(retry["resolved_config"], run["resolved_config"]);
         assert_eq!(retry["dataset_version"], dataset["version"]);
         assert_eq!(retry["estimated_cost_usd"].as_f64(), Some(0.0));
-        assert!(!retry["warnings"].as_array().unwrap().is_empty());
+        let expected_warnings = json!([
+            "The pinned dataset is gone. This key can only replay the accepted run. No new training cost is estimated."
+        ]);
+        assert_eq!(retry["warnings"], expected_warnings);
         assert_eq!(data(request("/v1/runs", key), 202).await["id"], id);
         let retry = data(implicit(plan), 200).await;
         assert_eq!(retry["replay_only"], true);
+        // This self-hosted run has loggers and should never get a Cloud export warning.
+        assert_eq!(retry["warnings"], expected_warnings);
         assert_eq!(retry["existing_run_config"], accepted["resolved_config"]);
         assert_eq!(retry["resolved_config"], accepted["resolved_config"]);
         assert_eq!(data(implicit("/v1/runs"), 202).await["id"], implicit_id);

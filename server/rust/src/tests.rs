@@ -25,6 +25,10 @@ impl Fixture {
     }
 
     fn with_origins(origins: &str, url: &str) -> Self {
+        Self::configured(origins, url, |_| {})
+    }
+
+    fn configured(origins: &str, url: &str, configure: impl FnOnce(&mut Config)) -> Self {
         let tmp = tempfile::tempdir().unwrap();
         let ui = tmp.path().join("ui");
         fs::create_dir_all(ui.join("assets")).unwrap();
@@ -41,6 +45,7 @@ impl Fixture {
             auth::worker_keys(&|k| (k == "TRAINER_API_KEY").then(|| "managed-fixture".into()))
                 .unwrap();
         config.ui_dir = Some(ui);
+        configure(&mut config);
         let draining = config.draining.clone();
         let (app, _) = router(
             store,
@@ -521,6 +526,120 @@ async fn published_contract_matches_the_native_routes() {
                 res.status()
             );
         }
+    }
+}
+
+#[tokio::test]
+async fn cloud_logger_warning_reaches_plans_runs_and_events() {
+    isolated_database(exercise_cloud_logger_warning).await;
+}
+
+async fn exercise_cloud_logger_warning(url: String, schema: String) {
+    let store = Store::connect(&url).await.unwrap();
+    store.migrate().await.unwrap();
+    // Exercise Cloud authentication in the router. Use local integration
+    // metadata so this test never contacts an issuer or a tracker.
+    store.client().await.unwrap().batch_execute(
+        "CREATE FUNCTION grad_lookup_key_v1(bytea)
+         RETURNS TABLE(workspace_id text,role text,status text,scopes text[],actor text,expires_at timestamptz)
+         LANGUAGE sql AS $$ SELECT 'local'::text,'admin'::text,'active'::text,NULL::text[],
+         'fixture'::text,NULL::timestamptz WHERE $1=sha256('fixture-key'::bytea) $$"
+    ).await.unwrap();
+    store
+        .insert_integration(
+            "local",
+            "int_fixture",
+            Some("metrics"),
+            "mlflow",
+            "https://metrics.example.com",
+            None,
+        )
+        .await
+        .unwrap();
+    let fixture = Fixture::configured("", &url, |config| {
+        config.include_dev = true;
+        config.cloud = Some(Arc::new(
+            cloud::Cloud::read(&|key| match key {
+                "GRAD_CLOUD_JWT_ISSUER" => Some("https://issuer.test".into()),
+                "GRAD_CLOUD_JWKS_URL" => Some("https://issuer.test/keys".into()),
+                "GRAD_CLOUD_AUTH_DATABASE_URL" => Some(url.clone()),
+                "GRAD_CLOUD_AUTH_SCHEMA" => Some(schema.clone()),
+                _ => None,
+            })
+            .unwrap(),
+        ));
+    });
+    let records = json!({"records":[{"prompt":"q","completion":"a"}]});
+    assert_eq!(
+        fixture
+            .api("/v1/datasets/train/records", records)
+            .await
+            .status(),
+        200
+    );
+    let request = json!({"dataset":"train","name":"tracked","recipe":{
+        "kind":"sft","model":"test/tiny-qwen3","loggers":[{"kind":"mlflow","integration":"metrics"}]
+    }});
+    let warning = "Cloud training reports metrics to Grad only. W&B and MLflow export is paused to keep integration credentials off GPU workers.";
+    let plan = data(fixture.api("/v1/runs/plan", request.clone()).await).await;
+    assert!(plan["warnings"]
+        .as_array()
+        .unwrap()
+        .contains(&json!(warning)));
+    // Exercise both return paths in complete(): an active lease and the
+    // acknowledgement of a cancellation initiated by the workspace.
+    let worker = |path: &str, mut body: Value| {
+        body["worker_id"] = json!("platform");
+        fixture.send(
+            Request::post(path)
+                .header(header::AUTHORIZATION, "Bearer managed-fixture")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+    };
+    for (name, status) in [("tracked", "failed"), ("tracked-cancel", "cancelled")] {
+        let mut body = request.clone();
+        body["name"] = json!(name);
+        let run = data(fixture.api("/v1/runs", body).await).await;
+        assert_eq!(run["warnings"], plan["warnings"]);
+        let path = format!("/v1/runs/{}/events", run["id"].as_str().unwrap());
+        let events = data(fixture.api(&path, Value::Null).await).await;
+        assert!(events["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["type"] == "warning" && e["message"] == warning));
+
+        let id = run["id"].as_str().unwrap();
+        let loggers = &run["resolved_config"]["loggers"];
+        assert_eq!(loggers[0]["kind"], "mlflow");
+        let claim = worker("/v1/trainer-jobs/claim", json!({"kinds":["train"]})).await;
+        assert_eq!(claim.status(), StatusCode::OK);
+        let job = &data(claim).await["job"];
+        assert_eq!(job["id"], id);
+        if status == "cancelled" {
+            let cancel = fixture
+                .api(&format!("/v1/runs/{id}/cancel"), json!({}))
+                .await;
+            assert_eq!(cancel.status(), StatusCode::OK);
+        }
+        let complete = worker(
+            &format!("/v1/trainer-jobs/{id}/complete"),
+            json!({"attempt":job["attempt"],"status":status,"tokens_processed":1}),
+        )
+        .await;
+        assert_eq!(complete.status(), StatusCode::OK);
+        let result = data(complete).await;
+        assert_eq!(result["status"], status);
+        for response in [job, &result] {
+            assert_eq!(response["run"]["id"], id);
+            assert!(response.get("loggers").is_none());
+            let config = response["run"]["resolved_config"].as_object().unwrap();
+            assert!(!config.contains_key("loggers"));
+        }
+        let owner = data(fixture.api(&format!("/v1/runs/{id}"), Value::Null).await).await;
+        assert_eq!(owner["resolved_config"]["loggers"], *loggers);
     }
 }
 

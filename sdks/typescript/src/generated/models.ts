@@ -1938,7 +1938,7 @@ export interface RecipeSpec {
   maxSteps?: number | undefined;
   /** Extra evals on each checkpoint during training (the eval executor, billed like any eval). Results are in run.checkpoint_evals, the run's checkpoint_eval events and eval_report.checkpoint_evals. */
   evals?: Array<RecipeEval> | undefined;
-  /** Experiment trackers that receive the run's metrics. A tracker that fails is reported and dropped; it never fails the run. */
+  /** Self-hosted managed workers export metrics to these trackers. Tracker failures do not fail training. Cloud still validates integration references and warns that export is paused. Metrics remain available in Grad. */
   loggers?: Array<LoggerSpec> | undefined;
 }
 

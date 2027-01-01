@@ -2092,7 +2092,7 @@
                 },
                 "minItems": 1,
                 "maxItems": 4,
-                "description": "Experiment trackers that receive the run's metrics. A tracker that fails is reported and dropped; it never fails the run."
+                "description": "Self-hosted managed workers export metrics to these trackers. Tracker failures do not fail training. Cloud still validates integration references and warns that export is paused. Metrics remain available in Grad."
               }
             },
             "required": [
@@ -3232,7 +3232,7 @@
                 },
                 "minItems": 1,
                 "maxItems": 4,
-                "description": "Experiment trackers that receive the run's metrics. A tracker that fails is reported and dropped; it never fails the run."
+                "description": "Self-hosted managed workers export metrics to these trackers. Tracker failures do not fail training. Cloud still validates integration references and warns that export is paused. Metrics remain available in Grad."
               }
             },
             "required": [

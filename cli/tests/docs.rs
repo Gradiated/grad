@@ -103,6 +103,7 @@ fn offline_training_reference_matches_the_planner_schema() {
     for (schema, field) in [
         ("PlanRunResponse", "usable_records"),
         ("RecipeSpec", "batch_size"),
+        ("RecipeSpec", "loggers"),
         ("ResolvedRunConfig", "rule_version"),
         ("ResolvedRunConfig", "lr_source"),
     ] {
