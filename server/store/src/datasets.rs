@@ -442,10 +442,6 @@ impl Store {
                 return Err(StoreError::InvalidRecord);
             }
             let (key, legacy) = if encrypted {
-                let port = self
-                    .workspace_objects
-                    .as_deref()
-                    .ok_or(StoreError::Unavailable)?;
                 // Check the same stored and decoded limits as page_records before
                 // the first external side effect. Compression can hide large rows.
                 Self::check_projected_size(tx, id, current, n, size)
@@ -454,8 +450,11 @@ impl Store {
                 segments::preview_rows(bytes.clone(), remaining.ok_or(StoreError::InvalidPart)?)
                     .await
                     .map_err(append_error)?;
-                let key =
-                    workspace_objects::put(port, workspace, ObjectKind::Dataset, bytes).await?;
+                let key = self
+                    .stage_workspace_object(workspace, ObjectKind::Dataset, bytes)
+                    .await?
+                    .publish(tx)
+                    .await?;
                 (key, None)
             } else {
                 let key = match self.objects()? {

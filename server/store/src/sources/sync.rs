@@ -1,6 +1,9 @@
 use super::*;
 use crate::db::Transaction;
 
+// Callers already own the source row. New syncs pin the dataset before
+// enqueueing. During completion the old import remains an active dataset
+// consumer to other transactions until its replacement commits.
 async fn enqueue(
     tx: &Transaction<'_>,
     ws: &str,
@@ -9,8 +12,7 @@ async fn enqueue(
     max_attempts: i32,
 ) -> Result<String> {
     let source=tx.query_one("SELECT j.provider,j.dataset_id,d.name,j.pending_full FROM grad_sources j JOIN grad_datasets d ON d.id=j.dataset_id
-        WHERE j.workspace_id=$1 AND j.id=$2 AND d.workspace_id=$1
-        FOR UPDATE OF j FOR KEY SHARE OF d",&[&ws,&id]).await?;
+        WHERE j.workspace_id=$1 AND j.id=$2 AND d.workspace_id=$1",&[&ws,&id]).await?;
     if Store::inline_only(tx, source.try_get(1)?).await? {
         return Err(StoreError::EncryptedDataset);
     }
@@ -27,6 +29,30 @@ async fn enqueue(
         VALUES($1,$2,'import','queued',$4,$3,now(),now())",&[&job,&ws,&payload,&max_attempts]).await?;
     tx.execute("UPDATE grad_sources SET sync_job_id=$2,pending_full=pending_full AND NOT $3,updated_at=now() WHERE id=$1",&[&id,&job,&full]).await?;
     Ok(job)
+}
+
+// A blocked follow-up must not roll back the completed import or the
+// scheduler's other sources. Manual syncs return the error to the caller.
+async fn enqueue_or_pause(
+    tx: &Transaction<'_>,
+    ws: &str,
+    id: &str,
+    spec: Value,
+    max_attempts: i32,
+) -> Result<Option<String>> {
+    match enqueue(tx, ws, id, spec, max_attempts).await {
+        Err(StoreError::EncryptedDataset) => {
+            tx.execute(
+                "UPDATE grad_sources SET status='paused',
+                 paused_reason='Encrypted dataset does not support source sync',
+                 next_sync_at=NULL, updated_at=now() WHERE id=$1",
+                &[&id],
+            )
+            .await?;
+            Ok(None)
+        }
+        result => result.map(Some),
+    }
 }
 
 struct SyncJob {
@@ -74,9 +100,11 @@ impl Store {
         let tx = client.transaction().await?;
         let due = tx
             .query(
-                "SELECT id, workspace_id, schedule, sync_job_id FROM grad_sources
-             WHERE status='active' AND schedule IS NOT NULL AND next_sync_at<=now()
-             ORDER BY next_sync_at LIMIT 50 FOR UPDATE SKIP LOCKED",
+                "SELECT j.id, j.workspace_id, j.schedule, j.sync_job_id FROM grad_sources j
+             JOIN grad_datasets d ON d.id=j.dataset_id AND d.workspace_id=j.workspace_id
+             WHERE j.status='active' AND j.schedule IS NOT NULL AND j.next_sync_at<=now()
+             ORDER BY j.next_sync_at LIMIT 50
+             FOR KEY SHARE OF d SKIP LOCKED FOR UPDATE OF j SKIP LOCKED",
                 &[],
             )
             .await?;
@@ -89,29 +117,17 @@ impl Store {
             if !current_sync(&tx, row.try_get(3)?, 0)
                 .await?
                 .is_some_and(|job| job.active)
-            {
-                match enqueue(
+                && enqueue_or_pause(
                     &tx,
                     row.try_get(1)?,
                     id,
                     json!({"scheduled":true}),
                     self.policy.max_attempts,
                 )
-                .await
-                {
-                    Ok(_) => {}
-                    Err(StoreError::EncryptedDataset) => {
-                        tx.execute(
-                            "UPDATE grad_sources SET status='paused',
-                            paused_reason='Encrypted dataset does not support source sync',
-                            next_sync_at=NULL, updated_at=now() WHERE id=$1",
-                            &[&id],
-                        )
-                        .await?;
-                        continue;
-                    }
-                    Err(error) => return Err(error),
-                }
+                .await?
+                .is_none()
+            {
+                continue;
             }
             tx.execute("UPDATE grad_sources SET next_sync_at=$2::text::timestamptz,updated_at=now() WHERE id=$1",&[&id,&next]).await?;
         }
@@ -126,11 +142,21 @@ impl Store {
             .and_then(|v| v.parse::<i32>().ok())
             .filter(|n| (0..=3600).contains(n))
             .unwrap_or(60);
+        // Match deletion and import publication: pin the dataset before
+        // locking the source. Retention may have rebound it during the wait.
+        let dataset = tx
+            .query_opt(
+                "SELECT d.id FROM grad_datasets d JOIN grad_sources j ON j.dataset_id=d.id
+                 WHERE d.workspace_id=$1 AND j.workspace_id=$1 AND j.id=$2 FOR KEY SHARE OF d",
+                &[&ws, &id],
+            )
+            .await?
+            .ok_or(StoreError::NotFound)?;
         let source = tx
             .query_opt(
                 "SELECT sync_job_id, status, schedule FROM grad_sources
-                 WHERE workspace_id=$1 AND id=$2 FOR UPDATE",
-                &[&ws, &id],
+                 WHERE workspace_id=$1 AND id=$2 AND dataset_id=$3 FOR UPDATE",
+                &[&ws, &id, &dataset.try_get::<_, &str>(0)?],
             )
             .await?
             .ok_or(StoreError::NotFound)?;
@@ -337,8 +363,9 @@ pub(crate) async fn finish_sync(
              next_sync_at=CASE WHEN consecutive_failures>0 THEN $4::text::timestamptz ELSE next_sync_at END,
              consecutive_failures=0,updated_at=now() WHERE id=$1",&[&id,&watermark,&traces,&schedule]).await?;
         if summary["sync"]["has_more"] == true && summary["sync"]["capped_rows"] == 0 {
-            let next = enqueue(tx, ws, id, source.clone(), max_attempts).await?;
-            tx.execute("UPDATE grad_jobs SET payload=payload||'{\"continuation\":true}'::jsonb WHERE id=$1",&[&next]).await?;
+            if let Some(next) = enqueue_or_pause(tx, ws, id, source.clone(), max_attempts).await? {
+                tx.execute("UPDATE grad_jobs SET payload=payload||'{\"continuation\":true}'::jsonb WHERE id=$1",&[&next]).await?;
+            }
             return Ok(());
         }
     } else if req["error_code"] == "dataset_input" && row.try_get::<_, bool>(0)? {
@@ -369,7 +396,7 @@ pub(crate) async fn finish_sync(
         }
     }
     if row.try_get::<_, bool>(0)? {
-        enqueue(tx, ws, id, json!({"full":true}), max_attempts).await?;
+        enqueue_or_pause(tx, ws, id, json!({"full":true}), max_attempts).await?;
     }
     Ok(())
 }

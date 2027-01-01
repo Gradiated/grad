@@ -67,7 +67,13 @@ authorized workers can read pinned Parquet through a trusted decrypting reader,
 protect temporary spill and encrypt derived output. Worker folds, training plans
 and exports currently reject encrypted parts.
 
-Deletion retains version references in the cleanup queue with an infinite deadline
+Before upload, the writer commits a unique `/encrypted/pending/` entry to
+`grad_content_cleanup` with the workspace, kind, length and digest. Publication
+clears that entry in the same transaction that saves the version reference.
+A failed upload, lost response or rollback leaves a reconciliation candidate.
+A candidate is not permission to delete content. Resolve the immutable version
+and check all live references first. Both pending entries and deleted object
+references stay in the cleanup queue with an infinite deadline
 so legacy maintenance never processes them. Before rollout, Cloud needs a service
 adapter, trusted version cleanup and reconciliation of failed publications. Upload
 staging, artifact and checkpoint storage still use their existing paths.
