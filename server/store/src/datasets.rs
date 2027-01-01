@@ -22,11 +22,15 @@ pub(crate) enum PartRead {
     Records,
 }
 
-// Charge only waits for catalog and object operations. In particular, never
-// run Parquet decoding or a blocking merge under a database watchdog.
+// Bound history queries and verified object fetches for explicit encrypted
+// pushes. Inline writes may be part of a larger transaction (e.g. eval results).
 struct AppendIo(Option<std::time::Duration>);
 
 impl AppendIo {
+    fn for_mode(mode: Append) -> Self {
+        Self((mode == Append::EncryptedPush).then_some(std::time::Duration::from_secs(15)))
+    }
+
     async fn wait<T, E>(
         &mut self,
         work: impl std::future::Future<Output = Result<T, E>>,
@@ -432,7 +436,7 @@ impl Store {
                     return Err(StoreError::DatasetBusy);
                 }
             }
-            let mut io = AppendIo(encrypted.then_some(std::time::Duration::from_secs(15)));
+            let mut io = AppendIo::for_mode(mode);
             let (history, remaining) = if current != ready {
                 (None, None)
             } else {
@@ -489,16 +493,12 @@ impl Store {
                 segments::preview_rows(bytes.clone(), remaining.ok_or(StoreError::InvalidPart)?)
                     .await
                     .map_err(append_error)?;
-                // Slow history must not consume the upload's time after its
-                // independent cleanup intent has already committed.
-                let key = crate::db::watchdog(std::time::Duration::from_secs(15), async {
-                    self.stage_workspace_object(workspace, ObjectKind::Dataset, bytes)
-                        .await?
-                        .publish(tx)
-                        .await
-                })
-                .await
-                .ok_or(StoreError::Unavailable)??;
+                // Checkout, intent insert and upload each have their own timeouts.
+                let key = self
+                    .stage_workspace_object(workspace, ObjectKind::Dataset, bytes)
+                    .await?
+                    .publish(tx)
+                    .await?;
                 (key, None)
             } else {
                 let key = match self.objects()? {
@@ -652,7 +652,14 @@ impl Store {
             .iter()
             .rposition(|r| r.get::<_, bool>("resets"))
             .unwrap_or_default();
-        io.allow_parts(rows.len() - offset);
+        if io.0.is_some() {
+            let objects = rows[offset..]
+                .iter()
+                .filter(|row| row.get::<_, Option<&str>>("key").is_some())
+                .take(450)
+                .count();
+            io.allow_parts(objects);
+        }
         for row in rows.into_iter().skip(offset) {
             let Some(key) = row.try_get::<_, Option<String>>("key")? else {
                 continue;
@@ -1430,7 +1437,13 @@ fn export_files_are_bound_to_the_workspace_job_and_attempt() {
 #[tokio::test]
 async fn append_io_charges_only_waits_and_caps_long_histories() {
     use std::time::Duration;
-    let mut budget = AppendIo(Some(Duration::from_secs(15)));
+    for mode in [Append::Inline, Append::Push] {
+        let mut unbounded = AppendIo::for_mode(mode);
+        unbounded.allow_parts(200);
+        assert!(unbounded.0.is_none());
+    }
+    let mut budget = AppendIo::for_mode(Append::EncryptedPush);
+    assert_eq!(budget.0, Some(Duration::from_secs(15)));
     budget
         .wait(async {
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -1445,7 +1458,7 @@ async fn append_io_charges_only_waits_and_caps_long_histories() {
     assert_eq!(budget.0, Some(left));
     budget.allow_parts(200);
     assert_eq!(budget.0, Some(left + Duration::from_secs(20)));
-    let mut capped = AppendIo(Some(Duration::from_secs(15)));
+    let mut capped = AppendIo::for_mode(Append::EncryptedPush);
     capped.allow_parts(usize::MAX);
     assert_eq!(capped.0, Some(Duration::from_secs(60)));
     budget.0 = Some(Duration::from_millis(10));

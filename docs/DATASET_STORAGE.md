@@ -59,18 +59,22 @@ read mixed histories. Missing adapters, invalid references, and mismatched plain
 fail the read. A missing pinned object or failed integrity check is an invalid
 part internally. The API returns a generic internal error to avoid exposing
 storage details. Each adapter read or write times out after ten seconds and
-returns unavailable. Encrypted appends allow 15 seconds of I/O for the
-history queries, object reads and projected-size check, plus 100 ms per
-active part up to 60 seconds total. Staging has its own 15 seconds for
-intent checkout and insertion, upload and clearing the intent. The adapter
-must enforce any earlier grant expiry. Initial lock acquisition, decoding,
-merging, encoding, preview and final catalog commit are outside these
-budgets. Cancellation during a database operation can retire its connection.
+returns unavailable. Only explicit `push_encrypted_batch` calls have an aggregate
+history budget. They allow 15 seconds for catalog queries, verified object
+fetches and the projected-size check, plus 100 ms per active part with a
+storage key, capped at 60 seconds total. Parquet decoding, merging and
+encoding are outside that budget. Other writes, including internal score
+updates, keep their existing per-operation timeouts. Pool checkout, the
+two-second cleanup intent insert and the ten-second upload each retain
+independent limits. The adapter must enforce any earlier grant expiry.
 
 Each append writes only the incoming batch. It still reads the active parts
 in order to merge feedback and calculate the visible count. Very long or
-slow histories can exhaust the read budget and return unavailable. Appending
-does not compact the dataset, migrate earlier versions or erase plaintext.
+slow histories can exhaust the explicit push budget and return unavailable.
+Appending neither compacts nor migrates earlier versions. Any pre-existing
+plaintext remains. New native Parquet parts keep increasing sequence numbers
+across Arrow batches. Published versions retain their existing traversal
+order so cursors and resumed evaluation task indexes stay valid.
 
 PostgreSQL retains the visible record count for each ready version after merging
 updates. Reading that count, readiness or version needs no object access. Dataset

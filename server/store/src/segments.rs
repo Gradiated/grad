@@ -106,12 +106,8 @@ fn decode_file(
     wanted: Option<&std::collections::BTreeSet<String>>,
 ) -> Result<Vec<Value>> {
     let mut rows = Vec::new();
-    // Older native writers restarted seq every Arrow batch. Only preserve
-    // file order for that exact pattern, including rows skipped by a filter.
-    let mut batch_order = true;
-    for (index, row) in file.get_row_iter(None).map_err(bad)?.enumerate() {
+    for row in file.get_row_iter(None).map_err(bad)? {
         let row = row.map_err(bad)?.to_json_value();
-        batch_order &= row["seq"].as_u64() == Some((index % BATCH_ROWS) as u64);
         if wanted.is_some_and(|ids| !row["id"].as_str().is_some_and(|id| ids.contains(id))) {
             continue;
         }
@@ -164,7 +160,7 @@ fn decode_file(
         }
         rows.push((row["seq"].as_i64().unwrap_or(rows.len() as i64), record));
     }
-    if arrival_order && !batch_order {
+    if arrival_order {
         rows.sort_by_key(|r| r.0);
     }
     Ok(rows.into_iter().map(|(_, record)| record).collect())
@@ -478,7 +474,7 @@ segments.write_table(segments.rows_table([segments.record_to_row(r,n) for n,r in
     }
 
     #[test]
-    fn arrival_order_survives_multiple_arrow_batches() {
+    fn new_parts_keep_arrival_order_and_published_parts_keep_their_task_indexes() {
         let rows: Vec<_> = (0..16_385).map(|id| json!({"id":id.to_string()})).collect();
         let current = encode(&rows, false).unwrap();
         let file = SerializedFileReader::new(bytes::Bytes::from(current.clone())).unwrap();
@@ -500,7 +496,12 @@ segments.write_table(segments.rows_table([segments.record_to_row(r,n) for n,r in
             .write(&columns(&rows[BATCH_ROWS..], false).unwrap())
             .unwrap();
         writer.close().unwrap();
-        assert_eq!(parquet_rows(old).unwrap(), rows);
+        // Old parts restart seq at zero per batch. Published cursors and
+        // evaluation progress already index the stable sort by that column.
+        let legacy = parquet_rows(old).unwrap();
+        assert_eq!(legacy[0], rows[0]);
+        assert_eq!(legacy[1], rows[BATCH_ROWS]);
+        assert_eq!(legacy[2..], rows[1..BATCH_ROWS]);
     }
 
     #[tokio::test]
