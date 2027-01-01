@@ -4,7 +4,7 @@ mod transfer;
 use axum::{
     body::Body,
     extract::{Path, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     Extension, Json,
 };
 use flate2::read::MultiGzDecoder;
@@ -225,10 +225,26 @@ pub(super) struct Upload {
 pub(super) async fn ticket(
     State(state): State<AppState>,
     Extension(user): Extension<Principal>,
+    headers: HeaderMap,
     Json(body): Json<Upload>,
 ) -> Result<(StatusCode, Json<Value>)> {
+    let ws = validate_ticket(&user, &headers, &body, |bytes| {
+        state.store.check_model_upload_size(bytes)
+    })?;
+    let key = staging(ws, &body.sha256)?;
+    let ticket = issue(&state, &key, &body.sha256, body.size_bytes, true).await?;
+    Ok((StatusCode::CREATED, Json(ticket)))
+}
+
+fn validate_ticket<'a>(
+    user: &'a Principal,
+    headers: &HeaderMap,
+    body: &Upload,
+    check_checkpoint_size: impl FnOnce(u64) -> std::result::Result<(), grad_store::StoreError>,
+) -> Result<&'a str> {
     if body
         .execution_identity
+        .as_deref()
         .is_some_and(|id| id != user.execution_identity())
     {
         return Err(Problem::invalid(
@@ -248,9 +264,17 @@ pub(super) async fn ticket(
             "Expected a filename and a non-empty upload of at most 5 GiB.",
         ));
     }
-    let key = staging(ws, &body.sha256)?;
-    let ticket = issue(&state, &key, &body.sha256, body.size_bytes, true).await?;
-    Ok((StatusCode::CREATED, Json(ticket)))
+    // A hint only. Older clients omit it, so publication still checks the staged bytes.
+    if let Some(marker) = headers.get("x-grad-device-checkpoint") {
+        if marker != "1" || body.purpose != "artifact_import" || body.execution_identity.is_none() {
+            return Err(Problem::invalid(
+                "Expected an owner-bound device checkpoint.",
+            ));
+        }
+        user.require("runs:write")?;
+        check_checkpoint_size(body.size_bytes)?;
+    }
+    Ok(ws)
 }
 
 pub(crate) fn staging(ws: &str, sha: &str) -> Result<String> {
@@ -679,6 +703,52 @@ fn invalid() -> Problem {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_owner_bound_device_checkpoints_use_the_final_size_limit_before_signing() {
+        let mut user = Principal {
+            actor: "owner".into(),
+            workspace_name: None,
+            workspace: "workspace".into(),
+            scopes: vec!["artifacts:write".into(), "runs:write".into()],
+        };
+        let mut upload = Upload {
+            purpose: "artifact_import".into(),
+            execution_identity: Some(user.execution_identity()),
+            filename: "archive.tar".into(),
+            size_bytes: 64 * 1024 * 1024 + 1,
+            sha256: "a".repeat(64),
+        };
+        let mut headers = HeaderMap::new();
+        // The encrypted writer is only available in store tests.
+        let reject_large = |bytes| {
+            assert_eq!(bytes, 64 * 1024 * 1024 + 1);
+            Err(grad_store::StoreError::EncryptedModelTooLarge)
+        };
+        assert_eq!(
+            validate_ticket(&user, &headers, &upload, reject_large).unwrap(),
+            "workspace"
+        );
+        headers.insert("x-grad-device-checkpoint", "1".parse().unwrap());
+        let err = validate_ticket(&user, &headers, &upload, reject_large).unwrap_err();
+        assert_eq!(err.status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(err.code(), "encrypted_model_too_large");
+        assert!(validate_ticket(&user, &headers, &upload, |_| Ok(())).is_ok());
+        user.scopes.pop();
+        assert_eq!(
+            validate_ticket(&user, &headers, &upload, |_| unreachable!())
+                .unwrap_err()
+                .status,
+            StatusCode::FORBIDDEN
+        );
+        upload.execution_identity = None;
+        assert_eq!(
+            validate_ticket(&user, &headers, &upload, |_| unreachable!())
+                .unwrap_err()
+                .status,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+    }
 
     #[tokio::test]
     async fn missing_or_non_file_staging_paths_report_upload_not_found() {

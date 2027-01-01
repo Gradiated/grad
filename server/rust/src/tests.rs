@@ -746,6 +746,26 @@ async fn exercise_device_run(url: String, _schema: String) {
         fixture.api("/v1/uploads", upload.clone()).await.status(),
         StatusCode::CREATED
     );
+    let checkpoint = |body: &Value| {
+        fixture.send(
+            Request::post("/v1/uploads")
+                .header(header::AUTHORIZATION, "Bearer fixture-key")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-grad-device-checkpoint", "1")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+    };
+    assert_eq!(checkpoint(&upload).await.status(), StatusCode::CREATED);
+    let mut unbound = upload.clone();
+    unbound
+        .as_object_mut()
+        .unwrap()
+        .remove("execution_identity");
+    assert_eq!(
+        checkpoint(&unbound).await.status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
     upload["execution_identity"] = json!("different");
     assert_eq!(
         fixture.api("/v1/uploads", upload).await.status(),

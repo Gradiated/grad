@@ -1364,7 +1364,7 @@ impl Client {
         path: &Path,
         purpose: &str,
         owner: Option<&str>,
-        expected: Option<&str>,
+        checkpoint_sha256: Option<&str>,
     ) -> Result<UploadTicket> {
         let meta = std::fs::metadata(path).map_err(|e| Error::io(path, e))?;
         if !meta.is_file() {
@@ -1380,7 +1380,7 @@ impl Client {
         let sha = tokio::task::spawn_blocking(move || sha256_file(&p))
             .await
             .map_err(|e| Error::InvalidInput(format!("hashing failed: {}", e)))??;
-        if expected.is_some_and(|digest| digest != sha) {
+        if checkpoint_sha256.is_some_and(|digest| digest != sha) {
             return Err(Error::InvalidInput(
                 "Checkpoint changed before backup".into(),
             ));
@@ -1394,10 +1394,14 @@ impl Client {
         if let Some(identity) = owner {
             request["execution_identity"] = json!(identity);
         }
-        let ticket: UploadTicket = self
-            .t()
-            .json(Req::post("/v1/uploads").json(request))
-            .await?;
+        let mut ticket_request = Req::post("/v1/uploads").json(request);
+        // Keep the body compatible with older servers that reject unknown fields.
+        if checkpoint_sha256.is_some() {
+            ticket_request
+                .headers
+                .push(("x-grad-device-checkpoint".into(), "1".into()));
+        }
+        let ticket: UploadTicket = self.t().json(ticket_request).await?;
         if ticket.upload_id != sha && owner.is_some() {
             return Err(Error::InvalidInput(
                 "Unexpected device upload digest".into(),

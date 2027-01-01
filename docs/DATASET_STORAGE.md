@@ -100,9 +100,12 @@ can still leave a pending entry for reconciliation. The catalog digest and
 size describe the actual bundle. The port buffers whole objects. On this
 store, worker tickets for published bundles over 64 MiB return HTTP 422.
 Device checkpoints and device model archives use the same `artifact_import`
-staging ticket. Both retain the ordinary staging limit and execution identity
-check. Checkpoint publication checks the staged size before reading the
-bytes. Model imports apply the 64 MiB limit to the repacked output because
+staging ticket and execution identity check. The Rust SDK marks checkpoint
+tickets with `X-Grad-Device-Checkpoint: 1` so this store rejects oversized
+checkpoints before issuing a PUT URL. The CLI keeps the local recovery
+file. Older clients or servers can still stage the file before rejection.
+Checkpoint publication checks the staged size before reading the bytes.
+Model imports apply the 64 MiB limit to the repacked output because
 the importer can remove files from the original archive.
 Oversized results fail completed training jobs, exports and artifact imports
 without retrying. A budget or balance stop retains its status and reason

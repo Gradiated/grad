@@ -1342,50 +1342,76 @@ async fn device_import_checks_the_repacked_model_size() {
         .clone()
         .with_encrypted_model_writes(Arc::new(Memory::default()))
         .unwrap();
-    let run = "run_012345678901234567890123";
-    cloud.report_device(WS, crate::device::DeviceReport {
-        id: run,
-        identity: "owner",
-        project: None,
-        digest: "abc",
-        steps: 4,
-        offset: 0,
-        metrics: &[],
-        status: "completed",
-        config: &json!({"name":"repacked","recipe_kind":"sft","model":"tiny","adapter":{"kind":"lora"}}),
-    }).await.unwrap();
-    // Simulate the staging HEAD and the importer's smaller validated output.
-    let input = "a".repeat(64);
-    cloud
-        .save_device_model(
-            WS,
-            "owner",
-            run,
-            &input,
-            &format!("uploads/{WS}/{input}"),
-            64 * 1024 * 1024 + 1,
-        )
-        .await
-        .unwrap();
-    let data = b"synthetic repacked model";
-    let sha = hash(data);
-    let req = json!({"worker_id":"w","worker_key":"key","attempt":1,"status":"completed",
+    for (run, name, oversized) in [
+        ("run_012345678901234567890123", "repacked", false),
+        ("run_112345678901234567890123", "oversized", true),
+    ] {
+        let config = json!({
+            "name": name, "recipe_kind": "sft", "model": "tiny", "adapter": {"kind":"lora"}
+        });
+        cloud
+            .report_device(
+                WS,
+                crate::device::DeviceReport {
+                    id: run,
+                    identity: "owner",
+                    project: None,
+                    digest: "abc",
+                    steps: 4,
+                    offset: 0,
+                    metrics: &[],
+                    status: "completed",
+                    config: &config,
+                },
+            )
+            .await
+            .unwrap();
+        // The device archive can exceed the limit before repacking.
+        let input = "a".repeat(64);
+        cloud
+            .save_device_model(
+                WS,
+                "owner",
+                run,
+                &input,
+                &format!("uploads/{}/{input}", crate::workspace_key(WS)),
+                64 * 1024 * 1024 + 1,
+            )
+            .await
+            .unwrap();
+        let data = b"synthetic repacked model";
+        let sha = hash(data);
+        let req = json!({"worker_id":"w","worker_key":"key","attempt":1,"status":"completed",
         "upload_id":sha,"manifest":{"format":"peft_lora","base_model":"tiny"}});
-    let job = cloud.claim_import(&req).await.unwrap().unwrap();
-    let job = job["id"].as_str().unwrap();
-    cloud
-        .objects()
-        .unwrap()
-        .put(&crate::queue::job_blob(WS, job, 1, &sha), data.to_vec())
-        .await
-        .unwrap();
-    cloud.import_complete(job, &req).await.unwrap();
-    let (_, source) = cloud
-        .artifact_download(WS, "repacked")
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(matches!(source, ModelDownload::Verified(bytes) if bytes.as_ref() == data));
+        let job = cloud.claim_import(&req).await.unwrap().unwrap();
+        let job = job["id"].as_str().unwrap();
+        let key = crate::queue::job_blob(WS, job, 1, &sha);
+        cloud
+            .objects()
+            .unwrap()
+            .put(&key, data.to_vec())
+            .await
+            .unwrap();
+        if oversized {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(db.blobs.path().join(&key))
+                .unwrap()
+                .set_len(64 * 1024 * 1024 + 1)
+                .unwrap();
+            let result = cloud.import_complete(job, &req).await.unwrap();
+            assert_eq!(result["status"], "failed");
+            assert_eq!(
+                result["artifact_import"]["error_code"],
+                "invalid_artifact_size"
+            );
+            assert!(result["artifact"].is_null());
+            continue;
+        }
+        cloud.import_complete(job, &req).await.unwrap();
+        let (_, source) = cloud.artifact_download(WS, name).await.unwrap().unwrap();
+        assert!(matches!(source, ModelDownload::Verified(bytes) if bytes.as_ref() == data));
+    }
     db.cleanup().await;
 }
 

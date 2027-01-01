@@ -14203,7 +14203,12 @@ paths:
       operationId: createUpload
       summary: Get an upload URL for a file to import (PUT the bytes, then create a dataset import, artifact import, or
         environment)
-      description: The staged file expires after 7 days unless an import or environment uses it.
+      description: >-
+        The staged file expires after 7 days unless an import or environment uses it.
+        The device SDK sends X-Grad-Device-Checkpoint with value 1 on owner-bound artifact_import
+        tickets for recovery archives. This optional hint adds a runs:write check and allows
+        the server to reject oversized checkpoints with 422 before upload. Publication always
+        checks the actual checkpoint size. Device model archives are checked after repacking.
       tags: *a1
       parameters:
         - $ref: "#/components/parameters/IdempotencyKey"

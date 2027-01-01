@@ -1399,7 +1399,7 @@ sys.exit(worker.serve_forever())
                 self.assertEqual([c["step"] for c in srv.bodies("checkpoints")], [2, 3])
                 self.assertEqual((labels.reasons, labels.failed), (["periodic"] * 2, ["periodic"]))
                 warnings = [e["message"] for e in srv.bodies("events") if e["type"] == "warning"]
-                retries = [w for w in warnings if "will retry" in w]
+                retries = [w for w in warnings if "may retry" in w]
                 self.assertEqual(len(retries), 2, warnings)
                 self.assertIn("step 1", retries[0])
                 self.assertIn("step 3", retries[1])
