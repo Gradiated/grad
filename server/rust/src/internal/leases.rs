@@ -77,7 +77,7 @@ async fn issue(
     if req
         .kinds
         .iter()
-        .any(|k| !can_issue(&kinds, k, state.cloud.is_some()))
+        .any(|k| !grants_kind(&kinds, k, state.cloud.is_some()))
     {
         return Err(Problem::new(
             StatusCode::FORBIDDEN,
@@ -151,16 +151,26 @@ async fn retire(
     Ok(Json(json!({"retired":retired})))
 }
 
-async fn active(
-    State(state): State<AppState>,
-    Extension(issuer): Extension<Issuer>,
-    Extension(mut kinds): Extension<Vec<String>>,
-) -> Result<impl axum::response::IntoResponse> {
+fn active_kinds(grant: &[String], cloud: bool) -> Vec<String> {
+    let mut kinds: Vec<_> = grant
+        .iter()
+        .filter(|k| grants_kind(grant, k, cloud))
+        .cloned()
+        .collect();
     for (from, to) in [("train", "trainer"), ("import", "dataset")] {
         if kinds.iter().any(|k| k == from) {
             kinds.push(to.to_owned());
         }
     }
+    kinds
+}
+
+async fn active(
+    State(state): State<AppState>,
+    Extension(issuer): Extension<Issuer>,
+    Extension(grant): Extension<Vec<String>>,
+) -> Result<impl axum::response::IntoResponse> {
+    let kinds = active_kinds(&grant, state.cloud.is_some());
     let ids = state.store.active_worker_ids(&kinds).await?;
     // Keep active job ownership available when the optional readiness
     // lookup fails. An empty set pauses replacement and retirement.
@@ -176,4 +186,27 @@ async fn active(
         [(CACHE_CONTROL, "no-store")],
         Json(json!({"worker_ids":ids,"ready_lease_ids":ready})),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn active_workers_follow_the_issuers_effective_grant() {
+        let mixed = ["train".into(), "import".into()];
+        assert_eq!(active_kinds(&mixed, true), ["train", "trainer"]);
+        assert_eq!(
+            active_kinds(&mixed, false),
+            ["train", "import", "trainer", "dataset"]
+        );
+        assert_eq!(
+            active_kinds(&["import".into()], true),
+            ["import", "dataset"]
+        );
+        assert_eq!(
+            active_kinds(&["trainer".into(), "dataset".into()], true),
+            ["trainer"]
+        );
+    }
 }

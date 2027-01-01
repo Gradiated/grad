@@ -8,7 +8,7 @@ mod shared_run;
 pub(crate) use kubernetes::{token_reviews, TokenReviews};
 
 use crate::{
-    auth::{source_kind, training_capable, Worker},
+    auth::{source_kind, training_capable, Worker, WorkerKey},
     error::{Problem, Result},
     AppState, ServerError,
 };
@@ -49,8 +49,8 @@ fn valid_kinds(kinds: &[String]) -> bool {
         })
 }
 
-// Evaluate the whole issuer grant, even when a lease requests just one kind.
-fn can_issue(kinds: &[String], requested: &str, cloud: bool) -> bool {
+// Check the full configured grant before selecting a subset for a lease or job.
+fn grants_kind(kinds: &[String], requested: &str, cloud: bool) -> bool {
     kinds.iter().any(|k| k == requested)
         && !(cloud && source_kind(requested) && training_capable(kinds))
 }
@@ -141,6 +141,13 @@ impl WorkerAuth {
         })
     }
 
+    pub(crate) fn has_static_importer(&self, keys: &[WorkerKey], cloud: bool) -> bool {
+        self.modes.iter().any(|mode| matches!(mode, Mode::Static))
+            && keys
+                .iter()
+                .any(|key| grants_kind(&key.kinds, "import", cloud))
+    }
+
     // Existing leases may predate the Cloud restriction. Trust only a current,
     // dedicated source issuer for imports and folds, even on a split lease.
     fn scope_lease(&self, mut grant: Grant, cloud: bool) -> Grant {
@@ -150,7 +157,7 @@ impl WorkerAuth {
                 .strip_prefix("orchestrator:")
                 .and_then(|label| self.orchestrators.iter().find(|o| o.label == label));
             grant.kinds.retain(|k| {
-                !source_kind(k) || issuer.is_some_and(|o| can_issue(&o.kinds, k, cloud))
+                !source_kind(k) || issuer.is_some_and(|o| grants_kind(&o.kinds, k, cloud))
             });
         }
         grant

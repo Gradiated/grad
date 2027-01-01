@@ -176,7 +176,7 @@ the compatibility, template and drain checks on rollback.
 | `AUTH_MODE` | `api_key` | `api_key` (requires `ADMIN_API_KEY_HASH`), `none` (dev only; enforces loopback/private `Host` and CORS guards), or `cloud` ([CLOUD_MODE.md](CLOUD_MODE.md)). |
 | `AUTH_MODE_NONE_ALLOW_REMOTE` | `false` | Allows `AUTH_MODE=none` on a non-loopback `HOST` (private networks only). |
 | `ADMIN_API_KEY_HASH` | none | SHA-256 hex of the bootstrap admin key used to mint workspace keys via `/v1/keys`. |
-| `TRAINER_API_KEY` or `TRAINER_API_KEY_HASH` | none | Platform worker key (all job kinds) for `GRAD_WORKER_AUTH=static`. |
+| `TRAINER_API_KEY` or `TRAINER_API_KEY_HASH` | none | Platform worker key for `GRAD_WORKER_AUTH=static`. Grants all kinds when self-hosted. Cloud excludes imports and dataset folds. |
 | `TRAINER_KEYS_JSON` | none | Scoped static worker keys by job kind: `[{"label": "gpu", "sha256": "<hex>", "kinds": ["train", "trainer"]}]`. |
 | `GRAD_WORKER_AUTH` | `static` | Comma-separated worker auth modes tried in order: `static`, `kubernetes`, `lease`. |
 | `GRAD_WORKER_K8S_SERVICE_ACCOUNTS` | none | `kubernetes` mode map of `namespace/serviceaccount` to allowed job kinds. |
@@ -261,6 +261,12 @@ wait for all their in-flight imports and folds to finish, including those on
 split leases from training orchestrators. Roll the API only after both counts
 reach zero. Otherwise the upgraded API rejects their heartbeats and completions
 with HTTP 403, leaving jobs pending until lease expiry.
+
+For a host with a prior mixed lease, drain all its jobs, revoke the old lease
+and issue a fresh training-only lease with a new ID. Retirement checks every
+grant issued for the host and lease pair, including revoked grants. Reusing the
+old ID will keep returning `retired: false`. After the upgrade, a training
+orchestrator's active-worker list excludes imports and dataset folds.
 
 Lease token API (on `INTERNAL_PORT` with an orchestrator bearer key from `GRAD_ORCHESTRATOR_KEYS_JSON`):
 

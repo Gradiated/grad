@@ -474,12 +474,22 @@ class CloudReferenceLiveTests(_LiveCase):
     def test_cloud_training_orchestrator_cannot_split_lease_kinds(self) -> None:
         headers = {"Authorization": f"Bearer {self.stack.info['orchestrator_key']}"}
         expires = (datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat()
-        with httpx.Client(base_url=self.stack.info["internal_url"], headers=headers) as issuer:
+        endpoint = f"{self.stack.info['internal_url']}/internal/v1/worker-tokens"
+
+        def revoke(lease_id: str) -> None:
+            reply = httpx.delete(f"{endpoint}/{lease_id}", headers=headers)
+            self.assertEqual(reply.status_code, 200)
+            self.assertEqual(reply.json()["revoked"], 1)
+
+        with httpx.Client(headers=headers) as issuer:
             for kinds in (["train"], ["import"], ["train", "import"]):
-                reply = issuer.post("/internal/v1/worker-tokens", json={
-                    "host_id": "test-gpu", "lease_id": "-".join(kinds),
+                lease_id = "split-test-" + "-".join(kinds)
+                reply = issuer.post(endpoint, json={
+                    "host_id": "test-gpu", "lease_id": lease_id,
                     "kinds": kinds, "expires_at": expires,
                 })
+                if reply.status_code == 201:
+                    self.addCleanup(revoke, lease_id)
                 if kinds == ["train"]:
                     self.assertEqual(reply.status_code, 201)
                     self.assertEqual(reply.json()["kinds"], kinds)

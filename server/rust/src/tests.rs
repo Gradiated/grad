@@ -25,6 +25,10 @@ impl Fixture {
     }
 
     fn with_origins(origins: &str, url: &str) -> Self {
+        Self::configured(origins, url, |_| {})
+    }
+
+    fn configured(origins: &str, url: &str, configure: impl FnOnce(&mut Config)) -> Self {
         let tmp = tempfile::tempdir().unwrap();
         let ui = tmp.path().join("ui");
         fs::create_dir_all(ui.join("assets")).unwrap();
@@ -41,6 +45,7 @@ impl Fixture {
             auth::worker_keys(&|k| (k == "TRAINER_API_KEY").then(|| "managed-fixture".into()))
                 .unwrap();
         config.ui_dir = Some(ui);
+        configure(&mut config);
         let draining = config.draining.clone();
         let (app, _) = router(
             store,
@@ -291,6 +296,63 @@ async fn isolated_database<F: std::future::Future<Output = ()> + Send + 'static>
         .await
         .unwrap();
     outcome.unwrap();
+}
+
+#[tokio::test]
+async fn local_uploads_queue_only_for_eligible_import_workers() {
+    isolated_database(exercise_local_import).await;
+}
+
+async fn exercise_local_import(url: String, schema: String) {
+    let store = Store::connect(&url).await.unwrap();
+    store.migrate().await.unwrap();
+    store.client().await.unwrap().batch_execute(
+        "CREATE FUNCTION grad_lookup_key_v1(bytea)
+         RETURNS TABLE(workspace_id text,role text,status text,scopes text[],actor text,expires_at timestamptz)
+         LANGUAGE sql AS $$ SELECT 'local'::text,'admin'::text,'active'::text,NULL::text[],
+         'fixture'::text,NULL::timestamptz WHERE $1=sha256('fixture-key'::bytea) $$"
+    ).await.unwrap();
+    for (name, cloud_mode, cpu_worker, expected) in [
+        ("legacy-cloud", true, false, "completed"),
+        ("cpu-cloud", true, true, "queued"),
+        ("legacy-local", false, false, "queued"),
+    ] {
+        let fixture = Fixture::configured("", &url, |config| {
+            if cloud_mode {
+                config.cloud = Some(Arc::new(
+                    cloud::Cloud::read(&|key| match key {
+                        "GRAD_CLOUD_JWT_ISSUER" => Some("https://issuer.test".into()),
+                        "GRAD_CLOUD_JWKS_URL" => Some("https://issuer.test/keys".into()),
+                        "GRAD_CLOUD_AUTH_DATABASE_URL" => Some(url.clone()),
+                        "GRAD_CLOUD_AUTH_SCHEMA" => Some(schema.clone()),
+                        _ => None,
+                    })
+                    .unwrap(),
+                ));
+            }
+            if cpu_worker {
+                config.workers.push(auth::WorkerKey {
+                    hash: Sha256::digest("import-fixture").into(),
+                    kinds: vec!["import".into()],
+                });
+            }
+        });
+        let content = format!("{}\n", json!({"prompt":name,"completion":"answer"}));
+        let sha = hex::encode(Sha256::digest(&content));
+        let ticket = data(fixture.api("/v1/uploads", json!({
+            "purpose":"dataset_import","filename":"input.jsonl","size_bytes":content.len(),"sha256":sha
+        })).await).await;
+        let put = Request::put(ticket["url"].as_str().unwrap())
+            .body(Body::from(content))
+            .unwrap();
+        assert_eq!(fixture.send(put).await.status(), StatusCode::OK);
+        let source = json!({"source":{"kind":"upload","upload_id":sha}});
+        let reply = fixture
+            .api(&format!("/v1/datasets/{name}/imports"), source)
+            .await;
+        assert_eq!(reply.status(), StatusCode::ACCEPTED);
+        assert_eq!(data(reply).await["status"], expected, "{name}");
+    }
 }
 
 async fn exercise_upload(url: String, schema: String) {
