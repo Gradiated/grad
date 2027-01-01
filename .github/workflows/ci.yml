@@ -664,8 +664,12 @@ jobs:
           }
           base=(--set storage.s3Bucket=artifacts --set secrets.databaseUrl="$db")
           product=("${base[@]}" --set cloud.tokenUrl=https://api.gradiated.com/api/auth/oauth2/token)
-          helm template grad "$chart" "${product[@]}" --set cloud.tokenEndpointAudience=https://example.org/token%20path >/dev/null
+          for audience in https://example.org/token%20path https://example.org:/token; do
+            helm template grad "$chart" "${product[@]}" --set-string "cloud.tokenEndpointAudience=$audience" --show-only templates/api-deployment.yaml > "$RUNNER_TEMP/product-audience.yaml"
+            grep -qF "audience: \"$audience\"" "$RUNNER_TEMP/product-audience.yaml"
+          done
           for audience in https://auth.gradiated.svc/api/auth/oauth2/token https://auth.gradiated.svc.cluster.local.:3445/token \
+            https://auth.gradiated.svc:/token \
             https://%61uth.gradiated.svc/token https://auth.gradiated.svc.corp.internal/token \
             auth.gradiated.svc spiffe://AUTH.GRADIATED.SVC/x https://user@auth.gradiated.svc/token; do
             refuses "private audience on product-only installs" "${product[@]}" --set "cloud.tokenEndpointAudience=$audience"
