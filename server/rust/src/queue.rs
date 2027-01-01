@@ -175,15 +175,39 @@ async fn claim(
     ))
 }
 
-async fn prepare_job(s: &AppState, job: &mut Value, kind: &str, worker: &Worker) -> Result<()> {
-    if kind == "train" && !worker.registered() {
-        let ws = job["run"]["workspace_id"]
-            .as_str()
-            .ok_or_else(Problem::internal)?;
-        let loggers = crate::sources::loggers(&s.store, ws, &job["run"]["resolved_config"]).await?;
-        if loggers.as_array().is_some_and(|a| !a.is_empty()) {
-            job["loggers"] = loggers;
+async fn prepare_loggers(
+    store: &grad_store::Store,
+    job: &mut Value,
+    cloud: bool,
+    worker: &Worker,
+) -> Result<()> {
+    // Replayed and previously queued jobs also cross this boundary.
+    if cloud || worker.registered() {
+        if let Some(fields) = job.as_object_mut() {
+            fields.remove("loggers");
         }
+        if let Some(config) = job
+            .pointer_mut("/run/resolved_config")
+            .and_then(Value::as_object_mut)
+        {
+            config.remove("loggers");
+        }
+        return Ok(());
+    }
+
+    let ws = job["run"]["workspace_id"]
+        .as_str()
+        .ok_or_else(Problem::internal)?;
+    let loggers = crate::sources::loggers(store, ws, &job["run"]["resolved_config"]).await?;
+    if loggers.as_array().is_some_and(|a| !a.is_empty()) {
+        job["loggers"] = loggers;
+    }
+    Ok(())
+}
+
+async fn prepare_job(s: &AppState, job: &mut Value, kind: &str, worker: &Worker) -> Result<()> {
+    if kind == "train" {
+        prepare_loggers(&s.store, job, s.cloud.is_some(), worker).await?;
     }
     if kind == "dataset" {
         return datasets::sign_fold_links(s, &mut job["dataset_job"], &["base", "delta", "parts"])
@@ -530,4 +554,47 @@ async fn complete(
     Ok(Json(
         json!({"job_id":id,"kind":"train","status":run["status"],"run":run,"artifact":artifact,"import":null,"eval":null,"trainer":null}),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cloud_and_registered_claims_never_resolve_or_send_loggers() {
+        let store =
+            grad_store::Store::connect_lazy("postgres://127.0.0.1:1/grad?sslmode=disable").unwrap();
+        for (cloud, key) in [
+            (true, "static"),
+            (true, "lease"),
+            (false, "registered:private"),
+        ] {
+            let worker = Worker {
+                key: key.into(),
+                kinds: vec!["train".into()],
+                host: None,
+                gpu_memory_gb: None,
+                grant_fingerprint: None,
+            };
+            let mut job = json!({
+                "attempt": 2,
+                "loggers": [{"api_key":"synthetic"}],
+                "run": {"workspace_id":"ws", "resolved_config":{
+                    "model":"base",
+                    "loggers":[{"kind":"wandb","integration_id":"one"},
+                               {"kind":"mlflow","integration_id":"two","api_key":"synthetic"}]
+                }}
+            });
+
+            for _ in 0..2 {
+                prepare_loggers(&store, &mut job, cloud, &worker)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    job,
+                    json!({"attempt":2,"run":{"workspace_id":"ws","resolved_config":{"model":"base"}}})
+                );
+            }
+        }
+    }
 }

@@ -319,6 +319,15 @@ pub(super) async fn resolve(
         plan["resolved_config"]["base_artifact"] = base;
     }
     if let Some(loggers) = loggers {
+        if state.cloud.is_some()
+            && loggers
+                .as_array()
+                .is_some_and(|entries| !entries.is_empty())
+        {
+            plan["warnings"].as_array_mut().ok_or_else(Problem::internal)?.push(Value::from(
+                "Cloud training reports metrics to Grad only. W&B and MLflow export is paused to keep integration credentials off GPU workers.",
+            ));
+        }
         plan["resolved_config"]["loggers"] = loggers;
         crate::sources::bind_loggers(&state.store, ws, &mut plan["resolved_config"]).await?;
     }

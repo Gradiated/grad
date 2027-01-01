@@ -317,6 +317,17 @@ Use `artifacts:pin` when publishing to Cloud. For interactive trainer exports up
 
 ## Integrations
 
+Cloud training continues to report metrics to Grad. W&B and MLflow export is paused.
+Plans and new runs that specify loggers include a warning. The server keeps the
+integration references with the run and removes logger configuration from every
+GPU training claim, including retries of older jobs. It skips credential resolution
+for these claims. Self-hosted managed workers retain direct export.
+
+Update all Grad server replicas before relying on this boundary. Earlier servers
+can still deliver credentials. A running job may already have received them.
+Rotate affected tracker keys after draining those attempts. Do not roll back to
+a server that sends tracker credentials to external workers.
+
 In Cloud mode (`AUTH_MODE=cloud`), integrations always live in the main Gradiated API: one `integrations` table, next to the workspace's GitHub and Slack ones, with credentials encrypted under its KMS key. grad never uses its own `grad_integrations` table on Cloud. If migration 0026 made rows there from old workspace secrets, grad ignores them and logs once at boot `N local integrations are ignored in Cloud mode` (a count only). The public `/v1/integrations` API is the same as self-hosted: grad proxies it to the main API, and the console calls the main API directly. Sources, imports and loggers store the integration's id, which grad treats as an opaque string (a UUID on Cloud, `int_…` self-hosted). Without `CLOUD_INTERNAL_API_URL` and the service-token settings (`GRAD_CLOUD_TOKEN_URL`, `GRAD_CLOUD_CLIENT_ASSERTION_FILE`), integration calls answer `503`.
 
 grad calls the main API with an `integrations:resolve` service token under `/api/internal/v1/training/workspaces/{ws}/integrations`:
@@ -325,7 +336,7 @@ grad calls the main API with an `integrations:resolve` service token under `/api
 | --- | --- |
 | `GET …/integrations?provider=&name=&cursor=&limit=`, `GET …/integrations/{id}` | list and look up (the workspace's training integrations only) |
 | `POST …/integrations`, `PATCH …/integrations/{id}`, `DELETE …/integrations/{id}` | proxied writes; `PATCH` also records test results (`status`, `last_error`, `last_checked_at`) |
-| `POST …/integrations/{id}/resolve` | the record and its credentials, fetched for one use (a sync, an import claim, a train job) and never stored or cached |
+| `POST …/integrations/{id}/resolve` | the record and its credentials, fetched for one use (a sync or an import claim) and never stored or cached |
 
 A record is `{id, name, provider, host, status, last_error, last_checked_at, created_at, updated_at, version}`, with `status` one of `pending`, `active` or `failing`. There is no `allowed_hosts`: the only place a credential may go is the record's `host`. `version` is opaque and changes whenever the host or credentials do. Each `PATCH` sends back the version it is based on: for a rotation, the one grad merged the credentials from; for a test result, the one whose credentials were probed. If the host or credentials changed in between, the main API answers `409 integration_changed` and writes nothing. grad then probes a connection test again (up to three times), and returns `409 integration_changed` for an update so the caller can retry. Creates carry a complete credential set, a host change carries credentials (an empty set for an MLflow server without auth), and a test result carries `last_checked_at`; the main API keeps a newer result over an older one.
 
