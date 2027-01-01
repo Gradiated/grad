@@ -86,7 +86,8 @@ async fn lock_sync_source(
         }
     }
     tx.query_opt(
-        "SELECT FROM grad_sources WHERE workspace_id=$1 AND id=$2",
+        "SELECT FROM grad_sources j JOIN grad_datasets d ON d.id=j.dataset_id
+         WHERE j.workspace_id=$1 AND j.id=$2 AND d.workspace_id=$1",
         &[&ws, &id],
     )
     .await?

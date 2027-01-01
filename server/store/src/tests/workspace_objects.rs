@@ -914,6 +914,37 @@ async fn encrypted_followups_pause_without_rolling_back_provider_results() {
 }
 
 #[tokio::test]
+async fn manual_sync_hides_a_destination_in_another_workspace() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let store = &db.store;
+    store.migrate().await.unwrap();
+    let spec = json!({"provider":{"kind":"gradiated","filters":{}}});
+    let (source, _) = store.add_source(WS, "private", &spec, None).await.unwrap();
+    let id = source["id"].as_str().unwrap();
+    let client = store.db().await.unwrap();
+    client
+        .execute(
+            "UPDATE grad_sources SET workspace_id='other' WHERE id=$1",
+            &[&id],
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        store.sync_source("other", id, json!({})).await,
+        Err(StoreError::NotFound)
+    ));
+    assert!(client
+        .query("SELECT FROM grad_jobs WHERE kind='import'", &[])
+        .await
+        .unwrap()
+        .is_empty());
+    drop(client);
+    db.cleanup().await;
+}
+
+#[tokio::test]
 async fn manual_sync_follows_a_source_rebound_by_retention_while_waiting() {
     use tokio::time::{sleep, timeout, Duration};
     let Some(db) = Database::new().await else {
@@ -925,12 +956,27 @@ async fn manual_sync_follows_a_source_rebound_by_retention_while_waiting() {
     let (source, _) = store.add_source(WS, "retained", &spec, None).await.unwrap();
     let id = source["id"].as_str().unwrap();
     let mut client = store.db().await.unwrap();
-    let lock = client.transaction().await.unwrap();
-    let original: String = lock
-        .query_one(
-            "SELECT id FROM grad_datasets WHERE name='retained' FOR UPDATE",
+    store
+        .push_batch(
+            WS,
+            "retained",
+            &[json!({"id":"x","prompt":"one"})],
+            json!({}),
+            (None, None),
+        )
+        .await
+        .unwrap();
+    client
+        .execute(
+            "UPDATE grad_datasets SET updated_at=now()-interval '10 days' WHERE name='retained'",
             &[],
         )
+        .await
+        .unwrap();
+    let lock = client.transaction().await.unwrap();
+    // Acquire the same candidate lock as expire_content, before touching the source.
+    let original: String = lock
+        .query_one(include_str!("../expired_datasets.sql"), &[&WS, &7_i32])
         .await
         .unwrap()
         .get(0);
