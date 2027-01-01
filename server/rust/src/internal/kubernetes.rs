@@ -156,6 +156,12 @@ impl Reviewer {
         })
     }
 
+    pub(super) fn has_importer(&self) -> bool {
+        self.accounts
+            .values()
+            .any(|kinds| super::grants_kind(kinds, "import", true))
+    }
+
     fn expiry(&self, token: &str, now: i64) -> Option<i64> {
         if token.len() > 16384 {
             return None;

@@ -510,7 +510,7 @@ pub(super) async fn import(
         if matches!(state.store.objects()?, grad_store::Objects::Local(_))
             && !state
                 .worker_auth
-                .has_static_importer(&state.workers, state.cloud.is_some())
+                .has_importer(&state.workers, state.cloud.is_some())
             && matches!(connector, "auto" | "grad_trajectories" | "openai_chat")
         {
             let sha = source["sha256"].as_str().ok_or_else(Problem::internal)?;

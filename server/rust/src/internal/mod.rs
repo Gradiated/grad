@@ -141,11 +141,23 @@ impl WorkerAuth {
         })
     }
 
-    pub(crate) fn has_static_importer(&self, keys: &[WorkerKey], cloud: bool) -> bool {
-        self.modes.iter().any(|mode| matches!(mode, Mode::Static))
-            && keys
-                .iter()
+    pub(crate) fn has_importer(&self, keys: &[WorkerKey], cloud: bool) -> bool {
+        let static_importer = || {
+            keys.iter()
                 .any(|key| grants_kind(&key.kinds, "import", cloud))
+        };
+        // Preserve the self-hosted local store's original inline fallback.
+        if !cloud {
+            return static_importer();
+        }
+        self.modes.iter().any(|mode| match mode {
+            Mode::Static => static_importer(),
+            Mode::Lease => self
+                .orchestrators
+                .iter()
+                .any(|o| grants_kind(&o.kinds, "import", cloud)),
+            Mode::Kubernetes(reviewer) => reviewer.has_importer(),
+        })
     }
 
     // Existing leases may predate the Cloud restriction. Trust only a current,
@@ -295,6 +307,46 @@ pub(crate) fn listener(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cloud_uploads_recognize_dedicated_importers_across_enabled_modes() {
+        let legacy = [WorkerKey {
+            hash: [0; 32],
+            kinds: vec!["train".into(), "import".into()],
+        }];
+        for (kinds, expected) in [
+            (vec!["import"], true),
+            (vec!["trainer", "import"], false),
+            (vec!["dataset"], false),
+        ] {
+            let accounts = serde_json::json!({"cpu/importer": kinds});
+            let reviewer = kubernetes::Reviewer::new(&accounts.to_string()).unwrap();
+            let mut auth = WorkerAuth {
+                modes: vec![Mode::Static, Mode::Kubernetes(Arc::new(reviewer))],
+                orchestrators: vec![],
+            };
+            assert_eq!(
+                auth.has_importer(&legacy, true),
+                expected,
+                "Kubernetes {kinds:?}"
+            );
+            assert!(!auth.has_importer(&[], false));
+            auth.modes = vec![Mode::Static, Mode::Lease];
+            auth.orchestrators.push(Orchestrator {
+                label: "cpu".into(),
+                sha256: String::new(),
+                kinds: kinds.iter().map(|k| k.to_string()).collect(),
+            });
+            assert_eq!(
+                auth.has_importer(&legacy, true),
+                expected,
+                "lease {kinds:?}"
+            );
+            assert!(!auth.has_importer(&[], false));
+            auth.modes = vec![Mode::Static];
+            assert!(!auth.has_importer(&legacy, true));
+        }
+    }
 
     #[test]
     fn cloud_source_leases_require_a_current_non_training_issuer() {
