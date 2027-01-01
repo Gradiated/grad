@@ -42,7 +42,14 @@ impl Fixture {
                 .unwrap();
         config.ui_dir = Some(ui);
         let draining = config.draining.clone();
-        let (app, _) = router(store, config, origins, Default::default()).unwrap();
+        let (app, _) = router(
+            store,
+            config,
+            origins,
+            Default::default(),
+            access_audit::Writer::start().unwrap(),
+        )
+        .unwrap();
         Self { app, draining, tmp }
     }
 
@@ -422,6 +429,7 @@ async fn release_assets_are_served_without_a_ui_directory() {
         config,
         "",
         Default::default(),
+        access_audit::Writer::start().unwrap(),
     )
     .unwrap();
     let dist = std::path::Path::new(dist);

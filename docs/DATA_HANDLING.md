@@ -92,12 +92,12 @@ For streams, status describes response setup. Check object-store access logs
 separately for downloads. These events do not cover direct SQL, worker reads,
 unauthenticated requests or later redemption of a download link.
 
-No-auth mode skips these events. The server waits up to one second for audit delivery.
-One outstanding stderr write may finish later. Events still waiting to
-start writing when the deadline expires are counted as gaps.
-Each process admits up to 32 audited handlers at once. Requests that wait
-more than two seconds for admission receive HTTP 429 before loading any
-records. The next successful write reports these rejections and prior
-write failures and cancelled write attempts in `suppressed_events`.
-A process exit can lose pending counts. A successful write cannot guarantee
+No-auth mode skips these events. A separate thread writes audit metadata
+to stderr. Only metadata enters the 4,096-event queue. Slow log collection
+does not hold response bodies or impose request admission limits. If the
+queue fills or a write fails, `grad_access_audit_lost_total` increments
+and the next successful record reports the gap in `suppressed_events`.
+The server starts the writer before accepting requests. Graceful shutdown
+waits up to five seconds for queued events and reports an incomplete drain.
+A forced exit can lose queued records. A successful write cannot guarantee
 collector delivery.

@@ -6,12 +6,13 @@ use axum::{
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::sync::Arc;
 use std::{
     io::Write,
     sync::atomic::{AtomicU64, Ordering},
 };
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
-use tokio::sync::{Semaphore, SemaphorePermit};
+use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
 #[derive(Clone, Copy)]
@@ -27,50 +28,101 @@ pub(crate) fn page(body: axum::Json<Value>, field: &str) -> Page {
     (axum::Extension(Rows(count)), body)
 }
 
-// Bound requests before they can allocate large serialized pages. Keep
-// admission through the final write, including error response replacement.
-static READS: Semaphore = Semaphore::const_new(32);
+// The queue holds only allowlisted metadata. Requests never wait for stderr,
+// take admission slots or retain response buffers on behalf of the writer.
+pub(crate) static LOST_TOTAL: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone)]
-pub(crate) struct Pending {
-    access: Access,
-    slot: std::sync::Arc<SemaphorePermit<'static>>,
+pub(crate) struct Writer {
+    tx: mpsc::Sender<Message>,
+    lost: Arc<AtomicU64>,
 }
+
+enum Message {
+    Event(Value),
+    Drain(oneshot::Sender<()>),
+}
+
+fn count_loss(lost: &AtomicU64) {
+    lost.fetch_add(1, Ordering::Relaxed);
+    LOST_TOTAL.fetch_add(1, Ordering::Relaxed);
+}
+
+impl Writer {
+    pub fn start() -> std::io::Result<Self> {
+        Self::with_sink(std::io::stderr(), 4096)
+    }
+
+    fn with_sink(mut sink: impl Write + Send + 'static, capacity: usize) -> std::io::Result<Self> {
+        let (tx, mut rx) = mpsc::channel(capacity);
+        let writer = Self {
+            tx,
+            lost: Arc::new(AtomicU64::new(0)),
+        };
+        let lost = writer.lost.clone();
+        std::thread::Builder::new()
+            .name("access-audit".into())
+            .spawn(move || {
+                while let Some(message) = rx.blocking_recv() {
+                    match message {
+                        Message::Event(event) => write_event(&mut sink, event, &lost),
+                        Message::Drain(done) => {
+                            let _ = done.send(());
+                        }
+                    }
+                }
+            })?;
+        Ok(writer)
+    }
+
+    fn submit(&self, event: Value) {
+        if self.tx.try_send(Message::Event(event)).is_err() {
+            count_loss(&self.lost);
+        }
+    }
+
+    pub async fn drain(&self) -> std::io::Result<()> {
+        // Wait only on shutdown. If stderr has stopped draining, report the
+        // incomplete flush without blocking the runtime's worker pool.
+        let flush = async {
+            let (done, ack) = oneshot::channel();
+            self.tx.send(Message::Drain(done)).await.is_ok()
+                && ack.await.is_ok()
+                && self.lost.load(Ordering::Relaxed) == 0
+        };
+        match tokio::time::timeout(std::time::Duration::from_secs(5), flush).await {
+            Ok(true) => Ok(()),
+            _ => Err(std::io::Error::other("Incomplete access audit drain")),
+        }
+    }
+}
+
+fn write_event(output: &mut impl Write, mut event: Value, lost: &AtomicU64) {
+    let count = lost.load(Ordering::Relaxed);
+    event["suppressed_events"] = json!(count);
+    let Ok(mut line) = serde_json::to_vec(&event) else {
+        return count_loss(lost);
+    };
+    line.push(b'\n');
+    if output.write_all(&line).is_ok() {
+        // A single consumer subtracts only gaps included in this line.
+        lost.fetch_sub(count, Ordering::Relaxed);
+    } else {
+        // Best effort to delimit a partial write before the next record.
+        let _ = output.write_all(b"\n");
+        count_loss(lost);
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct Pending(pub Access, pub Writer);
 
 impl Pending {
-    pub async fn finish(self, response: &mut Response) {
-        self.access.finish(response).await;
-        drop(self.slot);
-    }
-}
-
-static LOST: AtomicU64 = AtomicU64::new(0);
-// Allow only one blocking stderr job at once. Other requests wait asynchronously.
-static WRITER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-// A cancelled lock wait, failed write or unwinding task counts one gap.
-// Only the serialized writer can subtract previously reported gaps.
-struct Attempt<'a>(&'a AtomicU64);
-
-impl Drop for Attempt<'_> {
-    fn drop(&mut self) {
-        self.0.fetch_add(1, Ordering::Relaxed);
-    }
-}
-
-impl Attempt<'_> {
-    fn write(self, mut output: impl Write, mut event: Value) {
-        let count = self.0.load(Ordering::Relaxed);
-        event["suppressed_events"] = json!(count);
-        let Ok(mut line) = serde_json::to_vec(&event) else {
-            return;
-        };
-        line.push(b'\n');
-        if output.write_all(&line).is_ok() {
-            self.0.fetch_sub(count, Ordering::Relaxed);
-            // The guard owns only a reference. Disarm it on successful delivery.
-            std::mem::forget(self);
-        }
+    pub fn finish(self, response: &mut Response) {
+        let event = self.0.record(response);
+        #[cfg(test)]
+        response.extensions_mut().insert(event.clone());
+        self.1.submit(event);
     }
 }
 
@@ -136,23 +188,6 @@ impl Access {
         })
     }
 
-    pub async fn admit(self) -> crate::error::Result<Pending> {
-        let permit = tokio::time::timeout(std::time::Duration::from_secs(2), READS.acquire()).await;
-        let Ok(Ok(slot)) = permit else {
-            LOST.fetch_add(1, Ordering::Relaxed);
-            return Err(crate::error::Problem::new(
-                axum::http::StatusCode::TOO_MANY_REQUESTS,
-                "busy",
-                "Read capacity busy",
-                "Retry this read later.",
-            ));
-        };
-        Ok(Pending {
-            access: self,
-            slot: std::sync::Arc::new(slot),
-        })
-    }
-
     fn record(self, response: &Response) -> Value {
         let rows = response
             .extensions()
@@ -170,24 +205,6 @@ impl Access {
             "returned_rows": rows,
             "returned_workspace_id": self.workspace.filter(|_| rows.is_some_and(|n| n > 0)).map(|id| id.to_string()),
         })
-    }
-
-    pub async fn finish(self, response: &mut Response) {
-        let event = self.record(response);
-        #[cfg(test)]
-        response.extensions_mut().insert(event.clone());
-        let attempt = Attempt(&LOST);
-        let write = async move {
-            let guard = WRITER.lock().await;
-            let _ = tokio::task::spawn_blocking(move || {
-                let _guard = guard;
-                attempt.write(std::io::stderr().lock(), event);
-            })
-            .await;
-        };
-        // At most one write can outlive its request. It keeps both the
-        // mutex and the gap guard until the OS write finishes.
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(1), write).await;
     }
 }
 
@@ -214,15 +231,66 @@ mod tests {
         assert_eq!(identifier("key", local), identifier("key", local));
         assert_ne!(identifier("key", local), identifier("workspace", local));
         let lost = AtomicU64::new(2);
-        drop(Attempt(&lost));
-        Attempt(&lost).write(&mut [0u8; 0][..], json!({}));
+        write_event(&mut &mut [0u8; 0][..], json!({}), &lost);
         let mut out = vec![];
-        Attempt(&lost).write(&mut out, json!({}));
+        write_event(&mut out, json!({}), &lost);
         assert_eq!(
             serde_json::from_slice::<Value>(&out).unwrap()["suppressed_events"],
-            4
+            3
         );
         assert_eq!(lost.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn stalled_sink_does_not_block_requests_and_shutdown_drains_the_queue() {
+        use std::sync::{mpsc as sync, Mutex};
+        struct Sink {
+            resume: Option<sync::Receiver<()>>,
+            started: Option<oneshot::Sender<()>>,
+            output: Arc<Mutex<Vec<u8>>>,
+        }
+        impl Write for Sink {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                if let Some(started) = self.started.take() {
+                    started.send(()).unwrap();
+                    self.resume.take().unwrap().recv().unwrap();
+                }
+                self.output.lock().unwrap().extend_from_slice(data);
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let (resume, wait) = sync::channel();
+        let (started, ready) = oneshot::channel();
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let writer = Writer::with_sink(
+            Sink {
+                resume: Some(wait),
+                started: Some(started),
+                output: output.clone(),
+            },
+            64,
+        )
+        .unwrap();
+        writer.submit(json!({"index":0}));
+        ready.await.unwrap();
+        for index in 1..=65 {
+            writer.submit(json!({"index":index}));
+        }
+        assert_eq!(writer.lost.load(Ordering::Relaxed), 1);
+        resume.send(()).unwrap();
+        writer.drain().await.unwrap();
+        let lines = String::from_utf8(output.lock().unwrap().clone()).unwrap();
+        let events: Vec<Value> = lines
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(events.len(), 65);
+        assert_eq!(events[1]["suppressed_events"], 1);
+        assert_eq!(events[64]["index"], 64);
+        assert_eq!(writer.lost.load(Ordering::Relaxed), 0);
     }
 
     async fn observe(req: Request, next: Next) -> Response {
