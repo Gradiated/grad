@@ -112,14 +112,15 @@ pub(super) async fn render(
     Extension(user): Extension<Principal>,
     Path(name): Path<String>,
     Json(body): Json<Value>,
-) -> Result<Json<Value>> {
+) -> Result<crate::access_audit::Page> {
     let ws = user.require("datasets:read")?;
     let ds = s
         .store
         .preview_records(ws, &name, None)
         .await?
         .ok_or_else(|| missing(&name))?;
-    render_records(ds, body, &s.catalog, &s.models)
+    let result = render_records(ds, body, &s.catalog, &s.models)?;
+    Ok(crate::access_audit::page(result, "examples"))
 }
 
 pub(crate) fn render_records(

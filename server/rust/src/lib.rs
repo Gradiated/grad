@@ -1,5 +1,6 @@
 //! Native Grad HTTP application. The same router serves an embedded local
 //! listener or the standalone process. Storage owns all SQL and migrations.
+mod access_audit;
 mod artifacts;
 mod auth;
 mod billing;

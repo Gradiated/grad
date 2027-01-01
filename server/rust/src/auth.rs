@@ -76,8 +76,13 @@ pub(crate) async fn authenticate(
     next: Next,
 ) -> Result<Response> {
     let principal = principal(&state, request.headers()).await?;
+    let audit = crate::access_audit::Access::start(&request, &principal);
     request.extensions_mut().insert(principal);
-    Ok(next.run(request).await)
+    let response = next.run(request).await;
+    if let Some(audit) = audit {
+        audit.finish(&response);
+    }
+    Ok(response)
 }
 
 pub(crate) async fn principal(state: &AppState, headers: &HeaderMap) -> Result<Principal> {

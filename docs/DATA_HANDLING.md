@@ -61,3 +61,24 @@ Supply `GRAD_INFERENCE_API_KEY` and `GRAD_JUDGE_API_KEY` to the eval workers thr
 If `GRAD_JUDGE_BASE_URL` is omitted, judge requests fall back to `GRAD_INFERENCE_BASE_URL` and use its inference key. Setting `GRAD_CLOUD_GATEWAY_URL` takes precedence over both endpoint settings, so this example does not redirect Cloud-managed judge traffic. With `BILLING_MODE=cloud`, the server refuses to start if either endpoint setting is present. Setting environment variables on a client also cannot change a hosted server's routing.
 
 Confirm the chosen model exists at the private endpoint and inspect its access logs with a small, non-sensitive evaluation before submitting private records. Regex, validator, and code scorers do not need an LLM judge endpoint. For deployment settings and model catalogs, see [Self-Hosting](SELF_HOSTING.md).
+
+## Server access evidence
+
+The native HTTP server writes a structured `training_access` event to stderr
+after handling an authenticated request for dataset records, a rendered
+preview, export creation or retrieval, media, an artifact grant or stream,
+checkpoint downloads, run examples, evaluation outputs, results or failures. Configure the deployment's log collector to retain these events.
+The event includes a UTC timestamp, operation, status, HEAD flag and the
+available request, workspace, user or API key UUIDs. The key ID is a public
+identifier. Dataset names, file paths, URLs, credentials, request and response
+bodies, and unrecognized identifiers are omitted. Non-UUID identifiers
+appear as null. Treat request IDs as caller-controlled correlation hints.
+
+`scoped_workspace_id` identifies the authenticated workspace even on an
+authorization denial. Only nonempty successful pages of records, previews, examples or evaluation data
+carry a `returned_workspace_id` and positive `returned_rows`. Empty pages,
+HEAD requests and failures do not establish that any record was returned.
+A successful grant or export request does not prove that the file was read.
+For streams, status describes response setup. Check object-store access logs
+separately for downloads. These events do not cover direct SQL, worker reads,
+unauthenticated requests or later redemption of a download link.

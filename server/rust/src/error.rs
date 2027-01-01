@@ -233,7 +233,7 @@ impl IntoResponse for Problem {
     }
 }
 
-pub(crate) async fn envelope(req: Request, next: Next) -> Response {
+pub(crate) async fn envelope(mut req: Request, next: Next) -> Response {
     let id = req
         .headers()
         .get("x-request-id")
@@ -246,6 +246,12 @@ pub(crate) async fn envelope(req: Request, next: Next) -> Response {
         })
         .cloned()
         .unwrap_or_else(|| format!("req_{}", Uuid::new_v4()).parse().unwrap());
+    if let Ok(value) = id.to_str() {
+        if let Ok(uuid) = Uuid::parse_str(value.strip_prefix("req_").unwrap_or(value)) {
+            req.extensions_mut()
+                .insert(crate::access_audit::RequestId(uuid));
+        }
+    }
     let mut res = next.run(req).await;
     let problem = if let Some(problem) = res.extensions_mut().remove::<Problem>() {
         Some(problem)
