@@ -1553,6 +1553,16 @@ async fn trainer_close_replaces_an_expired_save_without_reviving_it() {
         .unwrap();
     let mut close = req.clone();
     close["reason"] = json!("close");
+    let final_data = b"synthetic close state";
+    let final_sha = hash(final_data);
+    let final_stage = crate::queue::job_blob(WS, "trainer", 1, &final_sha);
+    cloud
+        .objects()
+        .unwrap()
+        .put(&final_stage, final_data.to_vec())
+        .await
+        .unwrap();
+    close["upload_id"] = json!(final_sha);
     let last = cloud.save_trainer_state("trainer", &close).await.unwrap();
     assert_ne!(first["checkpoint_id"], last["checkpoint_id"]);
     assert_eq!(

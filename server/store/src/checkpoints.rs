@@ -104,11 +104,9 @@ impl Store {
         let source: &str = row.try_get(0)?;
         let size = row.try_get(2)?;
         let key = if source.starts_with('/') {
-            self.stage_model(
-                ws,
-                ObjectKind::Artifact,
-                self.read_model(ws, ObjectKind::Checkpoint, source, sha, size),
-            )
+            self.stage_model(ws, ObjectKind::Artifact, |_| {
+                self.read_model(ws, ObjectKind::Checkpoint, source, sha, size)
+            })
             .await?
             .publish(&tx)
             .await?

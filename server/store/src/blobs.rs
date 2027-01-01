@@ -34,13 +34,22 @@ impl StagedBlob {
     ) -> Result<crate::workspace_objects::PendingObject, StoreError> {
         use crate::workspace_objects::{model_size, ObjectKind};
         let size = model_size(self.meta.bytes)?;
+        let path = self.file.path().to_owned();
+        let sha = self.meta.sha256.clone();
         store
-            .stage_model(ws, ObjectKind::Artifact, async {
-                let data = tokio::fs::read(self.file.path()).await?;
-                if data.len() != size || hash(&data) != self.meta.sha256 {
-                    return Err(StoreError::Storage);
-                }
-                Ok(data)
+            .stage_model(ws, ObjectKind::Artifact, |slot| async move {
+                tokio::task::spawn_blocking(move || {
+                    let _slot = slot;
+                    let mut file = File::open(path)?;
+                    let mut data = vec![0; size];
+                    file.read_exact(&mut data)?;
+                    if file.read(&mut [0])? != 0 || hash(&data) != sha {
+                        return Err(StoreError::Storage);
+                    }
+                    Ok(data)
+                })
+                .await
+                .map_err(|_| StoreError::Storage)?
             })
             .await
     }

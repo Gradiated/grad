@@ -48,12 +48,18 @@ impl Store {
         if self.model_writer().is_some() {
             if kind == ObjectKind::Checkpoint {
                 if let Some(row) = self.db().await?.query_opt(
-                    "SELECT storage_key,sha256,size_bytes FROM grad_artifacts WHERE workspace_id=$1
+                    "SELECT storage_key,sha256,size_bytes,coalesce(manifest->>'reason'='close',false)
+                     FROM grad_artifacts WHERE workspace_id=$1
                      AND trainer_id=$2 AND kind='checkpoint' AND trainer_seq=$3
                      AND NOT ($4 AND manifest->>'reason' IS DISTINCT FROM 'close'
                        AND (expired_at IS NOT NULL OR coalesce(expires_at<=clock_timestamp(),false)))",
                     &[&workspace,&id,&int(request,"seq")?,&(request["reason"]=="close")],
                 ).await? {
+                    // A close can replace an expired save at the same sequence
+                    // with different bytes. Match the replay before its digest.
+                    if row.try_get::<_, bool>(3)? && request["reason"] != "close" {
+                        return Err(StoreError::CheckpointExpired);
+                    }
                     if row.try_get::<_,&str>(1)? != sha {
                         return Err(StoreError::InvalidFilter);
                     }

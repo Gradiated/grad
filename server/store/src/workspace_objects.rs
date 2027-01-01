@@ -275,13 +275,19 @@ impl AsRef<[u8]> for DownloadBuffer {
     }
 }
 
-async fn bounded_staging<T>(
-    slots: &Semaphore,
-    work: impl std::future::Future<Output = Result<T, StoreError>>,
-) -> Result<T, StoreError> {
+type StagingSlot = Arc<SemaphorePermit<'static>>;
+
+async fn bounded_staging<T, F>(
+    slots: &'static Semaphore,
+    work: impl FnOnce(StagingSlot) -> F,
+) -> Result<T, StoreError>
+where
+    F: std::future::Future<Output = Result<T, StoreError>>,
+{
     // Never queue behind a slow uploader while holding a connection or a row lock.
-    let _permit = slots.try_acquire().map_err(|_| StoreError::Unavailable)?;
-    bounded_model_io(STAGING_TIMEOUT, work).await
+    // Hold through PUT. Blocking reads retain a share if the caller goes away.
+    let slot = Arc::new(slots.try_acquire().map_err(|_| StoreError::Unavailable)?);
+    bounded_model_io(STAGING_TIMEOUT, work(slot.clone())).await
 }
 
 async fn bounded_download(
@@ -357,16 +363,20 @@ impl Store {
 
     /// Share four slots across all encrypted model writes, from the first
     /// read through the upload. The future must not pre-buffer the source.
-    pub(crate) async fn stage_model(
+    pub(crate) async fn stage_model<F>(
         &self,
         ws: &str,
         kind: ObjectKind,
-        read: impl std::future::Future<Output = Result<Vec<u8>, StoreError>>,
-    ) -> Result<PendingObject, StoreError> {
+        read: impl FnOnce(StagingSlot) -> F,
+    ) -> Result<PendingObject, StoreError>
+    where
+        F: std::future::Future<Output = Result<Vec<u8>, StoreError>>,
+    {
         static SLOTS: Semaphore = Semaphore::const_new(4);
         self.model_writer().ok_or(StoreError::Unsupported)?;
-        bounded_staging(&SLOTS, async {
-            self.stage_workspace_object(ws, kind, read.await?).await
+        bounded_staging(&SLOTS, |slot| async move {
+            self.stage_workspace_object(ws, kind, read(slot).await?)
+                .await
         })
         .await
     }
@@ -382,7 +392,7 @@ impl Store {
         bytes: i64,
     ) -> Result<PendingObject, StoreError> {
         let size = model_size(bytes)?;
-        self.stage_model(ws, kind, async {
+        self.stage_model(ws, kind, |_| async {
             let mut stream = self.objects()?.stream(key).await?;
             let mut data = Vec::with_capacity(size);
             while let Some(chunk) = stream.try_next().await.map_err(|_| StoreError::Storage)? {
@@ -453,13 +463,13 @@ async fn stalled_model_io_is_retryable_and_validation_errors_survive() {
 
 #[tokio::test]
 async fn staging_capacity_rejects_before_read_and_recovers_on_cancel_or_error() {
-    let slots = Semaphore::new(1);
+    static SLOTS: Semaphore = Semaphore::const_new(1);
     {
-        let active = bounded_staging::<()>(&slots, std::future::pending());
+        let active = bounded_staging::<(), _>(&SLOTS, |_| std::future::pending());
         tokio::pin!(active);
         assert!(futures_util::poll!(active).is_pending());
         assert!(matches!(
-            bounded_staging::<()>(&slots, async {
+            bounded_staging::<(), _>(&SLOTS, |_| async {
                 panic!("opened a staging stream while full")
             })
             .await,
@@ -467,9 +477,35 @@ async fn staging_capacity_rejects_before_read_and_recovers_on_cancel_or_error() 
         ));
     }
     assert!(matches!(
-        bounded_staging::<()>(&slots, async { Err(StoreError::Storage) }).await,
+        bounded_staging::<(), _>(&SLOTS, |_| async { Err(StoreError::Storage) }).await,
         Err(StoreError::Storage)
     ));
-    bounded_staging(&slots, async { Ok(()) }).await.unwrap();
-    assert_eq!(slots.available_permits(), 1);
+    bounded_staging(&SLOTS, |_| async { Ok(()) }).await.unwrap();
+    assert_eq!(SLOTS.available_permits(), 1);
+}
+
+#[tokio::test]
+async fn cancelled_staging_holds_capacity_until_the_blocking_read_exits() {
+    static SLOTS: Semaphore = Semaphore::const_new(1);
+    let (started, ready) = tokio::sync::oneshot::channel();
+    let (release, wait) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(bounded_staging(&SLOTS, |slot| async move {
+        tokio::task::spawn_blocking(move || {
+            let _slot = slot;
+            started.send(()).unwrap();
+            let _ = wait.blocking_recv();
+        })
+        .await
+        .unwrap();
+        Ok(())
+    }));
+    ready.await.unwrap();
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    assert_eq!(SLOTS.available_permits(), 0);
+    release.send(()).unwrap();
+    let _slot = tokio::time::timeout(std::time::Duration::from_secs(5), SLOTS.acquire())
+        .await
+        .unwrap()
+        .unwrap();
 }
