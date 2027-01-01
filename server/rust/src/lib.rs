@@ -59,6 +59,8 @@ pub enum ServerError {
     Store(#[from] StoreError),
     #[error("HTTP listener error: {0}")]
     Listener(#[from] std::io::Error),
+    #[error("Incomplete access audit drain")]
+    AuditDrain,
 }
 
 #[derive(Clone)]
@@ -205,9 +207,10 @@ async fn serve_until(
         shutdown,
     )
     .await;
-    let drained = audit.drain().await;
-    result?;
-    Ok(drained?)
+    // Even a concurrent listener failure must not trigger stderr reporting
+    // when the audit thread may still hold the lock.
+    audit.drain().await?;
+    result
 }
 
 type Listeners = (Router, Option<(u16, Router)>);

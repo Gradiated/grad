@@ -7,13 +7,44 @@ use grad_server::{Config, ServerError};
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    match run().await {
+    exit_status(run().await, std::io::stderr())
+}
+
+fn exit_status(
+    result: Result<(), Box<dyn std::error::Error>>,
+    mut diagnostic: impl Write,
+) -> ExitCode {
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            let _ = writeln!(std::io::stderr().lock(), "grad-server: {error}");
+            // The audit thread can still be blocked holding stderr after its deadline.
+            if !matches!(
+                error.downcast_ref::<ServerError>(),
+                Some(ServerError::AuditDrain)
+            ) {
+                let _ = writeln!(diagnostic, "grad-server: {error}");
+            }
             ExitCode::FAILURE
         }
     }
+}
+
+#[test]
+fn incomplete_audit_drain_exits_without_writing_to_stderr() {
+    let mut output = Vec::new();
+    assert_eq!(
+        exit_status(Err(ServerError::AuditDrain.into()), &mut output),
+        ExitCode::FAILURE
+    );
+    assert!(output.is_empty());
+    assert_eq!(
+        exit_status(
+            Err(ServerError::Configuration("missing").into()),
+            &mut output
+        ),
+        ExitCode::FAILURE
+    );
+    assert_eq!(output, b"grad-server: missing\n");
 }
 
 async fn shutdown() {

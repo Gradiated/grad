@@ -98,6 +98,9 @@ does not hold response bodies or impose request admission limits. If the
 queue fills or a write fails, `grad_access_audit_lost_total` increments
 and the next successful record reports the gap in `suppressed_events`.
 The server starts the writer before accepting requests. Graceful shutdown
-waits up to five seconds for queued events and reports an incomplete drain.
+waits up to five seconds for queued events. If losses remain, a final
+`training_access` record with operation `audit.gap` reports their count
+without a workspace or request. If draining fails, the standalone
+server exits with a failure status without writing to potentially blocked stderr.
 A forced exit can lose queued records. A successful write cannot guarantee
 collector delivery.

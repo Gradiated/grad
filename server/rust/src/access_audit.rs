@@ -67,7 +67,9 @@ impl Writer {
                     match message {
                         Message::Event(event) => write_event(&mut sink, event, &lost),
                         Message::Drain(done) => {
-                            let _ = done.send(());
+                            if report_final_gap(&mut sink, &lost) {
+                                let _ = done.send(());
+                            }
                         }
                     }
                 }
@@ -81,36 +83,61 @@ impl Writer {
         }
     }
 
-    pub async fn drain(&self) -> std::io::Result<()> {
+    pub async fn drain(&self) -> Result<(), crate::ServerError> {
+        self.drain_with_timeout(std::time::Duration::from_secs(5))
+            .await
+    }
+
+    async fn drain_with_timeout(
+        &self,
+        timeout: std::time::Duration,
+    ) -> Result<(), crate::ServerError> {
         // Wait only on shutdown. If stderr has stopped draining, report the
         // incomplete flush without blocking the runtime's worker pool.
         let flush = async {
             let (done, ack) = oneshot::channel();
-            self.tx.send(Message::Drain(done)).await.is_ok()
-                && ack.await.is_ok()
-                && self.lost.load(Ordering::Relaxed) == 0
+            self.tx.send(Message::Drain(done)).await.is_ok() && ack.await.is_ok()
         };
-        match tokio::time::timeout(std::time::Duration::from_secs(5), flush).await {
+        match tokio::time::timeout(timeout, flush).await {
             Ok(true) => Ok(()),
-            _ => Err(std::io::Error::other("Incomplete access audit drain")),
+            _ => Err(crate::ServerError::AuditDrain),
         }
     }
 }
 
-fn write_event(output: &mut impl Write, mut event: Value, lost: &AtomicU64) {
+fn report_final_gap(output: &mut impl Write, lost: &AtomicU64) -> bool {
+    if lost.load(Ordering::Relaxed) == 0 {
+        return true;
+    }
+    // This marker is not a request. Never assign lost events to the last workspace.
+    let gap = json!({
+        "timestamp": OffsetDateTime::now_utc().format(&Rfc3339).ok(), "service": "grad-server",
+        "audit": true, "event": "training_access", "operation": "audit.gap", "level": "warn",
+    });
+    write_line(output, gap, lost)
+}
+
+fn write_event(output: &mut impl Write, event: Value, lost: &AtomicU64) {
+    if !write_line(output, event, lost) {
+        count_loss(lost);
+    }
+}
+
+fn write_line(output: &mut impl Write, mut event: Value, lost: &AtomicU64) -> bool {
     let count = lost.load(Ordering::Relaxed);
     event["suppressed_events"] = json!(count);
     let Ok(mut line) = serde_json::to_vec(&event) else {
-        return count_loss(lost);
+        return false;
     };
     line.push(b'\n');
     if output.write_all(&line).is_ok() {
         // A single consumer subtracts only gaps included in this line.
         lost.fetch_sub(count, Ordering::Relaxed);
+        true
     } else {
         // Best effort to delimit a partial write before the next record.
         let _ = output.write_all(b"\n");
-        count_loss(lost);
+        false
     }
 }
 
@@ -189,6 +216,11 @@ impl Access {
     }
 
     fn record(self, response: &Response) -> Value {
+        let level = match response.status().as_u16() {
+            500..=599 => "error",
+            400..=499 => "warn",
+            _ => "info",
+        };
         let rows = response
             .extensions()
             .get::<Rows>()
@@ -201,7 +233,7 @@ impl Access {
             "actor_user_id": self.user.map(|id| id.to_string()),
             "api_key_id": self.key.map(|id| id.to_string()),
             "scoped_workspace_id": self.workspace.map(|id| id.to_string()),
-            "status": response.status().as_u16(), "head": self.head,
+            "status": response.status().as_u16(), "level": level, "head": self.head,
             "returned_rows": rows,
             "returned_workspace_id": self.workspace.filter(|_| rows.is_some_and(|n| n > 0)).map(|id| id.to_string()),
         })
@@ -239,6 +271,37 @@ mod tests {
             3
         );
         assert_eq!(lost.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn shutdown_reports_pending_loss_once_without_attributing_a_read() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        struct Sink(std::sync::mpsc::Sender<Vec<u8>>);
+        impl Write for Sink {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                self.0.send(data.to_vec()).unwrap();
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let writer = Writer::with_sink(Sink(tx), 1).unwrap();
+        writer.lost.store(3, Ordering::Relaxed);
+        writer.drain().await.unwrap();
+        writer.drain().await.unwrap();
+        let gap: Value = serde_json::from_slice(&rx.try_recv().unwrap()).unwrap();
+        assert_eq!(gap["suppressed_events"], 3);
+        assert_eq!(gap["operation"], "audit.gap");
+        assert!(gap.get("returned_workspace_id").is_none());
+        assert!(rx.try_recv().is_err());
+        let broken = Writer::with_sink(&mut [0u8; 0][..], 1).unwrap();
+        broken.lost.store(3, Ordering::Relaxed);
+        assert!(matches!(
+            broken.drain().await,
+            Err(crate::ServerError::AuditDrain)
+        ));
+        assert_eq!(broken.lost.load(Ordering::Relaxed), 3);
     }
 
     #[tokio::test]
@@ -280,6 +343,12 @@ mod tests {
             writer.submit(json!({"index":index}));
         }
         assert_eq!(writer.lost.load(Ordering::Relaxed), 1);
+        assert!(matches!(
+            writer
+                .drain_with_timeout(std::time::Duration::from_millis(10))
+                .await,
+            Err(crate::ServerError::AuditDrain)
+        ));
         resume.send(()).unwrap();
         writer.drain().await.unwrap();
         let lines = String::from_utf8(output.lock().unwrap().clone()).unwrap();
@@ -348,11 +417,12 @@ mod tests {
     #[tokio::test]
     async fn distinguishes_scoped_requests_from_returned_records() {
         let path = "/v1/datasets/private/records?cursor=private";
-        for (method, status, rows, returned) in [
-            ("GET", StatusCode::OK, 5, true),
-            ("GET", StatusCode::OK, 0, false),
-            ("GET", StatusCode::FORBIDDEN, 5, false),
-            ("HEAD", StatusCode::OK, 5, false),
+        for (method, status, rows, returned, level) in [
+            ("GET", StatusCode::OK, 5, true, "info"),
+            ("GET", StatusCode::OK, 0, false, "info"),
+            ("GET", StatusCode::FORBIDDEN, 5, false, "warn"),
+            ("GET", StatusCode::INTERNAL_SERVER_ERROR, 0, false, "error"),
+            ("HEAD", StatusCode::OK, 5, false, "info"),
         ] {
             let res = request(method, path, status, rows).await;
             let evidence = res.extensions().get::<Value>().unwrap();
@@ -363,6 +433,7 @@ mod tests {
                 returned.then_some(WORKSPACE)
             );
             assert_eq!(evidence["status"], status.as_u16());
+            assert_eq!(evidence["level"], level);
             assert!(evidence["request_id"].is_null());
             assert!(!evidence.to_string().contains("private"));
         }
