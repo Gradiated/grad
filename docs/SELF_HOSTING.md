@@ -245,6 +245,14 @@ Platform workers authenticate `/v1/trainer-jobs/*` requests using `GRAD_WORKER_T
 | `kubernetes` | Projected 1-hour ServiceAccount JWT (`aud: grad`) verified via Kubernetes `TokenReview` and mapped via `GRAD_WORKER_K8S_SERVICE_ACCOUNTS`. Zero static secrets to rotate; tolerates 15-min API server blips for previously verified tokens. | Production Kubernetes (Helm chart default). |
 | `lease` | Short-lived `gradwt_` tokens (max 7 days) minted by an external fleet orchestrator on `INTERNAL_PORT`, bound to `host_id`, `kinds`, and `gpu_memory_gb`. | Elastic/borrowed GPU fleets outside the cluster. |
 
+In Cloud mode, any credential granting `train` or `trainer` loses `import` and
+`dataset` access, including the legacy all-kinds worker key. This applies to
+static, Kubernetes and leased workers regardless of the job kinds they request.
+Before upgrading, provision a separate trusted CPU identity for imports and
+dataset folds. Drain existing mixed-worker imports and verify a new CPU claim
+before rolling the API. Keep provider credentials and import-only grants off
+external GPUs. Self-hosted workers keep their configured job kinds.
+
 Lease token API (on `INTERNAL_PORT` with an orchestrator bearer key from `GRAD_ORCHESTRATOR_KEYS_JSON`):
 
 ```http

@@ -10,6 +10,7 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 ### Breaking changes
 
 - **Run planning.** `POST /v1/runs/plan` now checks `Idempotency-Key`. A conflicting key returns 422. Omit the header for an independent quote.
+- **Cloud workers.** Training credentials can no longer claim imports or dataset folds. Move those jobs to a separate trusted CPU worker before upgrading.
 
 ### Added
 

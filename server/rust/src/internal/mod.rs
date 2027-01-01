@@ -166,7 +166,7 @@ impl WorkerAuth {
                 Mode::Kubernetes(reviewer) => reviewer.authenticate(token, digest).await,
             };
             match result {
-                Ok(Some(worker)) => return Ok(worker),
+                Ok(Some(worker)) => return Ok(worker.for_deployment(state.cloud.is_some())),
                 Ok(None) => {}
                 Err(e) => failure = Some(e),
             }
