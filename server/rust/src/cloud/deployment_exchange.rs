@@ -18,10 +18,35 @@ pub(super) const PRIVATE_AUDIENCE: &str = "https://auth.gradiated.svc/api/auth/o
 // A destination check before sending the projection. TokenReview remains
 // responsible for authenticating the assertion at the issuer.
 pub(super) fn projection_allowed(token: &str, expected: Option<&str>) -> bool {
-    // Product-only installations can use opaque assertions. Never send a
-    // private audience to product, even during rollback.
-    if expected.is_none() && !token.contains('.') {
-        return !token.trim().is_empty();
+    let token = token.trim();
+    if token.is_empty() {
+        return false;
+    }
+    // A product-only assertion can be opaque and contain periods. Once the
+    // payload looks like a claims object, require an unambiguous audience
+    // even during rollback. Neither paired projection accepts opaque input.
+    let mut parts = token.split('.');
+    let (Some(header), Some(payload), Some(signature), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return expected.is_none();
+    };
+    // Also inspect padded payloads on rollback. Paired Kubernetes
+    // projections must use the unpadded JWT encoding.
+    let encoded = if expected.is_none() {
+        payload.trim_end_matches('=')
+    } else {
+        payload
+    };
+    let Some(payload) = URL_SAFE_NO_PAD
+        .decode(encoded)
+        .ok()
+        .filter(|bytes| bytes.trim_ascii_start().starts_with(b"{"))
+    else {
+        return expected.is_none();
+    };
+    if header.is_empty() || signature.is_empty() {
+        return false;
     }
     #[derive(serde::Deserialize)]
     #[serde(untagged)]
@@ -33,30 +58,17 @@ pub(super) fn projection_allowed(token: &str, expected: Option<&str>) -> bool {
     struct Projection {
         aud: Audience,
     }
-    let mut parts = token.trim().split('.');
-    let (Some(header), Some(payload), Some(signature), None) =
-        (parts.next(), parts.next(), parts.next(), parts.next())
-    else {
+    let Ok(claims) = serde_json::from_slice::<Projection>(&payload) else {
         return false;
     };
-    !header.is_empty()
-        && !signature.is_empty()
-        && URL_SAFE_NO_PAD
-            .decode(payload)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<Projection>(&bytes).ok())
-            .is_some_and(|claims| {
-                let audiences = match claims.aud {
-                    Audience::Single(aud) => vec![aud],
-                    Audience::List(list) => list,
-                };
-                match expected {
-                    Some(aud) => audiences == [aud],
-                    None => {
-                        !audiences.is_empty() && !audiences.iter().any(|a| a == PRIVATE_AUDIENCE)
-                    }
-                }
-            })
+    let audiences = match claims.aud {
+        Audience::Single(aud) => vec![aud],
+        Audience::List(list) => list,
+    };
+    match expected {
+        Some(aud) => audiences == [aud],
+        None => !audiences.is_empty() && !audiences.iter().any(|a| a == PRIVATE_AUDIENCE),
+    }
 }
 
 pub(super) fn product_endpoint(endpoint: &reqwest::Url) -> bool {
@@ -226,17 +238,35 @@ mod tests {
     }
 
     #[test]
+    fn only_unpaired_product_accepts_opaque_assertions() {
+        for token in ["opaque", "region.token", "region.zone.token", "a.b.c.d"] {
+            assert!(projection_allowed(token, None));
+            for audience in [PRODUCT_AUDIENCE, PRIVATE_AUDIENCE] {
+                assert!(!projection_allowed(token, Some(audience)));
+            }
+        }
+        assert!(!projection_allowed("  ", None));
+    }
+
+    #[test]
     fn product_only_never_forwards_private_audiences() {
-        assert!(projection_allowed("opaque", None));
         assert!(projection_allowed(
             &projected(json!(PRODUCT_AUDIENCE)),
             None
         ));
         for aud in [
             json!(PRIVATE_AUDIENCE),
+            json!([PRIVATE_AUDIENCE]),
             json!([PRIVATE_AUDIENCE, PRODUCT_AUDIENCE]),
+            json!([PRODUCT_AUDIENCE, PRIVATE_AUDIENCE]),
         ] {
-            assert!(!projection_allowed(&projected(aud), None));
+            let token = projected(aud);
+            assert!(!projection_allowed(&token, None));
+            assert!(!projection_allowed(
+                &token.replace(".signature", "=.signature"),
+                None
+            ));
+            assert!(!projection_allowed(&token, Some(PRODUCT_AUDIENCE)));
         }
     }
 
