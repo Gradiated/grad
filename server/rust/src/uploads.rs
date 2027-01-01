@@ -118,13 +118,14 @@ impl Uploads {
         format: Option<&str>,
     ) -> Result<Vec<Value>> {
         let path = self.location(workspace, sha)?;
-        let bytes = tokio::fs::read(path)
-            .await
-            .map_err(|_| Problem::missing("upload", "upload_not_found", sha))?;
         let format = format.unwrap_or("auto").to_owned();
         let sha = sha.to_owned();
         tokio::task::spawn_blocking(move || {
-            if bytes.len() as u64 > MAX_BYTES || hex::encode(Sha256::digest(&bytes)) != sha {
+            let file = std::fs::File::open(path)
+                .map_err(|_| Problem::missing("upload", "upload_not_found", &sha))?;
+            let size = file.metadata().map_err(|_| Problem::internal())?.len();
+            let bytes = read_inline(file, size)?;
+            if hex::encode(Sha256::digest(&bytes)) != sha {
                 return Err(Problem::invalid(
                     "Staged content does not match the ticket.",
                 ));
@@ -134,6 +135,26 @@ impl Uploads {
         .await
         .map_err(|_| Problem::internal())?
     }
+}
+
+fn read_inline(reader: impl Read, size: u64) -> Result<Vec<u8>> {
+    if size > MAX_BYTES {
+        return Err(Problem::invalid(
+            "Local inline imports support up to 128 MiB.",
+        ));
+    }
+    // Read one extra byte to detect growth without buffering the rest.
+    let mut bytes = Vec::with_capacity(size as usize + 1);
+    reader
+        .take(size + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| Problem::internal())?;
+    if bytes.len() as u64 != size {
+        return Err(Problem::invalid(
+            "Staged content does not match the ticket.",
+        ));
+    }
+    Ok(bytes)
 }
 
 pub(crate) fn decode(mut bytes: Vec<u8>, format: &str) -> Result<Vec<Value>> {
@@ -642,4 +663,21 @@ fn invalid() -> Problem {
         "Invalid transfer ticket",
         "Request a new transfer ticket.",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inline_read_checks_size_before_reading_and_bounds_growth() {
+        let mut input = &b"abcdef"[..];
+        let error = read_inline(&mut input, MAX_BYTES + 1).unwrap_err();
+        assert_eq!(error.status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(input, b"abcdef");
+        assert!(read_inline(&mut input, 2).is_err());
+        assert_eq!(input, b"def");
+        assert_eq!(read_inline(input, 3).unwrap(), b"def");
+        assert!(read_inline(input, 4).is_err());
+    }
 }

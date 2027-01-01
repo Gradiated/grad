@@ -352,6 +352,34 @@ async fn exercise_local_import(url: String, schema: String) {
             .await;
         assert_eq!(reply.status(), StatusCode::ACCEPTED);
         assert_eq!(data(reply).await["status"], expected, "{name}");
+
+        if cloud_mode {
+            // A sparse file stands in for a large staged upload. Only the
+            // inline path should apply the local decoding limit.
+            let large_sha = "b".repeat(64);
+            let path = fixture
+                .tmp
+                .path()
+                .join(uploads::staging("local", &large_sha).unwrap());
+            fs::File::create(path)
+                .unwrap()
+                .set_len(uploads::MAX_BYTES + 1)
+                .unwrap();
+            let source = json!({"source":{"kind":"upload","upload_id":large_sha}});
+            let reply = fixture
+                .api("/v1/datasets/large-upload/imports", source)
+                .await;
+            if cpu_worker {
+                assert_eq!(reply.status(), StatusCode::ACCEPTED);
+                assert_eq!(data(reply).await["status"], "queued");
+            } else {
+                assert_eq!(reply.status(), StatusCode::UNPROCESSABLE_ENTITY);
+                assert!(data(reply).await["detail"]
+                    .as_str()
+                    .unwrap()
+                    .contains("128 MiB"));
+            }
+        }
     }
 }
 
