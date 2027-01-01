@@ -5,12 +5,14 @@
 {{- $env := .Values.api.env | default dict -}}
 {{- $delegation := .Values.cloud.delegationCAConfigMap -}}
 {{- $audience := trim (default "" .Values.cloud.tokenEndpointAudience) -}}
-{{- if and .Values.cloud.tokenUrl (regexMatch `(?i)^https?:` $audience) -}}
+{{- if .Values.cloud.tokenUrl -}}
+{{- if regexMatch `(?i)^([a-z][a-z0-9+.-]*://|https?:|//)` $audience -}}
 {{- /* Require a literal host before comparing it. Rust normalizes encoded hostnames. */ -}}
-{{- if not (regexMatch `(?i)^https?://([a-z0-9._-]+|\[[0-9a-f:.]+\])(:[0-9]+)?([/?#]|$)` $audience) -}}
+{{- if not (regexMatch `(?i)^([a-z][a-z0-9+.-]*:)?//([a-z0-9._-]+|\[[0-9a-f:.]+\])(:[0-9]+)?([/?#]|$)` $audience) -}}
 {{- fail "Use a plain DNS name or IP address in cloud.tokenEndpointAudience" -}}
 {{- end -}}
-{{- if regexMatch `(?i)^https?://auth\.gradiated(\.svc(\.cluster\.local)?)?\.*([:/?#]|$)` $audience -}}
+{{- end -}}
+{{- if regexMatch `(?i)^(([a-z][a-z0-9+.-]*:)?//)?auth\.gradiated(\.svc(\.[^:/?#]*)?)?\.*([:/?#]|$)` $audience -}}
 {{- fail "Keep cloud.tokenEndpointAudience on the product issuer" -}}
 {{- end -}}
 {{- end -}}

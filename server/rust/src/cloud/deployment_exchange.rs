@@ -22,8 +22,8 @@ pub(super) fn projection_allowed(token: &str, expected: Option<&str>) -> bool {
     if token.is_empty() {
         return false;
     }
-    // Product-only installations can use opaque assertions or legacy JWTs
-    // without aud. Neither paired projection accepts those formats.
+    // Product-only test endpoints may accept opaque assertions. A JWT must
+    // always identify one audience, including during rollback.
     let mut parts = token.split('.');
     let (Some(header), Some(payload), Some(signature), None) =
         (parts.next(), parts.next(), parts.next(), parts.next())
@@ -47,40 +47,46 @@ pub(super) fn projection_allowed(token: &str, expected: Option<&str>) -> bool {
     if header.is_empty() || signature.is_empty() {
         return false;
     }
-    #[derive(Default, serde::Deserialize)]
+    #[derive(serde::Deserialize)]
     #[serde(untagged)]
     enum Audience {
         Single(String),
         List(Vec<String>),
-        #[default]
-        #[serde(skip)]
-        Missing,
     }
     #[derive(serde::Deserialize)]
     struct Projection {
-        #[serde(default)]
         aud: Audience,
     }
     let Ok(claims) = serde_json::from_slice::<Projection>(&payload) else {
         return false;
     };
-    let audiences = match claims.aud {
-        Audience::Missing => return expected.is_none(),
-        Audience::Single(aud) => vec![aud],
-        Audience::List(list) => list,
+    let audience = match &claims.aud {
+        Audience::Single(aud) => aud,
+        Audience::List(list) => {
+            let [aud] = list.as_slice() else { return false };
+            aud
+        }
     };
     match expected {
-        Some(aud) => audiences == [aud],
-        None => !audiences.is_empty() && !audiences.iter().any(|a| private_audience(a)),
+        Some(aud) => audience == aud,
+        None => !audience.trim().is_empty() && !private_audience(audience),
     }
 }
 
 fn private_audience(audience: &str) -> bool {
-    reqwest::Url::parse(audience).is_ok_and(|url| {
-        matches!(
-            url.host_str().map(|host| host.trim_end_matches('.')),
-            Some("auth.gradiated" | "auth.gradiated.svc" | "auth.gradiated.svc.cluster.local")
-        )
+    // Use the same DNS normalization for bare service names and URI
+    // authorities, including non-HTTP schemes with case-sensitive hosts.
+    let raw = audience.trim();
+    let parsed = reqwest::Url::parse(raw);
+    let authority = parsed
+        .as_ref()
+        .ok()
+        .and_then(|url| url.host_str())
+        .unwrap_or(raw);
+    reqwest::Url::parse(&format!("https://{authority}")).is_ok_and(|url| {
+        let host = url.host_str().unwrap_or_default().trim_end_matches('.');
+        matches!(host, "auth.gradiated" | "auth.gradiated.svc")
+            || host.starts_with("auth.gradiated.svc.")
     })
 }
 
@@ -251,21 +257,27 @@ mod tests {
     }
 
     #[test]
-    fn only_unpaired_product_accepts_opaque_or_audienceless_assertions() {
-        let legacy = format!("header.{}.signature", URL_SAFE_NO_PAD.encode(b"{}"));
-        for token in [
-            "opaque",
-            "region.token",
-            "region.zone.token",
-            "a.b.c.d.e",
-            &legacy,
-        ] {
+    fn only_unpaired_product_accepts_opaque_assertions() {
+        for token in ["opaque", "region.token", "region.zone.token", "a.b.c.d.e"] {
             assert!(projection_allowed(token, None));
             for audience in [PRODUCT_AUDIENCE, PRIVATE_AUDIENCE] {
                 assert!(!projection_allowed(token, Some(audience)));
             }
         }
         assert!(!projection_allowed("  ", None));
+    }
+
+    #[test]
+    fn a_projection_always_needs_one_explicit_audience() {
+        let legacy = URL_SAFE_NO_PAD.encode(br#"{"iss":"kubernetes/serviceaccount"}"#);
+        for expected in [None, Some(PRODUCT_AUDIENCE), Some(PRIVATE_AUDIENCE)] {
+            assert!(!projection_allowed(
+                &format!("header.{legacy}.signature"),
+                expected
+            ));
+        }
+        assert!(!projection_allowed(&projected(json!(" ")), None));
+        assert!(!projection_allowed(&projected(json!(["a", "b"])), None));
         assert!(!projection_allowed(&projected(Value::Null), None));
         assert!(!projection_allowed(&projected(json!([])), None));
     }
@@ -277,11 +289,23 @@ mod tests {
             None
         ));
         for aud in [
+            "urn:service:product",
+            "https://auth.gradiated.com/token",
+            "https://api.example.org/token",
+        ] {
+            assert!(projection_allowed(&projected(json!(aud)), None));
+        }
+        for aud in [
             json!(PRIVATE_AUDIENCE),
             json!([PRIVATE_AUDIENCE]),
             json!([PRIVATE_AUDIENCE, PRODUCT_AUDIENCE]),
             json!([PRODUCT_AUDIENCE, PRIVATE_AUDIENCE]),
             json!(PRIVATE_ENDPOINT),
+            json!("https://auth.gradiated.svc.corp.internal/api/auth/oauth2/token"),
+            json!("auth.gradiated.svc"),
+            json!("auth.gradiated.svc:3445"),
+            json!("spiffe://AUTH.GRADIATED.SVC/x"),
+            json!("https://%61uth.gradiated.svc/token"),
             json!([
                 "product",
                 "https://auth.gradiated.svc.cluster.local.:3445/token/"
@@ -363,6 +387,7 @@ IU1rI5PXvOYRgQlfZ4nQlR8=
         assert!(matches!(read(ca.to_str(), assertion.to_str()), Ok(Some(_))));
         #[cfg(unix)]
         {
+            // Both aliases read a product audience from the private mount.
             let alias = temp.path().join("alias");
             std::os::unix::fs::symlink(&product, &alias).unwrap();
             assert!(read(ca.to_str(), alias.to_str()).is_err());

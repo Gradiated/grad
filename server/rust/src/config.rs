@@ -46,6 +46,17 @@ pub struct Config {
     pub(crate) port: u16,
 }
 
+// A present but unreadable delegation setting must fail validation just like
+// an empty path. Runtime credential routing also checks for presence.
+fn environment(key: &str) -> Option<String> {
+    match key {
+        "GRAD_CLOUD_DELEGATION_ASSERTION_FILE" | "GRAD_CLOUD_DELEGATION_CA_FILE" => {
+            env::var_os(key).map(|value| value.into_string().unwrap_or_default())
+        }
+        _ => env::var(key).ok(),
+    }
+}
+
 impl Config {
     pub fn new(database_url: String, admin_hash_hex: &str) -> Result<Self, ServerError> {
         if database_url.trim().is_empty() {
@@ -126,12 +137,12 @@ impl Config {
     }
 
     pub fn from_env() -> Result<Self, ServerError> {
-        Self::read(|key| env::var(key).ok())
+        Self::read(environment)
     }
 
     /// Use a provisioned database without exporting its URL to child processes.
     pub fn local_from_env(database_url: String) -> Result<Self, ServerError> {
-        Self::local_settings(database_url, |key| env::var(key).ok())
+        Self::local_settings(database_url, environment)
     }
 
     fn local_settings(

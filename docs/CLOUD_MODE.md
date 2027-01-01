@@ -134,6 +134,12 @@ audience must equal the product issuer and the resource must be that issuer
 plus `/internal`. Keep the existing product OAuth settings for `keys:manage`
 and all client credentials.
 
+Even with private exchange disabled, use a rotating, pod-bound product
+assertion with a single audience. Grad refuses JWTs with missing, blank or
+multiple audiences and reserves the private service name across cluster
+domains. The product API requires a pod binding and expiration. A legacy
+service-account Secret cannot authenticate this flow.
+
 For the `training/grad-server` ServiceAccount, set Helm
 `cloud.delegationCAConfigMap` to an immutable ConfigMap containing the
 private service's public `ca.crt`. Helm mounts it with a separate 600-second
@@ -145,8 +151,10 @@ The product token endpoint uses the same origin as the internal API.
 The product assertion must have the sole audience
 `https://api.gradiated.com/api/auth/oauth2/token`. Grad checks both
 audiences at startup and on the bytes sent after each rotation. TokenReview
-authenticates the private assertion. The issuer must echo the single
-requested scope. The client
+authenticates the private assertion. The issuer must echo the single requested
+`scope` and return a Bearer access token with `issued_token_type` set to
+`urn:ietf:params:oauth:token-type:access_token` and an integer `expires_in`
+between 1 and 300 seconds inclusive. The client
 uses only this CA and never follows redirects, uses a proxy or falls back to
 the product endpoint on failure. A partial or unreadable pair fails startup.
 
