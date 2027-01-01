@@ -1300,21 +1300,25 @@ impl Store {
         let id:String=tx.query_one("INSERT INTO grad_datasets AS d(id,workspace_id,name,metadata,created_at,updated_at)
             VALUES($1,$2,$3,$4,now(),now()) ON CONFLICT(workspace_id,name) DO UPDATE SET name=EXCLUDED.name RETURNING id",
             &[&new_id("ds"),&ws,&name,&metadata]).await?.try_get(0)?;
-        let (mut result, outcome) = self
-            .append_batch(&tx, ws, &id, records, identity, mode)
-            .await
-            .map_err(|err| match err {
-                StoreError::Query(code) if code == "57014" => StoreError::Unavailable,
-                other => other,
-            })?;
-        let replayed = outcome == WriteOutcome::Replay;
-        if !replayed && metadata.as_object().is_some_and(|m| !m.is_empty()) {
-            let (fields, updated) = merge_metadata(&tx, &id, &metadata).await?;
-            result["metadata"] = fields;
-            result["updated_at"] = updated;
+        // The encrypted append's statement timeout remains active through commit.
+        async {
+            let (mut result, outcome) = self
+                .append_batch(&tx, ws, &id, records, identity, mode)
+                .await?;
+            let replayed = outcome == WriteOutcome::Replay;
+            if !replayed && metadata.as_object().is_some_and(|m| !m.is_empty()) {
+                let (fields, updated) = merge_metadata(&tx, &id, &metadata).await?;
+                result["metadata"] = fields;
+                result["updated_at"] = updated;
+            }
+            tx.commit().await?;
+            Ok((result, replayed))
         }
-        tx.commit().await?;
-        Ok((result, replayed))
+        .await
+        .map_err(|err| match err {
+            StoreError::Query(code) if code == "57014" => StoreError::Unavailable,
+            other => other,
+        })
     }
 
     pub async fn create_export(

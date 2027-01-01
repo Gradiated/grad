@@ -399,37 +399,56 @@ async fn postgres_stops_a_stalled_encrypted_push_and_releases_the_dataset() {
         .await
         .unwrap();
     let blocker = store.client().await.unwrap();
-    // Simulate a query that blocks in PostgreSQL while the push holds the
-    // dataset lock. No client watchdog wraps the INSERT.
+    // Both the part insert and the subsequent metadata merge run under
+    // the same transaction-local statement timeout.
     blocker
         .batch_execute(
             "
-        CREATE FUNCTION stall_part() RETURNS trigger LANGUAGE plpgsql AS $$
-        BEGIN PERFORM pg_sleep(15); RETURN NEW; END $$;
-        CREATE TRIGGER stall_part BEFORE INSERT ON grad_dataset_parts
-        FOR EACH ROW EXECUTE FUNCTION stall_part()",
+        CREATE FUNCTION stall_push() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN PERFORM pg_sleep(15); RETURN NEW; END $$;",
         )
         .await
         .unwrap();
     let next = [json!({"id":"next","prompt":"synthetic"})];
-    let write = store.push_batch(WS, "deadline", &next, json!({}), (None, None));
-    assert!(matches!(
-        tokio::time::timeout(std::time::Duration::from_secs(8), write).await,
-        Ok(Err(StoreError::Unavailable))
-    ));
-    let row = blocker
-        .query_one("SELECT version FROM grad_datasets FOR UPDATE NOWAIT", &[])
+    let metadata = json!({"source":"synthetic"});
+    for (operation, table) in [
+        ("INSERT", "grad_dataset_parts"),
+        ("UPDATE OF metadata", "grad_datasets"),
+    ] {
+        blocker
+            .batch_execute(&format!(
+                "CREATE TRIGGER stall BEFORE {operation} ON {table}
+             FOR EACH ROW EXECUTE FUNCTION stall_push()"
+            ))
+            .await
+            .unwrap();
+        let write = store.push_batch(WS, "deadline", &next, metadata.clone(), (None, None));
+        let result = tokio::time::timeout(std::time::Duration::from_secs(8), write).await;
+        assert!(
+            matches!(result, Ok(Err(StoreError::Unavailable))),
+            "{operation}: {result:?}"
+        );
+        let row = blocker
+            .query_one(
+                "SELECT version,metadata FROM grad_datasets FOR UPDATE NOWAIT",
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!(row.get::<_, i32>(0), 1);
+        assert_eq!(row.get::<_, serde_json::Value>(1), json!({}));
+        blocker
+            .batch_execute(&format!("DROP TRIGGER stall ON {table}"))
+            .await
+            .unwrap();
+    }
+    let (result, replayed) = store
+        .push_batch(WS, "deadline", &next, metadata.clone(), (None, None))
         .await
         .unwrap();
-    assert_eq!(row.get::<_, i32>(0), 1);
-    blocker
-        .batch_execute("DROP TRIGGER stall_part ON grad_dataset_parts")
-        .await
-        .unwrap();
-    store
-        .push_batch(WS, "deadline", &next, json!({}), (None, None))
-        .await
-        .unwrap();
+    assert!(!replayed);
+    assert_eq!(result["version"], 2);
+    assert_eq!(result["metadata"], metadata);
     drop(blocker);
     db.cleanup().await;
 }
