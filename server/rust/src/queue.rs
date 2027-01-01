@@ -175,23 +175,30 @@ async fn claim(
     ))
 }
 
+// Apply the same boundary to claims, normal completions and cancellation retries.
+// Only the response copy changes. The workspace keeps its integration references.
+fn strip_worker_loggers(response: &mut Value, cloud: bool, worker: &Worker) {
+    if cloud || worker.registered() {
+        if let Some(fields) = response.as_object_mut() {
+            fields.remove("loggers");
+        }
+        if let Some(config) = response
+            .pointer_mut("/run/resolved_config")
+            .and_then(Value::as_object_mut)
+        {
+            config.remove("loggers");
+        }
+    }
+}
+
 async fn prepare_loggers(
     store: &grad_store::Store,
     job: &mut Value,
     cloud: bool,
     worker: &Worker,
 ) -> Result<()> {
-    // Replayed and previously queued jobs also cross this boundary.
     if cloud || worker.registered() {
-        if let Some(fields) = job.as_object_mut() {
-            fields.remove("loggers");
-        }
-        if let Some(config) = job
-            .pointer_mut("/run/resolved_config")
-            .and_then(Value::as_object_mut)
-        {
-            config.remove("loggers");
-        }
+        strip_worker_loggers(job, cloud, worker);
         return Ok(());
     }
 
@@ -465,10 +472,10 @@ async fn complete(
         Ok(lease) => lease,
         Err(grad_store::StoreError::Conflict) => {
             let run = s.store.acknowledge_cancel(&id, &req).await?;
-            return Ok(Json(
-                json!({"job_id":id,"kind":"train","status":"cancelled",
-                "run":run,"artifact":null,"import":null,"eval":null,"trainer":null}),
-            ));
+            let mut response = json!({"job_id":id,"kind":"train","status":"cancelled",
+                "run":run,"artifact":null,"import":null,"eval":null,"trainer":null});
+            strip_worker_loggers(&mut response, s.cloud.is_some(), &w);
+            return Ok(Json(response));
         }
         Err(error) => return Err(error.into()),
     };
@@ -551,9 +558,10 @@ async fn complete(
         Some(artifact) => s.store.artifact(&lease.workspace_id, artifact).await?,
         None => None,
     };
-    Ok(Json(
-        json!({"job_id":id,"kind":"train","status":run["status"],"run":run,"artifact":artifact,"import":null,"eval":null,"trainer":null}),
-    ))
+    let mut response = json!({"job_id":id,"kind":"train","status":run["status"],"run":run,
+        "artifact":artifact,"import":null,"eval":null,"trainer":null});
+    strip_worker_loggers(&mut response, s.cloud.is_some(), &w);
+    Ok(Json(response))
 }
 
 #[cfg(test)]
@@ -586,6 +594,14 @@ mod tests {
                 }}
             });
 
+            let mut completion = json!({"status":"cancelled","run":job["run"]});
+            strip_worker_loggers(&mut completion, cloud, &worker);
+            assert_eq!(
+                completion,
+                json!({"status":"cancelled","run":{
+                    "workspace_id":"ws","resolved_config":{"model":"base"}
+                }})
+            );
             for _ in 0..2 {
                 prepare_loggers(&store, &mut job, cloud, &worker)
                     .await

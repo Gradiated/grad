@@ -321,8 +321,16 @@ Cloud training continues to report metrics to Grad. W&B and MLflow export is pau
 Plans and new runs that specify loggers still require a matching integration and
 include a warning. Omit loggers to skip this validation. The server keeps the
 integration references with the run and removes logger configuration from every
-GPU training claim, including retries of older jobs. It skips credential resolution
-for these claims. Self-hosted managed workers retain direct export.
+GPU training claim and completion response, including retries of older jobs.
+It skips logger credential resolution for these claims. Self-hosted managed
+workers retain direct export.
+
+This protection covers training loggers. Import jobs can still carry Hugging Face
+or source-provider credentials. Keep `import` and `dataset` on dedicated trusted
+CPU identities. A worker with the legacy all-kinds `TRAINER_API_KEY` or
+`TRAINER_API_KEY_HASH` can claim imports even if its process normally polls
+only for training. Never provision that credential on an external host. Scope
+the grant on the server and verify the import pool before retiring older keys.
 
 Update all Grad server replicas before relying on this boundary. Earlier servers
 can still deliver credentials. A running job may already have received them.

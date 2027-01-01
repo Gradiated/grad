@@ -384,6 +384,8 @@ pub(super) async fn plan(
             if dataset.is_some_and(|d| d["id"] == id) {
                 return Err(error.into());
             }
+            // This endpoint replays managed /v1/runs only. Private submissions
+            // use /v1/workers/{id}/runs and a separate, owner-bound digest.
             replay_plan(&run, state.cloud.is_some(), state.local_notice.as_deref())
         }
         (Err(error), _) => return Err(error.into()),
