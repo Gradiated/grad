@@ -7,15 +7,16 @@
 {{- if .Values.cloud.tokenUrl -}}
 {{- /* Match product_audience_allowed in Grad. Check the name independently of the port. */ -}}
 {{- $audience := trim (default "" .Values.cloud.tokenEndpointAudience) -}}
-{{- $prefix := regexFind `(?i)^([a-z][a-z0-9+.-]*:)?//` $audience -}}
+{{- $scheme := regexFind `^[A-Za-z][A-Za-z0-9+.-]*:` $audience -}}
+{{- $prefix := ternary (printf "%s//" $scheme) "" (hasPrefix "//" (trimPrefix $scheme $audience)) -}}
 {{- $authority := regexFind `^[^/?#]*` (trimPrefix $prefix $audience) -}}
 {{- $host := lower (regexReplaceAll `\.+$` (first (splitList ":" $authority)) "") -}}
 {{- if or (eq $host "auth.gradiated") (eq $host "auth.gradiated.svc") (hasPrefix "auth.gradiated.svc." $host) -}}
 {{- fail "Keep cloud.tokenEndpointAudience on the product issuer" -}}
 {{- end -}}
 {{- $missingHost := and (regexMatch `(?i)^(https?|wss?|ftp):` $audience) (or (not $prefix) (not $authority)) -}}
-{{- $badHost := and $prefix $authority (not (regexMatch `(?i)^([a-z0-9._-]+|\[[0-9a-f:.]+\])(:[0-9]*)?$` $authority)) -}}
-{{- $badBare := and (not $prefix) (not (hasPrefix "urn:" (lower $audience))) (regexMatch `[%@\\]` $authority) -}}
+{{- $badHost := and $prefix $authority (not (regexMatch `^([A-Za-z0-9._-]+|\[[0-9A-Fa-f:.]+\])(:[0-9]*)?$` $authority)) -}}
+{{- $badBare := and (not $prefix) (not $scheme) (regexMatch `[^\x00-\x7f]|[%@\\]` $authority) -}}
 {{- if or (not $audience) (regexMatch `\p{Cc}` $audience) $missingHost $badHost $badBare -}}
 {{- fail "Invalid cloud.tokenEndpointAudience" -}}
 {{- end -}}

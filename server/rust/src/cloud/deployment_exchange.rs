@@ -80,8 +80,8 @@ fn product_audience_allowed(raw: &str) -> bool {
     use regex::Regex;
     use std::sync::LazyLock;
 
-    static PREFIX: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(?i)^([a-z][a-z0-9+.-]*:)?//").unwrap());
+    static SCHEME: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^[A-Za-z][A-Za-z0-9+.-]*:").unwrap());
     static SPECIAL: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?i)^(https?|wss?|ftp):").unwrap());
     static LITERAL: LazyLock<Regex> =
@@ -91,10 +91,15 @@ fn product_audience_allowed(raw: &str) -> bool {
     if value.is_empty() || value.chars().any(char::is_control) {
         return false;
     }
-    let prefix = PREFIX.find(value);
-    let rest = prefix.map_or(value, |m| &value[m.end()..]);
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    if SPECIAL.is_match(value) && (prefix.is_none() || authority.is_empty()) {
+    let scheme = SCHEME.find(value);
+    let rest = scheme.map_or(value, |m| &value[m.end()..]);
+    let hierarchical = rest.strip_prefix("//");
+    let authority = hierarchical
+        .unwrap_or(value)
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default();
+    if SPECIAL.is_match(value) && (hierarchical.is_none() || authority.is_empty()) {
         return false;
     }
     let host = authority
@@ -108,14 +113,11 @@ fn product_audience_allowed(raw: &str) -> bool {
     {
         return false;
     }
-    if prefix.is_some() {
-        return authority.is_empty() || LITERAL.is_match(authority);
+    if hierarchical.is_some() {
+        return authority.is_empty() || (authority.is_ascii() && LITERAL.is_match(authority));
     }
-    // Preserve opaque identifiers such as URNs, but reject ambiguous bare hosts.
-    !authority.contains(['%', '@', '\\'])
-        || value
-            .get(..4)
-            .is_some_and(|s| s.eq_ignore_ascii_case("urn:"))
+    // Opaque URIs have no DNS authority. Bare names must be literal ASCII.
+    scheme.is_some() || (authority.is_ascii() && !authority.contains(['%', '@', '\\']))
 }
 
 pub(super) fn product_endpoint(endpoint: &reqwest::Url) -> bool {
