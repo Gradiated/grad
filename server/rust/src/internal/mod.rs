@@ -141,37 +141,25 @@ impl WorkerAuth {
         })
     }
 
-    pub(crate) async fn has_importer(
-        &self,
-        keys: &[WorkerKey],
-        cloud: bool,
-        store: &grad_store::Store,
-    ) -> Result<bool> {
+    // Queued demand starts a scaled-down pool before its first lease exists.
+    // Routing uses configuration only. Claims still require a current grant.
+    pub(crate) fn has_importer(&self, keys: &[WorkerKey], cloud: bool) -> bool {
         let static_importer = || {
             keys.iter()
                 .any(|key| grants_kind(&key.kinds, "import", cloud))
         };
         // Preserve the self-hosted local store's original inline fallback.
         if !cloud {
-            return Ok(static_importer());
+            return static_importer();
         }
-        let mut issuers = Vec::new();
-        for mode in &self.modes {
-            match mode {
-                Mode::Static if static_importer() => return Ok(true),
-                Mode::Kubernetes(reviewer) if reviewer.has_importer() => return Ok(true),
-                Mode::Lease => issuers.extend(
-                    self.orchestrators
-                        .iter()
-                        .filter(|o| grants_kind(&o.kinds, "import", cloud))
-                        .map(|o| format!("orchestrator:{}", o.label)),
-                ),
-                _ => {}
-            }
-        }
-        // A configured issuer can mint a lease without having issued one.
-        // All replicas use the shared lease state regardless of listener placement.
-        Ok(!issuers.is_empty() && store.has_live_import_lease(&issuers).await?)
+        self.modes.iter().any(|mode| match mode {
+            Mode::Static => static_importer(),
+            Mode::Lease => self
+                .orchestrators
+                .iter()
+                .any(|o| grants_kind(&o.kinds, "import", cloud)),
+            Mode::Kubernetes(reviewer) => reviewer.has_importer(),
+        })
     }
 
     // Intersect existing Cloud leases with the issuer's current authority.
@@ -288,12 +276,12 @@ impl Worker {
 pub(crate) fn listener(
     state: &AppState,
 ) -> std::result::Result<Option<(u16, Router)>, ServerError> {
-    let Ok(port) = std::env::var("INTERNAL_PORT") else {
+    let Some(port) = std::env::var_os("INTERNAL_PORT") else {
         return Ok(None);
     };
     let port = port
-        .parse::<u16>()
-        .ok()
+        .to_str()
+        .and_then(|p| p.parse::<u16>().ok())
         .filter(|n| *n > 0)
         .ok_or(ServerError::Configuration(
             "INTERNAL_PORT must be between 1 and 65535",
@@ -327,9 +315,8 @@ pub(crate) fn listener(
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn cloud_uploads_recognize_dedicated_kubernetes_importers() {
-        let store = grad_store::Store::connect_lazy("postgres://127.0.0.1:1/unused").unwrap();
+    #[test]
+    fn cloud_uploads_recognize_dedicated_importers_across_enabled_modes() {
         let legacy = [WorkerKey {
             hash: [0; 32],
             kinds: vec!["train".into(), "import".into()],
@@ -341,67 +328,32 @@ mod tests {
         ] {
             let accounts = serde_json::json!({"cpu/importer": kinds});
             let reviewer = kubernetes::Reviewer::new(&accounts.to_string()).unwrap();
-            let auth = WorkerAuth {
+            let mut auth = WorkerAuth {
                 modes: vec![Mode::Static, Mode::Kubernetes(Arc::new(reviewer))],
                 orchestrators: vec![],
             };
             assert_eq!(
-                auth.has_importer(&legacy, true, &store).await.unwrap(),
+                auth.has_importer(&legacy, true),
                 expected,
                 "Kubernetes {kinds:?}"
             );
-            assert!(!auth.has_importer(&[], false, &store).await.unwrap());
-        }
-    }
-
-    #[tokio::test]
-    async fn local_uploads_require_a_live_lease_from_a_dedicated_import_issuer() {
-        crate::tests::isolated_database(|url, _| async move {
-            let store = grad_store::Store::connect(&url).await.unwrap();
-            store.migrate().await.unwrap();
-            let mut auth = WorkerAuth {
-                modes: vec![Mode::Lease],
-                orchestrators: vec![Orchestrator {
-                    label: "cpu".into(),
-                    sha256: String::new(),
-                    kinds: vec!["import".into()],
-                }],
-            };
-            assert!(!auth.has_importer(&[], true, &store).await.unwrap());
-            for (id, label, kinds, expiry) in [
-                (1, "other", vec!["import"], "2099-01-01"),
-                (2, "cpu", vec!["import", "train"], "2099-01-01"),
-                (3, "cpu", vec!["import"], "2000-01-01"),
-                (4, "cpu", vec!["import"], "2099-01-01"),
-            ] {
-                let grant = Grant {
-                    issuer: format!("orchestrator:{label}"),
-                    host: "fixture".into(),
-                    lease: id.to_string(),
-                    kinds: kinds.into_iter().map(String::from).collect(),
-                    gpu_memory_gb: None,
-                };
-                store
-                    .issue_worker_token(&format!("{id:064x}"), &grant, expiry)
-                    .await
-                    .unwrap();
-                assert_eq!(auth.has_importer(&[], true, &store).await.unwrap(), id == 4);
-            }
-            assert!(!auth.has_importer(&[], false, &store).await.unwrap());
-            auth.orchestrators[0].kinds.push("trainer".into());
-            assert!(!auth.has_importer(&[], true, &store).await.unwrap());
-            auth.orchestrators[0].kinds.pop();
-            auth.modes = vec![Mode::Static];
-            assert!(!auth.has_importer(&[], true, &store).await.unwrap());
+            assert!(!auth.has_importer(&[], false));
             auth.modes = vec![Mode::Lease];
-            assert!(auth.has_importer(&[], true, &store).await.unwrap());
-            store
-                .revoke_worker_tokens("orchestrator:cpu", "4")
-                .await
-                .unwrap();
-            assert!(!auth.has_importer(&[], true, &store).await.unwrap());
-        })
-        .await;
+            auth.orchestrators.push(Orchestrator {
+                label: "cpu".into(),
+                sha256: String::new(),
+                kinds: kinds.iter().map(|k| k.to_string()).collect(),
+            });
+            assert_eq!(
+                auth.has_importer(&[], true),
+                expected,
+                "scale from zero with lease issuer {kinds:?}"
+            );
+            assert!(!auth.has_importer(&[], false));
+            auth.modes = vec![Mode::Static];
+            assert!(!auth.has_importer(&legacy, true));
+            assert!(auth.has_importer(&legacy, false));
+        }
     }
 
     #[test]

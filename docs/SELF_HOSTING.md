@@ -262,12 +262,19 @@ label and permissions on claims and heartbeats. A replica missing the issuer
 rejects its leases with HTTP 401. Keep the issuance listener private and
 enable it only where needed.
 
-For local Cloud storage with leased importers only, keep a dedicated CPU
-import lease active before accepting uploads. All replicas check the shared
-lease table, regardless of `INTERNAL_PORT`. Without a valid import lease,
-eligible uploads use inline processing and files over 128 MiB receive HTTP
-422. This limit does not apply to queued imports. A live lease alone does
-not confirm that the CPU worker is healthy.
+For local Cloud storage, a dedicated `import` grant on an enabled static
+key, Kubernetes service account or lease issuer tells the API to queue
+uploads. Configure the same import pool on every replica. HTTP 202 can
+mean queued even with zero workers, so an autoscaler can see demand.
+Only configure a pool you operate. For leased imports, ensure the
+orchestrator can reach a private issuance listener on at least one replica.
+Verify a cold import from zero and monitor the backlog with the
+[GradNoWorkersForQueuedJobs](#gradnoworkersforqueuedjobs) alert. Jobs wait for an
+authorized CPU worker even if a previous lease expires or is revoked.
+
+Without a configured import pool, eligible local uploads use inline
+validation (128 MiB limit, no worker normalization). Queued imports keep
+worker normalization and do not have this inline limit.
 
 Cloud rejects `GRAD_LOCAL_WORKER=1` at startup because the embedded worker
 combines training and imports. Disable it and provision separate pools before
