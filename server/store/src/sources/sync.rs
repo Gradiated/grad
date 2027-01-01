@@ -55,6 +55,45 @@ async fn enqueue_or_pause(
     }
 }
 
+// Match deletion and import publication by locking the dataset first.
+// Retention can rebind the source and delete its old dataset while we wait.
+// Retry once with a fresh READ COMMITTED snapshot before reporting a miss.
+async fn lock_sync_source(
+    tx: &Transaction<'_>,
+    ws: &str,
+    id: &str,
+) -> Result<crate::tokio_postgres::Row> {
+    for _ in 0..2 {
+        let Some(dataset) = tx
+            .query_opt(
+                "SELECT d.id FROM grad_datasets d JOIN grad_sources j ON j.dataset_id=d.id
+                 WHERE d.workspace_id=$1 AND j.workspace_id=$1 AND j.id=$2 FOR KEY SHARE OF d",
+                &[&ws, &id],
+            )
+            .await?
+        else {
+            continue;
+        };
+        if let Some(source) = tx
+            .query_opt(
+                "SELECT sync_job_id, status, schedule FROM grad_sources
+                 WHERE workspace_id=$1 AND id=$2 AND dataset_id=$3 FOR UPDATE",
+                &[&ws, &id, &dataset.try_get::<_, &str>(0)?],
+            )
+            .await?
+        {
+            return Ok(source);
+        }
+    }
+    tx.query_opt(
+        "SELECT FROM grad_sources WHERE workspace_id=$1 AND id=$2",
+        &[&ws, &id],
+    )
+    .await?
+    .ok_or(StoreError::NotFound)?;
+    Err(StoreError::Conflict)
+}
+
 struct SyncJob {
     id: String,
     active: bool,
@@ -142,24 +181,7 @@ impl Store {
             .and_then(|v| v.parse::<i32>().ok())
             .filter(|n| (0..=3600).contains(n))
             .unwrap_or(60);
-        // Match deletion and import publication: pin the dataset before
-        // locking the source. Retention may have rebound it during the wait.
-        let dataset = tx
-            .query_opt(
-                "SELECT d.id FROM grad_datasets d JOIN grad_sources j ON j.dataset_id=d.id
-                 WHERE d.workspace_id=$1 AND j.workspace_id=$1 AND j.id=$2 FOR KEY SHARE OF d",
-                &[&ws, &id],
-            )
-            .await?
-            .ok_or(StoreError::NotFound)?;
-        let source = tx
-            .query_opt(
-                "SELECT sync_job_id, status, schedule FROM grad_sources
-                 WHERE workspace_id=$1 AND id=$2 AND dataset_id=$3 FOR UPDATE",
-                &[&ws, &id, &dataset.try_get::<_, &str>(0)?],
-            )
-            .await?
-            .ok_or(StoreError::NotFound)?;
+        let source = lock_sync_source(&tx, ws, id).await?;
         let current = current_sync(&tx, source.try_get(0)?, cooldown).await?;
         let explicit = options.get("from").is_some()
             || options["replay"] == true
