@@ -703,13 +703,15 @@ impl Store {
                 let key = job_blob(ws, id, attempt, &sha);
                 let bytes = self.objects()?.head(&key).await? as i64;
                 let dest = if self.model_writer().is_some() {
-                    self.commit_upload(
+                    self.stage_model_upload(
                         ws,
                         crate::workspace_objects::ObjectKind::Artifact,
                         &key,
                         &sha,
                         bytes,
                     )
+                    .await?
+                    .publish(&tx)
                     .await?
                 } else {
                     let dest = format!("artifacts/{}/{sha}", workspace_key(ws));

@@ -659,10 +659,12 @@ impl Store {
             ),
             None => None,
         };
-        let port = self.model_writer();
-        if let (Some((staged, _, _)), Some(port)) = (&mut bundle, port) {
-            self.renew_while(claim, staged.commit_artifact(port, &claim.workspace_id))
-                .await?;
+        let mut pending = None;
+        if let (Some((staged, _, _)), Some(_)) = (&bundle, self.model_writer()) {
+            pending = Some(
+                self.renew_while(claim, staged.stage_artifact(self, &claim.workspace_id))
+                    .await?,
+            );
         } else if let (Some((staged, _, _)), Some(path), Ok(objects @ crate::Objects::S3(_))) =
             (&mut bundle, path, self.objects())
         {
@@ -682,25 +684,27 @@ impl Store {
         let mut client = self.db().await?;
         let tx = client.transaction().await?;
         claim.lock(&tx).await?;
-        if let Some((blob, manifest, report)) = &bundle {
+        if let Some((blob, manifest, report)) = &mut bundle {
             if let Some(examples) = examples {
                 tx.execute("INSERT INTO grad_run_examples (run_id,examples) VALUES ($1,$2) ON CONFLICT(run_id) DO UPDATE SET examples=excluded.examples",&[&claim.id,examples]).await?;
             }
-            if let (None, Ok(objects @ crate::Objects::S3(_))) = (port, self.objects()) {
+            if let Some(object) = pending {
+                blob.meta.key = object.publish(&tx).await?;
+            } else if let Ok(objects @ crate::Objects::S3(_)) = self.objects() {
                 crate::maintenance::protect_blob(&tx, &blob.meta.key).await?;
                 objects.head(&blob.meta.key).await?;
             }
             let artifact = artifacts::register(&tx, claim, &blob.meta, manifest, report).await?;
             tx.execute(
                 "UPDATE grad_runs SET artifact_id=$2,eval_report=$3 WHERE id=$1",
-                &[&claim.id, &artifact, &report],
+                &[&claim.id, &artifact, report],
             )
             .await?;
         }
         let done = finish_attempt(&tx, claim, status, error).await?;
-        if let Some((staged, _, _)) = bundle
-            .filter(|_| port.is_none() && !matches!(self.objects(), Ok(crate::Objects::S3(_))))
-        {
+        if let Some((staged, _, _)) = bundle.filter(|_| {
+            self.model_writer().is_none() && !matches!(self.objects(), Ok(crate::Objects::S3(_)))
+        }) {
             staged.publish()?;
         }
         outcomes::commit(tx, done).await?;

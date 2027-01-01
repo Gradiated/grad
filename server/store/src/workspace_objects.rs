@@ -86,27 +86,87 @@ fn storage_error(err: StoreError) -> StoreError {
     }
 }
 
-pub(crate) async fn put(
-    port: &dyn WorkspaceObjects,
-    ws: &str,
-    kind: ObjectKind,
-    plaintext: Vec<u8>,
-) -> Result<String, StoreError> {
-    let workspace_id = Uuid::parse_str(ws).map_err(|_| StoreError::Unavailable)?;
-    if workspace_id.to_string() != ws {
-        return Err(StoreError::Unavailable);
+/// A storage write can outlive its publishing transaction, including when
+/// the request is cancelled before the service returns an S3 version.
+#[must_use]
+pub(crate) struct PendingObject {
+    key: String,
+    intent: String,
+}
+
+impl PendingObject {
+    pub(crate) fn key(&self) -> &str {
+        &self.key
     }
-    let object = WorkspaceObject {
-        workspace_id,
-        kind,
-        sha256: hash(&plaintext),
-        bytes: plaintext.len() as u64,
-    };
-    let version = port.put(&object, plaintext).await.map_err(storage_error)?;
-    version.validate()?;
-    let reference = serde_json::to_string(&Reference { object, version })
-        .map_err(|_| StoreError::Unavailable)?;
-    Ok(format!("{PREFIX}{reference}"))
+
+    pub(crate) async fn publish(
+        self,
+        tx: &crate::db::Transaction<'_>,
+    ) -> Result<String, StoreError> {
+        if tx
+            .execute(
+                "DELETE FROM grad_content_cleanup WHERE key=$1 AND queued_at='infinity'",
+                &[&self.intent],
+            )
+            .await?
+            != 1
+        {
+            return Err(StoreError::Unavailable);
+        }
+        Ok(self.key)
+    }
+}
+
+impl Store {
+    pub(crate) async fn stage_workspace_object(
+        &self,
+        ws: &str,
+        kind: ObjectKind,
+        plaintext: Vec<u8>,
+    ) -> Result<PendingObject, StoreError> {
+        let port = self
+            .workspace_objects
+            .as_deref()
+            .ok_or(StoreError::Unavailable)?;
+        let workspace_id = Uuid::parse_str(ws).map_err(|_| StoreError::Unavailable)?;
+        if workspace_id.to_string() != ws {
+            return Err(StoreError::Unavailable);
+        }
+        let object = WorkspaceObject {
+            workspace_id,
+            kind,
+            sha256: hash(&plaintext),
+            bytes: plaintext.len() as u64,
+        };
+        // One intent per attempt, even for simultaneous writes of the same
+        // content. Commit independently before PUT. Never wait indefinitely
+        // for another connection while holding a publishing transaction.
+        let intent = format!(
+            "/encrypted/pending/{}/{}",
+            Uuid::new_v4(),
+            serde_json::to_string(&object).map_err(|_| StoreError::Unavailable)?
+        );
+        crate::db::watchdog(std::time::Duration::from_secs(2), async {
+            self.db()
+                .await?
+                .execute(
+                    "INSERT INTO grad_content_cleanup(key,queued_at) VALUES ($1,'infinity')",
+                    &[&intent],
+                )
+                .await?;
+            Ok::<_, StoreError>(())
+        })
+        .await
+        .ok_or(StoreError::Unavailable)??;
+        let version = port.put(&object, plaintext).await.map_err(storage_error)?;
+        version.validate()?;
+        let reference = serde_json::to_string(&Reference { object, version })
+            .map_err(|_| StoreError::Unavailable)?;
+        Ok(PendingObject {
+            key: format!("{PREFIX}{reference}"),
+            intent,
+        })
+    }
 }
 
 pub(crate) async fn get(
@@ -198,15 +258,15 @@ impl Store {
 
     /// The upload is untrusted staging. Verify the same bytes we commit, even
     /// if a previous validation succeeded before the object was replaced.
-    pub(crate) async fn commit_upload(
+    pub(crate) async fn stage_model_upload(
         &self,
         ws: &str,
         kind: ObjectKind,
         key: &str,
         sha: &str,
         bytes: i64,
-    ) -> Result<String, StoreError> {
-        let port = self.model_writer().ok_or(StoreError::Unsupported)?;
+    ) -> Result<PendingObject, StoreError> {
+        self.model_writer().ok_or(StoreError::Unsupported)?;
         let size = model_size(bytes)?;
         let mut stream = self.objects()?.stream(key).await?;
         let mut data = Vec::with_capacity(size);
@@ -219,6 +279,21 @@ impl Store {
         if data.len() != size || hash(&data) != sha {
             return Err(StoreError::Conflict);
         }
-        put(port, ws, kind, data).await
+        self.stage_workspace_object(ws, kind, data).await
+    }
+}
+
+impl PendingObject {
+    // ON CONFLICT may retain an earlier checkpoint. The unused upload still
+    // needs reconciliation even if the request itself succeeds.
+    pub(crate) async fn publish_if_stored(
+        self,
+        tx: &crate::db::Transaction<'_>,
+        stored: &str,
+    ) -> Result<(), StoreError> {
+        if self.key() == stored {
+            self.publish(tx).await?;
+        }
+        Ok(())
     }
 }

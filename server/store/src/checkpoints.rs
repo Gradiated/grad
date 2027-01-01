@@ -1,7 +1,7 @@
 //! Checkpoints are mutable until expiry. Promotions create independent,
 //! immutable releases. Both operations serialize on the checkpoint row.
 use crate::db::Transaction;
-use crate::workspace_objects::{self, ObjectKind};
+use crate::workspace_objects::ObjectKind;
 use crate::{artifacts::RELEASE, workspace_key, Store, StoreError};
 use serde_json::Value;
 
@@ -104,16 +104,21 @@ impl Store {
         let source: &str = row.try_get(0)?;
         let size = row.try_get(2)?;
         let key = if source.starts_with('/') {
-            let port = self.model_writer().ok_or(StoreError::Unsupported)?;
+            self.model_writer().ok_or(StoreError::Unsupported)?;
             let bytes = self
                 .read_model(ws, ObjectKind::Checkpoint, source, sha, size)
                 .await?;
-            workspace_objects::put(port, ws, ObjectKind::Artifact, bytes).await?
+            self.stage_workspace_object(ws, ObjectKind::Artifact, bytes)
+                .await?
+                .publish(&tx)
+                .await?
         } else if self.model_writer().is_some() {
             if source != crate::queue::job_blob(ws, run, row.try_get(9)?, sha) {
                 return Err(StoreError::InvalidRecord);
             }
-            self.commit_upload(ws, ObjectKind::Artifact, source, sha, size)
+            self.stage_model_upload(ws, ObjectKind::Artifact, source, sha, size)
+                .await?
+                .publish(&tx)
                 .await?
         } else {
             let key = format!("artifacts/{}/{sha}", workspace_key(ws));

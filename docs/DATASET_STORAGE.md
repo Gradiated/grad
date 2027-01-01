@@ -67,7 +67,13 @@ authorized workers can read pinned Parquet through a trusted decrypting reader,
 protect temporary spill and encrypt derived output. Worker folds, training plans
 and exports currently reject encrypted parts.
 
-Deletion retains version references in the cleanup queue with an infinite deadline
+Before upload, the writer commits a unique `/encrypted/pending/` entry to
+`grad_content_cleanup` with the workspace, kind, length and digest. Publication
+clears that entry in the same transaction that saves the version reference.
+A failed upload, lost response or rollback leaves a reconciliation candidate.
+A candidate is not permission to delete content. Resolve the immutable version
+and check all live references first. Both pending entries and deleted object
+references stay in the cleanup queue with an infinite deadline
 so legacy maintenance never processes them. Before rollout, Cloud needs a service
 adapter, trusted version cleanup and reconciliation of failed publications.
 
@@ -77,7 +83,9 @@ Installing the reader leaves existing artifact and checkpoint writers unchanged.
 Only `Store::with_encrypted_model_writes` enables encrypted publication. On this
 store, training results, artifact imports, trainer exports and
 run, trainer and device checkpoints store immutable references in
-`grad_artifacts.storage_key`. The catalog digest and size describe the actual
+`grad_artifacts.storage_key`. The same pending entries protect model uploads.
+If a checkpoint retry keeps the original version, the unused upload stays
+pending for reconciliation. The catalog digest and size describe the actual
 bundle. The port buffers whole objects, so this path rejects empty objects and
 objects over 64 MiB. Existing self-hosted and legacy objects keep their usual
 streaming paths.

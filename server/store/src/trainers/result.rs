@@ -2,7 +2,7 @@ use super::{
     worker::{int, leased},
     *,
 };
-use crate::workspace_objects::ObjectKind;
+use crate::workspace_objects::{ObjectKind, PendingObject};
 use futures_util::TryStreamExt;
 use sha2::{Digest, Sha256};
 
@@ -27,6 +27,7 @@ fn normalize_loss_counts(metrics: &mut Value) -> Result<()> {
 
 struct Blob {
     key: String,
+    pending: Option<PendingObject>,
     sha: String,
     size: i64,
 }
@@ -41,11 +42,12 @@ impl Store {
         let key = crate::queue::job_blob(&workspace, id, int(request, "attempt")?, sha);
         if self.model_writer().is_some() {
             let size = self.objects()?.head(&key).await? as i64;
-            let key = self
-                .commit_upload(&workspace, kind, &key, sha, size)
+            let object = self
+                .stage_model_upload(&workspace, kind, &key, sha, size)
                 .await?;
             return Ok(Blob {
-                key,
+                key: object.key().to_owned(),
+                pending: Some(object),
                 sha: sha.into(),
                 size,
             });
@@ -62,6 +64,7 @@ impl Store {
         }
         Ok(Blob {
             key,
+            pending: None,
             sha: sha.into(),
             size: i64::try_from(size).map_err(|_| StoreError::InvalidFilter)?,
         })
@@ -102,8 +105,11 @@ impl Store {
             storage_key,sha256,size_bytes,manifest,attempt,step,expires_at,created_at)
             VALUES($1,$2,'checkpoint',$3,$4,$5,'trainer',$6,$7,$8,$9,$10,$11,now()+$12::bigint*interval '1 second',now())
             ON CONFLICT(trainer_id,trainer_seq) WHERE kind='checkpoint' AND trainer_id IS NOT NULL DO UPDATE SET id=a.id
-            RETURNING jsonb_build_object('checkpoint_id',id,'step',step,'expires_at',expires_at,'name',manifest->'name','metadata',manifest->'user_metadata')",
+            RETURNING jsonb_build_object('checkpoint_id',id,'step',step,'expires_at',expires_at,'name',manifest->'name','metadata',manifest->'user_metadata'),storage_key",
             &[&new_id("ckpt"),&ws,&id,&seq,&text(&trainer,"model")?,&blob.key,&blob.sha,&blob.size,&manifest,&int(body,"attempt")?,&step,&ttl]).await?;
+        if let Some(object) = blob.pending {
+            object.publish_if_stored(&tx, row.try_get(1)?).await?;
+        }
         let checkpoint: Value = row.try_get(0)?;
         tx.execute(
             "UPDATE grad_trainers SET state_checkpoint_id=$2 WHERE id=$1 AND applied_seq<=$3",
@@ -294,6 +300,9 @@ async fn export(
         .unwrap()
         .entry("recipe_kind")
         .or_insert(json!("trainer"));
+    if let Some(object) = blob.pending {
+        object.publish(tx).await?;
+    }
     crate::checkpoints::Release {
         name,
         model: text(t, "model")?,

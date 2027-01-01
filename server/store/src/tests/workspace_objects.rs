@@ -55,16 +55,38 @@ impl WorkspaceObjects for Memory {
 #[tokio::test]
 async fn trusted_reads_require_bound_identity_version_and_plaintext() {
     use ObjectKind::*;
-    let port = Memory::default();
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    db.store.migrate().await.unwrap();
+    let port = Arc::new(Memory::default());
+    let cloud = db.store.clone().with_workspace_objects(port.clone());
+    let mut client = cloud.db().await.unwrap();
+    let tx = client.transaction().await.unwrap();
     let data = b"synthetic";
     let size = data.len() as i64;
-    assert!(put(&port, "local", Dataset, data.to_vec()).await.is_err());
+    assert!(cloud
+        .stage_workspace_object("local", Dataset, data.to_vec())
+        .await
+        .is_err());
     for kind in [Dataset, Artifact, Checkpoint] {
-        let key = put(&port, WS, kind, data.to_vec()).await.unwrap();
+        let key = cloud
+            .stage_workspace_object(WS, kind, data.to_vec())
+            .await
+            .unwrap()
+            .publish(&tx)
+            .await
+            .unwrap();
         assert!(Objects::path(&key).is_err());
-        assert_eq!(get(&port, WS, kind, &key, size).await.unwrap(), data);
+        assert_eq!(get(&*port, WS, kind, &key, size).await.unwrap(), data);
     }
-    let key = put(&port, WS, Dataset, data.to_vec()).await.unwrap();
+    let key = cloud
+        .stage_workspace_object(WS, Dataset, data.to_vec())
+        .await
+        .unwrap()
+        .publish(&tx)
+        .await
+        .unwrap();
     for invalid in [
         key.replace("immutable/3+v=", "null"),
         key.replace("immutable/3+v=", ""),
@@ -75,16 +97,72 @@ async fn trusted_reads_require_bound_identity_version_and_plaintext() {
         key.replace("dataset", "artifact"),
     ] {
         assert!(matches!(
-            get(&port, WS, Dataset, &invalid, size).await,
+            get(&*port, WS, Dataset, &invalid, size).await,
             Err(StoreError::InvalidPart)
         ));
     }
-    assert!(get(&port, WS, Dataset, &key, size + 1).await.is_err());
+    assert!(get(&*port, WS, Dataset, &key, size + 1).await.is_err());
+    tx.commit().await.unwrap();
+    assert!(client
+        .query("SELECT FROM grad_content_cleanup", &[])
+        .await
+        .unwrap()
+        .is_empty());
     port.stored.lock().unwrap()[3].2[0] ^= 1;
     assert!(matches!(
-        get(&port, WS, Dataset, &key, size).await,
+        get(&*port, WS, Dataset, &key, size).await,
         Err(StoreError::InvalidPart)
     ));
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn failed_publication_retains_content_identity_for_reconciliation() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    db.store.migrate().await.unwrap();
+    let port = Arc::new(Memory::default());
+    let cloud = db.store.clone().with_workspace_objects(port.clone());
+    let mut client = cloud.db().await.unwrap();
+    let tx = client.transaction().await.unwrap();
+    let data = b"synthetic";
+    let pending = cloud
+        .stage_workspace_object(WS, ObjectKind::Dataset, data.to_vec())
+        .await
+        .unwrap();
+    pending.publish(&tx).await.unwrap();
+    // Simulate failure after receipt validation but before SQL commit.
+    tx.rollback().await.unwrap();
+    // A concurrent successful publication must only clear its own intent.
+    let tx = client.transaction().await.unwrap();
+    cloud
+        .stage_workspace_object(WS, ObjectKind::Dataset, data.to_vec())
+        .await
+        .unwrap()
+        .publish(&tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let intent: String = client
+        .query_one(
+            "SELECT key FROM grad_content_cleanup WHERE queued_at='infinity'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let identity: WorkspaceObject = serde_json::from_str(
+        intent
+            .strip_prefix("/encrypted/pending/")
+            .unwrap()
+            .split_once('/')
+            .unwrap()
+            .1,
+    )
+    .unwrap();
+    assert_eq!(identity, port.stored.lock().unwrap()[0].0);
+    db.cleanup().await;
 }
 
 #[tokio::test]
@@ -541,6 +619,138 @@ async fn a_racing_source_and_encrypted_push_cannot_both_commit() {
 }
 
 #[tokio::test]
+async fn busy_dataset_does_not_block_scheduling_or_lose_the_source_lock_to_a_waiting_sync() {
+    use tokio::time::{sleep, timeout, Duration};
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let store = &db.store;
+    store.migrate().await.unwrap();
+    let spec = json!({"provider":{"kind":"gradiated","filters":{}},"schedule":"*/5 * * * *"});
+    let (busy, _) = store.add_source(WS, "busy", &spec, None).await.unwrap();
+    let (free, _) = store.add_source(WS, "free", &spec, None).await.unwrap();
+    let id = busy["id"].as_str().unwrap();
+    let mut client = store.client().await.unwrap();
+    client
+        .execute("UPDATE grad_sources SET next_sync_at=now()", &[])
+        .await
+        .unwrap();
+    let lock = client.transaction().await.unwrap();
+    lock.query_one(
+        "SELECT id FROM grad_datasets WHERE name='busy' FOR UPDATE",
+        &[],
+    )
+    .await
+    .unwrap();
+    timeout(Duration::from_secs(5), store.schedule_sources())
+        .await
+        .unwrap()
+        .unwrap();
+    let queued = lock
+        .query_one(
+            "SELECT payload->'source'->>'source_id' FROM grad_jobs WHERE kind='import'",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(queued.get::<_, &str>(0), free["id"]);
+
+    // Simulate the dataset -> source locking sequence used by deletion.
+    let release = async {
+        const WAITING: &str =
+            "SELECT EXISTS(SELECT FROM pg_locks WHERE relation='grad_datasets'::regclass
+            AND pg_backend_pid()=ANY(pg_blocking_pids(pid)))";
+        timeout(Duration::from_secs(10), async {
+            while !lock
+                .query_one(WAITING, &[])
+                .await
+                .unwrap()
+                .get::<_, bool>(0)
+            {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        lock.query_one(
+            "SELECT id FROM grad_sources WHERE id=$1 FOR UPDATE NOWAIT",
+            &[&id],
+        )
+        .await
+        .unwrap();
+        lock.commit().await.unwrap();
+    };
+    let (result, ()) = tokio::join!(store.sync_source(WS, id, json!({})), release);
+    assert_eq!(result.unwrap()["sync_request"]["disposition"], "queued");
+    drop(client);
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn encrypted_followups_pause_without_rolling_back_provider_results() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let store = &db.store;
+    store.migrate().await.unwrap();
+    let spec = json!({"provider":{"kind":"gradiated","filters":{}}});
+    for status in ["completed", "failed"] {
+        let (source, _) = store.add_source(WS, status, &spec, None).await.unwrap();
+        let id = source["id"].as_str().unwrap();
+        let dataset = store
+            .push_records(
+                WS,
+                status,
+                &[json!({"id":"first","prompt":"synthetic"})],
+                json!({}),
+                None,
+            )
+            .await
+            .unwrap();
+        let job = store.sync_source(WS, id, json!({})).await.unwrap();
+        let job_id = job["id"].as_str().unwrap();
+        let mut req = json!({"worker_id":"test","worker_key":"test","attempt":1});
+        assert_eq!(
+            store.claim_import(&req).await.unwrap().unwrap()["id"],
+            job_id
+        );
+        if status == "failed" {
+            store
+                .sync_source(WS, id, json!({"full":true}))
+                .await
+                .unwrap();
+            req["error_code"] = json!("dataset_input");
+            req["error"] = json!("This dataset only supports inline writes.");
+        } else {
+            req["import_summary"] = json!({"sync":{"has_more":true,"capped_rows":0}});
+        }
+        // Model a legacy replica bypassing the first-encrypted-part guard.
+        let client = store.client().await.unwrap();
+        assert_eq!(
+            client
+                .execute(
+                    "UPDATE grad_dataset_parts SET key='/encrypted/legacy' WHERE dataset_id=$1",
+                    &[&dataset["id"].as_str().unwrap()]
+                )
+                .await
+                .unwrap(),
+            1
+        );
+        req["status"] = json!(status);
+        assert_eq!(
+            store.import_complete(job_id, &req).await.unwrap()["status"],
+            status
+        );
+        let after = store.source(WS, id).await.unwrap();
+        assert_eq!(after["status"], "paused");
+        assert!(after["next_sync_at"].is_null());
+        assert_eq!(after["last_sync"]["import_id"], job_id);
+        assert_eq!(after["last_sync"]["status"], status);
+    }
+    db.cleanup().await;
+}
+
+#[tokio::test]
 async fn model_uploads_and_promotion_bind_each_kind_to_the_catalog() {
     use crate::queue::job_blob;
     use std::io::Write;
@@ -843,7 +1053,9 @@ async fn trainer_state_and_exports_use_different_objects_for_the_same_upload() {
         .put(&stage, data.to_vec())
         .await
         .unwrap();
-    cloud.save_trainer_state("trainer", &req).await.unwrap();
+    let first = cloud.save_trainer_state("trainer", &req).await.unwrap();
+    let replay = cloud.save_trainer_state("trainer", &req).await.unwrap();
+    assert_eq!(first["checkpoint_id"], replay["checkpoint_id"]);
     cloud
         .trainer_result("trainer", Some(1), None, &req)
         .await
@@ -858,6 +1070,17 @@ async fn trainer_state_and_exports_use_different_objects_for_the_same_upload() {
         port.stored.lock().unwrap()[0].0.kind,
         ObjectKind::Checkpoint
     );
-    assert_eq!(port.stored.lock().unwrap()[1].0.kind, ObjectKind::Artifact);
+    assert_eq!(port.stored.lock().unwrap()[2].0.kind, ObjectKind::Artifact);
+    // The conflict retained the original version. Only the unused retry
+    // should remain pending, even after the export transaction commits.
+    let pending: String = client
+        .query_one(
+            "SELECT key FROM grad_content_cleanup WHERE starts_with(key, '/encrypted/pending/')",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert!(pending.contains(r#""kind":"checkpoint""#));
     db.cleanup().await;
 }

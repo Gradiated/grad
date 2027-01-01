@@ -455,7 +455,16 @@ impl Store {
                 }
                 row.try_get(0)?
             } else {
-                self.commit_upload(ws, crate::workspace_objects::ObjectKind::Checkpoint, storage, sha, bytes).await?
+                self.stage_model_upload(
+                    ws,
+                    crate::workspace_objects::ObjectKind::Checkpoint,
+                    storage,
+                    sha,
+                    bytes,
+                )
+                .await?
+                .publish(&tx)
+                .await?
             }
         } else {
             storage.to_owned()

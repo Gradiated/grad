@@ -310,21 +310,23 @@ impl Store {
             .map_err(|_| StoreError::InvalidRecord)?;
         let objects = self.objects()?;
         let size = objects.head(staged).await?;
-        let key = if self.model_writer().is_some() {
+        let (key, pending) = if self.model_writer().is_some() {
             if staged != format!("uploads/{}/{sha}", crate::workspace_key(ws)) {
                 return Err(StoreError::InvalidRecord);
             }
-            self.commit_upload(ws, ObjectKind::Checkpoint, staged, &sha, size as i64)
-                .await?
+            let object = self
+                .stage_model_upload(ws, ObjectKind::Checkpoint, staged, &sha, size as i64)
+                .await?;
+            (object.key().to_owned(), Some(object))
         } else {
             let key = crate::queue::job_blob(ws, &run, 1, &sha);
             objects.copy(staged, &key).await?;
             objects.verify_release(&key, &digest, size).await?;
-            key
+            (key, None)
         };
         let mut client = self.db().await?;
         let tx = client.transaction().await?;
-        if self.model_writer().is_none() {
+        if pending.is_none() {
             crate::maintenance::protect_blob(&tx, &key).await?;
             objects.head(&key).await?;
         }
@@ -337,7 +339,7 @@ impl Store {
         let row=tx.query_opt("INSERT INTO grad_artifacts (workspace_id,id,kind,run_id,attempt,step,base_model,recipe_kind,storage_key,sha256,size_bytes,manifest,created_at,expires_at)
             VALUES($1,$2,'checkpoint',$3,1,$4,$5,'sft',$6,$7,$8,'{}',now(),now()+make_interval(days=>$9))
             ON CONFLICT(run_id,attempt,step) WHERE kind='checkpoint' DO UPDATE SET step=excluded.step
-              RETURNING id,sha256,expired_at IS NOT NULL OR coalesce(expires_at<=now(),false)",
+              RETURNING id,sha256,expired_at IS NOT NULL OR coalesce(expires_at<=now(),false),storage_key",
             &[&ws,&crate::new_id("ckpt"),&run,&step,&model,&key,&sha,&(size as i64),&ttl.clamp(1,365)]).await?.ok_or(StoreError::Conflict)?;
         // Only a live checkpoint can acknowledge a duplicate step. An
         // expired row must never tell the CLI to discard recovery bytes.
@@ -346,6 +348,9 @@ impl Store {
         }
         if row.try_get::<_, &str>(1)? != sha {
             return Err(StoreError::CheckpointExists);
+        }
+        if let Some(object) = pending {
+            object.publish_if_stored(&tx, row.try_get(3)?).await?;
         }
         let id: &str = row.try_get(0)?;
         if state.try_get::<_, &str>(0)? == "running" {
