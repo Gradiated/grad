@@ -22,13 +22,13 @@ pub(crate) enum PartRead {
     Records,
 }
 
-// Bound history queries and verified object fetches for explicit encrypted
-// pushes. Inline writes may be part of a larger transaction (e.g. eval results).
+// Bound history queries and verified object fetches for pushes to encrypted
+// datasets. Inline writes may be part of a larger transaction (e.g. eval results).
 struct AppendIo(Option<std::time::Duration>);
 
 impl AppendIo {
-    fn for_mode(mode: Append) -> Self {
-        Self((mode == Append::EncryptedPush).then_some(std::time::Duration::from_secs(15)))
+    fn for_mode(mode: Append, encrypted: bool) -> Self {
+        Self((encrypted && mode != Append::Inline).then_some(std::time::Duration::from_secs(15)))
     }
 
     async fn wait<T, E>(
@@ -52,11 +52,11 @@ impl AppendIo {
             .map_err(StoreError::from)
     }
 
-    fn allow_parts(&mut self, parts: usize) {
+    fn allow_parts(&mut self, parts: impl Iterator) {
         // Allow for per-object latency without granting another full transfer
         // timeout for each small part. History I/O stays capped at 60 seconds.
         if let Some(left) = &mut self.0 {
-            *left += std::time::Duration::from_millis(100 * parts.min(450) as u64);
+            *left += std::time::Duration::from_millis(100 * parts.take(450).count() as u64);
         }
     }
 }
@@ -436,7 +436,7 @@ impl Store {
                     return Err(StoreError::DatasetBusy);
                 }
             }
-            let mut io = AppendIo::for_mode(mode);
+            let mut io = AppendIo::for_mode(mode, encrypted);
             let (history, remaining) = if current != ready {
                 (None, None)
             } else {
@@ -652,14 +652,11 @@ impl Store {
             .iter()
             .rposition(|r| r.get::<_, bool>("resets"))
             .unwrap_or_default();
-        if io.0.is_some() {
-            let objects = rows[offset..]
+        io.allow_parts(
+            rows[offset..]
                 .iter()
-                .filter(|row| row.get::<_, Option<&str>>("key").is_some())
-                .take(450)
-                .count();
-            io.allow_parts(objects);
-        }
+                .filter(|row| row.get::<_, Option<&str>>("key").is_some()),
+        );
         for row in rows.into_iter().skip(offset) {
             let Some(key) = row.try_get::<_, Option<String>>("key")? else {
                 continue;
@@ -1437,12 +1434,16 @@ fn export_files_are_bound_to_the_workspace_job_and_attempt() {
 #[tokio::test]
 async fn append_io_charges_only_waits_and_caps_long_histories() {
     use std::time::Duration;
-    for mode in [Append::Inline, Append::Push] {
-        let mut unbounded = AppendIo::for_mode(mode);
-        unbounded.allow_parts(200);
+    for (mode, encrypted) in [
+        (Append::Inline, false),
+        (Append::Inline, true),
+        (Append::Push, false),
+    ] {
+        let mut unbounded = AppendIo::for_mode(mode, encrypted);
+        unbounded.allow_parts(0..200);
         assert!(unbounded.0.is_none());
     }
-    let mut budget = AppendIo::for_mode(Append::EncryptedPush);
+    let mut budget = AppendIo::for_mode(Append::EncryptedPush, true);
     assert_eq!(budget.0, Some(Duration::from_secs(15)));
     budget
         .wait(async {
@@ -1456,10 +1457,11 @@ async fn append_io_charges_only_waits_and_caps_long_histories() {
     // Work between waits (including decoding, merge and encoding) costs no I/O time.
     tokio::time::sleep(Duration::from_millis(10)).await;
     assert_eq!(budget.0, Some(left));
-    budget.allow_parts(200);
+    budget.allow_parts(0..200);
     assert_eq!(budget.0, Some(left + Duration::from_secs(20)));
-    let mut capped = AppendIo::for_mode(Append::EncryptedPush);
-    capped.allow_parts(usize::MAX);
+    let mut capped = AppendIo::for_mode(Append::Push, true);
+    assert_eq!(capped.0, Some(Duration::from_secs(15)));
+    capped.allow_parts(0..usize::MAX);
     assert_eq!(capped.0, Some(Duration::from_secs(60)));
     budget.0 = Some(Duration::from_millis(10));
     assert!(matches!(

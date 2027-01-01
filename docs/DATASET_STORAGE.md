@@ -59,22 +59,26 @@ read mixed histories. Missing adapters, invalid references, and mismatched plain
 fail the read. A missing pinned object or failed integrity check is an invalid
 part internally. The API returns a generic internal error to avoid exposing
 storage details. Each adapter read or write times out after ten seconds and
-returns unavailable. Only explicit `push_encrypted_batch` calls have an aggregate
-history budget. They allow 15 seconds for catalog queries, verified object
+returns unavailable. Both initial encrypted pushes and ordinary pushes to an
+already encrypted dataset have an aggregate history budget. They allow
+15 seconds for catalog queries, verified object
 fetches and the projected-size check, plus 100 ms per active part with a
 storage key, capped at 60 seconds total. Parquet decoding, merging and
 encoding are outside that budget. Other writes, including internal score
 updates, keep their existing per-operation timeouts. Pool checkout, the
-two-second cleanup intent insert and the ten-second upload each retain
-independent limits. The adapter must enforce any earlier grant expiry.
+ten-second upload and both cleanup intent queries have independent
+limits. Each intent insert or publication delete has two seconds. The
+adapter must enforce any earlier grant expiry.
 
 Each append writes only the incoming batch. It still reads the active parts
 in order to merge feedback and calculate the visible count. Very long or
-slow histories can exhaust the explicit push budget and return unavailable.
+slow histories can exhaust the push budget and return unavailable.
 Appending neither compacts nor migrates earlier versions. Any pre-existing
 plaintext remains. New native Parquet parts keep increasing sequence numbers
 across Arrow batches. Published versions retain their existing traversal
-order so cursors and resumed evaluation task indexes stay valid.
+order so cursors and resumed evaluation task indexes stay valid. Older native
+parts can have repeated sequence numbers across batches. Reordering those
+parts would also change which duplicate records and scores win on read.
 
 PostgreSQL retains the visible record count for each ready version after merging
 updates. Reading that count, readiness or version needs no object access. Dataset

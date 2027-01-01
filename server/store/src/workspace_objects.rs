@@ -64,6 +64,7 @@ impl Store {
 const PREFIX: &str = "/encrypted/v1/";
 // These bounded inline transfers can run while a publishing transaction
 // holds a row lock. The adapter must also respect earlier grant deadlines.
+const INTENT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 const TRANSFER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 #[derive(Serialize, Deserialize)]
@@ -109,14 +110,16 @@ impl PendingObject {
         self,
         tx: &crate::db::Transaction<'_>,
     ) -> Result<String, StoreError> {
-        if tx
-            .execute(
+        let deleted = crate::db::watchdog(
+            INTENT_TIMEOUT,
+            tx.execute(
                 "DELETE FROM grad_content_cleanup WHERE key=$1 AND queued_at='infinity'",
                 &[&self.intent],
-            )
-            .await?
-            != 1
-        {
+            ),
+        )
+        .await
+        .ok_or(StoreError::Unavailable)??;
+        if deleted != 1 {
             return Err(StoreError::Unavailable);
         }
         Ok(self.key)
@@ -160,7 +163,7 @@ impl Store {
                 .await
                 .map_err(|_| StoreError::Unavailable)?;
             crate::db::watchdog(
-                std::time::Duration::from_secs(2),
+                INTENT_TIMEOUT,
                 client.execute(
                     "INSERT INTO grad_content_cleanup(key,queued_at) VALUES ($1,'infinity')",
                     &[&intent],

@@ -383,6 +383,50 @@ async fn encrypted_writes_can_record_intents_with_every_publisher_connection_in_
 }
 
 #[tokio::test]
+async fn blocked_publication_times_out_and_preserves_cleanup_intent() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    db.store.migrate().await.unwrap();
+    let store = db
+        .store
+        .clone()
+        .with_workspace_objects(Arc::new(Memory::default()))
+        .unwrap();
+    let pending = store
+        .stage_workspace_object(WS, ObjectKind::Dataset, b"synthetic".to_vec())
+        .await
+        .unwrap();
+    let mut blocker = store.db().await.unwrap();
+    let lock = blocker.transaction().await.unwrap();
+    let intent = "SELECT key FROM grad_content_cleanup WHERE queued_at='infinity'";
+    let key: String = lock
+        .query_one(&format!("{intent} FOR UPDATE"), &[])
+        .await
+        .unwrap()
+        .get(0);
+    {
+        let mut client = store.db().await.unwrap();
+        let tx = client.transaction().await.unwrap();
+        assert!(matches!(
+            tokio::time::timeout(std::time::Duration::from_secs(6), pending.publish(&tx)).await,
+            Ok(Err(StoreError::Unavailable))
+        ));
+    }
+    lock.rollback().await.unwrap();
+    assert_eq!(
+        blocker
+            .query_one(intent, &[])
+            .await
+            .unwrap()
+            .get::<_, String>(0),
+        key
+    );
+    drop(blocker);
+    db.cleanup().await;
+}
+
+#[tokio::test]
 async fn failed_publication_retains_content_identity_for_reconciliation() {
     let Some(db) = Database::new().await else {
         return;
