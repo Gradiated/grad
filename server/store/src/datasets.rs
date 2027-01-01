@@ -48,15 +48,12 @@ impl AppendIo {
             .map_err(StoreError::from)
     }
 
-    fn require_staging_time(&self) -> Result<(), StoreError> {
-        // Avoid committing a cleanup intent for a PUT with almost no time left.
-        if self
-            .0
-            .is_some_and(|left| left < std::time::Duration::from_secs(1))
-        {
-            return Err(StoreError::Unavailable);
+    fn allow_parts(&mut self, parts: usize) {
+        // Allow for per-object latency without granting another full transfer
+        // timeout for each small part. History I/O stays capped at 60 seconds.
+        if let Some(left) = &mut self.0 {
+            *left += std::time::Duration::from_millis(100 * parts.min(450) as u64);
         }
-        Ok(())
     }
 }
 
@@ -436,8 +433,8 @@ impl Store {
                 }
             }
             let mut io = AppendIo(encrypted.then_some(std::time::Duration::from_secs(15)));
-            let (mut history, mut remaining, parts) = if current != ready {
-                (None, None, 0)
+            let (history, remaining) = if current != ready {
+                (None, None)
             } else {
                 let read = async {
                     io.wait(Self::check_read_size(tx, id, current)).await?;
@@ -446,11 +443,11 @@ impl Store {
                 }
                 .await;
                 match read {
-                    Ok((rows, remaining, parts)) => (Some(rows), remaining, parts),
+                    Ok((rows, remaining)) => (Some(rows), remaining),
                     Err(StoreError::PreviewTooLarge) if encrypted => {
                         return Err(StoreError::EncryptedAppendTooLarge)
                     }
-                    Err(StoreError::PreviewTooLarge) => (None, None, 0),
+                    Err(StoreError::PreviewTooLarge) => (None, None),
                     Err(err) => return Err(err),
                 }
             };
@@ -462,15 +459,6 @@ impl Store {
                 return Err(StoreError::DatasetBusy);
             }
             let version = current.checked_add(1).ok_or(StoreError::Conflict)?;
-            // Periodically write the raw sequence as one resetting part. A
-            // merged view would discard feedback that arrived before content.
-            let reset = encrypted && parts >= 32;
-            if reset {
-                let mut rows = history.take().ok_or(StoreError::InvalidPart)?;
-                rows.extend(data);
-                data = rows;
-                remaining = Some(32 * 1024 * 1024);
-            }
             let n = data.len() as i64;
             let updates = data
                 .iter()
@@ -479,14 +467,10 @@ impl Store {
             let (bytes, content) = tokio::task::spawn_blocking(move || {
                 let bytes = segments::encode(&data, false)?;
                 let content = records_sha(&data);
-                let total = if reset {
-                    Some(segments::merge(data).len() as i64)
-                } else {
-                    history.map(|mut rows| {
-                        rows.extend(data);
-                        segments::merge(rows).len() as i64
-                    })
-                };
+                let total = history.map(|mut rows| {
+                    rows.extend(data);
+                    segments::merge(rows).len() as i64
+                });
                 Ok::<_, StoreError>((bytes, (content, total)))
             })
             .await
@@ -499,22 +483,22 @@ impl Store {
             let (key, legacy) = if encrypted {
                 // Check the same stored and decoded limits as page_records before
                 // the first external side effect. Compression can hide large rows.
-                if reset {
-                    if n > 100_000 || size > 32 * 1024 * 1024 {
-                        return Err(StoreError::EncryptedAppendTooLarge);
-                    }
-                } else {
-                    io.wait(Self::check_projected_size(tx, id, current, n, size))
-                        .await
-                        .map_err(append_error)?;
-                }
+                io.wait(Self::check_projected_size(tx, id, current, n, size))
+                    .await
+                    .map_err(append_error)?;
                 segments::preview_rows(bytes.clone(), remaining.ok_or(StoreError::InvalidPart)?)
                     .await
                     .map_err(append_error)?;
-                io.require_staging_time()?;
-                let stage = self.stage_workspace_object(workspace, ObjectKind::Dataset, bytes);
-                let pending = io.wait(stage).await?;
-                let key = io.wait(pending.publish(tx)).await?;
+                // Slow history must not consume the upload's time after its
+                // independent cleanup intent has already committed.
+                let key = crate::db::watchdog(std::time::Duration::from_secs(15), async {
+                    self.stage_workspace_object(workspace, ObjectKind::Dataset, bytes)
+                        .await?
+                        .publish(tx)
+                        .await
+                })
+                .await
+                .ok_or(StoreError::Unavailable)??;
                 (key, None)
             } else {
                 let key = match self.objects()? {
@@ -529,9 +513,9 @@ impl Store {
                 };
                 (key, Some(bytes))
             };
-            tx.execute("INSERT INTO grad_dataset_parts (dataset_id,version,key,count,rows,sha256,push_sha256,bytes,idempotency_key,format,updates,created_at,request_hash,resets)
-                   VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'parquet',$10,now(),$11,$12)",
-                   &[&id,&version,&key,&(n-updates),&n,&sha,&fingerprint,&size,&idempotency_key,&updates,&request_hash,&reset]).await?;
+            tx.execute("INSERT INTO grad_dataset_parts (dataset_id,version,key,count,rows,sha256,push_sha256,bytes,idempotency_key,format,updates,created_at,request_hash)
+                   VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'parquet',$10,now(),$11)",
+                   &[&id,&version,&key,&(n-updates),&n,&sha,&fingerprint,&size,&idempotency_key,&updates,&request_hash]).await?;
             if let Some(total) = total {
                 tx.execute("UPDATE grad_datasets SET version=$2,ready_version=$2,record_count=$3,updated_at=now() WHERE id=$1",&[&id,&version,&total]).await?;
                 tx.execute("INSERT INTO grad_dataset_versions(dataset_id,version,state,record_count,created_at,ready_at)
@@ -659,7 +643,7 @@ impl Store {
         version: i32,
         mode: PartRead,
         io: &mut AppendIo,
-    ) -> Result<(Vec<Value>, Option<usize>, usize), StoreError> {
+    ) -> Result<(Vec<Value>, Option<usize>), StoreError> {
         let mut budget = (!matches!(mode, PartRead::Full)).then_some(32 * 1024 * 1024usize);
         let rows=io.wait(tx.query("SELECT key,sha256,format,resets,bytes FROM grad_dataset_parts WHERE dataset_id=$1 AND version<=$2 ORDER BY version,batch,id",
                   &[&id,&version])).await?;
@@ -668,7 +652,7 @@ impl Store {
             .iter()
             .rposition(|r| r.get::<_, bool>("resets"))
             .unwrap_or_default();
-        let parts = rows.len() - offset;
+        io.allow_parts(rows.len() - offset);
         for row in rows.into_iter().skip(offset) {
             let Some(key) = row.try_get::<_, Option<String>>("key")? else {
                 continue;
@@ -766,7 +750,7 @@ impl Store {
                 _ => return Err(StoreError::Unsupported),
             }
         }
-        Ok((records, budget, parts))
+        Ok((records, budget))
     }
 
     /// Authorized record pages only. Derived exports and worker snapshots
@@ -1444,7 +1428,7 @@ fn export_files_are_bound_to_the_workspace_job_and_attempt() {
 }
 
 #[tokio::test]
-async fn append_io_charges_only_waits_and_stops_before_a_late_intent() {
+async fn append_io_charges_only_waits_and_caps_long_histories() {
     use std::time::Duration;
     let mut budget = AppendIo(Some(Duration::from_secs(15)));
     budget
@@ -1459,12 +1443,12 @@ async fn append_io_charges_only_waits_and_stops_before_a_late_intent() {
     // Work between waits (including decoding, merge and encoding) costs no I/O time.
     tokio::time::sleep(Duration::from_millis(10)).await;
     assert_eq!(budget.0, Some(left));
-    budget.require_staging_time().unwrap();
+    budget.allow_parts(200);
+    assert_eq!(budget.0, Some(left + Duration::from_secs(20)));
+    let mut capped = AppendIo(Some(Duration::from_secs(15)));
+    capped.allow_parts(usize::MAX);
+    assert_eq!(capped.0, Some(Duration::from_secs(60)));
     budget.0 = Some(Duration::from_millis(10));
-    assert!(matches!(
-        budget.require_staging_time(),
-        Err(StoreError::Unavailable)
-    ));
     assert!(matches!(
         budget
             .wait(std::future::pending::<Result<(), StoreError>>())

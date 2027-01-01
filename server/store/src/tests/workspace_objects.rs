@@ -151,7 +151,63 @@ async fn trusted_reads_require_bound_identity_version_and_plaintext() {
 }
 
 #[tokio::test]
-async fn encrypted_reset_bounds_reads_and_preserves_history_and_pending_feedback() {
+async fn encrypted_delta_accepts_long_legacy_histories_without_reencoding_them() {
+    use flate2::{write::GzEncoder, Compression};
+    use std::io::Write;
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    db.store.migrate().await.unwrap();
+    let port = Arc::new(Memory::default());
+    let store = db
+        .store
+        .clone()
+        .with_workspace_objects(port.clone())
+        .unwrap();
+    store
+        .create_dataset(WS, "legacy", &json!({}))
+        .await
+        .unwrap();
+    let raw = b"{\"id\":5,\"prompt\":\"old\"}\n{\"prompt\":\"missing\"}\n";
+    let sha = hash(raw);
+    let key = format!("{sha}.jsonl.gz");
+    let path = store.object_path(WS, &sha, &key, "jsonl.gz").unwrap();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut gz = GzEncoder::new(Vec::new(), Compression::fast());
+    gz.write_all(raw).unwrap();
+    std::fs::write(path, gz.finish().unwrap()).unwrap();
+    let client = store.client().await.unwrap();
+    client
+        .batch_execute(
+            "UPDATE grad_datasets SET version=200,ready_version=200,record_count=400;
+         INSERT INTO grad_dataset_versions(dataset_id,version,state,created_at,ready_at)
+         SELECT id,n,'ready',now(),now() FROM grad_datasets CROSS JOIN generate_series(1,200) n",
+        )
+        .await
+        .unwrap();
+    client
+        .execute(
+            "INSERT INTO grad_dataset_parts(dataset_id,version,key,sha256,count,created_at,format)
+         SELECT id,n,$1,$2,2,now(),'jsonl' FROM grad_datasets CROSS JOIN generate_series(1,200) n",
+            &[&key, &sha],
+        )
+        .await
+        .unwrap();
+    drop(client);
+    let next = [json!({"id":"next","prompt":"new"})];
+    let (dataset, _) = store
+        .push_encrypted_batch(WS, "legacy", &next, json!({}), (None, None))
+        .await
+        .unwrap();
+    assert_eq!(dataset["record_count"], 401);
+    assert_eq!(port.stored.lock().unwrap().len(), 1);
+    let delta = port.stored.lock().unwrap()[0].2.clone();
+    assert_eq!(crate::segments::parquet_rows(delta).unwrap(), next);
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn encrypted_appends_write_only_the_delta_and_preserve_pending_feedback() {
     let Some(db) = Database::new().await else {
         return;
     };
@@ -203,12 +259,25 @@ async fn encrypted_reset_bounds_reads_and_preserves_history_and_pending_feedback
             .records,
         old
     );
-    port.reads.store(0, Ordering::Relaxed);
-    let latest = store
-        .append_records(WS, id, &[json!({"id":"late","prompt":"after reset"})], None)
+    let versions = store
+        .versions(WS, "compact", &crate::RunQuery::default())
         .await
         .unwrap();
-    assert_eq!(port.reads.load(Ordering::Relaxed), 1);
+    let version = &versions["data"][0];
+    assert_eq!(version["version"], 33);
+    assert_eq!(version["kind"], "push");
+    assert_eq!(version["counts"]["written_rows"], 1);
+    let delta = port.stored.lock().unwrap()[32].2.clone();
+    assert_eq!(crate::segments::parquet_rows(delta).unwrap(), next);
+    let latest = store
+        .append_records(
+            WS,
+            id,
+            &[json!({"id":"late","prompt":"after feedback"})],
+            None,
+        )
+        .await
+        .unwrap();
     assert_eq!(latest["record_count"], 33);
     let result = store
         .page_records(WS, id, None)

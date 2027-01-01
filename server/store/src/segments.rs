@@ -106,8 +106,12 @@ fn decode_file(
     wanted: Option<&std::collections::BTreeSet<String>>,
 ) -> Result<Vec<Value>> {
     let mut rows = Vec::new();
-    for row in file.get_row_iter(None).map_err(bad)? {
+    // Older native writers restarted seq every Arrow batch. Only preserve
+    // file order for that exact pattern, including rows skipped by a filter.
+    let mut batch_order = true;
+    for (index, row) in file.get_row_iter(None).map_err(bad)?.enumerate() {
         let row = row.map_err(bad)?.to_json_value();
+        batch_order &= row["seq"].as_u64() == Some((index % BATCH_ROWS) as u64);
         if wanted.is_some_and(|ids| !row["id"].as_str().is_some_and(|id| ids.contains(id))) {
             continue;
         }
@@ -160,7 +164,7 @@ fn decode_file(
         }
         rows.push((row["seq"].as_i64().unwrap_or(rows.len() as i64), record));
     }
-    if arrival_order {
+    if arrival_order && !batch_order {
         rows.sort_by_key(|r| r.0);
     }
     Ok(rows.into_iter().map(|(_, record)| record).collect())
@@ -423,16 +427,17 @@ fn columns_at(records: &[Value], export: bool, offset: i64) -> Result<RecordBatc
     batch.with_schema(Arc::new(schema)).map_err(bad)
 }
 
+const BATCH_ROWS: usize = 16_384;
+
 pub(crate) fn encode(records: &[Value], export: bool) -> Result<Vec<u8>> {
     let mut buf = Vec::new();
     let props = WriterProperties::builder()
         .set_compression(Compression::ZSTD(Default::default()))
         .build();
-    let mut chunks = records.chunks(16384);
+    let mut chunks = records.chunks(BATCH_ROWS);
     let first = columns(chunks.next().unwrap_or_default(), export)?;
     let mut writer = ArrowWriter::try_new(&mut buf, first.schema(), Some(props)).map_err(bad)?;
     writer.write(&first).map_err(bad)?;
-    // Decoders sort by seq across the entire part, including reset parts.
     let mut offset = first.num_rows() as i64;
     for chunk in chunks {
         writer
@@ -475,7 +480,27 @@ segments.write_table(segments.rows_table([segments.record_to_row(r,n) for n,r in
     #[test]
     fn arrival_order_survives_multiple_arrow_batches() {
         let rows: Vec<_> = (0..16_385).map(|id| json!({"id":id.to_string()})).collect();
-        assert_eq!(parquet_rows(encode(&rows, false).unwrap()).unwrap(), rows);
+        let current = encode(&rows, false).unwrap();
+        let file = SerializedFileReader::new(bytes::Bytes::from(current.clone())).unwrap();
+        let last = file
+            .get_row_iter(None)
+            .unwrap()
+            .last()
+            .unwrap()
+            .unwrap()
+            .to_json_value();
+        assert_eq!(last["seq"], BATCH_ROWS);
+        assert_eq!(parquet_rows(current).unwrap(), rows);
+
+        let mut old = Vec::new();
+        let first = columns(&rows[..BATCH_ROWS], false).unwrap();
+        let mut writer = ArrowWriter::try_new(&mut old, first.schema(), None).unwrap();
+        writer.write(&first).unwrap();
+        writer
+            .write(&columns(&rows[BATCH_ROWS..], false).unwrap())
+            .unwrap();
+        writer.close().unwrap();
+        assert_eq!(parquet_rows(old).unwrap(), rows);
     }
 
     #[tokio::test]

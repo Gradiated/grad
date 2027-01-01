@@ -59,21 +59,18 @@ read mixed histories. Missing adapters, invalid references, and mismatched plain
 fail the read. A missing pinned object or failed integrity check is an invalid
 part internally. The API returns a generic internal error to avoid exposing
 storage details. Each adapter read or write times out after ten seconds and
-returns unavailable. Encrypted appends share a 15-second I/O budget across
-history size and part queries, object reads, the projected-size check,
-staging (including intent checkout) and clearing the intent. With less than
-one second left, the writer stops before creating an intent. Cancellation
-during an in-flight database operation can count as a failed database
-query and retire its connection. Initial lock acquisition, Parquet decoding,
-merging, encoding, preview and final catalog commit are outside this budget.
-The adapter must enforce any earlier grant expiry.
+returns unavailable. Encrypted appends allow 15 seconds of I/O for the
+history queries, object reads and projected-size check, plus 100 ms per
+active part up to 60 seconds total. Staging has its own 15 seconds for
+intent checkout and insertion, upload and clearing the intent. The adapter
+must enforce any earlier grant expiry. Initial lock acquisition, decoding,
+merging, encoding, preview and final catalog commit are outside these
+budgets. Cancellation during a database operation can retire its connection.
 
-After 32 active parts, the next encrypted append packs the raw sequence
-and incoming records into one resetting Parquet part. Keeping raw rows
-preserves pending feedback and ordering. The original batch digest still
-controls retries. Earlier versions retain their original parts. Converting
-an existing long history still needs one successful read of that history
-before the first reset. This does not migrate or erase earlier plaintext.
+Each append writes only the incoming batch. It still reads the active parts
+in order to merge feedback and calculate the visible count. Very long or
+slow histories can exhaust the read budget and return unavailable. Appending
+does not compact the dataset, migrate earlier versions or erase plaintext.
 
 PostgreSQL retains the visible record count for each ready version after merging
 updates. Reading that count, readiness or version needs no object access. Dataset

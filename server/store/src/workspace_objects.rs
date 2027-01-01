@@ -155,7 +155,7 @@ impl Store {
         );
         {
             // Only SQL spends the two-second insert budget. The encrypted
-            // append budget also covers checkout and TLS. Release before PUT.
+            // staging budget also covers checkout and TLS. Release before PUT.
             let client = crate::db::checkout(pool)
                 .await
                 .map_err(|_| StoreError::Unavailable)?;
