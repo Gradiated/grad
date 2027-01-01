@@ -39,7 +39,7 @@ impl Store {
             return Err(StoreError::InvalidFilter);
         }
         let key = crate::queue::job_blob(&workspace, id, int(request, "attempt")?, sha);
-        if self.workspace_objects.is_some() {
+        if self.model_writer().is_some() {
             let size = self.objects()?.head(&key).await? as i64;
             let key = self
                 .commit_upload(&workspace, kind, &key, sha, size)

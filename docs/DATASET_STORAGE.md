@@ -39,16 +39,41 @@ and authentication outside Grad. It receives the workspace UUID, object kind, lo
 SHA-256 and length of the plaintext Parquet bytes. Reads also require the workspace key
 version and immutable S3 version ID returned by the write.
 
+Only an explicit `Store::push_encrypted_batch` starts encrypted writes to a dataset.
+Installing the adapter leaves ordinary pushes, training snapshots and worker imports
+unchanged. Wait for pending versions and imports to finish before opting in. Replaying a
+plaintext batch does not migrate it. Once a dataset has encrypted parts, every new
+inline part must use the adapter. Worker imports are rejected before queueing.
+The writer checks the combined preview budget (100,000 rows, 32 MiB stored and
+32 MiB decoded) before publishing an object.
+
 For these parts, `grad_dataset_parts.key` holds `/encrypted/v1/` followed by a JSON
 reference. The leading slash excludes it from regular object access and signing.
-The existing row digest still identifies records for deduplication. Inline appends
-and the records endpoint can read mixed histories within preview limits. Missing
-adapters, invalid references, and mismatched plaintext fail the read. Worker folds,
-worker imports into these datasets, exports and training plans cannot use this path.
+The row digest still identifies records for deduplication. The records endpoint can
+read mixed histories. Missing adapters, invalid references, and mismatched plaintext
+fail the read.
+
+PostgreSQL retains the visible record count for each ready version after merging
+updates. Reading that count, readiness or version needs no object access. Dataset
+names, arbitrary dataset metadata and object sizes and digests also remain visible
+in the catalog. Treat user-supplied metadata as potentially sensitive. Do not copy
+row payloads or row attributes there to accelerate queries.
+
+Filtered counts and folds need the underlying Parquet data. DuckDB cannot read these
+encrypted objects directly. Keep encrypted writes disabled for production until
+authorized workers can read pinned Parquet through a trusted decrypting reader,
+protect temporary spill and encrypt derived output. Worker folds, training plans
+and exports currently reject encrypted parts.
+
+Deletion retains version references in the cleanup queue with an infinite deadline
+so legacy maintenance never processes them. Before rollout, Cloud needs a service
+adapter, trusted version cleanup and reconciliation of failed publications.
 
 ## Model storage on the same isolated store
 
-With the adapter injected, training results, artifact imports, trainer exports and
+Installing the reader leaves existing artifact and checkpoint writers unchanged.
+Only `Store::with_encrypted_model_writes` enables encrypted publication. On this
+store, training results, artifact imports, trainer exports and
 run, trainer and device checkpoints store immutable references in
 `grad_artifacts.storage_key`. The catalog digest and size describe the actual
 bundle. The port buffers whole objects, so this path rejects empty objects and
@@ -57,7 +82,7 @@ streaming paths.
 
 Authenticated artifact downloads and owner-authorized device restores check
 the reference against the workspace, kind, digest and size before returning
-verified bytes. Promotion reads the pinned checkpoint and writes a new artifact
+verified bytes. Promotion requires the model writer for an encrypted source. It reads the pinned checkpoint and writes a new artifact
 version, even for identical bytes. On an opted-in store, promotion of a legacy
 run checkpoint verifies its job path and contents before publication.
 Encrypted references cannot be used for download tickets, serving pins or

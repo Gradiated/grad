@@ -659,7 +659,7 @@ impl Store {
             ),
             None => None,
         };
-        let port = self.workspace_objects.as_deref();
+        let port = self.model_writer();
         if let (Some((staged, _, _)), Some(port)) = (&mut bundle, port) {
             self.renew_while(claim, staged.commit_artifact(port, &claim.workspace_id))
                 .await?;

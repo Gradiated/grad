@@ -310,7 +310,7 @@ impl Store {
             .map_err(|_| StoreError::InvalidRecord)?;
         let objects = self.objects()?;
         let size = objects.head(staged).await?;
-        let key = if self.workspace_objects.is_some() {
+        let key = if self.model_writer().is_some() {
             if staged != format!("uploads/{}/{sha}", crate::workspace_key(ws)) {
                 return Err(StoreError::InvalidRecord);
             }
@@ -324,7 +324,7 @@ impl Store {
         };
         let mut client = self.db().await?;
         let tx = client.transaction().await?;
-        if self.workspace_objects.is_none() {
+        if self.model_writer().is_none() {
             crate::maintenance::protect_blob(&tx, &key).await?;
             objects.head(&key).await?;
         }

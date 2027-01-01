@@ -439,7 +439,7 @@ impl Store {
         let tx = client.transaction().await?;
         fence(&tx, &claim.id, req).await?;
         let ws = &claim.workspace_id;
-        let storage = if self.workspace_objects.is_some() {
+        let storage = if self.model_writer().is_some() {
             if storage != job_blob(ws, &claim.id, claim.attempt, sha) {
                 return Err(StoreError::InvalidRecord);
             }

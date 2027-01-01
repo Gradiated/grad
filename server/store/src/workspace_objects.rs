@@ -46,7 +46,7 @@ pub trait WorkspaceObjects: Send + Sync {
 }
 
 impl Store {
-    /// Opt in for inline datasets and committed model objects on this store only.
+    /// Install trusted object access. Ordinary writes keep their existing format.
     pub fn with_workspace_objects(mut self, objects: Arc<dyn WorkspaceObjects>) -> Self {
         self.workspace_objects = Some(objects);
         self
@@ -67,14 +67,22 @@ impl ObjectVersion {
     fn validate(&self) -> Result<(), StoreError> {
         let id = &self.version_id;
         if self.workspace_key_version == 0
+            || self.workspace_key_version > i32::MAX as u32
             || id.is_empty()
             || id == "null"
             || id.len() > 1024
-            || id.chars().any(|c| c.is_control() || c.is_whitespace())
+            || !id.bytes().all(|c| c.is_ascii_graphic())
         {
             return Err(StoreError::InvalidPart);
         }
         Ok(())
+    }
+}
+
+fn storage_error(err: StoreError) -> StoreError {
+    match err {
+        StoreError::Unavailable => StoreError::Unavailable,
+        _ => StoreError::Storage,
     }
 }
 
@@ -84,9 +92,9 @@ pub(crate) async fn put(
     kind: ObjectKind,
     plaintext: Vec<u8>,
 ) -> Result<String, StoreError> {
-    let workspace_id = Uuid::parse_str(ws).map_err(|_| StoreError::InvalidRecord)?;
+    let workspace_id = Uuid::parse_str(ws).map_err(|_| StoreError::Unavailable)?;
     if workspace_id.to_string() != ws {
-        return Err(StoreError::InvalidRecord);
+        return Err(StoreError::Unavailable);
     }
     let object = WorkspaceObject {
         workspace_id,
@@ -94,13 +102,10 @@ pub(crate) async fn put(
         sha256: hash(&plaintext),
         bytes: plaintext.len() as u64,
     };
-    let version = port
-        .put(&object, plaintext)
-        .await
-        .map_err(|_| StoreError::Storage)?;
+    let version = port.put(&object, plaintext).await.map_err(storage_error)?;
     version.validate()?;
     let reference = serde_json::to_string(&Reference { object, version })
-        .map_err(|_| StoreError::InvalidRecord)?;
+        .map_err(|_| StoreError::Unavailable)?;
     Ok(format!("{PREFIX}{reference}"))
 }
 
@@ -138,10 +143,7 @@ async fn read(
     {
         return Err(StoreError::InvalidPart);
     }
-    let plaintext = port
-        .get(&object, &version)
-        .await
-        .map_err(|_| StoreError::Storage)?;
+    let plaintext = port.get(&object, &version).await.map_err(storage_error)?;
     if plaintext.len() as u64 != object.bytes || hash(&plaintext) != object.sha256 {
         return Err(StoreError::InvalidPart);
     }
@@ -164,6 +166,18 @@ pub enum ModelDownload {
 }
 
 impl Store {
+    /// Enable publication only on a trusted store with compatible model consumers.
+    pub fn with_encrypted_model_writes(mut self, objects: Arc<dyn WorkspaceObjects>) -> Self {
+        self.encrypt_model_writes = true;
+        self.with_workspace_objects(objects)
+    }
+
+    pub(crate) fn model_writer(&self) -> Option<&dyn WorkspaceObjects> {
+        self.workspace_objects
+            .as_deref()
+            .filter(|_| self.encrypt_model_writes)
+    }
+
     pub(crate) async fn read_model(
         &self,
         ws: &str,
@@ -179,7 +193,7 @@ impl Store {
             .ok_or(StoreError::Unsupported)?;
         read(port, ws, kind, key, bytes, Some(sha))
             .await
-            .map_err(|_| StoreError::Storage)
+            .map_err(storage_error)
     }
 
     /// The upload is untrusted staging. Verify the same bytes we commit, even
@@ -192,10 +206,7 @@ impl Store {
         sha: &str,
         bytes: i64,
     ) -> Result<String, StoreError> {
-        let port = self
-            .workspace_objects
-            .as_deref()
-            .ok_or(StoreError::Unsupported)?;
+        let port = self.model_writer().ok_or(StoreError::Unsupported)?;
         let size = model_size(bytes)?;
         let mut stream = self.objects()?.stream(key).await?;
         let mut data = Vec::with_capacity(size);

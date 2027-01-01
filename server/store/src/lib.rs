@@ -99,6 +99,10 @@ pub enum StoreError {
     DatasetSnapshotMismatch,
     #[error("dataset publication is pending")]
     DatasetBusy,
+    #[error("encrypted dataset exceeds inline write limits")]
+    EncryptedAppendTooLarge,
+    #[error("operation unavailable for encrypted dataset parts")]
+    EncryptedDataset,
     #[error("dataset exceeds preview limits")]
     PreviewTooLarge,
     #[error("the operation conflicts with current state")]
@@ -141,6 +145,7 @@ pub struct Store {
     updates: tokio::sync::broadcast::Sender<std::sync::Arc<str>>,
     blob_dir: Option<PathBuf>,
     objects: Option<Objects>,
+    encrypt_model_writes: bool,
     workspace_objects: Option<std::sync::Arc<dyn workspace_objects::WorkspaceObjects>>,
     queue_version_purge: bool,
     /// Where maintenance's next batches start: pending datasets, unclaimed folds.
@@ -187,6 +192,7 @@ impl Store {
             updates: tokio::sync::broadcast::Sender::new(256),
             blob_dir: None,
             objects: None,
+            encrypt_model_writes: false,
             workspace_objects: None,
             queue_version_purge: false,
             fold_cursor: Default::default(),

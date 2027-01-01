@@ -139,6 +139,11 @@ impl Store {
         }
         let (id, outcome) = self.insert_import(&tx, ws, payload, key).await?;
         if outcome == WriteOutcome::Created {
+            if let Some(ds) = payload["dataset_id"].as_str() {
+                if self.inline_only(&tx, ds).await? {
+                    return Err(StoreError::EncryptedDataset);
+                }
+            }
             self.check_admission(&tx, ws, "import").await?;
         }
         tx.commit().await?;
@@ -227,7 +232,14 @@ impl Store {
         let finished = if let (WriteOutcome::Created, Some(rows)) = (outcome, rows) {
             // The import job already owns the retry key.
             let (dataset, append) = self
-                .append_batch(&tx, ws, &ds, rows, (None, None), false)
+                .append_batch(
+                    &tx,
+                    ws,
+                    &ds,
+                    rows,
+                    (None, None),
+                    crate::datasets::Append::Inline,
+                )
                 .await?;
             // Wait for the matching rows, even if a newer push owns the head.
             let version = match append {
@@ -268,6 +280,9 @@ impl Store {
             Some(Finished::read(&saved, Failure::JobError)?)
         } else {
             if outcome == WriteOutcome::Created {
+                if self.inline_only(&tx, &ds).await? {
+                    return Err(StoreError::EncryptedDataset);
+                }
                 self.check_admission(&tx, ws, "import").await?;
             } else if outcome == WriteOutcome::Duplicate
                 && payload.get("dataset_metadata").is_some()
@@ -687,7 +702,7 @@ impl Store {
                 let sha = digest(req, "upload_id")?;
                 let key = job_blob(ws, id, attempt, &sha);
                 let bytes = self.objects()?.head(&key).await? as i64;
-                let dest = if self.workspace_objects.is_some() {
+                let dest = if self.model_writer().is_some() {
                     self.commit_upload(
                         ws,
                         crate::workspace_objects::ObjectKind::Artifact,

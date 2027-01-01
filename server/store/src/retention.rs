@@ -102,6 +102,16 @@ impl Store {
         if self.queue_version_purge && uuid::Uuid::parse_str(ws).is_ok() {
             crate::purge::record_deletion(tx, ws, id).await?;
         }
+        // Preserve the immutable version for trusted cleanup. Legacy blob
+        // maintenance selects only due entries and cannot delete these objects.
+        tx.execute(
+            "INSERT INTO grad_content_cleanup(key,queued_at)
+             SELECT key,'infinity'::timestamptz FROM grad_dataset_parts
+             WHERE dataset_id=$1 AND starts_with(key,'/encrypted/')
+             ON CONFLICT (key) DO NOTHING",
+            &[&id],
+        )
+        .await?;
         tx.execute("INSERT INTO grad_content_cleanup(key)
           SELECT CASE WHEN position('/' in key)=0 THEN $2||'/'||key ELSE key END
           FROM grad_dataset_parts WHERE dataset_id=$1 AND key IS NOT NULL AND NOT starts_with(key,'/encrypted/')
