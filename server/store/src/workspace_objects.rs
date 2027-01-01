@@ -298,8 +298,10 @@ async fn bounded_download(
 }
 
 impl Store {
-    /// Enable publication only on a trusted store with compatible model consumers.
-    pub fn with_encrypted_model_writes(
+    // A worker cannot resume from a private object reference yet. Keep the
+    // writer available only to store tests until authenticated delivery lands.
+    #[cfg(test)]
+    pub(crate) fn with_encrypted_model_writes(
         mut self,
         objects: Arc<dyn WorkspaceObjects>,
     ) -> Result<Self, StoreError> {

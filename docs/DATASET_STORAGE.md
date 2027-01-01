@@ -89,8 +89,10 @@ adapter, trusted version cleanup and reconciliation of failed publications.
 ## Model storage on the same isolated store
 
 Installing the reader leaves existing artifact and checkpoint writers unchanged.
-Only `Store::with_encrypted_model_writes` enables encrypted publication. On this
-store, training results, artifact imports, trainer exports and
+Only store tests can enable encrypted model publication. The
+`Store::with_encrypted_model_writes` constructor is excluded from normal builds
+until workers can restore encrypted checkpoints. In these tests, training
+results, artifact imports, trainer exports and
 run, trainer and device checkpoints store immutable references in
 `grad_artifacts.storage_key`. The same pending entries protect model uploads.
 Sequential checkpoint retries reuse the existing version. Racing uploads
@@ -127,7 +129,7 @@ unsupported later, the claim fails that run so the next poll can advance.
 An active attempt can keep running after saving an encrypted checkpoint.
 A new attempt that requires encrypted state fails explicitly and preserves
 the latest checkpoint. It cannot rewind to an older plaintext checkpoint.
-Keep this writer off anywhere automatic recovery is required.
+This is a release blocker for enabling the writer.
 
 Checkpoint expiry records immutable references for trusted reconciliation.
 On versioned stores, a published encrypted checkpoint can qualify its exact
