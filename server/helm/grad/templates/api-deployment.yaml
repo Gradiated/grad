@@ -4,6 +4,9 @@
 {{- $multi := or (gt (int .Values.api.replicaCount) 1) (and $hpa.enabled (gt (int $hpa.maxReplicas) 1)) -}}
 {{- $env := .Values.api.env | default dict -}}
 {{- $delegation := .Values.cloud.delegationCAConfigMap -}}
+{{- if and .Values.cloud.tokenUrl (regexMatch `(?i)^https?://auth\.gradiated(\.svc(\.cluster\.local)?)?\.?([:/?#]|$)` (trim (default "" .Values.cloud.tokenEndpointAudience))) -}}
+{{- fail "Keep cloud.tokenEndpointAudience on the product issuer" -}}
+{{- end -}}
 {{- if or (hasKey $env "GRAD_CLOUD_DELEGATION_CA_FILE") (hasKey $env "GRAD_CLOUD_DELEGATION_ASSERTION_FILE") -}}
 {{- fail "Use cloud.delegationCAConfigMap instead of api.env for private deployment exchange" -}}
 {{- end -}}

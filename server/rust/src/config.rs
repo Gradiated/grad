@@ -228,6 +228,12 @@ impl Config {
         }
         if cloud {
             config.cloud = Some(std::sync::Arc::new(crate::cloud::Cloud::read(&value)?));
+        } else if value("GRAD_CLOUD_DELEGATION_ASSERTION_FILE").is_some()
+            || value("GRAD_CLOUD_DELEGATION_CA_FILE").is_some()
+        {
+            return Err(Invalid(
+                "Private deployment exchange requires AUTH_MODE=cloud",
+            ));
         }
         config.workers = crate::auth::worker_keys(&value)?;
         if let Some(raw) = value("GRAD_PUBLIC_URL") {
@@ -381,6 +387,14 @@ mod tests {
             ("MAINTENANCE_INTERVAL_MS", "99"),
             ("AUTH_MODE", "invalid"),
             ("AUTH_MODE", "cloud"),
+            (
+                "GRAD_CLOUD_DELEGATION_ASSERTION_FILE",
+                "/var/run/delegation/token",
+            ),
+            (
+                "GRAD_CLOUD_DELEGATION_CA_FILE",
+                "/var/run/delegation/ca.crt",
+            ),
             ("ADMIN_API_KEY_HASH", "bad"),
             ("DATABASE_URL", " "),
             ("HOST", ""),

@@ -663,6 +663,11 @@ jobs:
             echo "ok: refuses $why: ${out##*error calling fail: }"
           }
           base=(--set storage.s3Bucket=artifacts --set secrets.databaseUrl="$db")
+          product=("${base[@]}" --set cloud.tokenUrl=https://api.gradiated.com/api/auth/oauth2/token)
+          helm template grad "$chart" "${product[@]}" --set cloud.tokenEndpointAudience=https://example.org/token >/dev/null
+          for host in auth.gradiated.svc auth.gradiated.svc.cluster.local.:3445; do
+            refuses "private audience on product-only installs" "${product[@]}" --set "cloud.tokenEndpointAudience=https://$host/api/auth/oauth2/token"
+          done
           mcp=("${base[@]}" --set api.authMode=cloud,cloud.mcpJwksConfigMap=mcp-public-r1)
           refuses "MCP keys in off mode" "${mcp[@]}"
           refuses "MCP without keys" "${base[@]}" --set api.authMode=cloud,cloud.mcpIssuerMode=compat

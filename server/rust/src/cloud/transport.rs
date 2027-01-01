@@ -91,6 +91,7 @@ pub(super) async fn request_token(
 ) -> Result<Value> {
     // Reopen the projection on every exchange to pick up kubelet rotation.
     use super::deployment_exchange::{projection_allowed, PRIVATE_AUDIENCE};
+    let private = matches!(projection, Assertion::Private(_));
     let (assertion_file, expected) = match projection {
         Assertion::Product(path, audience) => (path, audience),
         Assertion::Private(path) => (path, Some(PRIVATE_AUDIENCE)),
@@ -141,6 +142,8 @@ pub(super) async fn request_token(
                 "Forbidden",
                 if scope == super::deployments::PLAYGROUND_SCOPE {
                     "Cloud declined the playground credential scope. Check the Cloud service configuration."
+                } else if private {
+                    "Cloud declined the requested deployment scope."
                 } else {
                     "The login does not allow this operation."
                 },
