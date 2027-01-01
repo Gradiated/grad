@@ -69,25 +69,53 @@ pub(super) fn projection_allowed(token: &str, expected: Option<&str>) -> bool {
     };
     match expected {
         Some(aud) => audience == aud,
-        None => !audience.trim().is_empty() && !private_audience(audience),
+        None => product_audience_allowed(audience),
     }
 }
 
-fn private_audience(audience: &str) -> bool {
-    // Use the same DNS normalization for bare service names and URI
-    // authorities, including non-HTTP schemes with case-sensitive hosts.
-    let raw = audience.trim();
-    let parsed = reqwest::Url::parse(raw);
-    let authority = parsed
-        .as_ref()
-        .ok()
-        .and_then(|url| url.host_str())
-        .unwrap_or(raw);
-    reqwest::Url::parse(&format!("https://{authority}")).is_ok_and(|url| {
-        let host = url.host_str().unwrap_or_default().trim_end_matches('.');
-        matches!(host, "auth.gradiated" | "auth.gradiated.svc")
-            || host.starts_with("auth.gradiated.svc.")
-    })
+// Check the authority as text before interpreting any port. A malformed port
+// must never turn a reserved service name into an opaque audience. Helm and
+// Grad exercise this contract against the same product-audiences fixture.
+fn product_audience_allowed(raw: &str) -> bool {
+    use regex::Regex;
+    use std::sync::LazyLock;
+
+    static PREFIX: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)^([a-z][a-z0-9+.-]*:)?//").unwrap());
+    static SPECIAL: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)^(https?|wss?|ftp):").unwrap());
+    static LITERAL: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)^([a-z0-9._-]+|\[[0-9a-f:.]+\])(:[0-9]*)?$").unwrap());
+
+    let value = raw.trim();
+    if value.is_empty() || value.chars().any(char::is_control) {
+        return false;
+    }
+    let prefix = PREFIX.find(value);
+    let rest = prefix.map_or(value, |m| &value[m.end()..]);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if SPECIAL.is_match(value) && (prefix.is_none() || authority.is_empty()) {
+        return false;
+    }
+    let host = authority
+        .split(':')
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if matches!(host.as_str(), "auth.gradiated" | "auth.gradiated.svc")
+        || host.starts_with("auth.gradiated.svc.")
+    {
+        return false;
+    }
+    if prefix.is_some() {
+        return authority.is_empty() || LITERAL.is_match(authority);
+    }
+    // Preserve opaque identifiers such as URNs, but reject ambiguous bare hosts.
+    !authority.contains(['%', '@', '\\'])
+        || value
+            .get(..4)
+            .is_some_and(|s| s.eq_ignore_ascii_case("urn:"))
 }
 
 pub(super) fn product_endpoint(endpoint: &reqwest::Url) -> bool {
@@ -283,18 +311,22 @@ mod tests {
     }
 
     #[test]
-    fn product_only_never_forwards_private_audiences() {
-        assert!(projection_allowed(
-            &projected(json!(PRODUCT_AUDIENCE)),
-            None
-        ));
-        for aud in [
-            "urn:service:product",
-            "https://auth.gradiated.com/token",
-            "https://api.example.org/token",
-        ] {
-            assert!(projection_allowed(&projected(json!(aud)), None));
+    fn product_projection_matches_helm() {
+        for case in include_str!("../../tests/fixtures/product-audiences.txt").lines() {
+            let (result, encoded) = case.split_once(' ').unwrap();
+            let aud: String = serde_json::from_str(encoded).unwrap();
+            for value in [json!(aud), json!([aud])] {
+                assert_eq!(
+                    projection_allowed(&projected(value), None),
+                    result == "allow",
+                    "{case}"
+                );
+            }
         }
+    }
+
+    #[test]
+    fn product_only_never_forwards_private_audiences() {
         for aud in [
             json!(PRIVATE_AUDIENCE),
             json!([PRIVATE_AUDIENCE]),

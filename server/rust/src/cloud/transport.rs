@@ -100,6 +100,10 @@ pub(super) async fn request_token(
         .await
         .map_err(|_| Problem::unavailable())?;
     if !projection_allowed(&assertion, expected) {
+        static WARN: std::sync::Once = std::sync::Once::new();
+        WARN.call_once(|| {
+            eprintln!("Cloud rejected a local assertion before exchange. Check the projected token and its single destination audience.");
+        });
         return Err(Problem::unavailable());
     }
     let mut form = vec![

@@ -4,16 +4,20 @@
 {{- $multi := or (gt (int .Values.api.replicaCount) 1) (and $hpa.enabled (gt (int $hpa.maxReplicas) 1)) -}}
 {{- $env := .Values.api.env | default dict -}}
 {{- $delegation := .Values.cloud.delegationCAConfigMap -}}
-{{- $audience := trim (default "" .Values.cloud.tokenEndpointAudience) -}}
 {{- if .Values.cloud.tokenUrl -}}
-{{- if regexMatch `(?i)^([a-z][a-z0-9+.-]*://|https?:|//)` $audience -}}
-{{- /* Require a literal host before comparing it. Rust normalizes encoded hostnames. */ -}}
-{{- if not (regexMatch `(?i)^([a-z][a-z0-9+.-]*:)?//([a-z0-9._-]+|\[[0-9a-f:.]+\])(:[0-9]*)?([/?#]|$)` $audience) -}}
-{{- fail "Use a plain DNS name or IP address in cloud.tokenEndpointAudience" -}}
-{{- end -}}
-{{- end -}}
-{{- if regexMatch `(?i)^(([a-z][a-z0-9+.-]*:)?//)?auth\.gradiated(\.svc(\.[^:/?#]*)?)?\.*([:/?#]|$)` $audience -}}
+{{- /* Match product_audience_allowed in Grad. Check the name independently of the port. */ -}}
+{{- $audience := trim (default "" .Values.cloud.tokenEndpointAudience) -}}
+{{- $prefix := regexFind `(?i)^([a-z][a-z0-9+.-]*:)?//` $audience -}}
+{{- $authority := regexFind `^[^/?#]*` (trimPrefix $prefix $audience) -}}
+{{- $host := lower (regexReplaceAll `\.+$` (first (splitList ":" $authority)) "") -}}
+{{- if or (eq $host "auth.gradiated") (eq $host "auth.gradiated.svc") (hasPrefix "auth.gradiated.svc." $host) -}}
 {{- fail "Keep cloud.tokenEndpointAudience on the product issuer" -}}
+{{- end -}}
+{{- $missingHost := and (regexMatch `(?i)^(https?|wss?|ftp):` $audience) (or (not $prefix) (not $authority)) -}}
+{{- $badHost := and $prefix $authority (not (regexMatch `(?i)^([a-z0-9._-]+|\[[0-9a-f:.]+\])(:[0-9]*)?$` $authority)) -}}
+{{- $badBare := and (not $prefix) (not (hasPrefix "urn:" (lower $audience))) (regexMatch `[%@\\]` $authority) -}}
+{{- if or (not $audience) (regexMatch `\p{Cc}` $audience) $missingHost $badHost $badBare -}}
+{{- fail "Invalid cloud.tokenEndpointAudience" -}}
 {{- end -}}
 {{- end -}}
 {{- if or (hasKey $env "GRAD_CLOUD_DELEGATION_CA_FILE") (hasKey $env "GRAD_CLOUD_DELEGATION_ASSERTION_FILE") -}}
