@@ -314,6 +314,8 @@ async fn launch(
     ];
     let mut eval = Command::new(&native);
     eval.args(["worker", "--kinds", "eval"])
+        .env_remove("GRAD_WORKER_TOKEN")
+        .env_remove("GRAD_WORKER_TOKEN_FILE")
         .envs(worker_env)
         .env("GRAD_WORKER_ID", "harness-eval-worker")
         .env("GRAD_LEASE_SECONDS", "30");
@@ -336,6 +338,8 @@ async fn launch(
     let mut worker = Command::new(python);
     worker
         .args(["-m", "grad_trainer.worker"])
+        .env_remove("GRAD_WORKER_TOKEN")
+        .env_remove("GRAD_WORKER_TOKEN_FILE")
         .current_dir(trainer)
         .envs(worker_env)
         .env("PYTHONPATH", ".")
@@ -360,7 +364,9 @@ async fn launch(
         if args.worker != "none" {
             worker.env("GRAD_WORKER_KINDS", "train,trainer");
             processes.spawn(&mut worker)?;
-            worker.env("GRAD_WORKER_KINDS", "import,dataset");
+            worker
+                .env_remove("GRAD_WORKER_METRICS_PORT")
+                .env("GRAD_WORKER_KINDS", "import,dataset");
         }
         // With --worker none, run folds only as before.
         worker

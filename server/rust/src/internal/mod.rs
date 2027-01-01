@@ -8,7 +8,7 @@ mod shared_run;
 pub(crate) use kubernetes::{token_reviews, TokenReviews};
 
 use crate::{
-    auth::Worker,
+    auth::{source_kind, training_capable, Worker},
     error::{Problem, Result},
     AppState, ServerError,
 };
@@ -47,6 +47,12 @@ fn valid_kinds(kinds: &[String]) -> bool {
                 "train" | "trainer" | "dataset" | "eval" | "import"
             )
         })
+}
+
+// Evaluate the whole issuer grant, even when a lease requests just one kind.
+fn can_issue(kinds: &[String], requested: &str, cloud: bool) -> bool {
+    kinds.iter().any(|k| k == requested)
+        && !(cloud && source_kind(requested) && training_capable(kinds))
 }
 
 pub(crate) struct WorkerAuth {
@@ -135,6 +141,21 @@ impl WorkerAuth {
         })
     }
 
+    // Existing leases may predate the Cloud restriction. Trust only a current,
+    // dedicated source issuer for imports and folds, even on a split lease.
+    fn scope_lease(&self, mut grant: Grant, cloud: bool) -> Grant {
+        if cloud && grant.kinds.iter().any(|k| source_kind(k)) {
+            let issuer = grant
+                .issuer
+                .strip_prefix("orchestrator:")
+                .and_then(|label| self.orchestrators.iter().find(|o| o.label == label));
+            grant.kinds.retain(|k| {
+                !source_kind(k) || issuer.is_some_and(|o| can_issue(&o.kinds, k, cloud))
+            });
+        }
+        grant
+    }
+
     pub(crate) async fn authenticate(
         &self,
         state: &AppState,
@@ -142,6 +163,7 @@ impl WorkerAuth {
     ) -> Result<Worker> {
         let token = token(headers)?;
         let digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+        let cloud = state.cloud.is_some();
         let mut failure = None;
         for mode in &self.modes {
             let result = match mode {
@@ -160,13 +182,13 @@ impl WorkerAuth {
                     .store
                     .worker_grant(&hex::encode(digest))
                     .await
-                    .map(|g| g.map(|grant| Worker::leased(grant, digest)))
+                    .map(|g| g.map(|grant| Worker::leased(self.scope_lease(grant, cloud), digest)))
                     .map_err(|_| Problem::unavailable()),
                 Mode::Lease => continue,
                 Mode::Kubernetes(reviewer) => reviewer.authenticate(token, digest).await,
             };
             match result {
-                Ok(Some(worker)) => return Ok(worker.for_deployment(state.cloud.is_some())),
+                Ok(Some(worker)) => return Ok(worker.for_deployment(cloud)),
                 Ok(None) => {}
                 Err(e) => failure = Some(e),
             }
@@ -261,4 +283,47 @@ pub(crate) fn listener(
             .layer(middleware::from_fn(crate::error::envelope))
             .with_state(state.clone()),
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cloud_source_leases_require_a_current_non_training_issuer() {
+        let auth = WorkerAuth {
+            modes: vec![Mode::Lease],
+            orchestrators: ["train", "trainer", "import", "dataset"]
+                .into_iter()
+                .map(|kind| Orchestrator {
+                    label: kind.into(),
+                    sha256: String::new(),
+                    kinds: if matches!(kind, "train" | "trainer") {
+                        vec![kind.into(), "import".into(), "dataset".into()]
+                    } else {
+                        vec![kind.into()]
+                    },
+                })
+                .collect(),
+        };
+        let scope = |issuer: &str, cloud| {
+            auth.scope_lease(
+                Grant {
+                    issuer: format!("orchestrator:{issuer}"),
+                    host: "fixture".into(),
+                    lease: "prior".into(),
+                    kinds: vec!["import".into(), "dataset".into()],
+                    gpu_memory_gb: None,
+                },
+                cloud,
+            )
+            .kinds
+        };
+        for issuer in ["train", "trainer", "removed"] {
+            assert!(scope(issuer, true).is_empty());
+            assert_eq!(scope(issuer, false), ["import", "dataset"]);
+        }
+        assert_eq!(scope("import", true), ["import"]);
+        assert_eq!(scope("dataset", true), ["dataset"]);
+    }
 }

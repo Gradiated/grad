@@ -248,10 +248,19 @@ Platform workers authenticate `/v1/trainer-jobs/*` requests using `GRAD_WORKER_T
 In Cloud mode, any credential granting `train` or `trainer` loses `import` and
 `dataset` access, including the legacy all-kinds worker key. This applies to
 static, Kubernetes and leased workers regardless of the job kinds they request.
-Before upgrading, provision a separate trusted CPU identity for imports and
-dataset folds. Drain existing mixed-worker imports and verify a new CPU claim
-before rolling the API. Keep provider credentials and import-only grants off
-external GPUs. Self-hosted workers keep their configured job kinds.
+Cloud also rejects import and fold leases from training-capable orchestrators,
+even for a separate lease on the same host. Existing source leases require a
+currently configured issuer with the matching kind and no training permissions.
+Self-hosted workers keep their configured job kinds.
+
+Before upgrading Cloud, provision a separate trusted CPU identity for imports
+and dataset folds. For leases, use a dedicated orchestrator with a distinct
+label. Keep its credentials and grants off external GPUs. Verify that the CPU
+pool can claim both kinds. Stop new imports and folds on mixed workers, then
+wait for all their in-flight imports and folds to finish, including those on
+split leases from training orchestrators. Roll the API only after both counts
+reach zero. Otherwise the upgraded API rejects their heartbeats and completions
+with HTTP 403, leaving jobs pending until lease expiry.
 
 Lease token API (on `INTERNAL_PORT` with an orchestrator bearer key from `GRAD_ORCHESTRATOR_KEYS_JSON`):
 

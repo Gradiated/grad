@@ -74,7 +74,11 @@ async fn issue(
             "Invalid worker lease, host, memory or job kinds.",
         ));
     }
-    if req.kinds.iter().any(|k| !kinds.contains(k)) {
+    if req
+        .kinds
+        .iter()
+        .any(|k| !can_issue(&kinds, k, state.cloud.is_some()))
+    {
         return Err(Problem::new(
             StatusCode::FORBIDDEN,
             "job_kind_forbidden",

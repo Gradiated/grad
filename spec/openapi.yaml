@@ -6815,8 +6815,10 @@ components:
           default:
             - train
             - import
-          description: Job kinds to claim. Send an empty array after draining to withdraw worker availability without claiming or
-            releasing any job.
+          description: Job kinds to claim. Cloud excludes `import` and `dataset` for credentials or lease issuers with
+            `train` or `trainer` access, even if only source jobs are requested. A nonempty request with no authorized
+            kinds returns HTTP 403 (`job_kind_forbidden`). Send an empty array after draining to withdraw worker
+            availability without claiming or releasing any job.
         recipes:
           type: array
           items:
@@ -6846,7 +6848,7 @@ components:
           description: What the worker supports beyond the base protocol. Provider syncs go only to workers declaring
             `source_merge_sync`; train, eval and dataset jobs (which read dataset records) only to workers declaring
             `dataset_provider_snapshots`, and exports also need `export_include_raw`. The portable_sft_v1 capability
-            restricts training to SFT on server-approved models and permits import and dataset jobs. A
+            restricts training to SFT on server-approved models and supports import and dataset jobs only when authorized. A
             local_cpu_fallback worker leaves training and interactive trainer jobs to compatible online GPUs when they
             fit. Jobs up to 4 GB can use the CPU when those GPUs are busy. Unknown values are ignored.
       required:

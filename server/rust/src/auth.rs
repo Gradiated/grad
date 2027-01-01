@@ -200,13 +200,22 @@ pub(crate) struct Worker {
     pub kinds: Vec<String>,
 }
 
+pub(crate) fn training_capable(kinds: &[String]) -> bool {
+    kinds
+        .iter()
+        .any(|k| matches!(k.as_str(), "train" | "trainer"))
+}
+
+pub(crate) fn source_kind(kind: &str) -> bool {
+    matches!(kind, "import" | "dataset")
+}
+
 impl Worker {
     // Use the entire authenticated grant before considering any request fields.
     // An import also implies dataset access, so remove both permissions together.
     pub(crate) fn for_deployment(mut self, cloud: bool) -> Self {
-        if cloud && (self.allows("train") || self.allows("trainer")) {
-            self.kinds
-                .retain(|kind| !matches!(kind.as_str(), "import" | "dataset"));
+        if cloud && training_capable(&self.kinds) {
+            self.kinds.retain(|kind| !source_kind(kind));
         }
         self
     }

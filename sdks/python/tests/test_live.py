@@ -23,6 +23,7 @@ import tempfile
 import textwrap
 import unittest
 import urllib.request
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, ClassVar
 from unittest import mock
@@ -469,6 +470,22 @@ class CloudReferenceLiveTests(_LiveCase):
 
     cloud = True
     worker = "reference"
+
+    def test_cloud_training_orchestrator_cannot_split_lease_kinds(self) -> None:
+        headers = {"Authorization": f"Bearer {self.stack.info['orchestrator_key']}"}
+        expires = (datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat()
+        with httpx.Client(base_url=self.stack.info["internal_url"], headers=headers) as issuer:
+            for kinds in (["train"], ["import"], ["train", "import"]):
+                reply = issuer.post("/internal/v1/worker-tokens", json={
+                    "host_id": "test-gpu", "lease_id": "-".join(kinds),
+                    "kinds": kinds, "expires_at": expires,
+                })
+                if kinds == ["train"]:
+                    self.assertEqual(reply.status_code, 201)
+                    self.assertEqual(reply.json()["kinds"], kinds)
+                else:
+                    self.assertEqual(reply.status_code, 403)
+                    self.assertEqual(reply.json()["code"], "job_kind_forbidden")
 
     def test_cloud_training_identity_cannot_claim_imports_or_folds(self) -> None:
         # The synthetic legacy key is still accepted for training. Requesting
