@@ -3,12 +3,15 @@
 {{- $hpa := .Values.api.autoscaling -}}
 {{- $multi := or (gt (int .Values.api.replicaCount) 1) (and $hpa.enabled (gt (int $hpa.maxReplicas) 1)) -}}
 {{- $env := .Values.api.env | default dict -}}
-{{- $mcp := ne .Values.cloud.mcpIssuerMode "off" -}}
+{{- $mcp := ne (default "off" .Values.cloud.mcpIssuerMode) "off" -}}
 {{- if or (hasKey $env "GRAD_CLOUD_MCP_ISSUER_MODE") (hasKey $env "GRAD_CLOUD_MCP_JWKS_FILE") -}}
 {{- fail "Use cloud.mcpIssuerMode and cloud.mcpJwksConfigMap instead of api.env for MCP delegation" -}}
 {{- end -}}
 {{- if ne $mcp (not (empty .Values.cloud.mcpJwksConfigMap)) -}}
 {{- fail "cloud.mcpJwksConfigMap must be set exactly when cloud.mcpIssuerMode is compat or private-only" -}}
+{{- end -}}
+{{- if and $mcp (hasKey $env "AUTH_MODE") -}}
+{{- fail "Private MCP delegation requires api.authMode without an api.env.AUTH_MODE override" -}}
 {{- end -}}
 {{- if and $mcp (ne .Values.api.authMode "cloud") -}}
 {{- fail "Private MCP delegation requires api.authMode=cloud" -}}

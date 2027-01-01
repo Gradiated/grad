@@ -668,6 +668,9 @@ jobs:
           refuses "MCP without keys" "${base[@]}" --set api.authMode=cloud,cloud.mcpIssuerMode=compat
           refuses "MCP outside Cloud" "${mcp[@]}" --set api.authMode=api_key,cloud.mcpIssuerMode=compat
           refuses "MCP override" "${mcp[@]}" --set cloud.mcpIssuerMode=private-only --set-string api.env.GRAD_CLOUD_MCP_ISSUER_MODE=compat
+          refuses "MCP auth mode override" "${mcp[@]}" --set cloud.mcpIssuerMode=compat --set-string api.env.AUTH_MODE=api_key
+          helm template grad "$chart" "${base[@]}" --set cloud.mcpIssuerMode=null --show-only templates/api-deployment.yaml > "$RUNNER_TEMP/mcp-off.yaml"
+          if grep -Fq 'GRAD_CLOUD_MCP_' "$RUNNER_TEMP/mcp-off.yaml"; then echo "Missing MCP mode must default to off"; exit 1; fi
           for mode in compat private-only; do
             helm template grad "$chart" "${mcp[@]}" --set cloud.mcpIssuerMode="$mode" --show-only templates/api-deployment.yaml > "$RUNNER_TEMP/mcp.yaml"
             grep -Fq "GRAD_CLOUD_MCP_ISSUER_MODE, value: \"$mode\"" "$RUNNER_TEMP/mcp.yaml"
