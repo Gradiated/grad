@@ -140,7 +140,7 @@ impl Uploads {
 fn read_inline(reader: impl Read, size: u64) -> Result<Vec<u8>> {
     if size > MAX_BYTES {
         return Err(Problem::invalid(
-            "Local inline imports support up to 128 MiB.",
+            "Local inline processing supports staged uploads up to 128 MiB.",
         ));
     }
     // Read one extra byte to detect growth without buffering the rest.

@@ -56,7 +56,6 @@ fn grants_kind(kinds: &[String], requested: &str, cloud: bool) -> bool {
 }
 
 pub(crate) struct WorkerAuth {
-    internal_port: Option<u16>,
     modes: Vec<Mode>,
     orchestrators: Vec<Orchestrator>,
 }
@@ -136,19 +135,7 @@ impl WorkerAuth {
         if !unique.contains("lease") {
             orchestrators.clear();
         }
-        let internal_port = std::env::var("INTERNAL_PORT")
-            .ok()
-            .map(|port| {
-                port.parse::<u16>()
-                    .ok()
-                    .filter(|n| *n > 0)
-                    .ok_or(ServerError::Configuration(
-                        "INTERNAL_PORT must be between 1 and 65535",
-                    ))
-            })
-            .transpose()?;
         Ok(Self {
-            internal_port,
             modes,
             orchestrators,
         })
@@ -182,10 +169,9 @@ impl WorkerAuth {
                 _ => {}
             }
         }
-        // A replica without the issuance listener can still accept a lease
-        // minted by another replica sharing the store.
-        Ok(!issuers.is_empty()
-            && (self.internal_port.is_some() || store.has_live_import_lease(&issuers).await?))
+        // A configured issuer can mint a lease without having issued one.
+        // All replicas use the shared lease state regardless of listener placement.
+        Ok(!issuers.is_empty() && store.has_live_import_lease(&issuers).await?)
     }
 
     // Intersect existing Cloud leases with the issuer's current authority.
@@ -302,9 +288,16 @@ impl Worker {
 pub(crate) fn listener(
     state: &AppState,
 ) -> std::result::Result<Option<(u16, Router)>, ServerError> {
-    let Some(port) = state.worker_auth.internal_port else {
+    let Ok(port) = std::env::var("INTERNAL_PORT") else {
         return Ok(None);
     };
+    let port = port
+        .parse::<u16>()
+        .ok()
+        .filter(|n| *n > 0)
+        .ok_or(ServerError::Configuration(
+            "INTERNAL_PORT must be between 1 and 65535",
+        ))?;
     let lease = !state.worker_auth.orchestrators.is_empty();
     if !lease && state.cloud.is_none() {
         return Err(ServerError::Configuration(
@@ -335,7 +328,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn cloud_uploads_recognize_dedicated_importers_across_enabled_modes() {
+    async fn cloud_uploads_recognize_dedicated_kubernetes_importers() {
         let store = grad_store::Store::connect_lazy("postgres://127.0.0.1:1/unused").unwrap();
         let legacy = [WorkerKey {
             hash: [0; 32],
@@ -348,8 +341,7 @@ mod tests {
         ] {
             let accounts = serde_json::json!({"cpu/importer": kinds});
             let reviewer = kubernetes::Reviewer::new(&accounts.to_string()).unwrap();
-            let mut auth = WorkerAuth {
-                internal_port: Some(9000),
+            let auth = WorkerAuth {
                 modes: vec![Mode::Static, Mode::Kubernetes(Arc::new(reviewer))],
                 orchestrators: vec![],
             };
@@ -359,30 +351,15 @@ mod tests {
                 "Kubernetes {kinds:?}"
             );
             assert!(!auth.has_importer(&[], false, &store).await.unwrap());
-            auth.modes = vec![Mode::Static, Mode::Lease];
-            auth.orchestrators.push(Orchestrator {
-                label: "cpu".into(),
-                sha256: String::new(),
-                kinds: kinds.iter().map(|k| k.to_string()).collect(),
-            });
-            assert_eq!(
-                auth.has_importer(&legacy, true, &store).await.unwrap(),
-                expected,
-                "lease {kinds:?}"
-            );
-            assert!(!auth.has_importer(&[], false, &store).await.unwrap());
-            auth.modes = vec![Mode::Static];
-            assert!(!auth.has_importer(&legacy, true, &store).await.unwrap());
         }
     }
 
     #[tokio::test]
-    async fn local_uploads_without_issuance_require_a_live_import_lease() {
+    async fn local_uploads_require_a_live_lease_from_a_dedicated_import_issuer() {
         crate::tests::isolated_database(|url, _| async move {
             let store = grad_store::Store::connect(&url).await.unwrap();
             store.migrate().await.unwrap();
-            let auth = WorkerAuth {
-                internal_port: None,
+            let mut auth = WorkerAuth {
                 modes: vec![Mode::Lease],
                 orchestrators: vec![Orchestrator {
                     label: "cpu".into(),
@@ -410,6 +387,14 @@ mod tests {
                     .unwrap();
                 assert_eq!(auth.has_importer(&[], true, &store).await.unwrap(), id == 4);
             }
+            assert!(!auth.has_importer(&[], false, &store).await.unwrap());
+            auth.orchestrators[0].kinds.push("trainer".into());
+            assert!(!auth.has_importer(&[], true, &store).await.unwrap());
+            auth.orchestrators[0].kinds.pop();
+            auth.modes = vec![Mode::Static];
+            assert!(!auth.has_importer(&[], true, &store).await.unwrap());
+            auth.modes = vec![Mode::Lease];
+            assert!(auth.has_importer(&[], true, &store).await.unwrap());
             store
                 .revoke_worker_tokens("orchestrator:cpu", "4")
                 .await
@@ -422,7 +407,6 @@ mod tests {
     #[test]
     fn cloud_source_leases_require_a_current_non_training_issuer() {
         let auth = WorkerAuth {
-            internal_port: None,
             modes: vec![Mode::Lease],
             orchestrators: ["train", "trainer", "import", "dataset"]
                 .into_iter()

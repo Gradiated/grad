@@ -255,6 +255,20 @@ its leases when replicas load the new configuration. Drain affected work before
 narrowing or removing an issuer. Revoke old leases before reusing its label.
 Self-hosted workers keep their configured job kinds.
 
+Before upgrading a Cloud deployment with `lease` in `GRAD_WORKER_AUTH`,
+configure the same `GRAD_ORCHESTRATOR_KEYS_JSON` on **every API replica**,
+including those without `INTERNAL_PORT`. Each replica verifies the issuer
+label and permissions on claims and heartbeats. A replica missing the issuer
+rejects its leases with HTTP 401. Keep the issuance listener private and
+enable it only where needed.
+
+For local Cloud storage with leased importers only, keep a dedicated CPU
+import lease active before accepting uploads. All replicas check the shared
+lease table, regardless of `INTERNAL_PORT`. Without a valid import lease,
+eligible uploads use inline processing and files over 128 MiB receive HTTP
+422. This limit does not apply to queued imports. A live lease alone does
+not confirm that the CPU worker is healthy.
+
 Cloud rejects `GRAD_LOCAL_WORKER=1` at startup because the embedded worker
 combines training and imports. Disable it and provision separate pools before
 upgrading. Set GPU autoscalers to `/metrics/queue?kinds=train` and CPU import
