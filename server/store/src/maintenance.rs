@@ -123,6 +123,12 @@ impl Store {
                    (SELECT workspace_id,id FROM grad_artifacts WHERE kind='checkpoint'
                     AND expired_at IS NULL AND expires_at<=now() ORDER BY expires_at
                     LIMIT 64 FOR UPDATE SKIP LOCKED) RETURNING storage_key
+                 ), encrypted AS (
+                   -- Keep the exact version for trusted reconciliation, never the legacy collector.
+                   INSERT INTO grad_content_cleanup(key,queued_at)
+                   SELECT DISTINCT storage_key,'infinity'::timestamptz FROM expired
+                   WHERE starts_with(storage_key,'/encrypted/') ORDER BY storage_key
+                   ON CONFLICT (key) DO NOTHING
                  ), checkpoints AS (
                    INSERT INTO grad_content_cleanup(key)
                    -- One-slash keys are reserved for legacy local dataset parts.

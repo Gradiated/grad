@@ -308,6 +308,24 @@ impl Store {
             .map_err(|_| StoreError::InvalidRecord)?
             .try_into()
             .map_err(|_| StoreError::InvalidRecord)?;
+        if self.model_writer().is_some() {
+            if let Some(existing) = self.db().await?.query_opt(
+                "SELECT id,sha256,expired_at IS NOT NULL OR coalesce(expires_at<=now(),false)
+                 FROM grad_artifacts WHERE workspace_id=$1 AND run_id=$2 AND attempt=1 AND step=$3 AND kind='checkpoint'",
+                &[&ws,&run,&step],
+            ).await? {
+                if existing.try_get::<_,bool>(2)? {
+                    return Err(StoreError::CheckpointExpired);
+                }
+                if existing.try_get::<_, &str>(1)? != sha {
+                    return Err(StoreError::CheckpointExists);
+                }
+                return self.checkpoint(ws, existing.try_get(0)?, None).await.map_err(|e| match e {
+                    StoreError::Conflict => StoreError::CheckpointExpired,
+                    other => other,
+                });
+            }
+        }
         let objects = self.objects()?;
         let size = objects.head(staged).await?;
         let (key, pending) = if self.model_writer().is_some() {

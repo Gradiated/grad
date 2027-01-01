@@ -33,18 +33,39 @@ struct Blob {
 }
 
 impl Store {
-    async fn trainer_upload(&self, id: &str, request: &Value, kind: ObjectKind) -> Result<Blob> {
-        let workspace = self.trainer_lease(id, request).await?;
+    async fn trainer_upload(
+        &self,
+        workspace: &str,
+        id: &str,
+        request: &Value,
+        kind: ObjectKind,
+    ) -> Result<Blob> {
         let sha = text(request, "upload_id")?;
         if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(StoreError::InvalidFilter);
         }
-        let key = crate::queue::job_blob(&workspace, id, int(request, "attempt")?, sha);
+        let key = crate::queue::job_blob(workspace, id, int(request, "attempt")?, sha);
         if self.model_writer().is_some() {
+            if kind == ObjectKind::Checkpoint {
+                if let Some(row) = self.db().await?.query_opt(
+                    "SELECT storage_key,sha256,size_bytes FROM grad_artifacts WHERE workspace_id=$1
+                     AND trainer_id=$2 AND kind='checkpoint' AND trainer_seq=$3",
+                    &[&workspace,&id,&int(request,"seq")?],
+                ).await? {
+                    if row.try_get::<_,&str>(1)? != sha {
+                        return Err(StoreError::InvalidFilter);
+                    }
+                    return Ok(Blob { key: row.try_get(0)?, pending: None, sha: sha.into(), size: row.try_get(2)? });
+                }
+            }
             let size = self.objects()?.head(&key).await? as i64;
             let object = self
-                .stage_model_upload(&workspace, kind, &key, sha, size)
-                .await?;
+                .stage_model_upload(workspace, kind, &key, sha, size)
+                .await
+                .map_err(|err| match err {
+                    StoreError::Conflict => StoreError::InvalidFilter,
+                    other => other,
+                })?;
             return Ok(Blob {
                 key: object.key().to_owned(),
                 pending: Some(object),
@@ -71,8 +92,9 @@ impl Store {
     }
 
     pub async fn save_trainer_state(&self, id: &str, body: &Value) -> Result<Value> {
+        let workspace = self.trainer_lease(id, body).await?;
         let blob = self
-            .trainer_upload(id, body, ObjectKind::Checkpoint)
+            .trainer_upload(&workspace, id, body, ObjectKind::Checkpoint)
             .await?;
         let mut client = self.db().await?;
         let tx = client.transaction().await?;
@@ -105,8 +127,17 @@ impl Store {
             storage_key,sha256,size_bytes,manifest,attempt,step,expires_at,created_at)
             VALUES($1,$2,'checkpoint',$3,$4,$5,'trainer',$6,$7,$8,$9,$10,$11,now()+$12::bigint*interval '1 second',now())
             ON CONFLICT(trainer_id,trainer_seq) WHERE kind='checkpoint' AND trainer_id IS NOT NULL DO UPDATE SET id=a.id
-            RETURNING jsonb_build_object('checkpoint_id',id,'step',step,'expires_at',expires_at,'name',manifest->'name','metadata',manifest->'user_metadata'),storage_key",
+            RETURNING jsonb_build_object('checkpoint_id',id,'step',step,'expires_at',expires_at,'name',manifest->'name','metadata',manifest->'user_metadata'),storage_key,
+                sha256, expired_at IS NOT NULL OR coalesce(expires_at<=clock_timestamp(),false)",
             &[&new_id("ckpt"),&ws,&id,&seq,&text(&trainer,"model")?,&blob.key,&blob.sha,&blob.size,&manifest,&int(body,"attempt")?,&step,&ttl]).await?;
+        if self.model_writer().is_some() {
+            if row.try_get::<_, bool>(3)? {
+                return Err(StoreError::CheckpointExpired);
+            }
+            if row.try_get::<_, &str>(2)? != blob.sha {
+                return Err(StoreError::InvalidFilter);
+            }
+        }
         if let Some(object) = blob.pending {
             object.publish_if_stored(&tx, row.try_get(1)?).await?;
         }
@@ -127,13 +158,40 @@ impl Store {
         op_id: Option<&str>,
         body: &Value,
     ) -> Result<Value> {
-        let status = text(body, "status")?;
+        let mut status = text(body, "status")?;
         if !matches!(status, "done" | "failed" | "requeue") {
             return Err(StoreError::InvalidFilter);
         }
         let attempt = int(body, "attempt")?;
+        let mut upload_error = None;
         let blob = if status == "done" && body["upload_id"].is_string() {
-            Some(self.trainer_upload(id, body, ObjectKind::Artifact).await?)
+            let workspace = self.trainer_lease(id, body).await?;
+            if self.model_writer().is_some()
+                && self
+                    .db()
+                    .await?
+                    .query_opt(
+                        "SELECT FROM grad_trainer_ops WHERE trainer_id=$1 AND status='running'
+                     AND attempt=$2 AND seq=$3 AND type='export'",
+                        &[&id, &attempt, &seq],
+                    )
+                    .await?
+                    .is_none()
+            {
+                return Ok(json!({"accepted":false}));
+            }
+            match self
+                .trainer_upload(&workspace, id, body, ObjectKind::Artifact)
+                .await
+            {
+                Err(err @ StoreError::EncryptedModelTooLarge) => {
+                    status = "failed";
+                    upload_error =
+                        Some(json!({"code":"encrypted_model_too_large","message":err.to_string()}));
+                    None
+                }
+                other => Some(other?),
+            }
         } else {
             None
         };
@@ -201,8 +259,8 @@ impl Store {
                 None,
                 None,
                 Some(
-                    body.get("error")
-                        .cloned()
+                    upload_error
+                        .or_else(|| body.get("error").cloned())
                         .unwrap_or_else(|| json!({"code":"op_failed","message":"The op failed."})),
                 ),
             )

@@ -698,11 +698,23 @@ impl Store {
         let reclaimed = status == "abandoned" && req["reason"] == "compute_reclaimed";
         let preempted = reclaimed && req["unstarted"] != true;
         match status {
-            "completed" if artifact => {
+            "completed" if artifact => 'model: {
                 let sha = digest(req, "upload_id")?;
                 let key = job_blob(ws, id, attempt, &sha);
-                let bytes = self.objects()?.head(&key).await? as i64;
+                let head = self.objects()?.head(&key);
+                let bytes = if self.model_writer().is_some() {
+                    use crate::workspace_objects::{bounded_model_io, TRANSFER_TIMEOUT};
+                    bounded_model_io(TRANSFER_TIMEOUT, head).await?
+                } else {
+                    head.await?
+                } as i64;
                 let dest = if self.model_writer().is_some() {
+                    if crate::workspace_objects::model_size(bytes).is_err() {
+                        status = "failed";
+                        error = Some("Encrypted artifacts must be between 1 byte and 64 MiB.");
+                        payload["artifact"]["error_code"] = json!("invalid_artifact_size");
+                        break 'model;
+                    }
                     self.stage_model_upload(
                         ws,
                         crate::workspace_objects::ObjectKind::Artifact,
@@ -891,6 +903,16 @@ impl Store {
             }
             _ => return Err(StoreError::InvalidRecord),
         }
+        // The job lock prevents reassignment, but now() is frozen at BEGIN.
+        // Recheck the lease after encrypted storage I/O before publishing.
+        if artifact && req["status"] == "completed" && self.model_writer().is_some() {
+            tx.query_opt(
+                "SELECT FROM grad_jobs WHERE id=$1 AND lease_expires_at>clock_timestamp()",
+                &[&id],
+            )
+            .await?
+            .ok_or(StoreError::Conflict)?;
+        }
         // Attempt numbers fence stale workers and their staged uploads.
         // Extend the retry ceiling instead of reusing a reclaimed attempt.
         let finished = tx.query(&format!("UPDATE grad_jobs SET status=$2,payload=$3,last_error=$4,worker_id=NULL,worker_key=NULL,lease_expires_at=NULL,
@@ -906,7 +928,7 @@ impl Store {
         };
         let finished = Finished::read(&finished, cause)?;
         let failure;
-        let outcome = if status == "failed" && req["status"] == "completed" {
+        let outcome = if !artifact && status == "failed" && req["status"] == "completed" {
             failure = json!({"status":"failed","error":error,"error_code":"dataset_input"});
             &failure
         } else {

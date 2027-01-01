@@ -101,6 +101,8 @@ pub enum StoreError {
     DatasetBusy,
     #[error("encrypted dataset exceeds inline write limits")]
     EncryptedAppendTooLarge,
+    #[error("The encrypted model storage limit is 64 MiB per artifact or checkpoint.")]
+    EncryptedModelTooLarge,
     #[error("operation unavailable for encrypted dataset parts")]
     EncryptedDataset,
     #[error("dataset exceeds preview limits")]

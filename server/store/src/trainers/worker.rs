@@ -40,9 +40,9 @@ impl Store {
             return Ok(None);
         }
         let mut done = maintenance::expire_leases(&tx).await?;
-        let (id, timed) = if let Some(id) =
-            crate::queue::held_job(&tx, "trainer", worker, key).await?
-        {
+        let held = crate::queue::held_job(&tx, "trainer", worker, key).await?;
+        let replay = held.is_some();
+        let (id, timed) = if let Some(id) = held {
             // Retry after a lost response. Keep the attempt, ready state and pending ops.
             tx.execute(
                 "UPDATE grad_jobs SET lease_seconds=$2,
@@ -89,15 +89,23 @@ impl Store {
         {
             return Ok(None);
         }
-        if row.try_get::<_, bool>(1)? {
-            done.add(
-                finish(
-                    &tx,
-                    id,
-                    Some("Starting checkpoint or artifact is unavailable."),
-                )
-                .await?,
-            );
+        let reason = if ["resume", "base"].iter().any(|&field| {
+            job[field]["storage_key"]
+                .as_str()
+                .is_some_and(|k| k.starts_with('/'))
+        }) {
+            if replay {
+                // Saving state must not invalidate an active worker's lease.
+                return Ok(None);
+            }
+            Some("The starting checkpoint or artifact cannot be delivered to a trainer worker.")
+        } else if row.try_get::<_, bool>(1)? {
+            Some("Starting checkpoint or artifact is unavailable.")
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            done.add(finish(&tx, id, Some(reason)).await?);
             outcomes::commit(tx, done).await?;
             timed.record();
             return Ok(None);
@@ -359,6 +367,10 @@ impl Store {
         if row.try_get::<_, bool>(1)? {
             return Err(StoreError::Conflict);
         }
-        Ok(row.try_get(0)?)
+        let adapter: Value = row.try_get(0)?;
+        if text(&adapter, "storage_key")?.starts_with('/') {
+            return Err(StoreError::Unsupported);
+        }
+        Ok(adapter)
     }
 }

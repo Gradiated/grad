@@ -66,7 +66,17 @@ impl Store {
 const PREFIX: &str = "/encrypted/v1/";
 // These bounded inline transfers can run while a publishing transaction
 // holds a row lock. The adapter must also respect earlier grant deadlines.
-const TRANSFER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+pub(crate) const TRANSFER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+pub(crate) const STAGING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+pub(crate) async fn bounded_model_io<T>(
+    limit: std::time::Duration,
+    work: impl std::future::Future<Output = Result<T, StoreError>>,
+) -> Result<T, StoreError> {
+    tokio::time::timeout(limit, work)
+        .await
+        .map_err(|_| StoreError::Unavailable)?
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -238,8 +248,11 @@ async fn read(
 
 // The port buffers whole objects. Larger bundles need a streaming adapter.
 pub(crate) fn model_size(bytes: i64) -> Result<usize, StoreError> {
-    if !(1..=64 * 1024 * 1024).contains(&bytes) {
-        return Err(StoreError::Unsupported);
+    if bytes > 64 * 1024 * 1024 {
+        return Err(StoreError::EncryptedModelTooLarge);
+    }
+    if bytes <= 0 {
+        return Err(StoreError::InvalidFilter);
     }
     Ok(bytes as usize)
 }
@@ -283,6 +296,15 @@ impl Store {
     ) -> Result<Self, StoreError> {
         self.encrypt_model_writes = true;
         self.with_workspace_objects(objects)
+    }
+
+    /// Reject oversized uploads before issuing a staging URL. Completion
+    /// independently verifies actual sizes, including pre-upgrade uploads.
+    pub fn check_model_upload_size(&self, bytes: u64) -> Result<(), StoreError> {
+        if self.model_writer().is_some() {
+            model_size(i64::try_from(bytes).map_err(|_| StoreError::EncryptedModelTooLarge)?)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn model_writer(&self) -> Option<&dyn WorkspaceObjects> {
@@ -334,18 +356,23 @@ impl Store {
     ) -> Result<PendingObject, StoreError> {
         self.model_writer().ok_or(StoreError::Unsupported)?;
         let size = model_size(bytes)?;
-        let mut stream = self.objects()?.stream(key).await?;
-        let mut data = Vec::with_capacity(size);
-        while let Some(chunk) = stream.try_next().await.map_err(|_| StoreError::Storage)? {
-            if chunk.len() > size - data.len() {
+        // A single deadline includes opening the stream, all chunks and the
+        // encrypted upload. A stalled or trickling reader cannot reset it.
+        bounded_model_io(STAGING_TIMEOUT, async {
+            let mut stream = self.objects()?.stream(key).await?;
+            let mut data = Vec::with_capacity(size);
+            while let Some(chunk) = stream.try_next().await.map_err(|_| StoreError::Storage)? {
+                if chunk.len() > size - data.len() {
+                    return Err(StoreError::Conflict);
+                }
+                data.extend_from_slice(&chunk);
+            }
+            if data.len() != size || hash(&data) != sha {
                 return Err(StoreError::Conflict);
             }
-            data.extend_from_slice(&chunk);
-        }
-        if data.len() != size || hash(&data) != sha {
-            return Err(StoreError::Conflict);
-        }
-        self.stage_workspace_object(ws, kind, data).await
+            self.stage_workspace_object(ws, kind, data).await
+        })
+        .await
     }
 }
 
@@ -385,4 +412,17 @@ async fn download_capacity_follows_the_last_buffer_and_rejects_before_fetch() {
         Err(StoreError::Storage)
     ));
     assert_eq!(SLOTS.available_permits(), 1);
+}
+
+#[tokio::test]
+async fn stalled_model_io_is_retryable_and_validation_errors_survive() {
+    let limit = std::time::Duration::from_millis(10);
+    assert!(matches!(
+        bounded_model_io::<()>(limit, std::future::pending()).await,
+        Err(StoreError::Unavailable)
+    ));
+    assert!(matches!(
+        bounded_model_io::<()>(limit, async { Err(StoreError::Conflict) }).await,
+        Err(StoreError::Conflict)
+    ));
 }

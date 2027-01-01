@@ -188,17 +188,27 @@ impl Store {
         } else {
             Timed::claim(&row)?
         };
-        // Validate the immutable base against the same snapshot as the lease,
-        // including on a replay. A broken pin cannot be repaired by retrying.
+        // A private reference must never reach URL signing. Keep the newest
+        // checkpoint intact instead of silently resuming at an older step.
         let base = &job["run"]["resolved_config"]["base_artifact"];
-        if !base.is_null() {
+        let reason = if job["resume"]["storage_key"]
+            .as_str()
+            .is_some_and(|k| k.starts_with('/'))
+        {
+            if replay {
+                // An active attempt may have saved its first checkpoint since
+                // the initial claim. Roll back this renewal without killing it.
+                return Ok(None);
+            }
+            Some("The latest checkpoint cannot be delivered to a training worker.")
+        } else if !base.is_null() {
             let ws = text(&job["run"], "workspace_id")?;
             let sha = text(base, "sha256")?;
             let key = row
                 .try_get::<_, Option<String>>(2)?
                 .map(|key| self.resolve_artifact_key(ws, sha, key))
                 .transpose();
-            let reason = match key {
+            match key {
                 Ok(Some(ref key)) => {
                     job["base"] = json!({"artifact_id":base["id"],"sha256":sha,"storage_key":key});
                     None
@@ -208,24 +218,27 @@ impl Store {
                     Some("The starting artifact cannot be delivered to a training worker.")
                 }
                 Err(err) => return Err(err),
-            };
-            if let Some(reason) = reason {
-                let failed = tx
-                    .query(
-                        &format!(
-                            "UPDATE grad_jobs SET status='failed',finished_at=now(),updated_at=now(),
-                       worker_id=NULL,worker_key=NULL,lease_expires_at=NULL,
-                       last_error=$2 WHERE id=$1{}",
-                            outcomes::returning()
-                        ),
-                        &[&id, &reason],
-                    )
-                    .await?;
-                done.add(Finished::read(&failed, Failure::JobError)?);
-                outcomes::commit(tx, done).await?;
-                timed.record();
-                return Ok(None);
             }
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            crate::checkpoints::pin(&tx, &id).await?;
+            let failed = tx
+                .query(
+                    &format!(
+                        "UPDATE grad_jobs SET status='failed',finished_at=now(),updated_at=now(),
+                   worker_id=NULL,worker_key=NULL,lease_expires_at=NULL,
+                   last_error=$2 WHERE id=$1{}",
+                        outcomes::returning()
+                    ),
+                    &[&id, &reason],
+                )
+                .await?;
+            done.add(Finished::read(&failed, Failure::JobError)?);
+            outcomes::commit(tx, done).await?;
+            timed.record();
+            return Ok(None);
         }
         let max_attempts: i32 = row.try_get(1)?;
         let attempt = integer(&job, "attempt")?;
@@ -421,6 +434,19 @@ impl Store {
             {
                 return Err(StoreError::Conflict);
             }
+            if tx
+                .query_opt(
+                    "SELECT starts_with(storage_key,'/') FROM grad_artifacts
+                 WHERE run_id=$1 AND kind='checkpoint' AND expired_at IS NULL
+                   AND (expires_at IS NULL OR expires_at>now())
+                 ORDER BY step DESC,attempt DESC LIMIT 1",
+                    &[&id],
+                )
+                .await?
+                .is_some_and(|row| row.get::<_, bool>(0))
+            {
+                return Err(StoreError::Unsupported);
+            }
             tx.execute("UPDATE grad_runs SET max_cost_usd=$2,billed_tokens=billed_tokens+attempt_tokens,attempt_tokens=0 WHERE id=$1",&[&id,&cap]).await?;
             tx.execute(&format!("UPDATE grad_jobs SET status='queued',worker_id=NULL,worker_key=NULL,lease_expires_at=NULL,finished_at=NULL,
                 last_error=NULL,failed_attempts=0,preemptions=0,updated_at=now(),payload=payload||{} WHERE id=$1",
@@ -470,17 +496,15 @@ impl Store {
             if row.try_get::<_, bool>(0)? {
                 None
             } else {
-                let stage = self.stage_model_upload(
-                    ws,
-                    crate::workspace_objects::ObjectKind::Checkpoint,
-                    storage,
-                    sha,
-                    bytes,
-                );
                 Some(
-                    tokio::time::timeout(std::time::Duration::from_secs(30), stage)
-                        .await
-                        .map_err(|_| StoreError::Unavailable)??,
+                    self.stage_model_upload(
+                        ws,
+                        crate::workspace_objects::ObjectKind::Checkpoint,
+                        storage,
+                        sha,
+                        bytes,
+                    )
+                    .await?,
                 )
             }
         } else {

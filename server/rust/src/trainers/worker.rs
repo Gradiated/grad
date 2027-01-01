@@ -93,17 +93,23 @@ async fn hydrate(state: &AppState, id: &str, body: &Value, op: &mut Value) -> Re
     }
     if let Some(adapter) = fields.remove("adapter_ref") {
         if let Some(key) = adapter["storage_key"].as_str() {
-            let expired = if let Some(reference) = adapter["checkpoint_id"].as_str() {
+            // Previously queued requests use the same unavailable-adapter
+            // response as an expired checkpoint. Keep the adapter identity.
+            let unavailable = if key.starts_with('/') {
+                true
+            } else if let Some(reference) = adapter["checkpoint_id"].as_str() {
                 let ws = state.store.trainer_lease(id, body).await.map_err(lease)?;
                 match state.store.trainer_adapter(&ws, reference, true).await {
                     Ok(_) => false,
-                    Err(StoreError::NotFound | StoreError::Conflict) => true,
+                    Err(StoreError::NotFound | StoreError::Conflict | StoreError::Unsupported) => {
+                        true
+                    }
                     Err(e) => return Err(e.into()),
                 }
             } else {
                 false
             };
-            let url = if expired {
+            let url = if unavailable {
                 Value::Null
             } else {
                 get_url(state, key).await?.into()

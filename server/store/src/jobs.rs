@@ -630,6 +630,11 @@ impl Store {
         key: &str,
         bytes: u64,
     ) -> Result<(), StoreError> {
+        if let Err(err) = self.check_model_upload_size(bytes) {
+            return self
+                .finish(claim, "failed", Some(&err.to_string()), None, None)
+                .await;
+        }
         let mut payload = crate::device::result_payload(
             &claim.id,
             text(&claim.config, "name")?,
@@ -663,6 +668,21 @@ impl Store {
         path: Option<&Path>,
         examples: Option<&Value>,
     ) -> Result<(), StoreError> {
+        // A pre-upgrade worker can already have an upload. Fail an oversized
+        // result under the normal lease fence, without publishing any bytes.
+        let limit;
+        let (status, error, path) =
+            if let Some(path) = path.filter(|_| self.model_writer().is_some()) {
+                match self.check_model_upload_size(tokio::fs::metadata(path).await?.len()) {
+                    Ok(()) => (status, error, Some(path)),
+                    Err(err) => {
+                        limit = err.to_string();
+                        ("failed", Some(limit.as_str()), None)
+                    }
+                }
+            } else {
+                (status, error, path)
+            };
         let mut bundle = match path {
             Some(path) => Some(
                 self.renew_while(

@@ -51,7 +51,17 @@ async fn resume(
             )
             .await?;
     }
-    Ok(Json(s.store.resume_training(ws, &id, budget).await?))
+    let run = s
+        .store
+        .resume_training(ws, &id, budget)
+        .await
+        .map_err(|e| match e {
+            grad_store::StoreError::Unsupported => Problem::unsupported(
+                "The latest checkpoint cannot be delivered to a training worker.",
+            ),
+            _ => e.into(),
+        })?;
+    Ok(Json(run))
 }
 
 #[derive(Deserialize, PartialEq, Eq, Clone, Copy)]

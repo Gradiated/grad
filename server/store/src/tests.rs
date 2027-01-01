@@ -7,6 +7,7 @@ use tempfile::tempdir;
 use url::Url;
 
 use super::*;
+mod resume;
 mod workspace_objects;
 
 struct Database {
@@ -6948,6 +6949,68 @@ async fn purge_keeps_shared_staging_age_gate_and_expired_checkpoint_intents() {
     tx.execute("UPDATE grad_artifacts SET best=true", &[])
         .await
         .unwrap();
+    assert!(!purge::eligible(&tx, &key).await.unwrap());
+    tx.commit().await.unwrap();
+    drop(c);
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn encrypted_checkpoint_expiry_preserves_the_version_and_scopes_staging_cleanup() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    let mut c = s.db().await.unwrap();
+    let ws = uuid::Uuid::new_v4().to_string();
+    let sha = blobs::hash(b"payload");
+    let key = queue::job_blob(&ws, "run_1", 1, &sha);
+    let reference = format!(
+        "/encrypted/v1/{}",
+        json!({
+            "object":{"workspaceId":ws,"kind":"checkpoint","sha256":sha,"bytes":7},
+            "version":{"workspaceKeyVersion":2,"versionId":"immutable/1"}
+        })
+    );
+    c.execute("INSERT INTO grad_jobs(id,workspace_id,kind,status,attempt,max_attempts,created_at,updated_at)
+        VALUES ('run_1',$1,'train','running',1,3,now(),now())", &[&ws]).await.unwrap();
+    c.batch_execute("INSERT INTO grad_runs(id,name,dataset_name,dataset_version,recipe_kind,resolved_config,price_per_million_tokens,total_steps)
+        VALUES ('run_1','t','local',0,'sft','{}',0,10)").await.unwrap();
+    c.execute("INSERT INTO grad_artifacts(id,workspace_id,kind,run_id,attempt,step,base_model,recipe_kind,storage_key,sha256,size_bytes,created_at,expires_at)
+        VALUES ('ck',$1,'checkpoint','run_1',1,10,'base','sft',$2,$3,7,now(),now())",
+        &[&ws,&reference,&sha]).await.unwrap();
+    let objects = s.objects().unwrap();
+    objects.put(&key, b"payload".to_vec()).await.unwrap();
+    s.sweep_objects(&mut Sweep::default()).await.unwrap();
+    s.collect_blob(objects, &key, Some(i64::MAX)).await.unwrap();
+    assert!(objects.head(&key).await.is_ok());
+    let tx = c.transaction().await.unwrap();
+    tx.query_one(
+        "SELECT FROM grad_content_cleanup WHERE key=$1 AND queued_at='infinity'",
+        &[&reference],
+    )
+    .await
+    .unwrap();
+    tx.execute(
+        "UPDATE grad_jobs SET status='completed',finished_at=now()",
+        &[],
+    )
+    .await
+    .unwrap();
+    assert!(purge::eligible(&tx, &key).await.unwrap());
+    for denied in [
+        queue::job_blob(&uuid::Uuid::new_v4().to_string(), "run_1", 1, &sha),
+        queue::job_blob(&ws, "run_2", 1, &sha),
+        queue::job_blob(&ws, "run_1", 2, &sha),
+        queue::job_blob(&ws, "run_1", 1, &"b".repeat(64)),
+    ] {
+        assert!(!purge::eligible(&tx, &denied).await.unwrap());
+    }
+    // A legacy checkpoint still referring to the staging key wins.
+    tx.execute("INSERT INTO grad_artifacts(id,workspace_id,kind,run_id,attempt,step,base_model,recipe_kind,storage_key,sha256,size_bytes,created_at)
+        VALUES ('live',$1,'checkpoint','run_1',1,11,'base','sft',$2,$3,7,now())",
+        &[&ws,&key,&sha]).await.unwrap();
     assert!(!purge::eligible(&tx, &key).await.unwrap());
     tx.commit().await.unwrap();
     drop(c);

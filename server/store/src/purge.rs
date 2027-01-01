@@ -46,7 +46,7 @@ pub(crate) async fn eligible(tx: &Transaction<'_>, key: &str) -> Result<bool, St
             "SELECT FROM grad_evals e JOIN grad_jobs j USING(id)
                   WHERE j.workspace_id=$1 AND j.id=$2 AND j.kind='eval' AND e.outputs_expired",
         ),
-        ["ws", ws, "jobs", id, _, _] => {
+        ["ws", ws, "jobs", id, attempt, sha] => {
             if uuid::Uuid::parse_str(ws).is_err() {
                 return Ok(false);
             }
@@ -55,12 +55,14 @@ pub(crate) async fn eligible(tx: &Transaction<'_>, key: &str) -> Result<bool, St
                     "SELECT FROM grad_jobs j
                 WHERE workspace_id=$1 AND id=$2
                   AND ((finished_at IS NOT NULL AND kind IN ('dataset','import')) OR (kind='train' AND EXISTS (
-                    SELECT FROM grad_artifacts WHERE workspace_id=$1 AND run_id=$2
-                      AND storage_key=$3 AND kind='checkpoint' AND expired_at IS NOT NULL
-                      AND NOT best AND NOT final)))
+                    SELECT FROM grad_artifacts WHERE workspace_id=$1 AND run_id=$2 AND kind='checkpoint'
+                      AND ((storage_key=$3 AND expired_at IS NOT NULL AND NOT best AND NOT final)
+                        -- Encrypted checkpoints own a separate version. Only their exact
+                        -- staging upload can pass the orphan and finished-run gates.
+                        OR (starts_with(storage_key,'/encrypted/v1/') AND attempt::text=$4 AND sha256=$5)))))
                   AND NOT EXISTS (SELECT FROM grad_artifacts WHERE storage_key=$3 AND
                     (kind <> 'checkpoint' OR best OR final OR expired_at IS NULL))",
-                    &[ws, id, &key],
+                    &[ws, id, &key, attempt, sha],
                 )
                 .await?
                 .is_some());

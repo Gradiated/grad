@@ -266,8 +266,15 @@ async fn create(
     if let Some(reference) = body["from_artifact"].as_str() {
         let artifact = state
             .store
-            .artifact(ws, reference)
-            .await?
+            .training_artifact(ws, reference)
+            .await
+            .map_err(|e| match e {
+                StoreError::Unsupported => invalid(
+                    "artifact_not_trainable",
+                    "This artifact cannot be delivered to a trainer worker.",
+                ),
+                _ => e.into(),
+            })?
             .ok_or_else(|| Problem::missing("artifact", "artifact_not_found", reference))?;
         if !matches!(
             artifact["format"].as_str(),
@@ -301,7 +308,13 @@ async fn create(
             .store
             .trainer_checkpoint(ws, reference)
             .await
-            .map_err(|e| crate::checkpoints::problem(reference, e))?;
+            .map_err(|e| match e {
+                StoreError::Unsupported => invalid(
+                    "incompatible_adapter",
+                    "This checkpoint cannot be delivered to a trainer worker.",
+                ),
+                _ => crate::checkpoints::problem(reference, e),
+            })?;
         for key in ["model", "adapter", "step"] {
             body[key] = checkpoint[key].clone();
         }

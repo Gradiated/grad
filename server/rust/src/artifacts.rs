@@ -77,7 +77,13 @@ impl Download {
         let path = state
             .store
             .artifact_key(ws, id)
-            .await?
+            .await
+            .map_err(|error| match error {
+                grad_store::StoreError::Unsupported => Problem::unsupported(
+                    "A download URL is unavailable for this artifact. Use the authenticated /download endpoint.",
+                ),
+                other => other.into(),
+            })?
             .ok_or_else(|| missing(id))?;
         Self::new(&artifact, path, state.store.objects()?.clone())
     }

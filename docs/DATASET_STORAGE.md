@@ -93,11 +93,14 @@ Only `Store::with_encrypted_model_writes` enables encrypted publication. On this
 store, training results, artifact imports, trainer exports and
 run, trainer and device checkpoints store immutable references in
 `grad_artifacts.storage_key`. The same pending entries protect model uploads.
-If a checkpoint retry keeps the original version, the unused upload stays
-pending for reconciliation. The catalog digest and size describe the actual
-bundle. The port buffers whole objects, so this path rejects empty objects and
-objects over 64 MiB. Existing self-hosted and legacy objects keep their usual
-streaming paths.
+Sequential checkpoint retries reuse the existing version. Racing uploads
+can still leave a pending entry for reconciliation. The catalog digest and
+size describe the actual bundle. The port buffers whole objects. On this
+store, worker upload requests over 64 MiB return HTTP 422 before URL issuance.
+Oversized training results, exports and artifact imports already staged fail
+terminally. The same limit applies when promoting a legacy checkpoint through
+the encrypted writer. Existing legacy downloads and ordinary self-hosted
+writes keep their streaming paths.
 
 Authenticated artifact downloads and owner-authorized device restores check
 the reference against the workspace, kind, digest and size before returning
@@ -107,8 +110,10 @@ slice. Excess requests return HTTP 503 before fetching the object.
 
 Encrypted training checkpoint registration checks the lease before staging
 and again under the job lock before publication. The 30-second staging
-deadline includes the staging read and upload. Losing the lease leaves the
-unpublished upload for reconciliation. Promotion requires the model writer
+deadline includes the staging read and upload. Import and promotion still
+hold row locks during bounded storage I/O and check the lease or expiry
+again before commit. Losing the lease leaves the unpublished upload for
+reconciliation. Promotion requires the model writer
 for an encrypted source. It reads the pinned checkpoint and writes a new
 artifact version, even for identical bytes. On an opted-in store, promotion
 of a legacy run checkpoint verifies its job path and contents before publication.
@@ -117,6 +122,15 @@ Encrypted references cannot be used for download tickets, serving pins or
 worker URLs, including resume and base-model downloads. Continued training
 rejects an encrypted base at planning and enqueue time. If the base becomes
 unsupported later, the claim fails that run so the next poll can advance.
+An active attempt can keep running after saving an encrypted checkpoint.
+A new attempt that requires encrypted state fails explicitly and preserves
+the latest checkpoint. It cannot rewind to an older plaintext checkpoint.
+Keep this writer off anywhere automatic recovery is required.
+
+Checkpoint expiry records immutable references for trusted reconciliation.
+On versioned stores, a published encrypted checkpoint can qualify its exact
+workspace, run, attempt and digest staging key for legacy version cleanup.
+The orphan, active-run and live-reference checks still apply.
 
 There is no startup wiring. Upload staging and temporary files still contain
 plaintext. Before rollout, Cloud needs a service adapter, protected staging,

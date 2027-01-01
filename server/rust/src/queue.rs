@@ -376,6 +376,9 @@ async fn upload(
         .as_u64()
         .filter(|n| *n > 0)
         .ok_or_else(|| Problem::invalid("Expected a positive size."))?;
+    if matches!(req["kind"].as_str(), Some("artifact" | "checkpoint")) {
+        s.store.check_model_upload_size(size)?;
+    }
     let key = job_blob(&ws, &id, attempt(&req)?, sha);
     Ok(Json(uploads::put_url(&s, &key, sha, size).await?))
 }

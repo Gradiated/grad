@@ -1,7 +1,7 @@
 //! Checkpoints are mutable until expiry. Promotions create independent,
 //! immutable releases. Both operations serialize on the checkpoint row.
 use crate::db::Transaction;
-use crate::workspace_objects::ObjectKind;
+use crate::workspace_objects::{bounded_model_io, ObjectKind, STAGING_TIMEOUT};
 use crate::{artifacts::RELEASE, workspace_key, Store, StoreError};
 use serde_json::Value;
 
@@ -105,13 +105,16 @@ impl Store {
         let size = row.try_get(2)?;
         let key = if source.starts_with('/') {
             self.model_writer().ok_or(StoreError::Unsupported)?;
-            let bytes = self
-                .read_model(ws, ObjectKind::Checkpoint, source, sha, size)
-                .await?;
-            self.stage_workspace_object(ws, ObjectKind::Artifact, bytes)
-                .await?
-                .publish(&tx)
-                .await?
+            bounded_model_io(STAGING_TIMEOUT, async {
+                let bytes = self
+                    .read_model(ws, ObjectKind::Checkpoint, source, sha, size)
+                    .await?;
+                self.stage_workspace_object(ws, ObjectKind::Artifact, bytes)
+                    .await
+            })
+            .await?
+            .publish(&tx)
+            .await?
         } else if self.model_writer().is_some() {
             if source != crate::queue::job_blob(ws, run, row.try_get(9)?, sha) {
                 return Err(StoreError::InvalidRecord);
@@ -139,6 +142,16 @@ impl Store {
         }
         .insert(&tx, ws)
         .await?;
+        // The row lock excludes edits, but staged I/O can outlive the TTL.
+        if self.model_writer().is_some() {
+            tx.query_opt(
+                "SELECT FROM grad_artifacts WHERE workspace_id=$1 AND id=$2
+                 AND (expires_at IS NULL OR expires_at>clock_timestamp())",
+                &[&ws, &id],
+            )
+            .await?
+            .ok_or(StoreError::NotFound)?;
+        }
         tx.commit().await?;
         Ok(release)
     }

@@ -562,6 +562,10 @@ pub(super) async fn enqueue(
                 .trainer_adapter(ws, reference, checkpoint)
                 .await
                 .map_err(|e| match e {
+                    StoreError::Unsupported => invalid(
+                        "incompatible_adapter",
+                        "This adapter cannot be delivered to a trainer worker.",
+                    ),
                     _ if checkpoint => crate::checkpoints::problem(reference, e),
                     StoreError::NotFound => {
                         Problem::missing("artifact", "artifact_not_found", reference)
