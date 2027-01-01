@@ -133,6 +133,7 @@ impl From<tokio_postgres::Error> for StoreError {
 #[derive(Clone)]
 pub struct Store {
     pool: Pool,
+    intent_pool: Option<Pool>,
     signer_slots: std::sync::Arc<tokio::sync::Semaphore>,
     media_slots: std::sync::Arc<tokio::sync::Semaphore>,
     policy: JobPolicy,
@@ -160,7 +161,10 @@ pub struct WorkspaceKey {
 
 impl Store {
     pub fn connect_lazy(url: &str) -> Result<Self, StoreError> {
-        Self::from_pool(connection::pool(url, 10)?)
+        let (pool, intents) = connection::store_pools(url)?;
+        let mut store = Self::from_pool(pool)?;
+        store.intent_pool = Some(intents);
+        Ok(store)
     }
 
     /// Dedicated Cloud lookup pool. Never use this for jobs or transfers.
@@ -177,6 +181,7 @@ impl Store {
         let slots = pool.status().max_size.saturating_sub(2).max(1);
         Ok(Self {
             pool,
+            intent_pool: None,
             signer_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(slots)),
             // Limit uploads to half the transfer budget, leaving signers
             // capacity even while every admitted upload is stalled.

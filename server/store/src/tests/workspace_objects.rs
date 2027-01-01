@@ -117,6 +117,47 @@ async fn trusted_reads_require_bound_identity_version_and_plaintext() {
 }
 
 #[tokio::test]
+async fn encrypted_writes_can_record_intents_with_every_publisher_connection_in_use() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    db.store.migrate().await.unwrap();
+    let cloud = db
+        .store
+        .clone()
+        .with_workspace_objects(Arc::new(Memory::default()));
+    let intents = cloud.intent_pool.as_ref().unwrap();
+    assert_eq!(intents.status().size, 0);
+    let mut clients = Vec::new();
+    for _ in 0..cloud.pool.status().max_size {
+        clients.push(cloud.db().await.unwrap());
+    }
+    let writes = clients.iter_mut().enumerate().map(|(i, client)| {
+        let cloud = &cloud;
+        async move {
+            let tx = client.transaction().await.unwrap();
+            cloud
+                .stage_workspace_object(WS, ObjectKind::Dataset, vec![i as u8])
+                .await
+                .unwrap()
+                .publish(&tx)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+        }
+    });
+    futures_util::future::join_all(writes).await;
+    assert_eq!(intents.status().size, 1);
+    assert!(clients[0]
+        .query("SELECT FROM grad_content_cleanup", &[])
+        .await
+        .unwrap()
+        .is_empty());
+    drop(clients);
+    db.cleanup().await;
+}
+
+#[tokio::test]
 async fn failed_publication_retains_content_identity_for_reconciliation() {
     let Some(db) = Database::new().await else {
         return;
@@ -747,5 +788,70 @@ async fn encrypted_followups_pause_without_rolling_back_provider_results() {
         assert_eq!(after["last_sync"]["import_id"], job_id);
         assert_eq!(after["last_sync"]["status"], status);
     }
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn manual_sync_follows_a_source_rebound_by_retention_while_waiting() {
+    use tokio::time::{sleep, timeout, Duration};
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let store = &db.store;
+    store.migrate().await.unwrap();
+    let spec = json!({"provider":{"kind":"gradiated","filters":{}},"schedule":"*/5 * * * *"});
+    let (source, _) = store.add_source(WS, "retained", &spec, None).await.unwrap();
+    let id = source["id"].as_str().unwrap();
+    let mut client = store.db().await.unwrap();
+    let lock = client.transaction().await.unwrap();
+    let original: String = lock
+        .query_one(
+            "SELECT id FROM grad_datasets WHERE name='retained' FOR UPDATE",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let rebind = async {
+        const WAITING: &str =
+            "SELECT EXISTS(SELECT FROM pg_locks WHERE relation='grad_datasets'::regclass
+            AND pg_backend_pid()=ANY(pg_blocking_pids(pid)))";
+        timeout(Duration::from_secs(10), async {
+            while !lock
+                .query_one(WAITING, &[])
+                .await
+                .unwrap()
+                .get::<_, bool>(0)
+            {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(store
+            .remove_dataset(&lock, WS, &original, Some(7))
+            .await
+            .unwrap());
+        lock.commit().await.unwrap();
+    };
+    let (result, ()) = tokio::join!(store.sync_source(WS, id, json!({})), rebind);
+    assert_eq!(result.unwrap()["sync_request"]["disposition"], "queued");
+    let row = client
+        .query_one(
+            "SELECT s.dataset_id, j.payload->>'dataset_id' FROM grad_sources s
+         JOIN grad_jobs j ON j.id=s.sync_job_id WHERE s.id=$1",
+            &[&id],
+        )
+        .await
+        .unwrap();
+    let replacement: &str = row.get(0);
+    assert_ne!(replacement, original);
+    assert_eq!(row.get::<_, &str>(1), replacement);
+    store.delete_source(WS, id).await.unwrap();
+    assert!(matches!(
+        store.sync_source(WS, id, json!({})).await,
+        Err(StoreError::NotFound)
+    ));
+    drop(client);
     db.cleanup().await;
 }

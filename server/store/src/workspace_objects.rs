@@ -135,16 +135,18 @@ impl Store {
             bytes: plaintext.len() as u64,
         };
         // One intent per attempt, even for simultaneous writes of the same
-        // content. Commit independently before PUT. Never wait indefinitely
-        // for another connection while holding a publishing transaction.
+        // content. Commit independently before PUT. Publishers can hold every
+        // ordinary connection, so never borrow one to record the intent.
+        let pool = self.intent_pool.as_ref().ok_or(StoreError::Unavailable)?;
         let intent = format!(
             "/encrypted/pending/{}/{}",
             Uuid::new_v4(),
             serde_json::to_string(&object).map_err(|_| StoreError::Unavailable)?
         );
         crate::db::watchdog(std::time::Duration::from_secs(2), async {
-            self.db()
-                .await?
+            crate::db::checkout(pool)
+                .await
+                .map_err(|_| StoreError::Unavailable)?
                 .execute(
                     "INSERT INTO grad_content_cleanup(key,queued_at) VALUES ($1,'infinity')",
                     &[&intent],

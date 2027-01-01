@@ -68,8 +68,10 @@ protect temporary spill and encrypt derived output. Worker folds, training plans
 and exports currently reject encrypted parts.
 
 Before upload, the writer commits a unique `/encrypted/pending/` entry to
-`grad_content_cleanup` with the workspace, kind, length and digest. Publication
-clears that entry in the same transaction that saves the version reference.
+`grad_content_cleanup` with the workspace, kind, length and digest. Budget one
+extra PostgreSQL connection per encrypted writer pool. It opens on the first
+write and is shared by all clones, independently of publishing transactions.
+Publication clears the entry in the transaction that saves the version reference.
 A failed upload, lost response or rollback leaves a reconciliation candidate.
 A candidate is not permission to delete content. Resolve the immutable version
 and check all live references first. Both pending entries and deleted object
