@@ -59,7 +59,11 @@ read mixed histories. Missing adapters, invalid references, and mismatched plain
 fail the read. A missing pinned object or failed integrity check is an invalid
 part internally. The API returns a generic internal error to avoid exposing
 storage details. Each adapter read or write times out after ten seconds and
-returns unavailable. The adapter must enforce any earlier grant expiry.
+returns unavailable. For encrypted appends, history reads and staging the new
+part share a 15-second budget, including time spent waiting for an intent
+connection. This bounds storage waits under the dataset lock. It does not
+limit the initial lock wait, synchronous CPU work or final database commit.
+The adapter must enforce any earlier grant expiry.
 
 PostgreSQL retains the visible record count for each ready version after merging
 updates. Reading that count, readiness or version needs no object access. Dataset

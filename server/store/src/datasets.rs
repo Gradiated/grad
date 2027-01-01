@@ -377,11 +377,11 @@ impl Store {
             // pushes or training snapshots. Once opted in, never downgrade.
             let inline_only = Self::inline_only(tx, id).await?;
             let encrypted = inline_only || mode == Append::EncryptedPush;
-            if encrypted && self.workspace_objects.is_none() {
-                return Err(StoreError::Unavailable);
-            }
             if encrypted && current != ready {
                 return Err(StoreError::DatasetBusy);
+            }
+            if encrypted && self.workspace_objects.is_none() {
+                return Err(StoreError::Unavailable);
             }
             // The dataset lock serializes the first encrypted part with worker
             // admission. In particular, an eval may still need to write scores.
@@ -397,6 +397,10 @@ impl Store {
                     return Err(StoreError::DatasetBusy);
                 }
             }
+            // The dataset stays locked across all history reads and the new upload.
+            // A fresh timeout per part would let one slow dataset hold it for minutes.
+            const ENCRYPTED_IO_BUDGET: std::time::Duration = std::time::Duration::from_secs(15);
+            let started = std::time::Instant::now();
             let (history, remaining) = if current != ready {
                 (None, None)
             } else {
@@ -404,8 +408,14 @@ impl Store {
                     Self::check_read_size(tx, id, current).await?;
                     self.read_parts_budgeted(tx, workspace, id, current, PartRead::Records)
                         .await
-                }
-                .await;
+                };
+                let read = if encrypted {
+                    crate::db::watchdog(ENCRYPTED_IO_BUDGET, read)
+                        .await
+                        .ok_or(StoreError::Unavailable)?
+                } else {
+                    read.await
+                };
                 match read {
                     Ok((rows, remaining)) => (Some(rows), remaining),
                     Err(StoreError::PreviewTooLarge) if encrypted => {
@@ -453,11 +463,14 @@ impl Store {
                 segments::preview_rows(bytes.clone(), remaining.ok_or(StoreError::InvalidPart)?)
                     .await
                     .map_err(append_error)?;
-                let key = self
-                    .stage_workspace_object(workspace, ObjectKind::Dataset, bytes)
-                    .await?
-                    .publish(tx)
-                    .await?;
+                let left = ENCRYPTED_IO_BUDGET
+                    .checked_sub(started.elapsed())
+                    .ok_or(StoreError::Unavailable)?;
+                let stage = self.stage_workspace_object(workspace, ObjectKind::Dataset, bytes);
+                let pending = crate::db::watchdog(left, stage)
+                    .await
+                    .ok_or(StoreError::Unavailable)??;
+                let key = pending.publish(tx).await?;
                 (key, None)
             } else {
                 let key = match self.objects()? {

@@ -2,6 +2,7 @@ use super::Database;
 use crate::{blobs::hash, workspace_objects::*, Objects, StoreError};
 use futures_util::future::BoxFuture;
 use serde_json::json;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 const WS: &str = "11111111-2222-4333-8444-555555555555";
@@ -9,6 +10,8 @@ const WS: &str = "11111111-2222-4333-8444-555555555555";
 #[derive(Default)]
 pub(super) struct Memory {
     stored: Mutex<Vec<(WorkspaceObject, ObjectVersion, Vec<u8>)>>,
+    reads: AtomicUsize,
+    slow_reads: std::sync::atomic::AtomicBool,
     fail_write: bool,
     stall_write: bool,
 }
@@ -45,6 +48,10 @@ impl WorkspaceObjects for Memory {
         version: &'a ObjectVersion,
     ) -> BoxFuture<'a, Result<Vec<u8>, StoreError>> {
         Box::pin(async move {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            if self.slow_reads.load(Ordering::Relaxed) {
+                tokio::time::sleep(std::time::Duration::from_secs(8)).await;
+            }
             self.stored
                 .lock()
                 .unwrap()
@@ -139,11 +146,51 @@ async fn trusted_reads_require_bound_identity_version_and_plaintext() {
         ));
     }
     assert!(get(&port, WS, Dataset, &key, size + 1).await.is_err());
+    assert_eq!(port.reads.load(Ordering::Relaxed), 1);
     port.stored.lock().unwrap()[0].2[0] ^= 1;
     assert!(matches!(
         get(&port, WS, Dataset, &key, size).await,
         Err(StoreError::InvalidPart)
     ));
+}
+
+#[tokio::test]
+async fn encrypted_append_shares_one_deadline_across_history_parts() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    db.store.migrate().await.unwrap();
+    let port = Arc::new(Memory::default());
+    let store = db
+        .store
+        .clone()
+        .with_workspace_objects(port.clone())
+        .unwrap();
+    let push = |n| {
+        let store = &store;
+        async move {
+            store
+                .push_encrypted_batch(
+                    WS,
+                    "slow",
+                    &[json!({"prompt":format!("row {n}")})],
+                    json!({}),
+                    (None, None),
+                )
+                .await
+        }
+    };
+    push(1).await.unwrap();
+    push(2).await.unwrap();
+    port.reads.store(0, Ordering::Relaxed);
+    port.slow_reads.store(true, Ordering::Relaxed);
+    assert!(matches!(push(3).await, Err(StoreError::Unavailable)));
+    assert_eq!(port.reads.load(Ordering::Relaxed), 2);
+    assert_eq!(port.stored.lock().unwrap().len(), 2);
+    port.slow_reads.store(false, Ordering::Relaxed);
+    let (dataset, _) = push(3).await.unwrap();
+    assert_eq!(dataset["version"], 3);
+    db.cleanup().await;
 }
 
 #[tokio::test]
@@ -430,6 +477,11 @@ async fn inline_parts_round_trip_without_worker_or_plaintext_fallback() {
         db.store.append_records(WS, id, &extra, None).await,
         Err(StoreError::Unavailable)
     ));
+    assert!(matches!(
+        cloud.append_records(WS, id, &extra, None).await,
+        Err(StoreError::EncryptedAppendTooLarge)
+    ));
+    assert!(port.stored.lock().unwrap().is_empty());
     assert!(cloud.delete_dataset(WS, "mixed").await.unwrap());
     assert!(client
         .query_opt(
