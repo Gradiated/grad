@@ -72,7 +72,7 @@ async fn auth_only_store_rejects_encrypted_storage_at_setup() {
 }
 
 #[tokio::test]
-async fn trusted_reads_require_bound_identity_version_and_plaintext() {
+async fn published_references_round_trip_and_clear_their_intents() {
     use ObjectKind::*;
     let Some(db) = Database::new().await else {
         return;
@@ -103,40 +103,53 @@ async fn trusted_reads_require_bound_identity_version_and_plaintext() {
         assert!(Objects::path(&key).is_err());
         assert_eq!(get(&*port, WS, kind, &key, size).await.unwrap(), data);
     }
-    let key = cloud
-        .stage_workspace_object(WS, Dataset, data.to_vec())
-        .await
-        .unwrap()
-        .publish(&tx)
-        .await
-        .unwrap();
-    for invalid in [
-        key.replace("immutable/3+v=", "null"),
-        key.replace("immutable/3+v=", ""),
-        key.replace("workspaceKeyVersion\":4", "workspaceKeyVersion\":0"),
-        key.replace("v1/", "v2/"),
-        key.replace(&hash(data), &hash(data).to_uppercase()),
-        key.replace(WS, "11111111-2222-4333-8444-555555555556"),
-        key.replace("dataset", "artifact"),
-    ] {
-        assert!(matches!(
-            get(&*port, WS, Dataset, &invalid, size).await,
-            Err(StoreError::InvalidPart)
-        ));
-    }
-    assert!(get(&*port, WS, Dataset, &key, size + 1).await.is_err());
     tx.commit().await.unwrap();
     assert!(client
         .query("SELECT FROM grad_content_cleanup", &[])
         .await
         .unwrap()
         .is_empty());
-    port.stored.lock().unwrap()[3].2[0] ^= 1;
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn trusted_reads_require_bound_identity_version_and_plaintext() {
+    use ObjectKind::Dataset;
+    let port = Memory::default();
+    let data = b"synthetic";
+    let size = data.len() as i64;
+    let object = WorkspaceObject {
+        workspace_id: WS.parse().unwrap(),
+        kind: Dataset,
+        sha256: hash(data),
+        bytes: data.len() as u64,
+    };
+    let version = port.put(&object, data.to_vec()).await.unwrap();
+    let key = format!(
+        "/encrypted/v1/{}",
+        json!({"object": object, "version": version})
+    );
+    assert_eq!(get(&port, WS, Dataset, &key, size).await.unwrap(), data);
+    for invalid in [
+        key.replace("immutable/0+v=", "null"),
+        key.replace("immutable/0+v=", ""),
+        key.replace("workspaceKeyVersion\":1", "workspaceKeyVersion\":0"),
+        key.replace("v1/", "v2/"),
+        key.replace(&hash(data), &hash(data).to_uppercase()),
+        key.replace(WS, "11111111-2222-4333-8444-555555555556"),
+        key.replace("dataset", "artifact"),
+    ] {
+        assert!(matches!(
+            get(&port, WS, Dataset, &invalid, size).await,
+            Err(StoreError::InvalidPart)
+        ));
+    }
+    assert!(get(&port, WS, Dataset, &key, size + 1).await.is_err());
+    port.stored.lock().unwrap()[0].2[0] ^= 1;
     assert!(matches!(
-        get(&*port, WS, Dataset, &key, size).await,
+        get(&port, WS, Dataset, &key, size).await,
         Err(StoreError::InvalidPart)
     ));
-    db.cleanup().await;
 }
 
 #[tokio::test]
