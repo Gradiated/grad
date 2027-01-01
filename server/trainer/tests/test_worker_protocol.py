@@ -868,6 +868,8 @@ class WorkerProtocolTests(unittest.TestCase):
                     worker.run_once()
                 self.assertEqual([u["kind"] for u in srv.bodies("uploads")][-2:], ["artifact", "checkpoint"])
                 self.assertEqual([c["step"] for c in srv.bodies("checkpoints")], [1])
+                warnings = [e["message"] for e in srv.bodies("events") if e["type"] == "warning"]
+                self.assertTrue(any("after attempting the final model upload" in w for w in warnings), warnings)
                 [done] = srv.bodies("complete")
                 self.assertEqual(done["status"], "stopped_budget")
                 self.assertEqual(done["stop_reason"], "budget")

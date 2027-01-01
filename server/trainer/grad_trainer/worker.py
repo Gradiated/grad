@@ -1906,8 +1906,8 @@ class TrainerWorker:
                 state.checkpoint_warning_sent = True
                 if retained:
                     message = (
-                        f"Checkpoint at step {step} is unavailable ({exc}). The worker will retry only if "
-                        "the final model uploads and no newer save has replaced this backup."
+                        f"Checkpoint at step {step} is unavailable ({exc}). The worker will retry "
+                        "the latest pending checkpoint after attempting the final model upload."
                     )
                 else:
                     message = f"The checkpoint at step {step} was not saved ({exc})."
