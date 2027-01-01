@@ -106,7 +106,9 @@ Authenticated artifact downloads and owner-authorized device restores check
 the reference against the workspace, kind, digest and size before returning
 verified bytes. Each process permits four such responses at a time (up to
 256 MiB of verified payload). A slot stays occupied through the last buffer
-slice. Excess requests return HTTP 503 before fetching the object.
+slice. A separate four-slot limit covers encrypted model staging from the
+first read through upload. Both limits reject excess requests with HTTP 503
+before fetching the object. These bounds exclude transport and adapter overhead.
 
 Encrypted training checkpoint registration checks the lease before staging
 and again under the job lock before publication. The 30-second staging

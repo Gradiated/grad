@@ -67,7 +67,7 @@ const PREFIX: &str = "/encrypted/v1/";
 // These bounded inline transfers can run while a publishing transaction
 // holds a row lock. The adapter must also respect earlier grant deadlines.
 pub(crate) const TRANSFER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
-pub(crate) const STAGING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const STAGING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 pub(crate) async fn bounded_model_io<T>(
     limit: std::time::Duration,
@@ -275,6 +275,15 @@ impl AsRef<[u8]> for DownloadBuffer {
     }
 }
 
+async fn bounded_staging<T>(
+    slots: &Semaphore,
+    work: impl std::future::Future<Output = Result<T, StoreError>>,
+) -> Result<T, StoreError> {
+    // Never queue behind a slow uploader while holding a connection or a row lock.
+    let _permit = slots.try_acquire().map_err(|_| StoreError::Unavailable)?;
+    bounded_model_io(STAGING_TIMEOUT, work).await
+}
+
 async fn bounded_download(
     slots: &'static Semaphore,
     read: impl std::future::Future<Output = Result<Vec<u8>, StoreError>>,
@@ -344,6 +353,22 @@ impl Store {
             .map_err(storage_error)
     }
 
+    /// Share four slots across all encrypted model writes, from the first
+    /// read through the upload. The future must not pre-buffer the source.
+    pub(crate) async fn stage_model(
+        &self,
+        ws: &str,
+        kind: ObjectKind,
+        read: impl std::future::Future<Output = Result<Vec<u8>, StoreError>>,
+    ) -> Result<PendingObject, StoreError> {
+        static SLOTS: Semaphore = Semaphore::const_new(4);
+        self.model_writer().ok_or(StoreError::Unsupported)?;
+        bounded_staging(&SLOTS, async {
+            self.stage_workspace_object(ws, kind, read.await?).await
+        })
+        .await
+    }
+
     /// The upload is untrusted staging. Verify the same bytes we commit, even
     /// if a previous validation succeeded before the object was replaced.
     pub(crate) async fn stage_model_upload(
@@ -354,11 +379,8 @@ impl Store {
         sha: &str,
         bytes: i64,
     ) -> Result<PendingObject, StoreError> {
-        self.model_writer().ok_or(StoreError::Unsupported)?;
         let size = model_size(bytes)?;
-        // A single deadline includes opening the stream, all chunks and the
-        // encrypted upload. A stalled or trickling reader cannot reset it.
-        bounded_model_io(STAGING_TIMEOUT, async {
+        self.stage_model(ws, kind, async {
             let mut stream = self.objects()?.stream(key).await?;
             let mut data = Vec::with_capacity(size);
             while let Some(chunk) = stream.try_next().await.map_err(|_| StoreError::Storage)? {
@@ -370,7 +392,7 @@ impl Store {
             if data.len() != size || hash(&data) != sha {
                 return Err(StoreError::Conflict);
             }
-            self.stage_workspace_object(ws, kind, data).await
+            Ok(data)
         })
         .await
     }
@@ -425,4 +447,27 @@ async fn stalled_model_io_is_retryable_and_validation_errors_survive() {
         bounded_model_io::<()>(limit, async { Err(StoreError::Conflict) }).await,
         Err(StoreError::Conflict)
     ));
+}
+
+#[tokio::test]
+async fn staging_capacity_rejects_before_read_and_recovers_on_cancel_or_error() {
+    let slots = Semaphore::new(1);
+    {
+        let active = bounded_staging::<()>(&slots, std::future::pending());
+        tokio::pin!(active);
+        assert!(futures_util::poll!(active).is_pending());
+        assert!(matches!(
+            bounded_staging::<()>(&slots, async {
+                panic!("opened a staging stream while full")
+            })
+            .await,
+            Err(StoreError::Unavailable)
+        ));
+    }
+    assert!(matches!(
+        bounded_staging::<()>(&slots, async { Err(StoreError::Storage) }).await,
+        Err(StoreError::Storage)
+    ));
+    bounded_staging(&slots, async { Ok(()) }).await.unwrap();
+    assert_eq!(slots.available_permits(), 1);
 }
