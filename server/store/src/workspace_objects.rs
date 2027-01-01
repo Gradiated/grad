@@ -55,6 +55,9 @@ impl Store {
 
 // Absolute paths are rejected by Objects::path, including before presigning.
 const PREFIX: &str = "/encrypted/v1/";
+// These bounded inline transfers can run while a publishing transaction
+// holds a row lock. The adapter must also respect earlier grant deadlines.
+const TRANSFER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -160,7 +163,10 @@ impl Store {
         })
         .await
         .ok_or(StoreError::Unavailable)??;
-        let version = port.put(&object, plaintext).await.map_err(storage_error)?;
+        let version = tokio::time::timeout(TRANSFER_TIMEOUT, port.put(&object, plaintext))
+            .await
+            .map_err(|_| StoreError::Unavailable)?
+            .map_err(storage_error)?;
         version.validate()?;
         let reference = serde_json::to_string(&Reference { object, version })
             .map_err(|_| StoreError::Unavailable)?;
@@ -205,7 +211,13 @@ async fn read(
     {
         return Err(StoreError::InvalidPart);
     }
-    let plaintext = port.get(&object, &version).await.map_err(storage_error)?;
+    let plaintext = tokio::time::timeout(TRANSFER_TIMEOUT, port.get(&object, &version))
+        .await
+        .map_err(|_| StoreError::Unavailable)?
+        .map_err(|err| match err {
+            StoreError::NotFound | StoreError::InvalidPart => StoreError::InvalidPart,
+            other => storage_error(other),
+        })?;
     if plaintext.len() as u64 != object.bytes || hash(&plaintext) != object.sha256 {
         return Err(StoreError::InvalidPart);
     }

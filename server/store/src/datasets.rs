@@ -320,8 +320,8 @@ impl Store {
             .0)
     }
 
-    // Called with the dataset locked. Worker imports and pending appends cannot
-    // replace or fold encrypted history, even on a replica without the adapter.
+    // New admissions pin the dataset. Provider follow-ups still have an
+    // active consumer until commit, which also prevents first-time opt-in.
     pub(crate) async fn inline_only(tx: &Transaction<'_>, id: &str) -> Result<bool, StoreError> {
         Ok(tx
             .query_opt(
@@ -377,6 +377,9 @@ impl Store {
             // pushes or training snapshots. Once opted in, never downgrade.
             let inline_only = Self::inline_only(tx, id).await?;
             let encrypted = inline_only || mode == Append::EncryptedPush;
+            if encrypted && self.workspace_objects.is_none() {
+                return Err(StoreError::Unavailable);
+            }
             if encrypted && current != ready {
                 return Err(StoreError::DatasetBusy);
             }

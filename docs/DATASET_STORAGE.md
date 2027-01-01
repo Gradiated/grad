@@ -42,18 +42,24 @@ version and immutable S3 version ID returned by the write.
 Only an explicit `Store::push_encrypted_batch` starts encrypted writes to a dataset.
 Installing the adapter leaves ordinary pushes, training snapshots and worker imports
 unchanged. Wait for pending versions and active consumers, including eval writebacks,
-to finish before opting in. Replaying a plaintext batch does not migrate it.
+to finish before opting in. Replaying a plaintext batch through the encrypted
+writer returns a conflict. An existing plaintext part cannot serve as proof
+of encrypted publication. Migrate existing parts separately.
 Once a dataset has encrypted parts, every new inline part must use the adapter.
 Worker imports, provider syncs and evals are rejected before queueing. A scheduled
 sync pauses its source without blocking other sources.
 The writer checks the combined preview budget (100,000 rows, 32 MiB stored and
-32 MiB decoded) before publishing an object.
+32 MiB decoded) before publishing an object. Exceeding the limit returns
+HTTP 422 with code `encrypted_dataset_too_large`.
 
 For these parts, `grad_dataset_parts.key` holds `/encrypted/v1/` followed by a JSON
 reference. The leading slash excludes it from regular object access and signing.
 The row digest still identifies records for deduplication. The records endpoint can
 read mixed histories. Missing adapters, invalid references, and mismatched plaintext
-fail the read.
+fail the read. A missing pinned object or failed integrity check is an invalid
+part internally. The API returns a generic internal error to avoid exposing
+storage details. Each adapter read or write times out after ten seconds and
+returns unavailable. The adapter must enforce any earlier grant expiry.
 
 PostgreSQL retains the visible record count for each ready version after merging
 updates. Reading that count, readiness or version needs no object access. Dataset
