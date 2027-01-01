@@ -586,15 +586,61 @@ async fn exercise_cloud_logger_warning(url: String, schema: String) {
         .as_array()
         .unwrap()
         .contains(&json!(warning)));
-    let run = data(fixture.api("/v1/runs", request).await).await;
-    assert_eq!(run["warnings"], plan["warnings"]);
-    let path = format!("/v1/runs/{}/events", run["id"].as_str().unwrap());
-    let events = data(fixture.api(&path, Value::Null).await).await;
-    assert!(events["data"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|e| e["type"] == "warning" && e["message"] == warning));
+    // Exercise both return paths in complete(): an active lease and the
+    // acknowledgement of a cancellation initiated by the workspace.
+    let worker = |path: &str, mut body: Value| {
+        body["worker_id"] = json!("platform");
+        fixture.send(
+            Request::post(path)
+                .header(header::AUTHORIZATION, "Bearer managed-fixture")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+    };
+    for (name, status) in [("tracked", "failed"), ("tracked-cancel", "cancelled")] {
+        let mut body = request.clone();
+        body["name"] = json!(name);
+        let run = data(fixture.api("/v1/runs", body).await).await;
+        assert_eq!(run["warnings"], plan["warnings"]);
+        let path = format!("/v1/runs/{}/events", run["id"].as_str().unwrap());
+        let events = data(fixture.api(&path, Value::Null).await).await;
+        assert!(events["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["type"] == "warning" && e["message"] == warning));
+
+        let id = run["id"].as_str().unwrap();
+        let loggers = &run["resolved_config"]["loggers"];
+        assert_eq!(loggers[0]["kind"], "mlflow");
+        let claim = worker("/v1/trainer-jobs/claim", json!({"kinds":["train"]})).await;
+        assert_eq!(claim.status(), StatusCode::OK);
+        let job = &data(claim).await["job"];
+        assert_eq!(job["id"], id);
+        if status == "cancelled" {
+            let cancel = fixture
+                .api(&format!("/v1/runs/{id}/cancel"), json!({}))
+                .await;
+            assert_eq!(cancel.status(), StatusCode::OK);
+        }
+        let complete = worker(
+            &format!("/v1/trainer-jobs/{id}/complete"),
+            json!({"attempt":job["attempt"],"status":status,"tokens_processed":1}),
+        )
+        .await;
+        assert_eq!(complete.status(), StatusCode::OK);
+        let result = data(complete).await;
+        assert_eq!(result["status"], status);
+        for response in [job, &result] {
+            assert_eq!(response["run"]["id"], id);
+            assert!(response.get("loggers").is_none());
+            let config = response["run"]["resolved_config"].as_object().unwrap();
+            assert!(!config.contains_key("loggers"));
+        }
+        let owner = data(fixture.api(&format!("/v1/runs/{id}"), Value::Null).await).await;
+        assert_eq!(owner["resolved_config"]["loggers"], *loggers);
+    }
 }
 
 #[tokio::test]
