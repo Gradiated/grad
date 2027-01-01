@@ -2203,6 +2203,9 @@ class TrainerWorker:
                     "artifact upload", lambda: self._upload(state, "artifact", bundle, info.sha256, info.size_bytes)
                 )
             except BundleTooLarge as exc:
+                # A stop is resumable even if its optional bundle cannot be uploaded.
+                if status == "stopped_budget" or state.stop_reason in ("budget", "insufficient_balance"):
+                    return self._complete(state, payload)
                 return self._complete(state, {"status": "failed", "error": str(exc), "tokens_processed": tokens})
             # The server stores the bundle's own manifest: files, format_version, created_by.
             payload["manifest"] = info.manifest

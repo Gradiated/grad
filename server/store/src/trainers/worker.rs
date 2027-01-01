@@ -43,7 +43,8 @@ impl Store {
         let held = crate::queue::held_job(&tx, "trainer", worker, key).await?;
         let replay = held.is_some();
         let (id, timed) = if let Some(id) = held {
-            // Retry after a lost response. Keep the attempt, ready state and pending ops.
+            // A rejected replay must not roll back unrelated lease expirations.
+            tx.control("SAVEPOINT replay_lease").await?;
             tx.execute(
                 "UPDATE grad_jobs SET lease_seconds=$2,
                  lease_expires_at=now()+$2::int*interval '1 second',updated_at=now() WHERE id=$1",
@@ -82,22 +83,23 @@ impl Store {
         let id = id.as_str();
         let row = tx.query_one(include_str!("claim.sql"), &[&id]).await?;
         let job: Value = row.try_get(0)?;
-        // A downgraded worker retrying a held lease bypasses candidate selection.
-        // Roll back the renewal so the lease can expire normally.
-        if !request.capabilities.encoder_trainer
-            && TrainerTask::from_trainer(&job["trainer"])? == TrainerTask::Embedding
-        {
-            return Ok(None);
-        }
-        let reason = if ["resume", "base"].iter().any(|&field| {
+        let private = ["resume", "base"].iter().any(|&field| {
             job[field]["storage_key"]
                 .as_str()
                 .is_some_and(|k| k.starts_with('/'))
-        }) {
-            if replay {
-                // Saving state must not invalidate an active worker's lease.
-                return Ok(None);
-            }
+        });
+        let downgraded = !request.capabilities.encoder_trainer
+            && TrainerTask::from_trainer(&job["trainer"])? == TrainerTask::Embedding;
+        if replay && (private || downgraded) {
+            // Leave the active attempt and its original deadline intact.
+            tx.control("ROLLBACK TO SAVEPOINT replay_lease").await?;
+            outcomes::commit(tx, done).await?;
+            return Ok(None);
+        }
+        if downgraded {
+            return Ok(None);
+        }
+        let reason = if private {
             Some("The starting checkpoint or artifact cannot be delivered to a trainer worker.")
         } else if row.try_get::<_, bool>(1)? {
             Some("Starting checkpoint or artifact is unavailable.")

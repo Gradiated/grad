@@ -165,6 +165,8 @@ impl Store {
                     outcomes::commit(tx, done).await?;
                     return Ok(None);
                 }
+                // Rejecting a replay must not undo recovery of unrelated jobs.
+                tx.control("SAVEPOINT replay_lease").await?;
                 id
             }
             None => {
@@ -196,8 +198,9 @@ impl Store {
             .is_some_and(|k| k.starts_with('/'))
         {
             if replay {
-                // An active attempt may have saved its first checkpoint since
-                // the initial claim. Roll back this renewal without killing it.
+                // Leave the active attempt and its original deadline intact.
+                tx.control("ROLLBACK TO SAVEPOINT replay_lease").await?;
+                outcomes::commit(tx, done).await?;
                 return Ok(None);
             }
             Some("The latest checkpoint cannot be delivered to a training worker.")

@@ -668,13 +668,14 @@ impl Store {
         path: Option<&Path>,
         examples: Option<&Value>,
     ) -> Result<(), StoreError> {
-        // A pre-upgrade worker can already have an upload. Fail an oversized
-        // result under the normal lease fence, without publishing any bytes.
+        // A completed run needs its artifact. A budget or balance stop can
+        // still be resumed without publishing its optional final bundle.
         let limit;
         let (status, error, path) =
             if let Some(path) = path.filter(|_| self.model_writer().is_some()) {
                 match self.check_model_upload_size(tokio::fs::metadata(path).await?.len()) {
                     Ok(()) => (status, error, Some(path)),
+                    Err(_) if status != "completed" => (status, error, None),
                     Err(err) => {
                         limit = err.to_string();
                         ("failed", Some(limit.as_str()), None)

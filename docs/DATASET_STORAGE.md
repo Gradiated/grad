@@ -99,17 +99,21 @@ Sequential checkpoint retries reuse the existing version. Racing uploads
 can still leave a pending entry for reconciliation. The catalog digest and
 size describe the actual bundle. The port buffers whole objects. On this
 store, worker upload requests over 64 MiB return HTTP 422 before URL issuance.
-Oversized training results, exports and artifact imports already staged fail
-terminally. The same limit applies when promoting a legacy checkpoint through
-the encrypted writer. Existing legacy downloads and ordinary self-hosted
-writes keep their streaming paths.
+Oversized results fail completed training jobs, exports and artifact imports
+without retrying. A budget or balance stop retains its status and reason
+when the optional final bundle is too large. A staged size or digest mismatch
+fails an artifact import with `invalid_artifact`. For checkpoints it returns
+HTTP 422 so workers can distinguish bad data from a lost lease. The same
+size limit applies when promoting a legacy checkpoint through the encrypted
+writer. Legacy downloads and ordinary self-hosted writes keep streaming.
 
 Authenticated artifact downloads and owner-authorized device restores check
 the reference against the workspace, kind, digest and size before returning
 verified bytes. Each process permits four such responses at a time (up to
 256 MiB of verified payload). A slot stays occupied through the last buffer
 slice. A separate four-slot limit covers encrypted model staging from the
-first read through upload. Both limits reject excess requests with HTTP 503
+first read through upload. A cancelled blocking read keeps its slot until
+it exits. Both limits reject excess requests with HTTP 503
 before fetching the object. These bounds exclude transport and adapter overhead.
 
 Encrypted training checkpoint registration checks the lease before staging

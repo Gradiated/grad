@@ -103,6 +103,8 @@ pub enum StoreError {
     EncryptedAppendTooLarge,
     #[error("The encrypted model storage limit is 64 MiB per artifact or checkpoint.")]
     EncryptedModelTooLarge,
+    #[error("The staged model upload does not match its expected size or digest.")]
+    InvalidModelUpload,
     #[error("operation unavailable for encrypted dataset parts")]
     EncryptedDataset,
     #[error("dataset exceeds preview limits")]

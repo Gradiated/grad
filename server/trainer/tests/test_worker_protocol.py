@@ -831,6 +831,23 @@ class WorkerProtocolTests(unittest.TestCase):
                 self.assertEqual(complete["stop_reason"], reason)
                 self.assertIn("upload_id", complete)
 
+    def test_budget_stop_survives_an_oversized_encrypted_bundle(self) -> None:
+        for reason in ("budget", "insufficient_balance"):
+            with self.subTest(reason):
+                srv = self.server(
+                    jobs=[train_job()],
+                    progress_reply=lambda n, r=reason: {"should_stop": True, "stop_reason": r},
+                    fail_next={"uploads": [422]},
+                )
+                problem = srv._problem(422, "encrypted_model_too_large")
+                with mock.patch.object(srv, "_problem", return_value=problem):
+                    self.worker(srv, StubRunner(checkpoint_at=None)).run_once()
+                [done] = srv.bodies("complete")
+                self.assertEqual(done["status"], "stopped_budget")
+                self.assertEqual(done["stop_reason"], reason)
+                self.assertNotIn("upload_id", done)
+                self.assertFalse(srv.uploads)
+
     def test_checkpoint_counts_the_step_completed_during_a_balance_stop(self) -> None:
         srv = self.server(jobs=[train_job()])
 

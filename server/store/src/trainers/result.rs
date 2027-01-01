@@ -69,11 +69,7 @@ impl Store {
             let size = self.objects()?.head(&key).await? as i64;
             let object = self
                 .stage_model_upload(workspace, kind, &key, sha, size)
-                .await
-                .map_err(|err| match err {
-                    StoreError::Conflict => StoreError::InvalidFilter,
-                    other => other,
-                })?;
+                .await?;
             return Ok(Blob {
                 key: object.key().to_owned(),
                 pending: Some(object),

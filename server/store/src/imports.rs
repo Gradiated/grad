@@ -715,16 +715,27 @@ impl Store {
                         payload["artifact"]["error_code"] = json!("invalid_artifact_size");
                         break 'model;
                     }
-                    self.stage_model_upload(
-                        ws,
-                        crate::workspace_objects::ObjectKind::Artifact,
-                        &key,
-                        &sha,
-                        bytes,
-                    )
-                    .await?
-                    .publish(&tx)
-                    .await?
+                    match self
+                        .stage_model_upload(
+                            ws,
+                            crate::workspace_objects::ObjectKind::Artifact,
+                            &key,
+                            &sha,
+                            bytes,
+                        )
+                        .await
+                    {
+                        Ok(object) => object.publish(&tx).await?,
+                        Err(StoreError::InvalidModelUpload) => {
+                            status = "failed";
+                            error = Some(
+                                "The staged upload does not match the artifact digest or size.",
+                            );
+                            payload["artifact"]["error_code"] = json!("invalid_artifact");
+                            break 'model;
+                        }
+                        Err(err) => return Err(err),
+                    }
                 } else {
                     let dest = format!("artifacts/{}/{sha}", workspace_key(ws));
                     crate::maintenance::protect_blob(&tx, &dest).await?;

@@ -397,12 +397,12 @@ impl Store {
             let mut data = Vec::with_capacity(size);
             while let Some(chunk) = stream.try_next().await.map_err(|_| StoreError::Storage)? {
                 if chunk.len() > size - data.len() {
-                    return Err(StoreError::Conflict);
+                    return Err(StoreError::InvalidModelUpload);
                 }
                 data.extend_from_slice(&chunk);
             }
             if data.len() != size || hash(&data) != sha {
-                return Err(StoreError::Conflict);
+                return Err(StoreError::InvalidModelUpload);
             }
             Ok(data)
         })
