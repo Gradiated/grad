@@ -86,6 +86,11 @@ across Arrow batches. Published versions retain their existing traversal
 order so cursors and resumed evaluation task indexes stay valid. Older native
 parts can have repeated sequence numbers across batches. Reordering those
 parts would also change which duplicate records and scores win on read.
+Rebuilding a snapshot or converting a legacy JSONL part with more than
+16,384 rows can now produce different Parquet bytes and a different object
+key. Conversion retries check the original JSONL key and part ID before
+updating the catalog. Use the key recorded in the published plan or catalog
+when reading an existing version.
 
 PostgreSQL retains the visible record count for each ready version after merging
 updates. Reading that count, readiness or version needs no object access. Dataset

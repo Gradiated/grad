@@ -41,6 +41,34 @@ pub fn parquet_rows(bytes: Vec<u8>) -> Result<Vec<Value>> {
     decode_rows(bytes, true, &mut None)
 }
 
+pub(crate) async fn preview_jsonl(
+    bytes: Vec<u8>,
+    remaining: usize,
+    expected_digest: Option<String>,
+) -> Result<(Vec<Value>, usize)> {
+    tokio::task::spawn_blocking(move || {
+        use std::io::Read;
+        let mut raw = Vec::new();
+        flate2::read::MultiGzDecoder::new(bytes.as_slice())
+            .take(remaining as u64 + 1)
+            .read_to_end(&mut raw)
+            .map_err(|_| StoreError::InvalidPart)?;
+        let left = remaining
+            .checked_sub(raw.len())
+            .ok_or(StoreError::PreviewTooLarge)?;
+        if expected_digest.is_some_and(|digest| digest != hash(&raw)) {
+            return Err(StoreError::InvalidPart);
+        }
+        let rows = serde_json::Deserializer::from_slice(&raw)
+            .into_iter::<Value>()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|_| StoreError::InvalidPart)?;
+        Ok((rows, left))
+    })
+    .await
+    .map_err(|_| StoreError::Storage)?
+}
+
 pub(crate) async fn preview_rows(bytes: Vec<u8>, remaining: usize) -> Result<(Vec<Value>, usize)> {
     tokio::task::spawn_blocking(move || {
         let mut budget = Some(remaining);
@@ -448,6 +476,37 @@ pub(crate) fn encode(records: &[Value], export: bool) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn legacy_preview_counts_all_gzip_members_and_checks_the_raw_digest() {
+        fn gzip(raw: &[u8]) -> Vec<u8> {
+            use std::io::Write;
+            let mut writer = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            writer.write_all(raw).unwrap();
+            writer.finish().unwrap()
+        }
+        let first = b"{\"id\":1}\n";
+        let second = b"{\"id\":2}\n";
+        let bytes = [gzip(first), gzip(second)].concat();
+        let raw = [first.as_slice(), second.as_slice()].concat();
+        let (rows, left) = preview_jsonl(bytes.clone(), raw.len() + 1, Some(hash(&raw)))
+            .await
+            .unwrap();
+        assert_eq!(rows, [json!({"id":1}), json!({"id":2})]);
+        assert_eq!(left, 1);
+        assert!(matches!(
+            preview_jsonl(bytes.clone(), raw.len() - 1, None).await,
+            Err(StoreError::PreviewTooLarge)
+        ));
+        assert!(matches!(
+            preview_jsonl(bytes, raw.len(), Some(hash(first))).await,
+            Err(StoreError::InvalidPart)
+        ));
+        assert!(matches!(
+            preview_jsonl(gzip(b"{"), 1, None).await,
+            Err(StoreError::InvalidPart)
+        ));
+    }
+
     #[test]
     fn trainer_and_store_read_each_others_parquet() {
         let Some(python) = std::env::var_os("GRAD_TEST_PYTHON") else {

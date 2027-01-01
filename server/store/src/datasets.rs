@@ -682,7 +682,6 @@ impl Store {
             }
             match format {
                 "jsonl" if budget.is_some() => {
-                    use std::io::Read;
                     let limit = budget.unwrap_or_default();
                     let digest: Option<String> = row.try_get("sha256")?;
                     let bytes = if local {
@@ -705,22 +704,10 @@ impl Store {
                     } else {
                         io.wait(self.objects()?.get(&key)).await?
                     };
-                    let mut raw = Vec::new();
-                    flate2::read::MultiGzDecoder::new(bytes.as_slice())
-                        .take(limit as u64 + 1)
-                        .read_to_end(&mut raw)
-                        .map_err(|_| StoreError::InvalidPart)?;
-                    budget = Some(
-                        limit
-                            .checked_sub(raw.len())
-                            .ok_or(StoreError::PreviewTooLarge)?,
-                    );
-                    if local && Some(hash(&raw)) != digest {
-                        return Err(StoreError::InvalidPart);
-                    }
-                    for item in serde_json::Deserializer::from_slice(&raw).into_iter::<Value>() {
-                        records.push(item.map_err(|_| StoreError::InvalidPart)?);
-                    }
+                    let expected = if local { digest } else { None };
+                    let (part, remaining) = segments::preview_jsonl(bytes, limit, expected).await?;
+                    budget = Some(remaining);
+                    records.extend(part);
                 }
                 "jsonl" if local => {
                     records.extend(
