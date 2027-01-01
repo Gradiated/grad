@@ -389,16 +389,14 @@ impl Store {
         let meta = self.checkpoint(ws, id, None).await?;
         let key: String = row.try_get(0)?;
         let source = if key.starts_with('/') {
-            ModelDownload::Verified(
-                self.read_model(
-                    ws,
-                    ObjectKind::Checkpoint,
-                    &key,
-                    row.try_get(1)?,
-                    row.try_get(2)?,
-                )
-                .await?,
+            self.download_model(
+                ws,
+                ObjectKind::Checkpoint,
+                &key,
+                row.try_get(1)?,
+                row.try_get(2)?,
             )
+            .await?
         } else {
             ModelDownload::Legacy(key)
         };

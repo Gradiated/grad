@@ -263,6 +263,20 @@ impl Store {
             return Ok((run, true));
         }
         {
+            // Direct store callers can submit a pinned plan without resolving an alias.
+            let base = &config["base_artifact"];
+            if !base.is_null() {
+                let sha = text(base, "sha256")?;
+                let row = tx
+                    .query_opt(
+                        "SELECT storage_key FROM grad_artifacts WHERE workspace_id=$1
+                     AND id=$2 AND kind='release' AND sha256=$3 FOR SHARE",
+                        &[&workspace, &text(base, "id")?, &sha],
+                    )
+                    .await?
+                    .ok_or(StoreError::NotFound)?;
+                self.resolve_artifact_key(workspace, sha, row.try_get(0)?)?;
+            }
             crate::datasets::lock_input(&tx, workspace, &dataset.id).await?;
             let mut config = config.clone();
             if let Some(spec) = labels {

@@ -97,6 +97,18 @@ impl Store {
             .map(|(value, _)| value))
     }
 
+    pub async fn training_artifact(
+        &self,
+        workspace: &str,
+        reference: &str,
+    ) -> Result<Option<Value>, StoreError> {
+        let Some((meta, key)) = self.release(workspace, reference).await? else {
+            return Ok(None);
+        };
+        self.resolve_artifact_key(workspace, text(&meta, "sha256")?, key)?;
+        Ok(Some(meta))
+    }
+
     /// Resolve metadata and contents from the same immutable release, even for @latest.
     pub async fn artifact_download(
         &self,
@@ -111,10 +123,8 @@ impl Store {
             let size = meta["size_bytes"]
                 .as_i64()
                 .ok_or(StoreError::InvalidRecord)?;
-            ModelDownload::Verified(
-                self.read_model(workspace, ObjectKind::Artifact, &key, sha, size)
-                    .await?,
-            )
+            self.download_model(workspace, ObjectKind::Artifact, &key, sha, size)
+                .await?
         } else {
             ModelDownload::Legacy(self.resolve_artifact_key(workspace, sha, key)?)
         };

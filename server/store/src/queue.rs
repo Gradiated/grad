@@ -192,27 +192,40 @@ impl Store {
         // including on a replay. A broken pin cannot be repaired by retrying.
         let base = &job["run"]["resolved_config"]["base_artifact"];
         if !base.is_null() {
-            let Some(key) = row.try_get::<_, Option<String>>(2)? else {
+            let ws = text(&job["run"], "workspace_id")?;
+            let sha = text(base, "sha256")?;
+            let key = row
+                .try_get::<_, Option<String>>(2)?
+                .map(|key| self.resolve_artifact_key(ws, sha, key))
+                .transpose();
+            let reason = match key {
+                Ok(Some(ref key)) => {
+                    job["base"] = json!({"artifact_id":base["id"],"sha256":sha,"storage_key":key});
+                    None
+                }
+                Ok(None) => Some("The starting artifact is missing or changed."),
+                Err(StoreError::Unsupported) => {
+                    Some("The starting artifact cannot be delivered to a training worker.")
+                }
+                Err(err) => return Err(err),
+            };
+            if let Some(reason) = reason {
                 let failed = tx
                     .query(
                         &format!(
                             "UPDATE grad_jobs SET status='failed',finished_at=now(),updated_at=now(),
                        worker_id=NULL,worker_key=NULL,lease_expires_at=NULL,
-                       last_error='The starting artifact is missing or changed.' WHERE id=$1{}",
+                       last_error=$2 WHERE id=$1{}",
                             outcomes::returning()
                         ),
-                        &[&id],
+                        &[&id, &reason],
                     )
                     .await?;
                 done.add(Finished::read(&failed, Failure::JobError)?);
                 outcomes::commit(tx, done).await?;
                 timed.record();
                 return Ok(None);
-            };
-            let ws = text(&job["run"], "workspace_id")?;
-            let sha = text(base, "sha256")?;
-            let key = self.resolve_artifact_key(ws, sha, key)?;
-            job["base"] = json!({"artifact_id":base["id"],"sha256":sha,"storage_key":key});
+            }
         }
         let max_attempts: i32 = row.try_get(1)?;
         let attempt = integer(&job, "attempt")?;
@@ -435,36 +448,67 @@ impl Store {
             .clamp(1, 365) as i32;
         let metadata = req.get("metadata").cloned().unwrap_or(json!({}));
         let id = new_id("ckpt");
-        let mut client = self.db().await?;
-        let tx = client.transaction().await?;
-        fence(&tx, &claim.id, req).await?;
         let ws = &claim.workspace_id;
-        let storage = if self.model_writer().is_some() {
+        let pending = if self.model_writer().is_some() {
             if storage != job_blob(ws, &claim.id, claim.attempt, sha) {
                 return Err(StoreError::InvalidRecord);
             }
-            // The fence serializes retries. Reuse the pinned version instead
-            // of orphaning a fresh one on every repeated registration.
-            if let Some(row) = tx.query_opt(
-                "SELECT storage_key,sha256 FROM grad_artifacts WHERE workspace_id=$1 AND run_id=$2
-                 AND attempt=$3 AND step=$4 AND kind='checkpoint'",
-                &[ws, &claim.id, &claim.attempt, &step],
-            ).await? {
-                if row.try_get::<_, &str>(1)? != sha {
-                    return Err(StoreError::Conflict);
-                }
-                row.try_get(0)?
+            if claim.worker_id != text(req, "worker_id")?
+                || claim.attempt != integer(req, "attempt")?
+            {
+                return Err(StoreError::Conflict);
+            }
+            // Authorize before reading staging. A replay can skip both the read
+            // and the upload, but the result is checked again after the fence.
+            let row = self.db().await?.query_opt(
+                &format!("SELECT EXISTS (SELECT FROM grad_artifacts a
+                  WHERE a.workspace_id=j.workspace_id AND a.run_id=j.id AND a.attempt=j.attempt
+                    AND a.step=$6 AND a.kind='checkpoint')
+                  FROM grad_jobs j WHERE {LEASE} AND {ACTIVE} AND j.workspace_id=$5 AND j.kind='train'"),
+                &[&claim.id, &claim.worker_id, &text(req, "worker_key")?, &claim.attempt, ws, &step],
+            ).await?.ok_or(StoreError::Conflict)?;
+            if row.try_get::<_, bool>(0)? {
+                None
             } else {
-                self.stage_model_upload(
+                let stage = self.stage_model_upload(
                     ws,
                     crate::workspace_objects::ObjectKind::Checkpoint,
                     storage,
                     sha,
                     bytes,
+                );
+                Some(
+                    tokio::time::timeout(std::time::Duration::from_secs(30), stage)
+                        .await
+                        .map_err(|_| StoreError::Unavailable)??,
+                )
+            }
+        } else {
+            None
+        };
+        let mut client = self.db().await?;
+        let tx = client.transaction().await?;
+        fence(&tx, &claim.id, req).await?;
+        let storage = if self.model_writer().is_some() {
+            // now() is fixed at BEGIN, including time spent waiting for the job lock.
+            let row = tx
+                .query_opt(
+                    "SELECT a.storage_key, a.sha256 FROM grad_jobs j
+                 LEFT JOIN grad_artifacts a ON a.workspace_id=j.workspace_id AND a.run_id=j.id
+                  AND a.attempt=j.attempt AND a.step=$4 AND a.kind='checkpoint'
+                 WHERE j.workspace_id=$1 AND j.id=$2 AND j.attempt=$3
+                   AND j.lease_expires_at>clock_timestamp()",
+                    &[ws, &claim.id, &claim.attempt, &step],
                 )
                 .await?
-                .publish(&tx)
-                .await?
+                .ok_or(StoreError::Conflict)?;
+            if let Some(key) = row.try_get::<_, Option<String>>(0)? {
+                if row.try_get::<_, &str>(1)? != sha {
+                    return Err(StoreError::Conflict);
+                }
+                key
+            } else {
+                pending.ok_or(StoreError::Conflict)?.publish(&tx).await?
             }
         } else {
             storage.to_owned()

@@ -101,11 +101,22 @@ streaming paths.
 
 Authenticated artifact downloads and owner-authorized device restores check
 the reference against the workspace, kind, digest and size before returning
-verified bytes. Promotion requires the model writer for an encrypted source. It reads the pinned checkpoint and writes a new artifact
-version, even for identical bytes. On an opted-in store, promotion of a legacy
-run checkpoint verifies its job path and contents before publication.
+verified bytes. Each process permits four such responses at a time (up to
+256 MiB of verified payload). A slot stays occupied through the last buffer
+slice. Excess requests return HTTP 503 before fetching the object.
+
+Encrypted training checkpoint registration checks the lease before staging
+and again under the job lock before publication. The 30-second staging
+deadline includes the staging read and upload. Losing the lease leaves the
+unpublished upload for reconciliation. Promotion requires the model writer
+for an encrypted source. It reads the pinned checkpoint and writes a new
+artifact version, even for identical bytes. On an opted-in store, promotion
+of a legacy run checkpoint verifies its job path and contents before publication.
+
 Encrypted references cannot be used for download tickets, serving pins or
-worker URLs, including resume and base-model downloads.
+worker URLs, including resume and base-model downloads. Continued training
+rejects an encrypted base at planning and enqueue time. If the base becomes
+unsupported later, the claim fails that run so the next poll can advance.
 
 There is no startup wiring. Upload staging and temporary files still contain
 plaintext. Before rollout, Cloud needs a service adapter, protected staging,

@@ -19,7 +19,7 @@ pub(crate) async fn pin(
     };
     let artifact = state
         .store
-        .artifact(ws, reference)
+        .training_artifact(ws, reference)
         .await?
         .ok_or_else(|| Problem::missing("artifact", "artifact_not_found", reference))?;
     apply(recipe, &artifact).map(Some)

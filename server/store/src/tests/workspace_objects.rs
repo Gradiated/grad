@@ -1025,6 +1025,72 @@ async fn manual_sync_follows_a_source_rebound_by_retention_while_waiting() {
 }
 
 #[tokio::test]
+async fn encrypted_base_cannot_enter_or_block_the_training_queue() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let store = &db.store;
+    store.migrate().await.unwrap();
+    store
+        .push_batch(
+            WS,
+            "train",
+            &[json!({"prompt":"one"})],
+            json!({}),
+            (None, None),
+        )
+        .await
+        .unwrap();
+    let ds = store
+        .dataset_records(WS, "train", None)
+        .await
+        .unwrap()
+        .unwrap();
+    let client = store.client().await.unwrap();
+    let sha = hash(b"synthetic release");
+    let key = crate::queue::job_blob(WS, "original", 1, &sha);
+    client.execute("INSERT INTO grad_artifacts(id,workspace_id,kind,base_model,recipe_kind,storage_key,sha256,size_bytes,name,version,format,created_at)
+        VALUES ('base@1',$1,'release','tiny','sft',$2,$3,17,'base','1','peft_lora',now())",
+        &[&WS, &key, &sha]).await.unwrap();
+    let mut plan = super::plan("continued");
+    plan["resolved_config"]["base_artifact"] = json!({"id":"base@1","sha256":sha});
+    assert!(store
+        .training_artifact(WS, "base@latest")
+        .await
+        .unwrap()
+        .is_some());
+    let queued = store.create_run(WS, &ds, &plan, None, None).await.unwrap();
+    let id = queued["id"].as_str().unwrap();
+    client.execute("UPDATE grad_artifacts SET storage_key='/encrypted/v1/synthetic' WHERE workspace_id=$1 AND id='base@1'", &[&WS]).await.unwrap();
+    assert!(matches!(
+        store.create_run(WS, &ds, &plan, None, None).await,
+        Err(StoreError::Unsupported)
+    ));
+    assert!(store.artifact(WS, "base@latest").await.unwrap().is_some());
+    assert!(matches!(
+        store.training_artifact(WS, "base@latest").await,
+        Err(StoreError::Unsupported)
+    ));
+    let req = json!({"worker_id":"w","worker_key":"k","lease_seconds":120});
+    let claim = store.worker_claim(&req).unwrap();
+    assert!(store.claim_training(&claim).await.unwrap().is_none());
+    assert_eq!(
+        store.run(WS, id).await.unwrap().unwrap()["status"],
+        "failed"
+    );
+    let next = store
+        .create_run(WS, &ds, &super::plan("fresh"), None, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.claim_training(&claim).await.unwrap().unwrap()["id"],
+        next["id"]
+    );
+    drop(client);
+    db.cleanup().await;
+}
+
+#[tokio::test]
 async fn model_uploads_and_promotion_bind_each_kind_to_the_catalog() {
     use crate::queue::job_blob;
     use std::io::Write;
@@ -1281,7 +1347,7 @@ async fn device_recovery_checks_ownership_and_imports_publish_separate_objects()
     assert!(db.store.device_checkpoint(WS, "owner", ckpt).await.is_err());
     assert!(cloud.promote_checkpoint(WS, ckpt, None).await.is_err());
     let (_, source) = cloud.device_checkpoint(WS, "owner", ckpt).await.unwrap();
-    assert!(matches!(source, ModelDownload::Verified(bytes) if bytes == data));
+    assert!(matches!(source, ModelDownload::Verified(bytes) if bytes.as_ref() == data));
     assert!(objects
         .head(&crate::queue::job_blob(WS, id, 1, &sha))
         .await
@@ -1302,7 +1368,7 @@ async fn device_recovery_checks_ownership_and_imports_publish_separate_objects()
         .await
         .unwrap()
         .unwrap();
-    assert!(matches!(source, ModelDownload::Verified(bytes) if bytes == data));
+    assert!(matches!(source, ModelDownload::Verified(bytes) if bytes.as_ref() == data));
     assert!(objects
         .head(&format!("artifacts/{WS}/{sha}"))
         .await
@@ -1353,7 +1419,7 @@ async fn trainer_state_and_exports_use_different_objects_for_the_same_upload() {
         .await
         .unwrap()
         .unwrap();
-    assert!(matches!(source, ModelDownload::Verified(bytes) if bytes == data));
+    assert!(matches!(source, ModelDownload::Verified(bytes) if bytes.as_ref() == data));
     assert_eq!(
         port.stored.lock().unwrap()[0].0.kind,
         ObjectKind::Checkpoint
@@ -1370,5 +1436,129 @@ async fn trainer_state_and_exports_use_different_objects_for_the_same_upload() {
         .unwrap()
         .get(0);
     assert!(pending.contains(r#""kind":"checkpoint""#));
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn checkpoint_staging_releases_the_job_lock_and_rechecks_the_lease() {
+    use tokio::{
+        sync::Notify,
+        time::{timeout, Duration},
+    };
+
+    #[derive(Default)]
+    struct PausedUpload {
+        started: Notify,
+        resume: Notify,
+    }
+    impl WorkspaceObjects for PausedUpload {
+        fn put<'a>(
+            &'a self,
+            _: &'a WorkspaceObject,
+            _: Vec<u8>,
+        ) -> BoxFuture<'a, Result<ObjectVersion, StoreError>> {
+            Box::pin(async move {
+                self.started.notify_one();
+                self.resume.notified().await;
+                Ok(ObjectVersion {
+                    workspace_key_version: 1,
+                    version_id: "staged".into(),
+                })
+            })
+        }
+        fn get<'a>(
+            &'a self,
+            _: &'a WorkspaceObject,
+            _: &'a ObjectVersion,
+        ) -> BoxFuture<'a, Result<Vec<u8>, StoreError>> {
+            panic!("checkpoint registration must not read the encrypted object")
+        }
+    }
+
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    db.store.migrate().await.unwrap();
+    let port = Arc::new(PausedUpload::default());
+    let store = db
+        .store
+        .clone()
+        .with_encrypted_model_writes(port.clone())
+        .unwrap();
+    store
+        .push_batch(
+            WS,
+            "train",
+            &[json!({"prompt":"one"})],
+            json!({}),
+            (None, None),
+        )
+        .await
+        .unwrap();
+    let dataset = store
+        .dataset_records(WS, "train", None)
+        .await
+        .unwrap()
+        .unwrap();
+    let run = store
+        .create_run(WS, &dataset, &super::plan("training"), None, None)
+        .await
+        .unwrap();
+    let id = run["id"].as_str().unwrap();
+    let data = b"synthetic checkpoint";
+    let size = data.len() as i64;
+    let sha = hash(data);
+    let req = json!({"worker_id":"w","worker_key":"key","lease_seconds":120,
+        "attempt":1,"step":1,"upload_id":sha,"format":"peft_lora"});
+    store
+        .claim_training(&store.worker_claim(&req).unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    let lease = store.training_lease(id, &req).await.unwrap();
+    let key = crate::queue::job_blob(WS, id, 1, &sha);
+    let mut stale = req.clone();
+    stale["worker_key"] = json!("stale");
+    assert!(matches!(
+        store.record_checkpoint(&lease, &stale, &key, size).await,
+        Err(StoreError::Conflict)
+    ));
+    store
+        .objects()
+        .unwrap()
+        .put(&key, data.to_vec())
+        .await
+        .unwrap();
+    let client = store.client().await.unwrap();
+    let revoke = async {
+        port.started.notified().await;
+        client
+            .execute(
+                "UPDATE grad_jobs SET lease_expires_at=now()-interval '1 second' WHERE id=$1",
+                &[&id],
+            )
+            .await
+            .unwrap();
+        port.resume.notify_one();
+    };
+    let (result, ()) = timeout(Duration::from_secs(5), async {
+        tokio::join!(store.record_checkpoint(&lease, &req, &key, size), revoke)
+    })
+    .await
+    .expect("lease changes must not wait for storage");
+    assert!(matches!(result, Err(StoreError::Conflict)));
+    assert!(client
+        .query("SELECT FROM grad_artifacts WHERE run_id=$1", &[&id])
+        .await
+        .unwrap()
+        .is_empty());
+    client
+        .query_one(
+            "SELECT FROM grad_content_cleanup WHERE starts_with(key, '/encrypted/pending/')",
+            &[],
+        )
+        .await
+        .unwrap();
+    drop(client);
     db.cleanup().await;
 }

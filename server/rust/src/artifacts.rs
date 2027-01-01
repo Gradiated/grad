@@ -319,20 +319,20 @@ pub(crate) async fn get_import(
 async fn verified_model_bytes_are_sent_directly_without_a_cacheable_url() {
     let store = grad_store::Store::connect_lazy("postgres://127.0.0.1:1/unused").unwrap();
     let meta = json!({"name":"model","version":"1","sha256":"synthetic","size_bytes":3});
-    let response = stream_model(&store, &meta, ModelDownload::Verified(vec![1, 2, 3]))
-        .await
-        .unwrap();
+    let owner = std::sync::Arc::<[u8]>::from([1, 2, 3]);
+    let live = std::sync::Arc::downgrade(&owner);
+    let source = ModelDownload::Verified(axum::body::Bytes::from_owner(owner));
+    let response = stream_model(&store, &meta, source).await.unwrap();
     assert_eq!(
         response.headers()[header::CACHE_CONTROL],
         "private, no-store"
     );
     assert_eq!(response.headers()[header::CONTENT_LENGTH], "3");
     assert_eq!(response.headers()["x-artifact-sha256"], "synthetic");
-    assert_eq!(
-        axum::body::to_bytes(response.into_body(), 3)
-            .await
-            .unwrap()
-            .as_ref(),
-        &[1, 2, 3]
-    );
+    assert!(live.upgrade().is_some());
+    let bytes = axum::body::to_bytes(response.into_body(), 3).await.unwrap();
+    assert_eq!(bytes.as_ref(), &[1, 2, 3]);
+    assert!(live.upgrade().is_some());
+    drop(bytes);
+    assert!(live.upgrade().is_none());
 }

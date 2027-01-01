@@ -1,9 +1,11 @@
 //! Optional trusted Cloud adapter. Only the service behind this port has keys
 //! and bucket access. Workers never receive this capability or an object URL.
 use crate::{blobs::hash, Store, StoreError};
+use bytes::Bytes;
 use futures_util::{future::BoxFuture, TryStreamExt};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+use tokio::sync::{Semaphore, SemaphorePermit};
 use uuid::Uuid;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -246,7 +248,31 @@ pub(crate) fn model_size(bytes: i64) -> Result<usize, StoreError> {
 /// remains streamable through the normal object store.
 pub enum ModelDownload {
     Legacy(String),
-    Verified(Vec<u8>),
+    Verified(Bytes),
+}
+
+struct DownloadBuffer {
+    data: Vec<u8>,
+    _permit: SemaphorePermit<'static>,
+}
+
+impl AsRef<[u8]> for DownloadBuffer {
+    fn as_ref(&self) -> &[u8] {
+        &self.data
+    }
+}
+
+async fn bounded_download(
+    slots: &'static Semaphore,
+    read: impl std::future::Future<Output = Result<Vec<u8>, StoreError>>,
+) -> Result<ModelDownload, StoreError> {
+    let permit = slots.try_acquire().map_err(|_| StoreError::Unavailable)?;
+    let data = read.await?;
+    // The transport can retain a slice after dropping the HTTP response.
+    Ok(ModelDownload::Verified(Bytes::from_owner(DownloadBuffer {
+        data,
+        _permit: permit,
+    })))
 }
 
 impl Store {
@@ -263,6 +289,19 @@ impl Store {
         self.workspace_objects
             .as_deref()
             .filter(|_| self.encrypt_model_writes)
+    }
+
+    pub(crate) async fn download_model(
+        &self,
+        ws: &str,
+        kind: ObjectKind,
+        key: &str,
+        sha: &str,
+        bytes: i64,
+    ) -> Result<ModelDownload, StoreError> {
+        // Share at most four 64 MiB payloads across downloads and device restores.
+        static SLOTS: Semaphore = Semaphore::const_new(4);
+        bounded_download(&SLOTS, self.read_model(ws, kind, key, sha, bytes)).await
     }
 
     pub(crate) async fn read_model(
@@ -323,4 +362,27 @@ impl PendingObject {
         }
         Ok(())
     }
+}
+
+#[tokio::test]
+async fn download_capacity_follows_the_last_buffer_and_rejects_before_fetch() {
+    static SLOTS: Semaphore = Semaphore::const_new(1);
+    let ModelDownload::Verified(payload) = bounded_download(&SLOTS, async { Ok(vec![1, 2, 3]) })
+        .await
+        .unwrap()
+    else {
+        panic!("expected verified bytes")
+    };
+    let tail = payload.slice(1..);
+    drop(payload);
+    assert!(matches!(
+        bounded_download(&SLOTS, async { panic!("fetched while at capacity") }).await,
+        Err(StoreError::Unavailable)
+    ));
+    drop(tail);
+    assert!(matches!(
+        bounded_download(&SLOTS, async { Err(StoreError::Storage) }).await,
+        Err(StoreError::Storage)
+    ));
+    assert_eq!(SLOTS.available_permits(), 1);
 }
