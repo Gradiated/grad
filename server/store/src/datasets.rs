@@ -42,13 +42,13 @@ impl AppendIo {
             return work.await.map_err(StoreError::from);
         };
         if left.is_zero() {
-            return Err(StoreError::Unavailable);
+            return Err(StoreError::EncryptedHistoryBudget);
         }
         let start = std::time::Instant::now();
         let result = crate::db::watchdog(left, work).await;
         self.0 = Some(left.saturating_sub(start.elapsed()));
         result
-            .ok_or(StoreError::Unavailable)?
+            .ok_or(StoreError::EncryptedHistoryBudget)?
             .map_err(StoreError::from)
     }
 
@@ -437,6 +437,18 @@ impl Store {
                 }
             }
             let mut io = AppendIo::for_mode(mode, encrypted);
+            if io.0.is_some() {
+                // A client watchdog alone leaves a blocked statement running
+                // with the dataset locked. Bound the rest of this push in
+                // PostgreSQL too, preserving any shorter session limit.
+                io.wait(tx.query_one(
+                    "SELECT set_config('statement_timeout',
+                        least(nullif(setting::int,0),2000)::text, true)
+                     FROM pg_settings WHERE name='statement_timeout'",
+                    &[],
+                ))
+                .await?;
+            }
             let (history, remaining) = if current != ready {
                 (None, None)
             } else {
@@ -1303,7 +1315,11 @@ impl Store {
             &[&new_id("ds"),&ws,&name,&metadata]).await?.try_get(0)?;
         let (mut result, outcome) = self
             .append_batch(&tx, ws, &id, records, identity, mode)
-            .await?;
+            .await
+            .map_err(|err| match err {
+                StoreError::Query(code) if code == "57014" => StoreError::Unavailable,
+                other => other,
+            })?;
         let replayed = outcome == WriteOutcome::Replay;
         if !replayed && metadata.as_object().is_some_and(|m| !m.is_empty()) {
             let (fields, updated) = merge_metadata(&tx, &id, &metadata).await?;
@@ -1468,11 +1484,11 @@ async fn append_io_charges_only_waits_and_caps_long_histories() {
         budget
             .wait(std::future::pending::<Result<(), StoreError>>())
             .await,
-        Err(StoreError::Unavailable)
+        Err(StoreError::EncryptedHistoryBudget)
     ));
     assert_eq!(budget.0, Some(Duration::ZERO));
     assert!(matches!(
         budget.wait(async { Ok::<_, StoreError>(()) }).await,
-        Err(StoreError::Unavailable)
+        Err(StoreError::EncryptedHistoryBudget)
     ));
 }

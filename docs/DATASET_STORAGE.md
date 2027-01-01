@@ -61,10 +61,13 @@ part internally. The API returns a generic internal error to avoid exposing
 storage details. Each adapter read or write times out after ten seconds and
 returns unavailable. Both initial encrypted pushes and ordinary pushes to an
 already encrypted dataset have an aggregate history budget. They allow
-15 seconds for catalog queries, verified object
-fetches and the projected-size check, plus 100 ms per active part with a
+15 seconds for catalog queries, verified object fetches and the
+projected-size check, plus 100 ms per active part with a
 storage key, capped at 60 seconds total. Parquet decoding, merging and
-encoding are outside that budget. Other writes, including internal score
+encoding are outside that budget. From the history read onward, PostgreSQL
+also limits each statement in that push transaction to two seconds or the
+session's shorter timeout. This releases row locks if a query stalls even
+after a client disconnects. Other writes, including internal score
 updates, keep their existing per-operation timeouts. Pool checkout, the
 ten-second upload and both cleanup intent queries have independent
 limits. Each intent insert or publication delete has two seconds. If another
@@ -73,7 +76,10 @@ the intent for reconciliation. The adapter must enforce any earlier grant expiry
 
 Each append writes only the incoming batch. It still reads the active parts
 in order to merge feedback and calculate the visible count. Very long or
-slow histories can exhaust the push budget and return unavailable.
+slow histories can exhaust the push budget. This returns HTTP 422 with
+`encrypted_history_budget_exceeded` before upload. Do not retry automatically.
+Shorten the active history or move the records to a new encrypted dataset.
+Individual transfer failures and database timeouts still return unavailable.
 Appending neither compacts nor migrates earlier versions. Any pre-existing
 plaintext remains. New native Parquet parts keep increasing sequence numbers
 across Arrow batches. Published versions retain their existing traversal

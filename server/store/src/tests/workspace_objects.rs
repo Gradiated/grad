@@ -383,6 +383,58 @@ async fn encrypted_writes_can_record_intents_with_every_publisher_connection_in_
 }
 
 #[tokio::test]
+async fn postgres_stops_a_stalled_encrypted_push_and_releases_the_dataset() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    db.store.migrate().await.unwrap();
+    let store = db
+        .store
+        .clone()
+        .with_workspace_objects(Arc::new(Memory::default()))
+        .unwrap();
+    let first = [json!({"id":"first","prompt":"synthetic"})];
+    store
+        .push_encrypted_batch(WS, "deadline", &first, json!({}), (None, None))
+        .await
+        .unwrap();
+    let blocker = store.client().await.unwrap();
+    // Simulate a query that blocks in PostgreSQL while the push holds the
+    // dataset lock. No client watchdog wraps the INSERT.
+    blocker
+        .batch_execute(
+            "
+        CREATE FUNCTION stall_part() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN PERFORM pg_sleep(15); RETURN NEW; END $$;
+        CREATE TRIGGER stall_part BEFORE INSERT ON grad_dataset_parts
+        FOR EACH ROW EXECUTE FUNCTION stall_part()",
+        )
+        .await
+        .unwrap();
+    let next = [json!({"id":"next","prompt":"synthetic"})];
+    let write = store.push_batch(WS, "deadline", &next, json!({}), (None, None));
+    assert!(matches!(
+        tokio::time::timeout(std::time::Duration::from_secs(8), write).await,
+        Ok(Err(StoreError::Unavailable))
+    ));
+    let row = blocker
+        .query_one("SELECT version FROM grad_datasets FOR UPDATE NOWAIT", &[])
+        .await
+        .unwrap();
+    assert_eq!(row.get::<_, i32>(0), 1);
+    blocker
+        .batch_execute("DROP TRIGGER stall_part ON grad_dataset_parts")
+        .await
+        .unwrap();
+    store
+        .push_batch(WS, "deadline", &next, json!({}), (None, None))
+        .await
+        .unwrap();
+    drop(blocker);
+    db.cleanup().await;
+}
+
+#[tokio::test]
 async fn busy_intent_does_not_keep_dataset_locked_after_failed_publication() {
     let Some(db) = Database::new().await else {
         return;
