@@ -55,13 +55,20 @@ async fn resume(
         .store
         .resume_training(ws, &id, budget)
         .await
-        .map_err(|e| match e {
-            grad_store::StoreError::Unsupported => Problem::unsupported(
-                "The latest checkpoint cannot be delivered to a training worker.",
-            ),
-            _ => e.into(),
-        })?;
+        .map_err(resume_error)?;
     Ok(Json(run))
+}
+
+fn resume_error(error: grad_store::StoreError) -> Problem {
+    match error {
+        grad_store::StoreError::Unsupported => Problem::new(
+            axum::http::StatusCode::CONFLICT,
+            "conflict",
+            "Cannot resume run",
+            "The latest checkpoint cannot be delivered to a training worker.",
+        ),
+        other => other.into(),
+    }
 }
 
 #[derive(Deserialize, PartialEq, Eq, Clone, Copy)]
@@ -246,6 +253,18 @@ pub(crate) fn bounded_examples(raw: &Value) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn unavailable_checkpoint_is_a_resume_conflict() {
+        let problem = resume_error(grad_store::StoreError::Unsupported);
+        assert_eq!(problem.status, axum::http::StatusCode::CONFLICT);
+        assert_eq!(problem.code(), "conflict");
+        assert!(problem.detail().contains("latest checkpoint"));
+        assert_eq!(
+            resume_error(grad_store::StoreError::Unavailable).status,
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+
     #[test]
     fn publication_discards_invalid_or_oversized_samples_and_caps_the_array() {
         let sample = json!({"id":"example","fold":"selection","messages":[{"content":"hi"}]});

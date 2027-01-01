@@ -1343,6 +1343,10 @@ async fn device_recovery_checks_ownership_and_imports_publish_separate_objects()
         .await
         .unwrap();
     let ckpt = checkpoint["id"].as_str().unwrap();
+    let mut held = Vec::new();
+    for _ in 1..cloud.pool.status().max_size {
+        held.push(cloud.db().await.unwrap());
+    }
     let retry = cloud
         .save_device_checkpoint(
             WS,
@@ -1356,6 +1360,7 @@ async fn device_recovery_checks_ownership_and_imports_publish_separate_objects()
         )
         .await
         .unwrap();
+    drop(held);
     assert_eq!(retry["id"], ckpt);
     assert!(cloud.device_checkpoint(WS, "other", ckpt).await.is_err());
     assert!(db.store.device_checkpoint(WS, "owner", ckpt).await.is_err());
@@ -1495,6 +1500,77 @@ async fn trainer_state_and_exports_use_different_objects_for_the_same_upload() {
         .await
         .unwrap()
         .is_empty());
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn trainer_close_replaces_an_expired_save_without_reviving_it() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    db.store.migrate().await.unwrap();
+    let port = Arc::new(Memory::default());
+    let cloud = db
+        .store
+        .clone()
+        .with_encrypted_model_writes(port.clone())
+        .unwrap();
+    let client = cloud.client().await.unwrap();
+    client.execute("INSERT INTO grad_jobs(id,workspace_id,kind,status,max_attempts,created_at,updated_at,attempt,worker_id,worker_key,lease_expires_at)
+        VALUES ('trainer',$1,'trainer','running',3,now(),now(),1,'w','key',now()+interval '60 seconds')", &[&WS]).await.unwrap();
+    client.batch_execute("INSERT INTO grad_trainers(id,name,model,adapter,max_cost_usd,idle_timeout_s,max_seq_len,price_per_million_tokens,next_seq,applied_seq)
+        VALUES ('trainer','close','tiny','{}',1,600,128,0,1,1)").await.unwrap();
+    let data = b"synthetic state";
+    let sha = hash(data);
+    let req = json!({"worker_id":"w","worker_key":"key","attempt":1,"step":1,
+        "seq":1,"reason":"save_state","ttl_s":300,"upload_id":sha});
+    let stage = crate::queue::job_blob(WS, "trainer", 1, &sha);
+    cloud
+        .objects()
+        .unwrap()
+        .put(&stage, data.to_vec())
+        .await
+        .unwrap();
+    let first = cloud.save_trainer_state("trainer", &req).await.unwrap();
+    let old = first["checkpoint_id"].as_str().unwrap();
+    client
+        .execute(
+            "UPDATE grad_artifacts SET expires_at=now() WHERE id=$1",
+            &[&old],
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        cloud.save_trainer_state("trainer", &req).await,
+        Err(StoreError::CheckpointExpired)
+    ));
+    client
+        .execute(
+            "UPDATE grad_trainers SET close_seq=next_seq WHERE id='trainer'",
+            &[],
+        )
+        .await
+        .unwrap();
+    let mut close = req.clone();
+    close["reason"] = json!("close");
+    let last = cloud.save_trainer_state("trainer", &close).await.unwrap();
+    assert_ne!(first["checkpoint_id"], last["checkpoint_id"]);
+    assert_eq!(
+        cloud.save_trainer_state("trainer", &close).await.unwrap(),
+        last
+    );
+    assert!(matches!(
+        cloud.save_trainer_state("trainer", &req).await,
+        Err(StoreError::CheckpointExpired)
+    ));
+    assert_eq!(port.stored.lock().unwrap().len(), 2);
+    client.query_one("SELECT FROM grad_trainers t JOIN grad_artifacts a ON a.id=t.state_checkpoint_id
+         JOIN grad_artifacts old ON old.id=$1 WHERE t.id='trainer' AND old.expires_at<=now()
+         AND a.id=$2 AND a.trainer_seq=1 AND a.expires_at IS NULL AND a.storage_key<>old.storage_key",
+         &[&old,&last["checkpoint_id"].as_str().unwrap()]).await.unwrap();
+    close["status"] = json!("completed");
+    cloud.trainer_complete("trainer", &close).await.unwrap();
+    drop(client);
     db.cleanup().await;
 }
 

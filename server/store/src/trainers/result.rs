@@ -49,8 +49,10 @@ impl Store {
             if kind == ObjectKind::Checkpoint {
                 if let Some(row) = self.db().await?.query_opt(
                     "SELECT storage_key,sha256,size_bytes FROM grad_artifacts WHERE workspace_id=$1
-                     AND trainer_id=$2 AND kind='checkpoint' AND trainer_seq=$3",
-                    &[&workspace,&id,&int(request,"seq")?],
+                     AND trainer_id=$2 AND kind='checkpoint' AND trainer_seq=$3
+                     AND NOT ($4 AND manifest->>'reason' IS DISTINCT FROM 'close'
+                       AND (expired_at IS NOT NULL OR coalesce(expires_at<=clock_timestamp(),false)))",
+                    &[&workspace,&id,&int(request,"seq")?,&(request["reason"]=="close")],
                 ).await? {
                     if row.try_get::<_,&str>(1)? != sha {
                         return Err(StoreError::InvalidFilter);
@@ -123,15 +125,36 @@ impl Store {
             .unwrap_or(json!({}));
         let manifest = json!({"name":body.get("name").unwrap_or(&op["name"]),"reason":body["reason"],"model":trainer["model"],
             "adapter":trainer["adapter"],"seq":seq,"format":"trainer_state","user_metadata":metadata,"from_artifact_id":trainer["from_artifact_id"]});
+        if blob.pending.is_some() && body["reason"] == "close" {
+            if trainer["close_seq"].is_null()
+                || seq != int(&trainer, "applied_seq")?
+                || worker::pending(&tx, id).await?
+            {
+                return Err(StoreError::Conflict);
+            }
+            // Free the unique sequence for a fresh close. Keep the expired ID,
+            // manifest and immutable storage reference for history and cleanup.
+            tx.execute(
+                "UPDATE grad_artifacts SET trainer_seq=NULL
+                WHERE workspace_id=$1 AND trainer_id=$2 AND trainer_seq=$3 AND kind='checkpoint'
+                  AND manifest->>'reason' IS DISTINCT FROM 'close'
+                  AND (expired_at IS NOT NULL OR expires_at<=clock_timestamp())",
+                &[&ws, &id, &seq],
+            )
+            .await?;
+        }
         let row=tx.query_one("INSERT INTO grad_artifacts AS a (id,workspace_id,kind,trainer_id,trainer_seq,base_model,recipe_kind,
             storage_key,sha256,size_bytes,manifest,attempt,step,expires_at,created_at)
             VALUES($1,$2,'checkpoint',$3,$4,$5,'trainer',$6,$7,$8,$9,$10,$11,now()+$12::bigint*interval '1 second',now())
             ON CONFLICT(trainer_id,trainer_seq) WHERE kind='checkpoint' AND trainer_id IS NOT NULL DO UPDATE SET id=a.id
             RETURNING jsonb_build_object('checkpoint_id',id,'step',step,'expires_at',expires_at,'name',manifest->'name','metadata',manifest->'user_metadata'),storage_key,
-                sha256, expired_at IS NOT NULL OR coalesce(expires_at<=clock_timestamp(),false)",
+                sha256, expired_at IS NOT NULL OR coalesce(expires_at<=clock_timestamp(),false),
+                coalesce(manifest->>'reason'='close',false)",
             &[&new_id("ckpt"),&ws,&id,&seq,&text(&trainer,"model")?,&blob.key,&blob.sha,&blob.size,&manifest,&int(body,"attempt")?,&step,&ttl]).await?;
         if self.model_writer().is_some() {
-            if row.try_get::<_, bool>(3)? {
+            if row.try_get::<_, bool>(3)?
+                || (row.try_get::<_, bool>(4)? && body["reason"] != "close")
+            {
                 return Err(StoreError::CheckpointExpired);
             }
             if row.try_get::<_, &str>(2)? != blob.sha {
