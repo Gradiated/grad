@@ -848,6 +848,33 @@ class WorkerProtocolTests(unittest.TestCase):
                 self.assertNotIn("upload_id", done)
                 self.assertFalse(srv.uploads)
 
+    def test_oversized_final_retries_checkpoint_and_honors_buffered_stop(self) -> None:
+        for late in (False, True):
+            with self.subTest(late=late):
+                # Lose the first checkpoint upload. In the late case the budget
+                # reply only reaches the worker on the final progress flush.
+                srv = self.server(
+                    jobs=[train_job()],
+                    progress_reply=lambda n: {"should_stop": True, "stop_reason": "budget"},
+                    fail_next={"uploads": [503, 503, 503, 422], "progress": [503, 503] if late else []},
+                )
+                worker = self.worker(srv, StubRunner(steps=1, checkpoint_at=1 if late else "on_stop"))
+                problem = srv._problem
+
+                def reject(status, code):
+                    return problem(status, "encrypted_model_too_large" if status == 422 else code)
+
+                with mock.patch.object(srv, "_problem", side_effect=reject):
+                    worker.run_once()
+                self.assertEqual([u["kind"] for u in srv.bodies("uploads")][-2:], ["artifact", "checkpoint"])
+                self.assertEqual([c["step"] for c in srv.bodies("checkpoints")], [1])
+                [done] = srv.bodies("complete")
+                self.assertEqual(done["status"], "stopped_budget")
+                self.assertEqual(done["stop_reason"], "budget")
+                self.assertEqual(done["tokens_processed"], 100)
+                self.assertNotIn("upload_id", done)
+                self.assertNotIn("error", done)
+
     def test_checkpoint_counts_the_step_completed_during_a_balance_stop(self) -> None:
         srv = self.server(jobs=[train_job()])
 

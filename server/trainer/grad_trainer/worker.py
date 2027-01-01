@@ -1687,7 +1687,8 @@ class TrainerWorker:
         return self._retry_later(state, "the dataset changed during the sync", "source_dataset_busy")
 
     def _complete(
-        self, state: _JobState, payload: dict[str, Any], *, provider_sync: bool = False
+        self, state: _JobState, payload: dict[str, Any], *, provider_sync: bool = False,
+        oversized_bundle: str | None = None,
     ) -> dict[str, Any]:
         """Retries until the server answers (see ``_until_answered``): completion is
         idempotent per attempt, and the bundle stays on disk meanwhile."""
@@ -1714,6 +1715,13 @@ class TrainerWorker:
             elif state.stop_reason in ("budget", "insufficient_balance"):
                 payload = {**payload, "status": "stopped_budget", "stop_reason": state.stop_reason}
                 payload.pop("examples", None)
+            # Only a successful run requires a final artifact. A buffered
+            # progress reply above may have made this a resumable stop.
+            if oversized_bundle is not None and payload["status"] == "completed":
+                payload = {
+                    "status": "failed", "error": logs.redact_secrets(oversized_bundle)[:4000],
+                    "tokens_processed": payload["tokens_processed"],
+                }
         state.final_status = str(payload.get("status") or "failed")
         return self._until_answered(
             "/complete",
@@ -2175,6 +2183,7 @@ class TrainerWorker:
             payload["stop_reason"] = (
                 "insufficient_balance" if state.stop_reason == "insufficient_balance" else "budget"
             )
+        oversized_bundle = None
         artifact_dir = Path(output.artifact_dir)
         if artifact_dir.is_dir() and any(artifact_dir.iterdir()):
             self._phase(state, "uploading")
@@ -2203,18 +2212,15 @@ class TrainerWorker:
                     "artifact upload", lambda: self._upload(state, "artifact", bundle, info.sha256, info.size_bytes)
                 )
             except BundleTooLarge as exc:
-                # A stop is resumable even if its optional bundle cannot be uploaded.
-                if status == "stopped_budget" or state.stop_reason in ("budget", "insufficient_balance"):
-                    return self._complete(state, payload)
-                return self._complete(state, {"status": "failed", "error": str(exc), "tokens_processed": tokens})
-            # The server stores the bundle's own manifest: files, format_version, created_by.
-            payload["manifest"] = info.manifest
+                oversized_bundle = str(exc)
+            else:
+                payload["manifest"] = info.manifest
             pending = state.pending_checkpoint
             if pending and not self._shutdown.is_set() and state.stop_reason != "cancelled":
                 _log(f"Retrying checkpoint step {pending.step} after reconnecting")
                 on_checkpoint(pending.step, pending.score, pending.info, pending.metadata)
         self._phase(state, "completing")
-        return self._complete(state, payload)
+        return self._complete(state, payload, oversized_bundle=oversized_bundle)
 
     def _load_dataset(self, job: dict[str, Any], job_dir: Path) -> Sequence[dict[str, Any]]:
         """The job's merged records, kept on disk (``MergedDataset``): its read plan's segments
