@@ -138,7 +138,12 @@ For the `training/grad-server` ServiceAccount, set Helm
 `cloud.delegationCAConfigMap` to an immutable ConfigMap containing the
 private service's public `ca.crt`. Helm mounts it with a separate 600-second
 assertion for audience `https://auth.gradiated.svc/api/auth/oauth2/token`.
-Grad reads the CA at startup and the assertion on every exchange. The client
+Use separate projected files. The product token endpoint must be on the
+internal product API, with the product issuer plus `/api/auth/oauth2/token`
+as its audience. Grad checks that the two paths resolve to distinct files
+at startup and checks the sole private audience on every freshly read
+assertion before sending it. TokenReview authenticates that assertion on
+the issuer. The issuer must echo the single requested scope. The client
 uses only this CA and never follows redirects, uses a proxy or falls back to
 the product endpoint on failure. A partial or unreadable pair fails startup.
 

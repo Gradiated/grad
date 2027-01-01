@@ -1,18 +1,48 @@
 //! Deployment and playground delegation from a direct product login.
 use super::{
     base,
-    transport::{request_token, ACCESS_TYPE},
+    transport::{request_token, Assertion, ACCESS_TYPE},
     ServerError,
 };
 use crate::error::{Problem, Result};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use reqwest::Client;
 use serde_json::Value;
-use std::{
-    path::{Path, PathBuf},
-    time::Duration,
-};
+use std::{path::PathBuf, time::Duration};
 
 const PRIVATE_ENDPOINT: &str = "https://auth.gradiated.svc:3445/api/auth/oauth2/token";
+
+const PRIVATE_AUDIENCE: &str = "https://auth.gradiated.svc/api/auth/oauth2/token";
+
+// A destination check before sending the projection. TokenReview remains
+// responsible for authenticating the assertion at the issuer.
+pub(super) fn private_assertion(token: &str) -> bool {
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum Audience {
+        Single(String),
+        List([String; 1]),
+    }
+    #[derive(serde::Deserialize)]
+    struct Projection {
+        aud: Audience,
+    }
+    let mut parts = token.trim().split('.');
+    let (Some(header), Some(payload), Some(signature), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    !header.is_empty()
+        && !signature.is_empty()
+        && URL_SAFE_NO_PAD
+            .decode(payload)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Projection>(&bytes).ok())
+            .is_some_and(|claims| match claims.aud {
+                Audience::Single(aud) | Audience::List([aud]) => aud == PRIVATE_AUDIENCE,
+            })
+}
 
 /// Only the deployment bridge uses this client. Product credentials and key
 /// management keep their own assertion, endpoint and trust roots.
@@ -39,6 +69,15 @@ impl DeploymentExchange {
             _ => return Err(invalid()),
         };
         let resource = format!("{issuer}/internal");
+        let product = get("GRAD_CLOUD_CLIENT_ASSERTION_FILE")
+            .map(PathBuf::from)
+            .ok_or_else(invalid)?;
+        let internal = get("CLOUD_INTERNAL_API_URL")
+            .and_then(|s| base(&s))
+            .ok_or_else(invalid)?;
+        let endpoint = get("GRAD_CLOUD_TOKEN_URL")
+            .and_then(|s| base(&s))
+            .ok_or_else(invalid)?;
         if !ca.is_absolute()
             || !assertion.is_absolute()
             || ca == assertion
@@ -47,18 +86,23 @@ impl DeploymentExchange {
             || !base(issuer).is_some_and(|url| url.scheme() == "https" && url.query().is_none())
             || get("GRAD_CLOUD_CLIENT_ID").is_some_and(|id| id != "service:grad")
             || get("GRAD_CLOUD_INTERNAL_AUDIENCE").is_some_and(|v| v != resource)
-            || !get("GRAD_CLOUD_TOKEN_URL")
-                .and_then(|s| base(&s))
-                .is_some_and(|url| url.host_str() != Some("auth.gradiated.svc"))
-            || !get("GRAD_CLOUD_CLIENT_ASSERTION_FILE")
-                .is_some_and(|path| !path.trim().is_empty() && Path::new(&path) != assertion)
+            || !product.is_absolute()
+            || product.canonicalize().map_err(|_| invalid())?
+                == assertion.canonicalize().map_err(|_| invalid())?
+            || endpoint.origin() != internal.origin()
+            || endpoint.host_str().is_none_or(|host| {
+                matches!(
+                    host.trim_end_matches('.'),
+                    "auth.gradiated.svc" | "auth.gradiated.svc.cluster.local"
+                )
+            })
         {
             return Err(invalid());
         }
         let pem = std::fs::read(ca).map_err(|_| invalid())?;
         let roots = reqwest::Certificate::from_pem_bundle(&pem).map_err(|_| invalid())?;
         if roots.is_empty()
-            || !std::fs::read_to_string(&assertion).is_ok_and(|s| !s.trim().is_empty())
+            || !std::fs::read_to_string(&assertion).is_ok_and(|s| private_assertion(&s))
         {
             return Err(invalid());
         }
@@ -92,7 +136,7 @@ impl DeploymentExchange {
         }
         let data = request_token(
             self.client.post(PRIVATE_ENDPOINT),
-            &self.assertion,
+            Assertion::Private(&self.assertion),
             "service:grad",
             &self.resource,
             scope,
@@ -105,7 +149,9 @@ impl DeploymentExchange {
 
 fn private_grant(data: &Value, scope: &str) -> Result<String> {
     if data["scope"] != scope
-        || data["token_type"] != "Bearer"
+        || !data["token_type"]
+            .as_str()
+            .is_some_and(|kind| kind.eq_ignore_ascii_case("Bearer"))
         || data["issued_token_type"] != ACCESS_TYPE
         || !matches!(data["expires_in"].as_u64(), Some(1..=300))
     {
@@ -129,14 +175,38 @@ mod tests {
 
     const PRODUCT: &str = "https://issuer.test";
 
+    fn projected(aud: Value) -> String {
+        let payload = URL_SAFE_NO_PAD.encode(json!({"aud":aud}).to_string());
+        format!("header.{payload}.signature")
+    }
+
+    #[test]
+    fn only_the_private_projection_is_sent() {
+        for aud in [
+            json!([PRODUCT]),
+            json!([PRODUCT, PRIVATE_AUDIENCE]),
+            json!([]),
+            json!(PRODUCT),
+        ] {
+            assert!(!private_assertion(&projected(aud)));
+        }
+        assert!(!private_assertion("bad"));
+        assert!(private_assertion(&projected(json!(PRIVATE_AUDIENCE))));
+        assert!(private_assertion(&projected(json!([PRIVATE_AUDIENCE]))));
+    }
+
     #[test]
     fn only_absent_settings_select_product() {
+        let temp = tempfile::tempdir().unwrap();
+        let product = temp.path().join("product");
+        std::fs::write(&product, projected(json!([PRODUCT]))).unwrap();
         let read = |ca: Option<&str>, assertion: Option<&str>| {
             DeploymentExchange::read(
                 &|name| {
                     match name {
                         "GRAD_CLOUD_TOKEN_URL" => Some("https://issuer.test/token"),
-                        "GRAD_CLOUD_CLIENT_ASSERTION_FILE" => Some("/product/token"),
+                        "CLOUD_INTERNAL_API_URL" => Some(PRODUCT),
+                        "GRAD_CLOUD_CLIENT_ASSERTION_FILE" => product.to_str(),
                         "GRAD_CLOUD_DELEGATION_CA_FILE" => ca,
                         "GRAD_CLOUD_DELEGATION_ASSERTION_FILE" => assertion,
                         _ => None,
@@ -148,18 +218,46 @@ mod tests {
             )
         };
         assert!(matches!(read(None, None), Ok(None)));
-        let temp = tempfile::tempdir().unwrap();
         let ca = temp.path().join("ca.crt");
         let assertion = temp.path().join("token");
         std::fs::write(&ca, "not a certificate").unwrap();
-        std::fs::write(&assertion, "synthetic").unwrap();
+        std::fs::write(&assertion, projected(json!([PRIVATE_AUDIENCE]))).unwrap();
+        assert!(read(ca.to_str(), assertion.to_str()).is_err());
+        // Self-signed test CA. Only the public certificate is needed.
+        std::fs::write(
+            &ca,
+            "-----BEGIN CERTIFICATE-----
+MIIBjTCCATOgAwIBAgIUQD3w4cd39wu7xp49CmrqXvzmvQkwCgYIKoZIzj0EAwIw
+HDEaMBgGA1UEAwwRZ3JhZC10ZXN0LmludmFsaWQwHhcNMjcwMTAxMDg1MTU0WhcN
+MzYxMjI5MDg1MTU0WjAcMRowGAYDVQQDDBFncmFkLXRlc3QuaW52YWxpZDBZMBMG
+ByqGSM49AgEGCCqGSM49AwEHA0IABJUP6r+VVnx9AzR4jtWlfY1Qx+gjPiNi8v0H
+mFQhrzitk+NXCuJU6nEHtWiKQS/cUqAvlnd1vsxajPQDsooLvSKjUzBRMB0GA1Ud
+DgQWBBQQ4GAHeHAlLIz9gzmmFnUEou19iTAfBgNVHSMEGDAWgBQQ4GAHeHAlLIz9
+gzmmFnUEou19iTAPBgNVHRMBAf8EBTADAQH/MAoGCCqGSM49BAMCA0gAMEUCICwY
+PZGt02ro3QAqXvU+FfWSEnZPUztoEfg5JNZRZ7F+AiEAhTxW1FlK2khI6twD41fj
+IU1rI5PXvOYRgQlfZ4nQlR8=
+-----END CERTIFICATE-----
+",
+        )
+        .unwrap();
+        assert!(matches!(read(ca.to_str(), assertion.to_str()), Ok(Some(_))));
+        #[cfg(unix)]
+        {
+            let alias = temp.path().join("alias");
+            std::os::unix::fs::symlink(&product, &alias).unwrap();
+            assert!(read(ca.to_str(), alias.to_str()).is_err());
+            // Even a private-audience file cannot double as the product projection.
+            std::fs::write(&product, projected(json!([PRIVATE_AUDIENCE]))).unwrap();
+            assert!(read(ca.to_str(), alias.to_str()).is_err());
+        }
+        std::fs::write(&assertion, projected(json!([PRODUCT]))).unwrap();
         let (ca, assertion) = (ca.to_str(), assertion.to_str());
         for (root, file) in [
             (None, assertion),
             (ca, None),
             (Some(""), Some("")),
             (ca, assertion),
-            (ca, Some("/product/token")),
+            (ca, product.to_str()),
         ] {
             assert!(read(root, file).is_err());
         }
@@ -171,6 +269,9 @@ mod tests {
             let response = json!({"access_token":"grada_synthetic","token_type":"Bearer",
                 "issued_token_type": ACCESS_TYPE, "expires_in":300,"scope":scope});
             assert!(private_grant(&response, scope).is_ok());
+            let mut lowercase = response.clone();
+            lowercase["token_type"] = json!("bearer");
+            assert!(private_grant(&lowercase, scope).is_ok());
             for (field, value) in [
                 ("access_token", json!("gradr_synthetic")),
                 ("token_type", json!("Basic")),
@@ -198,10 +299,11 @@ mod tests {
         let file = tempfile::NamedTempFile::new().unwrap();
         let client = Client::builder().no_proxy().build().unwrap();
         for marker in ["first", "rotated"] {
-            std::fs::write(file.path(), format!("{marker}\n")).unwrap();
+            let projection = projected(json!([PRIVATE_AUDIENCE])).replace("header", marker);
+            std::fs::write(file.path(), format!("{projection}\n")).unwrap();
             let response = request_token(
                 client.post(&url),
-                file.path(),
+                Assertion::Private(file.path()),
                 "service:grad",
                 "https://issuer.test/internal",
                 "playground:issue",
@@ -218,11 +320,23 @@ mod tests {
                 "scope=playground%3Aissue",
                 "resource=https%3A%2F%2Fissuer.test%2Finternal",
                 "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Atoken-exchange",
-                &format!("client_assertion={marker}"),
+                &format!("client_assertion={projection}"),
             ] {
                 assert!(fields.contains(&expected));
             }
         }
+        // A bad rotation must fail locally. The mock endpoint accepts every request.
+        std::fs::write(file.path(), projected(json!([PRODUCT]))).unwrap();
+        assert!(request_token(
+            client.post(&url),
+            Assertion::Private(file.path()),
+            "service:grad",
+            "https://issuer.test/internal",
+            "playground:issue",
+            Some("subject")
+        )
+        .await
+        .is_err());
         task.abort();
     }
 }

@@ -14,10 +14,13 @@
 {{- if or (ne .Release.Namespace "training") (ne (include "grad.apiServiceAccount" .) "grad-server") -}}
 {{- fail "Private deployment exchange requires the training/grad-server ServiceAccount" -}}
 {{- end -}}
-{{- if eq .Values.cloud.tokenEndpointAudience "https://auth.gradiated.svc/api/auth/oauth2/token" -}}
+{{- if ne .Values.cloud.tokenEndpointAudience (printf "%s/api/auth/oauth2/token" .Values.cloud.jwtIssuer) -}}
 {{- fail "Keep cloud.tokenEndpointAudience on the product issuer" -}}
 {{- end -}}
-{{- range $key := list "AUTH_MODE" "GRAD_CLOUD_CLIENT_ID" "GRAD_CLOUD_CLIENT_ASSERTION_FILE" "GRAD_CLOUD_TOKEN_URL" "GRAD_CLOUD_JWT_ISSUER" "CLOUD_INTERNAL_API_URL" -}}
+{{- if ne .Values.cloud.tokenUrl (printf "%s/api/auth/oauth2/token" (trimSuffix "/" .Values.cloud.internalApiUrl)) -}}
+{{- fail "Private exchange requires the product token endpoint on cloud.internalApiUrl" -}}
+{{- end -}}
+{{- range $key := list "AUTH_MODE" "GRAD_CLOUD_INTERNAL_AUDIENCE" "GRAD_CLOUD_TRAINING_AUDIENCE" "GRAD_CLOUD_CLIENT_ID" "GRAD_CLOUD_CLIENT_ASSERTION_FILE" "GRAD_CLOUD_TOKEN_URL" "GRAD_CLOUD_JWT_ISSUER" "CLOUD_INTERNAL_API_URL" -}}
 {{- if hasKey $env $key -}}
 {{- fail (printf "Private deployment exchange does not support api.env.%s overrides" $key) -}}
 {{- end -}}

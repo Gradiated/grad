@@ -52,7 +52,7 @@ pub(super) async fn authorize(scope: &str, subject: Option<&str>) -> Result<Stri
     let id = env::var("GRAD_CLOUD_CLIENT_ID").unwrap_or_else(|_| "service:grad".to_owned());
     let data = request_token(
         client()?.post(endpoint),
-        Path::new(&assertion),
+        Assertion::Product(Path::new(&assertion)),
         &id,
         &resource,
         scope,
@@ -66,19 +66,30 @@ pub(super) async fn authorize(scope: &str, subject: Option<&str>) -> Result<Stri
         .ok_or_else(Problem::unavailable)
 }
 
+pub(super) enum Assertion<'a> {
+    Product(&'a Path),
+    Private(&'a Path),
+}
+
 pub(super) async fn request_token(
     request: reqwest::RequestBuilder,
-    assertion_file: &Path,
+    projection: Assertion<'_>,
     id: &str,
     resource: &str,
     scope: &str,
     subject: Option<&str>,
 ) -> Result<Value> {
     // Reopen the projection on every exchange to pick up kubelet rotation.
+    let (assertion_file, private) = match projection {
+        Assertion::Product(path) => (path, false),
+        Assertion::Private(path) => (path, true),
+    };
     let assertion = tokio::fs::read_to_string(assertion_file)
         .await
         .map_err(|_| Problem::unavailable())?;
-    if assertion.trim().is_empty() {
+    if assertion.trim().is_empty()
+        || (private && !super::deployment_exchange::private_assertion(&assertion))
+    {
         return Err(Problem::unavailable());
     }
     let mut form = vec![
@@ -115,6 +126,7 @@ pub(super) async fn request_token(
     if !status.is_success() {
         return Err(match data["error"].as_str() {
             Some("invalid_grant") if subject.is_some() => super::unauthorized(),
+            Some("invalid_scope") if private => Problem::unavailable(),
             Some("invalid_scope") if subject.is_some() => Problem::new(
                 StatusCode::FORBIDDEN,
                 "forbidden",
