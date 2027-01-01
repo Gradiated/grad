@@ -31,6 +31,25 @@ with a pure-JS Parquet reader (`hyparquet`) using S3 range reads.
 - JSONL exists only at the edges: push, import and download. Downloads default to JSONL and
   take `format="parquet"`.
 
+## Optional Cloud storage for inline parts
+
+A trusted Cloud caller can inject `WorkspaceObjects` with `Store::with_workspace_objects`
+on an isolated store. No server configuration enables it. The adapter handles encryption
+and authentication outside Grad. It receives the workspace UUID, object kind, lowercase
+SHA-256 and length of the plaintext Parquet bytes. Reads also require the workspace key
+version and immutable S3 version ID returned by the write.
+
+For these parts, `grad_dataset_parts.key` holds `/encrypted/v1/` followed by a JSON
+reference. The leading slash excludes it from regular object access and signing.
+The existing row digest still identifies records for deduplication. Inline appends
+and the records endpoint can read mixed histories within preview limits. Missing
+adapters, invalid references, and mismatched plaintext fail the read. Worker folds,
+worker imports into these datasets, exports and training plans cannot use this path.
+
+Before rollout, Cloud needs a service adapter, version cleanup on deletion or failed
+publication, and trusted delivery for workers and derived objects. Upload staging,
+artifact and checkpoint storage still use their existing paths.
+
 ## Records and the merge rule
 
 A `DatasetRecord` (`spec/openapi.yaml`) can include versioned provider data in

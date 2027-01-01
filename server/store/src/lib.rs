@@ -24,6 +24,7 @@ mod segments;
 pub mod sources;
 mod timing;
 pub mod trainers;
+pub mod workspace_objects;
 pub use segments::{
     decode as decode_segment, decode_fold_segment, merge as merge_records, parquet_rows,
     FoldOverlay,
@@ -140,6 +141,7 @@ pub struct Store {
     updates: tokio::sync::broadcast::Sender<std::sync::Arc<str>>,
     blob_dir: Option<PathBuf>,
     objects: Option<Objects>,
+    workspace_objects: Option<std::sync::Arc<dyn workspace_objects::WorkspaceObjects>>,
     queue_version_purge: bool,
     /// Where maintenance's next batches start: pending datasets, unclaimed folds.
     fold_cursor: std::sync::Arc<std::sync::Mutex<(String, String)>>,
@@ -185,6 +187,7 @@ impl Store {
             updates: tokio::sync::broadcast::Sender::new(256),
             blob_dir: None,
             objects: None,
+            workspace_objects: None,
             queue_version_purge: false,
             fold_cursor: Default::default(),
         })

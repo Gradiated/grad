@@ -2,9 +2,18 @@ mod folds;
 pub(crate) use folds::import_fits;
 mod recovery;
 use crate::db::Transaction;
+use crate::workspace_objects::{self, ObjectKind};
 use crate::{blobs::hash, segments, workspace_key};
 use crate::{new_id, text, RunQuery, Store, StoreError};
 use serde_json::{json, Value};
+
+#[derive(Clone, Copy)]
+pub(crate) enum PartRead {
+    Full,
+    Preview,
+    // Only the records endpoint and inline merge may open encrypted parts.
+    Records,
+}
 
 /// Database references are not authority to read or sign another workspace's
 /// objects. Older local parts use a hashed directory rather than the S3 prefix.
@@ -290,6 +299,26 @@ impl Store {
             .0)
     }
 
+    // Called with the dataset locked. Worker imports and pending appends cannot
+    // replace or fold encrypted history, even on a replica without the adapter.
+    pub(crate) async fn inline_only(
+        &self,
+        tx: &Transaction<'_>,
+        id: &str,
+    ) -> Result<bool, StoreError> {
+        if self.workspace_objects.is_some() {
+            return Ok(true);
+        }
+        Ok(tx
+            .query_opt(
+                "SELECT FROM grad_dataset_parts WHERE dataset_id=$1 AND version IS NOT NULL
+             AND starts_with(key,'/encrypted/') LIMIT 1",
+                &[&id],
+            )
+            .await?
+            .is_some())
+    }
+
     pub(crate) async fn append_batch(
         &self,
         tx: &Transaction<'_>,
@@ -333,7 +362,7 @@ impl Store {
             } else {
                 let read = async {
                     Self::check_read_size(tx, id, current).await?;
-                    self.read_parts_for_version(tx, workspace, id, current, Some(32 * 1024 * 1024))
+                    self.read_parts_for_version(tx, workspace, id, current, PartRead::Records)
                         .await
                 }
                 .await;
@@ -343,6 +372,9 @@ impl Store {
                     Err(err) => return Err(err),
                 }
             };
+            if history.is_none() && self.inline_only(tx, id).await? {
+                return Err(StoreError::Unsupported);
+            }
             // Never fold through a placeholder view or legacy recovery. A Parquet
             // import can accept another version while its worker is busy.
             if history.is_none()
@@ -368,20 +400,30 @@ impl Store {
             .await
             .map_err(|_| StoreError::Storage)??;
             let (sha, total) = content;
-            let key = match self.objects()? {
-                crate::Objects::Local(_) => format!("{}/{}.parquet", hash(workspace), hash(&bytes)),
-                crate::Objects::S3(_) => format!(
-                    "ws/{}/datasets/{id}/{}.parquet",
-                    workspace_key(workspace),
-                    hash(&bytes)
-                ),
-            };
-            if !import_fits(1, n, bytes.len() as i64) {
+            let size = bytes.len() as i64;
+            if !import_fits(1, n, size) {
                 return Err(StoreError::InvalidRecord);
             }
+            let (key, legacy) = if let Some(port) = self.workspace_objects.as_deref() {
+                let key =
+                    workspace_objects::put(port, workspace, ObjectKind::Dataset, bytes).await?;
+                (key, None)
+            } else {
+                let key = match self.objects()? {
+                    crate::Objects::Local(_) => {
+                        format!("{}/{}.parquet", hash(workspace), hash(&bytes))
+                    }
+                    crate::Objects::S3(_) => format!(
+                        "ws/{}/datasets/{id}/{}.parquet",
+                        workspace_key(workspace),
+                        hash(&bytes)
+                    ),
+                };
+                (key, Some(bytes))
+            };
             tx.execute("INSERT INTO grad_dataset_parts (dataset_id,version,key,count,rows,sha256,push_sha256,bytes,idempotency_key,format,updates,created_at,request_hash)
                    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'parquet',$10,now(),$11)",
-                   &[&id,&version,&key,&(n-updates),&n,&sha,&fingerprint,&(bytes.len() as i64),&idempotency_key,&updates,&request_hash]).await?;
+                   &[&id,&version,&key,&(n-updates),&n,&sha,&fingerprint,&size,&idempotency_key,&updates,&request_hash]).await?;
             if let Some(total) = total {
                 tx.execute("UPDATE grad_datasets SET version=$2,ready_version=$2,record_count=$3,updated_at=now() WHERE id=$1",&[&id,&version,&total]).await?;
                 tx.execute("INSERT INTO grad_dataset_versions(dataset_id,version,state,record_count,created_at,ready_at)
@@ -402,8 +444,12 @@ impl Store {
                 }
                 tx.control("RELEASE SAVEPOINT enqueue_append").await?;
             }
-            crate::maintenance::protect_blob(tx, &key).await?;
-            self.objects()?.put(&key, bytes).await?;
+            if let Some(bytes) = legacy {
+                crate::maintenance::protect_blob(tx, &key).await?;
+                self.objects()?.put(&key, bytes).await?;
+            } else {
+                Self::check_read_size(tx, id, version).await?;
+            }
         } else if let Some(hit) = previous.iter().find(|r| {
             idempotency_key.is_some()
                 && r.get::<_, Option<&str>>("idempotency_key") == idempotency_key
@@ -445,7 +491,8 @@ impl Store {
         id: &str,
         version: i32,
     ) -> Result<Vec<Value>, StoreError> {
-        self.read_parts_for_version(tx, ws, id, version, None).await
+        self.read_parts_for_version(tx, ws, id, version, PartRead::Full)
+            .await
     }
 
     pub(crate) async fn check_read_size(
@@ -474,9 +521,11 @@ impl Store {
         ws: &str,
         id: &str,
         version: i32,
-        mut budget: Option<usize>,
+        mode: PartRead,
     ) -> Result<Vec<Value>, StoreError> {
-        let rows=tx.query("SELECT key,sha256,format,resets FROM grad_dataset_parts WHERE dataset_id=$1 AND version<=$2 ORDER BY version,batch,id",
+        let mut budget: Option<usize> =
+            (!matches!(mode, PartRead::Full)).then_some(32 * 1024 * 1024);
+        let rows=tx.query("SELECT key,sha256,format,resets,bytes FROM grad_dataset_parts WHERE dataset_id=$1 AND version<=$2 ORDER BY version,batch,id",
                   &[&id,&version]).await?;
         let mut records = Vec::new();
         let offset = rows
@@ -490,7 +539,8 @@ impl Store {
             let format = row.try_get::<_, &str>("format")?;
             // Bare legacy JSONL names are validated and rooted by object_path.
             let local = format == "jsonl" && key.ends_with(".jsonl.gz") && !key.contains('/');
-            if !local {
+            let encrypted = format == "parquet" && key.starts_with("/encrypted/");
+            if !local && !encrypted {
                 check_dataset_key(self.objects.as_ref(), ws, &key)?;
             }
             match format {
@@ -546,7 +596,25 @@ impl Store {
                     }
                 }
                 "parquet" => {
-                    let bytes = self.objects()?.get(&key).await?;
+                    let bytes = if encrypted {
+                        if !matches!(mode, PartRead::Records) {
+                            return Err(StoreError::Unsupported);
+                        }
+                        let port = self
+                            .workspace_objects
+                            .as_deref()
+                            .ok_or(StoreError::Storage)?;
+                        workspace_objects::get(
+                            port,
+                            ws,
+                            ObjectKind::Dataset,
+                            &key,
+                            row.try_get("bytes")?,
+                        )
+                        .await?
+                    } else {
+                        self.objects()?.get(&key).await?
+                    };
                     if let Some(left) = budget {
                         let (part, remaining) = segments::preview_rows(bytes, left).await?;
                         budget = Some(remaining);
@@ -561,6 +629,18 @@ impl Store {
         Ok(records)
     }
 
+    /// Authorized record pages only. Derived exports and worker snapshots
+    /// must not republish decrypted records to the legacy object store.
+    pub async fn page_records(
+        &self,
+        workspace: &str,
+        reference: &str,
+        version: Option<u64>,
+    ) -> Result<Option<DatasetRecords>, StoreError> {
+        self.read_dataset_records(workspace, reference, version, None, PartRead::Records)
+            .await
+    }
+
     /// The HTTP preview still merges raw parts. Check its working set
     /// before fetching anything, including for single-record lookups.
     pub async fn preview_records(
@@ -569,7 +649,7 @@ impl Store {
         reference: &str,
         version: Option<u64>,
     ) -> Result<Option<DatasetRecords>, StoreError> {
-        self.read_dataset_records(workspace, reference, version, None, true)
+        self.read_dataset_records(workspace, reference, version, None, PartRead::Preview)
             .await
     }
 
@@ -579,7 +659,7 @@ impl Store {
         reference: &str,
         version: Option<u64>,
     ) -> Result<Option<DatasetRecords>, StoreError> {
-        self.read_dataset_records(workspace, reference, version, None, false)
+        self.read_dataset_records(workspace, reference, version, None, PartRead::Full)
             .await
     }
 
@@ -592,7 +672,7 @@ impl Store {
         id: &str,
         version: Option<u64>,
     ) -> Result<Option<DatasetRecords>, StoreError> {
-        self.read_dataset_records(workspace, reference, version, Some(id), false)
+        self.read_dataset_records(workspace, reference, version, Some(id), PartRead::Full)
             .await
     }
 
@@ -602,7 +682,7 @@ impl Store {
         reference: &str,
         version: Option<u64>,
         expected_id: Option<&str>,
-        preview: bool,
+        mode: PartRead,
     ) -> Result<Option<DatasetRecords>, StoreError> {
         let Some(dataset) = self.dataset(workspace, reference).await? else {
             return Ok(None);
@@ -621,18 +701,12 @@ impl Store {
         }
         let mut client = self.db().await?;
         let tx = client.transaction().await?;
-        if preview {
+        if !matches!(mode, PartRead::Full) {
             Self::check_read_size(&tx, &id, version as i32).await?;
         }
         let records = segments::merge(
-            self.read_parts_for_version(
-                &tx,
-                workspace,
-                &id,
-                version as i32,
-                preview.then_some(32 * 1024 * 1024),
-            )
-            .await?,
+            self.read_parts_for_version(&tx, workspace, &id, version as i32, mode)
+                .await?,
         );
         tx.commit().await?;
         Ok(Some(DatasetRecords {

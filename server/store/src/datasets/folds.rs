@@ -579,7 +579,7 @@ impl Store {
         // Only a part the fold reads can block it.
         let blocked: bool = tx
             .query_one(
-                &format!("SELECT EXISTS(SELECT 1 FROM grad_dataset_parts WHERE {WINDOW} AND format<>'parquet')"),
+                &format!("SELECT EXISTS(SELECT 1 FROM grad_dataset_parts WHERE {WINDOW} AND (format<>'parquet' OR starts_with(key,'/encrypted/')))"),
                 &[&dataset, &head, &from.0, &from.1, &from.2],
             )
             .await?

@@ -7,6 +7,7 @@ use tempfile::tempdir;
 use url::Url;
 
 use super::*;
+mod workspace_objects;
 
 struct Database {
     store: Store,

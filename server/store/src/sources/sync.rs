@@ -253,7 +253,13 @@ impl Store {
         }
         Self::check_read_size(&tx, dataset, version as i32).await?;
         let rows = self
-            .read_parts_for_version(&tx, ws, dataset, version as i32, Some(32 * 1024 * 1024))
+            .read_parts_for_version(
+                &tx,
+                ws,
+                dataset,
+                version as i32,
+                crate::datasets::PartRead::Preview,
+            )
             .await?;
         tx.commit().await?;
         Ok(crate::segments::merge_for_source(rows))

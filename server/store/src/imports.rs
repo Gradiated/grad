@@ -780,6 +780,11 @@ impl Store {
                     scores.extend(p.try_get::<_, Vec<String>>(4)?);
                 }
                 if !parts.is_empty() {
+                    if self.inline_only(&tx, &ds).await? {
+                        status = "failed";
+                        error = Some("This dataset only supports inline writes.");
+                        break 'dataset;
+                    }
                     // Keep the published count until a worker has resolved duplicate IDs.
                     version += 1;
                     let stage = tx.transaction().await?;
