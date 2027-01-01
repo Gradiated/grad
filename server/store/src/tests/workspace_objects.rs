@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 const WS: &str = "11111111-2222-4333-8444-555555555555";
 
 #[derive(Default)]
-struct Memory {
+pub(super) struct Memory {
     stored: Mutex<Vec<(WorkspaceObject, ObjectVersion, Vec<u8>)>>,
     fail_write: bool,
 }
@@ -105,9 +105,9 @@ async fn inline_parts_round_trip_without_worker_or_plaintext_fallback() {
     }));
     assert!(matches!(
         failing
-            .push_batch(WS, "mixed", &rows, json!({}), (None, None))
+            .push_encrypted_batch(WS, "mixed", &rows, json!({}), (None, None))
             .await,
-        Err(StoreError::Storage)
+        Err(StoreError::Unavailable)
     ));
     assert!(db.store.dataset(WS, "mixed").await.unwrap().is_none());
     assert!(std::fs::read_dir(db.blobs.path()).unwrap().next().is_none());
@@ -118,9 +118,16 @@ async fn inline_parts_round_trip_without_worker_or_plaintext_fallback() {
         .await
         .unwrap();
     let id = dataset["id"].as_str().unwrap();
+    // Replaying an old plaintext write cannot report encrypted publication.
+    assert!(matches!(
+        cloud
+            .push_encrypted_batch(WS, "mixed", &rows[..1], json!({}), (None, None))
+            .await,
+        Err(StoreError::Conflict)
+    ));
     for _ in 0..2 {
         cloud
-            .append_records(WS, id, &rows[1..], Some("retry"))
+            .push_encrypted_batch(WS, "mixed", &rows[1..], json!({}), (Some("retry"), None))
             .await
             .unwrap();
     }
@@ -169,7 +176,28 @@ async fn inline_parts_round_trip_without_worker_or_plaintext_fallback() {
             .len(),
         3
     );
+    // Replace a row. The catalog count tracks visible IDs, not physical rows.
+    let replacement = [json!({"id":"three","prompt":"updated"})];
+    cloud
+        .append_records(WS, id, &replacement, None)
+        .await
+        .unwrap();
     port.stored.lock().unwrap().clear();
+    let catalog = db.store.dataset(WS, id).await.unwrap().unwrap();
+    assert_eq!(catalog["record_count"], 3);
+    assert_eq!(catalog["ready_version"], 4);
+    assert!(db.store.dataset("other", id).await.unwrap().is_none());
+    let counts: Vec<i64> = client
+        .query(
+            "SELECT record_count FROM grad_dataset_versions WHERE dataset_id=$1 ORDER BY version",
+            &[&id],
+        )
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    assert_eq!(counts, [1, 2, 3, 3]);
     assert!(cloud.page_records(WS, id, None).await.is_err());
     // Even when the preview budget stops a replica before it reads the
     // reference, it must not fall through to a plaintext append and fold.
@@ -183,13 +211,191 @@ async fn inline_parts_round_trip_without_worker_or_plaintext_fallback() {
     let extra = [json!({"id":"four","prompt":"fourth"})];
     assert!(matches!(
         db.store.append_records(WS, id, &extra, None).await,
-        Err(StoreError::Unsupported)
+        Err(StoreError::EncryptedAppendTooLarge)
     ));
     assert!(cloud.delete_dataset(WS, "mixed").await.unwrap());
     assert!(client
-        .query_opt("SELECT FROM grad_content_cleanup WHERE key=$1", &[&key])
+        .query_opt(
+            "SELECT FROM grad_content_cleanup WHERE key=$1 AND queued_at='infinity'",
+            &[&key]
+        )
+        .await
+        .unwrap()
+        .is_some());
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn installing_an_adapter_keeps_training_snapshots_and_plaintext_imports_usable() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    db.store.migrate().await.unwrap();
+    let port = Arc::new(Memory::default());
+    let cloud = db.store.clone().with_workspace_objects(port.clone());
+    let records = [json!({"id":"one","prompt":"first"})];
+    let input = cloud
+        .training_input(WS, &"a".repeat(64), Some(&records))
+        .await
+        .unwrap()
+        .unwrap();
+    let id = input["id"].as_str().unwrap();
+    assert_eq!(
+        cloud
+            .dataset_records(WS, id, Some(1))
+            .await
+            .unwrap()
+            .unwrap()
+            .records,
+        records
+    );
+    let ordinary = cloud
+        .push_records(WS, "ordinary", &records, json!({}), None)
+        .await
+        .unwrap();
+    let req = json!({"dataset":"ordinary","dataset_id":ordinary["id"],"connector":"auto","source":{"kind":"hf","repo":"example/data"}});
+    let next = [json!({"id":"two","prompt":"next"})];
+    let client = cloud.client().await.unwrap();
+    let id = ordinary["id"].as_str().unwrap();
+    client
+        .execute(
+            "UPDATE grad_dataset_parts SET bytes=33554432 WHERE dataset_id=$1",
+            &[&id],
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        cloud
+            .push_encrypted_batch(WS, "ordinary", &next, json!({}), (None, None))
+            .await,
+        Err(StoreError::EncryptedAppendTooLarge)
+    ));
+    client
+        .execute(
+            "UPDATE grad_dataset_parts SET bytes=1024 WHERE dataset_id=$1",
+            &[&id],
+        )
+        .await
+        .unwrap();
+    drop(client);
+    cloud.queue_import(WS, &req, None).await.unwrap();
+    assert!(matches!(
+        cloud
+            .push_encrypted_batch(WS, "ordinary", &next, json!({}), (None, None))
+            .await,
+        Err(StoreError::DatasetBusy)
+    ));
+    let client = cloud.client().await.unwrap();
+    client
+        .execute(
+            "UPDATE grad_dataset_parts SET rows=100001 WHERE dataset_id=$1",
+            &[&ordinary["id"].as_str().unwrap()],
+        )
+        .await
+        .unwrap();
+    let pushed = cloud
+        .push_records(WS, "ordinary", &next, json!({}), None)
+        .await
+        .unwrap();
+    assert_eq!(pushed["version"], 2);
+    assert_eq!(pushed["ready_version"], 1);
+    let third = [json!({"id":"three","prompt":"third"})];
+    let pushed = cloud
+        .push_records(WS, "ordinary", &third, json!({}), None)
+        .await
+        .unwrap();
+    assert_eq!(pushed["version"], 3);
+    assert!(port.stored.lock().unwrap().is_empty());
+    drop(client);
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn encrypted_parts_reject_worker_imports_before_queueing_and_allow_inline_imports() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    db.store.migrate().await.unwrap();
+    let port = Arc::new(Memory::default());
+    let cloud = db.store.clone().with_workspace_objects(port.clone());
+    let rows = [json!({"id":"one","prompt":"first"})];
+    let (dataset, _) = cloud
+        .push_encrypted_batch(WS, "sealed", &rows, json!({}), (None, None))
+        .await
+        .unwrap();
+    let req = json!({"dataset":"sealed","dataset_id":dataset["id"],"connector":"auto","source":{"kind":"hf","repo":"example/data"}});
+    assert!(matches!(
+        cloud.queue_import(WS, &req, None).await,
+        Err(StoreError::EncryptedDataset)
+    ));
+    assert!(matches!(
+        cloud.import_dataset(WS, req.clone(), None, None).await,
+        Err(StoreError::EncryptedDataset)
+    ));
+    let client = cloud.client().await.unwrap();
+    assert!(client
+        .query_opt("SELECT FROM grad_jobs WHERE kind='import'", &[])
         .await
         .unwrap()
         .is_none());
+    let extra = [json!({"id":"two","prompt":"next"})];
+    cloud
+        .import_dataset(WS, req, None, Some(&extra))
+        .await
+        .unwrap();
+    assert_eq!(port.stored.lock().unwrap().len(), 2);
+    drop(client);
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn over_budget_appends_never_upload_or_advance_the_ready_version() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    db.store.migrate().await.unwrap();
+    let port = Arc::new(Memory::default());
+    let cloud = db.store.clone().with_workspace_objects(port.clone());
+    // Each batch compresses well, but together they exceed the reader's decoded budget.
+    let rows = |start: usize| {
+        (start..start + 18)
+            .map(|id| json!({"id":id.to_string(),"prompt":"x".repeat(1024*1024)}))
+            .collect::<Vec<_>>()
+    };
+    let (dataset, _) = cloud
+        .push_encrypted_batch(WS, "sealed", &rows(0), json!({}), (None, None))
+        .await
+        .unwrap();
+    let id = dataset["id"].as_str().unwrap();
+    assert!(matches!(
+        cloud.append_records(WS, id, &rows(18), None).await,
+        Err(StoreError::EncryptedAppendTooLarge)
+    ));
+    assert_eq!(
+        cloud
+            .page_records(WS, id, None)
+            .await
+            .unwrap()
+            .unwrap()
+            .records
+            .len(),
+        18
+    );
+    let client = cloud.client().await.unwrap();
+    client
+        .execute(
+            "UPDATE grad_dataset_parts SET rows=100000 WHERE dataset_id=$1",
+            &[&id],
+        )
+        .await
+        .unwrap();
+    let extra = [json!({"id":"extra","prompt":"next"})];
+    assert!(matches!(
+        cloud.append_records(WS, id, &extra, None).await,
+        Err(StoreError::EncryptedAppendTooLarge)
+    ));
+    assert_eq!(port.stored.lock().unwrap().len(), 1);
+    assert_eq!(cloud.dataset(WS, id).await.unwrap().unwrap()["version"], 1);
+    drop(client);
     db.cleanup().await;
 }

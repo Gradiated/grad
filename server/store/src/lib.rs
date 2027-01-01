@@ -99,6 +99,10 @@ pub enum StoreError {
     DatasetSnapshotMismatch,
     #[error("dataset publication is pending")]
     DatasetBusy,
+    #[error("encrypted dataset exceeds inline write limits")]
+    EncryptedAppendTooLarge,
+    #[error("operation unavailable for encrypted dataset parts")]
+    EncryptedDataset,
     #[error("dataset exceeds preview limits")]
     PreviewTooLarge,
     #[error("the operation conflicts with current state")]

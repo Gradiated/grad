@@ -1087,7 +1087,12 @@ async fn benchmark_publication(edit: bool) {
     let Some(db) = Database::new().await else {
         return;
     };
-    let s = &db.store;
+    // Exercise worker import completion with and without the Cloud reader.
+    let cloud = db
+        .store
+        .clone()
+        .with_workspace_objects(std::sync::Arc::new(workspace_objects::Memory::default()));
+    let s = if edit { &cloud } else { &db.store };
     s.migrate().await.unwrap();
     let ds = s.create_dataset("a", "big", &json!({})).await.unwrap();
     let existing = [
