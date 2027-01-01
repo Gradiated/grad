@@ -92,8 +92,12 @@ For streams, status describes response setup. Check object-store access logs
 separately for downloads. These events do not cover direct SQL, worker reads,
 unauthenticated requests or later redemption of a download link.
 
-No-auth mode skips these events. The server awaits each stderr write before
-returning the response. A slow collector can delay audited responses. The
-next successful write reports prior write failures in `suppressed_events`.
+No-auth mode skips these events. The server waits up to one second for audit delivery.
+One outstanding stderr write may finish later. Events still waiting to
+start writing when the deadline expires are counted as gaps.
+Each process admits up to 32 audited handlers at once. Requests that wait
+more than two seconds for admission receive HTTP 429 before loading any
+records. The next successful write reports these rejections and prior
+write failures and cancelled write attempts in `suppressed_events`.
 A process exit can lose pending counts. A successful write cannot guarantee
 collector delivery.

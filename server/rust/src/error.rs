@@ -253,7 +253,9 @@ pub(crate) async fn envelope(mut req: Request, next: Next) -> Response {
         }
     }
     let mut res = next.run(req).await;
-    let audit = res.extensions_mut().remove::<crate::access_audit::Access>();
+    let audit = res
+        .extensions_mut()
+        .remove::<crate::access_audit::Pending>();
     let problem = if let Some(problem) = res.extensions_mut().remove::<Problem>() {
         Some(problem)
     } else if res.status().is_client_error()
