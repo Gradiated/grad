@@ -127,6 +127,8 @@ After `grad login`, `grad keys create --name NAME [--expires-in 30d]`, `grad key
 
 Only the `training:mcp` delegation can use `https://auth.gradiated.svc`. The private token must also have `azp=service:mcp`, a token ID, a start time and a lifetime of at most 300 seconds. A five-second clock allowance applies to start times only. Credentials with additional resource or sender restrictions are rejected. Direct logins and internal service grants continue to require the product issuer. Deployment and key management require a direct login.
 
+With Helm, set `api.authMode=cloud`, `cloud.mcpIssuerMode` and `cloud.mcpJwksConfigMap` together. The ConfigMap in the Grad namespace must contain only the private issuer's **public** key set under `jwks.json`. Use a new immutable ConfigMap name for each revision so the API pods restart and load it. Leave the mode at `"off"` and the name empty until the verifier is deployed.
+
 1. Mount dedicated public keys disjoint from the product keys and roll every Grad replica to `compat` before switching MCP. The private exchange must target the configured training audience, which is the product issuer URL for this exchange.
 2. Confirm delegated requests succeed with current members and fail with removed members. Switch MCP to private issuance. Drain all old senders and allow the last product tokens to expire, including clock skew, before rolling Grad to `private-only`.
 3. Rotate keys by rolling Grad with both public keys first, switching the signer, then removing the old key and restarting replicas after outstanding tokens expire. To roll back a healthy migration, restore `compat` on all replicas before switching MCP back. Do not restore trust in a compromised issuer.
