@@ -13,14 +13,27 @@
 {{- $scheme := regexFind `^[A-Za-z][A-Za-z0-9+.-]*:` $audience -}}
 {{- $prefix := ternary (printf "%s//" $scheme) "" (hasPrefix "//" (trimPrefix $scheme $audience)) -}}
 {{- $authority := regexFind `^[^/?#]*` (trimPrefix $prefix $audience) -}}
-{{- $host := lower (regexReplaceAll `\.+$` (first (splitList ":" $authority)) "") -}}
+{{- $literal := `^([A-Za-z0-9._-]+|\[[0-9A-Fa-f:.]+\])(:[0-9]*)?$` -}}
+{{- $missingHost := and (regexMatch `(?i)^(https?|wss?|ftp):` $audience) (or (not $prefix) (not $authority)) -}}
+{{- $badBare := and (not $prefix) (not $scheme) (regexMatch `[^\x00-\x7f]|%` $authority) -}}
+{{- if or (ne $audience (trim $audience)) (regexMatch `[\p{Cc}\\]` $audience) $missingHost $badBare -}}
+{{- fail "Invalid cloud.tokenEndpointAudience" -}}
+{{- end -}}
+{{- /* A scheme-like prefix can also be a username. Check the domain separately. */ -}}
+{{- $parts := splitList "@" $authority -}}
+{{- if and (contains "@" $authority) (or $prefix (not $scheme) (ne (len $parts) 2) (not (regexMatch $literal (last $parts)))) -}}
+{{- fail "Invalid cloud.tokenEndpointAudience" -}}
+{{- end -}}
+{{- range $parts -}}
+{{- $name := first (splitList ":" .) -}}
+{{- if not (regexMatch `[^\x00-\x7f]` $name) -}}
+{{- $host := lower (regexReplaceAll `\.+$` $name "") -}}
 {{- if or (eq $host "auth.gradiated") (eq $host "auth.gradiated.svc") (hasPrefix "auth.gradiated.svc." $host) -}}
 {{- fail "Keep cloud.tokenEndpointAudience on the product issuer" -}}
 {{- end -}}
-{{- $missingHost := and (regexMatch `(?i)^(https?|wss?|ftp):` $audience) (or (not $prefix) (not $authority)) -}}
-{{- $badHost := and $prefix $authority (not (regexMatch `^([A-Za-z0-9._-]+|\[[0-9A-Fa-f:.]+\])(:[0-9]*)?$` $authority)) -}}
-{{- $badBare := and (not $prefix) (not $scheme) (regexMatch `[^\x00-\x7f]|[%@\\]` $authority) -}}
-{{- if or (ne $audience (trim $audience)) (regexMatch `\p{Cc}` $audience) $missingHost $badHost $badBare -}}
+{{- end -}}
+{{- end -}}
+{{- if and $prefix $authority (not (regexMatch $literal $authority)) -}}
 {{- fail "Invalid cloud.tokenEndpointAudience" -}}
 {{- end -}}
 {{- end -}}

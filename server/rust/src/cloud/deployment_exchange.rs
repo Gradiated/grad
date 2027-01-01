@@ -88,7 +88,7 @@ fn product_audience_allowed(raw: &str) -> bool {
         LazyLock::new(|| Regex::new(r"(?i)^([a-z0-9._-]+|\[[0-9a-f:.]+\])(:[0-9]*)?$").unwrap());
 
     let value = raw.trim();
-    if value.is_empty() || value != raw || raw.chars().any(char::is_control) {
+    if value.is_empty() || value != raw || raw.chars().any(char::is_control) || raw.contains('\\') {
         return false;
     }
     let scheme = SCHEME.find(value);
@@ -102,22 +102,34 @@ fn product_audience_allowed(raw: &str) -> bool {
     if SPECIAL.is_match(value) && (hierarchical.is_none() || authority.is_empty()) {
         return false;
     }
-    let host = authority
-        .split(':')
-        .next()
-        .unwrap_or_default()
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
-    if matches!(host.as_str(), "auth.gradiated" | "auth.gradiated.svc")
-        || host.starts_with("auth.gradiated.svc.")
-    {
-        return false;
+    // A scheme-like prefix can also be a username. Only opaque identifiers
+    // may use @ here, and the domain must pass the same checks as a host.
+    if let Some((_, domain)) = authority.split_once('@') {
+        if hierarchical.is_some()
+            || scheme.is_none()
+            || !domain.is_ascii()
+            || !LITERAL.is_match(domain)
+        {
+            return false;
+        }
+    }
+    for candidate in authority.split('@') {
+        let host = candidate
+            .split(':')
+            .next()
+            .unwrap_or_default()
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        if matches!(host.as_str(), "auth.gradiated" | "auth.gradiated.svc")
+            || host.starts_with("auth.gradiated.svc.")
+        {
+            return false;
+        }
     }
     if hierarchical.is_some() {
         return authority.is_empty() || (authority.is_ascii() && LITERAL.is_match(authority));
     }
-    // Opaque URIs have no DNS authority. Bare names must be literal ASCII.
-    scheme.is_some() || (authority.is_ascii() && !authority.contains(['%', '@', '\\']))
+    scheme.is_some() || (authority.is_ascii() && !authority.contains('%'))
 }
 
 pub(super) fn product_endpoint(endpoint: &reqwest::Url) -> bool {

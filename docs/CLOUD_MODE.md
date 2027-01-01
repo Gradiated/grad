@@ -146,9 +146,14 @@ issuer configuration. Helm and Grad reject surrounding whitespace and control
 characters. Use literal ASCII hostnames without userinfo or percent encoding
 to avoid ambiguous spellings of the private service. For an internationalized
 domain, configure the same ASCII (Punycode) audience on both sides before
-upgrading. Bare names containing `@`, `%` or backslashes are also rejected.
-Opaque URIs such as `mailto:svc@example.org` and `urn:service:product` remain
-valid. The default product audience needs no change.
+upgrading. Avoid backslashes anywhere in the audience, including in file
+URLs. Use forward slashes as in `file:///var/run/product.sock`.
+
+Bare names cannot contain `@` or `%`. Opaque URIs such as
+`mailto:svc@example.org`, `urn:service:product` and `custom:team%20one` are
+accepted. If the first segment contains `@`, the part after it must be a
+literal ASCII host outside the private service domain. The default
+product audience needs no change.
 
 For the `training/grad-server` ServiceAccount, set Helm
 `cloud.delegationCAConfigMap` to an immutable ConfigMap containing the
