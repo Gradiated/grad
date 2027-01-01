@@ -789,10 +789,9 @@ async fn replay_after_dataset_deletion(api: &Api, db: &tokio_postgres::Client) {
     .await
     .unwrap();
     accepted["resolved_config"]["loggers"] = json!([{"kind":"wandb","integration":"team"}]);
-    assert_eq!(
-        data(implicit(plan), 200).await["existing_run_config"],
-        accepted["resolved_config"]
-    );
+    let requote = data(implicit(plan), 200).await;
+    assert_ne!(requote["replay_only"], true);
+    assert_eq!(requote["existing_run_config"], accepted["resolved_config"]);
     for run_id in [id, &implicit_id] {
         data(
             api.request(Method::POST, &format!("/v1/runs/{run_id}/cancel")),
