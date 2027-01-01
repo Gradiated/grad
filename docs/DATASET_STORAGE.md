@@ -98,7 +98,11 @@ run, trainer and device checkpoints store immutable references in
 Sequential checkpoint retries reuse the existing version. Racing uploads
 can still leave a pending entry for reconciliation. The catalog digest and
 size describe the actual bundle. The port buffers whole objects. On this
-store, worker upload requests over 64 MiB return HTTP 422 before URL issuance.
+store, workers and device clients requesting an artifact or checkpoint
+upload over 64 MiB get HTTP 422 before URL issuance. The device SDK sends
+`artifact_import` with its execution identity. Generic import tickets retain
+their existing limits. Checkpoint publication rechecks the staged object
+even when the ticket predates this limit.
 Oversized results fail completed training jobs, exports and artifact imports
 without retrying. A budget or balance stop retains its status and reason
 when the optional final bundle is too large. A staged size or digest mismatch

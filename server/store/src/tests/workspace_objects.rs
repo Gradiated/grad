@@ -1367,34 +1367,31 @@ async fn device_recovery_checks_ownership_and_imports_publish_separate_objects()
         )
         .await
         .unwrap();
+    let backup = || DeviceCheckpoint {
+        execution_identity: "owner".into(),
+        run_id: id.into(),
+        step: 1,
+        upload_id: sha.clone(),
+    };
+    // A pre-upgrade or generic ticket can still leave an oversized staged file.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(db.blobs.path().join(&stage))
+        .unwrap()
+        .set_len(64 * 1024 * 1024 + 1)
+        .unwrap();
+    assert!(matches!(
+        cloud.save_device_checkpoint(WS, backup(), &stage).await,
+        Err(StoreError::EncryptedModelTooLarge)
+    ));
     objects.put(&stage, b"wrong bytes".to_vec()).await.unwrap();
     assert!(matches!(
-        cloud
-            .save_device_checkpoint(
-                WS,
-                DeviceCheckpoint {
-                    execution_identity: "owner".into(),
-                    run_id: id.into(),
-                    step: 1,
-                    upload_id: sha.clone(),
-                },
-                &stage,
-            )
-            .await,
+        cloud.save_device_checkpoint(WS, backup(), &stage).await,
         Err(StoreError::InvalidModelUpload)
     ));
     objects.put(&stage, data.to_vec()).await.unwrap();
     let checkpoint = cloud
-        .save_device_checkpoint(
-            WS,
-            DeviceCheckpoint {
-                execution_identity: "owner".into(),
-                run_id: id.into(),
-                step: 1,
-                upload_id: sha.clone(),
-            },
-            &stage,
-        )
+        .save_device_checkpoint(WS, backup(), &stage)
         .await
         .unwrap();
     let ckpt = checkpoint["id"].as_str().unwrap();
@@ -1403,16 +1400,7 @@ async fn device_recovery_checks_ownership_and_imports_publish_separate_objects()
         held.push(cloud.db().await.unwrap());
     }
     let retry = cloud
-        .save_device_checkpoint(
-            WS,
-            DeviceCheckpoint {
-                execution_identity: "owner".into(),
-                run_id: id.into(),
-                step: 1,
-                upload_id: sha.clone(),
-            },
-            &stage,
-        )
+        .save_device_checkpoint(WS, backup(), &stage)
         .await
         .unwrap();
     drop(held);
