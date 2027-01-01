@@ -15,10 +15,10 @@ use crate::StoreError;
 
 pub(crate) fn store_pools(url: &str) -> Result<(Pool, Pool), StoreError> {
     let (config, tls) = database_settings(url)?;
-    // Both pools are lazy. Only encrypted writers open the extra connection.
+    // Both pools are lazy. Only encrypted writers open the extra connections.
     Ok((
         build(config.clone(), tls.clone(), 10)?,
-        build(config, tls, 1)?,
+        build(config, tls, 2)?,
     ))
 }
 

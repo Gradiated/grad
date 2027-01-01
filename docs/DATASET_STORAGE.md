@@ -34,7 +34,7 @@ with a pure-JS Parquet reader (`hyparquet`) using S3 range reads.
 ## Optional Cloud storage for inline parts
 
 A trusted Cloud caller can inject `WorkspaceObjects` with `Store::with_workspace_objects`
-on an isolated store. No server configuration enables it. The adapter handles encryption
+on an isolated store. Auth-only stores reject this at setup. No server configuration enables it. The adapter handles encryption
 and authentication outside Grad. It receives the workspace UUID, object kind, lowercase
 SHA-256 and length of the plaintext Parquet bytes. Reads also require the workspace key
 version and immutable S3 version ID returned by the write.
@@ -74,9 +74,10 @@ protect temporary spill and encrypt derived output. Worker folds, training plans
 and exports currently reject encrypted parts.
 
 Before upload, the writer commits a unique `/encrypted/pending/` entry to
-`grad_content_cleanup` with the workspace, kind, length and digest. Budget one
-extra PostgreSQL connection per encrypted writer pool. It opens on the first
-write and is shared by all clones, independently of publishing transactions.
+`grad_content_cleanup` with the workspace, kind, length and digest. Budget up to two
+extra PostgreSQL connections per encrypted writer pool. They open on demand
+and are shared by all clones, independently of publishing transactions.
+The two-second insert timeout starts after the pool supplies a connection.
 Publication clears the entry in the transaction that saves the version reference.
 A failed upload, lost response or rollback leaves a reconciliation candidate.
 A candidate is not permission to delete content. Resolve the immutable version

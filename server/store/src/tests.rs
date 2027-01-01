@@ -1091,7 +1091,8 @@ async fn benchmark_publication(edit: bool) {
     let cloud = db
         .store
         .clone()
-        .with_workspace_objects(std::sync::Arc::new(workspace_objects::Memory::default()));
+        .with_workspace_objects(std::sync::Arc::new(workspace_objects::Memory::default()))
+        .unwrap();
     let s = if edit { &cloud } else { &db.store };
     s.migrate().await.unwrap();
     let ds = s.create_dataset("a", "big", &json!({})).await.unwrap();
