@@ -50,9 +50,19 @@ pub(super) async fn authorize(scope: &str, subject: Option<&str>) -> Result<Stri
     };
     let assertion = setting("GRAD_CLOUD_CLIENT_ASSERTION_FILE")?;
     let id = env::var("GRAD_CLOUD_CLIENT_ID").unwrap_or_else(|_| "service:grad".to_owned());
+    let paired = env::var_os("GRAD_CLOUD_DELEGATION_ASSERTION_FILE").is_some()
+        || env::var_os("GRAD_CLOUD_DELEGATION_CA_FILE").is_some();
+    let expected = if paired {
+        if !super::deployment_exchange::product_endpoint(&endpoint) {
+            return Err(Problem::unavailable());
+        }
+        Some(super::deployment_exchange::PRODUCT_AUDIENCE)
+    } else {
+        None
+    };
     let data = request_token(
         client()?.post(endpoint),
-        Assertion::Product(Path::new(&assertion)),
+        Assertion::Product(Path::new(&assertion), expected),
         &id,
         &resource,
         scope,
@@ -67,7 +77,7 @@ pub(super) async fn authorize(scope: &str, subject: Option<&str>) -> Result<Stri
 }
 
 pub(super) enum Assertion<'a> {
-    Product(&'a Path),
+    Product(&'a Path, Option<&'a str>),
     Private(&'a Path),
 }
 
@@ -80,16 +90,15 @@ pub(super) async fn request_token(
     subject: Option<&str>,
 ) -> Result<Value> {
     // Reopen the projection on every exchange to pick up kubelet rotation.
-    let (assertion_file, private) = match projection {
-        Assertion::Product(path) => (path, false),
-        Assertion::Private(path) => (path, true),
+    use super::deployment_exchange::{projection_allowed, PRIVATE_AUDIENCE};
+    let (assertion_file, expected) = match projection {
+        Assertion::Product(path, audience) => (path, audience),
+        Assertion::Private(path) => (path, Some(PRIVATE_AUDIENCE)),
     };
     let assertion = tokio::fs::read_to_string(assertion_file)
         .await
         .map_err(|_| Problem::unavailable())?;
-    if assertion.trim().is_empty()
-        || (private && !super::deployment_exchange::private_assertion(&assertion))
-    {
+    if !projection_allowed(&assertion, expected) {
         return Err(Problem::unavailable());
     }
     let mut form = vec![
@@ -126,7 +135,6 @@ pub(super) async fn request_token(
     if !status.is_success() {
         return Err(match data["error"].as_str() {
             Some("invalid_grant") if subject.is_some() => super::unauthorized(),
-            Some("invalid_scope") if private => Problem::unavailable(),
             Some("invalid_scope") if subject.is_some() => Problem::new(
                 StatusCode::FORBIDDEN,
                 "forbidden",

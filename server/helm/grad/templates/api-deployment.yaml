@@ -14,11 +14,27 @@
 {{- if or (ne .Release.Namespace "training") (ne (include "grad.apiServiceAccount" .) "grad-server") -}}
 {{- fail "Private deployment exchange requires the training/grad-server ServiceAccount" -}}
 {{- end -}}
-{{- if ne .Values.cloud.tokenEndpointAudience (printf "%s/api/auth/oauth2/token" .Values.cloud.jwtIssuer) -}}
+{{- if ne .Values.cloud.jwtIssuer "https://api.gradiated.com" -}}
+{{- fail "Private exchange requires cloud.jwtIssuer=https://api.gradiated.com without a trailing slash" -}}
+{{- end -}}
+{{- if ne .Values.cloud.tokenEndpointAudience "https://api.gradiated.com/api/auth/oauth2/token" -}}
 {{- fail "Keep cloud.tokenEndpointAudience on the product issuer" -}}
 {{- end -}}
-{{- if ne .Values.cloud.tokenUrl (printf "%s/api/auth/oauth2/token" (trimSuffix "/" .Values.cloud.internalApiUrl)) -}}
-{{- fail "Private exchange requires the product token endpoint on cloud.internalApiUrl" -}}
+{{- $training := "api-training-internal.gradiated.svc" -}}
+{{- $https := printf "https://%s" $training -}}
+{{- $http := printf "http://%s:3005" $training -}}
+{{- $internal := trimSuffix "/" .Values.cloud.internalApiUrl -}}
+{{- $token := .Values.cloud.tokenUrl -}}
+{{- if eq $internal $http -}}
+{{- if ne $token (printf "%s/api/auth/oauth2/token" $http) -}}
+{{- fail "Private exchange requires the product token endpoint on the training listener" -}}
+{{- end -}}
+{{- else if or (eq $internal $https) (eq $internal (printf "%s:443" $https)) -}}
+{{- if not (has $token (list (printf "%s/api/auth/oauth2/token" $https) (printf "%s:443/api/auth/oauth2/token" $https))) -}}
+{{- fail "Private exchange requires the HTTPS product token endpoint on the training listener" -}}
+{{- end -}}
+{{- else -}}
+{{- fail "Private exchange requires the product training listener for cloud.internalApiUrl" -}}
 {{- end -}}
 {{- range $key := list "AUTH_MODE" "GRAD_CLOUD_INTERNAL_AUDIENCE" "GRAD_CLOUD_TRAINING_AUDIENCE" "GRAD_CLOUD_CLIENT_ID" "GRAD_CLOUD_CLIENT_ASSERTION_FILE" "GRAD_CLOUD_TOKEN_URL" "GRAD_CLOUD_JWT_ISSUER" "CLOUD_INTERNAL_API_URL" -}}
 {{- if hasKey $env $key -}}

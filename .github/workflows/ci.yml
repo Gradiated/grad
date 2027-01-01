@@ -679,7 +679,11 @@ jobs:
           refuses "private exchange without product issuer" "${delegation[@]}" --set cloud.tokenUrl=
           refuses "private exchange with another identity" "${delegation[@]}" --set serviceAccount.name=other
           refuses "private audience for product credentials" "${delegation[@]}" --set cloud.tokenEndpointAudience=https://auth.gradiated.svc/api/auth/oauth2/token
-          refuses "private endpoint alias for product credentials" "${delegation[@]}" --set cloud.tokenUrl=https://auth.gradiated.svc.cluster.local:3445/api/auth/oauth2/token
+          refuses "private service as login issuer" "${delegation[@]}" --set cloud.jwtIssuer=https://auth.gradiated.svc,cloud.tokenEndpointAudience=https://auth.gradiated.svc/api/auth/oauth2/token
+          for host in auth.gradiated auth.gradiated.svc.cluster.local auth.gradiated.svc.corp.internal 192.0.2.1; do
+            refuses "private endpoint alias $host" "${delegation[@]}" --set "cloud.internalApiUrl=https://$host:3445,cloud.tokenUrl=https://$host:3445/api/auth/oauth2/token"
+          done
+          helm template grad "$chart" "${delegation[@]}" --set cloud.internalApiUrl=https://api-training-internal.gradiated.svc,cloud.tokenUrl=https://api-training-internal.gradiated.svc:443/api/auth/oauth2/token >/dev/null
           refuses "private audience alias for product credentials" "${delegation[@]}" --set cloud.tokenEndpointAudience=https://auth.gradiated.svc:3445/api/auth/oauth2/token
           for key in GRAD_CLOUD_INTERNAL_AUDIENCE GRAD_CLOUD_TRAINING_AUDIENCE GRAD_CLOUD_DELEGATION_ASSERTION_FILE GRAD_CLOUD_DELEGATION_CA_FILE GRAD_CLOUD_CLIENT_ASSERTION_FILE AUTH_MODE; do
             refuses "private exchange override $key" "${delegation[@]}" --set-string api.env."$key"=other
