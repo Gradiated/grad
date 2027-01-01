@@ -253,6 +253,7 @@ pub(crate) async fn envelope(mut req: Request, next: Next) -> Response {
         }
     }
     let mut res = next.run(req).await;
+    let audit = res.extensions_mut().remove::<crate::access_audit::Access>();
     let problem = if let Some(problem) = res.extensions_mut().remove::<Problem>() {
         Some(problem)
     } else if res.status().is_client_error()
@@ -292,6 +293,9 @@ pub(crate) async fn envelope(mut req: Request, next: Next) -> Response {
             }
         }
         res = rendered;
+    }
+    if let Some(audit) = audit {
+        audit.finish(&res);
     }
     let headers = res.headers_mut();
     headers.insert("x-request-id", id);

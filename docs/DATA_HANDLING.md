@@ -67,18 +67,30 @@ Confirm the chosen model exists at the private endpoint and inspect its access l
 The native HTTP server writes a structured `training_access` event to stderr
 after handling an authenticated request for dataset records, a rendered
 preview, export creation or retrieval, media, an artifact grant or stream,
-checkpoint downloads, run examples, evaluation outputs, results or failures. Configure the deployment's log collector to retain these events.
+checkpoint downloads, run examples, trainer sessions and trajectories,
+evaluation outputs, results or failures. Configure the deployment's log
+collector to retain these events.
 The event includes a UTC timestamp, operation, status, HEAD flag and the
 available request, workspace, user or API key UUIDs. The key ID is a public
 identifier. Dataset names, file paths, URLs, credentials, request and response
-bodies, and unrecognized identifiers are omitted. Non-UUID identifiers
-appear as null. Treat request IDs as caller-controlled correlation hints.
+bodies, and unrecognized identifiers are omitted. Cloud UUIDs are preserved. For self-hosted non-UUID workspace IDs
+and public key IDs the server emits stable UUIDv8 aliases derived from the
+first 16 bytes of SHA-256 over `grad-audit:workspace:<id>` or
+`grad-audit:key:<id>` with the UUID version and variant bits set.
+Aliases are installation-local leads. The same local ID on another server
+can produce the same alias. Never use an API key secret for this lookup. Treat request IDs as caller-controlled correlation hints.
 
 `scoped_workspace_id` identifies the authenticated workspace even on an
-authorization denial. Only nonempty successful pages of records, previews, examples or evaluation data
+authorization denial. Only nonempty successful pages of records, previews, examples, trajectories or evaluation data
 carry a `returned_workspace_id` and positive `returned_rows`. Empty pages,
 HEAD requests and failures do not establish that any record was returned.
 A successful grant or export request does not prove that the file was read.
 For streams, status describes response setup. Check object-store access logs
 separately for downloads. These events do not cover direct SQL, worker reads,
 unauthenticated requests or later redemption of a download link.
+
+
+No-auth mode skips these events. A separate writer drains a bounded queue
+of 1,024 records. The next successful write reports queue overflow and
+write errors in `suppressed_events`. A process exit may lose queued records
+or pending counts. A successful write cannot guarantee collector delivery.
