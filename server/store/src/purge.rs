@@ -54,7 +54,12 @@ pub(crate) async fn eligible(tx: &Transaction<'_>, key: &str) -> Result<bool, St
                 .query_opt(
                     "SELECT FROM grad_jobs j
                 WHERE workspace_id=$1 AND id=$2
-                  AND ((finished_at IS NOT NULL AND kind IN ('dataset','import')) OR (kind='train' AND EXISTS (
+                  AND ((finished_at IS NOT NULL AND kind IN ('dataset','import'))
+                    OR (kind='trainer' AND EXISTS (
+                      SELECT FROM grad_artifacts WHERE workspace_id=$1 AND trainer_id=$2
+                        AND kind IN ('checkpoint','release') AND starts_with(storage_key,'/encrypted/v1/')
+                        AND attempt::text=$4 AND sha256=$5))
+                    OR (kind='train' AND EXISTS (
                     SELECT FROM grad_artifacts WHERE workspace_id=$1 AND run_id=$2 AND kind='checkpoint'
                       AND ((storage_key=$3 AND expired_at IS NOT NULL AND NOT best AND NOT final)
                         -- Encrypted checkpoints own a separate version. Only their exact
@@ -110,7 +115,7 @@ impl Store {
                  WHERE NOT EXISTS (
                      SELECT FROM grad_jobs j WHERE split_part(p.key,'/',3)='jobs'
                        AND j.id=split_part(p.key,'/',4) AND j.workspace_id=split_part(p.key,'/',2)
-                       AND j.kind='train' AND j.finished_at IS NULL
+                       AND j.kind IN ('train','trainer') AND j.finished_at IS NULL
                  ) ORDER BY retry_at LIMIT $1
                  ) candidates ORDER BY retry_at LIMIT 32",
                 &[&(limit + 1)],
@@ -149,7 +154,7 @@ impl Store {
                     "UPDATE grad_version_purge SET retry_at=now()+interval '5 minutes'
                 WHERE key=$1 AND bucket=$2 AND split_part(key,'/',3)='jobs' AND EXISTS (
                     SELECT FROM grad_jobs WHERE id=split_part($1,'/',4)
-                    AND workspace_id=split_part($1,'/',2) AND kind='train' AND finished_at IS NULL
+                    AND workspace_id=split_part($1,'/',2) AND kind IN ('train','trainer') AND finished_at IS NULL
                 )",
                     &[&key, &bucket],
                 )

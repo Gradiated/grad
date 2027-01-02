@@ -438,7 +438,18 @@ async fn checkpoint(
     let lease = s.store.training_lease(&id, &req).await?;
     // Fence stale attempts first, then validate before reading the upload.
     reported_tokens(&req)?;
-    let (key, bytes) = verified(&s, &lease, &req, None).await?;
+    let (key, bytes) = if s.store.writes_encrypted_models() {
+        // The store verifies the exact bytes it encrypts after checking for
+        // a replay. A prior upload may already have left staging.
+        let sha = digest(&req, "upload_id")?;
+        (
+            job_blob(&lease.workspace_id, &lease.id, lease.attempt, sha),
+            None,
+        )
+    } else {
+        let (key, bytes) = verified(&s, &lease, &req, None).await?;
+        (key, Some(bytes))
+    };
     // A private checkpoint can resume only on its assigned machine. It
     // cannot bypass validation by being promoted into a serving release.
     if w.registered() {

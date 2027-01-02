@@ -465,8 +465,9 @@ impl Store {
         claim: &Claim,
         req: &Value,
         storage: &str,
-        bytes: i64,
+        bytes: impl Into<Option<i64>>,
     ) -> Result<Value, StoreError> {
+        let bytes = bytes.into();
         let step = integer(req, "step")?;
         let sha = text(req, "upload_id")?;
         let format = req["format"].as_str();
@@ -479,7 +480,9 @@ impl Store {
         let id = new_id("ckpt");
         let ws = &claim.workspace_id;
         let pending = if self.model_writer().is_some() {
-            if storage != job_blob(ws, &claim.id, claim.attempt, sha) {
+            if !crate::maintenance::owned_key(storage)
+                || storage != job_blob(ws, &claim.id, claim.attempt, sha)
+            {
                 return Err(StoreError::InvalidRecord);
             }
             if claim.worker_id != text(req, "worker_id")?
@@ -516,11 +519,11 @@ impl Store {
         let mut client = self.db().await?;
         let tx = client.transaction().await?;
         fence(&tx, &claim.id, req).await?;
-        let storage = if self.model_writer().is_some() {
+        let (storage, bytes) = if self.model_writer().is_some() {
             // now() is fixed at BEGIN, including time spent waiting for the job lock.
             let row = tx
                 .query_opt(
-                    "SELECT a.storage_key, a.sha256 FROM grad_jobs j
+                    "SELECT a.storage_key, a.sha256, a.size_bytes FROM grad_jobs j
                  LEFT JOIN grad_artifacts a ON a.workspace_id=j.workspace_id AND a.run_id=j.id
                   AND a.attempt=j.attempt AND a.step=$4 AND a.kind='checkpoint'
                  WHERE j.workspace_id=$1 AND j.id=$2 AND j.attempt=$3
@@ -533,12 +536,17 @@ impl Store {
                 if row.try_get::<_, &str>(1)? != sha {
                     return Err(StoreError::Conflict);
                 }
-                key
+                (key, row.try_get::<_, i64>(2)?)
             } else {
-                pending.ok_or(StoreError::Conflict)?.publish(&tx).await?
+                let pending = pending.ok_or(StoreError::Conflict)?;
+                let size = pending.bytes;
+                (pending.publish(&tx).await?, size)
             }
         } else {
-            storage.to_owned()
+            (
+                storage.to_owned(),
+                bytes.ok_or(StoreError::InvalidModelUpload)?,
+            )
         };
         let recipe = text(&claim.config, "recipe_kind")?;
         record_reported_usage(&tx, &claim.id, req).await?;

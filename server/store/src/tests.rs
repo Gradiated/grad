@@ -7343,14 +7343,15 @@ async fn orphan_replay_rechecks_age_and_recovers_a_lost_delete_commit() {
     // circuit breaker until the owning run actually finishes.
     c.execute(
         "INSERT INTO grad_jobs(id,workspace_id,kind,status,max_attempts,created_at,updated_at)
-        VALUES ('run_wait',$1,'train','queued',1,now(),now())",
+        VALUES ('run_wait',$1,'train','queued',1,now(),now()),
+               ('trainer_wait',$1,'trainer','queued',1,now(),now())",
         &[&ws],
     )
     .await
     .unwrap();
     c.execute(
         "INSERT INTO grad_version_purge(key,bucket)
-        SELECT 'ws/'||$1::text||'/jobs/run_wait/1/'||n,'grad' FROM generate_series(1,1001) n",
+        SELECT 'ws/'||$1::text||'/jobs/'||CASE WHEN n%2=0 THEN 'run_wait' ELSE 'trainer_wait' END||'/1/'||n,'grad' FROM generate_series(1,1001) n",
         &[&ws],
     )
     .await
@@ -7368,7 +7369,7 @@ async fn orphan_replay_rechecks_age_and_recovers_a_lost_delete_commit() {
         .unwrap()
         .is_empty());
     c.execute(
-        "UPDATE grad_jobs SET finished_at=now(),status='completed' WHERE id='run_wait'",
+        "UPDATE grad_jobs SET finished_at=now(),status='completed' WHERE id IN ('run_wait','trainer_wait')",
         &[],
     )
     .await

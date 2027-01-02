@@ -68,15 +68,14 @@ impl Store {
                     });
                 }
             }
-            let size = self.objects()?.head(&key).await? as i64;
             let object = self
-                .stage_model_upload(workspace, kind, &key, sha, size)
+                .stage_model_upload(workspace, kind, &key, sha, None)
                 .await?;
             return Ok(Blob {
                 key: object.key().to_owned(),
+                size: object.bytes,
                 pending: Some(object),
                 sha: sha.into(),
-                size,
             });
         }
         let mut chunks = self.objects()?.stream(&key).await?;
@@ -275,7 +274,7 @@ impl Store {
                         &ws,
                         &t,
                         name,
-                        seq.ok_or(StoreError::InvalidFilter)?,
+                        (seq.ok_or(StoreError::InvalidFilter)?, attempt),
                         blob.ok_or(StoreError::InvalidFilter)?,
                         body["manifest"].clone(),
                     )
@@ -365,7 +364,7 @@ async fn export(
     ws: &str,
     t: &Value,
     name: &str,
-    seq: i32,
+    (seq, attempt): (i32, i32),
     blob: Blob,
     mut manifest: Value,
 ) -> Result<Value> {
@@ -390,6 +389,8 @@ async fn export(
         .unwrap()
         .entry("recipe_kind")
         .or_insert(json!("trainer"));
+    // Bind cleanup to the leased operation, never to the supplied manifest.
+    let trainer = blob.pending.is_some().then_some((id, attempt));
     if let Some(object) = blob.pending {
         object.publish(tx).await?;
     }
@@ -403,6 +404,7 @@ async fn export(
         size: blob.size,
         manifest: &manifest,
         source: None,
+        trainer,
     }
     .insert(tx, ws)
     .await

@@ -134,6 +134,7 @@ impl Store {
             size,
             manifest: &row.try_get(8)?,
             source: Some((run, id)),
+            trainer: None,
         }
         .insert(&tx, ws)
         .await?;
@@ -163,6 +164,7 @@ pub(crate) struct Release<'a> {
     pub size: i64,
     pub manifest: &'a Value,
     pub source: Option<(&'a str, &'a str)>,
+    pub trainer: Option<(&'a str, i32)>,
 }
 
 impl Release<'_> {
@@ -184,11 +186,12 @@ impl Release<'_> {
         let version = format!("{day}-{number}");
         let release = format!("{name}@{version}");
         let (run, checkpoint) = self.source.unzip();
+        let (trainer, attempt) = self.trainer.unzip();
         tx.execute("INSERT INTO grad_artifacts(id,workspace_id,kind,name,version,version_day,version_seq,base_model,
-            recipe_kind,format,storage_key,sha256,size_bytes,manifest,created_at,run_id,source_id)
-            VALUES($1,$2,'release',$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,now(),$14,$15)",
+            recipe_kind,format,storage_key,sha256,size_bytes,manifest,created_at,run_id,source_id,trainer_id,attempt)
+            VALUES($1,$2,'release',$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,now(),$14,$15,$16,$17)",
             &[&release,&ws,&name,&version,&day,&number,&self.model,&self.recipe,&self.format,&self.key,&self.sha,
-              &self.size,&self.manifest,&run,&checkpoint]).await?;
+              &self.size,&self.manifest,&run,&checkpoint,&trainer,&attempt]).await?;
         Ok(tx
             .query_one(
                 &format!("{RELEASE} AND workspace_id=$1 AND id=$2"),

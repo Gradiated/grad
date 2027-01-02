@@ -133,7 +133,9 @@ before fetching the object. These bounds exclude transport and adapter overhead.
 
 Encrypted training checkpoint registration checks the lease before staging
 and again under the job lock before publication. The 30-second staging
-deadline includes the staging read and upload. Import and promotion still
+deadline covers the size lookup, one verified body read and the upload.
+A retry for the same attempt, step and digest can reuse the recorded
+checkpoint even after the staging object is gone. Import and promotion still
 hold row locks during bounded storage I/O and check the lease or expiry
 again before commit. Losing the lease leaves the unpublished upload for
 reconciliation. Promotion requires the model writer
@@ -151,9 +153,11 @@ the latest checkpoint. It cannot rewind to an older plaintext checkpoint.
 This is a release blocker for enabling the writer.
 
 Checkpoint expiry records immutable references for trusted reconciliation.
-On versioned stores, a published encrypted checkpoint can qualify its exact
-workspace, run, attempt and digest staging key for legacy version cleanup.
-The orphan, active-run and live-reference checks still apply.
+On versioned stores, published encrypted run and interactive trainer
+checkpoints and trainer exports qualify only the staging key matching the
+recorded workspace, job, attempt and digest for legacy version cleanup.
+The orphan and live-reference checks still apply. Version purge waits for
+the run or trainer to finish. Unpublished uploads need separate cleanup.
 
 There is no startup wiring. Upload staging and temporary files still contain
 plaintext. Before rollout, Cloud needs a service adapter, protected staging,

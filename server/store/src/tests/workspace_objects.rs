@@ -1078,6 +1078,27 @@ async fn encrypted_base_cannot_enter_or_block_the_training_queue() {
         store.run(WS, id).await.unwrap().unwrap()["status"],
         "failed"
     );
+    // A legacy local base may become undeliverable after a storage switch.
+    client
+        .execute(
+            "UPDATE grad_artifacts SET storage_key=$1 WHERE id='base@1'",
+            &[&format!("{sha}.grad.tar.gz")],
+        )
+        .await
+        .unwrap();
+    let mut object_only = store.clone();
+    object_only.blob_dir = None;
+    plan["resolved_config"]["name"] = json!("legacy");
+    let legacy = store.create_run(WS, &ds, &plan, None, None).await.unwrap();
+    assert!(object_only.claim_training(&claim).await.unwrap().is_none());
+    assert_eq!(
+        store
+            .run(WS, legacy["id"].as_str().unwrap())
+            .await
+            .unwrap()
+            .unwrap()["status"],
+        "failed"
+    );
     let next = store
         .create_run(WS, &ds, &super::plan("fresh"), None, None)
         .await
@@ -1171,16 +1192,29 @@ async fn model_uploads_and_promotion_bind_each_kind_to_the_catalog() {
         .is_err());
     assert!(port.stored.lock().unwrap().is_empty());
     let checkpoint = cloud
-        .record_checkpoint(&lease, &req, &stage, size)
+        .record_checkpoint(&lease, &req, &stage, None)
         .await
         .unwrap();
+    assert_eq!(checkpoint["size_bytes"], size);
+    objects.delete(&stage).await.unwrap();
     assert_eq!(
         checkpoint,
         cloud
-            .record_checkpoint(&lease, &req, &stage, size)
+            .record_checkpoint(&lease, &req, &stage, None)
             .await
             .unwrap()
     );
+    let mut changed = req.clone();
+    let other = hash(b"different checkpoint");
+    changed["upload_id"] = json!(other);
+    assert!(matches!(
+        cloud
+            .record_checkpoint(&lease, &changed, &job_blob(WS, run, 1, &other), None)
+            .await,
+        Err(StoreError::Conflict)
+    ));
+    assert_eq!(port.stored.lock().unwrap().len(), 1);
+    objects.put(&stage, data.clone()).await.unwrap();
     let id = checkpoint["id"].as_str().unwrap();
     assert!(!checkpoint.to_string().contains("/encrypted/"));
     let client = cloud.client().await.unwrap();
@@ -1627,6 +1661,16 @@ async fn trainer_state_and_exports_use_different_objects_for_the_same_upload() {
         .await
         .unwrap();
     let first = cloud.save_trainer_state("trainer", &req).await.unwrap();
+    {
+        let mut connection = cloud.db().await.unwrap();
+        let tx = connection.transaction().await.unwrap();
+        assert!(crate::purge::eligible(&tx, &stage).await.unwrap());
+        assert!(tx
+            .query_one(include_str!("../referenced.sql"), &[&stage])
+            .await
+            .unwrap()
+            .get::<_, bool>(0));
+    }
     client.execute("INSERT INTO grad_jobs(id,workspace_id,kind,status,max_attempts,created_at,updated_at,attempt,worker_id,worker_key,lease_expires_at)
         VALUES ('expired',$1,'trainer','running',3,now(),now(),1,'other','other',now()-interval '1 second')", &[&WS]).await.unwrap();
     client.batch_execute("INSERT INTO grad_trainers(id,name,model,adapter,max_cost_usd,idle_timeout_s,max_seq_len,price_per_million_tokens,next_seq)
@@ -1681,6 +1725,34 @@ async fn trainer_state_and_exports_use_different_objects_for_the_same_upload() {
         .trainer_result("trainer", Some(1), None, &req)
         .await
         .unwrap();
+    {
+        let mut connection = cloud.db().await.unwrap();
+        let tx = connection.transaction().await.unwrap();
+        // Isolate the export from the save of the same bytes.
+        tx.execute(
+            "UPDATE grad_artifacts SET trainer_id=NULL WHERE kind='checkpoint'",
+            &[],
+        )
+        .await
+        .unwrap();
+        assert!(crate::purge::eligible(&tx, &stage).await.unwrap());
+        for other in [
+            stage.replace(WS, "11111111-2222-4333-8444-555555555556"),
+            stage.replace("/trainer/", "/expired/"),
+            stage.replace("/1/", "/2/"),
+            stage.replace(&sha, &hash(b"unpublished")),
+        ] {
+            assert!(!crate::purge::eligible(&tx, &other).await.unwrap());
+        }
+        tx.execute(
+            "UPDATE grad_artifacts SET storage_key=$1 WHERE kind='checkpoint'",
+            &[&stage],
+        )
+        .await
+        .unwrap();
+        assert!(!crate::purge::eligible(&tx, &stage).await.unwrap());
+        tx.rollback().await.unwrap();
+    }
     let (_, source) = cloud
         .artifact_download(WS, "exported")
         .await

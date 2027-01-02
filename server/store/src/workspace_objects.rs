@@ -112,6 +112,7 @@ fn storage_error(err: StoreError) -> StoreError {
 /// the request is cancelled before the service returns an S3 version.
 #[must_use]
 pub(crate) struct PendingObject {
+    pub(crate) bytes: i64,
     key: String,
     intent: String,
 }
@@ -190,9 +191,11 @@ impl Store {
             .map_err(|_| StoreError::Unavailable)?
             .map_err(storage_error)?;
         version.validate()?;
+        let bytes = object.bytes as i64;
         let reference = serde_json::to_string(&Reference { object, version })
             .map_err(|_| StoreError::Unavailable)?;
         Ok(PendingObject {
+            bytes,
             key: format!("{PREFIX}{reference}"),
             intent,
         })
@@ -324,6 +327,10 @@ impl Store {
         Ok(())
     }
 
+    pub fn writes_encrypted_models(&self) -> bool {
+        self.model_writer().is_some()
+    }
+
     pub(crate) fn model_writer(&self) -> Option<&dyn WorkspaceObjects> {
         self.workspace_objects
             .as_deref()
@@ -389,10 +396,16 @@ impl Store {
         kind: ObjectKind,
         key: &str,
         sha: &str,
-        bytes: i64,
+        bytes: impl Into<Option<i64>>,
     ) -> Result<PendingObject, StoreError> {
-        let size = model_size(bytes)?;
+        let declared = bytes.into();
         self.stage_model(ws, kind, |_| async {
+            let bytes = match declared {
+                Some(bytes) => bytes,
+                None => i64::try_from(self.objects()?.head(key).await?)
+                    .map_err(|_| StoreError::EncryptedModelTooLarge)?,
+            };
+            let size = model_size(bytes)?;
             let mut stream = self.objects()?.stream(key).await?;
             let mut data = Vec::with_capacity(size);
             while let Some(chunk) = stream.try_next().await.map_err(|_| StoreError::Storage)? {

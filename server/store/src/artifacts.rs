@@ -200,6 +200,11 @@ impl Store {
         {
             return Ok(key);
         }
+        // A bare legacy filename needs a local blob directory. Retrying
+        // a claim on an object-only store cannot make that format usable.
+        if self.blob_dir.is_none() {
+            return Err(StoreError::Unsupported);
+        }
         self.object_path(workspace, sha, &key, "grad.tar.gz")?;
         Ok(format!("{}/{key}", crate::blobs::hash(workspace)))
     }
