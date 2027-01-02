@@ -9,7 +9,7 @@ use grad_store::{
 use reqwest::{Client, Identity};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::{sync::Arc, time::Duration};
+use std::{borrow::Cow, sync::Arc, time::Duration};
 use uuid::Uuid;
 
 const ORIGIN: &str = "https://data.gradiated.svc:3446";
@@ -26,8 +26,10 @@ pub(crate) struct Canary {
 }
 
 impl crate::Config {
-    /// Trusted Cloud embedding only. Bind admissions to the authenticated
-    /// actor on each request. The factory must never consult request headers.
+    /// Configure Cloud first with `Config::from_env` and `AUTH_MODE=cloud`.
+    /// A local configuration, a second binding or an invalid workspace or
+    /// dataset returns `StoreError::Configuration`. Bind admissions to the
+    /// authenticated actor. The factory must never consult request headers.
     pub fn set_dataset_canary(
         &mut self,
         workspace: &str,
@@ -80,19 +82,40 @@ impl crate::AppState {
         Ok(())
     }
 
+    // Unlike name-only writes, imports also accept dataset IDs. Resolve those
+    // before replay, staging reads or provider access in the canary workspace.
+    pub(super) async fn require_import_target(
+        &self,
+        workspace: &str,
+        reference: &str,
+    ) -> crate::error::Result<()> {
+        self.require_non_canary(workspace, reference)?;
+        if self
+            .dataset_canary
+            .as_ref()
+            .is_some_and(|c| c.workspace == workspace)
+        {
+            if let Some(dataset) = self.store.dataset(workspace, reference).await? {
+                let name = dataset["name"].as_str().ok_or(StoreError::InvalidRecord)?;
+                self.require_non_canary(workspace, name)?;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn dataset_store(
         &self,
         user: &crate::Principal,
         name: &str,
-    ) -> Result<(grad_store::Store, Option<&Canary>), StoreError> {
-        let store = self.store.clone();
+    ) -> Result<(Cow<'_, grad_store::Store>, Option<&Canary>), StoreError> {
         let Some(canary) = self.canary_for(&user.workspace, name) else {
-            return Ok((store, None));
+            return Ok((Cow::Borrowed(&self.store), None));
         };
-        Ok((
-            store.with_workspace_objects((canary.bind)(&user.actor))?,
-            Some(canary),
-        ))
+        let bound = self
+            .store
+            .clone()
+            .with_workspace_objects((canary.bind)(&user.actor))?;
+        Ok((Cow::Owned(bound), Some(canary)))
     }
 }
 

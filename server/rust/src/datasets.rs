@@ -455,7 +455,7 @@ pub(super) async fn import(
 ) -> Result<(StatusCode, HeaderMap, Json<Value>)> {
     let ws = user.require("datasets:write")?;
     check_slug(&name)?;
-    state.require_non_canary(ws, &name)?;
+    state.require_import_target(ws, &name).await?;
     let connector = body.connector.as_deref().unwrap_or("auto");
     let key = idempotency(&headers)?;
     if !matches!(

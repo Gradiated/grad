@@ -207,6 +207,19 @@ async fn exercise(url: String, schema: String) {
     let dataset = data(created).await;
     let id = dataset["id"].as_str().unwrap();
     let by_id = format!("/v1/datasets/{id}/records");
+    for app in [&active, &paused] {
+        let response = app
+            .api(
+                &format!("/v1/datasets/{id}/imports"),
+                json!({"source":{"kind":"upload","upload_id":sha}}),
+            )
+            .await;
+        assert_eq!(response.status(), 422);
+        assert_eq!(
+            data(response).await["detail"],
+            "This dataset requires inline records."
+        );
+    }
     let replay = active.send(push(PATH)).await;
     assert_eq!(replay.status(), 200);
     assert_eq!(replay.headers()["idempotent-replayed"], "true");

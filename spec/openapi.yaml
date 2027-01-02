@@ -13556,7 +13556,9 @@ paths:
               schema:
                 $ref: "#/components/schemas/Problem"
         "409":
-          description: Conflict.
+          description: Conflict. The configured Cloud encryption canary returns conflict for an inline push that
+            would create the dataset while enrollment is paused. Wait for enrollment to resume before retrying.
+            A collision with an existing empty or legacy dataset also returns conflict. Choose a new canary name.
           content:
             application/problem+json:
               schema:
@@ -14356,8 +14358,8 @@ paths:
               schema:
                 $ref: "#/components/schemas/Problem"
         "422":
-          description: Validation failed. The configured Cloud encryption canary rejects imports with validation_error
-            before creating the dataset or queuing a job, even before the first push. Send inline records to the
+          description: Validation failed. The configured Cloud encryption canary rejects imports by name or ID with
+            validation_error before creating the dataset or queuing a job, even before the first push. Send inline records to the
             records endpoint instead. Inline imports into other encrypted datasets return encrypted_dataset_too_large
             for inline size limits or encrypted_history_budget_exceeded when another history read is needed
             after the budget runs out. Do not automatically retry an exhausted history budget.

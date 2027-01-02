@@ -394,7 +394,7 @@ async fn record_pages_bind_by_resolved_name_and_release_the_pool_before_fetch() 
             .store
             .page_records_with(WS, reference, None, |name| {
                 assert_eq!(name, "canary");
-                Ok(store.clone())
+                Ok(std::borrow::Cow::Borrowed(&store))
             })
             .await
             .unwrap()

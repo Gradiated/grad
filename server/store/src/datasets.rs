@@ -892,12 +892,12 @@ impl Store {
 
     /// Bind the reader to the canonical name and keep the resolved ID even
     /// when the request uses an alias or the name is later reused.
-    pub async fn page_records_with(
-        &self,
+    pub async fn page_records_with<'a>(
+        &'a self,
         workspace: &str,
         reference: &str,
         version: Option<u64>,
-        bind: impl FnOnce(&str) -> Result<Store, StoreError>,
+        bind: impl FnOnce(&str) -> Result<std::borrow::Cow<'a, Store>, StoreError>,
     ) -> Result<Option<DatasetRecords>, StoreError> {
         let Some(dataset) = self.dataset(workspace, reference).await? else {
             return Ok(None);
@@ -979,14 +979,16 @@ impl Store {
         }
         // Preserve the pool's former snapshot concurrency limit through merge.
         // Wait before loading the part list, without holding a connection.
-        let _read = tokio::time::timeout(
-            crate::connection::POOL_TIMEOUT,
-            self.dataset_read_slots.acquire(),
-        )
+        let (_read, mut client) = tokio::time::timeout(crate::connection::POOL_TIMEOUT, async {
+            let permit = self
+                .dataset_read_slots
+                .acquire()
+                .await
+                .map_err(|_| StoreError::Unavailable)?;
+            self.db().await.map(|client| (permit, client))
+        })
         .await
-        .map_err(|_| StoreError::Unavailable)?
-        .map_err(|_| StoreError::Unavailable)?;
-        let mut client = self.db().await?;
+        .map_err(|_| StoreError::Unavailable)??;
         let tx = client.transaction().await?;
         if !matches!(mode, PartRead::Full) {
             Self::check_read_size(&tx, &id, version as i32).await?;
@@ -1641,6 +1643,31 @@ fn export_files_are_bound_to_the_workspace_job_and_attempt() {
             Err(StoreError::InvalidRecord)
         ));
     }
+}
+
+#[tokio::test]
+async fn snapshot_permit_and_checkout_share_one_timeout() {
+    use tokio::time::{sleep, Duration, Instant};
+    let Ok(url) = std::env::var("GRAD_TEST_DATABASE_URL") else {
+        return;
+    };
+    let store = Store::from_pool(crate::connection::pool(&url, 1).unwrap()).unwrap();
+    let _client = store.db().await.unwrap();
+    let permit = store.dataset_read_slots.try_acquire().unwrap();
+    tokio::time::pause();
+    let start = Instant::now();
+    let dataset = json!({"id":"ds_test","name":"example","ready_version":1});
+    let (result, ()) = tokio::join!(
+        store.read_resolved_records("fixture", dataset, None, None, PartRead::Records),
+        async {
+            sleep(Duration::from_secs(6)).await;
+            drop(permit);
+        }
+    );
+    assert!(matches!(result, Err(StoreError::Unavailable)));
+    assert!(start.elapsed() >= crate::connection::POOL_TIMEOUT);
+    assert!(start.elapsed() < crate::connection::POOL_TIMEOUT + Duration::from_secs(1));
+    assert_eq!(store.dataset_read_slots.available_permits(), 1);
 }
 
 #[tokio::test]
