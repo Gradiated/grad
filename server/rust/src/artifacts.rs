@@ -115,13 +115,8 @@ impl Download {
 impl Attachment {
     fn new(artifact: &Value) -> Result<Self> {
         let text = |field: &str| artifact[field].as_str().ok_or_else(Problem::internal);
-        let filename = format!("{}-{}.grad.tar.gz", text("name")?, text("version")?);
-        if !filename
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'))
-        {
-            return Err(Problem::internal());
-        }
+        let filename =
+            grad_store::workspace_objects::model_filename(text("name")?, text("version")?)?;
         Ok(Self {
             filename,
             sha: text("sha256")?.to_owned(),
@@ -163,8 +158,11 @@ fn staged_body(chunks: Vec<axum::body::Bytes>) -> Body {
     use tokio_util::task::AbortOnDropHandle;
 
     const IDLE: Duration = Duration::from_secs(30);
+    const MAX_RESPONSE: Duration = Duration::from_secs(10 * 60);
     let count = chunks.len();
-    let mut deadline = Instant::now() + IDLE;
+    let start = Instant::now();
+    let expires = start + MAX_RESPONSE;
+    let mut deadline = start + IDLE;
     let pending = Arc::new(Mutex::new((deadline, chunks.into_iter())));
     let weak = Arc::downgrade(&pending);
     let timer = AbortOnDropHandle::new(tokio::spawn(async move {
@@ -193,7 +191,7 @@ fn staged_body(chunks: Vec<axum::body::Bytes>) -> Body {
                 if now >= state.0 {
                     None
                 } else {
-                    state.0 = now + IDLE;
+                    state.0 = (now + IDLE).min(expires);
                     state.1.next()
                 }
             };
@@ -496,4 +494,29 @@ async fn staged_download_expires_without_a_body_poll_and_progress_resets_the_tim
         assert!(stream.next().await.unwrap().is_err());
         assert!(stream.next().await.is_none());
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn staged_download_slow_progress_cannot_extend_the_total_deadline() {
+    use axum::body::Bytes;
+    use futures_util::StreamExt;
+    use std::{sync::Arc, time::Duration};
+
+    let last = Arc::<[u8]>::from([3]);
+    let pending = Arc::downgrade(&last);
+    let mut chunks = vec![Bytes::from_static(b"ab"); 20];
+    chunks.push(Bytes::from_owner(last));
+    let mut stream = staged_body(chunks).into_data_stream();
+
+    // Each poll beats the idle limit. The last poll is at 580 seconds.
+    for _ in 0..20 {
+        tokio::time::sleep(Duration::from_secs(29)).await;
+        assert_eq!(stream.next().await.unwrap().unwrap(), "ab");
+    }
+    tokio::time::sleep(Duration::from_secs(19)).await;
+    assert!(pending.upgrade().is_some());
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(pending.upgrade().is_none());
+    assert!(stream.next().await.unwrap().is_err());
+    assert!(stream.next().await.is_none());
 }

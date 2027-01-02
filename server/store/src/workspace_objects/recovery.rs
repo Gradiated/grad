@@ -1,4 +1,4 @@
-use super::{storage_error, ModelDownload, ObjectKind, Reference, StoreError, WorkspaceObjects};
+use super::{storage_error, ModelDownload, ObjectKind, Reference, StagedDownloads, StoreError};
 use bytes::Bytes;
 use sha2::{Digest, Sha256};
 use std::time::{Duration, Instant};
@@ -36,7 +36,7 @@ impl ModelStage {
     fn reserve(pool: &'static Semaphore, bytes: u64) -> Result<Self, StoreError> {
         let count = bytes.div_ceil(BLOCK as u64);
         if count == 0 || count > BLOCKS as u64 {
-            return Err(StoreError::EncryptedModelTooLarge);
+            return Err(StoreError::StagedDownloadTooLarge);
         }
         let budget = pool
             .try_acquire_many(count as u32)
@@ -107,7 +107,7 @@ impl ModelStage {
 }
 
 pub(super) async fn download(
-    port: &dyn WorkspaceObjects,
+    port: &dyn StagedDownloads,
     pin: Reference,
 ) -> Result<ModelDownload, StoreError> {
     static POOL: Semaphore = Semaphore::const_new(BLOCKS);
@@ -123,7 +123,7 @@ pub(super) async fn download(
     .await
     .map_err(|_| StoreError::Unavailable)?
     .map_err(|err| match err {
-        StoreError::EncryptedModelTooLarge => err,
+        StoreError::EncryptedModelTooLarge | StoreError::StagedDownloadTooLarge => err,
         other => storage_error(other),
     })?;
     if start.elapsed() >= TIMEOUT {
@@ -137,7 +137,7 @@ mod tests {
     use super::*;
     use crate::{
         blobs::hash,
-        workspace_objects::{ObjectVersion, WorkspaceObject, INLINE_BYTES},
+        workspace_objects::{ObjectVersion, WorkspaceObject, WorkspaceObjects, INLINE_BYTES},
         Store,
     };
     use futures_util::future::BoxFuture;
@@ -206,7 +206,7 @@ mod tests {
         }
         assert!(matches!(
             ModelStage::reserve(&POOL, (BLOCKS * BLOCK) as u64 + 1),
-            Err(StoreError::EncryptedModelTooLarge)
+            Err(StoreError::StagedDownloadTooLarge)
         ));
     }
 
@@ -243,6 +243,12 @@ mod tests {
             panic!("oversized download cannot use buffered get")
         }
 
+        fn staged_downloads(&self) -> Option<&dyn StagedDownloads> {
+            Some(self)
+        }
+    }
+
+    impl StagedDownloads for Stream {
         fn stage_download<'a>(
             &'a self,
             object: &'a WorkspaceObject,

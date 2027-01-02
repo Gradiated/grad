@@ -51,16 +51,30 @@ pub trait WorkspaceObjects: Send + Sync {
         version: &'a ObjectVersion,
     ) -> BoxFuture<'a, Result<Vec<u8>, StoreError>>;
 
-    /// Trusted Cloud adapters may stage a larger model for an authenticated
-    /// download. Only an explicit authorized commit may publish the stage.
+    fn staged_downloads(&self) -> Option<&dyn StagedDownloads> {
+        None
+    }
+}
+
+/// Optional Cloud capability. Check support before parsing a large reference or reserving RAM.
+pub trait StagedDownloads: Send + Sync {
     fn stage_download<'a>(
         &'a self,
-        _object: &'a WorkspaceObject,
-        _version: &'a ObjectVersion,
-        _stage: &'a mut ModelStage,
-    ) -> BoxFuture<'a, Result<(), StoreError>> {
-        Box::pin(async { Err(StoreError::EncryptedModelTooLarge) })
+        object: &'a WorkspaceObject,
+        version: &'a ObjectVersion,
+        stage: &'a mut ModelStage,
+    ) -> BoxFuture<'a, Result<(), StoreError>>;
+}
+
+pub fn model_filename(name: &str, version: &str) -> Result<String, StoreError> {
+    let filename = format!("{name}-{version}.grad.tar.gz");
+    if !filename
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'))
+    {
+        return Err(StoreError::Storage);
     }
+    Ok(filename)
 }
 
 impl Store {
@@ -452,6 +466,7 @@ impl Store {
             let port = self
                 .workspace_objects
                 .as_deref()
+                .and_then(WorkspaceObjects::staged_downloads)
                 .ok_or(StoreError::EncryptedModelTooLarge)?;
             let pin = pinned_reference(ws, kind, key, bytes, Some(sha)).map_err(storage_error)?;
             return recovery::download(port, pin).await;
