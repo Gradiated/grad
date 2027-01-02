@@ -243,7 +243,7 @@ async fn exercise(url: String, schema: String) {
 
     // Name and ID share the same limit across requests. Stalled canary
     // fetches leave capacity for ordinary reads, and cancellation frees it.
-    {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
         use futures_util::{stream::FuturesUnordered, StreamExt};
         port.stall_reads.store(true, Ordering::Relaxed);
         let mut stalled = FuturesUnordered::new();
@@ -257,8 +257,11 @@ async fn exercise(url: String, schema: String) {
         port.stall_reads.store(false, Ordering::Relaxed);
         assert_eq!(active.api(PATH, Value::Null).await.status(), 503);
         assert_eq!(active.api(ordinary, Value::Null).await.status(), 200);
-    }
-    assert_eq!(active.api(&by_id, Value::Null).await.status(), 200);
+        drop(stalled);
+        assert_eq!(active.api(&by_id, Value::Null).await.status(), 200);
+    })
+    .await
+    .expect("canary read saturation or cancellation failed to make progress within 5 seconds");
 
     for path in [PATH, by_id.as_str()] {
         let other = Request::get(path)
