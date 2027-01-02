@@ -454,19 +454,30 @@ fn columns_at(records: &[Value], export: bool, offset: i64) -> Result<RecordBatc
 const BATCH_ROWS: usize = 16_384;
 
 pub(crate) fn encode(records: &[Value], export: bool) -> Result<Vec<u8>> {
+    encode_batches(records, |rows, offset| columns_at(rows, export, offset))
+}
+
+// A URL refresh can rebuild a plan signed by an older replica. Preserve the
+// per-batch numbering of these base files, consumed in physical row order.
+pub(crate) fn encode_snapshot(records: &[Value]) -> Result<Vec<u8>> {
+    encode_batches(records, |rows, _| columns(rows, false))
+}
+
+fn encode_batches(
+    records: &[Value],
+    batch: impl Fn(&[Value], i64) -> Result<RecordBatch>,
+) -> Result<Vec<u8>> {
     let mut buf = Vec::new();
     let props = WriterProperties::builder()
         .set_compression(Compression::ZSTD(Default::default()))
         .build();
     let mut chunks = records.chunks(BATCH_ROWS);
-    let first = columns(chunks.next().unwrap_or_default(), export)?;
+    let first = batch(chunks.next().unwrap_or_default(), 0)?;
     let mut writer = ArrowWriter::try_new(&mut buf, first.schema(), Some(props)).map_err(bad)?;
     writer.write(&first).map_err(bad)?;
     let mut offset = first.num_rows() as i64;
     for chunk in chunks {
-        writer
-            .write(&columns_at(chunk, export, offset)?)
-            .map_err(bad)?;
+        writer.write(&batch(chunk, offset)?).map_err(bad)?;
         offset += chunk.len() as i64;
     }
     writer.close().map_err(bad)?;

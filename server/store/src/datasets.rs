@@ -1025,7 +1025,7 @@ impl Store {
         let n = records.len();
         let mut base = Vec::new();
         if n > 0 {
-            let bytes = tokio::task::spawn_blocking(move || segments::encode(&records, false))
+            let bytes = tokio::task::spawn_blocking(move || segments::encode_snapshot(&records))
                 .await
                 .map_err(|_| StoreError::Storage)??;
             let key = format!(
@@ -1617,6 +1617,40 @@ async fn legacy_history_read_recognizes_s3_transport_failures_after_retry() {
             assert!(matches!(result, Err(StoreError::Storage)), "{retry:?}");
         }
     }
+}
+
+#[tokio::test]
+async fn rebuilt_snapshots_keep_the_previous_size_and_key() {
+    use parquet::{arrow::ArrowWriter, basic::Compression, file::properties::WriterProperties};
+    let rows: Vec<_> = (0..20_000).map(|i| json!({"id":i.to_string()})).collect();
+    // Simulate the server that signed the original plan before the upgrade.
+    let mut old = Vec::new();
+    let props = WriterProperties::builder()
+        .set_compression(Compression::ZSTD(Default::default()))
+        .build();
+    let first = segments::columns(&rows[..16_384], false).unwrap();
+    let mut writer = ArrowWriter::try_new(&mut old, first.schema(), Some(props)).unwrap();
+    writer.write(&first).unwrap();
+    writer
+        .write(&segments::columns(&rows[16_384..], false).unwrap())
+        .unwrap();
+    writer.close().unwrap();
+
+    let blobs = tempfile::tempdir().unwrap();
+    let store = Store::connect_lazy("postgres://localhost/unused")
+        .unwrap()
+        .with_blob_dir(blobs.path());
+    let plan = store.snapshot_plan("a", "ds", 1, rows).await.unwrap();
+    let file = &plan["base"][0];
+    assert_eq!(file["bytes"], old.len());
+    assert_eq!(
+        file["key"],
+        format!(
+            "ws/{}/datasets/ds/plans/{}.parquet",
+            workspace_key("a"),
+            hash(&old)
+        )
+    );
 }
 
 #[tokio::test]

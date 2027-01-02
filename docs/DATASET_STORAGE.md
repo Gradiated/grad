@@ -105,15 +105,18 @@ TLS configuration. A slow operation can keep hitting its individual
 timeout before the aggregate budget runs out.
 
 Appending neither compacts nor migrates earlier versions. Any pre-existing
-plaintext remains. New native Parquet parts keep increasing sequence numbers
+plaintext remains. New native ingest parts keep increasing sequence numbers
 across Arrow batches. Published versions retain their existing traversal
 order so cursors and resumed evaluation task indexes stay valid. Older native
 parts can have repeated sequence numbers across batches. Reordering those
 parts would also change which duplicate records and scores win on read.
-Rebuilding a snapshot or converting a legacy JSONL part with more than
-16,384 rows can now produce different Parquet bytes and a different object
-key. Snapshot plans put these rows in a single base file. The trainer reads
-base rows in physical file order, independent of sequence numbers.
+Rebuilt snapshot plans retain the original numbering within each 16,384-row
+batch. This keeps the base file's size and object key stable when another
+replica refreshes a signed URL during an upgrade. Workers read these base
+rows in physical file order, independent of sequence numbers.
+
+Converting a legacy JSONL part with more than 16,384 rows can produce
+different Parquet bytes and a different object key.
 Conversion retries check the original JSONL key and part ID before
 updating the catalog. Use the key recorded in the published plan or catalog
 when reading an existing version.
