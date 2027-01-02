@@ -534,6 +534,28 @@ describe("runs", () => {
     await waitFor(() => expect(container.textContent).toContain(run.queue_message));
   });
 
+  it("skips publication polling when the device keeps the merged model locally", async () => {
+    const config = RUN.resolved_config as Record<string, unknown>;
+    const run = {
+      ...RUN, id: "run_merged", compute: "local", artifact_id: null, finished_at: new Date().toISOString(),
+      resolved_config: { ...config, adapter: { kind: "lora", merge_on_export: true } },
+    };
+    const server = fakeServer(routes({
+      "GET /v1/runs/run_merged": run,
+      "GET /v1/runs/:id/events": () => sse(`event: completed\ndata: ${JSON.stringify({ type: "completed", seq: 1, attempt: 1, timestamp: run.finished_at, status: "completed", run })}\n\n`),
+      "GET /v1/runs/:id/checkpoints": { data: [], next_cursor: null },
+    }));
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const { container } = await boot(server, "/runs/run_merged");
+      await waitFor(() => expect(container.textContent).toContain("Completed"));
+      await act(async () => { await vi.advanceTimersByTimeAsync(125_000); });
+      expect(server.calls.filter((call) => call.path === "/v1/runs/run_merged")).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it.each([
     { compute: "local", artifact_id: null, error: "Model publication failed (import imp_test)." },
     { compute: "private-gpu", artifact_id: RUN.artifact_id as string, error: null },

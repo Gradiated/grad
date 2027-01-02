@@ -33,6 +33,9 @@ export const RunDetailPage = ({ id }: { id: string }) => {
       // Device and registered runs can finish before their model import.
       // Uploads are optional on devices, so slow down for older runs.
       if (r?.status === "completed" && r.compute && r.recipeKind === "sft" && !r.artifactId && !r.error) {
+        // The CLI only publishes standalone LoRA adapters from a device.
+        const adapter = r.resolvedConfig.adapter;
+        if (r.compute === "local" && (adapter?.kind !== "lora" || adapter.mergeOnExport)) return undefined;
         return r.finishedAt && Date.now() - Date.parse(r.finishedAt) < 60_000 ? 5000 : 60_000;
       }
       if (r && isTerminalRun(r)) return undefined;
