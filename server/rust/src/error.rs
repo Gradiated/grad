@@ -183,6 +183,10 @@ impl From<StoreError> for Problem {
                 "Encrypted dataset",
                 "This operation does not yet support encrypted dataset parts.",
             ),
+            StoreError::EncryptedHistoryBudget => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY, "encrypted_history_budget_exceeded", "Encrypted history read limit exceeded",
+                "The dataset history took too long to read. Check storage latency or reduce the number of active parts. Do not retry automatically.",
+            ),
             StoreError::EncryptedAppendTooLarge => Self::new(
                 StatusCode::UNPROCESSABLE_ENTITY, "encrypted_dataset_too_large", "Encrypted dataset limit exceeded",
                 "This write exceeds the encrypted dataset limit of 100,000 input rows or 32 MiB of stored or decoded data.",
@@ -343,4 +347,7 @@ fn encrypted_dataset_requires_a_compatible_operation() {
     let limit = Problem::from(StoreError::EncryptedAppendTooLarge);
     assert_eq!(limit.status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(limit.code(), "encrypted_dataset_too_large");
+    let history = Problem::from(StoreError::EncryptedHistoryBudget);
+    assert_eq!(history.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(history.code(), "encrypted_history_budget_exceeded");
 }

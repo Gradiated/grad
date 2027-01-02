@@ -104,6 +104,25 @@ class _FoldHarness(unittest.TestCase):
 
 
 class FoldTest(_FoldHarness):
+    def test_snapshot_base_preserves_physical_order_across_sequence_resets(self) -> None:
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        from grad_trainer.records import MergedDataset
+
+        # A rebuilt snapshot is a single base file. Older native writers reset
+        # seq every 16,384 rows. Resuming must preserve the same task indexes.
+        ids = [str(i) for i in range(16_385)]
+        part = self._part([{"id": key} for key in ids])
+        plan = {"base": [dict(part, bucket=0)], "deltas": [], "bucket_bits": 0}
+        path = part["url"]
+        table = pq.read_table(path)
+        for name, seq in (("legacy", [*range(16_384), 0]), ("current", range(len(ids)))):
+            batch = table.set_column(table.schema.get_field_index("seq"), table.schema.field("seq"), pa.array(seq))
+            pq.write_table(batch, path)
+            ds = MergedDataset.from_plan(plan, self.dir / name, self._download)
+            self.assertEqual([row["id"] for row in ds.heads[:]], ids)
+
     def test_training_streams_folded_deltas_in_order_and_applies_score_filters(self) -> None:
         from grad_trainer.records import MergedDataset
 

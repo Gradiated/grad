@@ -64,7 +64,8 @@ impl Store {
 const PREFIX: &str = "/encrypted/v1/";
 // These bounded inline transfers can run while a publishing transaction
 // holds a row lock. The adapter must also respect earlier grant deadlines.
-const TRANSFER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const INTENT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+pub(crate) const TRANSFER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -96,30 +97,60 @@ fn storage_error(err: StoreError) -> StoreError {
     }
 }
 
-/// A storage write can outlive its publishing transaction, including when
-/// the request is cancelled before the service returns an S3 version.
 #[must_use]
-pub(crate) struct PendingObject {
-    key: String,
+pub(crate) struct PendingUpload<'a> {
+    port: &'a dyn WorkspaceObjects,
+    object: WorkspaceObject,
+    plaintext: Vec<u8>,
     intent: String,
 }
 
-impl PendingObject {
+impl PendingUpload<'_> {
     pub(crate) async fn publish(
         self,
         tx: &crate::db::Transaction<'_>,
     ) -> Result<String, StoreError> {
-        if tx
-            .execute(
-                "DELETE FROM grad_content_cleanup WHERE key=$1 AND queued_at='infinity'",
+        // Claim the intent before PUT. Its deletion commits with the part,
+        // so a rollback or lost upload response leaves it for reconciliation.
+        let deleted = crate::db::watchdog(INTENT_TIMEOUT, async {
+            // SKIP LOCKED only covers rows. Acquire the DELETE's table lock
+            // without waiting behind DDL while we hold the dataset lock.
+            tx.batch_execute("LOCK TABLE grad_content_cleanup IN ROW EXCLUSIVE MODE NOWAIT")
+                .await?;
+            tx.execute(
+                "DELETE FROM grad_content_cleanup WHERE key=(
+                    SELECT key FROM grad_content_cleanup
+                    WHERE key=$1 AND queued_at='infinity' FOR UPDATE SKIP LOCKED
+                )",
                 &[&self.intent],
             )
-            .await?
-            != 1
-        {
+            .await
+        })
+        .await
+        .ok_or(StoreError::Unavailable)?
+        .map_err(|err| match StoreError::from(err) {
+            StoreError::Query(code) if matches!(code.as_str(), "55P03" | "57014") => {
+                StoreError::Unavailable
+            }
+            other => other,
+        })?;
+        if deleted != 1 {
             return Err(StoreError::Unavailable);
         }
-        Ok(self.key)
+        let Self {
+            port,
+            object,
+            plaintext,
+            ..
+        } = self;
+        let version = tokio::time::timeout(TRANSFER_TIMEOUT, port.put(&object, plaintext))
+            .await
+            .map_err(|_| StoreError::Unavailable)?
+            .map_err(storage_error)?;
+        version.validate()?;
+        let reference = serde_json::to_string(&Reference { object, version })
+            .map_err(|_| StoreError::Unavailable)?;
+        Ok(format!("{PREFIX}{reference}"))
     }
 }
 
@@ -129,7 +160,7 @@ impl Store {
         ws: &str,
         kind: ObjectKind,
         plaintext: Vec<u8>,
-    ) -> Result<PendingObject, StoreError> {
+    ) -> Result<PendingUpload<'_>, StoreError> {
         let port = self
             .workspace_objects
             .as_deref()
@@ -160,7 +191,7 @@ impl Store {
                 .await
                 .map_err(|_| StoreError::Unavailable)?;
             crate::db::watchdog(
-                std::time::Duration::from_secs(2),
+                INTENT_TIMEOUT,
                 client.execute(
                     "INSERT INTO grad_content_cleanup(key,queued_at) VALUES ($1,'infinity')",
                     &[&intent],
@@ -169,15 +200,10 @@ impl Store {
             .await
             .ok_or(StoreError::Unavailable)??;
         }
-        let version = tokio::time::timeout(TRANSFER_TIMEOUT, port.put(&object, plaintext))
-            .await
-            .map_err(|_| StoreError::Unavailable)?
-            .map_err(storage_error)?;
-        version.validate()?;
-        let reference = serde_json::to_string(&Reference { object, version })
-            .map_err(|_| StoreError::Unavailable)?;
-        Ok(PendingObject {
-            key: format!("{PREFIX}{reference}"),
+        Ok(PendingUpload {
+            port,
+            object,
+            plaintext,
             intent,
         })
     }
