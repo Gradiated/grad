@@ -85,6 +85,13 @@ test("every public operation in spec/openapi.yaml is generated for TypeScript an
   assert.ok(go.includes("func (c *Client) ListRunEventsStream("));
 });
 
+test("optional upload hints keep existing positional SDK signatures", async () => {
+  const { files } = await generateAllTargets(specPath);
+  assert.ok(files["sdks/typescript/src/generated/client.ts"].includes("createUpload(body: CreateUploadRequest, options?: RequestOptions)"));
+  assert.ok(files["sdks/go/generated/client.go"].includes("CreateUpload(ctx context.Context, body *CreateUploadRequest, opts ...RequestOption)"));
+  assert.ok(files["sdks/python/grad/_generated/client.py"].includes("x_grad_device_checkpoint: Literal['1'] | None = None"));
+});
+
 test("every public operation is generated for Python, typed; x-internal ops are left out", async () => {
   const { ir, files } = await generateAllTargets(specPath);
   const py = files["sdks/python/grad/_generated/client.py"];

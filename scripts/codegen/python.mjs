@@ -149,6 +149,7 @@ const pyMethod = (spec, op, inlineTypes) => {
   const pathParams = pyPathParams(op);
   const query = pyQueryParams(spec, op);
   const operation = operationOf(spec, op);
+  const hints = op.requestOptions;
   const bodyRef = operation.requestBody?.content?.["application/json"]?.schema;
   const bodyType = bodyRef?.$ref ? `${schemaToPyType(bodyRef)} | Mapping[str, Any]` : "Mapping[str, Any]";
 
@@ -157,6 +158,7 @@ const pyMethod = (spec, op, inlineTypes) => {
   if (op.hasBody) sig.push(op.bodyRequired ? `body: ${bodyType}` : `body: ${bodyType} | None = None`);
   sig.push("*");
   for (const q of query) sig.push(`${q.ident}: ${q.type.includes("None") ? q.type : `${q.type} | None`} = None`);
+  for (const p of hints) sig.push(`${pyIdent(p.name)}: ${schemaToPyType(p.schema)} | None = None`);
   if (op.idempotent) sig.push("idempotency_key: str | None = None");
   sig.push("timeout: float | None = None");
 
@@ -164,7 +166,12 @@ const pyMethod = (spec, op, inlineTypes) => {
     ? `f${pyString(op.path.replace(/\{([^}]+)\}/g, (_, p) => `{quote_path_param(${pyIdent(p)}, ${JSON.stringify(p).replace(/"/g, "'")})}`))}`
     : pyString(op.path);
   const queryArg = query.length ? `query={${query.map((q) => `${pyString(q.name)}: ${q.ident}`).join(", ")}}, ` : "";
-  const bodyArg = `${op.hasBody ? "json_body=body, " : ""}${op.idempotent ? 'headers={"Idempotency-Key": idempotency_key or new_idempotency_key()}, ' : ""}`;
+  const headers = op.idempotent ? ['"Idempotency-Key": idempotency_key or new_idempotency_key()'] : [];
+  for (const p of hints) {
+    const id = pyIdent(p.name);
+    headers.push(`**({${pyString(p.name)}: ${id}} if ${id} is not None else {})`);
+  }
+  const bodyArg = `${op.hasBody ? "json_body=body, " : ""}${headers.length ? `headers={${headers.join(", ")}}, ` : ""}`;
   const doc = escapePyDocstring(op.summary || op.operationId);
   const methods = [];
 

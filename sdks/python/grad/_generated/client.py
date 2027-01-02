@@ -3984,9 +3984,9 @@ class GeneratedApiClient:
         """Mint a short-lived token scoped strictly to OpenAI/Anthropic sampling on this trainer."""
         return cast("TrainerEndpointTokenResponse", self._t.request("POST", f"/v1/trainers/{quote_path_param(id, 'id')}/endpoint-tokens", json_body=body, headers={"Idempotency-Key": idempotency_key or new_idempotency_key()}, timeout=timeout))
 
-    def create_upload(self, body: CreateUploadRequest | Mapping[str, Any], *, idempotency_key: str | None = None, timeout: float | None = None) -> UploadTicket:
+    def create_upload(self, body: CreateUploadRequest | Mapping[str, Any], *, x_grad_device_checkpoint: Literal['1'] | None = None, idempotency_key: str | None = None, timeout: float | None = None) -> UploadTicket:
         """Get an upload URL for a file to import (PUT the bytes, then create a dataset import, artifact import, or environment)."""
-        return cast("UploadTicket", self._t.request("POST", "/v1/uploads", json_body=body, headers={"Idempotency-Key": idempotency_key or new_idempotency_key()}, timeout=timeout))
+        return cast("UploadTicket", self._t.request("POST", "/v1/uploads", json_body=body, headers={"Idempotency-Key": idempotency_key or new_idempotency_key(), **({"X-Grad-Device-Checkpoint": x_grad_device_checkpoint} if x_grad_device_checkpoint is not None else {})}, timeout=timeout))
 
     def create_worker_run(self, id: str, body: PlanRunRequest | Mapping[str, Any], *, idempotency_key: str | None = None, timeout: float | None = None) -> Run:
         """Enqueue a catalog SFT run on your registered machine. No managed training charges or automatic fallback.."""

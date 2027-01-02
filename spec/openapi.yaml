@@ -14212,6 +14212,14 @@ paths:
       tags: *a1
       parameters:
         - $ref: "#/components/parameters/IdempotencyKey"
+        - name: X-Grad-Device-Checkpoint
+          in: header
+          required: false
+          x-request-option: true
+          description: Check the owner-bound recovery archive size before issuing a PUT URL.
+          schema:
+            type: string
+            enum: ["1"]
       requestBody:
         required: true
         content:
