@@ -13565,7 +13565,7 @@ paths:
                 $ref: "#/components/schemas/Problem"
         "422":
           description: Validation failed. Encrypted datasets return encrypted_dataset_too_large for inline size limits
-            or encrypted_history_budget_exceeded when successful history operations exhaust the aggregate push budget.
+            or encrypted_history_budget_exceeded when another history read is needed after the budget runs out.
             Do not automatically retry an exhausted history budget.
           content:
             application/problem+json:
@@ -13578,8 +13578,8 @@ paths:
               schema:
                 $ref: "#/components/schemas/Problem"
         "503":
-          description: Dependency unavailable. Individual storage and database timeouts return 503 even for long
-            encrypted histories. Limit retries and use backoff.
+          description: Dependency unavailable. Storage and database timeouts during encrypted history reads and
+            projected-size checks return 503. Limit retries and use backoff.
           content:
             application/problem+json:
               schema:
@@ -14336,7 +14336,9 @@ paths:
               schema:
                 $ref: "#/components/schemas/Problem"
         "422":
-          description: Validation failed.
+          description: Validation failed. Inline imports into encrypted datasets return encrypted_dataset_too_large
+            for inline size limits or encrypted_history_budget_exceeded when another history read is needed
+            after the budget runs out. Do not automatically retry an exhausted history budget.
           content:
             application/problem+json:
               schema:
@@ -14348,7 +14350,8 @@ paths:
               schema:
                 $ref: "#/components/schemas/Problem"
         "503":
-          description: Dependency unavailable.
+          description: Dependency unavailable. Storage and database timeouts during encrypted history reads and
+            projected-size checks return 503. Limit retries and use backoff.
           content:
             application/problem+json:
               schema:

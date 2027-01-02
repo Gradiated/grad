@@ -101,7 +101,7 @@ pub enum StoreError {
     DatasetBusy,
     #[error("encrypted dataset exceeds inline write limits")]
     EncryptedAppendTooLarge,
-    #[error("encrypted dataset history exceeded the push I/O budget")]
+    #[error("encrypted dataset history exceeded the read budget")]
     EncryptedHistoryBudget,
     #[error("operation unavailable for encrypted dataset parts")]
     EncryptedDataset,

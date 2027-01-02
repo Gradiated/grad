@@ -75,18 +75,25 @@ impl AppendIo {
         if self.0.is_none() {
             return work.await.map_err(StoreError::from);
         }
-        self.charge(async {
-            crate::db::watchdog(limit, work)
-                .await
-                .ok_or(StoreError::Unavailable)?
-                .map_err(StoreError::from)
-                .map_err(append_query_error)
-        })
-        .await
+        self.charge(Self::bounded(limit, work)).await
     }
 
-    // Give each bounded operation its own deadline. A timeout is retryable,
-    // even if the remaining history allowance was shorter than that deadline.
+    async fn bounded<T, E>(
+        limit: std::time::Duration,
+        work: impl std::future::Future<Output = Result<T, E>>,
+    ) -> Result<T, StoreError>
+    where
+        StoreError: From<E>,
+    {
+        crate::db::watchdog(limit, work)
+            .await
+            .ok_or(StoreError::Unavailable)?
+            .map_err(StoreError::from)
+            .map_err(append_query_error)
+    }
+
+    // Only refuse to start another history read. Keep a successful last read
+    // even if it spent the remaining allowance. Individual timeouts remain retryable.
     async fn charge<T>(
         &mut self,
         bounded: impl std::future::Future<Output = Result<T, StoreError>>,
@@ -100,14 +107,11 @@ impl AppendIo {
         let start = std::time::Instant::now();
         let value = bounded.await?;
         *left = left.saturating_sub(start.elapsed());
-        if left.is_zero() {
-            return Err(StoreError::EncryptedHistoryBudget);
-        }
         Ok(value)
     }
 
     fn allow_parts(&mut self, parts: impl Iterator) {
-        // Cap successful history I/O at 45s. CPU, locks and publication
+        // Cap the allowance for starting another read at 45s. CPU, locks and publication
         // can still take the entire push past a client's request timeout.
         if let Some(left) = &mut self.0 {
             *left += std::time::Duration::from_millis(100 * parts.take(300).count() as u64);
@@ -582,19 +586,20 @@ impl Store {
             let (key, legacy) = if encrypted {
                 // Check the same stored and decoded limits as page_records before
                 // the first external side effect. Compression can hide large rows.
-                io.wait(Self::check_projected_size(tx, id, current, n, size))
-                    .await
-                    .map_err(append_error)?;
+                // History is complete. Validation and timeout restoration still
+                // have independent deadlines even if no read budget remains.
+                let check = Self::check_projected_size(tx, id, current, n, size);
                 if let Some(limit) = previous_limit {
-                    // Restoring session state is independent of the history budget.
-                    crate::db::watchdog(
+                    AppendIo::bounded(workspace_objects::TRANSFER_TIMEOUT, check)
+                        .await
+                        .map_err(append_error)?;
+                    AppendIo::bounded(
                         workspace_objects::TRANSFER_TIMEOUT,
                         tx.query_one("SELECT set_config('statement_timeout',$1,true)", &[&limit]),
                     )
-                    .await
-                    .ok_or(StoreError::Unavailable)?
-                    .map_err(StoreError::from)
-                    .map_err(append_query_error)?;
+                    .await?;
+                } else {
+                    check.await.map_err(append_error)?;
                 }
                 segments::preview_rows(bytes.clone(), remaining.ok_or(StoreError::InvalidPart)?)
                     .await
@@ -1394,21 +1399,17 @@ impl Store {
         let id:String=tx.query_one("INSERT INTO grad_datasets AS d(id,workspace_id,name,metadata,created_at,updated_at)
             VALUES($1,$2,$3,$4,now(),now()) ON CONFLICT(workspace_id,name) DO UPDATE SET name=EXCLUDED.name RETURNING id",
             &[&new_id("ds"),&ws,&name,&metadata]).await?.try_get(0)?;
-        async {
-            let (mut result, outcome) = self
-                .append_batch(&tx, ws, &id, records, identity, mode)
-                .await?;
-            let replayed = outcome == WriteOutcome::Replay;
-            if !replayed && metadata.as_object().is_some_and(|m| !m.is_empty()) {
-                let (fields, updated) = merge_metadata(&tx, &id, &metadata).await?;
-                result["metadata"] = fields;
-                result["updated_at"] = updated;
-            }
-            tx.commit().await?;
-            Ok((result, replayed))
+        let (mut result, outcome) = self
+            .append_batch(&tx, ws, &id, records, identity, mode)
+            .await?;
+        let replayed = outcome == WriteOutcome::Replay;
+        if !replayed && metadata.as_object().is_some_and(|m| !m.is_empty()) {
+            let (fields, updated) = merge_metadata(&tx, &id, &metadata).await?;
+            result["metadata"] = fields;
+            result["updated_at"] = updated;
         }
-        .await
-        .map_err(append_query_error)
+        tx.commit().await?;
+        Ok((result, replayed))
     }
 
     pub async fn create_export(
@@ -1727,18 +1728,30 @@ async fn append_io_charges_only_waits_and_caps_long_histories() {
             .await,
         Err(StoreError::Unavailable)
     ));
-    assert!(matches!(
-        budget
-            .wait(async {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-                Ok::<_, StoreError>(())
-            })
-            .await,
-        Err(StoreError::EncryptedHistoryBudget)
-    ));
+    // The final read may finish within its own deadline after spending the
+    // last millisecond. Its result is still usable.
+    let last = budget
+        .wait(async {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            Ok::<_, StoreError>(42)
+        })
+        .await
+        .unwrap();
+    assert_eq!(last, 42);
     assert_eq!(budget.0, Some(Duration::ZERO));
-    assert!(matches!(
-        budget.wait(async { Ok::<_, StoreError>(()) }).await,
-        Err(StoreError::EncryptedHistoryBudget)
-    ));
+    // Validation is still allowed, but a further history fetch must not start.
+    AppendIo::bounded(workspace_objects::TRANSFER_TIMEOUT, async {
+        Ok::<_, StoreError>(())
+    })
+    .await
+    .unwrap();
+    let mut started = false;
+    let next = budget
+        .wait(async {
+            started = true;
+            Ok::<_, StoreError>(())
+        })
+        .await;
+    assert!(matches!(next, Err(StoreError::EncryptedHistoryBudget)));
+    assert!(!started);
 }

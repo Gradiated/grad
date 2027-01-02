@@ -185,7 +185,7 @@ impl From<StoreError> for Problem {
             ),
             StoreError::EncryptedHistoryBudget => Self::new(
                 StatusCode::UNPROCESSABLE_ENTITY, "encrypted_history_budget_exceeded", "Encrypted history read limit exceeded",
-                "The dataset history took too long to read. Reduce the number of active parts before retrying this push.",
+                "The dataset history took too long to read. Check storage latency or reduce the number of active parts. Do not retry automatically.",
             ),
             StoreError::EncryptedAppendTooLarge => Self::new(
                 StatusCode::UNPROCESSABLE_ENTITY, "encrypted_dataset_too_large", "Encrypted dataset limit exceeded",

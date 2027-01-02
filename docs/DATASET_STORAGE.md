@@ -61,11 +61,12 @@ part internally. The API returns a generic internal error to avoid exposing
 storage details. Each adapter read or write times out after ten seconds and
 returns unavailable. Initial encrypted pushes, later pushes, inline imports
 and direct record appends to encrypted datasets share the same history limits.
-Each write allows 15 seconds for catalog queries, verified object fetches
-and the projected-size check, plus 100 ms per active part with a storage
-key, capped at 45 seconds total. Parquet decoding, merging and
-encoding are outside that budget. PostgreSQL limits each history query and
-the projected-size check to two seconds or the session's shorter timeout.
+Each write starts with 15 seconds for history catalog queries and verified
+object fetches, plus 100 ms per active part with a storage key. The allowance
+for starting a read is capped at 45 seconds. Parquet decoding, merging,
+encoding and the final projected-size check are outside that budget.
+PostgreSQL limits each history query and the projected-size check to two
+seconds or the session's shorter timeout.
 The writer restores the previous transaction setting before staging. Part
 insertion, metadata updates and commit use the original database limits.
 Internal evaluation score updates keep their existing per-operation timeouts.
@@ -74,15 +75,18 @@ Pool checkout, the ten-second upload and both cleanup intent queries have
 independent limits. Each intent insert or delete has a two-second client
 deadline. The writer claims the intent with a transactional delete before
 upload. A locked intent or conflicting table lock returns HTTP 503 before
-any object bytes are sent.
-The adapter must enforce any earlier grant expiry.
+any object bytes are sent. This includes evaluation score writes so that
+an evaluation completing under contention can roll back atomically without
+waiting on maintenance while holding dataset locks. The adapter must enforce
+any earlier grant expiry.
 
 Each append writes only the incoming batch. It still reads the active parts
 in order to merge feedback and calculate the visible count. Only successful
-history operations count toward the aggregate budget. If they exhaust it,
-the write returns HTTP 422 with `encrypted_history_budget_exceeded` before
-upload. Slow but successful reads can also exhaust the budget. Avoid
-automatic retries. Check storage latency first. If the limit persists,
+history operations count toward the aggregate budget. A final read that
+finishes within its own deadline can use up the allowance and still succeed.
+If another history read is needed after that, the write returns HTTP 422
+with `encrypted_history_budget_exceeded` before upload. Avoid automatic
+retries. Check storage latency first. If the limit persists,
 shorten the active history or move the records to a new encrypted dataset.
 
 Before opting in a dataset, check that its history fits its own allowance.
@@ -146,9 +150,13 @@ No automatic cleanup currently processes these entries. An uploaded object
 can remain in storage indefinitely.
 
 Before rollout, the trusted Cloud storage service must reconcile these entries.
-It must match the workspace, kind, digest and length to the upload result,
-identify the exact immutable version, and rule out in-flight publications
-and live references, including retries of the same content. If the version
+A failed intent claim can leave an entry without an upload. Clear such an
+entry only after verifying that no upload started or can still start for
+that attempt. A missing response alone cannot establish this.
+For uploads, the reconciler must match the workspace, kind, digest and
+length to the upload result, identify the exact immutable version, and rule
+out in-flight publications and live references, including retries of the
+same content. If the version
 or ownership is uncertain, keep the entry and the object. Age alone cannot
 establish that a version is safe to delete. Only clear an orphan's entry
 after confirming the exact version is gone. Never send these entries to
