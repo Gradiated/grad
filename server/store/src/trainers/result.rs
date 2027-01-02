@@ -149,12 +149,13 @@ impl Store {
             )
             .await?;
         }
+        // Keep the original save reason on reuse. Only a new close checkpoint
+        // should reject a late retry of the previous save at this sequence.
         let row=tx.query_opt("INSERT INTO grad_artifacts AS a (id,workspace_id,kind,trainer_id,trainer_seq,base_model,recipe_kind,
             storage_key,sha256,size_bytes,manifest,attempt,step,expires_at,created_at)
             VALUES($1,$2,'checkpoint',$3,$4,$5,'trainer',$6,$7,$8,$9,$10,$11,now()+$12::bigint*interval '1 second',now())
             ON CONFLICT(trainer_id,trainer_seq) WHERE kind='checkpoint' AND trainer_id IS NOT NULL DO UPDATE SET
-                expires_at=CASE WHEN $13 THEN NULL ELSE a.expires_at END,
-                manifest=CASE WHEN $13 THEN a.manifest || jsonb_build_object('reason','close') ELSE a.manifest END
+                expires_at=CASE WHEN $13 THEN NULL ELSE a.expires_at END
             WHERE NOT $13 OR (a.expired_at IS NULL AND (a.expires_at IS NULL OR a.expires_at>clock_timestamp()))
             RETURNING jsonb_build_object('checkpoint_id',id,'step',step,'expires_at',expires_at,'name',manifest->'name','metadata',manifest->'user_metadata'),storage_key,
                 expired_at IS NOT NULL OR coalesce(expires_at<=clock_timestamp(),false),

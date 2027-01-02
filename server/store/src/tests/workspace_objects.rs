@@ -1824,11 +1824,9 @@ async fn check_trainer_close(expired: bool) {
         cloud.save_trainer_state("trainer", &close).await.unwrap(),
         last
     );
-    assert!(matches!(
-        cloud.save_trainer_state("trainer", &req).await,
-        Err(StoreError::CheckpointExpired)
-    ));
+    let retry = cloud.save_trainer_state("trainer", &req).await;
     if expired {
+        assert!(matches!(retry, Err(StoreError::CheckpointExpired)));
         assert_ne!(first["checkpoint_id"], last["checkpoint_id"]);
         assert_eq!(port.stored.lock().unwrap().len(), 2);
         client.query_one("SELECT FROM grad_trainers t JOIN grad_artifacts a ON a.id=t.state_checkpoint_id
@@ -1836,6 +1834,7 @@ async fn check_trainer_close(expired: bool) {
          AND a.id=$2 AND a.trainer_seq=1 AND a.expires_at IS NULL AND a.storage_key<>old.storage_key",
          &[&old,&last["checkpoint_id"].as_str().unwrap()]).await.unwrap();
     } else {
+        assert_eq!(retry.unwrap(), last);
         assert_eq!(last["checkpoint_id"], first["checkpoint_id"]);
         assert_eq!(last["name"], "named save");
         assert_eq!(last["metadata"], json!({"epoch":1}));
