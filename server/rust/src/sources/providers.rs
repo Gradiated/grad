@@ -224,6 +224,7 @@ async fn create(
 ) -> Result<(StatusCode, HeaderMap, Json<Value>)> {
     let ws = user.require("sources:write")?;
     check_slug(&name)?;
+    s.require_non_canary(ws, &name).await?;
     limits(&input, true)?;
     let p = &mut input["provider"];
     allowed(p, &["kind", "integration", "project", "filters"])?;

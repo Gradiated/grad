@@ -39,8 +39,43 @@ and authentication outside Grad. It receives the workspace UUID, object kind, lo
 SHA-256 and length of the plaintext Parquet bytes. Reads also require the workspace key
 version and immutable S3 version ID returned by the write.
 
-Only an explicit `Store::push_encrypted_batch` starts encrypted writes to a dataset.
-Installing the adapter leaves ordinary pushes, training snapshots and worker imports
+To start encrypted writes, call `Store::push_encrypted_batch` explicitly or
+enroll a single new dataset in a trusted Cloud embedding. Load the Cloud
+configuration with `Config::from_env` and `AUTH_MODE=cloud` before calling
+`Config::set_dataset_canary`. The records handlers bind the reader and writer to the
+authenticated actor after checking the required dataset scope. Enrollment
+reserves one name in one workspace identified by its canonical UUID. Choose
+a new name outside the generated training snapshot namespace (`input-`
+followed by 48 hex digits). Start with an inline records push. Existing
+legacy and pre-created empty datasets are rejected. Push to the canary by
+name. Using the canary ID as a name returns HTTP 422 to prevent creation of
+a separate unencrypted dataset. Reads by name and ID share a limit of
+four concurrent canary reads per server. Excess canary
+reads return HTTP 503 before fetching parts. Retry with backoff. This leaves
+six of the ten snapshot slots available to other datasets even when the
+private service stalls.
+
+Set enrollment to false to prevent new creation while retaining encrypted
+reads and appends. Keep the binding installed. An inline push that would
+create the dataset while enrollment is paused returns HTTP 409 `conflict`.
+Wait for enrollment to resume before trying to create it. The same conflict
+applies to an existing legacy or empty dataset, which needs a different
+canary name. Empty dataset creation, pushes with `upload_id`, imports,
+source connections and views targeting the reserved name or its current
+dataset ID return HTTP 422 even when enrollment is paused. After deletion,
+the old ID is no longer reserved. Always write to the configured name.
+Filtering, rendering and exporting encrypted parts return HTTP 409
+`encrypted_dataset` before reading the private object.
+
+The optional `DatasetTransport` uses mutual TLS to the fixed internal data
+service with a dedicated trust root and no redirects, proxy or HTTP retries.
+It needs a trusted admission callback bound to the authenticated actor, exact
+object and client certificate. No customer bearer or workspace key travels on
+this channel. Install readers everywhere before enrolling a writer. This
+transport handles only inline dataset parts. It does not enable worker access,
+model storage or decryption of exports.
+
+Installing the adapter alone leaves ordinary pushes, training snapshots and worker imports
 unchanged. Wait for pending versions and active consumers, including eval writebacks,
 to finish before opting in. Replaying a plaintext batch through the encrypted
 writer returns a conflict. An existing plaintext part cannot serve as proof

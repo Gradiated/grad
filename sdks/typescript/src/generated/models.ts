@@ -1815,7 +1815,7 @@ export const PushDatasetFormatValues = ["jsonl", "jsonl.gz"] as const;
 export interface PushDatasetRequest {
   /** Records to append inline; together they become the next dataset version. Mutually exclusive with `upload_id`. */
   records?: Array<DatasetRecord> | undefined;
-  /** Staged JSONL or gzipped JSONL uploaded via `POST /v1/uploads` (`purpose: "dataset_import"`). Commits all records atomically as one dataset version; mutually exclusive with `records`. */
+  /** Staged JSONL or gzipped JSONL uploaded via `POST /v1/uploads` (`purpose: "dataset_import"`). Commits all records atomically as one dataset version. Mutually exclusive with `records`. For the configured Cloud encryption canary, send inline `records` instead. Committing an `upload_id` returns HTTP 422 even if staging succeeded. */
   uploadId?: string | undefined;
   format?: PushDatasetFormat | undefined;
   /** Keys merged into the dataset's metadata. A custom rubric must be a nonempty list of valid evaluation rubric items. */

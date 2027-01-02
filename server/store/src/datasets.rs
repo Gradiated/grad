@@ -4,7 +4,7 @@ mod recovery;
 use crate::db::Transaction;
 use crate::workspace_objects::{self, ObjectKind};
 use crate::{blobs::hash, segments, workspace_key};
-use crate::{new_id, text, RunQuery, Store, StoreError};
+use crate::{new_id, text, tokio_postgres, RunQuery, Store, StoreError};
 use serde_json::{json, Value};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -13,6 +13,7 @@ enum Append {
     Inline,
     Push,
     EncryptedPush,
+    Canary { enroll: bool },
 }
 
 #[derive(Clone, Copy)]
@@ -754,9 +755,31 @@ impl Store {
         mode: PartRead,
         io: &mut AppendIo,
     ) -> Result<(Vec<Value>, Option<usize>), StoreError> {
+        let rows = io.wait(Self::part_rows(tx, id, version)).await?;
+        self.read_part_rows(ws, rows, mode, io).await
+    }
+
+    async fn part_rows(
+        tx: &Transaction<'_>,
+        id: &str,
+        version: i32,
+    ) -> Result<Vec<tokio_postgres::Row>, tokio_postgres::Error> {
+        tx.query(
+            "SELECT key,sha256,format,resets,bytes FROM grad_dataset_parts
+             WHERE dataset_id=$1 AND version<=$2 ORDER BY version,batch,id",
+            &[&id, &version],
+        )
+        .await
+    }
+
+    async fn read_part_rows(
+        &self,
+        ws: &str,
+        rows: Vec<tokio_postgres::Row>,
+        mode: PartRead,
+        io: &mut AppendIo,
+    ) -> Result<(Vec<Value>, Option<usize>), StoreError> {
         let mut budget = (!matches!(mode, PartRead::Full)).then_some(32 * 1024 * 1024usize);
-        let rows=io.wait(tx.query("SELECT key,sha256,format,resets,bytes FROM grad_dataset_parts WHERE dataset_id=$1 AND version<=$2 ORDER BY version,batch,id",
-                  &[&id,&version])).await?;
         let mut records = Vec::new();
         let offset = rows
             .iter()
@@ -867,6 +890,23 @@ impl Store {
             .await
     }
 
+    /// Bind the reader to the canonical name and keep the resolved ID even
+    /// when the request uses an alias or the name is later reused.
+    pub async fn page_records_with<'a>(
+        &'a self,
+        workspace: &str,
+        reference: &str,
+        version: Option<u64>,
+        bind: impl FnOnce(&str) -> Result<std::borrow::Cow<'a, Store>, StoreError>,
+    ) -> Result<Option<DatasetRecords>, StoreError> {
+        let Some(dataset) = self.dataset(workspace, reference).await? else {
+            return Ok(None);
+        };
+        bind(text(&dataset, "name")?)?
+            .read_resolved_records(workspace, dataset, version, None, PartRead::Records)
+            .await
+    }
+
     /// The HTTP preview still merges raw parts. Check its working set
     /// before fetching anything, including for single-record lookups.
     pub async fn preview_records(
@@ -913,6 +953,18 @@ impl Store {
         let Some(dataset) = self.dataset(workspace, reference).await? else {
             return Ok(None);
         };
+        self.read_resolved_records(workspace, dataset, version, expected_id, mode)
+            .await
+    }
+
+    async fn read_resolved_records(
+        &self,
+        workspace: &str,
+        dataset: Value,
+        version: Option<u64>,
+        expected_id: Option<&str>,
+        mode: PartRead,
+    ) -> Result<Option<DatasetRecords>, StoreError> {
         let id = text(&dataset, "id")?.to_owned();
         if expected_id.is_some_and(|expected| expected != id) {
             return Err(StoreError::DatasetSnapshotMismatch);
@@ -925,16 +977,32 @@ impl Store {
         if version > ready {
             return Ok(None);
         }
-        let mut client = self.db().await?;
+        // Preserve the pool's former snapshot concurrency limit through merge.
+        // Wait before loading the part list, without holding a connection.
+        let (_read, mut client) = crate::db::watchdog(crate::connection::POOL_TIMEOUT, async {
+            let permit = self
+                .dataset_read_slots
+                .acquire()
+                .await
+                .map_err(|_| StoreError::Unavailable)?;
+            self.db().await.map(|client| (permit, client))
+        })
+        .await
+        .ok_or(StoreError::Unavailable)??;
         let tx = client.transaction().await?;
         if !matches!(mode, PartRead::Full) {
             Self::check_read_size(&tx, &id, version as i32).await?;
         }
-        let records = segments::merge(
-            self.read_parts_for_version(&tx, workspace, &id, version as i32, mode)
-                .await?,
-        );
+        // Ready versions have immutable part references. Release the pool
+        // slot before fetching objects or decoding the snapshot.
+        let rows = Self::part_rows(&tx, &id, version as i32).await?;
         tx.commit().await?;
+        drop(client);
+
+        let (records, _) = self
+            .read_part_rows(workspace, rows, mode, &mut AppendIo(None))
+            .await?;
+        let records = segments::merge(records);
         Ok(Some(DatasetRecords {
             id,
             name,
@@ -1385,6 +1453,31 @@ impl Store {
             .await
     }
 
+    /// Only a trusted Cloud configuration may select this mode. With enrollment
+    /// paused, an already encrypted dataset stays writable without admitting a new one.
+    pub async fn push_canary_batch(
+        &self,
+        ws: &str,
+        name: &str,
+        records: &[Value],
+        metadata: Value,
+        identity: (Option<&str>, Option<&str>),
+        enroll: bool,
+    ) -> Result<(Value, bool), StoreError> {
+        if self.workspace_objects.is_none() {
+            return Err(StoreError::Unavailable);
+        }
+        self.push_with_mode(
+            ws,
+            name,
+            records,
+            metadata,
+            identity,
+            Append::Canary { enroll },
+        )
+        .await
+    }
+
     async fn push_with_mode(
         &self,
         ws: &str,
@@ -1396,9 +1489,32 @@ impl Store {
     ) -> Result<(Value, bool), StoreError> {
         let mut client = self.db().await?;
         let tx = client.transaction().await?;
+        let proposed = new_id("ds");
         let id:String=tx.query_one("INSERT INTO grad_datasets AS d(id,workspace_id,name,metadata,created_at,updated_at)
             VALUES($1,$2,$3,$4,now(),now()) ON CONFLICT(workspace_id,name) DO UPDATE SET name=EXCLUDED.name RETURNING id",
-            &[&new_id("ds"),&ws,&name,&metadata]).await?.try_get(0)?;
+            &[&proposed,&ws,&name,&metadata]).await?.try_get(0)?;
+        let mode = if let Append::Canary { enroll } = mode {
+            if id == proposed && !enroll {
+                return Err(StoreError::Conflict);
+            }
+            // The upsert holds the row lock. A concurrent creator or a replay
+            // against an existing name must never enroll legacy history.
+            if id != proposed
+                && tx
+                    .query_opt(
+                        "SELECT FROM grad_dataset_parts WHERE dataset_id=$1 AND version=1
+                 AND starts_with(key,'/encrypted/v1/') LIMIT 1",
+                        &[&id],
+                    )
+                    .await?
+                    .is_none()
+            {
+                return Err(StoreError::Conflict);
+            }
+            Append::EncryptedPush
+        } else {
+            mode
+        };
         let (mut result, outcome) = self
             .append_batch(&tx, ws, &id, records, identity, mode)
             .await?;
@@ -1527,6 +1643,45 @@ fn export_files_are_bound_to_the_workspace_job_and_attempt() {
             Err(StoreError::InvalidRecord)
         ));
     }
+}
+
+#[tokio::test]
+async fn snapshot_permit_and_checkout_share_one_timeout() {
+    use tokio::time::{sleep, Duration, Instant};
+    let Ok(url) = std::env::var("GRAD_TEST_DATABASE_URL") else {
+        return;
+    };
+    let store = Store::from_pool(crate::connection::pool(&url, 1).unwrap()).unwrap();
+    let _client = store.db().await.unwrap();
+    let permit = store.dataset_read_slots.try_acquire().unwrap();
+    tokio::time::pause();
+    let read = || {
+        let dataset = json!({"id":"ds_test","name":"example","ready_version":1});
+        crate::metrics::recorded(store.read_resolved_records(
+            "fixture",
+            dataset,
+            None,
+            None,
+            PartRead::Records,
+        ))
+    };
+
+    // Waiting only for a snapshot permit never touches PostgreSQL.
+    let (counts, result) = read().await;
+    assert!(matches!(result, Err(StoreError::Unavailable)));
+    assert_eq!(counts, (0, 0, 0));
+
+    // The remaining four seconds expire during checkout. Count one DB error.
+    let start = Instant::now();
+    let ((counts, result), ()) = tokio::join!(read(), async {
+        sleep(Duration::from_secs(6)).await;
+        drop(permit);
+    });
+    assert!(matches!(result, Err(StoreError::Unavailable)));
+    assert_eq!(counts, (1, 1, 0));
+    assert!(start.elapsed() >= crate::connection::POOL_TIMEOUT);
+    assert!(start.elapsed() < crate::connection::POOL_TIMEOUT + Duration::from_secs(1));
+    assert_eq!(store.dataset_read_slots.available_permits(), 1);
 }
 
 #[tokio::test]

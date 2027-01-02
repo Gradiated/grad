@@ -62,6 +62,7 @@ pub(super) async fn create(
     let body: NewDataset = serde_json::from_slice(&raw)
         .map_err(|_| Problem::invalid("Expected dataset name and optional metadata."))?;
     check_slug(&body.name)?;
+    state.require_non_canary(ws, &body.name).await?;
     let key = idempotency(&headers)?;
     let path = query.map(|q| format!("?{q}")).unwrap_or_default();
     let digest = hex::encode(
@@ -224,9 +225,22 @@ pub(super) async fn records(
     let ws = user.require("datasets:read")?;
     check_slug(&name)?;
     let page = q.page()?;
+    // Reserve capacity after resolving the name, before the shared snapshot limit.
+    let mut _canary_read = None;
     let dataset = state
         .store
-        .page_records(ws, &name, page.version)
+        .page_records_with(ws, &name, page.version, |resolved| {
+            let (store, canary) = state.dataset_store(&user, resolved)?;
+            if let Some(canary) = canary {
+                _canary_read = Some(
+                    canary
+                        .reads
+                        .try_acquire()
+                        .map_err(|_| StoreError::Unavailable)?,
+                );
+            }
+            Ok(store)
+        })
         .await?
         .ok_or_else(|| missing(&name))?;
     let result =
@@ -312,6 +326,9 @@ pub(super) async fn push(
     let ws = user.require("datasets:write")?;
     check_slug(&name)?;
     let key = idempotency(&headers)?;
+    if state.is_canary_id(ws, &name).await? {
+        return Err(Problem::invalid("Push records using the dataset name."));
+    }
     let digest = key.map(|_| {
         let suffix = query
             .filter(|s| !s.is_empty())
@@ -324,7 +341,10 @@ pub(super) async fn push(
                 .finalize(),
         )
     });
-    if let Some((key, digest)) = key.zip(digest.as_deref()) {
+    let (store, enrollment) = state.dataset_store(&user, &name)?;
+    let canary = enrollment.is_some();
+    // Canary retries also need the store's locked history check.
+    if let (false, Some((key, digest))) = (canary, key.zip(digest.as_deref())) {
         if let Some(dataset) = state.store.replay_push(ws, &name, key, digest).await? {
             return Ok(push_response(dataset, true));
         }
@@ -334,6 +354,9 @@ pub(super) async fn push(
     validate_dataset_rubric(&body.metadata)?;
     let records = match (body.records, body.upload_id, body.format.as_deref()) {
         (Some(records), None, None) if records.len() <= 50_000 => records,
+        (None, Some(_), _) if canary => {
+            return Err(Problem::invalid("This dataset requires inline records."));
+        }
         (None, Some(sha), fmt @ (None | Some("jsonl" | "jsonl.gz"))) => {
             crate::uploads::read_records(&state, ws, &sha, fmt).await?
         }
@@ -344,16 +367,20 @@ pub(super) async fn push(
         }
     };
     let records = validate(records).await?;
-    let (dataset, replayed) = state
-        .store
-        .push_batch(
-            ws,
-            &name,
-            &records,
-            Value::Object(body.metadata),
-            (key, digest.as_deref()),
-        )
-        .await?;
+    let metadata = Value::Object(body.metadata);
+    let identity = (key, digest.as_deref());
+    let (dataset, replayed) = match enrollment {
+        Some(canary) => {
+            store
+                .push_canary_batch(ws, &name, &records, metadata, identity, canary.enroll)
+                .await?
+        }
+        None => {
+            store
+                .push_batch(ws, &name, &records, metadata, identity)
+                .await?
+        }
+    };
     Ok(push_response(dataset, replayed))
 }
 
@@ -431,6 +458,7 @@ pub(super) async fn import(
 ) -> Result<(StatusCode, HeaderMap, Json<Value>)> {
     let ws = user.require("datasets:write")?;
     check_slug(&name)?;
+    state.require_non_canary(ws, &name).await?;
     let connector = body.connector.as_deref().unwrap_or("auto");
     let key = idempotency(&headers)?;
     if !matches!(

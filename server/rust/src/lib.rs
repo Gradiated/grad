@@ -12,6 +12,7 @@ mod console;
 mod continuation;
 mod control;
 mod cors;
+pub mod dataset_transport;
 mod datasets;
 mod device;
 mod environments;
@@ -71,6 +72,7 @@ struct AppState {
     draining: Arc<std::sync::atomic::AtomicBool>,
     admin_hash: [u8; 32],
     cloud: Option<Arc<cloud::Cloud>>,
+    dataset_canary: Option<Arc<dataset_transport::Canary>>,
     workers: Arc<Vec<auth::WorkerKey>>,
     worker_auth: Arc<internal::WorkerAuth>,
     billing: Arc<billing::Billing>,
@@ -241,6 +243,7 @@ fn router(
         draining: config.draining,
         admin_hash: config.admin_hash,
         cloud: config.cloud,
+        dataset_canary: config.dataset_canary,
         workers: Arc::new(config.workers),
         worker_auth: Arc::new(worker_auth),
         trainer_cache: Default::default(),

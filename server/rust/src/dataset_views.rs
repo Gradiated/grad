@@ -253,6 +253,10 @@ pub(super) async fn filter(
     let ws = user.require("datasets:write")?;
     check_slug(&name)?;
     let input = Filter::parse(&body)?;
+    if let Some(target) = &input.name {
+        check_slug(target)?;
+        s.require_non_canary(ws, target).await?;
+    }
     let ds = s
         .store
         .preview_records(ws, &name, input.version)
@@ -261,6 +265,9 @@ pub(super) async fn filter(
     let source_id = ds.id.clone();
     let requested = input.name.clone();
     let (target, view, rows) = input.apply(ds, body)?;
+    if requested.is_none() {
+        s.require_non_canary(ws, &target).await?;
+    }
     // Hosted views created before source IDs were recorded used a different
     // generated name. Check the original publication before reusing one.
     let legacy = json!({"source":name,"version":view["version"],"filter":view["filter"]});
