@@ -1979,7 +1979,7 @@ fn sdk_credential_only_releases_downscoped_grants() {
         let (_, rest) = token.split_once('.').unwrap();
         format!("grada_{}.{rest}", URL_SAFE_NO_PAD.encode(header))
     };
-    let dated = |iat: u64, exp: u64| {
+    let dated = |iat: f64, exp: f64| {
         raw_grant_token(
             &json!({
                 "client_id":"grad-sdk", "scope":"training:sdk", "iat":iat, "exp":exp
@@ -1987,6 +1987,8 @@ fn sdk_credential_only_releases_downscoped_grants() {
             .to_string(),
         )
     };
+    let iat = *GRANT_IAT as f64;
+    assert!(issue(dated(iat, iat + 300.0)).status.success());
     let invalid = [
         grant_token(r#"{"client_id":"grad-cli","scope":"training"}"#),
         grant_token(r#"{"client_id":"grad-cli","scope":"training:sdk"}"#),
@@ -2004,11 +2006,14 @@ fn sdk_credential_only_releases_downscoped_grants() {
         raw_grant_token(r#"["grad-sdk","training:sdk"]"#),
         raw_grant_token("{"),
         raw_grant_token(r#"{"client_id":"grad-sdk","scope":"training:sdk"}"#),
-        dated(*GRANT_IAT, *GRANT_IAT + 299), // shorter than the advertised 300
-        dated(*GRANT_IAT, *GRANT_IAT + 301),
-        dated(*GRANT_IAT, *GRANT_IAT + 600),
-        dated(*GRANT_IAT, *GRANT_IAT),
-        dated(*GRANT_IAT, *GRANT_IAT - 1),
+        dated(iat, iat + 299.0), // shorter than the advertised 300
+        dated(iat, iat + 301.0),
+        dated(iat, iat + 600.0),
+        dated(iat, iat),
+        dated(iat, iat - 1.0),
+        dated(iat + 0.5, iat + 300.5),
+        dated(-1.0, 299.0),
+        dated(9_007_199_254_740_692.0, 9_007_199_254_740_992.0),
         with_header(r#"{"alg":"none","typ":"at+jwt","kid":"fixture"}"#),
         with_header(r#"{"alg":"ES256","typ":"JWT","kid":"fixture"}"#),
         with_header(r#"{"alg":"ES256","typ":"at+jwt"}"#),

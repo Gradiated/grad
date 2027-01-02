@@ -42,10 +42,28 @@ class ResourceWaitTests(unittest.TestCase):
                 self.assertEqual(clock.sleeps, [0.25])
                 self.assertLessEqual(send.call_args.args[0].extensions["timeout"]["read"], 1)
 
+    def test_late_wakeup_consumes_final_read_budget(self) -> None:
+        path = "GET /v1/runs/run_1"
+        for late in (0.25, 1.0, 1.25):
+            client, sender, clock = make_client({path: [
+                fixture("python-run-queued.json"), fixture("python-run-completed.json"),
+            ]})
+            sleep = clock.sleep
+            clock.sleep = lambda seconds: sleep(seconds + late)
+            with self.subTest(late=late), client, patch.object(sender, "handle_request", wraps=sender.handle_request) as send:
+                if late < 1:
+                    self.assertEqual(client.runs.wait("run_1", timeout=0.25, progress=False).status, "completed")
+                    self.assertLessEqual(send.call_args.args[0].extensions["timeout"]["read"], 1 - late)
+                else:
+                    with self.assertRaises(WaitTimeoutError) as ctx:
+                        client.runs.wait("run_1", timeout=0.25, progress=False)
+                    self.assertEqual(ctx.exception.resource.status, "queued")
+                    self.assertEqual(sender.paths(), [path])
+
     def test_final_read_cannot_retry(self) -> None:
         path = "GET /v1/runs/run_1"
         queued = fixture("python-run-queued.json")
-        for reply in (queued, problem(503, "busy"), timed_out(), problem(401, "unauthorized")):
+        for reply in (queued, problem(408, "timeout"), problem(503, "busy"), timed_out(), problem(401, "unauthorized")):
             client, sender, clock = make_client({path: [queued, reply, fixture("python-run-completed.json")]}, timeout=0.4)
             login = CliLogin("https://api.test", "work", "fixture")
             login._save(("grada_cached", 300), time.monotonic())
@@ -59,6 +77,13 @@ class ResourceWaitTests(unittest.TestCase):
                 self.assertEqual(clock.sleeps, [0.25])
                 self.assertLessEqual(send.call_args.args[0].extensions["timeout"]["read"], 0.4)
                 exchange.assert_not_called()
+
+    def test_final_read_preserves_nontransient_errors(self) -> None:
+        path = "GET /v1/runs/run_1"
+        client, sender, _ = make_client({path: [fixture("python-run-queued.json"), problem(404, "not_found")]})
+        with client, self.assertRaises(NotFoundError):
+            client.runs.wait("run_1", timeout=0.25, progress=False)
+        self.assertEqual(sender.paths(), [path, path])
 
     def test_final_read_cannot_start_scoring_or_fetch_an_artifact(self) -> None:
         for path, initial, final, wait in [

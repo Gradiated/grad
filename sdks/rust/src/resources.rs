@@ -81,14 +81,14 @@ impl Poller {
         }
     }
 
-    fn remaining(&self) -> Option<Duration> {
+    fn remaining(&self, grace: Duration) -> Option<Duration> {
         self.opts
             .timeout
-            .map(|t| t.saturating_sub(self.start.elapsed()))
+            .map(|t| t.saturating_add(grace).saturating_sub(self.start.elapsed()))
     }
 
     fn expired(&self) -> bool {
-        self.remaining().is_some_and(|r| r.is_zero())
+        self.remaining(Duration::ZERO).is_some_and(|r| r.is_zero())
     }
 
     fn client<'a>(&self, client: &'a Client) -> std::borrow::Cow<'a, Client> {
@@ -108,12 +108,13 @@ impl Poller {
         status: &str,
         request: impl std::future::Future<Output = Result<T>>,
     ) -> Result<T> {
-        let budget = if std::mem::take(&mut self.final_read) {
-            Some(Duration::from_secs(1))
+        // A late wakeup consumes the grace period too.
+        let grace = if std::mem::take(&mut self.final_read) {
+            Duration::from_secs(1)
         } else {
-            self.remaining()
+            Duration::ZERO
         };
-        let result = match budget {
+        let result = match self.remaining(grace) {
             Some(remaining) if remaining.is_zero() => {
                 return Err(self.timeout_error(what, id, status))
             }
@@ -144,7 +145,7 @@ impl Poller {
             .delay
             .mul_f64(jitter)
             .max(self.retry_after.take().unwrap_or_default());
-        if let Some(r) = self.remaining() {
+        if let Some(r) = self.remaining(Duration::ZERO) {
             if r.is_zero() {
                 return;
             }
@@ -165,6 +166,15 @@ impl Poller {
             after: self.start.elapsed(),
         }
     }
+}
+
+#[tokio::test]
+async fn late_wakeup_cannot_restart_the_final_poll_budget() {
+    let mut poll = Poller::new(&WaitOptions::default().timeout(Duration::from_secs(1)));
+    poll.start -= Duration::from_secs(2);
+    poll.final_read = true;
+    let result = poll.read("run", "r", "queued", async { Ok(()) }).await;
+    assert!(matches!(result, Err(Error::WaitTimeout { .. })));
 }
 
 macro_rules! resource {

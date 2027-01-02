@@ -34,8 +34,8 @@ fn validate_grant_token(grant: &Credential) -> Result<(), Failure> {
     struct Claims {
         client_id: String,
         scope: String,
-        iat: u64,
-        exp: u64,
+        iat: f64,
+        exp: f64,
         #[serde(flatten)]
         other: HashMap<String, serde::de::IgnoredAny>,
     }
@@ -51,7 +51,15 @@ fn validate_grant_token(grant: &Credential) -> Result<(), Failure> {
     let decode = |part: &str| URL_SAFE_NO_PAD.decode(part).map_err(|_| Refused);
     let header: Header = serde_json::from_slice(&decode(header)?).map_err(|_| Refused)?;
     let claims: Claims = serde_json::from_slice(&decode(payload)?).map_err(|_| Refused)?;
-    let lifetime = claims.exp.saturating_sub(claims.iat);
+    // Match auth/rust's NumericDate range and allow whole-valued decimals.
+    let seconds = |n: f64| {
+        if (0.0..=9_007_199_254_740_991.0).contains(&n) && n.fract() == 0.0 {
+            Ok(n as u64)
+        } else {
+            Err(Refused)
+        }
+    };
+    let lifetime = seconds(claims.exp)?.saturating_sub(seconds(claims.iat)?);
     if header.alg != "ES256"
         || header.typ != "at+jwt"
         || header.kid.is_empty()

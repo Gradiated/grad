@@ -145,11 +145,18 @@ class _Resource:
             now = self._clock.monotonic()
             if now >= deadline:
                 transport = self._client._transport
+                final_deadline = deadline + min(transport.timeout, _FINAL_POLL_TIMEOUT)
+                if now >= final_deadline:
+                    raise PollExpired
                 try:
-                    with transport.poll_deadline(now + min(transport.timeout, _FINAL_POLL_TIMEOUT), retry=False):
+                    with transport.poll_deadline(final_deadline, retry=False):
                         return fetch()
                 except TRANSIENT as exc:
                     raise PollExpired from exc
+                except GradAPIError as exc:
+                    if exc.status == 408:
+                        raise PollExpired from exc
+                    raise
         while not self._expired(deadline):
             try:
                 with self._client._transport.poll_deadline(deadline, live_poll=True):

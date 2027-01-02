@@ -9,8 +9,11 @@ info:
     act claim and a client_id listed in GRAD_CLOUD_USER_CLIENTS (defaults to
     grad-cli and gradiated-console). Other direct clients receive HTTP 401.
     SDK grants require client_id grad-sdk, no act claim and training:sdk as
-    the only scope. The signed lifetime (exp minus iat) must be between
-    1 and 300 seconds inclusive. Even for admins, the server grants six scopes:
+    the only scope. The iat and exp claims are JSON numbers representing
+    whole seconds from 0 through 9007199254740991, including values written
+    with a zero fractional part. The signed lifetime (exp minus iat) must be
+    between 1 and 300 seconds inclusive. Even for admins, the server grants
+    six scopes:
     datasets:read, datasets:write, runs:read, runs:write, artifacts:read and
     artifacts:write. These apply wherever a route accepts them. Routes that
     require only authentication are also available.
