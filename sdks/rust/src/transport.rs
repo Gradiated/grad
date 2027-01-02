@@ -2,13 +2,15 @@
 //! problem+json error mapping.
 //!
 //! - Idempotent requests (GET/HEAD/PUT/DELETE, and every POST, which carries one
-//!   `Idempotency-Key` across its retries so the server replays the first
-//!   response) are retried on 408, 429, 500, 502, 503, 504, timeouts and
+//!   `Idempotency-Key` across its retries to avoid duplicate work) are
+//!   retried on 408, 429, 500, 502, 503, 504, timeouts and
 //!   connection errors; a keyed POST also on 409 with `Retry-After` (the first
 //!   attempt still running). Unkeyed POSTs (internal worker endpoints) only on
 //!   429 and on connection failures where the request never left the client.
 //!   A 429 `queue_limit` (the workspace's queued-jobs cap) is never retried:
 //!   it returns `Error::QueueLimit` at once.
+//! - A replay of `POST /v1/runs` returns the existing run in its current state.
+//!   Its status may have changed since the first attempt.
 //! - `Retry-After` (seconds or an HTTP date) and `Retry-After-Ms` are honoured; one above 60 s returns the error at once.
 //! - Redirects are followed by hand: only same-origin GET/HEAD redirects are
 //!   followed, so a bearer token never reaches another origin and a POST is
@@ -524,7 +526,7 @@ impl Transport {
         if err.is_connect() {
             let host = url.host_str().unwrap_or("");
             if matches!(host, "127.0.0.1" | "localhost" | "::1" | "[::1]") {
-                cause.push_str(". Is grad-server running? Start it with `grad local up`, or point GRADIATED_BASE_URL / --base-url at your server");
+                cause.push_str(". Is grad-server running? Start it with `grad --profile local ui --no-open`, or point GRADIATED_BASE_URL / --base-url at your server");
             } else {
                 cause.push_str(
                     ". Check the base URL (GRADIATED_BASE_URL / --base-url) and your network",
@@ -802,14 +804,26 @@ impl Transport {
     /// `result_url` spills served as `application/octet-stream` (or without a
     /// `Content-Type` header) always decode as JSON.
     pub async fn json<T: DeserializeOwned>(&self, req: Req) -> Result<T> {
+        self.json_with_metadata(req, |_| ())
+            .await
+            .map(|(body, ())| body)
+    }
+
+    /// Return metadata from the same attempt as the successfully read body.
+    pub(crate) async fn json_with_metadata<T: DeserializeOwned, M>(
+        &self,
+        req: Req,
+        metadata: impl Fn(&HeaderMap) -> M,
+    ) -> Result<(T, M)> {
         let method = req.method.clone();
         let mut attempt = 0u32;
-        let (status, url, bytes) = loop {
+        let (status, url, bytes, meta) = loop {
             let resp = self.send(&req).await?;
             let url = Self::display_url(resp.url());
             let status = resp.status();
+            let meta = metadata(resp.headers());
             match resp.bytes().await {
-                Ok(b) => break (status, url, b),
+                Ok(b) => break (status, url, b, meta),
                 Err(e) => {
                     let err = if e.is_timeout() {
                         Error::Timeout {
@@ -846,7 +860,7 @@ impl Transport {
         } else {
             stripped
         };
-        serde_json::from_slice(slice).map_err(|e| Error::Decode {
+        let body = serde_json::from_slice(slice).map_err(|e| Error::Decode {
             method: method.to_string(),
             url,
             message: format!(
@@ -854,7 +868,8 @@ impl Transport {
                 e,
                 String::from_utf8_lossy(&bytes[..bytes.len().min(120)])
             ),
-        })
+        })?;
+        Ok((body, meta))
     }
 }
 

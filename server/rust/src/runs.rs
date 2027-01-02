@@ -1,13 +1,15 @@
+use std::future::Future;
 use std::{convert::Infallible, time::Duration};
 
 use axum::{
-    extract::{Path, Query, RawQuery, State},
+    body::Bytes,
+    extract::{Path, Query, RawQuery, Request, State},
     http::{header, HeaderMap, StatusCode},
     response::{
         sse::{Event, KeepAlive, Sse},
         IntoResponse, Response,
     },
-    Extension, Json,
+    Extension, Json, RequestExt,
 };
 use grad_store::{DatasetRecords, Store, StoreError};
 use serde::Deserialize;
@@ -116,10 +118,37 @@ pub(super) async fn cancel(
     Extension(user): Extension<Principal>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>> {
+    let ws = user.require("runs:write")?;
+    if state
+        .store
+        .request_device_cancel(ws, &id, &user.execution_identity())
+        .await?
+    {
+        return Ok(Resource::Run.json(
+            state
+                .store
+                .run(ws, &id)
+                .await?
+                .ok_or_else(|| missing(&id))?,
+        ));
+    }
+    if state
+        .store
+        .run(ws, &id)
+        .await?
+        .is_some_and(|r| r["compute"] == "local" && r["status"] == "running")
+    {
+        return Err(Problem::new(
+            StatusCode::FORBIDDEN,
+            "execution_owner_required",
+            "Forbidden",
+            "Sign in as the account or API key that started this local run to cancel it.",
+        ));
+    }
     Ok(Resource::Run.json(
         state
             .store
-            .cancel_run(user.require("runs:write")?, &id)
+            .cancel_owned_run(ws, &id, Some(&user.execution_identity()))
             .await?
             .ok_or_else(|| missing(&id))?,
     ))
@@ -136,15 +165,63 @@ pub(super) fn check_managed_adapter(adapter: &Value) -> Result<()> {
     Ok(())
 }
 
+/// A slug alone is mutable. Check the immutable identity before using a saved version.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DatasetSnapshot {
+    id: String,
+    pub version: u64,
+}
+
+impl DatasetSnapshot {
+    pub fn take(request: &mut Value) -> Result<Option<Self>> {
+        let Some(pin) = request
+            .as_object_mut()
+            .and_then(|r| r.remove("dataset_snapshot"))
+        else {
+            return Ok(None);
+        };
+        let pin: Self = serde_json::from_value(pin)
+            .map_err(|_| Problem::invalid("Expected dataset_snapshot with id and version."))?;
+        if pin.id.is_empty() || pin.version == 0 {
+            return Err(Problem::invalid(
+                "A dataset snapshot needs an ID and a positive version.",
+            ));
+        }
+        Ok(Some(pin))
+    }
+
+    pub fn check_id(&self, id: &str) -> Result<()> {
+        if self.id != id {
+            return Err(StoreError::DatasetSnapshotMismatch.into());
+        }
+        Ok(())
+    }
+}
+
 // Plan outside the HTTP reactor. Creation must pin this exact dataset version,
 // even when another upload finishes while the CPU-bound planner is running.
-async fn resolve(
+pub(super) enum Execution<'a> {
+    Managed,
+    Private,
+    Requote(&'a str),
+    Replay((u64, String)),
+}
+
+pub(super) async fn resolve(
     state: &AppState,
     ws: &str,
     mut request: Value,
-    legacy: Option<(u64, String)>,
+    execution: Execution<'_>,
 ) -> Result<(DatasetRecords, Value, Option<Labeling>)> {
+    let private = matches!(execution, Execution::Private);
+    let (legacy, expected_id) = match execution {
+        Execution::Replay(version) => (Some(version), None),
+        Execution::Requote(id) => (None, Some(id)),
+        _ => (None, None),
+    };
     check_managed_adapter(&request["recipe"]["adapter"])?;
+    let pin = DatasetSnapshot::take(&mut request)?;
     let name = request["dataset"]
         .as_str()
         .ok_or_else(|| Problem::invalid("A dataset name is required."))?;
@@ -158,11 +235,22 @@ async fn resolve(
     } else {
         None
     };
-    let dataset = state
-        .store
-        .dataset_records(ws, name, legacy.as_ref().map(|(version, _)| *version))
-        .await?
-        .ok_or_else(|| Problem::missing("dataset", "dataset_not_found", name))?;
+    let version = legacy.as_ref().map(|(version, _)| *version);
+    let (expected_id, version) = if let Some(pin) = &pin {
+        if version.is_some_and(|version| version != pin.version) {
+            return Err(Problem::invalid(
+                "The saved dataset version is unavailable.",
+            ));
+        }
+        (Some(pin.id.as_str()), Some(pin.version))
+    } else {
+        (expected_id, version)
+    };
+    let dataset = match expected_id {
+        Some(id) => state.store.snapshot_records(ws, name, id, version).await?,
+        None => state.store.dataset_records(ws, name, version).await?,
+    }
+    .ok_or_else(|| Problem::missing("dataset", "dataset_not_found", name))?;
     // Project selection is metadata, outside the executable recipe.
     if let Some(fields) = request.as_object_mut() {
         fields.remove("project");
@@ -181,7 +269,12 @@ async fn resolve(
     let saved_rule = legacy.map(|(_, rule)| rule);
     let (dataset, plan) = tokio::task::spawn_blocking(move || {
         let plan = if labelled {
-            catalog.plan_with_labels(request, &dataset.records, dataset.version)
+            catalog.plan_with_labels_and_rule(
+                request,
+                &dataset.records,
+                dataset.version,
+                saved_rule.as_deref(),
+            )
         } else {
             catalog.plan_with_rule(
                 &request,
@@ -211,7 +304,12 @@ async fn resolve(
         ));
     }
     // Billing estimates are not part of a legacy run's resolved identity.
-    if !replay {
+    if private {
+        plan["price_per_million_tokens"] = Value::from(0.0);
+        plan["estimated_cost_usd"] = Value::from(0.0);
+        plan["cost_breakdown"] =
+            serde_json::json!({"train_usd":0.0,"teacher_usd":0.0,"eval_usd":0.0});
+    } else if !replay {
         state.billing.prices().await?.training(&mut plan, budget)?;
         if let Some(labels) = &labels {
             labels.add_cost(&mut plan)?;
@@ -221,17 +319,23 @@ async fn resolve(
         plan["resolved_config"]["base_artifact"] = base;
     }
     if let Some(loggers) = loggers {
+        if let Some(warning) = cloud_logger_warning(state.cloud.is_some(), &loggers) {
+            plan["warnings"]
+                .as_array_mut()
+                .ok_or_else(Problem::internal)?
+                .push(Value::from(warning));
+        }
         plan["resolved_config"]["loggers"] = loggers;
         crate::sources::bind_loggers(&state.store, ws, &mut plan["resolved_config"]).await?;
     }
     if let Some(specs) = evals {
         checkpoint_evals(state, ws, &mut plan, specs).await?;
     }
-    if let Some(notice) = &state.local_notice {
+    if let Some(notice) = state.local_notice.as_deref().filter(|_| !private) {
         let warnings = plan["warnings"]
             .as_array_mut()
             .ok_or_else(Problem::internal)?;
-        warnings.insert(0, Value::from(notice.as_ref()));
+        warnings.insert(0, Value::from(notice));
     }
     if let Some(project) = project {
         plan["project_id"] = project.into();
@@ -242,24 +346,146 @@ async fn resolve(
 pub(super) async fn plan(
     State(state): State<AppState>,
     Extension(user): Extension<Principal>,
-    Json(request): Json<Value>,
-) -> Result<Json<Value>> {
+    RawQuery(query): RawQuery,
+    req: Request,
+) -> axum::response::Result<Json<Value>> {
+    // Keep the exact create body for replay while preserving the JSON
+    // extractor's content type checks and the route's request size limit.
+    let (parts, body) = req.into_parts();
+    let raw: Bytes = Request::from_parts(parts.clone(), body).extract().await?;
+    let key = idempotency(&parts.headers)?.map(str::to_owned);
+    let Json(request): Json<Value> = Request::from_parts(parts, raw.clone().into())
+        .extract()
+        .await?;
     let ws = user.require("runs:read")?;
-    let (_, mut plan, _) = resolve(&state, ws, request, None).await?;
-    if let Some(loggers) = plan["resolved_config"]
-        .get_mut("loggers")
-        .and_then(Value::as_array_mut)
-    {
-        for entry in loggers {
-            if let Some(spec) = entry.as_object_mut() {
-                spec.remove("integration_id");
+    let existing = match key {
+        Some(key) => replay(&state, ws, &key, &run_digest(query, &raw), &raw).await?,
+        None => None,
+    };
+    // Even a create by name pinned a dataset ID. Quote its latest version
+    // when no version was requested, but never read a replacement's parts.
+    let execution = match &existing {
+        Some(run) => Execution::Requote(run["dataset_id"].as_str().ok_or_else(Problem::internal)?),
+        None => Execution::Managed,
+    };
+    let quote = resolve(&state, ws, request, execution).await;
+    let mut plan = match (quote, existing) {
+        (Ok((_, mut plan, _)), existing) => {
+            if let Some(mut run) = existing {
+                plan["existing_run_config"] = run["resolved_config"].take();
             }
+            plan
         }
-    }
+        (Err(error), Some(run)) => {
+            // Project or model validation may fail before the dataset lookup.
+            // Only a verified replay whose original dataset is gone can skip the quote.
+            let id = run["dataset_id"].as_str().ok_or_else(Problem::internal)?;
+            let dataset = state.store.dataset(ws, id).await.map_err(Problem::from)?;
+            if dataset.is_some_and(|d| d["id"] == id) {
+                return Err(error.into());
+            }
+            // This endpoint replays managed /v1/runs only. Private submissions
+            // use /v1/workers/{id}/runs and a separate, owner-bound digest.
+            replay_plan(&run, state.cloud.is_some(), state.local_notice.as_deref())
+        }
+        (Err(error), _) => return Err(error.into()),
+    };
+    redact_plan_loggers(&mut plan);
     let fields = plan.as_object_mut().ok_or_else(Problem::internal)?;
     fields.remove("project_id");
     fields.remove("price_version");
     Ok(Json(plan))
+}
+
+fn cloud_logger_warning(cloud: bool, loggers: &Value) -> Option<&'static str> {
+    (cloud && loggers.as_array().is_some_and(|entries| !entries.is_empty())).then_some(
+        "Cloud training reports metrics to Grad only. W&B and MLflow export is paused to keep integration credentials off GPU workers.",
+    )
+}
+
+fn redact_plan_loggers(plan: &mut Value) {
+    for field in ["resolved_config", "existing_run_config"] {
+        if let Some(loggers) = plan
+            .get_mut(field)
+            .and_then(|config| config.get_mut("loggers"))
+            .and_then(Value::as_array_mut)
+        {
+            for entry in loggers {
+                if let Some(spec) = entry.as_object_mut() {
+                    spec.remove("integration_id");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn plans_omit_internal_logger_bindings_without_mutating_the_run() {
+    use serde_json::json;
+    let run = json!({"resolved_config":{"loggers":[{"kind":"wandb","integration_id":"old"}]}});
+    let mut plan = replay_plan(&run, true, None);
+    let warnings = plan["warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 2);
+    assert!(warnings[0].as_str().unwrap().contains("pinned dataset"));
+    assert!(warnings[1].as_str().unwrap().contains("export is paused"));
+    let local = replay_plan(&run, false, Some("Local training"));
+    assert_eq!(local["warnings"], json!(["Local training", warnings[0]]));
+    for other in [
+        replay_plan(&run, false, None),
+        replay_plan(&json!({"resolved_config":{}}), true, None),
+    ] {
+        assert_eq!(other["warnings"], json!([warnings[0]]));
+    }
+    redact_plan_loggers(&mut plan);
+    for field in ["existing_run_config", "resolved_config"] {
+        assert_eq!(plan[field]["loggers"], json!([{"kind":"wandb"}]));
+    }
+    assert_eq!(
+        run["resolved_config"]["loggers"][0]["integration_id"],
+        "old"
+    );
+    let mut quote = json!({"resolved_config":run["resolved_config"]});
+    redact_plan_loggers(&mut quote);
+    assert!(quote.get("existing_run_config").is_none());
+    assert_eq!(quote["resolved_config"], plan["resolved_config"]);
+}
+
+// A replay starts no training. The zero estimates describe additional work,
+// never the historical cost or the price of training on a different dataset.
+fn replay_plan(run: &Value, cloud: bool, local_notice: Option<&str>) -> Value {
+    let mut warnings = Vec::new();
+    warnings.extend(local_notice);
+    warnings.push("The pinned dataset is gone. This key can only replay the accepted run. No new training cost is estimated.");
+    warnings.extend(cloud_logger_warning(
+        cloud,
+        &run["resolved_config"]["loggers"],
+    ));
+    serde_json::json!({
+        "replay_only": true,
+        "existing_run_config": run["resolved_config"],
+        "resolved_config": run["resolved_config"],
+        "dataset_version": run["dataset_version"],
+        "usable_records": 0, "total_records": 0, "estimated_steps": 0, "estimated_tokens": 0,
+        "estimated_cost_usd": 0, "estimated_duration_s": 0, "min_gpu_memory_gb": null,
+        "price_per_million_tokens": 0, "trained_token_fraction": 0, "labeling": null, "teacher": null,
+        "cost_breakdown": {"train_usd":0,"teacher_usd":0,"eval_usd":0},
+        "warnings": warnings
+    })
+}
+
+fn run_digest(query: Option<String>, raw: &[u8]) -> String {
+    // Match the request hashes already persisted by the previous server, including
+    // query and original JSON bytes, not a reserialized or resolved training plan.
+    let suffix = query
+        .filter(|q| !q.is_empty())
+        .map(|q| format!("?{q}"))
+        .unwrap_or_default();
+    hex::encode(
+        Sha256::new()
+            .chain_update(format!("POST /v1/runs{suffix}\n"))
+            .chain_update(raw)
+            .finalize(),
+    )
 }
 
 pub(super) async fn create(
@@ -267,30 +493,13 @@ pub(super) async fn create(
     Extension(user): Extension<Principal>,
     RawQuery(query): RawQuery,
     headers: HeaderMap,
-    raw: axum::body::Bytes,
+    raw: Bytes,
 ) -> Result<(StatusCode, HeaderMap, Json<Value>)> {
     let ws = user.require("runs:write")?;
     let key = idempotency(&headers)?;
-    // Match the request hashes already persisted by the previous server, including
-    // query and original JSON bytes, not a reserialized or resolved training plan.
-    let suffix = query
-        .filter(|q| !q.is_empty())
-        .map(|q| format!("?{q}"))
-        .unwrap_or_default();
-    let digest = hex::encode(
-        Sha256::new()
-            .chain_update(format!("POST /v1/runs{suffix}\n"))
-            .chain_update(&raw)
-            .finalize(),
-    );
+    let digest = run_digest(query, &raw);
     let accepted = |run, replayed| {
-        let mut headers = HeaderMap::new();
-        if replayed {
-            headers.insert(
-                "idempotent-replayed",
-                header::HeaderValue::from_static("true"),
-            );
-        }
+        let headers = crate::common::replay_headers(replayed);
         (StatusCode::ACCEPTED, headers, Resource::Run.json(run))
     };
     if let Some(key) = key {
@@ -340,19 +549,18 @@ async fn replay(
     let budget = request["max_cost_usd"].as_f64();
     // The pinned fields match. A server outage during verification does not
     // establish a conflict, and the caller must be able to retry the same key.
-    let (dataset, plan, labels) =
-        resolve(state, ws, request, Some(versions))
-            .await
-            .map_err(|error| {
-                if error.status.is_client_error()
-                    && !matches!(error.status.as_u16(), 408 | 425 | 429)
-                    && error.retry_after_seconds().is_none()
-                {
-                    conflict()
-                } else {
-                    error
-                }
-            })?;
+    let (dataset, plan, labels) = resolve(state, ws, request, Execution::Replay(versions))
+        .await
+        .map_err(|error| {
+            if error.status.is_client_error()
+                && !matches!(error.status.as_u16(), 408 | 425 | 429)
+                && error.retry_after_seconds().is_none()
+            {
+                conflict()
+            } else {
+                error
+            }
+        })?;
     let legacy =
         Store::resolved_run_hash(&dataset, &plan, budget, labels.as_ref().map(Labeling::spec));
     Ok(state.store.replay_run(ws, key, &legacy).await?)
@@ -365,7 +573,7 @@ async fn submit(
     identity: (Option<&str>, Option<&str>),
 ) -> Result<(Value, bool)> {
     let budget = request["max_cost_usd"].as_f64();
-    let (dataset, plan, labels) = resolve(state, ws, request, None).await?;
+    let (dataset, plan, labels) = resolve(state, ws, request, Execution::Managed).await?;
     let eval = plan["cost_breakdown"]["eval_usd"]
         .as_f64()
         .unwrap_or_default();
@@ -388,16 +596,26 @@ async fn submit(
         .await?)
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 pub(super) struct History {
-    cursor: Option<String>,
-    limit: Option<u32>,
-    after_step: Option<i64>,
-    max_points: Option<u32>,
+    pub cursor: Option<String>,
+    pub limit: Option<u32>,
+    pub after_step: Option<i64>,
+    pub max_points: Option<u32>,
 }
 
 impl History {
-    fn limit(&self) -> Result<u32> {
+    pub fn sampling(&self) -> Result<Option<u32>> {
+        if self.after_step.is_some_and(|s| s < -1) {
+            return Err(Problem::invalid("after_step must be >= -1."));
+        }
+        match self.max_points {
+            Some(2..=5000) | None => Ok(self.max_points),
+            Some(_) => Err(Problem::invalid("max_points must be between 2 and 5000.")),
+        }
+    }
+
+    pub fn limit(&self) -> Result<u32> {
         match self.limit {
             None => Ok(1000),
             Some(0) => Err(Problem::invalid("limit must be positive.")),
@@ -413,18 +631,14 @@ pub(super) async fn metrics(
     Query(q): Query<History>,
 ) -> Result<Json<Value>> {
     let ws = user.require("runs:read")?;
-    if q.after_step.is_some_and(|s| s < -1) {
-        return Err(Problem::invalid("after_step must be >= -1."));
-    }
     let cursor = q.cursor.as_deref();
-    let page = match q.max_points {
-        Some(points @ 2..=5000) => {
+    let page = match q.sampling()? {
+        Some(points) => {
             state
                 .store
                 .metric_curve(ws, &id, cursor, points, q.after_step)
                 .await?
         }
-        Some(_) => return Err(Problem::invalid("max_points must be between 2 and 5000.")),
         None => {
             state
                 .store
@@ -466,14 +680,49 @@ pub(super) async fn events(
         .run_events(ws, &id, Some(&cursor(seq)), 256)
         .await?
         .ok_or_else(|| missing(&id))?;
-    Ok(follow(state.store, user.workspace, id, page))
+    let store = state.store;
+    let updates = store.updates(&id);
+    Ok(follow(
+        page,
+        HostedEvents {
+            store,
+            updates,
+            workspace: user.workspace,
+            id,
+        },
+    ))
 }
 
-// Resume at the last persisted event. Each store page already appends the
-// terminal event only after the remaining history has been drained.
-fn follow(store: Store, ws: String, id: String, mut page: Value) -> Response {
+/// Drives the same SSE framing and resumption rules for either storage engine.
+pub(crate) trait EventFeed: Send + 'static {
+    fn next_page(&mut self, cursor: &str, wait: bool)
+        -> impl Future<Output = Option<Value>> + Send;
+}
+
+struct HostedEvents {
+    store: Store,
+    updates: grad_store::Updates,
+    workspace: String,
+    id: String,
+}
+
+impl EventFeed for HostedEvents {
+    async fn next_page(&mut self, cursor: &str, wait: bool) -> Option<Value> {
+        if wait {
+            self.updates.wait(Duration::from_millis(500)).await;
+        }
+        self.store
+            .run_events(&self.workspace, &self.id, Some(cursor), 256)
+            .await
+            .ok()
+            .flatten()
+    }
+}
+
+// Each store appends the terminal event after the remaining history has drained.
+pub(crate) fn follow(mut page: Value, mut feed: impl EventFeed) -> Response {
     let stream = async_stream::stream! {
-        let mut updates = store.updates(&id);
+
         while let Some(events) = page["data"].as_array() {
             for event in events {
                 let Some(kind) = event["type"].as_str() else { continue; };
@@ -484,11 +733,8 @@ fn follow(store: Store, ws: String, id: String, mut page: Value) -> Response {
                 }
                 yield Ok(frame.id(event["seq"].to_string()));
             }
-            if page["next_cursor"].is_null() {
-                updates.wait(Duration::from_millis(500)).await;
-            }
             let Some(tail) = page["tail_cursor"].as_str() else { break; };
-            let Ok(Some(next)) = store.run_events(&ws, &id, Some(tail), 256).await else { break; };
+            let Some(next) = feed.next_page(tail, page["next_cursor"].is_null()).await else { break; };
             page = next;
         }
     };

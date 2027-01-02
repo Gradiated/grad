@@ -1,22 +1,20 @@
 #[path = "dataset_views.rs"]
-mod views;
-use std::collections::BTreeSet;
+pub(crate) mod views;
 
 use axum::{
     extract::{Path, Query, RawQuery, State},
     http::{HeaderMap, StatusCode},
     Extension, Json,
 };
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use grad_store::{Store, StoreError};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
-use time::OffsetDateTime;
 
 use crate::{
-    common::{check_slug, cursor, idempotency, position, List},
+    common::{check_slug, idempotency, List},
     error::{Problem, Result},
-    tickets::timestamp,
     AppState, Principal,
 };
 
@@ -48,9 +46,9 @@ pub(super) async fn list(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct NewDataset {
-    name: String,
+    pub(super) name: String,
     #[serde(default)]
-    metadata: Map<String, Value>,
+    pub(super) metadata: Map<String, Value>,
 }
 
 pub(super) async fn create(
@@ -83,20 +81,9 @@ pub(super) async fn create(
         .await?;
     Ok((
         StatusCode::CREATED,
-        replay_headers(replayed),
+        crate::common::replay_headers(replayed),
         crate::console::Resource::Dataset.json(dataset),
     ))
-}
-
-fn replay_headers(replayed: bool) -> HeaderMap {
-    let mut headers = HeaderMap::new();
-    if replayed {
-        headers.insert(
-            "idempotent-replayed",
-            axum::http::HeaderValue::from_static("true"),
-        );
-    }
-    headers
 }
 
 fn missing(name: &str) -> Problem {
@@ -121,12 +108,111 @@ pub(super) async fn get(
 
 #[derive(Deserialize)]
 pub(super) struct Records {
-    version: Option<u64>,
-    id: Option<String>,
-    cursor: Option<String>,
-    limit: Option<usize>,
+    pub(super) version: Option<u64>,
+    pub(super) id: Option<String>,
+    pub(super) cursor: Option<String>,
+    pub(super) limit: Option<usize>,
     #[serde(default)]
+    pub(super) include_raw: bool,
+}
+
+/// The same cursor and projection rules apply to both stores. An old offset-only
+/// cursor remains readable during upgrades. New cursors identify the snapshot.
+pub(crate) struct RecordPage {
+    pub version: Option<u64>,
+    pub id: Option<String>,
+    pub start: usize,
+    pub limit: usize,
+    dataset_id: Option<String>,
     include_raw: bool,
+}
+
+impl Records {
+    pub(crate) fn page(self) -> Result<RecordPage> {
+        if self.id.is_some() && self.cursor.is_some() {
+            return Err(Problem::invalid("Pass either id or cursor, not both."));
+        }
+        let limit = self.limit.unwrap_or(100).min(1000);
+        if limit == 0 {
+            return Err(Problem::invalid("limit must be positive."));
+        }
+        let mut page = RecordPage {
+            version: self.version,
+            id: self.id,
+            start: 0,
+            limit,
+            dataset_id: None,
+            include_raw: self.include_raw,
+        };
+        if let Some(cursor) = self.cursor {
+            if cursor.len() > 512 {
+                return Err(StoreError::InvalidCursor.into());
+            }
+            let raw = URL_SAFE_NO_PAD
+                .decode(&cursor)
+                .map_err(|_| StoreError::InvalidCursor)?;
+            if let Ok((id, version, offset)) = serde_json::from_slice::<(String, u64, usize)>(&raw)
+            {
+                if page.version.is_some_and(|v| v != version) {
+                    return Err(StoreError::InvalidCursor.into());
+                }
+                page.dataset_id = Some(id);
+                page.version = Some(version);
+                page.start = offset;
+            } else {
+                page.start = crate::common::position(Some(&cursor))?;
+            }
+        }
+        Ok(page)
+    }
+}
+
+impl RecordPage {
+    pub fn slice_snapshot(
+        &self,
+        name: &str,
+        id: &str,
+        version: u64,
+        mut rows: Vec<Value>,
+    ) -> Result<Json<Value>> {
+        if let Some(filter) = &self.id {
+            rows.retain(|r| r["id"] == *filter);
+        }
+        let total = rows.len();
+        self.response(
+            name,
+            id,
+            version,
+            total,
+            rows.into_iter().skip(self.start).take(self.limit).collect(),
+        )
+    }
+
+    pub fn response(
+        &self,
+        name: &str,
+        id: &str,
+        version: u64,
+        total: usize,
+        mut rows: Vec<Value>,
+    ) -> Result<Json<Value>> {
+        if self.dataset_id.as_deref().is_some_and(|d| d != id) {
+            return Err(StoreError::InvalidCursor.into());
+        }
+        if !self.include_raw {
+            for record in &mut rows {
+                if let Some(fields) = record.as_object_mut() {
+                    fields.remove("raw");
+                }
+            }
+        }
+        let next = self.start.saturating_add(rows.len());
+        let cursor =
+            (next < total).then(|| URL_SAFE_NO_PAD.encode(json!([id, version, next]).to_string()));
+        Ok(Json(
+            json!({"dataset":name,"version":version,"total":total,"data":rows,"next_cursor":cursor}),
+        ))
+    }
 }
 
 pub(super) async fn records(
@@ -134,53 +220,34 @@ pub(super) async fn records(
     Extension(user): Extension<Principal>,
     Path(name): Path<String>,
     Query(q): Query<Records>,
-) -> Result<Json<Value>> {
+) -> Result<crate::access_audit::Page> {
     let ws = user.require("datasets:read")?;
     check_slug(&name)?;
-    if q.id.is_some() && q.cursor.is_some() {
-        return Err(Problem::invalid("Pass either id or cursor, not both."));
-    }
-    let start = position(q.cursor.as_deref())?;
-    let limit = q.limit.unwrap_or(100).min(1000);
-    if limit == 0 {
-        return Err(Problem::invalid("limit must be positive."));
-    }
+    let page = q.page()?;
     let dataset = state
         .store
-        .preview_records(ws, &name, q.version)
+        .page_records(ws, &name, page.version)
         .await?
         .ok_or_else(|| missing(&name))?;
-    let mut records = dataset.records;
-    if let Some(id) = q.id {
-        records.retain(|record| record["id"] == id);
-    }
-    let total = records.len();
-    let mut page: Vec<_> = records.into_iter().skip(start).take(limit).collect();
-    if !q.include_raw {
-        for record in &mut page {
-            if let Some(fields) = record.as_object_mut() {
-                fields.remove("raw");
-            }
-        }
-    }
-    let next = start.saturating_add(page.len());
-    Ok(Json(
-        json!({"dataset":dataset.name,"version":dataset.version,"total":total,"data":page,
-        "next_cursor":(next<total).then(||cursor(next as u64))}),
-    ))
+    let result =
+        page.slice_snapshot(&dataset.name, &dataset.id, dataset.version, dataset.records)?;
+    Ok(crate::access_audit::page(result, "data"))
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Push {
-    records: Option<Vec<Value>>,
-    upload_id: Option<String>,
-    format: Option<String>,
+    pub(super) records: Option<Vec<Value>>,
+    pub(super) upload_id: Option<String>,
+    pub(super) format: Option<String>,
     #[serde(default)]
-    metadata: Map<String, Value>,
+    pub(super) metadata: Map<String, Value>,
 }
 
-fn push_response(dataset: Value, replayed: bool) -> (StatusCode, HeaderMap, Json<Value>) {
+pub(super) fn push_response(
+    dataset: Value,
+    replayed: bool,
+) -> (StatusCode, HeaderMap, Json<Value>) {
     let status = if dataset["version"] != dataset["ready_version"] {
         StatusCode::ACCEPTED
     } else {
@@ -188,9 +255,50 @@ fn push_response(dataset: Value, replayed: bool) -> (StatusCode, HeaderMap, Json
     };
     (
         status,
-        replay_headers(replayed),
+        crate::common::replay_headers(replayed),
         crate::console::Resource::Dataset.json(dataset),
     )
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct TrainingInput {
+    sha256: String,
+    commit: bool,
+}
+
+pub(super) async fn training_input(
+    State(state): State<AppState>,
+    Extension(user): Extension<Principal>,
+    Json(body): Json<TrainingInput>,
+) -> Result<Json<Value>> {
+    let ws = user.require("datasets:write")?;
+    let sha = &body.sha256;
+    crate::uploads::staging(ws, sha)?;
+    let mut existing = state.store.training_input(ws, sha, None).await?;
+    if existing.is_none() && body.commit {
+        let rows = crate::uploads::read_records(&state, ws, sha, Some("jsonl")).await?;
+        let mut records = validate(rows).await?;
+        // Match the planner's fallback split key when the file has no IDs.
+        let mut ids = std::collections::HashSet::with_capacity(records.len());
+        for (i, row) in records.iter_mut().enumerate() {
+            if row.get("id").is_none() {
+                row["id"] = json!(format!("row:{i}"));
+            }
+            if !ids.insert(
+                row["id"]
+                    .as_str()
+                    .ok_or_else(|| Problem::invalid("Expected a record ID."))?,
+            ) {
+                return Err(Problem::invalid("Duplicate record ID in training input."));
+            }
+        }
+        existing = state.store.training_input(ws, sha, Some(&records)).await?;
+    }
+    Ok(Json(match existing {
+        Some(dataset) => json!({"upload_required":false,"dataset":dataset}),
+        None => json!({"upload_required":true}),
+    }))
 }
 
 pub(super) async fn push(
@@ -223,6 +331,7 @@ pub(super) async fn push(
     }
     let Json(body) = Json::<Push>::from_bytes(&raw)
         .map_err(|_| Problem::invalid("Expected dataset records or an upload."))?;
+    validate_dataset_rubric(&body.metadata)?;
     let records = match (body.records, body.upload_id, body.format.as_deref()) {
         (Some(records), None, None) if records.len() <= 50_000 => records,
         (None, Some(sha), fmt @ (None | Some("jsonl" | "jsonl.gz"))) => {
@@ -248,20 +357,32 @@ pub(super) async fn push(
     Ok(push_response(dataset, replayed))
 }
 
-async fn validate(mut records: Vec<Value>) -> Result<Vec<Value>> {
+pub(crate) async fn validate(records: Vec<Value>) -> Result<Vec<Value>> {
+    validate_with(records, |_| {}).await
+}
+
+pub(crate) fn validate_record(record: &mut Value) -> std::result::Result<(), String> {
+    if let Some(scores) = record.get_mut("scores").and_then(Value::as_object_mut) {
+        for score in scores.values_mut() {
+            if let Some(boolean) = score.as_bool() {
+                *score = Value::from(u8::from(boolean));
+            }
+        }
+    }
+    grad_core::validate_record(record)
+}
+
+pub(crate) async fn validate_with(
+    mut records: Vec<Value>,
+    normalize: fn(&mut Value),
+) -> Result<Vec<Value>> {
     if records.is_empty() || records.len() > 200_000 {
         return Err(Problem::invalid("Provide 1 to 200,000 records."));
     }
     tokio::task::spawn_blocking(move || {
         for (i, record) in records.iter_mut().enumerate() {
-            if let Some(scores) = record.get_mut("scores").and_then(Value::as_object_mut) {
-                for score in scores.values_mut() {
-                    if let Some(boolean) = score.as_bool() {
-                        *score = Value::from(u8::from(boolean));
-                    }
-                }
-            }
-            grad_core::validate_record(record)
+            normalize(record);
+            validate_record(record)
                 .map_err(|detail| Problem::invalid(format!("Record {}: {detail}", i + 1)))?;
         }
         Ok(records)
@@ -270,37 +391,35 @@ async fn validate(mut records: Vec<Value>) -> Result<Vec<Value>> {
     .map_err(|_| Problem::internal())?
 }
 
-async fn ensure_dataset(
-    store: &Store,
-    ws: &str,
-    name: &str,
-    metadata: Map<String, Value>,
-) -> Result<()> {
-    if store.dataset(ws, name).await?.is_some() {
-        if !metadata.is_empty() {
-            return Err(Problem::unsupported(
-                "Metadata updates on existing datasets are unavailable.",
-            ));
-        }
-        return Ok(());
-    }
-    let empty = metadata.is_empty();
-    match store
-        .create_dataset(ws, name, &Value::Object(metadata))
-        .await
-    {
-        Ok(_) => Ok(()),
-        // A concurrent implicit create won the race.
-        Err(StoreError::Conflict) if empty => Ok(()),
-        Err(e) => Err(e.into()),
-    }
-}
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Import {
+    #[serde(default)]
+    metadata: Map<String, Value>,
     connector: Option<String>,
     source: Value,
+}
+
+pub(crate) fn validate_import_metadata(metadata: &Map<String, Value>) -> Result<()> {
+    for key in ["view", "benchmark"] {
+        if metadata.contains_key(key) {
+            return Err(Problem::invalid(format!(
+                "Dataset metadata field '{key}' is managed by Grad. Remove it from the import."
+            )));
+        }
+    }
+    validate_dataset_rubric(metadata)
+}
+
+pub(crate) fn validate_dataset_rubric(metadata: &Map<String, Value>) -> Result<()> {
+    if let Some(rubric) = metadata.get("rubric") {
+        let mut items = rubric
+            .as_array()
+            .cloned()
+            .ok_or_else(|| Problem::invalid("Expected a list of rubric items."))?;
+        crate::evals::plan::rubric(&mut items)?;
+    }
+    Ok(())
 }
 
 pub(super) async fn import(
@@ -309,7 +428,7 @@ pub(super) async fn import(
     Path(name): Path<String>,
     headers: HeaderMap,
     Json(body): Json<Import>,
-) -> Result<(StatusCode, Json<Value>)> {
+) -> Result<(StatusCode, HeaderMap, Json<Value>)> {
     let ws = user.require("datasets:write")?;
     check_slug(&name)?;
     let connector = body.connector.as_deref().unwrap_or("auto");
@@ -328,66 +447,88 @@ pub(super) async fn import(
     ) {
         return Err(Problem::invalid("Unknown connector."));
     }
-    // Import workers detect provider formats, report dropped rows and process
-    // large uploads in parts. Only workerless local stores need an inline fallback.
-    let local_fallback = matches!(state.store.objects()?, grad_store::Objects::Local(_))
-        && !state
-            .workers
-            .iter()
-            .any(|w| w.kinds.iter().any(|k| k == "import"));
-    if !local_fallback
-        || body.source["kind"] != "upload"
-        || !matches!(connector, "auto" | "grad_trajectories" | "openai_chat")
-    {
-        return remote_import(&state, ws, &name, connector, body.source, key).await;
+    let mut source = body.source;
+    let upload = match source["kind"].as_str() {
+        Some("upload") => {
+            let sha = source["upload_id"]
+                .as_str()
+                .ok_or_else(|| Problem::invalid("Expected an upload_id."))?;
+            let key = crate::uploads::staging(ws, sha)?;
+            source = json!({"kind":"upload","sha256":sha,"format":source["format"].as_str().unwrap_or("auto")});
+            Some(key)
+        }
+        Some("hf") => {
+            validate_repo(&source)?;
+            crate::sources::bind_hf(&state.store, ws, &mut source).await?;
+            if source.get("split").is_none() {
+                source["split"] = json!("train");
+            }
+            if source.get("columns").is_none() {
+                source["columns"] = json!({});
+            }
+            None
+        }
+        Some("benchmark") => {
+            let name = source["benchmark"]
+                .as_str()
+                .ok_or_else(|| Problem::invalid("Expected benchmark name."))?;
+            let mut selected = grad_store::benchmark(name)
+                .ok_or_else(|| Problem::invalid("Unknown benchmark."))?;
+            if let Some(v) = source.get("limit") {
+                let limit = v
+                    .as_u64()
+                    .filter(|n| *n > 0)
+                    .ok_or_else(|| Problem::invalid("Expected a positive record limit."))?;
+                selected["limit"] = json!(limit);
+            }
+            source = selected;
+            None
+        }
+        _ => return Err(Problem::invalid("Invalid import source.")),
+    };
+    let mut payload = json!({"source":source,"upload_key":upload,"dataset":name,"dataset_id":null,"connector":connector,
+        "imported_count":0,"dropped_count":0,"detected_scores":[],"drop_reasons":[],"dataset_version":null});
+    if !body.metadata.is_empty() {
+        payload["dataset_metadata"] = Value::Object(body.metadata);
+        payload["dataset_metadata"].sort_all_objects();
     }
-    let sha = body.source["upload_id"]
-        .as_str()
-        .ok_or_else(|| Problem::invalid("An upload_id is required."))?;
-    let format = body.source["format"].as_str().unwrap_or("auto");
-    let records =
-        validate(crate::uploads::read_records(&state, ws, sha, Some(format)).await?).await?;
-    ensure_dataset(&state.store, ws, &name, Map::new()).await?;
-    let target = state
-        .store
-        .dataset(ws, &name)
-        .await?
-        .ok_or_else(|| missing(&name))?;
-    let digest = hex::encode(Sha256::digest(
-        serde_json::to_vec(&(ws, &target["id"], sha)).unwrap(),
-    ));
-    let id = format!("imp_{}", &digest[..24]);
-    if let Some(existing) = state.store.import_record(ws, &id, false).await? {
-        return Ok((StatusCode::ACCEPTED, Json(existing)));
+    if let Some(key) = key {
+        if let Some(job) = state.store.replay_dataset_import(ws, key, &payload).await? {
+            return Ok((
+                StatusCode::ACCEPTED,
+                crate::common::replay_headers(true),
+                Json(job),
+            ));
+        }
     }
-    let scores: BTreeSet<_> = records
-        .iter()
-        .filter_map(|row| row["scores"].as_object())
-        .flat_map(|s| s.keys())
-        .collect();
-    let dataset = state
+    if let Some(metadata) = payload["dataset_metadata"].as_object() {
+        validate_import_metadata(metadata)?;
+    }
+    let mut inline = None;
+    if let Some(upload) = upload {
+        // Only workerless local stores need an inline fallback.
+        if matches!(state.store.objects()?, grad_store::Objects::Local(_))
+            && matches!(connector, "auto" | "grad_trajectories" | "openai_chat")
+            && !state
+                .worker_auth
+                .has_importer(&state.workers, state.cloud.is_some())
+        {
+            let sha = source["sha256"].as_str().ok_or_else(Problem::internal)?;
+            let records =
+                crate::uploads::read_records(&state, ws, sha, source["format"].as_str()).await?;
+            inline = Some(validate(records).await?);
+        }
+        payload["source"]["size_bytes"] = json!(state.store.objects()?.head(&upload).await?);
+    }
+    let (job, replayed) = state
         .store
-        .append_records(
-            ws,
-            target["id"].as_str().ok_or_else(Problem::internal)?,
-            &records,
-            Some(&id),
-        )
+        .import_dataset(ws, payload, key, inline.as_deref())
         .await?;
-    let now = timestamp(OffsetDateTime::now_utc())?;
-    let job = json!({
-        "id":id,"workspace_id":ws,"dataset":name,"status":"completed",
-        "source":{"kind":"upload","sha256":sha,"format":format},"connector":connector,
-        "attempt":1,"imported_count":records.len(),"dropped_count":0,"detected_scores":scores,"drop_reasons":[],
-        "dataset_version":dataset["version"],"error":null,"created_at":now,"updated_at":now,
-    });
-    state.store.save_import(ws, &job).await?;
-    let public = state
-        .store
-        .import_record(ws, &id, false)
-        .await?
-        .ok_or_else(Problem::internal)?;
-    Ok((StatusCode::ACCEPTED, Json(public)))
+    Ok((
+        StatusCode::ACCEPTED,
+        crate::common::replay_headers(replayed),
+        Json(job),
+    ))
 }
 
 #[derive(Deserialize)]
@@ -663,64 +804,4 @@ pub(crate) fn validate_repo(source: &Value) -> Result<&str> {
         ));
     }
     Ok(repo)
-}
-
-async fn remote_import(
-    s: &AppState,
-    ws: &str,
-    name: &str,
-    connector: &str,
-    mut source: Value,
-    key: Option<&str>,
-) -> Result<(StatusCode, Json<Value>)> {
-    let upload = match source["kind"].as_str() {
-        Some("upload") => {
-            let sha = source["upload_id"]
-                .as_str()
-                .ok_or_else(|| Problem::invalid("Expected an upload_id."))?;
-            let key = crate::uploads::staging(ws, sha)?;
-            source = json!({"kind":"upload","sha256":sha,"format":source["format"].as_str().unwrap_or("auto"),"size_bytes":s.store.objects()?.head(&key).await?});
-            Some(key)
-        }
-        Some("hf") => {
-            validate_repo(&source)?;
-            crate::sources::bind_hf(&s.store, ws, &mut source).await?;
-            if source.get("split").is_none() {
-                source["split"] = json!("train");
-            }
-            if source.get("columns").is_none() {
-                source["columns"] = json!({});
-            }
-            None
-        }
-        Some("benchmark") => {
-            let name = source["benchmark"]
-                .as_str()
-                .ok_or_else(|| Problem::invalid("Expected benchmark name."))?;
-            let mut selected = grad_store::benchmark(name)
-                .ok_or_else(|| Problem::invalid("Unknown benchmark."))?;
-            if let Some(v) = source.get("limit") {
-                let limit = v
-                    .as_u64()
-                    .filter(|n| *n > 0)
-                    .ok_or_else(|| Problem::invalid("Expected a positive record limit."))?;
-                selected["limit"] = json!(limit);
-            }
-            source = selected;
-            None
-        }
-        _ => return Err(Problem::invalid("Invalid import source.")),
-    };
-    ensure_dataset(&s.store, ws, name, Map::new()).await?;
-    let dataset = s
-        .store
-        .dataset(ws, name)
-        .await?
-        .ok_or_else(|| missing(name))?;
-    let payload = json!({"source":source,"upload_key":upload,"dataset":name,"dataset_id":dataset["id"],"connector":connector,
-        "imported_count":0,"dropped_count":0,"detected_scores":[],"drop_reasons":[],"dataset_version":null});
-    Ok((
-        StatusCode::ACCEPTED,
-        Json(s.store.queue_import(ws, &payload, key).await?),
-    ))
 }

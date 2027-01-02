@@ -23,6 +23,7 @@ import tempfile
 import textwrap
 import unittest
 import urllib.request
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, ClassVar
 from unittest import mock
@@ -239,10 +240,17 @@ class SelfHostedLiveTests(_LiveCase):
         client = Grad()
         path = self.tmp / "support_traces.jsonl"
         path.write_text("".join(json.dumps(r) + "\n" for r in SQL_RECORDS * 3))
-        dataset = client.datasets.create("support-prod")
-        job = dataset.import_file(path).wait(timeout=120)
+        dataset = client.datasets.create("support-prod", metadata={"keep": True})
+        metadata = {"source_name": "demo"}
+        job = dataset.import_file(path, metadata=metadata, idempotency_key="retry-file").wait(timeout=120)
         self.assertEqual(job.status, "completed")
-        dataset = client.datasets.get("support-prod")
+        dataset = client.datasets.push(dataset.name, path, metadata=metadata, idempotency_key="second-key", timeout=120)
+        self.assertEqual(dataset.metadata, {"keep": True, **metadata})
+        with path.open("a") as out:
+            out.write(json.dumps(SQL_RECORDS[0]) + "\n")
+        with self.assertRaises(grad.ValidationError) as error:
+            dataset.push(path, metadata=metadata, idempotency_key="second-key", timeout=120)
+        self.assertEqual(error.exception.code, "idempotency_key_reused")
         self.assertEqual(dataset.count(), 6)
         self.assertEqual(len(list(client.datasets.records("support-prod", page_size=2))), 6, "records walk every page")
         self.assertEqual(len(list(client.datasets.records("support-prod", limit=2))), 2, "limit caps yielded records")
@@ -463,6 +471,50 @@ class CloudReferenceLiveTests(_LiveCase):
     cloud = True
     worker = "reference"
 
+    def test_cloud_training_orchestrator_cannot_split_lease_kinds(self) -> None:
+        headers = {"Authorization": f"Bearer {self.stack.info['orchestrator_key']}"}
+        expires = (datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat()
+        endpoint = f"{self.stack.info['internal_url']}/internal/v1/worker-tokens"
+
+        def revoke(lease_id: str) -> None:
+            reply = httpx.delete(f"{endpoint}/{lease_id}", headers=headers)
+            self.assertEqual(reply.status_code, 200)
+            self.assertEqual(reply.json()["revoked"], 1)
+
+        with httpx.Client(headers=headers) as issuer:
+            for kinds in (["train"], ["import"], ["train", "import"]):
+                lease_id = "split-test-" + "-".join(kinds)
+                reply = issuer.post(endpoint, json={
+                    "host_id": "test-gpu", "lease_id": lease_id,
+                    "kinds": kinds, "expires_at": expires,
+                })
+                if reply.status_code == 201:
+                    self.addCleanup(revoke, lease_id)
+                if kinds == ["train"]:
+                    self.assertEqual(reply.status_code, 201)
+                    self.assertEqual(reply.json()["kinds"], kinds)
+                else:
+                    self.assertEqual(reply.status_code, 403)
+                    self.assertEqual(reply.json()["code"], "job_kind_forbidden")
+
+    def test_cloud_training_identity_cannot_claim_imports_or_folds(self) -> None:
+        # The synthetic legacy key is still accepted for training. Requesting
+        # only an import or a fold must not recover those permissions.
+        headers = {"Authorization": f"Bearer {self.stack.info['trainer_key']}"}
+        with httpx.Client(base_url=self.stack.base_url, headers=headers) as worker:
+            for kind in ("import", "dataset"):
+                reply = worker.post("/v1/trainer-jobs/claim", json={
+                    "worker_id": "test-training-worker", "kinds": [kind],
+                    "capabilities": ["dataset_provider_snapshots"],
+                })
+                self.assertEqual(reply.status_code, 403)
+                self.assertEqual(reply.json()["code"], "job_kind_forbidden")
+        path = self.tmp / "cloud-import.jsonl"
+        path.write_text("".join(json.dumps(record) + "\n" for record in SQL_RECORDS))
+        with Grad() as client:
+            dataset = client.datasets.create("separate-import")
+            self.assertEqual(dataset.import_file(path).wait(timeout=120).status, "completed")
+
     def test_cloud_run_and_auth(self) -> None:
         client = Grad()
         dataset = client.datasets.push("sql-quickstart", SQL_RECORDS)
@@ -486,7 +538,8 @@ class CloudTorchLiveTests(_LiveCase):
         sft = client.runs.create(dataset=ds, name="sql-helper", recipe=SFTRecipe(model=LLM), idempotency_key="live-sft-1").wait(timeout=600)
         self.assertEqual(sft.status, "completed")
         again = client.runs.create(dataset=ds, name="sql-helper", recipe=SFTRecipe(model=LLM), idempotency_key="live-sft-1")
-        self.assertEqual(again.id, sft.id, "the same key replays the first create instead of starting a run")
+        self.assertEqual(again.id, sft.id)
+        self.assertEqual(again.status, "completed", "replaying a create returns the run's current status")
         plan = client.runs.plan(dataset=ds, name="sql-helper-2", recipe=SFTRecipe(model=sft.artifact))
         self.assertEqual(plan.resolved_config["base_artifact"]["id"], sft.artifact.id)
 

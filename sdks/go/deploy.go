@@ -46,6 +46,20 @@ type ModelVersion struct {
 	} `json:"qualification,omitempty"`
 }
 
+// Cloud calls this field model. Keep the public Task field and its JSON tag
+// unchanged for SDK callers, including structs that embed ModelVersion.
+type cloudModelVersion struct {
+	ModelVersion
+	Model string `json:"model"`
+}
+
+func (v cloudModelVersion) version() ModelVersion {
+	if v.Model != "" {
+		v.Task = v.Model
+	}
+	return v.ModelVersion
+}
+
 // Deployment is a deployed version. Status is "serving" (promoted), "available" (tested, not
 // promoted: call it as Model@Version) or "pending" (not tested yet; deploy again to keep waiting).
 type Deployment struct {
@@ -122,7 +136,7 @@ func (c *Client) Deploy(ctx context.Context, ref string, opts *DeployOptions) (*
 	if err := call("GET", "/api/v1/credentials/current", nil, &credential, nil, 2); err != nil {
 		return nil, err
 	}
-	base := "/api/v1/workspaces/" + url.PathEscape(credential.WorkspaceID) + "/tasks/" + url.PathEscape(served)
+	base := "/api/v1/workspaces/" + url.PathEscape(credential.WorkspaceID) + "/models/" + url.PathEscape(served)
 	timeout, poll := opts.Timeout, opts.PollInterval
 	if timeout <= 0 {
 		timeout = 15 * time.Minute
@@ -151,10 +165,11 @@ func (c *Client) Deploy(ctx context.Context, ref string, opts *DeployOptions) (*
 	created, outcome := false, ""
 	for {
 		status := 0
-		version = ModelVersion{}
-		if err := call("POST", base+"/versions", body, &version, func(info generated.ResponseInfo) { status = info.StatusCode }, 0); err != nil {
+		var published cloudModelVersion
+		if err := call("POST", base+"/versions", body, &published, func(info generated.ResponseInfo) { status = info.StatusCode }, 0); err != nil {
 			return nil, err
 		}
+		version = published.version()
 		created, outcome = status == http.StatusCreated, ""
 		if version.Qualification != nil {
 			outcome = version.Qualification.Outcome

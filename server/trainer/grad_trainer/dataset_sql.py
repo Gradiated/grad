@@ -25,7 +25,7 @@ import os
 import shutil
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Sequence
 
@@ -87,6 +87,8 @@ class Plan:
     #: The deltas carry their own ``rank`` column (``partition_by_bucket``'s files): one file
     #: holds rows of several inputs, in order.
     ranked: bool = False
+    # Training restores payloads by physical file position after merging metadata.
+    omit_payload: bool = False
 
     @property
     def buckets(self) -> int:
@@ -341,6 +343,11 @@ def _hash_filter(bits: int, bucket: int) -> str:
     return f"id_hash >= {lo}::UBIGINT{upper}"
 
 
+def _segment_scan(uri: str, omit_payload: bool) -> str:
+    scan = f"read_parquet({_lit(uri)}, file_row_number = true)"
+    return f"(SELECT * REPLACE (NULL::VARCHAR AS payload) FROM {scan})" if omit_payload else scan
+
+
 def _delta_rows(plan: Plan, bucket: int, columns: str, scope: tuple[int, int] | None = None) -> str:
     """The delta rows of ``bucket`` (``columns`` plus rank, fi and frow), or of the narrower
     hash range ``scope`` (bits, bucket) inside it. ``(fi, frow)`` (the file's index in
@@ -349,7 +356,7 @@ def _delta_rows(plan: Plan, bucket: int, columns: str, scope: tuple[int, int] | 
     where = _hash_filter(*scope) if scope else _hash_filter(plan.bits, bucket)
     parts = [
         f"SELECT {columns}, {'rank' if plan.ranked else fi} AS rank, {fi} AS fi, file_row_number AS frow "
-        f"FROM read_parquet({_lit(uri)}, file_row_number = true) WHERE {where}"
+        f"FROM {_segment_scan(uri, plan.omit_payload)} WHERE {where}"
         for fi, uri in enumerate(plan.deltas)
         if plan.delta_buckets is None or plan.delta_buckets[fi] == bucket
     ]
@@ -425,10 +432,10 @@ def _build_delta(con: duckdb.DuckDBPyConnection, plan: Plan, bucket: int, scope:
     con.execute("DROP TABLE grad_facts")
 
 
-def _base_rows(files: Sequence[str], where: str = "true") -> str:
+def _base_rows(files: Sequence[str], where: str = "true", *, omit_payload: bool = False) -> str:
     cols = ", ".join(MERGED_COLUMNS)
     return " UNION ALL ".join(
-        f"SELECT {cols}, kind, {i} AS ford, file_row_number AS frow FROM read_parquet({_lit(uri)}, file_row_number = true) WHERE {where}"
+        f"SELECT {cols}, kind, {i} AS ford, file_row_number AS frow FROM {_segment_scan(uri, omit_payload)} WHERE {where}"
         for i, uri in enumerate(files)
     )
 
@@ -462,12 +469,12 @@ def merged_bucket_branches(con: duckdb.DuckDBPyConnection, plan: Plan, bucket: i
               {_merged_scores('b.scores', 'd.d_scores')} AS scores, b.metadata, b.score_filter,
               coalesce(d.d_expected, b.expected_output) AS expected_output, b.payload,
               0 AS phase, b.ford AS k1, b.frow AS k2
-            FROM ({_base_rows(files)}) b LEFT JOIN ({_NARROW_DELTA}) d ON d.id = b.id
+            FROM ({_base_rows(files, omit_payload=plan.omit_payload)}) b LEFT JOIN ({_NARROW_DELTA}) d ON d.id = b.id
             WHERE b.kind = 'record' AND d.has_c IS NOT TRUE"""
         else:
             base_merged = f"""
             SELECT {cols}, 0 AS phase, ford AS k1, frow AS k2
-            FROM ({_base_rows(files)}) WHERE kind = 'record'"""
+            FROM ({_base_rows(files, omit_payload=plan.omit_payload)}) WHERE kind = 'record'"""
         branches.append(f"SELECT * FROM ({base_merged}) WHERE {pred} AND {PASSES}")
     if has_delta:
         # A delta record is read as the delta has it: no base lookup. Score names only the base
@@ -742,6 +749,113 @@ def write_delta(con: duckdb.DuckDBPyConnection, plan: Plan, bucket: int, path: A
     if not files:
         return None
     return {**files[0], "bucket": bucket, "ordinal": 0}
+
+
+_TRAINING_SCHEMA = pa.schema([segments.SCHEMA.field(k) for k in MERGED_COLUMNS] + [pa.field("group_id", pa.string())])
+TRAINING_COLUMNS = (*MERGED_COLUMNS, "json_extract_string(payload, '$.group_id') AS group_id")
+
+
+def _training_file(path: str, columns: list[str] | None = None) -> Iterator[pa.RecordBatch]:
+    try:
+        with pq.ParquetFile(path) as file:
+            for group in range(file.num_row_groups):
+                yield from file.iter_batches(batch_size=8192, row_groups=[group], columns=columns, use_threads=False)
+    except OSError as exc:
+        # Arrow can report malformed Thrift metadata as OSError. Let the worker
+        # hand the attempt back, just as for DuckDB's corrupt segment errors.
+        raise pa.ArrowInvalid("Could not read the downloaded training segment") from exc
+
+
+def _training_merge(con: duckdb.DuckDBPyConnection, plan: Plan) -> Iterator[pa.RecordBatch]:
+    """Merge only metadata. Within a bucket (phase, k1, k2) is already in
+    file and physical row order, so restoring payloads needs a forward scan."""
+    narrow = replace(plan, omit_payload=True)
+    columns = (*MERGED_COLUMNS, "phase", "k1", "k2")
+    for bucket in range(plan.buckets):
+        current = None
+        stream: Iterator[pa.RecordBatch] = iter(())
+        end = 0
+        block = None
+        for batch in iter_merged(con, narrow, columns=columns, buckets=[bucket]):
+            files = list(zip(batch.column("phase").to_pylist(), batch.column("k1").to_pylist()))
+            offsets = batch.column("k2").to_pylist()
+            start = 0
+            while start < batch.num_rows:
+                if files[start] != current:
+                    current = files[start]
+                    phase, ordinal = current
+                    path = plan.deltas[ordinal] if phase else plan.base[bucket][ordinal]
+                    stream = _training_file(path, ["payload"])
+                    end = 0
+                while offsets[start] >= end:
+                    block = next(stream, None)
+                    if block is None:
+                        raise pa.ArrowInvalid("Missing training payload row")
+                    end += block.num_rows
+                assert block is not None
+                stop = start + 1
+                while stop < batch.num_rows and files[stop] == current and offsets[stop] < end:
+                    stop += 1
+                base = end - block.num_rows
+                payload = block.column(0).take(pa.array([i - base for i in offsets[start:stop]], type=pa.int64())).cast(pa.string())
+                rows = batch.slice(start, stop - start).select(list(MERGED_COLUMNS))
+                yield rows.set_column(rows.schema.get_field_index("payload"), "payload", payload)
+                start = stop
+
+
+def _training_groups(batches: Iterable[pa.RecordBatch]) -> Iterator[pa.RecordBatch]:
+    """Pack small file slices for group-id extraction without collecting a full image dataset."""
+    pending: list[pa.RecordBatch] = []
+    size = rows = 0
+    for batch in batches:
+        if pending and (rows + batch.num_rows > 8192 or size + batch.nbytes > segments.ROW_GROUP_BYTES):
+            yield from pa.Table.from_batches(pending).combine_chunks().to_batches()
+            pending.clear()
+            size = rows = 0
+        # A tiny selection may otherwise pin the parent metadata batch.
+        pending.append(batch.take(pa.array(range(batch.num_rows))) if batch.num_rows < 128 else batch)
+        rows += batch.num_rows
+        size += batch.nbytes
+    if pending:
+        yield from pa.Table.from_batches(pending).combine_chunks().to_batches()
+
+
+def training_batches(con: duckdb.DuckDBPyConnection, plan: Plan) -> Iterator[pa.RecordBatch]:
+    """Stream ordered, folded files directly when no base/delta reconciliation is needed."""
+    if not plan.merged or plan.delta_buckets is None or not plan.deltas or any(plan.base):
+        if plan.ranked or (not plan.deltas and not any(plan.base)):
+            yield from iter_merged(con, plan, columns=TRAINING_COLUMNS)
+            return
+        with con.cursor() as reader:
+            for rows in _training_groups(_training_merge(con, plan)):
+                reader.register("grad_training_rows", rows.append_column("pos", pa.array(range(rows.num_rows))))
+                groups = reader.execute(
+                    "SELECT json_extract_string(payload, '$.group_id') FROM grad_training_rows ORDER BY pos"
+                ).to_arrow_table()
+                yield rows.append_column("group_id", groups.column(0).combine_chunks()).cast(_TRAINING_SCHEMA)
+        return
+
+    # A folded delta has one row per id in file order. Keep the bucket and file
+    # order of merged_bucket_branches and filter pending updates and hidden rows.
+    # Only sort positions, never the inline payload. Each file is closed before
+    # opening the next and record batches never span Parquet row groups.
+    for bucket, path in sorted(zip(plan.delta_buckets, plan.deltas), key=lambda pair: pair[0]):
+        for batch in _training_file(path):
+            source = batch.append_column("pos", pa.array(range(batch.num_rows), type=pa.int64()))
+            con.register("grad_training_batch", source)
+            try:
+                selected = con.execute(f"""
+                    SELECT pos, json_extract_string(payload, '$.group_id') AS group_id
+                    FROM grad_training_batch
+                    WHERE kind = 'record' AND {_hash_filter(plan.bits, bucket)} AND {PASSES}
+                    ORDER BY pos
+                """).to_arrow_table()
+            finally:
+                con.unregister("grad_training_batch")
+            if not selected.num_rows:
+                continue
+            rows = batch.select(list(MERGED_COLUMNS)).take(selected["pos"].combine_chunks())
+            yield rows.append_column("group_id", selected["group_id"].combine_chunks()).cast(_TRAINING_SCHEMA)
 
 
 def iter_merged(

@@ -5,6 +5,7 @@ Uses a scripted fake task for exact control, plus the stdlib reference backend e
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 from pathlib import Path
@@ -16,7 +17,8 @@ from grad_trainer.bundles import bundle_directory
 from grad_trainer.config import parse_train_spec
 from grad_trainer.errors import BackendUnavailableError, RecipeDataError, ResumeMismatchError
 from grad_trainer.recipes import backend_name, get_recipe_runner
-from grad_trainer.runner_types import Budget, ResumeState
+from grad_trainer.recipes.base import _export_artifact
+from grad_trainer.runner_types import Budget, ResumeState, RunCallbacks
 from grad_trainer.trainer import EvalResult, TrainingLoop, default_checkpoint_every, default_eval_every, epoch_order
 
 
@@ -126,6 +128,141 @@ class LoopTests(TempDirCase):
         self.assertEqual(default_eval_every(100), 25)
         self.assertEqual(default_eval_every(22), 20)
         self.assertEqual(default_eval_every(5), 5)
+
+    def test_direct_write_waits_for_previous_upload_before_clearing_backup(self) -> None:
+        import threading
+
+        workdir = self.tmpdir()
+        backup = workdir / "pending.tar"
+        release = threading.Event()
+        task = FakeTask()
+        training = loop(task, workdir)
+        training.callbacks.before_checkpoint_write = lambda: backup.unlink(missing_ok=True)
+        training.callbacks.has_pending_checkpoint = backup.exists
+        training._writer_submit(lambda: release.wait(5))
+        backup.touch()
+        join = training._writer_queue.join
+
+        def wait_for_upload():
+            release.set()
+            join()
+
+        def export(directory):
+            self.assertTrue(release.is_set())
+            self.assertFalse(backup.exists())
+
+        try:
+            with mock.patch.object(training._writer_queue, "join", wait_for_upload), mock.patch.object(task, "export", export):
+                training._write_checkpoint()
+        finally:
+            release.set()
+            training._writer_drain()
+
+    def test_emergency_export_starts_during_an_upload_without_a_retained_backup(self) -> None:
+        import threading
+
+        task = FakeTask()
+        training = loop(task, self.tmpdir())
+        backup = training.workdir / "pending.tar"
+        training.callbacks.has_pending_checkpoint = backup.exists
+        training.callbacks.before_checkpoint_write = lambda: backup.unlink(missing_ok=True)
+        release = threading.Event()
+
+        def upload():
+            release.wait(5)
+            backup.touch()  # failed while the next checkpoint was being exported
+
+        training._writer_submit(upload)
+        try:
+            with mock.patch.object(training._writer_queue, "join", side_effect=AssertionError("waited for upload")), \
+                    mock.patch.object(task, "export", side_effect=lambda _: release.set()):
+                training._write_checkpoint("emergency")
+                self.assertTrue(release.is_set())
+        finally:
+            release.set()
+            training._writer_drain()
+        self.assertFalse(backup.exists())
+
+    def test_direct_export_retries_after_reclaiming_the_previous_upload(self) -> None:
+        import threading
+
+        task = FakeTask()
+        training = loop(task, self.tmpdir())
+        backup = training.workdir / "pending.tar"
+        training.callbacks.has_pending_checkpoint = backup.exists
+        training.callbacks.before_checkpoint_write = lambda: backup.unlink(missing_ok=True)
+        release = threading.Event()
+        attempts = []
+
+        def upload():
+            release.wait(5)
+            backup.touch()
+
+        def export(directory):
+            self.assertFalse(backup.exists())
+            self.assertFalse((directory / "partial").exists())
+            attempts.append(directory)
+            if len(attempts) == 1:
+                (directory / "partial").touch()
+                release.set()
+                raise OSError(errno.ENOSPC, "disk full")
+
+        training._writer_submit(upload)
+        try:
+            with mock.patch.object(task, "export", export):
+                training._write_checkpoint("emergency")
+        finally:
+            release.set()
+            training._writer_drain()
+        self.assertEqual(len(attempts), 2)
+        self.assertFalse(backup.exists())
+
+    def test_final_export_can_reclaim_a_backup_without_repeating_a_merge(self) -> None:
+        for merge in (False, True):
+            root = self.tmpdir()
+            backup = root / "pending.tar"
+            backup.touch()
+            task = FakeTask()
+            callbacks = RunCallbacks(before_checkpoint_write=backup.unlink, has_pending_checkpoint=backup.exists)
+
+            def export(directory):
+                self.assertFalse((directory / "partial").exists())
+                if backup.exists():
+                    (directory / "partial").touch()
+                    if merge:
+                        raise RuntimeError("serialization failed: No space left on device")
+                    raise OSError(errno.ENOSPC, "disk full")
+                (directory / "model").touch()
+
+            with mock.patch.object(task, "export", side_effect=export) as calls:
+                if merge:
+                    task.prepare_final_export = mock.Mock(return_value=calls)
+                _export_artifact(task, root / "artifact", callbacks)
+                if merge:
+                    task.prepare_final_export.assert_called_once_with()
+            self.assertEqual(calls.call_count, 2)
+            self.assertTrue((root / "artifact" / "model").is_file())
+
+    def test_new_snapshot_has_disk_priority_over_a_queued_backup(self) -> None:
+        workdir = self.tmpdir()
+        backup = workdir / "pending.tar"
+        writes = []
+
+        class SnapshotTask(FakeTask):
+            def snapshot(self):
+                return self.weights
+
+            def write_snapshot(self, snapshot, directory, weights_dir, state_dir):
+                if backup.exists():
+                    raise OSError("no space for snapshot")
+                writes.append(snapshot)
+
+        training = loop(SnapshotTask(), workdir, eval_every_steps=1)
+        training.callbacks.before_checkpoint_write = lambda: backup.unlink(missing_ok=True)
+        training.callbacks.on_checkpoint = lambda *_: backup.touch()
+        training.run()
+        self.assertEqual(writes, list(range(1, 9)))
+        self.assertTrue(backup.exists())  # final save can still be replayed
 
     def test_checkpoints_hand_over_in_the_background_and_never_hold_up_training(self) -> None:
         import threading

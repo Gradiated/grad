@@ -1,5 +1,6 @@
 """Contract checks for the CLI's direct runtime and artifact exports."""
 
+import fcntl
 import io
 import json
 import os
@@ -20,6 +21,33 @@ from grad_trainer.devices import Device as Hardware
 
 
 class DirectTests(TempDirCase):
+    def test_evaluation_summary_is_strict_json_after_divergence(self):
+        for loss in (float("nan"), float("inf"), float("-inf"), None):
+            result = direct._evaluation({"eval_examples": 7, "eval_loss": loss, "eval_token_accuracy": 0.0})
+            self.assertEqual(result, {"eval_examples": 7, "eval_token_accuracy": 0.0})
+            json.dumps(result, allow_nan=False)
+
+    def test_trainer_exits_when_cli_releases_its_records_lock(self):
+        path = self.tmpdir() / "records.json"
+        with path.open("wb") as lease:
+            fcntl.flock(lease, fcntl.LOCK_EX)
+            script = """
+import sys
+from grad_trainer.direct import _watch_cli
+print('ready', flush=True)
+_watch_cli(sys.argv[1])
+"""
+            with subprocess.Popen([sys.executable, "-c", script, str(path)], stdout=subprocess.PIPE) as child:
+                try:
+                    self.assertEqual(child.stdout.readline(), b"ready\n")
+                    with self.assertRaises(subprocess.TimeoutExpired):
+                        child.wait(timeout=0.1)
+                    fcntl.flock(lease, fcntl.LOCK_UN)
+                    self.assertEqual(child.wait(timeout=5), 1)
+                finally:
+                    if child.poll() is None:
+                        child.kill()
+
     def setUp(self):
         self.root = self.tmpdir()
         self.bundle = self.root / "artifact.grad.tar.gz"
@@ -62,8 +90,9 @@ class DirectTests(TempDirCase):
         dest = self.root / "peft"
         export(self.bundle, "peft_dir", dest)
         self.assertEqual({p.name for p in dest.iterdir()}, {"adapter_config.json", "adapter_model.safetensors"})
-        with self.assertRaises(FileExistsError):
+        with patch("grad_trainer.exporter.unpack") as unpack, self.assertRaises(FileExistsError):
             export(self.bundle, "peft_dir", dest)
+        unpack.assert_not_called()
         self.assertEqual(self.bundle.read_bytes(), before)
         manifest, files = read_artifact_bundle(self.bundle)
         self.assertEqual(manifest["provenance"]["run_id"], "run_local")
@@ -78,6 +107,115 @@ class DirectTests(TempDirCase):
         with self.assertRaises(tarfile.ReadError):
             export(self.bundle, "peft_dir", dest)
         self.assertFalse(dest.exists())
+
+    def test_adapter_preparation_ignores_stale_merged_output(self):
+        from grad_trainer import exporter, models
+
+        out = self.root / "digest-q4_k_m"
+        out.mkdir()
+        (out / ".DS_Store").write_bytes(b"keep")
+        adapter = self.root / "digest-lora-v1"
+        args = dict(bundle=self.bundle, output=out, adapter_output=adapter, action="prepare_bundle",
+                    converter=self.root, quantizer_dir=self.root, quant="q4_k_m")
+        base = types.SimpleNamespace(repo="test/model", revision=None, template_revision=None, path=self.root)
+
+        def convert(command, **kwargs):
+            Path(command[command.index("--outfile") + 1]).write_bytes(b"adapter")
+
+        with (
+            patch.dict(models.INFERENCE_MODELS, {"test/model": base}),
+            patch.object(models, "resolve_config", return_value=(base, {})),
+            patch.object(exporter, "_convert", side_effect=convert),
+        ):
+            self.assertEqual(exporter.prepare_bundle(args), {"base": "test/model"})
+        self.assertEqual((adapter / "adapter.gguf").read_bytes(), b"adapter")
+        self.assertEqual((out / ".DS_Store").read_bytes(), b"keep")
+
+        with (
+            patch.dict(models.INFERENCE_MODELS, {"test/model": base}),
+            patch.object(exporter, "_convert") as convert,
+            self.assertRaisesRegex(FileExistsError, "Move .* out of the cache"),
+        ):
+            exporter.prepare_bundle(args)
+        convert.assert_not_called()
+
+    def test_merged_preparation_repairs_only_missing_cache_file(self):
+        from grad_trainer import exporter
+
+        out = self.root / "digest-q4_k_m"
+        out.mkdir()
+        (out / ".DS_Store").write_bytes(b"keep")
+        args = dict(bundle=self.bundle, output=out, action="prepare_bundle", converter=None,
+                    quantizer_dir=self.root, quant="q4_k_m")
+
+        def convert(command, **kwargs):
+            if command[0] == "llama-quantize":
+                Path(command[2]).write_bytes(b"finished")
+
+        with (
+            patch.object(exporter, "merged_hf"),
+            patch.object(exporter, "_convert", side_effect=convert),
+            patch("shutil.which", side_effect=lambda name, **_: name),
+        ):
+            self.assertEqual(exporter.prepare_bundle(args), {"export": str(out)})
+        self.assertEqual((out / "model.gguf").read_bytes(), b"finished")
+        self.assertEqual((out / ".DS_Store").read_bytes(), b"keep")
+
+        link = self.root / "redirect"
+        link.symlink_to(self.root, target_is_directory=True)
+        for blocked in (out, link, out / ".DS_Store"):
+            with self.subTest(path=blocked), patch.object(exporter, "unpack") as unpack:
+                with self.assertRaisesRegex(FileExistsError, "Move .* out of the cache"):
+                    exporter.prepare_bundle(dict(args, output=blocked))
+                unpack.assert_not_called()
+        self.assertFalse((self.root / "model.gguf").exists())
+
+    def test_preparation_reuses_verified_files_and_falls_back_to_path_quantizer(self):
+        from grad_trainer import exporter
+
+        out = self.root / "out"
+        args = dict(bundle=self.bundle, output=out, action="prepare_bundle", converter=self.root,
+                    quantizer_dir=self.root, quant="q4_k_m")
+        with (
+            patch.object(exporter, "unpack", wraps=exporter.unpack) as unpack,
+            patch.object(exporter, "merged_hf"),
+            patch.object(exporter, "_convert") as convert,
+            patch("shutil.which", return_value="/tools/llama-quantize"),
+        ):
+            exporter.prepare_bundle(args)
+        unpack.assert_called_once()
+        self.assertEqual(convert.call_args.args[0][0], "/tools/llama-quantize")
+
+    def test_offline_preparation_can_use_installed_tools_without_managed_scripts(self):
+        from grad_trainer import exporter
+
+        args = dict(bundle=self.bundle, output=self.root / "out", action="prepare_bundle", converter=None,
+                    quantizer_dir=self.root, quant="q4_k_m", offline=True)
+        with (
+            patch.object(exporter, "merged_hf"),
+            patch.object(exporter, "_convert") as convert,
+            patch("shutil.which", side_effect=lambda name, **_: "/tools/" + name),
+        ):
+            exporter.prepare_bundle(args)
+        self.assertEqual([call.args[0][0] for call in convert.call_args_list],
+                         ["/tools/convert_hf_to_gguf.py", "/tools/llama-quantize"])
+
+    def test_changed_archive_is_rejected_before_publication(self):
+        from grad_trainer import exporter
+
+        import hashlib
+
+        expected = hashlib.sha256(self.bundle.read_bytes()).hexdigest()
+        original = exporter.unpack
+
+        def change(stream, files):
+            with self.bundle.open("ab") as bundle:
+                bundle.write(b"changed")
+            return original(stream, files)
+
+        with patch.object(exporter, "unpack", side_effect=change):
+            with self.assertRaisesRegex(ValueError, "changed"):
+                exporter.prepare_bundle(dict(bundle=self.bundle, action="inspect_bundle", sha256=expected))
 
     def test_ollama_uses_explicit_quantization(self):
         def run(cmd, **kwargs):
@@ -150,6 +288,19 @@ direct.main()
         )
         self.assertEqual(json.loads(result.stdout)["name"], "test")
         self.assertIn("native diagnostic", result.stderr)
+
+    def test_registered_worker_retries_a_brief_lock_probe(self):
+        root = self.tmpdir()
+        request = {"action": "local_worker", "registered": True, "url": "http://localhost", "key": "fixture"}
+        with (
+            patch.dict(os.environ, GRAD_TRAINER_DEVICE="cpu", GRAD_WORKDIR=str(root), GRAD_DRAIN_PATH=str(root / "drain")),
+            patch("grad_trainer.worker.main") as worker,
+            patch("sys.stdin", io.StringIO(json.dumps(request))),
+            patch("fcntl.flock", side_effect=[BlockingIOError(), None]) as lock,
+        ):
+            direct._run(io.StringIO())
+        self.assertEqual(lock.call_count, 2)
+        worker.assert_called_once()
 
     def test_native_worker_registers_for_local_drain(self):
         request = {
@@ -241,6 +392,15 @@ class ServingTests(TorchCase):
 
 
 class PlacementTests(TempDirCase):
+    def test_four_bit_plan_suggests_a_quality_comparison_without_changing_lr(self):
+        for bits in (4, 8, None):
+            resolved = {"warnings": [], "resolved_config": {"lr": 0.0002}}
+            args = dict(action="train", engine="mlx", mlx_bits=bits, plan=True, resolved=resolved)
+            with patch.object(direct, "plan", return_value=resolved), patch.object(direct, "_check_mlx"):
+                result = direct.train(args, Mock(), io.StringIO())
+            self.assertEqual(result["resolved_config"]["lr"], 0.0002)
+            self.assertEqual(any("--lr-scale" in w for w in result["warnings"]), bits == 4)
+
     def test_cpu_disables_worker_auto_probe(self):
         with patch.dict(os.environ, {"GRAD_WORKER_GPU": "stale"}):
             cpu = placement.resolve_device("cpu")
@@ -264,6 +424,20 @@ class PlacementTests(TempDirCase):
             device = placement.resolve_device("mps")
         self.assertEqual(device.memory_gib, 15.9)
         self.assertEqual(device.memory_gib, gpu.gpu()["memory_gb"])
+
+    def test_prepare_torch_preserves_rocm_selector_and_probes_cuda_target(self):
+        request = {"action": "prepare_training", "engine": "torch"}
+        torch = Mock()
+        output = io.StringIO()
+        with (
+            patch("sys.stdin", io.StringIO(json.dumps(request))),
+            patch.dict(os.environ, {"GRAD_TRAINER_DEVICE": "rocm:1"}),
+            patch.dict(sys.modules, {"torch": torch, "peft": Mock(), "transformers": Mock()}),
+            patch.object(placement, "select", return_value=Hardware("rocm", "cuda:1", "fixture", 24 * 2**30)),
+        ):
+            direct._run(output)
+        torch.ones.assert_called_once_with(1, device="cuda:1")
+        self.assertEqual(json.loads(output.getvalue())["id"], "rocm:1")
 
     def test_managed_metal_preview_uses_the_same_budget_without_torch(self):
         request = {"action": "train", "plan": True, "resolved": {"warnings": []}}
@@ -291,6 +465,16 @@ class PlacementTests(TempDirCase):
             self.assertEqual(placement.preview_metal("auto").id, "cpu")
             with self.assertRaisesRegex(RuntimeError, "missing framework"):
                 placement.preview_metal("mps")
+
+    def test_local_plan_suppresses_hosted_duration(self):
+        plan = direct.plan({"warnings": [], "estimated_duration_s": 42}, placement.Device("mps", "Apple Metal"))
+        self.assertEqual(plan["estimated_duration_s"], 0)
+
+    def test_mac_local_estimate_takes_precedence_over_catalog_minimum(self):
+        gpu = placement.Device("mps", "Apple Metal", 8)
+        plan = direct.plan({"warnings": [], "min_gpu_memory_gb": 16, "local_data": {}}, gpu)
+        self.assertFalse(any("below the estimated" in w for w in plan["warnings"]))
+        self.assertEqual(plan["min_gpu_memory_gb"], 16)
 
     def test_plan_warns_when_selected_gpu_is_too_small(self):
         gpu = placement.Device("cuda:1", "fixture GPU", 12)

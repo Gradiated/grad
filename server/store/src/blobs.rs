@@ -27,6 +27,33 @@ pub(crate) struct StagedBlob {
 }
 
 impl StagedBlob {
+    pub async fn stage_artifact(
+        &self,
+        store: &Store,
+        ws: &str,
+    ) -> Result<crate::workspace_objects::PendingObject, StoreError> {
+        use crate::workspace_objects::{model_size, ObjectKind};
+        let size = model_size(self.meta.bytes)?;
+        let path = self.file.path().to_owned();
+        let sha = self.meta.sha256.clone();
+        store
+            .stage_model(ws, ObjectKind::Artifact, |slot| async move {
+                tokio::task::spawn_blocking(move || {
+                    let _slot = slot;
+                    let mut file = File::open(path)?;
+                    let mut data = vec![0; size];
+                    file.read_exact(&mut data)?;
+                    if file.read(&mut [0])? != 0 || hash(&data) != sha {
+                        return Err(StoreError::Storage);
+                    }
+                    Ok(data)
+                })
+                .await
+                .map_err(|_| StoreError::Storage)?
+            })
+            .await
+    }
+
     pub fn publish(self) -> Result<(), StoreError> {
         self.file
             .persist(self.destination)

@@ -56,6 +56,9 @@ func Float(v float64) *float64 { return &v }
 // Int returns a pointer to v.
 func Int(v int) *int { return &v }
 
+// Int64 returns a pointer to v for optional 64-bit fields such as Common.Seed.
+func Int64(v int64) *int64 { return &v }
+
 // RubricItem is one check of a Rubric: Judge, Scorer or Regex.
 type RubricItem interface {
 	rubricItem() (generated.EvalRubricItem, error)
@@ -85,6 +88,7 @@ type Validator string
 // Built-in validators.
 const (
 	ValidatorJSON            Validator = "json"
+	ValidatorJSONFenced      Validator = "json_fenced"
 	ValidatorNonEmpty        Validator = "non_empty"
 	ValidatorExactMatch      Validator = "exact_match"
 	ValidatorMathEquivalence Validator = "math_equivalence"

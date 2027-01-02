@@ -12,6 +12,7 @@ use serde_json::{json, Value};
 
 use super::Ctx;
 use crate::cli::DeployArgs;
+use crate::oauth::InferenceAuth;
 use crate::output::{
     is_model_name_taken, CliError, CliResult, EXIT_CONFLICT, EXIT_ERROR, EXIT_UNAVAILABLE,
     EXIT_USAGE,
@@ -508,48 +509,44 @@ pub async fn deploy(ctx: &Ctx, a: DeployArgs) -> CliResult {
         status,
         tui::enabled(out.json, ctx.global.is_non_interactive()) && !is_ci_env(),
     ) {
-        let oauth = login
-            .filter(|binding| binding.request_inference)
-            .map(|binding| {
-                std::sync::Arc::new(crate::oauth::InferenceSession::new(
-                    ctx.global.clone(),
-                    binding,
-                ))
-            });
-        let auth_token = if via_login && oauth.is_none() {
-            // Existing profiles cannot acquire an unapproved OAuth resource.
-            // Keep the old credential path only until their next device login.
-            match deployments().playground_credential().await {
-                Ok(pg) => Some(pg.secret),
-                Err(_) => {
-                    out.warn("Could not obtain a legacy playground credential. Run grad login to grant inference access or use /key.");
-                    None
-                }
-            }
-        } else if via_login {
-            // The SDK stores the training bearer in its resolved API key field.
-            None
+        let auth = if let Some(binding) = login.filter(|binding| binding.request_inference) {
+            Some(InferenceAuth::Login(std::sync::Arc::new(
+                crate::oauth::InferenceSession::new(ctx.global.clone(), binding),
+            )))
         } else {
-            c.resolved_config().api_key.clone()
-        }
-        .filter(|key| !key.trim().is_empty());
-        let auth_is_api_key = oauth.is_none();
+            // The SDK exposes a training bearer in the key field for login profiles.
+            // Older logins need a separate playground credential until the next login.
+            let key = if via_login {
+                match deployments().playground_credential().await {
+                    Ok(pg) => Some(pg.secret),
+                    Err(_) => {
+                        out.warn("Could not obtain a legacy playground credential. Run grad login to grant inference access or use /key.");
+                        None
+                    }
+                }
+            } else {
+                c.resolved_config().api_key.clone()
+            };
+            key.filter(|key| !key.trim().is_empty())
+                .map(InferenceAuth::ApiKey)
+        };
         let pg_cfg = PlaygroundConfig {
             served: served.clone(),
             call_as: call_as.to_string(),
-            version: version.name.clone(),
-            status: status.to_string(),
-            artifact_id: artifact.id.clone(),
-            format: artifact.format.to_string(),
-            base_model: artifact.base_model.clone(),
             endpoint: endpoint.clone(),
             chat_template_kwargs: examples::chat_template_kwargs(&artifact),
-            auth_token,
-            auth_is_api_key,
-            curl: curl.clone(),
-            python: python.clone(),
+            surface: tui::playground::Surface::Deployment(tui::playground::Deployment {
+                auth,
+                version: version.name.clone(),
+                status: status.to_string(),
+                artifact_id: artifact.id.clone(),
+                format: artifact.format.to_string(),
+                base_model: artifact.base_model.clone(),
+                curl: curl.clone(),
+                python: python.clone(),
+            }),
         };
-        if let Err(err) = tui::playground::run(pg_cfg, oauth).await {
+        if let Err(err) = tui::playground::run(pg_cfg).await {
             out.warn(format!(
                 "interactive playground closed early: {}",
                 err.message

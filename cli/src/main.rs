@@ -6,7 +6,9 @@ mod cli;
 mod commands;
 mod direct;
 mod docs;
+mod download;
 mod local;
+mod native;
 mod oauth;
 mod output;
 mod sdk_credential;
@@ -31,7 +33,19 @@ async fn dispatch(cli: Cli, ctx: &Ctx) -> CliResult {
         Command::Logout => auth::logout(ctx).await,
         Command::Whoami => auth::whoami(ctx).await,
         Command::Config { action } => auth::config(ctx, action),
-        Command::Models { action } => data::models(ctx, action).await,
+        Command::Target { target } => inference::target::command(ctx, target),
+        #[cfg(unix)]
+        Command::Optimize {
+            training,
+            model,
+            quantization,
+            context,
+        } => inference::optimize(ctx, &model, quantization, context, training).await,
+        Command::Infer(args) => inference::infer(ctx, args).await,
+        Command::Capabilities { model, target } => {
+            inference::capabilities(ctx, &target, model).await
+        }
+        Command::Models { action } => inference::models(ctx, action).await,
         Command::Datasets { action } => data::datasets(ctx, action).await,
         Command::Projects { action } => projects::execute(ctx, action).await,
         Command::Run { command, project } => run::run(
@@ -46,13 +60,35 @@ async fn dispatch(cli: Cli, ctx: &Ctx) -> CliResult {
             action: cli::BenchmarksCmd::Pull(a),
         } => library::pull(ctx, library::Resource::Benchmark, a),
         Command::Envs { action } => envs::envs(ctx, action).await,
-        Command::Serve { bundle, port } => {
-            direct::run(
-                ctx,
-                serde_json::json!({"action":"serve","bundle":bundle,"port":port}),
-            )
-            .await
+        Command::Chat(a) => inference::chat(ctx, a).await,
+        Command::Launch {
+            agent,
+            model,
+            target,
+            download,
+            args,
+        } => inference::launch(ctx, agent, model, target, download, args).await,
+        Command::Ps => native::status(ctx, None, false).await,
+        Command::Stop { model, all } => native::status(ctx, model, all).await,
+        Command::Logs { model } => native::logs(ctx, model),
+        Command::Serve {
+            target,
+            bundle,
+            port,
+            detach,
+            download,
+        } => {
+            if target.selected() == Some(cli::Compute::Cloud) {
+                return Err(CliError::usage(
+                    "grad serve runs locally. Use grad deploy for managed hosting.",
+                ));
+            }
+            inference::serve(ctx, bundle, port, detach, download).await
         }
+        Command::Compute {
+            action: cli::ComputeCmd::List,
+        } => commands::worker::compute(ctx).await,
+        Command::Worker { action } => commands::worker::run(ctx, action).await,
         Command::Train(a) => train::train(ctx, *a).await,
         Command::Runs { action } => train::runs(ctx, action).await,
         Command::Eval(a) => eval::eval(ctx, *a).await,
@@ -65,17 +101,14 @@ async fn dispatch(cli: Cli, ctx: &Ctx) -> CliResult {
         Command::Usage(a) => usage::usage(ctx, a).await,
         Command::Integrations { action } => integrations::integrations(ctx, action).await,
         Command::Sources { action } => sources::sources(ctx, action).await,
+        Command::Ui(a) if a.stop => local::stop(ctx, a.force).await,
         Command::Ui(a) => ui::ui(ctx, a).await,
-        Command::Doctor => doctor::doctor(ctx).await,
-        Command::Local {
-            action: Some(action),
-            ..
-        } => local::local(ctx, action).await,
-        Command::Local {
-            action: None,
-            port,
-            device,
-        } => local::native(ctx, port, device).await,
+        Command::Doctor {
+            prepare_training: Some(engine),
+        } => direct::prepare_training(ctx, &engine).await,
+        Command::Doctor {
+            prepare_training: None,
+        } => doctor::doctor(ctx).await,
         Command::Proxy(a) => proxy::proxy(ctx, a).await,
         Command::Telemetry { action } => telemetry::run_command(ctx, action),
         Command::Feedback(a) => feedback::feedback(ctx, a).await,
@@ -96,6 +129,11 @@ async fn dispatch(cli: Cli, ctx: &Ctx) -> CliResult {
 
 fn main() -> ExitCode {
     let argv: Vec<String> = std::env::args().collect();
+    #[cfg(unix)]
+    if argv.len() == 2 && argv[1] == "__inference_manager" {
+        telemetry::close_inherited_fds();
+        return native::daemon();
+    }
     if argv.len() == 2 && argv[1] == "__telemetry-send" {
         telemetry::close_inherited_fds();
         if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
@@ -178,6 +216,18 @@ async fn main_cli(argv: Vec<String>) -> ExitCode {
                 };
                 return ExitCode::from(code as u8);
             }
+            if e.kind() == ErrorKind::InvalidSubcommand
+                && argv
+                    .iter()
+                    .skip(1)
+                    .find(|a| !a.starts_with('-'))
+                    .is_some_and(|a| a == "local")
+                && matches!(e.get(clap::error::ContextKind::InvalidSubcommand),
+                    Some(clap::error::ContextValue::String(command)) if command == "local")
+            {
+                print_error(&CliError::usage("grad local was removed. The SQLite workspace starts automatically. Use grad ui to open it or grad ui --stop to stop it. Previous PostgreSQL data stays separate."), json_requested);
+                return ExitCode::from(output::EXIT_USAGE as u8);
+            }
             if json_requested {
                 let msg = e.render().to_string();
                 // Clap puts missing argument names on the following lines.
@@ -233,7 +283,12 @@ async fn main_cli(argv: Vec<String>) -> ExitCode {
 
     let plain = cli.global.plain;
     let mut global = cli.global.clone();
-    if matches!(&cli.command, Command::Train(args) if args.cloud) && global.profile.is_none() {
+    if cli
+        .command
+        .training_submission()
+        .is_some_and(|args| args.compute() == Some(cli::TrainingCompute::Cloud))
+        && global.profile.is_none()
+    {
         // Preserve environment-only authentication on machines without a saved login.
         let default = grad_sdk::config::DEFAULT_PROFILE;
         if grad_sdk::ConfigFile::default_path()
@@ -243,7 +298,18 @@ async fn main_cli(argv: Vec<String>) -> ExitCode {
             global.profile = Some(default.into());
         }
     }
-    let ctx = Ctx::new(global, Out::new(json));
+    let download_command = matches!(
+        cli.command,
+        Command::Infer(_)
+            | Command::Chat(_)
+            | Command::Launch { .. }
+            | Command::Serve { .. }
+            | Command::Models {
+                action: cli::ModelsCmd::Pull { .. }
+            }
+    );
+    let mut ctx = Ctx::new(global, Out::new(json));
+    ctx.workspace = local::uses_workspace(&cli.command);
     let started = std::time::Instant::now();
     let feedback_eligibility = commands::feedback::prompt_eligibility(&cli.command);
     let telemetry_session =
@@ -257,7 +323,12 @@ async fn main_cli(argv: Vec<String>) -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             if !e.silent {
-                print_error_styled(e, json_errors, plain);
+                if download_command && (json_errors || download::mode(&ctx) == download::Mode::Json)
+                {
+                    eprintln!("{}", e.envelope());
+                } else {
+                    print_error_styled(e, json_errors, plain);
+                }
             }
             let code = if (1..=255).contains(&e.exit) {
                 e.exit as u8
@@ -293,6 +364,19 @@ async fn run_command(cli: Cli, ctx: &Ctx) -> CliResult {
     }
 }
 
+#[cfg(unix)]
+fn hangup_ignored() -> std::io::Result<bool> {
+    let mut action = std::mem::MaybeUninit::<libc::sigaction>::uninit();
+    // SAFETY: a null new action only queries the disposition. The OS writes
+    // the previous action to our buffer on success.
+    unsafe {
+        if libc::sigaction(libc::SIGHUP, std::ptr::null(), action.as_mut_ptr()) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(action.assume_init().sa_sigaction == libc::SIG_IGN)
+    }
+}
+
 // Register before dispatch, including before the first child can start. Most
 // commands can be cancelled immediately. Native runtimes must drain first.
 #[cfg(unix)]
@@ -302,6 +386,14 @@ async fn run_command(cli: Cli, ctx: &Ctx) -> CliResult {
 
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut terminate = signal(SignalKind::terminate())?;
+    // Worker installers run in their own process group and cannot see
+    // the terminal's hangup. Respect nohup before Tokio replaces SIG_IGN.
+    let mut hangup = match &cli.command {
+        Command::Worker {
+            action: cli::WorkerCmd::Start { .. },
+        } if !hangup_ignored()? => Some(signal(SignalKind::hangup())?),
+        _ => None,
+    };
     let command = dispatch(cli, ctx);
     tokio::pin!(command);
     loop {
@@ -309,10 +401,20 @@ async fn run_command(cli: Cli, ctx: &Ctx) -> CliResult {
             result = &mut command => return result,
             _ = interrupt.recv() => Signal::INT,
             _ = terminate.recv() => Signal::TERM,
+            _ = async {
+                if let Some(hangup) = &mut hangup {
+                    hangup.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => Signal::HUP,
         };
+        if signal == Signal::INT && ctx.child_handles_interrupt() {
+            continue;
+        }
         if ctx.shutdown.send(signal).is_err() {
-            if signal == Signal::TERM {
-                return Err(CliError::silent_exit(143));
+            if signal != Signal::INT {
+                return Err(CliError::silent_exit(128 + signal.as_raw()));
             }
             let msg = commands::interrupt_message().unwrap_or_else(|| "interrupted".into());
             return Err(CliError::interrupted(msg));

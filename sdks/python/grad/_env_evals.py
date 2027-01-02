@@ -38,7 +38,7 @@ from ._generated.client import LIST_EVAL_OUTPUTS_LIMIT_MAX
 from ._rollouts import run_rollouts, tasks_of
 from .policies import OpenAI, check_policies, label_of
 from .recipes import _reasoning_effort, _thinking
-from .records import Task, Trajectory
+from .records import Task, Trajectory, _decode_task_metadata
 from .rubrics import Rubric
 
 if TYPE_CHECKING:
@@ -755,7 +755,9 @@ def _trajectory_from_output(row: Mapping[str, Any], client: Grad) -> Trajectory:
     if raw_error and finish_reason not in ("error", "timeout"):
         finish_reason = "timeout" if str(raw_error).startswith("timeout:") else "error"
     record = row.get("record")
-    meta = dict(record.get("metadata") or {}) if isinstance(record, Mapping) and isinstance(record.get("metadata"), Mapping) else {}
+    # Match the metadata seen by fresh rollouts in the same group.
+    raw_metadata = record.get("metadata") if isinstance(record, Mapping) else None
+    meta, _ = _decode_task_metadata(raw_metadata if isinstance(raw_metadata, Mapping) else None)
     return Trajectory(
         messages=messages,
         scores={str(k): float(v) for k, v in (row.get("scores") or {}).items()},

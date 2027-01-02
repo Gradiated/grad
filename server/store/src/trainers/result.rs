@@ -2,6 +2,7 @@ use super::{
     worker::{int, leased},
     *,
 };
+use crate::workspace_objects::{ObjectKind, PendingObject};
 use futures_util::TryStreamExt;
 use sha2::{Digest, Sha256};
 
@@ -26,18 +27,57 @@ fn normalize_loss_counts(metrics: &mut Value) -> Result<()> {
 
 struct Blob {
     key: String,
+    pending: Option<PendingObject>,
     sha: String,
     size: i64,
 }
 
 impl Store {
-    async fn trainer_upload(&self, id: &str, request: &Value) -> Result<Blob> {
-        let workspace = self.trainer_lease(id, request).await?;
+    async fn trainer_upload(
+        &self,
+        workspace: &str,
+        id: &str,
+        request: &Value,
+        kind: ObjectKind,
+    ) -> Result<Blob> {
         let sha = text(request, "upload_id")?;
         if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(StoreError::InvalidFilter);
         }
-        let key = crate::queue::job_blob(&workspace, id, int(request, "attempt")?, sha);
+        let key = crate::queue::job_blob(workspace, id, int(request, "attempt")?, sha);
+        if self.model_writer().is_some() {
+            if kind == ObjectKind::Checkpoint {
+                if let Some(row) = self.db().await?.query_opt(
+                    "SELECT storage_key,sha256,size_bytes,coalesce(manifest->>'reason'='close',false)
+                     FROM grad_artifacts WHERE workspace_id=$1
+                     AND trainer_id=$2 AND kind='checkpoint' AND trainer_seq=$3
+                     AND NOT ($4 AND manifest->>'reason' IS DISTINCT FROM 'close'
+                       AND (expired_at IS NOT NULL OR coalesce(expires_at<=clock_timestamp(),false)))",
+                    &[&workspace,&id,&int(request,"seq")?,&(request["reason"]=="close")],
+                ).await? {
+                    // Repacking can change the bytes without changing the state.
+                    // The first live save owns this sequence and its digest.
+                    if row.try_get::<_, bool>(3)? && request["reason"] != "close" {
+                        return Err(StoreError::CheckpointExpired);
+                    }
+                    return Ok(Blob {
+                        key: row.try_get(0)?,
+                        pending: None,
+                        sha: row.try_get(1)?,
+                        size: row.try_get(2)?,
+                    });
+                }
+            }
+            let object = self
+                .stage_model_upload(workspace, kind, &key, sha, None)
+                .await?;
+            return Ok(Blob {
+                key: object.key().to_owned(),
+                size: object.bytes,
+                pending: Some(object),
+                sha: sha.into(),
+            });
+        }
         let mut chunks = self.objects()?.stream(&key).await?;
         let mut hash = Sha256::new();
         let mut size = 0u64;
@@ -50,13 +90,17 @@ impl Store {
         }
         Ok(Blob {
             key,
+            pending: None,
             sha: sha.into(),
             size: i64::try_from(size).map_err(|_| StoreError::InvalidFilter)?,
         })
     }
 
     pub async fn save_trainer_state(&self, id: &str, body: &Value) -> Result<Value> {
-        let blob = self.trainer_upload(id, body).await?;
+        let workspace = self.trainer_lease(id, body).await?;
+        let blob = self
+            .trainer_upload(&workspace, id, body, ObjectKind::Checkpoint)
+            .await?;
         let mut client = self.db().await?;
         let tx = client.transaction().await?;
         let ws = leased(&tx, id, body).await?;
@@ -84,12 +128,50 @@ impl Store {
             .unwrap_or(json!({}));
         let manifest = json!({"name":body.get("name").unwrap_or(&op["name"]),"reason":body["reason"],"model":trainer["model"],
             "adapter":trainer["adapter"],"seq":seq,"format":"trainer_state","user_metadata":metadata,"from_artifact_id":trainer["from_artifact_id"]});
-        let row=tx.query_one("INSERT INTO grad_artifacts AS a (id,workspace_id,kind,trainer_id,trainer_seq,base_model,recipe_kind,
+        let encrypted_close = self.model_writer().is_some() && body["reason"] == "close";
+        if encrypted_close
+            && (trainer["close_seq"].is_null()
+                || seq != int(&trainer, "applied_seq")?
+                || worker::pending(&tx, id).await?)
+        {
+            return Err(StoreError::Conflict);
+        }
+        if encrypted_close && blob.pending.is_some() {
+            // Free the unique sequence for a fresh close. Keep the expired ID,
+            // manifest and immutable storage reference for history and cleanup.
+            tx.execute(
+                "UPDATE grad_artifacts SET trainer_seq=NULL
+                WHERE workspace_id=$1 AND trainer_id=$2 AND trainer_seq=$3 AND kind='checkpoint'
+                  AND manifest->>'reason' IS DISTINCT FROM 'close'
+                  AND (expired_at IS NOT NULL OR expires_at<=clock_timestamp())",
+                &[&ws, &id, &seq],
+            )
+            .await?;
+        }
+        // Keep the original save reason on reuse. Only a new close checkpoint
+        // should reject a late retry of the previous save at this sequence.
+        let row=tx.query_opt("INSERT INTO grad_artifacts AS a (id,workspace_id,kind,trainer_id,trainer_seq,base_model,recipe_kind,
             storage_key,sha256,size_bytes,manifest,attempt,step,expires_at,created_at)
             VALUES($1,$2,'checkpoint',$3,$4,$5,'trainer',$6,$7,$8,$9,$10,$11,now()+$12::bigint*interval '1 second',now())
-            ON CONFLICT(trainer_id,trainer_seq) WHERE kind='checkpoint' AND trainer_id IS NOT NULL DO UPDATE SET id=a.id
-            RETURNING jsonb_build_object('checkpoint_id',id,'step',step,'expires_at',expires_at,'name',manifest->'name','metadata',manifest->'user_metadata')",
-            &[&new_id("ckpt"),&ws,&id,&seq,&text(&trainer,"model")?,&blob.key,&blob.sha,&blob.size,&manifest,&int(body,"attempt")?,&step,&ttl]).await?;
+            ON CONFLICT(trainer_id,trainer_seq) WHERE kind='checkpoint' AND trainer_id IS NOT NULL DO UPDATE SET
+                expires_at=CASE WHEN $13 THEN NULL ELSE a.expires_at END
+            WHERE NOT $13 OR (a.expired_at IS NULL AND (a.expires_at IS NULL OR a.expires_at>clock_timestamp()))
+            RETURNING jsonb_build_object('checkpoint_id',id,'step',step,'expires_at',expires_at,'name',manifest->'name','metadata',manifest->'user_metadata'),storage_key,
+                expired_at IS NOT NULL OR coalesce(expires_at<=clock_timestamp(),false),
+                coalesce(manifest->>'reason'='close',false)",
+            &[&new_id("ckpt"),&ws,&id,&seq,&text(&trainer,"model")?,&blob.key,&blob.sha,&blob.size,&manifest,&int(body,"attempt")?,&step,&ttl,&encrypted_close])
+            .await?.ok_or(StoreError::CheckpointExpired)?;
+        if self.model_writer().is_some()
+            && (row.try_get::<_, bool>(2)?
+                || (row.try_get::<_, bool>(3)? && body["reason"] != "close"))
+        {
+            return Err(StoreError::CheckpointExpired);
+        }
+        // A concurrent save may have won the sequence while this one staged.
+        // Leave the losing upload's cleanup intent intact.
+        if let Some(object) = blob.pending {
+            object.publish_if_stored(&tx, row.try_get(1)?).await?;
+        }
         let checkpoint: Value = row.try_get(0)?;
         tx.execute(
             "UPDATE grad_trainers SET state_checkpoint_id=$2 WHERE id=$1 AND applied_seq<=$3",
@@ -107,13 +189,40 @@ impl Store {
         op_id: Option<&str>,
         body: &Value,
     ) -> Result<Value> {
-        let status = text(body, "status")?;
+        let mut status = text(body, "status")?;
         if !matches!(status, "done" | "failed" | "requeue") {
             return Err(StoreError::InvalidFilter);
         }
         let attempt = int(body, "attempt")?;
+        let mut upload_error = None;
         let blob = if status == "done" && body["upload_id"].is_string() {
-            Some(self.trainer_upload(id, body).await?)
+            let workspace = self.trainer_lease(id, body).await?;
+            if self.model_writer().is_some()
+                && self
+                    .db()
+                    .await?
+                    .query_opt(
+                        "SELECT FROM grad_trainer_ops WHERE trainer_id=$1 AND status='running'
+                     AND attempt=$2 AND seq=$3 AND type='export'",
+                        &[&id, &attempt, &seq],
+                    )
+                    .await?
+                    .is_none()
+            {
+                return Ok(json!({"accepted":false}));
+            }
+            match self
+                .trainer_upload(&workspace, id, body, ObjectKind::Artifact)
+                .await
+            {
+                Err(err @ StoreError::EncryptedModelTooLarge) => {
+                    status = "failed";
+                    upload_error =
+                        Some(json!({"code":"encrypted_model_too_large","message":err.to_string()}));
+                    None
+                }
+                other => Some(other?),
+            }
         } else {
             None
         };
@@ -165,7 +274,7 @@ impl Store {
                         &ws,
                         &t,
                         name,
-                        seq.ok_or(StoreError::InvalidFilter)?,
+                        (seq.ok_or(StoreError::InvalidFilter)?, attempt),
                         blob.ok_or(StoreError::InvalidFilter)?,
                         body["manifest"].clone(),
                     )
@@ -181,8 +290,8 @@ impl Store {
                 None,
                 None,
                 Some(
-                    body.get("error")
-                        .cloned()
+                    upload_error
+                        .or_else(|| body.get("error").cloned())
                         .unwrap_or_else(|| json!({"code":"op_failed","message":"The op failed."})),
                 ),
             )
@@ -255,7 +364,7 @@ async fn export(
     ws: &str,
     t: &Value,
     name: &str,
-    seq: i32,
+    (seq, attempt): (i32, i32),
     blob: Blob,
     mut manifest: Value,
 ) -> Result<Value> {
@@ -280,6 +389,11 @@ async fn export(
         .unwrap()
         .entry("recipe_kind")
         .or_insert(json!("trainer"));
+    // Bind cleanup to the leased operation, never to the supplied manifest.
+    let trainer = blob.pending.is_some().then_some((id, attempt));
+    if let Some(object) = blob.pending {
+        object.publish(tx).await?;
+    }
     crate::checkpoints::Release {
         name,
         model: text(t, "model")?,
@@ -290,6 +404,7 @@ async fn export(
         size: blob.size,
         manifest: &manifest,
         source: None,
+        trainer,
     }
     .insert(tx, ws)
     .await

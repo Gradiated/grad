@@ -13,12 +13,29 @@ use url::Url;
 
 use crate::StoreError;
 
+pub(crate) fn store_pools(url: &str) -> Result<(Pool, Pool), StoreError> {
+    let (config, tls) = database_settings(url)?;
+    // Both pools are lazy. Only encrypted writers open the extra connections.
+    Ok((
+        build(config.clone(), tls.clone(), 10)?,
+        build(config, tls, 2)?,
+    ))
+}
+
 pub(crate) fn pool(url: &str, max_size: usize) -> Result<Pool, StoreError> {
+    let (config, tls) = database_settings(url)?;
+    build(config, tls, max_size)
+}
+
+fn database_settings(url: &str) -> Result<(Config, MakeRustlsConnect), StoreError> {
     let ca = std::env::var("PGSSLROOTCERT")
         .ok()
         .filter(|v| !v.trim().is_empty());
     let default_mode = std::env::var("PGSSLMODE").ok();
-    let (config, tls) = settings(url, ca, default_mode.as_deref())?;
+    settings(url, ca, default_mode.as_deref())
+}
+
+fn build(config: Config, tls: MakeRustlsConnect, max_size: usize) -> Result<Pool, StoreError> {
     let timeout = Some(Duration::from_secs(10));
     Pool::builder(Manager::new(config, tls))
         .runtime(Runtime::Tokio1)

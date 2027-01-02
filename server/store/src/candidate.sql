@@ -1,13 +1,21 @@
 WITH active AS (
     SELECT workspace_id, count(*) AS n
     FROM grad_jobs
-    WHERE kind=$1 AND status='running' AND lease_expires_at>now()
+    WHERE kind=$1 AND payload->>'executor' IS DISTINCT FROM 'registered' AND status='running' AND lease_expires_at>now()
     GROUP BY workspace_id
 )
 SELECT j.id
 FROM grad_jobs j LEFT JOIN active a USING (workspace_id)
 LEFT JOIN grad_trainers t ON j.kind='trainer' AND t.id=j.id
 WHERE ($8::bool OR t.task IS DISTINCT FROM 'embedding')
+  AND j.payload->>'executor' IS DISTINCT FROM 'registered'
+  AND (j.kind<>'train' OR NOT (j.payload ? 'encrypted_resume'))
+  -- Local retries bypass remote lease recovery and restart at step zero.
+  AND (NOT $5 OR j.attempt=0 OR NOT coalesce((
+      SELECT starts_with(storage_key,'/') FROM grad_artifacts
+      WHERE run_id=j.id AND kind='checkpoint' AND expired_at IS NULL
+        AND (expires_at IS NULL OR expires_at>now())
+      ORDER BY step DESC,attempt DESC LIMIT 1), false))
   AND j.kind=$1 AND j.waiting_on IS NULL AND coalesce(a.n,0)<$2::int
   AND (j.status='queued' OR (
       j.status='running' AND j.lease_expires_at<=now() AND j.kind<>'trainer'
@@ -30,7 +38,8 @@ WHERE ($8::bool OR t.task IS DISTINCT FROM 'embedding')
           coalesce((SELECT max(v.version) FROM grad_dataset_versions v WHERE v.dataset_id=d.id AND v.state='ready'),0))))
   -- Workers run only dataset folds; the recovery loop retires legacy filters and exports.
   -- A fold the server couldn't prepare waits until its retry_at.
-  AND (j.kind<>'dataset' OR (j.payload->>'op'='fold' AND (j.payload->>'retry_at' IS NULL
+  AND (j.kind<>'dataset' OR (j.payload->>'op'='fold' AND j.id <> ALL($9::text[])
+      AND (j.payload->>'retry_at' IS NULL
       OR (j.payload->>'retry_at')::timestamptz<=now())))
   AND ($4::float8 IS NULL OR j.min_gpu_memory_gb IS NULL OR j.min_gpu_memory_gb<=$4)
   AND (j.kind<>'train' OR EXISTS (

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import importlib.util
+import json
+import os
 import sys
 import unittest
 from types import SimpleNamespace
@@ -98,10 +100,17 @@ class QLoRATests(TorchCase):
     @unittest.skipUnless(importlib.util.find_spec("bitsandbytes"), "optional NF4 extension is not installed")
     def test_quantized_training_and_adapter_export(self):
         from grad_trainer.backends import torch_common as tc
+        from grad_trainer.dev_models import build_qwen
 
-        # The extension has a CPU reference implementation for testing. Production
-        # QLoRA is gated to CUDA, checked separately above.
-        with patch.object(tc, "nvidia", return_value=True):
+        # The CPU reference path packs 64 values per NF4 block on AVX-512.
+        # The shared fixture is only 32 wide. Production still requires CUDA.
+        base = self.tmpdir()
+        build_qwen(base, seed=1, hidden=64)
+        with (
+            patch.dict(os.environ, GRAD_MODEL_PATHS=json.dumps({QWEN_ID: str(base)})),
+            patch.object(tc, "nvidia", return_value=True),
+            patch.object(tc, "native_cuda_bf16", return_value=False),  # NF4 emulation still runs on CPU.
+        ):
             output = run_recipe("sft", CONFIG, RECORDS, self.tmpdir())
         self.assertEqual(output.manifest["adapter"]["quantization"], "nf4")
         self.assertEqual(output.manifest["format"], "peft_lora")

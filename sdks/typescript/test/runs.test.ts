@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { inspect } from "node:util";
 import { describe, expect, it, vi } from "vitest";
+import { formatPlan } from "../src/format.js";
 
 import {
   APIUserAbortError,
@@ -57,6 +58,7 @@ describe("runs", () => {
       expect(text).toContain(want);
     }
     expect(text).toContain("Duration    ~");
+    expect(formatPlan({ ...plan, estimatedDurationS: 0 })).not.toContain("Duration");
     expect(text).not.toContain("Device      ");
     expect(text).not.toContain("on one GPU");
     expect(server.lastBody("POST", "/v1/runs/plan")).toEqual({

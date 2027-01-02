@@ -91,6 +91,11 @@ func TestRunsPlanCreateWait(t *testing.T) {
 		t.Fatalf("plan %+v", plan)
 	}
 	// fmt.Println(plan) prints the same readout as Python's print(plan) and the CLI.
+	local := *plan
+	local.EstimatedDurationS = 0
+	if strings.Contains(local.String(), "Duration") {
+		t.Fatal(local.String())
+	}
 	text := fmt.Sprint(plan)
 	for _, want := range []string{"Dataset     support-prod v2", "Recipe      sft · model test/tiny-qwen3 · LoRA(rank=", "Estimate    ~", "Breakdown   train ~$0.0002 · teacher ~$0.00 · evals ~$0.00 (held-out evals during training aren't billed)", "Duration    ~", "Warnings    2", "  ! 6 steps are below"} {
 		if !strings.Contains(text, want) {

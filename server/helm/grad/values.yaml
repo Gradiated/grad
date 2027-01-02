@@ -92,7 +92,7 @@ api:
   replicaCount: 1
   image:
     repository: docker.io/gradiated/grad-server
-    tag: "0.8.0"
+    tag: "0.14.0"
     pullPolicy: IfNotPresent
   service:
     type: ClusterIP
@@ -101,7 +101,7 @@ api:
   billingMode: noop
   # The internal listener (INTERNAL_PORT; 0: off): Gradiated Cloud's product
   # API routes (authMode cloud: workspace state, artifact resolve and pins,
-  # with service JWTs) and lease-token minting (workers.auth with lease and
+  # with OAuth service tokens) and lease-token minting (workers.auth with lease and
   # secrets.orchestratorKeysJson). It is served only by the
   # ClusterIP Service <fullname>-internal, never by the API Service or the
   # Ingress. Gradiated Cloud uses 8788.
@@ -231,9 +231,16 @@ evals:
 cloud:
   # The product's internal listener (eval-only versions, gateway traces).
   internalApiUrl: ""
-  # Console and service JWTs: the control plane's JWKS and issuer.
+  # Console and service access tokens: the control plane's JWKS and issuer.
   jwksUrl: ""
   jwtIssuer: ""
+  # Private MCP delegation only. Set both for migration (docs/CLOUD_MODE.md).
+  # Use a new immutable ConfigMap name per public jwks.json revision.
+  mcpIssuerMode: "off"
+  mcpJwksConfigMap: ""
+  # Only after the private issuer and product receivers are ready. Use a
+  # versioned, immutable ConfigMap with ca.crt for deployment exchanges.
+  delegationCAConfigMap: ""
   # Billing base URL (/check, /usage-events) and the price list URL.
   billingUrl: ""
   pricesUrl: ""
@@ -321,7 +328,7 @@ workers:
     lowPriority: true
     replicaCount: 1
     image:
-      tag: "0.8.0-gpu"
+      tag: "0.14.0-gpu"
     gpuCount: 1 # one per pod: a worker trains one run; add GPUs with replicaCount (or KEDA)
     supplementalGroups: [] # numeric device GIDs on the worker nodes
     gpuResource: nvidia.com/gpu # use amd.com/gpu with the matching -rocm image
@@ -348,7 +355,7 @@ workers:
     kinds: [import, eval]
     replicaCount: 1
     image:
-      tag: "0.8.0"
+      tag: "0.14.0"
     gpuCount: 0
     terminationGracePeriodSeconds: 60
     env: {}
@@ -492,6 +499,8 @@ networkPolicy:
   # Check resolution from a new worker before widening the rollout. Other
   # matching egress rules are additive and can also allow DNS traffic.
   workerDnsTo: []
+  # Explicit destinations and ports for PostgreSQL, S3 and Pod Identity.
+  versionPurgeEgress: []
   # Egress allowlist for worker pods besides DNS and the API: by default HTTPS to
   # public IPv4 addresses only (S3, the Hugging Face Hub, observability providers),
   # excluding private ranges, CGNAT, and link-local 169.254.0.0/16 (which blocks
@@ -539,3 +548,14 @@ ingress:
         - path: /
           pathType: Prefix
   tls: []
+
+# AWS only. Requires a separate Pod Identity and nodes verified to deny
+# traffic before network policy programming (see docs/SELF_HOSTING.md).
+versionPurgeEnabled: false
+# Optional reviewed override for a verified backlog (1–100000).
+# Remove after recovery. The worker defaults to 1000 keys.
+# versionPurgeQueueLimit: 1500
+# Promote only after the API rollout passes. Use repository@sha256:<digest>.
+versionPurgeImage: ""
+# A dedicated least-privilege Secret containing database-url.
+versionPurgeDatabaseSecret: ""

@@ -61,7 +61,7 @@ pub struct Profile {
     pub oauth_resource: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oauth_scope: Option<String>,
-    /// Fields written by other tools (for example `grad local up`'s trainer key).
+    /// Fields written by other tools.
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -147,7 +147,7 @@ impl ConfigFile {
                 }
                 serde_json::from_str(&raw).map_err(|e| {
                     Error::Config(format!(
-                        "config file {} is not valid JSON ({}); fix it or run `grad login` again",
+                        "config file {} is not valid JSON ({}). Repair it or move it aside before running `grad login` again",
                         path.display(),
                         e
                     ))
@@ -510,9 +510,7 @@ pub fn normalize_base_url(url: &str) -> String {
     normalized
 }
 
-/// The error every SDK and the CLI give when no API key is configured for a remote server.
-/// An SDK's credential is an API key: a `grad login` access (`grada_`) or
-/// refresh (`gradr_`) token passed as one is refused before any request.
+/// Reject login access and refresh tokens passed as API keys before sending a request.
 pub fn refuse_login_tokens(api_key: Option<&str>) -> Result<()> {
     match api_key {
         Some(key) if key.starts_with("grada_") || key.starts_with("gradr_") => {
@@ -526,9 +524,10 @@ pub fn refuse_login_tokens(api_key: Option<&str>) -> Result<()> {
     }
 }
 
+/// Explain how to authenticate with a remote server.
 pub fn missing_key_message(base_url: &str) -> String {
     format!(
-        "No API key for {}: run grad login, pass an API key, set {}, or export {}=local to use a `grad local up` stack.",
+        "No API key for {}: run grad login, pass an API key, set {}, or export {}=local after starting the workspace with `grad --profile local ui --no-open`.",
         base_url, ENV_API_KEY, ENV_PROFILE
     )
 }
@@ -630,7 +629,7 @@ pub(crate) fn resolve_with_login(
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| "<none>".into());
         let command = if profile_name == "local" {
-            "grad local".to_owned()
+            "grad --profile local ui --no-open".to_owned()
         } else {
             format!("grad login --profile {profile_name}")
         };
@@ -777,7 +776,7 @@ mod tests {
         assert!(!is_loopback("https://api.gradiated.com"));
         assert_eq!(
             missing_key_message("https://x"),
-            "No API key for https://x: run grad login, pass an API key, set GRADIATED_API_KEY, or export GRADIATED_PROFILE=local to use a `grad local up` stack."
+            "No API key for https://x: run grad login, pass an API key, set GRADIATED_API_KEY, or export GRADIATED_PROFILE=local after starting the workspace with `grad --profile local ui --no-open`."
         );
     }
 

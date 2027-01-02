@@ -121,6 +121,24 @@ pub(crate) struct FoldInput {
     bucket_bits: i32,
 }
 
+impl FoldInput {
+    /// A replay or URL refresh must still match the lease's workspace and dataset.
+    fn check_keys(&self, objects: Option<&crate::Objects>, ws: &str, dataset: &str) -> Result<()> {
+        if self.workspace_id != ws || self.dataset_id != dataset {
+            return Err(StoreError::InvalidRecord);
+        }
+        for fold in self.base.iter().chain(&self.delta) {
+            for file in &fold.files {
+                super::check_dataset_key(objects, ws, &file.key)?;
+            }
+        }
+        for part in &self.parts {
+            super::check_dataset_key(objects, ws, &part.key)?;
+        }
+        Ok(())
+    }
+}
+
 enum Window {
     Nothing,
     Unsupported,
@@ -359,12 +377,27 @@ pub(super) async fn supersede_covered(tx: &Transaction<'_>, dataset: &str) -> Re
              ready_at=CASE WHEN v.version=d.ready_version THEN coalesce(v.ready_at,now()) ELSE v.ready_at END
            FROM grad_datasets d WHERE d.id=$1 AND v.dataset_id=$1 AND v.state='pending'
              AND v.version<=greatest(d.ready_version,(SELECT coalesce(max(version),0) FROM grad_dataset_versions
-               WHERE dataset_id=$1 AND state='ready')) RETURNING v.version,v.state)
+               WHERE dataset_id=$1 AND state='ready')) RETURNING v.version,v.state,d.ready_version),
+         released AS (
+           -- A reset dropped these rows. Allow a fresh import, preserving
+           -- older keyed pushes whose only retry evidence is the digest.
+           UPDATE grad_dataset_parts p SET push_sha256=NULL FROM changed c
+           WHERE c.state='superseded' AND p.dataset_id=$1 AND p.version=c.version
+             AND p.push_sha256 IS NOT NULL
+             -- Older inline imports used the owning job ID as the append key.
+             AND (p.idempotency_key IS NULL OR p.request_hash IS NOT NULL OR EXISTS (
+                 SELECT FROM grad_jobs i WHERE i.id=p.idempotency_key AND i.kind='import'
+                   AND i.payload->'source'->>'kind'='upload' AND i.payload->>'dataset_id'=p.dataset_id
+                   AND i.payload->>'dataset_version'=p.version::text))
+             AND EXISTS (SELECT FROM grad_dataset_parts r WHERE r.dataset_id=$1 AND r.resets
+                         AND r.version>p.version AND r.version<=c.ready_version))
          UPDATE grad_jobs j SET status='failed',updated_at=now(),
             last_error='Import version superseded before publication. Check the latest dataset version.'
-         FROM changed c JOIN grad_dataset_parts p ON p.dataset_id=$1 AND p.version=c.version
-         WHERE c.state='superseded' AND j.id=p.job_id AND j.kind='import' AND j.status='completed'
-           AND j.payload->>'dataset_id'=$1 AND j.payload->>'dataset_version'=c.version::text",
+         -- Inline imports may share a push's version without owning a part.
+         WHERE EXISTS (SELECT FROM changed WHERE state='superseded')
+           AND j.workspace_id=(SELECT workspace_id FROM grad_datasets WHERE id=$1)
+           AND j.kind='import' AND j.status='completed' AND j.payload->>'dataset_id'=$1
+           AND j.payload->>'dataset_version' IN (SELECT version::text FROM changed WHERE state='superseded')",
         &[&dataset],
     ).await?;
     Ok(())
@@ -392,13 +425,46 @@ async fn finish(
     Finished::read(&rows, cause)
 }
 
+// The caller holds the job lock. Planning can write versions and supersede
+// imports, so bind the dataset before any planning, including during recovery.
+pub(super) async fn finish_unowned_fold(
+    tx: &Transaction<'_>,
+    job: &str,
+    ws: &str,
+    dataset: &str,
+) -> Result<Option<(&'static str, Finished)>> {
+    if tx
+        .query_opt(
+            "SELECT FROM grad_datasets WHERE id=$1 AND workspace_id=$2 FOR NO KEY UPDATE",
+            &[&dataset, &ws],
+        )
+        .await?
+        .is_some()
+    {
+        return Ok(None);
+    }
+    // A deleted dataset has no work left. Preserve successful no-op
+    // completion without replaying a cached plan or queuing another fold.
+    let (status, error) = if tx
+        .query_opt("SELECT FROM grad_datasets WHERE id=$1", &[&dataset])
+        .await?
+        .is_some()
+    {
+        ("failed", Some("Invalid dataset input"))
+    } else {
+        ("completed", None)
+    };
+    let done = finish(tx, job, status, error, Failure::JobError).await?;
+    Ok(Some((status, done)))
+}
+
 async fn lock(
     tx: &Transaction<'_>,
     id: &str,
     req: &Value,
 ) -> Result<deadpool_postgres::tokio_postgres::Row> {
     tx.query_opt(
-        "SELECT payload,max_attempts FROM grad_jobs WHERE id=$1 AND kind='dataset' AND payload->>'op'='fold'
+        "SELECT payload,max_attempts,workspace_id FROM grad_jobs WHERE id=$1 AND kind='dataset' AND payload->>'op'='fold'
            AND status='running' AND attempt=$2 AND worker_id=$3 AND worker_key=$4 AND lease_expires_at>now() FOR UPDATE",
         &[&id, &small(req, "attempt")?, &text(req, "worker_id")?, &text(req, "worker_key")?],
     )
@@ -475,9 +541,9 @@ impl Store {
                    UNION ALL
                    SELECT (payload#>>'{result,version}')::int,payload#>>'{result,base_fold}',payload#>>'{result,delta_fold}'
                    FROM grad_jobs WHERE kind='dataset' AND payload->>'op'='fold' AND status='completed'
-                     AND payload->>'dataset_id'=$1 AND payload#>>'{result,version}' IS NOT NULL) c
+                     AND payload->>'dataset_id'=$1 AND workspace_id=$2 AND payload#>>'{result,version}' IS NOT NULL) c
                  ORDER BY version DESC,delta_fold NULLS FIRST LIMIT 1",
-                &[&dataset],
+                &[&dataset, &row.try_get::<_, &str>(0)?],
             )
             .await?;
         let (mut after, base, delta) = match folded {
@@ -513,7 +579,7 @@ impl Store {
         // Only a part the fold reads can block it.
         let blocked: bool = tx
             .query_one(
-                &format!("SELECT EXISTS(SELECT 1 FROM grad_dataset_parts WHERE {WINDOW} AND format<>'parquet')"),
+                &format!("SELECT EXISTS(SELECT 1 FROM grad_dataset_parts WHERE {WINDOW} AND (format<>'parquet' OR starts_with(key,'/encrypted/')))"),
                 &[&dataset, &head, &from.0, &from.1, &from.2],
             )
             .await?
@@ -594,9 +660,9 @@ impl Store {
             .query_one(
                 "SELECT count(*)::int4,extract(epoch FROM now()-max(finished_at))::float8 FROM grad_jobs
                  WHERE kind='dataset' AND payload->>'op'='fold' AND payload->>'dataset_id'=$1
-                   AND status='failed' AND finished_at>coalesce(
+                   AND workspace_id=$2 AND status='failed' AND finished_at>coalesce(
                      (SELECT max(created_at) FROM grad_dataset_folds WHERE dataset_id=$1),'epoch'::timestamptz)",
-                &[&dataset],
+                &[&dataset, &row.try_get::<_, &str>(0)?],
             )
             .await?;
         let count: i32 = failures.try_get(0)?;
@@ -654,15 +720,50 @@ impl Store {
         let key = text(req, "worker_key")?;
         let held = crate::queue::held_job(&tx, "dataset", worker, key).await?;
         let replay = held.is_some();
-        let id = match held {
-            Some(id) => id,
-            None => {
-                let Some(id) = self.candidate(&tx, Pool::Dataset).await? else {
-                    outcomes::commit(tx, done).await?;
-                    return Ok(None);
-                };
-                id
+        let mut skipped = Vec::new();
+        let id = loop {
+            let id = match &held {
+                Some(id) => id.clone(),
+                None => {
+                    let Some(id) = self.candidate(&tx, Pool::Dataset(&skipped)).await? else {
+                        outcomes::commit(tx, done).await?;
+                        return Ok(None);
+                    };
+                    id
+                }
+            };
+            // Never wait behind an append while holding the queue lock. Compare
+            // visibility and lockability in one snapshot so a busy owner is
+            // neither retired as foreign nor charged a lease attempt.
+            let busy: bool = tx
+                .query_one(
+                    "SELECT EXISTS (SELECT FROM grad_datasets d
+                   WHERE d.id=j.payload->>'dataset_id' AND d.workspace_id=j.workspace_id)
+                 AND NOT EXISTS (SELECT FROM grad_datasets d
+                   WHERE d.id=j.payload->>'dataset_id' AND d.workspace_id=j.workspace_id
+                   FOR NO KEY UPDATE SKIP LOCKED)
+                 FROM grad_jobs j WHERE j.id=$1",
+                    &[&id],
+                )
+                .await?
+                .try_get(0)?;
+            if !busy {
+                break id;
             }
+            if replay {
+                // held_job locked this worker's live attempt. Renew only its
+                // lease until we can recheck ownership and return the plan.
+                tx.execute(
+                    "UPDATE grad_jobs SET lease_seconds=$2,updated_at=now(),
+                       lease_expires_at=greatest(lease_expires_at,now()+make_interval(secs=>$2::int))
+                     WHERE id=$1 AND payload->>'op'='fold'",
+                    &[&id, &lease],
+                )
+                .await?;
+                outcomes::commit(tx, done).await?;
+                return Ok(None);
+            }
+            skipped.push(id);
         };
         let row = tx
             .query_one(
@@ -690,6 +791,12 @@ impl Store {
             return Ok(None);
         }
         let dataset = text(&payload, "dataset_id")?.to_owned();
+        if let Some((_, closed)) = finish_unowned_fold(&tx, &id, &ws, &dataset).await? {
+            done.add(closed);
+            outcomes::commit(tx, done).await?;
+            timed.record();
+            return Ok(None);
+        }
         // A replayed claim gets the fold its attempt already holds: planning it
         // again could name a later version than the one the worker is folding.
         let planned = payload
@@ -698,6 +805,7 @@ impl Store {
             .map(|f| serde_json::from_value::<FoldInput>(f.clone()))
             .transpose()
             .map_err(|_| StoreError::InvalidRecord)?;
+        let save_plan = planned.is_none();
         let input = match planned {
             Some(input) => input,
             None => {
@@ -710,15 +818,36 @@ impl Store {
                 let (mode, bits) = fold_plan(&input, &SETTINGS);
                 input.mode = mode.into();
                 input.bucket_bits = bits;
-                let fold = serde_json::to_value(&input).map_err(|_| StoreError::InvalidRecord)?;
-                tx.execute(
-                    "UPDATE grad_jobs SET payload=payload||jsonb_build_object('fold',$2::jsonb) WHERE id=$1",
-                    &[&id, &fold],
-                )
-                .await?;
                 input
             }
         };
+        if input
+            .check_keys(self.objects.as_ref(), &ws, &dataset)
+            .is_err()
+        {
+            // Retire this job without aborting the worker's other claim kinds.
+            done.add(
+                finish(
+                    &tx,
+                    &id,
+                    "failed",
+                    Some("Invalid dataset input"),
+                    Failure::JobError,
+                )
+                .await?,
+            );
+            outcomes::commit(tx, done).await?;
+            timed.record();
+            return Ok(None);
+        }
+        if save_plan {
+            let fold = serde_json::to_value(&input).map_err(|_| StoreError::InvalidRecord)?;
+            tx.execute(
+                "UPDATE grad_jobs SET payload=payload||jsonb_build_object('fold',$2::jsonb) WHERE id=$1",
+                &[&id, &fold],
+            )
+            .await?;
+        }
         outcomes::commit(tx, done).await?;
         timed.record();
         let (mode, bits) = (input.mode.as_str(), input.bucket_bits);
@@ -864,8 +993,10 @@ impl Store {
             .db()
             .await?
             .query_opt(
-                "SELECT payload->'fold' FROM grad_jobs WHERE id=$1 AND kind='dataset' AND payload->>'op'='fold'
-                   AND attempt=$2 AND worker_key=$3 AND status='running' AND lease_expires_at>now()",
+                "SELECT payload->'fold',workspace_id,payload->>'dataset_id' FROM grad_jobs WHERE id=$1 AND kind='dataset' AND payload->>'op'='fold'
+                   AND attempt=$2 AND worker_key=$3 AND status='running' AND lease_expires_at>now()
+                   AND EXISTS (SELECT FROM grad_datasets d WHERE d.id=grad_jobs.payload->>'dataset_id'
+                               AND d.workspace_id=grad_jobs.workspace_id)",
                 &[&id, &attempt, &key],
             )
             .await?
@@ -876,6 +1007,7 @@ impl Store {
             .ok_or(StoreError::Conflict)?;
         let input: FoldInput =
             serde_json::from_value(fold).map_err(|_| StoreError::InvalidRecord)?;
+        input.check_keys(self.objects.as_ref(), row.try_get(1)?, row.try_get(2)?)?;
         let base = input.base.as_ref();
         Ok(json!({
             "format": "grad.dataset/2", "version": input.version,
@@ -928,6 +1060,13 @@ impl Store {
             Err(e) => return Err(e),
         };
         let payload: Value = job.try_get(0)?;
+        let dataset = text(&payload, "dataset_id")?;
+        if let Some((status, closed)) =
+            finish_unowned_fold(&tx, id, job.try_get(2)?, dataset).await?
+        {
+            outcomes::commit(tx, closed).await?;
+            return Ok(fold_response(id, status));
+        }
         // A plan this server can't read (one an older server stored) still
         // lets its worker fail or abandon the attempt; only a commit needs it.
         let input = payload
@@ -938,7 +1077,15 @@ impl Store {
         let mut continuing = false;
         let done;
         let status = match (status, input, result) {
-            ("completed", Some(input), Some(result)) if !invalid => {
+            ("completed", Some(input), Some(result))
+                if !invalid
+                    && job.try_get::<_, &str>(2)? == ws
+                    && payload["dataset_id"].as_str().is_some_and(|dataset| {
+                        input
+                            .check_keys(self.objects.as_ref(), &ws, dataset)
+                            .is_ok()
+                    }) =>
+            {
                 // The orphan sweep keeps a running attempt's uploads, and this
                 // transaction closes the job and records its files together,
                 // so they need no lock of their own (one per file filled
@@ -948,7 +1095,13 @@ impl Store {
                 match commit_fold(&commit, &input, id, result, written).await {
                     Ok(applied) => {
                         if applied {
-                            retire_checkpoints(&commit, &input.dataset_id, input.version).await?;
+                            retire_checkpoints(
+                                &commit,
+                                &input.dataset_id,
+                                input.version,
+                                &input.workspace_id,
+                            )
+                            .await?;
                         }
                         commit.commit().await?;
                         done = completed;
@@ -993,7 +1146,16 @@ impl Store {
                 "failed"
             }
             ("abandoned", ..) => {
-                let next = if attempt < job.try_get::<_, i32>(1)? {
+                let untouched = req["reason"] == "compute_reclaimed" && req["unstarted"] == true;
+                if untouched {
+                    // Preserve the retry budget without reusing the lease's attempt number.
+                    tx.execute(
+                        "UPDATE grad_jobs SET max_attempts=max_attempts+1 WHERE id=$1",
+                        &[&id],
+                    )
+                    .await?;
+                }
+                let next = if untouched || attempt < job.try_get::<_, i32>(1)? {
                     "queued"
                 } else {
                     "failed"
@@ -1018,7 +1180,6 @@ impl Store {
         // whether or not it committed: their own requests found it active. A
         // failure rolls back to its savepoint, not the completion.
         if status != "queued" {
-            let dataset = text(&payload, "dataset_id")?;
             let next = tx.transaction().await?;
             match self.request_fold(&next, dataset, continuing).await {
                 Ok(_) => next.commit().await?,
@@ -1110,12 +1271,17 @@ fn fold_response(id: &str, status: &str) -> Value {
 /// Catch-up jobs store temporary checkpoints. A later commit replaces them,
 /// even when it shares their base. Published versions remain immutable and
 /// pin their own files until the version itself is removed.
-async fn retire_checkpoints(tx: &Transaction<'_>, dataset: &str, version: i32) -> Result<()> {
+async fn retire_checkpoints(
+    tx: &Transaction<'_>,
+    dataset: &str,
+    version: i32,
+    ws: &str,
+) -> Result<()> {
     tx.execute(
         "UPDATE grad_jobs SET payload=payload-'result'
-         WHERE kind='dataset' AND status='completed' AND payload->>'op'='fold'
+         WHERE kind='dataset' AND status='completed' AND workspace_id=$3 AND payload->>'op'='fold'
            AND payload->>'dataset_id'=$1 AND (payload#>>'{result,version}')::int<$2",
-        &[&dataset, &version],
+        &[&dataset, &version, &ws],
     )
     .await?;
     // Cascading file rows releases only unreferenced keys to the orphan sweep.
@@ -1124,11 +1290,11 @@ async fn retire_checkpoints(tx: &Transaction<'_>, dataset: &str, version: i32) -
            SELECT unnest(ARRAY[base_fold,delta_fold]) AS id FROM grad_dataset_versions WHERE dataset_id=$1
            UNION ALL
            SELECT unnest(ARRAY[payload#>>'{result,base_fold}',payload#>>'{result,delta_fold}'])
-             FROM grad_jobs WHERE kind='dataset' AND status='completed'
+             FROM grad_jobs WHERE kind='dataset' AND status='completed' AND workspace_id=$3
                AND payload->>'op'='fold' AND payload->>'dataset_id'=$1)
          DELETE FROM grad_dataset_folds f WHERE f.dataset_id=$1 AND f.version<$2
            AND NOT EXISTS (SELECT FROM pinned WHERE pinned.id=f.id)",
-        &[&dataset, &version],
+        &[&dataset, &version, &ws],
     )
     .await?;
     Ok(())
@@ -1189,7 +1355,7 @@ async fn commit_fold(
     // its inline order, so a fold of it only records a checkpoint.
     let Some(dataset) = tx
         .query_opt(
-            "SELECT ready_version FROM grad_datasets WHERE id=$1 FOR UPDATE",
+            "SELECT ready_version,workspace_id FROM grad_datasets WHERE id=$1 FOR NO KEY UPDATE",
             &[&input.dataset_id],
         )
         .await?
@@ -1197,6 +1363,9 @@ async fn commit_fold(
         // Deleted while it ran: nothing to commit to.
         return Ok(false);
     };
+    if dataset.try_get::<_, &str>(1)? != input.workspace_id {
+        return Err(StoreError::InvalidRecord);
+    }
     let published: i32 = dataset.try_get(0)?;
     // A version an older writer committed without a state row gets one: a
     // fold that ends there must still commit, not be retried for ever.
@@ -1218,8 +1387,8 @@ async fn commit_fold(
     let caught_up: bool = tx
         .query_one(
             "SELECT EXISTS(SELECT 1 FROM grad_jobs WHERE kind='dataset' AND payload->>'op'='fold'
-               AND status='completed' AND payload->>'dataset_id'=$1 AND (payload#>>'{result,version}')::int=$2)",
-            &[&input.dataset_id, &input.version],
+               AND status='completed' AND workspace_id=$3 AND payload->>'dataset_id'=$1 AND (payload#>>'{result,version}')::int=$2)",
+            &[&input.dataset_id, &input.version, &input.workspace_id],
         )
         .await?
         .try_get(0)?;
@@ -1324,8 +1493,9 @@ async fn commit_fold(
     .await?;
     crate::imports::publish_benchmark(tx, &input.dataset_id, published, input.version).await?;
     tx.execute(
-        "UPDATE grad_datasets SET ready_version=greatest(ready_version,$2),
-           record_count=$3 WHERE id=$1",
+        "UPDATE grad_datasets d SET ready_version=greatest(d.ready_version,$2),
+           record_count=$3, updated_at=now(), metadata=d.metadata || coalesce(v.import_metadata,'{}')
+         FROM grad_dataset_versions v WHERE d.id=$1 AND v.dataset_id=d.id AND v.version=$2",
         &[&input.dataset_id, &input.version, &records],
     )
     .await?;
@@ -1368,6 +1538,34 @@ mod tests {
             mode: String::new(),
             bucket_bits: 0,
         }
+    }
+
+    #[test]
+    fn fold_links_require_the_leased_workspace_and_dataset() {
+        let mut plan = input(Some(1), 1, vec![part(2, 1)]);
+        let part_key = |ws: &str| format!("ws/{ws}/part");
+        plan.parts[0].key = part_key("w");
+        assert!(plan.check_keys(None, "w", "d").is_ok());
+        assert!(plan.check_keys(None, "other", "d").is_err());
+        assert!(plan.check_keys(None, "w", "other").is_err());
+        plan.parts[0].key = part_key("foreign");
+        assert!(plan.check_keys(None, "w", "d").is_err());
+        plan.parts.clear();
+        let foreign = FoldFile {
+            key: "ws/foreign/file".into(),
+            bucket: 0,
+            ordinal: 0,
+            rows: 1,
+            records: 1,
+            bytes: 1,
+            min_ts: None,
+            max_ts: None,
+        };
+        plan.base.as_mut().unwrap().files.push(foreign.clone());
+        assert!(plan.check_keys(None, "w", "d").is_err());
+        plan.base = None;
+        plan.delta.as_mut().unwrap().files.push(foreign);
+        assert!(plan.check_keys(None, "w", "d").is_err());
     }
 
     #[test]

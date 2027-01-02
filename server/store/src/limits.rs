@@ -46,7 +46,7 @@ pub(crate) enum Pool<'a> {
     Trainer(&'a crate::WorkerCapabilities),
     /// Dataset folds run on the import workers, with a per-workspace cap of
     /// the same size as imports' (counted separately).
-    Dataset,
+    Dataset(&'a [String]),
 }
 
 impl Store {
@@ -74,6 +74,18 @@ impl Store {
         ws: &str,
         kind: &'static str,
     ) -> Result<(), StoreError> {
+        self.check_queue(tx, ws, kind, None).await
+    }
+
+    /// Offline machines can wait indefinitely. Bound their backlog per owner
+    /// without consuming the shared workspace queue.
+    pub(crate) async fn check_queue(
+        &self,
+        tx: &Transaction<'_>,
+        ws: &str,
+        kind: &'static str,
+        private_owner: Option<&str>,
+    ) -> Result<(), StoreError> {
         tx.query_one(
             "SELECT pg_advisory_xact_lock(72419031, hashtext($1))",
             &[&ws],
@@ -83,8 +95,12 @@ impl Store {
         let queued: i64 = tx
             .query_one(
                 "SELECT count(*) FROM grad_jobs WHERE workspace_id=$1
-             AND kind IN ('train','import','eval') AND status='queued'",
-                &[&ws],
+             AND kind IN ('train','import','eval') AND status='queued'
+             AND (kind<>'train' OR NOT (payload ? 'encrypted_resume'))
+             AND CASE WHEN payload->>'executor'='registered' THEN payload->>'owner'
+                      WHEN kind='import' THEN payload->>'private_owner'
+                 END IS NOT DISTINCT FROM $2::text",
+                &[&ws, &private_owner],
             )
             .await?
             .get(0);
@@ -107,13 +123,17 @@ impl Store {
         pool: Pool<'_>,
     ) -> Result<Option<String>, StoreError> {
         let local = matches!(pool, Pool::LocalTrain);
+        let skipped: &[String] = match pool {
+            Pool::Dataset(ids) => ids,
+            _ => &[],
+        };
         let (kind, cap, worker) = match pool {
             Pool::Train(worker) => ("train", self.limits.train, Some(worker)),
             Pool::Trainer(worker) => ("trainer", self.limits.trainer, Some(worker)),
             Pool::LocalTrain => ("train", self.limits.train, None),
             Pool::Import => ("import", self.limits.import, None),
             Pool::Eval => ("eval", self.limits.eval, None),
-            Pool::Dataset => ("dataset", self.limits.import, None),
+            Pool::Dataset(_) => ("dataset", self.limits.import, None),
         };
         let recipes = worker.and_then(|w| w.recipes.as_deref());
         let models = worker.and_then(|w| w.models.as_deref());
@@ -151,8 +171,10 @@ impl Store {
             &models,
             &gpus,
             &encoder_trainer,
+            &skipped,
         ];
-        if tx.query_opt(LOCK, params).await?.is_none() {
+        // After skipping a busy fold this transaction already holds the kind lock.
+        if skipped.is_empty() && tx.query_opt(LOCK, params).await?.is_none() {
             return Ok(None);
         }
         let row = tx.query_opt(PICK, params).await?;

@@ -15,6 +15,7 @@ async fn every_claim_function_counts_its_kind() {
     let Ok(url) = std::env::var("GRAD_TEST_DATABASE_URL") else {
         return;
     };
+    grad_test_stack::enable_test_metrics();
     let (db, conn) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
         .await
         .unwrap();
@@ -59,7 +60,12 @@ async fn scrape(url: &str, storage: &std::path::Path) -> String {
         .unwrap();
     let text = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
-            if let Ok(res) = http.get(format!("http://{addr}/metrics")).send().await {
+            if let Ok(res) = http
+                .get(format!("http://{addr}/metrics"))
+                .bearer_auth(grad_test_stack::METRICS_TOKEN)
+                .send()
+                .await
+            {
                 break res.text().await.unwrap();
             }
             tokio::time::sleep(Duration::from_millis(50)).await;

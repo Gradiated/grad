@@ -206,7 +206,7 @@ async fn check_server(client_res: &Result<Client, SdkError>) -> Check {
         Ok(v) => v,
         Err(e) => {
             let hint = if is_local {
-                "Start the local stack with `grad local up` (or check `grad local status`)."
+                "Open your local workspace with `grad --profile local ui`."
             } else {
                 "Verify --base-url / GRADIATED_BASE_URL and server reachability."
             };
@@ -253,7 +253,7 @@ async fn check_server(client_res: &Result<Client, SdkError>) -> Check {
             "server",
             format!("ready in {} ms{}, but auth failed: {}", ms, ver, e),
             if is_local {
-                "Run `export GRADIATED_PROFILE=local` or `grad local reset`."
+                "Check the local profile or restart the workspace with `grad ui --stop` and `grad --profile local ui`."
             } else {
                 "Run `grad login` or create a new key with `grad keys create`."
             },
@@ -261,7 +261,7 @@ async fn check_server(client_res: &Result<Client, SdkError>) -> Check {
         Err(e) if e.code() == "cloud_training_unavailable" => Check::warn(
             "server",
             format!("{} does not serve training yet", cfg.base_url),
-            "Run `grad local up -d && export GRADIATED_PROFILE=local` for a local stack.",
+            "Run `grad --profile local ui` for the local workspace.",
         ),
         Err(e) => Check::fail(
             "server",
@@ -269,7 +269,7 @@ async fn check_server(client_res: &Result<Client, SdkError>) -> Check {
                 "ready in {} ms{}, but /v1/base-models failed: {}",
                 ms, ver, e
             ),
-            "Check server logs (`grad local logs`).",
+            "Check the server logs.",
         ),
     }
 }
@@ -289,6 +289,13 @@ async fn run_cmd(bin: &str, args: &[&str]) -> Option<(bool, String)> {
 }
 
 fn check_local() -> Check {
+    if let Err(e) = std::net::TcpListener::bind(("127.0.0.1", 0)) {
+        return Check::fail(
+            "local",
+            format!("Cannot listen on loopback: {e}"),
+            "Allow local network listeners for the workspace and grad serve.",
+        );
+    }
     match crate::local::running() {
         Ok(Some(server)) => Check::pass(
             "local",
@@ -299,8 +306,22 @@ fn check_local() -> Check {
                 server.pid
             ),
         ),
-        Ok(None) => Check::pass("local", "Local server stopped"),
-        Err(e) => Check::warn("local", e.message, "Run `grad local status` for details."),
+        Ok(None) => match crate::local::check_database() {
+            Ok(()) => Check::pass("local", "SQLite workspace starts on demand · loopback available"),
+            Err(e) if e.code == "workspace_busy" => Check::warn(
+                "local", e.message, "Wait for the other workspace operation to finish.",
+            ),
+            Err(e) => Check::fail(
+                "local",
+                e.message,
+                "Check file permissions. If damaged, back up the workspace directory before restoring from a known good copy.",
+            ),
+        },
+        Err(e) => Check::warn(
+            "local",
+            e.message,
+            "Check the local workspace directory permissions.",
+        ),
     }
 }
 
@@ -380,6 +401,31 @@ fn evaluate_host(
     }
 }
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn metal_available() -> bool {
+    use std::ffi::c_void;
+    #[link(name = "Metal", kind = "framework")]
+    extern "C" {
+        fn MTLCopyAllDevices() -> *const c_void;
+    }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFArrayGetCount(array: *const c_void) -> isize;
+        fn CFRelease(value: *const c_void);
+    }
+    // SAFETY: MTLCopyAllDevices returns an owned NSArray, toll-free bridged
+    // to CFArray. Inspect only a non-null array and release it exactly once.
+    unsafe {
+        let devices = MTLCopyAllDevices();
+        if devices.is_null() {
+            return false;
+        }
+        let count = CFArrayGetCount(devices);
+        CFRelease(devices);
+        count > 0
+    }
+}
+
 async fn check_host() -> Check {
     let disk = run_cmd("df", &["-Pk", "."])
         .await
@@ -411,8 +457,19 @@ async fn check_host() -> Check {
     .unwrap_or_default();
 
     let nvidia = !gpus.is_empty();
-    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-        gpus.push("Apple Silicon (Metal)".into());
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if metal_available() {
+        gpus.push(format!("{} (Metal)", crate::native::HARDWARE.cpu_model));
+    } else {
+        let host = evaluate_host(disk, shm, &gpus, nvidia);
+        return Check::warn(
+            "host",
+            format!("{} · no accessible Metal device", host.detail),
+            format!(
+                "{}Check GPU access in this terminal or sandbox before training.",
+                host.hint.map(|s| format!("{s} ")).unwrap_or_default()
+            ),
+        );
     }
     if std::path::Path::new("/dev/kfd").exists() {
         gpus.push("AMD /dev/kfd detected (ROCm)".into());

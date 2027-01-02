@@ -1226,11 +1226,11 @@ fn cloud_login_follows_the_products_rules_refreshes_and_deploys_through_grad_ser
                 "organization_slug": "acme" }),
             ),
             ("POST", p)
-                if p == format!("/api/v1/workspaces/{}/tasks/ticket-triage/versions", WS) =>
+                if p == format!("/api/v1/workspaces/{}/models/ticket-triage/versions", WS) =>
             {
                 Reply::json(
                     200,
-                    json!({ "id": "v1", "name": "2026-12-03-1", "task": "ticket-triage",
+                    json!({ "id": "v1", "name": "2026-12-03-1", "model": "ticket-triage",
                     "base_model_id": "gradiated/linden-1", "status": "available", "is_production": false,
                     "created_at": "2026-12-03T10:01:00.000Z", "adapter": {},
                     "qualification": { "outcome": "passed" } }),
@@ -1391,7 +1391,7 @@ fn cloud_login_follows_the_products_rules_refreshes_and_deploys_through_grad_ser
     let direct = srv
         .last(
             "POST",
-            &format!("/api/v1/workspaces/{}/tasks/ticket-triage/versions", WS),
+            &format!("/api/v1/workspaces/{}/models/ticket-triage/versions", WS),
         )
         .unwrap();
     assert!(direct

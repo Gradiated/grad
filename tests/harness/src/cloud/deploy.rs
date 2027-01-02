@@ -57,7 +57,9 @@ impl Deployments {
             return problem(404, "not_found");
         }
         let playground = method == Method::POST && path == ["playground-credentials"];
-        let scope = if method == Method::GET || playground {
+        let scope = if playground {
+            "playground:issue"
+        } else if method == Method::GET {
             "models:read"
         } else {
             "models:deploy"
@@ -89,7 +91,7 @@ impl Deployments {
         let [kind, name, tail @ ..] = path else {
             return problem(404, "not_found");
         };
-        if kind != "tasks" {
+        if kind != "models" {
             return problem(404, "not_found");
         }
         let key = (workspace.clone(), name.clone());
@@ -110,7 +112,7 @@ impl Deployments {
             }
             let entry = json!({"id":Uuid::new_v4().to_string(), "name":body["name"].as_str().unwrap_or(version),
                 "task":name, "artifact":artifact, "status":"available", "is_production":false,
-                "adapter":{"format":"lora","source":{"artifact_id":artifact}}, "qualification":{"outcome":"passed"}});
+                "adapter":{"format":"lora","source":{"artifact_id":artifact,"sha256":"f".repeat(64)}}, "qualification":{"outcome":"passed"}});
             task.versions.push(entry.clone());
             return reply(201, entry);
         }

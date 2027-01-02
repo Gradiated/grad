@@ -311,6 +311,7 @@ const MAX_LOG: usize = 500;
 /// View state of one followed run.
 pub struct Model {
     run: Run,
+    workspace_endpoint: bool,
     samples: Vec<Sample>,
     checkpoints: Vec<Checkpoint>,
     log: VecDeque<LogLine>,
@@ -347,6 +348,7 @@ impl Model {
     pub fn new(run: Run, now: i64) -> Self {
         let started = parse_ts(&run.created_at).unwrap_or(now);
         let mut m = Model {
+            workspace_endpoint: false,
             samples: Vec::new(),
             checkpoints: Vec::new(),
             log: VecDeque::new(),
@@ -819,7 +821,12 @@ impl Model {
 
     fn eta(&self) -> Option<i64> {
         let left = self.run.total_steps - self.run.current_step;
-        if left <= 0 || self.run.status != RunStatus::Running {
+        if self.workspace_endpoint
+            || self.run.local_workspace == Some(true)
+            || self.run.compute.as_deref() == Some("local")
+            || left <= 0
+            || self.run.status != RunStatus::Running
+        {
             return None;
         }
         self.rate(|w| w.1).map(|r| (left as f64 / r).ceil() as i64)
@@ -2155,6 +2162,14 @@ fn now_epoch() -> i64 {
 
 /// Follow `run` full-screen until it finishes, the user detaches, or `timeout`.
 pub async fn follow(c: &Client, run: &Run, timeout: Duration) -> Result<Outcome, CliError> {
+    let mut model = Model::new(run.clone(), now_epoch());
+    // Hide the ETA until the legacy check completes. The dashboard and its
+    // timeout run concurrently with the probe, which is dropped on detach.
+    let mut probing =
+        run.local_workspace.is_none() && run.compute.is_none() && run.workspace_id == "local";
+    model.workspace_endpoint = probing;
+    let probe = crate::local::legacy_workspace(c);
+    tokio::pin!(probe);
     let mut term = Term::enter()?;
     let (tx, mut rx) = unbounded_channel::<Msg>();
     let polling = Arc::new(AtomicBool::new(false));
@@ -2185,7 +2200,6 @@ pub async fn follow(c: &Client, run: &Run, timeout: Duration) -> Result<Outcome,
             }
         })
     };
-    let mut model = Model::new(run.clone(), now_epoch());
     let mut ticker = tokio::time::interval(Duration::from_millis(200));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let deadline = Instant::now() + timeout;
@@ -2198,6 +2212,11 @@ pub async fn follow(c: &Client, run: &Run, timeout: Duration) -> Result<Outcome,
         let first = tokio::select! {
             _ = ticker.tick() => None,
             msg = rx.recv() => msg,
+            local = &mut probe, if probing => {
+                probing = false;
+                model.workspace_endpoint = local;
+                None
+            }
         };
         model.tick(now_epoch());
         if Instant::now() >= deadline {

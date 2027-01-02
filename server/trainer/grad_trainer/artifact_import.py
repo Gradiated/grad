@@ -112,7 +112,7 @@ RECIPE_KINDS = {
 #: Pickle weights a loader would torch.load: refused, with the safetensors file to send instead.
 _PICKLES = (".bin", ".pt", ".pth", ".pkl", ".ckpt")
 #: Decoder layouts whose linear layers (and their shapes) follow from config.json.
-_DECODERS = ("qwen3", "qwen2", "llama", "mistral")
+_DECODERS = ("qwen3_5", "qwen3", "qwen2", "llama", "mistral")
 _ATTENTION = ("q_proj", "k_proj", "v_proj", "o_proj")
 _DTYPE_BYTES = {"F64": 8, "F32": 4, "F16": 2, "BF16": 2, "I64": 8, "I32": 4, "I16": 2, "I8": 1, "U8": 1, "BOOL": 1}
 _INKLING_TENSOR = re.compile(
@@ -348,13 +348,16 @@ def decoder_modules(base: ResolvedModel, config: dict[str, Any]) -> dict[str, tu
             "config.json",
             f"the base {base.model_id} has model_type {model_type!r}; LoRA imports support {', '.join(_DECODERS)} bases",
         )
+    if model_type == "qwen3_5":
+        config = config["text_config"]
     hidden = int(config["hidden_size"])
     heads = int(config["num_attention_heads"])
     kv = int(config.get("num_key_value_heads") or heads)
     head_dim = int(config.get("head_dim") or hidden // heads)
     inter = int(config["intermediate_size"])
     return {
-        "q_proj": (hidden, heads * head_dim),
+        # Qwen3.5 projects a per-head output gate alongside each query.
+        "q_proj": (hidden, heads * head_dim * (2 if model_type == "qwen3_5" else 1)),
         "k_proj": (hidden, kv * head_dim),
         "v_proj": (hidden, kv * head_dim),
         "o_proj": (heads * head_dim, hidden),
@@ -403,7 +406,8 @@ def check_lora(root: Path, base: ResolvedModel, config: dict[str, Any]) -> dict[
     inkling = config.get("model_type") == "inkling2_loop"
     if inkling and (rank > 32 or cfg.get("fan_in_fan_out")):
         raise InvalidArtifact(name, "Inkling requires standard attention LoRA with rank at most 32")
-    text = config["text_config"] if inkling else config
+    qwen35 = config.get("model_type") == "qwen3_5"
+    text = config["text_config"] if inkling or qwen35 else config
     layers = int(text["num_hidden_layers"])
 
     weights = "adapter_model.safetensors"
@@ -412,12 +416,23 @@ def check_lora(root: Path, base: ResolvedModel, config: dict[str, Any]) -> dict[
     for tensor, info in header.items():
         if tensor == "__metadata__":
             continue
-        match = (_INKLING_TENSOR if inkling else _LORA_TENSOR).fullmatch(tensor)
+        key = tensor
+        if qwen35:
+            # Only the language backbone is importable, never the vision tower.
+            prefix = "base_model.model.model.language_model.layers."
+            if not key.startswith(prefix):
+                raise InvalidArtifact(weights, f"unexpected tensor {tensor!r}")
+            key = "base_model.model.model.layers." + key.removeprefix(prefix)
+        match = (_INKLING_TENSOR if inkling else _LORA_TENSOR).fullmatch(key)
         if not match:
             raise InvalidArtifact(weights, f"unexpected tensor {tensor!r}")
         layer, group, module, side = int(match[1]), match[2], match[3], match[4]
         if layer >= layers:
             raise InvalidArtifact(weights, f"{tensor} is for layer {layer}, but {base.model_id} has {layers} layers")
+        if qwen35 and group == "self_attn":
+            types = text.get("layer_types")
+            if not isinstance(types, list) or layer >= len(types) or types[layer] != "full_attention":
+                raise InvalidArtifact(weights, f"{tensor} is not on a full attention layer")
         if module not in targets or group != ("self_attn" if inkling or module in _ATTENTION else "mlp"):
             raise InvalidArtifact(weights, f"{tensor} is not one of the target modules {targets}")
         if info["dtype"] not in ("F32", "F16", "BF16"):
@@ -429,6 +444,8 @@ def check_lora(root: Path, base: ResolvedModel, config: dict[str, Any]) -> dict[
                 weights,
                 f"{tensor} has shape {list(info['shape'])}, expected {expected} (r={rank}; {base.model_id} hidden_size={text['hidden_size']})",
             )
+        if qwen35 and (layer, module, side) in seen:
+            raise InvalidArtifact(weights, f"Duplicate Qwen3.5 tensor {tensor}")
         if inkling and (layer, module, side) in seen:
             raise InvalidArtifact(weights, f"Duplicate Inkling tensor {tensor}")
         seen.add((layer, module, side))

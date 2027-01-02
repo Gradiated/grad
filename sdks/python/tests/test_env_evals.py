@@ -10,6 +10,7 @@ import tempfile
 import threading
 import time
 import unittest
+from dataclasses import replace
 from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
@@ -636,6 +637,38 @@ class EnvEvalClient(unittest.TestCase):
             self.assertEqual(rollouts.call_args.kwargs["max_turns"], 2)
             self.assertEqual(rollouts.call_args.kwargs["reasoning_effort"], "medium")
 
+    def test_per_task_max_turns_survives_eval_upload_and_resume(self) -> None:
+        tasks = [replace(TASKS[0], max_turns=1), replace(TASKS[1], max_turns=3)]
+        for resume in (False, True):
+            server = FakeEnvEvalServer()
+            client, _ = wire_env_eval_client(server)
+            policy = CalcPolicy()
+            ev = client.evals.create(env=calc_env(), tasks=tasks, models=[policy], idempotency_key="mixed-limits")
+            records = next(iter(server.datasets.values()))
+            self.assertEqual([record["metadata"]["_grad_task_max_turns"] for record in records], [1, 3])
+            for record in records:
+                self.assertNotIn("max_turns", record)  # DatasetRecord rejects unknown top-level fields.
+            if resume:
+                ev = client.evals.resume(ev.id, env=calc_env(), models=[policy])
+            ev.wait()
+            rows = sorted(server.outputs[ev.id].values(), key=lambda row: row["task_index"])
+            self.assertEqual(
+                [(row["trajectory"]["turns"], row["trajectory"]["finish_reason"], row["scores"]) for row in rows],
+                [(1, "max_turns", {"correct": 0.0}), (2, "done", {"correct": 1.0})],
+            )
+
+    def test_task_turn_limit_is_part_of_the_upload_identity(self) -> None:
+        server = FakeEnvEvalServer()
+        client, _ = wire_env_eval_client(server)
+        for limit in (1, 1, 3):
+            client.evals.create(
+                env=calc_env(), tasks=[replace(TASKS[0], max_turns=limit)],
+                models=[CalcPolicy()], idempotency_key="retry",
+            )
+        first, retry, changed = [body["dataset"] for body in server.create_bodies]
+        self.assertEqual(first, retry)
+        self.assertNotEqual(first, changed)
+
     def test_confirmed_pin_survives_incomplete_refresh_but_rejects_conflict(self) -> None:
         server = FakeEnvEvalServer(datasets={"calc": [{"prompt": "1+1", "expected_output": "2"}]})
         client, _ = wire_env_eval_client(server)
@@ -876,12 +909,14 @@ class EnvEvalClient(unittest.TestCase):
 
     def test_group_scorer_resume_reconstructs_partially_posted_group(self) -> None:
         records = [{"id": t.id, "prompt": t.prompt, "expected_output": t.expected_output} for t in TASKS[:1]]
+        records[0]["metadata"] = {"max_turns": 9, "_grad_task_max_turns": 3}
         server = FakeEnvEvalServer(datasets={"calc": records})
         client, _ = wire_env_eval_client(server)
 
         seen_groups: list[list[tuple[int | None, str]]] = []
 
         def consensus(trajs: list[Trajectory]) -> list[float]:
+            self.assertEqual([t.metadata for t in trajs], [{"max_turns": 9}] * 3)
             seen_groups.append([(t.sample_index, t.text) for t in trajs])
             texts = [t.text for t in trajs]
             return [texts.count(t.text) / len(trajs) for t in trajs]
@@ -898,7 +933,8 @@ class EnvEvalClient(unittest.TestCase):
             "task_index": 0,
             "task_id": records[0]["id"],
             "sample_index": 0,
-            "record": records[0],
+            # A posted output can have arbitrary extra fields, unlike a dataset task.
+            "record": {**records[0], "seed": "fixture-42", "messages": ["stored text"]},
             "input": [{"role": "user", "content": records[0]["prompt"]}],
             "output": "prior-answer",
             "expected_output": records[0]["expected_output"],
@@ -919,6 +955,7 @@ class EnvEvalClient(unittest.TestCase):
         resumed = client.evals.create(env=env, dataset="calc", models=[p], samples=3, seed=1, idempotency_key="grp-resume-1").wait()
         self.assertEqual(resumed.status, "completed")
         # GroupScorer must have seen ALL 3 samples (including reconstructed sample 0!) in order [0, 1, 2].
+        self.assertEqual(records[0]["metadata"], {"max_turns": 9, "_grad_task_max_turns": 3})
         self.assertEqual(len(seen_groups), 1)
         self.assertEqual([idx for idx, _ in seen_groups[0]], [0, 1, 2])
         self.assertEqual(seen_groups[0][0][1], "prior-answer")

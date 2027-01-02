@@ -46,6 +46,17 @@ pub struct Config {
     pub(crate) port: u16,
 }
 
+// A present but unreadable delegation setting must fail validation just like
+// an empty path. Runtime credential routing also checks for presence.
+fn environment(key: &str) -> Option<String> {
+    match key {
+        "GRAD_CLOUD_DELEGATION_ASSERTION_FILE" | "GRAD_CLOUD_DELEGATION_CA_FILE" => {
+            env::var_os(key).map(|value| value.into_string().unwrap_or_default())
+        }
+        _ => env::var(key).ok(),
+    }
+}
+
 impl Config {
     pub fn new(database_url: String, admin_hash_hex: &str) -> Result<Self, ServerError> {
         if database_url.trim().is_empty() {
@@ -103,6 +114,15 @@ impl Config {
         self
     }
 
+    pub(crate) fn validate_worker(&self) -> Result<(), ServerError> {
+        if self.worker && self.cloud.is_some() {
+            return Err(Invalid(
+                "GRAD_LOCAL_WORKER cannot run in Cloud mode. Configure separate training and import workers.",
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) fn local_notice(&self) -> Option<String> {
         if !self.worker {
             return None;
@@ -126,12 +146,12 @@ impl Config {
     }
 
     pub fn from_env() -> Result<Self, ServerError> {
-        Self::read(|key| env::var(key).ok())
+        Self::read(environment)
     }
 
     /// Use a provisioned database without exporting its URL to child processes.
     pub fn local_from_env(database_url: String) -> Result<Self, ServerError> {
-        Self::local_settings(database_url, |key| env::var(key).ok())
+        Self::local_settings(database_url, environment)
     }
 
     fn local_settings(
@@ -228,6 +248,12 @@ impl Config {
         }
         if cloud {
             config.cloud = Some(std::sync::Arc::new(crate::cloud::Cloud::read(&value)?));
+        } else if value("GRAD_CLOUD_DELEGATION_ASSERTION_FILE").is_some()
+            || value("GRAD_CLOUD_DELEGATION_CA_FILE").is_some()
+        {
+            return Err(Invalid(
+                "Private deployment exchange requires AUTH_MODE=cloud",
+            ));
         }
         config.workers = crate::auth::worker_keys(&value)?;
         if let Some(raw) = value("GRAD_PUBLIC_URL") {
@@ -285,6 +311,7 @@ impl Config {
         config.include_dev = flag("GRAD_DEV_MODELS", false)?;
         config.migrate = flag("MIGRATE_ON_BOOT", true)?;
         config.worker = flag("GRAD_LOCAL_WORKER", false)?;
+        config.validate_worker()?;
         config.device = value("GRAD_TRAINER_DEVICE");
         if config.worker {
             if let Some(raw) = value("GRAD_LOCAL_DEVICE_INFO") {
@@ -319,6 +346,25 @@ mod tests {
                 .unwrap();
             assert_eq!(config.redis_required, url == Some("redis://valkey"));
         }
+    }
+
+    #[tokio::test]
+    async fn cloud_rejects_embedded_workers() {
+        let read = |worker: &str| {
+            Config::read(|key| match key {
+                "AUTH_MODE" => Some("cloud".into()),
+                "DATABASE_URL" | "GRAD_CLOUD_AUTH_DATABASE_URL" => {
+                    Some("postgres://localhost/unused".into())
+                }
+                "GRAD_CLOUD_JWT_ISSUER" => Some("https://issuer.test".into()),
+                "GRAD_CLOUD_JWKS_URL" => Some("https://issuer.test/keys".into()),
+                "GRAD_LOCAL_WORKER" => Some(worker.into()),
+                _ => None,
+            })
+        };
+        assert!(matches!(read("1"), Err(Invalid(msg)) if msg.contains("GRAD_LOCAL_WORKER")));
+        let config = read("0").unwrap();
+        assert!(config.with_worker(true).validate_worker().is_err());
     }
 
     #[test]
@@ -381,6 +427,14 @@ mod tests {
             ("MAINTENANCE_INTERVAL_MS", "99"),
             ("AUTH_MODE", "invalid"),
             ("AUTH_MODE", "cloud"),
+            (
+                "GRAD_CLOUD_DELEGATION_ASSERTION_FILE",
+                "/var/run/delegation/token",
+            ),
+            (
+                "GRAD_CLOUD_DELEGATION_CA_FILE",
+                "/var/run/delegation/ca.crt",
+            ),
             ("ADMIN_API_KEY_HASH", "bad"),
             ("DATABASE_URL", " "),
             ("HOST", ""),

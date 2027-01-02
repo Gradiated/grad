@@ -112,6 +112,23 @@ class ChaosLiveTest(unittest.TestCase):
                 return points
         self.fail("metrics pagination did not end")
 
+    def kill_after_two_checkpoints(self, worker: subprocess.Popen[bytes], run_id: str) -> None:
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            if len(self.get(f"/v1/runs/{run_id}/checkpoints")["data"]) >= 2:
+                worker.send_signal(signal.SIGKILL)
+                worker.wait(10)
+                return
+            time.sleep(0.05)
+        self.fail(f"run {run_id} did not save two checkpoints before the deadline\n{self.why(run_id)}")
+
+    def checkpoint_tokens(self, run_id: str) -> int:
+        # SIGKILL can land after the checkpoint commits but before its asynchronous
+        # progress report arrives. The saved training state defines the resume point.
+        checkpoints = self.get(f"/v1/runs/{run_id}/checkpoints?limit=100")["data"]
+        latest = max(checkpoints, key=lambda checkpoint: checkpoint["step"])
+        return int(latest["metadata"]["tokens_total"])
+
     def new_run(self, name: str) -> str:
         body = {"dataset": "chaos", "name": name, "recipe": {"kind": "sft", "model": "test/tiny-qwen3", "batch_size": 1, "epochs": 4}}
         status, raw, _ = http(f"{self.api}/v1/runs", "POST", body)
@@ -143,18 +160,13 @@ class ChaosLiveTest(unittest.TestCase):
 
         # The chaos run: kill -9 the worker after two checkpoints, then a replica.
         run_id = self.new_run("chaos")
-        deadline = time.time() + 60
-        while len(self.get(f"/v1/runs/{run_id}/checkpoints")["data"]) < 2 and time.time() < deadline:
-            time.sleep(0.05)
-        worker.send_signal(signal.SIGKILL)
-        worker.wait(10)
+        self.kill_after_two_checkpoints(worker, run_id)
         os.kill(int(self.server.info["replicas"][0]["pid"]), signal.SIGKILL)
         time.sleep(1)
 
         at_kill = self.get(f"/v1/runs/{run_id}")
         self.assertEqual((at_kill["status"], at_kill["attempt"]), ("running", 1))
-        resume_step = max(c["step"] for c in self.get(f"/v1/runs/{run_id}/checkpoints?limit=100")["data"])
-        tokens_at_resume = next(m["tokens"] for m in self.all_metrics(run_id) if m["step"] == resume_step)
+        tokens_at_resume = self.checkpoint_tokens(run_id)
 
         self.start_worker("b")
         final = self.wait_run(run_id)
@@ -164,6 +176,7 @@ class ChaosLiveTest(unittest.TestCase):
         # Billed: attempt 1 as reported up to the kill, plus attempt 2 from the
         # checkpoint on. The checkpoint prefix is never billed twice.
         expected = at_kill["tokens_processed"] + control["tokens_processed"] - tokens_at_resume
+        self.assertGreaterEqual(final["tokens_processed"], control["tokens_processed"])
         self.assertEqual(final["tokens_processed"], expected)
         self.assertLess(final["tokens_processed"] - control["tokens_processed"], control["tokens_processed"] * 0.2)
         self.assertAlmostEqual(final["cost_usd"], final["tokens_processed"] * final["price_per_million_tokens"] / 1e6, places=6)
@@ -185,19 +198,15 @@ class ChaosLiveTest(unittest.TestCase):
         control = self.wait_run(self.new_run("control"))
         self.assertEqual((control["status"], control["attempt"]), ("completed", 1), self.why(control["id"]))
         run_id = self.new_run("restart")
-        deadline = time.time() + 60
-        while len(self.get(f"/v1/runs/{run_id}/checkpoints")["data"]) < 2 and time.time() < deadline:
-            time.sleep(0.05)
-        worker.send_signal(signal.SIGKILL)
-        worker.wait(10)
+        self.kill_after_two_checkpoints(worker, run_id)
         time.sleep(1)
         at_kill = self.get(f"/v1/runs/{run_id}")
-        resume_step = max(c["step"] for c in self.get(f"/v1/runs/{run_id}/checkpoints?limit=100")["data"])
-        tokens_at_resume = next(m["tokens"] for m in self.all_metrics(run_id) if m["step"] == resume_step)
+        tokens_at_resume = self.checkpoint_tokens(run_id)
 
         self.start_worker("b", worker_id="chaos-fixed")
         final = self.wait_run(run_id)
         self.assertEqual((final["status"], final["attempt"]), ("completed", 2), f"{final.get('last_interruption')}\n{self.why(run_id)}")
+        self.assertGreaterEqual(final["tokens_processed"], control["tokens_processed"])
         self.assertEqual(final["tokens_processed"], at_kill["tokens_processed"] + control["tokens_processed"] - tokens_at_resume)
 
 

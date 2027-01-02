@@ -78,6 +78,7 @@ async fn price_check_usage_and_heartbeat() {
     let Ok(url) = std::env::var("GRAD_TEST_DATABASE_URL") else {
         return;
     };
+    grad_test_stack::enable_test_metrics();
     let (db, conn) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
         .await
         .unwrap();
@@ -128,9 +129,6 @@ async fn exercise(url: String) {
     let key = synthetic();
     let worker = synthetic();
     for var in [
-        "METRICS_TOKEN",
-        "METRICS_PORT",
-        "METRICS_ENABLED",
         "GRAD_INFERENCE_BASE_URL",
         "GRAD_JUDGE_BASE_URL",
         "GRAD_CLOUD_GATEWAY_URL",
@@ -234,13 +232,25 @@ async fn exercise(url: String) {
     fixture.allowed.store(false, Ordering::SeqCst);
     let stop = response(action(&format!("{id}/heartbeat"), &lease), 200).await;
     assert_eq!(stop["stop_reason"], "insufficient_balance");
-    lease["metric"] = json!({"step":1,"tokens":7});
+    // After an outage the first replay can be an already committed step.
+    // Charge current usage immediately without rewriting the historical point.
+    lease["metric"] = json!({"step":1,"tokens":3});
+    response(action(&format!("{id}/progress"), &lease), 200).await;
+    lease["tokens_processed"] = json!(7);
     for _ in 0..2 {
-        response(action(&format!("{id}/progress"), &lease), 200).await;
+        let progress = response(action(&format!("{id}/progress"), &lease), 200).await;
+        assert_eq!(progress["stop_reason"], "insufficient_balance");
     }
+    let saved = response(
+        client.get(format!("{root}/runs/{id}")).bearer_auth(&key),
+        200,
+    )
+    .await;
+    assert_eq!(saved["tokens_processed"], 7);
+    assert_eq!(saved["latest_metric"]["tokens"], 3);
     let usage = db
         .query(
-            "SELECT amount_nano_usd,price_version,sku FROM grad_usage WHERE ref_id=$1",
+            "SELECT sum(amount_nano_usd)::int8,price_version,sku FROM grad_usage WHERE ref_id=$1 GROUP BY price_version,sku",
             &[&id],
         )
         .await
@@ -256,7 +266,7 @@ async fn exercise(url: String) {
     let totals=db.query_one("SELECT sum(tokens)::int8,sum(amount_nano_usd)::int8,count(*) FROM grad_usage WHERE ref_id=$1",&[&id]).await.unwrap();
     assert_eq!(totals.get::<_, i64>(0), 10);
     assert_eq!(totals.get::<_, i64>(1), 12500);
-    assert_eq!(totals.get::<_, i64>(2), 2);
+    assert_eq!(totals.get::<_, i64>(2), 3);
     let parked = db
         .query_one("SELECT parked_code FROM grad_usage WHERE ref_id='bad'", &[])
         .await
@@ -268,6 +278,7 @@ async fn exercise(url: String) {
         .unwrap();
     let degraded = client
         .get(&metrics_url)
+        .bearer_auth(grad_test_stack::METRICS_TOKEN)
         .timeout(std::time::Duration::from_secs(3))
         .send()
         .await
@@ -298,6 +309,7 @@ async fn exercise(url: String) {
     tokio::time::sleep(std::time::Duration::from_secs(5)).await;
     let metrics = client
         .get(&metrics_url)
+        .bearer_auth(grad_test_stack::METRICS_TOKEN)
         .send()
         .await
         .unwrap()
@@ -317,7 +329,7 @@ async fn exercise(url: String) {
     assert!(metric("grad_price_list_age_seconds ").is_finite());
     assert!(metric("grad_price_list_age_seconds ") > 0.);
     assert_eq!(metric("grad_usage_export_failures_total "), 0.);
-    assert_eq!(metric("grad_usage_export_pending_rows "), 2.);
+    assert_eq!(metric("grad_usage_export_pending_rows "), 3.);
     assert_eq!(metric("grad_usage_parked_rows "), 1.);
     assert!(metric("grad_usage_export_lag_seconds ") >= 0.);
     // Bound a large backlog without dropping its lag signal. The row with

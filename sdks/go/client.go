@@ -175,9 +175,9 @@ type configProfile struct {
 	APIKey  string `json:"api_key"`
 }
 
-// MissingKeyMessage is the error the SDK gives when no API key is configured for a remote server.
+// MissingKeyMessage explains how to authenticate with a remote server.
 func MissingKeyMessage(baseURL string) string {
-	return "No API key for " + baseURL + ": run grad login, use grad.WithAPIKey, set GRADIATED_API_KEY, or export GRADIATED_PROFILE=local to use a `grad local up` stack."
+	return "No API key for " + baseURL + ": run grad login, use grad.WithAPIKey, set GRADIATED_API_KEY, or export GRADIATED_PROFILE=local after starting the workspace with `grad --profile local ui --no-open`."
 }
 
 func normalizeBaseURL(raw string) string {
@@ -354,7 +354,7 @@ func readProfile(path, profile string, explicitFile, explicitProfile bool) (conf
 // https://api.gradiated.com. When no key applies, a saved login can supply
 // a short-lived training grant through the CLI. A key saved in a profile is only sent to that
 // profile's base URL, and a trailing /v1 on the base URL is dropped. Configuration errors (bad
-// URL, unreadable config file, no API key for a remote server) are returned by the first call
+// URL, unreadable config file, missing credentials for a remote server) are returned by the first call
 // rather than here, before anything is sent; WithAPIKey("") talks to a server without auth.
 func NewClient(opts ...Option) *Client {
 	s := &settings{}

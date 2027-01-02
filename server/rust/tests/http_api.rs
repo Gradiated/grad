@@ -146,8 +146,54 @@ async fn exercise(url: String) {
             .unwrap();
         assert_eq!(response.status(), 200);
     }
-    let source = json!({"source":{"kind":"upload","upload_id":sha}});
-    let import = api.post("/v1/datasets/demo/imports", &source, 202).await;
+    let source = json!({"source":{"kind":"upload","upload_id":sha},
+        "metadata":{"origin":"example","nested":{"a":1,"b":2}}});
+    let submit = |name: &str, key: &str, body: &Value| {
+        api.request(Method::POST, &format!("/v1/datasets/{name}/imports"))
+            .header("Idempotency-Key", key)
+            .json(body)
+    };
+    for field in ["view", "benchmark", "rubric"] {
+        let mut invalid = source.clone();
+        invalid["metadata"][field] = json!({});
+        data(submit("demo", "retry-42", &invalid), 422).await;
+    }
+    let import = data(submit("demo", "retry-42", &source), 202).await;
+    let mut reordered = source.clone();
+    reordered["metadata"] = json!({"nested":{"b":2,"a":1},"origin":"example"});
+    let replay = submit("demo", "retry-42", &reordered).send().await.unwrap();
+    assert_eq!(replay.headers()["idempotent-replayed"], "true");
+    assert_eq!(replay.json::<Value>().await.unwrap()["id"], import["id"]);
+    let alias = submit("demo", "alias", &source).send().await.unwrap();
+    assert!(!alias.headers().contains_key("idempotent-replayed"));
+    assert_eq!(alias.json::<Value>().await.unwrap()["id"], import["id"]);
+    let mut invalid = source.clone();
+    invalid["metadata"]["rubric"] = Value::Null;
+    assert_eq!(
+        data(submit("demo", "retry-42", &invalid), 422).await["code"],
+        "idempotency_key_reused"
+    );
+    assert_eq!(
+        data(submit("demo", "new-key", &invalid), 422).await["code"],
+        "validation_error"
+    );
+    let mut changed = source.clone();
+    changed["metadata"]["origin"] = json!("changed");
+    for key in ["retry-42", "alias"] {
+        assert_eq!(
+            data(submit("demo", key, &changed), 422).await["code"],
+            "idempotency_key_reused"
+        );
+    }
+    assert_eq!(
+        data(submit("unused", "alias", &source), 422).await["code"],
+        "idempotency_key_reused"
+    );
+    data(api.request(Method::GET, "/v1/datasets/unused"), 404).await;
+    assert_eq!(
+        api.get("/v1/datasets/demo").await["metadata"]["origin"],
+        "example"
+    );
     assert_eq!(import["imported_count"], 1);
     assert_eq!(
         api.post("/v1/datasets/demo/imports", &source, 202).await["id"],
@@ -170,6 +216,15 @@ async fn exercise(url: String) {
         import["id"]
     );
     assert_eq!(api.get("/v1/imports?dataset=dem").await["data"], json!([]));
+    assert_eq!(
+        data(submit("demo", "update", &changed), 202).await["id"],
+        import["id"]
+    );
+    data(submit("demo", "retry-42", &source), 202).await;
+    let updated = api.get("/v1/datasets/demo").await;
+    assert_eq!(updated["metadata"]["origin"], "changed");
+    assert_eq!(updated["version"], 1);
+    assert_eq!(updated["record_count"], 1);
     let request =
         json!({"dataset":"demo","name":"smoke","recipe":{"kind":"sft","model":"test/tiny-qwen3"}});
     let mut quantized = request.clone();
@@ -235,8 +290,93 @@ async fn exercise(url: String) {
     tokio::spawn(async move {
         conn.await.unwrap();
     });
+    legacy_filter_retries(&api, &store, &client).await;
     run_retries(&api, &client).await;
+    replay_after_dataset_deletion(&api, &client).await;
+    data(submit("temporary", "deleted", &source), 202).await;
+    assert_eq!(
+        api.request(Method::DELETE, "/v1/datasets/temporary")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        204
+    );
+    let gone = data(submit("temporary", "deleted", &source), 410).await;
+    assert_eq!(gone["code"], "dataset_deleted");
+    assert!(gone["detail"]
+        .as_str()
+        .unwrap()
+        .contains("new idempotency key"));
+    for (name, source) in [
+        ("hf-retry", json!({"kind":"hf","repo":"example/data"})),
+        (
+            "benchmark-retry",
+            json!({"kind":"benchmark","benchmark":"gsm8k"}),
+        ),
+    ] {
+        let body = json!({"source":source, "metadata":{"origin":"example"}});
+        let job = data(submit(name, name, &body), 202).await;
+        let replay = submit(name, name, &body).send().await.unwrap();
+        assert_eq!(replay.headers()["idempotent-replayed"], "true");
+        assert_eq!(replay.json::<Value>().await.unwrap()["id"], job["id"]);
+        let mut changed = body.clone();
+        changed["metadata"]["rubric"] = Value::Null;
+        assert_eq!(
+            data(submit(name, name, &changed), 422).await["code"],
+            "idempotency_key_reused"
+        );
+        client
+            .execute(
+                "UPDATE grad_jobs SET status='failed',finished_at=now() WHERE id=$1",
+                &[&job["id"].as_str().unwrap()],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            api.request(Method::DELETE, &format!("/v1/datasets/{name}"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            204
+        );
+        assert_eq!(
+            data(submit(name, name, &body), 410).await["code"],
+            "dataset_deleted"
+        );
+        data(
+            api.request(Method::GET, &format!("/v1/datasets/{name}")),
+            404,
+        )
+        .await;
+    }
     dataset_push_retries(&api, tmp.path(), &sha).await;
+    // The push test removed the shared staged upload. Both the original
+    // import and a later key bound by content deduplication still replay.
+    for key in ["retry-42", "alias"] {
+        let replay = submit("demo", key, &reordered).send().await.unwrap();
+        assert_eq!(replay.status(), 202);
+        assert_eq!(replay.headers()["idempotent-replayed"], "true");
+        assert_eq!(replay.json::<Value>().await.unwrap()["id"], import["id"]);
+        assert_eq!(
+            data(submit("demo", key, &changed), 422).await["code"],
+            "idempotency_key_reused"
+        );
+    }
+    // Before the key table, only the job carried the original key.
+    client.execute(
+        "DELETE FROM grad_import_keys WHERE workspace_id='local' AND idempotency_key='retry-42'",
+        &[],
+    ).await.unwrap();
+    assert_eq!(
+        data(submit("demo", "retry-42", &reordered), 202).await["id"],
+        import["id"]
+    );
+    assert_eq!(
+        data(submit("demo", "retry-42", &changed), 422).await["code"],
+        "idempotency_key_reused"
+    );
     let reader = Uuid::new_v4().to_string();
     client
         .execute(
@@ -408,6 +548,146 @@ async fn exercise(url: String) {
     let _ = server.await;
 }
 
+async fn legacy_filter_retries(api: &Api, store: &Store, db: &tokio_postgres::Client) {
+    let records = json!({"records":[{"prompt":"q","completion":"a"}]});
+    let source = api.post("/v1/datasets/source/records", &records, 200).await;
+    let ws = source["workspace_id"].as_str().unwrap();
+    // Seed both kinds of view with the exact identity used before source IDs.
+    let filter = json!({"ids":[]});
+    let legacy = json!({"source":"source","version":1,"filter":filter});
+    let digest = hex::encode(Sha256::digest(legacy.to_string()));
+    let generated = format!("source-f-{}", &digest[..12]);
+    let named = json!({"name":"named","ids":[]});
+    let path = "/v1/datasets/source/filter";
+    for (name, body) in [("named", &named), (generated.as_str(), &filter)] {
+        let (_, saved) = store.save_view(ws, name, &legacy, &[]).await.unwrap();
+        let id = saved["id"].as_str().unwrap();
+        // Older filter jobs could start with an empty version or publish
+        // several batches without checksums. Neither changes the filter.
+        db.execute("DELETE FROM grad_dataset_parts WHERE dataset_id=$1", &[&id])
+            .await
+            .unwrap();
+        assert_eq!(api.post(path, body, 200).await["id"], id);
+        for batch in 1..=2 {
+            db.execute(
+                "INSERT INTO grad_dataset_parts(dataset_id,version,batch,count,created_at)
+                 VALUES($1,1,$2,0,now())",
+                &[&id, &batch],
+            )
+            .await
+            .unwrap();
+            assert_eq!(api.post(path, body, 200).await["id"], id);
+        }
+    }
+    // The earliest synchronous writer did not append an empty first version.
+    db.execute(
+        "INSERT INTO grad_datasets(id,workspace_id,name,metadata,created_at,updated_at)
+                VALUES('ds_empty',$1,'empty-view',$2,now(),now())",
+        &[&ws, &json!({"view":legacy})],
+    )
+    .await
+    .unwrap();
+    let empty = json!({"name":"empty-view","ids":[]});
+    assert_eq!(api.post(path, &empty, 200).await["id"], "ds_empty");
+
+    let view = json!({"source":"source","version":1,"filter":{}});
+    // A user-supplied metadata copy is not evidence that the rows match.
+    let copied = json!({"records":[{"prompt":"unrelated","completion":"row"}],
+                        "metadata":{"view":view}});
+    api.post("/v1/datasets/copied/records", &copied, 200).await;
+    api.post(path, &json!({"name":"copied"}), 409).await;
+
+    // A legacy job could fail after reserving the name, or finish before
+    // its output became readable. Only replay the published result.
+    let (_, pending) = store.save_view(ws, "async-view", &view, &[]).await.unwrap();
+    let id = pending["id"].as_str().unwrap();
+    let request = json!({"name":"async-view"});
+    let job = json!({"op":"filter","dataset_id":id,
+        "params":{"source_dataset_id":source["id"],"version":1},"result":{"version":2}});
+    db.execute("INSERT INTO grad_jobs(id,workspace_id,kind,status,max_attempts,payload,created_at,updated_at)
+                VALUES('legacy-filter',$1,'dataset','failed',3,$2,now(),now())", &[&ws,&job]).await.unwrap();
+    api.post(path, &request, 409).await;
+    db.execute(
+        "UPDATE grad_jobs SET status='completed' WHERE id='legacy-filter'",
+        &[],
+    )
+    .await
+    .unwrap();
+    api.post(path, &request, 409).await;
+    db.execute(
+        "UPDATE grad_jobs SET payload=payload-'result' WHERE id='legacy-filter'",
+        &[],
+    )
+    .await
+    .unwrap();
+    api.post(path, &request, 409).await;
+    api.post("/v1/datasets/async-view/records", &records, 200)
+        .await;
+    assert_eq!(api.post(path, &request, 200).await["id"], id);
+    db.execute(
+        "UPDATE grad_jobs SET payload=$1 WHERE id='legacy-filter'",
+        &[&job],
+    )
+    .await
+    .unwrap();
+    assert_eq!(api.post(path, &request, 200).await["id"], id);
+    db.execute(
+        "UPDATE grad_jobs SET status='failed' WHERE id='legacy-filter'",
+        &[],
+    )
+    .await
+    .unwrap();
+    api.post(path, &request, 409).await;
+
+    // Once the ID disappears the same URL can resolve to a different dataset by name.
+    let alias = source["id"].as_str().unwrap();
+    let other = json!({"records":[{"prompt":"other","completion":"different"}]});
+    api.post(&format!("/v1/datasets/{alias}/records"), &other, 200)
+        .await;
+    let legacy = json!({"source":alias,"version":1,"filter":{}});
+    let original = store
+        .preview_records(ws, alias, Some(1))
+        .await
+        .unwrap()
+        .unwrap();
+    // A JSONL view can have a different field order from its Parquet source.
+    let mut reordered = original.records.clone();
+    let row = reordered[0].as_object_mut().unwrap();
+    let first = row.keys().next().unwrap().clone();
+    let value = row.shift_remove(&first).unwrap();
+    row.insert(first, value);
+    assert_ne!(reordered[0].to_string(), original.records[0].to_string());
+    let (_, saved) = store
+        .save_view(ws, "collision", &legacy, &reordered)
+        .await
+        .unwrap();
+    let route = format!("/v1/datasets/{alias}/filter");
+    let body = json!({"name":"collision"});
+    assert_eq!(api.post(&route, &body, 200).await["id"], saved["id"]);
+    api.post("/v1/datasets/collision/records", &other, 200)
+        .await;
+    assert_eq!(api.post(&route, &body, 200).await["id"], saved["id"]);
+    let (_, damaged) = store
+        .save_view(ws, "damaged", &legacy, &reordered)
+        .await
+        .unwrap();
+    let id = damaged["id"].as_str().unwrap();
+    // A missing original part cannot establish identity. The normal name
+    // conflict applies instead of returning an internal storage error.
+    db.execute(
+        "UPDATE grad_dataset_parts SET key=repeat('0',64)||'.jsonl.gz',sha256=repeat('0',64) WHERE dataset_id=$1 AND version=1",
+        &[&id],
+    )
+    .await
+    .unwrap();
+    api.post(&route, &json!({"name":"damaged"}), 409).await;
+    assert!(store.delete_dataset(ws, "source").await.unwrap());
+    api.post(&route, &body, 409).await;
+    api.post("/v1/datasets/source/records", &records, 200).await;
+    api.post(path, &named, 409).await;
+    assert_ne!(api.post(path, &filter, 201).await["name"], generated);
+}
+
 async fn dataset_push_retries(api: &Api, storage: &std::path::Path, sha: &str) {
     let path = "/v1/datasets/retries/records";
     let push = |key: &str, body: &Value| {
@@ -417,6 +697,12 @@ async fn dataset_push_retries(api: &Api, storage: &std::path::Path, sha: &str) {
     };
     let initial =
         json!({"records":[{"prompt":"test","completion":"one"}],"metadata":{"stage":"first"}});
+    let mut invalid = initial.clone();
+    invalid["metadata"]["rubric"] = Value::Null;
+    assert_eq!(
+        data(push("first", &invalid), 422).await["code"],
+        "validation_error"
+    );
     let (a, b) = tokio::join!(
         push("first", &initial).send(),
         push("first", &initial).send()
@@ -464,10 +750,139 @@ async fn dataset_push_retries(api: &Api, storage: &std::path::Path, sha: &str) {
     );
 }
 
+async fn replay_after_dataset_deletion(api: &Api, db: &tokio_postgres::Client) {
+    let path = "/v1/datasets/expired";
+    let records = json!({"records":[{"prompt":"q","completion":"a"}]});
+    api.post(&format!("{path}/records"), &records, 200).await;
+    let dataset = api.get(path).await;
+    let body = json!({
+        "dataset":"expired", "name":"pinned", "recipe":{"kind":"sft","model":"Test/Tiny-Qwen3"},
+        "project":"default-project",
+        "dataset_snapshot":{"id":dataset["id"], "version":dataset["version"]}
+    });
+    let request = |path: &str, key: &str| {
+        api.request(Method::POST, path)
+            .header("idempotency-key", key)
+            .json(&body)
+    };
+    let key = "pinned-expiry";
+    let plan = "/v1/runs/plan";
+    let run = data(request("/v1/runs", key), 202).await;
+    let id = run["id"].as_str().unwrap();
+    // A create by name alone pins the same immutable dataset on the server.
+    let mut by_name = body.clone();
+    by_name.as_object_mut().unwrap().remove("dataset_snapshot");
+    by_name["name"] = json!("implicit");
+    let implicit = |path: &str| {
+        api.request(Method::POST, path)
+            .header("idempotency-key", "implicit-expiry")
+            .json(&by_name)
+    };
+    let mut accepted = data(implicit("/v1/runs"), 202).await;
+    let implicit_id = accepted["id"].as_str().unwrap().to_owned();
+    // Both live quotes and replay-only plans must use the public run projection.
+    let loggers = json!([{"kind":"wandb","integration":"team","integration_id":"hidden"}]);
+    db.execute(
+        "UPDATE grad_runs SET resolved_config=jsonb_set(resolved_config,'{loggers}',$2) WHERE id=$1",
+        &[&implicit_id, &loggers],
+    )
+    .await
+    .unwrap();
+    accepted["resolved_config"]["loggers"] = json!([{"kind":"wandb","integration":"team"}]);
+    let requote = data(implicit(plan), 200).await;
+    assert_ne!(requote["replay_only"], true);
+    assert_eq!(requote["existing_run_config"], accepted["resolved_config"]);
+    for run_id in [id, &implicit_id] {
+        data(
+            api.request(Method::POST, &format!("/v1/runs/{run_id}/cancel")),
+            200,
+        )
+        .await;
+    }
+    assert_eq!(
+        api.request(Method::DELETE, path)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        204
+    );
+    for (status, code) in [(404, "dataset_not_found"), (422, "validation_error")] {
+        if status == 422 {
+            // Reusing the name and version cannot make the original snapshot available.
+            api.post(&format!("{path}/records"), &records, 200).await;
+            assert_ne!(api.get(path).await["id"], dataset["id"]);
+        }
+        assert_eq!(data(request(plan, "fresh"), status).await["code"], code);
+        let retry = data(request(plan, key), 200).await;
+        assert_eq!(retry["replay_only"], true);
+        assert_eq!(retry["existing_run_config"], run["resolved_config"]);
+        assert_eq!(retry["resolved_config"], run["resolved_config"]);
+        assert_eq!(retry["dataset_version"], dataset["version"]);
+        assert_eq!(retry["estimated_cost_usd"].as_f64(), Some(0.0));
+        let expected_warnings = json!([
+            "The pinned dataset is gone. This key can only replay the accepted run. No new training cost is estimated."
+        ]);
+        assert_eq!(retry["warnings"], expected_warnings);
+        assert_eq!(data(request("/v1/runs", key), 202).await["id"], id);
+        let retry = data(implicit(plan), 200).await;
+        assert_eq!(retry["replay_only"], true);
+        // This self-hosted run has loggers and should never get a Cloud export warning.
+        assert_eq!(retry["warnings"], expected_warnings);
+        assert_eq!(retry["existing_run_config"], accepted["resolved_config"]);
+        assert_eq!(retry["resolved_config"], accepted["resolved_config"]);
+        assert_eq!(data(implicit("/v1/runs"), 202).await["id"], implicit_id);
+    }
+
+    // Break only the replacement's storage. A matching replay must not read it.
+    let replacement = api.get(path).await;
+    let replacement_id = replacement["id"].as_str().unwrap();
+    let part = "UPDATE grad_dataset_parts SET format=$2 WHERE dataset_id=$1 AND version=1";
+    assert_eq!(
+        db.execute(part, &[&replacement_id, &"jsonl"])
+            .await
+            .unwrap(),
+        1
+    );
+    let mut fresh = body.clone();
+    fresh["dataset_snapshot"]["id"] = replacement["id"].clone();
+    assert_eq!(api.post(plan, &fresh, 500).await["code"], "internal_error");
+    assert_eq!(data(implicit(plan), 200).await["replay_only"], true);
+    assert_eq!(
+        data(request(plan, "fresh"), 422).await["code"],
+        "validation_error"
+    );
+    let recovered = data(request(plan, key), 200).await;
+    assert_eq!(recovered["replay_only"], true);
+    assert_eq!(recovered["existing_run_config"], run["resolved_config"]);
+    db.execute(part, &[&replacement_id, &"parquet"])
+        .await
+        .unwrap();
+
+    // A project lookup may fail before the planner can check the dataset.
+    let project = run["project_id"].as_str().unwrap();
+    let rename = "UPDATE grad_projects SET name=$2 WHERE id=$1";
+    assert_eq!(
+        db.execute(rename, &[&project, &"renamed"]).await.unwrap(),
+        1
+    );
+    let invalid = data(request(plan, "fresh"), 422).await;
+    assert!(invalid["detail"]
+        .as_str()
+        .unwrap()
+        .contains("Unknown project"));
+    assert_eq!(data(request(plan, key), 200).await["replay_only"], true);
+    assert_eq!(data(request("/v1/runs", key), 202).await["id"], id);
+    db.execute(rename, &[&project, &"default-project"])
+        .await
+        .unwrap();
+}
+
 // A retry must identify its original job, even if a newer dataset version
 // has since become available or a different replica accepts the retry.
 async fn run_retries(api: &Api, db: &tokio_postgres::Client) {
     let path = "/v1/runs?request=one";
+    let preview = "/v1/runs/plan?request=one";
     let key = "run-retry";
     let body = r#"{ "dataset": "train", "name": "retry", "recipe": { "kind":"sft", "model":"  Test/Tiny-Qwen3  " } }"#;
     let request = |path: &str, body: &str| {
@@ -476,6 +891,16 @@ async fn run_retries(api: &Api, db: &tokio_postgres::Client) {
             .header("content-type", "application/json")
             .body(body.to_owned())
     };
+    let before = api.get("/v1/runs/counts").await["total"].as_u64().unwrap();
+    let initial = data(request(preview, body), 200).await;
+    assert!(initial.get("existing_run_config").is_none());
+    assert_eq!(api.get("/v1/runs/counts").await["total"], before);
+    for invalid in [
+        api.request(Method::POST, preview).body(body),
+        request(preview, "{"),
+    ] {
+        assert_eq!(data(invalid, 422).await["code"], "validation_error");
+    }
     let (a, b) = tokio::join!(request(path, body).send(), request(path, body).send());
     let (a, b) = (a.unwrap(), b.unwrap());
     assert_eq!(a.status(), 202);
@@ -493,6 +918,14 @@ async fn run_retries(api: &Api, db: &tokio_postgres::Client) {
     let plan = api
         .post("/v1/runs/plan", &serde_json::from_str(body).unwrap(), 200)
         .await;
+    assert_eq!(plan, initial);
+    // Whitespace and query strings are part of the create fingerprint.
+    for mismatch in [
+        request(preview, &format!("{body} ")),
+        request("/v1/runs/plan?request=two", body),
+    ] {
+        assert_eq!(data(mismatch, 422).await["code"], "idempotency_key_reused");
+    }
     let dataset = api.get("/v1/datasets/train").await;
     let native_hash = hex::encode(Sha256::digest(
         json!([dataset["id"], version, plan["resolved_config"], null]).to_string(),
@@ -639,7 +1072,24 @@ async fn run_retries(api: &Api, db: &tokio_postgres::Client) {
     )
     .await
     .unwrap();
-    assert_eq!(data(request(path, body), 202).await["id"], id);
+    let existing = data(request(path, body), 202).await;
+    assert_eq!(existing["id"], id);
+    // Replanning a retry must keep today's quote and surface the original
+    // public settings separately, even after the calibration rule changed.
+    let mut recovery = data(request(preview, body), 200).await;
+    let saved = recovery
+        .as_object_mut()
+        .unwrap()
+        .remove("existing_run_config")
+        .unwrap();
+    assert_eq!(saved, existing["resolved_config"]);
+    assert_eq!(saved["rule_version"], "auto@2");
+    assert_eq!(recovery["resolved_config"]["rule_version"], "auto@3");
+    let fresh = api
+        .post("/v1/runs/plan", &serde_json::from_str(body).unwrap(), 200)
+        .await;
+    assert_eq!(recovery, fresh);
+    assert_eq!(api.get("/v1/runs/counts").await["total"], before + 1);
     assert_eq!(
         data(request("/v1/runs?request=two", body), 422).await["code"],
         "idempotency_key_reused"
@@ -773,11 +1223,25 @@ async fn publish_and_download(api: &Api, store: &Store, dir: &std::path::Path, r
         )
     );
     assert_eq!(file.bytes().await.unwrap(), bundle);
+
+    // A private reference must never be signed or turned into a local ticket.
+    store.db().await.unwrap().execute(
+        "UPDATE grad_artifacts SET storage_key='/encrypted/v1/synthetic' WHERE id=$1 AND kind='release'",
+        &[&artifact["id"].as_str().unwrap()],
+    ).await.unwrap();
+    let problem = data(
+        api.request(Method::GET, "/v1/artifacts/smoke@latest/download-url"),
+        409,
+    )
+    .await;
+    assert_eq!(problem["code"], "artifact_download_url_unavailable");
+    assert!(problem["detail"].as_str().unwrap().contains("/download"));
+    assert!(problem.get("url").is_none());
 }
 
 #[cfg(unix)]
 #[tokio::test]
-async fn local_worker_processes_and_fences_jobs() {
+async fn self_hosted_worker_processes_and_fences_jobs() {
     with_database(worker).await;
 }
 
@@ -807,18 +1271,16 @@ async fn worker(url: String) {
     };
     drop(listener);
     let mut server = Command::new(env!("CARGO_BIN_EXE_grad-server"))
-        .arg("local")
         .kill_on_drop(true)
         .env_clear()
-        .envs(
-            std::env::vars_os().filter(|(k, _)| k == "LLVM_PROFILE_FILE" || k == "GRAD_VALKEY_BIN"),
-        )
+        .envs(std::env::vars_os().filter(|(k, _)| k == "LLVM_PROFILE_FILE"))
         .envs(std::env::var_os("GRAD_TEST_REDIS_URL").map(|url| ("REDIS_URL", url)))
         .env("PATH", std::env::var_os("PATH").unwrap())
         .env("PORT", addr.port().to_string())
-        .env("GRAD_DATABASE_URL", &url)
+        .env("DATABASE_URL", &url)
         .env("ADMIN_API_KEY_HASH", hex::encode(Sha256::digest(&api.key)))
         .env("GRAD_STORAGE_DIR", tmp.path())
+        .env("METRICS_TOKEN", grad_test_stack::METRICS_TOKEN)
         .env("GRAD_LOCAL_WORKER", "1")
         .env("GRAD_DEV_MODELS", "1")
         .env("GRAD_TRAINER_PYTHON", &trainer)
@@ -906,6 +1368,7 @@ async fn worker(url: String) {
     let metrics = api
         .client
         .get(format!("{}/metrics", api.url))
+        .bearer_auth(grad_test_stack::METRICS_TOKEN)
         .send()
         .await
         .unwrap()

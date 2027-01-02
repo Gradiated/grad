@@ -13,7 +13,10 @@ use axum::{
     Extension, Json, Router,
 };
 use futures_util::TryStreamExt;
-use grad_store::{queue::job_blob, Claim};
+use grad_store::{
+    queue::{job_blob, reported_tokens},
+    Claim,
+};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -109,12 +112,14 @@ async fn claim(
     }
     let mut claim = s.store.worker_claim(&body)?;
     if reported_gpu {
-        claim.gpu_grant = w.grant_fingerprint;
+        claim.gpu_grant = w.grant_fingerprint.clone();
     }
     if !claim.capabilities.interactive {
         allowed.retain(|kind| kind != "trainer");
     }
-    s.store.observe_worker(&claim, &allowed).await;
+    if !w.registered() {
+        s.store.observe_worker(&claim, &allowed).await;
+    }
     // A retry must recover its held lease even if an earlier kind now has work.
     if allowed.len() > 1 {
         if let Some(kind) = s.store.held_kind(claim.worker, claim.key, &allowed).await? {
@@ -145,7 +150,7 @@ async fn claim(
             _ => None,
         };
         if let Some(ref mut job) = job {
-            if let Err(error) = prepare_job(&s, job, &kind).await {
+            if let Err(error) = prepare_job(&s, job, &kind, &w).await {
                 // URL signing and logger lookup can fail after commit. Only
                 // release this exact attempt, even if a retry raced us.
                 let id = job["id"].as_str().ok_or_else(Problem::internal)?;
@@ -170,15 +175,46 @@ async fn claim(
     ))
 }
 
-async fn prepare_job(s: &AppState, job: &mut Value, kind: &str) -> Result<()> {
-    if kind == "train" {
-        let ws = job["run"]["workspace_id"]
-            .as_str()
-            .ok_or_else(Problem::internal)?;
-        let loggers = crate::sources::loggers(&s.store, ws, &job["run"]["resolved_config"]).await?;
-        if loggers.as_array().is_some_and(|a| !a.is_empty()) {
-            job["loggers"] = loggers;
+// Apply the same boundary to claims, normal completions and cancellation retries.
+// Only the response copy changes. The workspace keeps its integration references.
+fn strip_worker_loggers(response: &mut Value, cloud: bool, worker: &Worker) {
+    if cloud || worker.registered() {
+        if let Some(fields) = response.as_object_mut() {
+            fields.remove("loggers");
         }
+        if let Some(config) = response
+            .pointer_mut("/run/resolved_config")
+            .and_then(Value::as_object_mut)
+        {
+            config.remove("loggers");
+        }
+    }
+}
+
+async fn prepare_loggers(
+    store: &grad_store::Store,
+    job: &mut Value,
+    cloud: bool,
+    worker: &Worker,
+) -> Result<()> {
+    if cloud || worker.registered() {
+        strip_worker_loggers(job, cloud, worker);
+        return Ok(());
+    }
+
+    let ws = job["run"]["workspace_id"]
+        .as_str()
+        .ok_or_else(Problem::internal)?;
+    let loggers = crate::sources::loggers(store, ws, &job["run"]["resolved_config"]).await?;
+    if loggers.as_array().is_some_and(|a| !a.is_empty()) {
+        job["loggers"] = loggers;
+    }
+    Ok(())
+}
+
+async fn prepare_job(s: &AppState, job: &mut Value, kind: &str, worker: &Worker) -> Result<()> {
+    if kind == "train" {
+        prepare_loggers(&s.store, job, s.cloud.is_some(), worker).await?;
     }
     if kind == "dataset" {
         return datasets::sign_fold_links(s, &mut job["dataset_job"], &["base", "delta", "parts"])
@@ -212,7 +248,11 @@ async fn heartbeat(
         _ => s.store.training_heartbeat(&id, &req).await?,
     };
     s.store.record_heartbeat(&id, &req).await;
-    if s.billing.enabled() && matches!(kind, "trainer" | "train") && result["should_stop"] != true {
+    if !w.registered()
+        && s.billing.enabled()
+        && matches!(kind, "trainer" | "train")
+        && result["should_stop"] != true
+    {
         let ws = s.store.billing_workspace(&id).await?;
         if !s.billing.can_continue(&ws).await {
             result["should_stop"] = json!(true);
@@ -266,12 +306,22 @@ async fn progress(
 ) -> Result<Json<Value>> {
     validate(&w, &mut req, Some(&id))?;
     let lease = s.store.training_lease(&id, &req).await?;
-    if !req["metric"]["step"].is_u64() || !req["metric"]["tokens"].is_u64() {
+    let metric = &req["metric"];
+    if !metric["step"]
+        .as_u64()
+        .is_some_and(|step| step <= i32::MAX as u64)
+        || !metric["tokens"].as_i64().is_some_and(|tokens| tokens >= 0)
+    {
         return Err(Problem::invalid(
             "A metric requires a step and token count.",
         ));
     }
-    s.store.metric(&lease, &req["metric"]).await?;
+    // A replay can duplicate an already accepted step. Account for current
+    // work independently of metric deduplication, before checking balance.
+    if let Some(tokens) = reported_tokens(&req)? {
+        s.store.flush_training_usage(&lease, tokens).await?;
+    }
+    s.store.metric(&lease, metric).await?;
     let run = s
         .store
         .run(&lease.workspace_id, &id)
@@ -283,7 +333,7 @@ async fn progress(
         .is_some_and(|(budget, cost)| cost >= budget);
     let reason = if stop {
         Some("budget")
-    } else if !s.billing.can_continue(&lease.workspace_id).await {
+    } else if !w.registered() && !s.billing.can_continue(&lease.workspace_id).await {
         Some("insufficient_balance")
     } else {
         None
@@ -305,6 +355,16 @@ fn digest<'a>(req: &'a Value, field: &str) -> Result<&'a str> {
         .ok_or_else(|| Problem::invalid("Expected a SHA-256 digest."))
 }
 
+// Registered training results are untrusted import inputs. The managed
+// importer requests its own ticket for the repacked artifact.
+fn published_bundle(job: &str, kind: &str, registered: bool) -> bool {
+    match kind {
+        "checkpoint" => true,
+        "artifact" => !(registered && job == "train"),
+        _ => false,
+    }
+}
+
 async fn upload(
     State(s): State<AppState>,
     Extension(w): Extension<Worker>,
@@ -312,11 +372,13 @@ async fn upload(
     Json(mut req): Json<Value>,
 ) -> Result<Json<Value>> {
     validate(&w, &mut req, Some(&id))?;
-    let ws = match (job_kind(&id)?, req["kind"].as_str()) {
-        ("trainer", Some("checkpoint" | "artifact")) => s.store.trainer_lease(&id, &req).await?,
-        ("import", Some("records" | "artifact")) => s.store.import_lease(&id, &req).await?,
-        ("dataset", Some("records")) => s.store.fold_lease(&id, &req).await?,
-        ("train", Some("checkpoint" | "artifact")) => {
+    let job = job_kind(&id)?;
+    let kind = req["kind"].as_str().unwrap_or_default();
+    let ws = match (job, kind) {
+        ("trainer", "checkpoint" | "artifact") => s.store.trainer_lease(&id, &req).await?,
+        ("import", "records" | "artifact") => s.store.import_lease(&id, &req).await?,
+        ("dataset", "records") => s.store.fold_lease(&id, &req).await?,
+        ("train", "checkpoint" | "artifact") => {
             s.store.training_lease(&id, &req).await?.workspace_id
         }
         _ => return Err(Problem::invalid("Upload kind does not match the job.")),
@@ -326,6 +388,9 @@ async fn upload(
         .as_u64()
         .filter(|n| *n > 0)
         .ok_or_else(|| Problem::invalid("Expected a positive size."))?;
+    if published_bundle(job, kind, w.registered()) {
+        s.store.check_model_upload_size(size)?;
+    }
     let key = job_blob(&ws, &id, attempt(&req)?, sha);
     Ok(Json(uploads::put_url(&s, &key, sha, size).await?))
 }
@@ -371,9 +436,30 @@ async fn checkpoint(
 ) -> Result<Json<Value>> {
     validate(&w, &mut req, Some(&id))?;
     let lease = s.store.training_lease(&id, &req).await?;
-    let (key, bytes) = verified(&s, &lease, &req, None).await?;
+    // Fence stale attempts first, then validate before reading the upload.
+    reported_tokens(&req)?;
+    let (key, bytes) = if s.store.writes_encrypted_models() {
+        // The store verifies the exact bytes it encrypts after checking for
+        // a replay. A prior upload may already have left staging.
+        let sha = digest(&req, "upload_id")?;
+        (
+            job_blob(&lease.workspace_id, &lease.id, lease.attempt, sha),
+            None,
+        )
+    } else {
+        let (key, bytes) = verified(&s, &lease, &req, None).await?;
+        (key, Some(bytes))
+    };
+    // A private checkpoint can resume only on its assigned machine. It
+    // cannot bypass validation by being promoted into a serving release.
+    if w.registered() {
+        req["format"] = Value::Null;
+        req["metadata"] = json!({});
+    }
     let checkpoint = s.store.record_checkpoint(&lease, &req, &key, bytes).await?;
-    crate::checkpoints::dispatch(&s, &lease, &checkpoint).await?;
+    if !w.registered() {
+        crate::checkpoints::dispatch(&s, &lease, &checkpoint).await?;
+    }
     Ok(Json(checkpoint))
 }
 
@@ -412,13 +498,14 @@ async fn complete(
         Ok(lease) => lease,
         Err(grad_store::StoreError::Conflict) => {
             let run = s.store.acknowledge_cancel(&id, &req).await?;
-            return Ok(Json(
-                json!({"job_id":id,"kind":"train","status":"cancelled",
-                "run":run,"artifact":null,"import":null,"eval":null,"trainer":null}),
-            ));
+            let mut response = json!({"job_id":id,"kind":"train","status":"cancelled",
+                "run":run,"artifact":null,"import":null,"eval":null,"trainer":null});
+            strip_worker_loggers(&mut response, s.cloud.is_some(), &w);
+            return Ok(Json(response));
         }
         Err(error) => return Err(error.into()),
     };
+    let tokens = reported_tokens(&req)?;
     let status = req["status"]
         .as_str()
         .ok_or_else(|| Problem::invalid("Expected a completion status."))?;
@@ -427,6 +514,10 @@ async fn complete(
         "completed" | "stopped_budget" | "failed" | "cancelled" | "interrupted" | "abandoned"
     ) {
         return Err(Problem::invalid("Invalid training completion status."));
+    }
+    let private = w.registered();
+    if private && status == "stopped_budget" {
+        return Err(Problem::invalid("Private training has no managed budget."));
     }
     let bundle =
         if status == "completed" || (status == "stopped_budget" && !req["upload_id"].is_null()) {
@@ -437,14 +528,24 @@ async fn complete(
         } else {
             None
         };
-    if let Some(tokens) = req.get("tokens_processed") {
-        let tokens = tokens
-            .as_i64()
-            .filter(|n| *n >= 0)
-            .ok_or_else(|| Problem::invalid("Invalid final token count."))?;
+    if let Some(tokens) = tokens {
         s.store.flush_training_usage(&lease, tokens).await?;
     }
     match status {
+        "completed" if private => {
+            let path = bundle.as_deref().ok_or_else(Problem::internal)?;
+            let bytes = tokio::fs::metadata(path)
+                .await
+                .map_err(|_| Problem::internal())?
+                .len();
+            let sha = digest(&req, "upload_id")?;
+            let key = uploads::staging(&lease.workspace_id, sha)?;
+            s.store
+                .objects()?
+                .put_file_verified(&key, path, bytes, sha)
+                .await?;
+            s.store.complete_private(&lease, sha, &key, bytes).await?;
+        }
         "completed" => {
             let examples = crate::history::bounded_examples(&req["examples"]);
             s.store
@@ -483,7 +584,69 @@ async fn complete(
         Some(artifact) => s.store.artifact(&lease.workspace_id, artifact).await?,
         None => None,
     };
-    Ok(Json(
-        json!({"job_id":id,"kind":"train","status":run["status"],"run":run,"artifact":artifact,"import":null,"eval":null,"trainer":null}),
-    ))
+    let mut response = json!({"job_id":id,"kind":"train","status":run["status"],"run":run,
+        "artifact":artifact,"import":null,"eval":null,"trainer":null});
+    strip_worker_loggers(&mut response, s.cloud.is_some(), &w);
+    Ok(Json(response))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_raw_registered_training_archives_defer_the_model_limit() {
+        assert!(!published_bundle("train", "artifact", true));
+        assert!(published_bundle("train", "artifact", false));
+        assert!(published_bundle("train", "checkpoint", true));
+        assert!(published_bundle("import", "artifact", false));
+        assert!(published_bundle("trainer", "artifact", false));
+        assert!(!published_bundle("import", "records", false));
+    }
+
+    #[tokio::test]
+    async fn cloud_and_registered_claims_never_resolve_or_send_loggers() {
+        let store =
+            grad_store::Store::connect_lazy("postgres://127.0.0.1:1/grad?sslmode=disable").unwrap();
+        for (cloud, key) in [
+            (true, "static"),
+            (true, "lease"),
+            (false, "registered:private"),
+        ] {
+            let worker = Worker {
+                key: key.into(),
+                kinds: vec!["train".into()],
+                host: None,
+                gpu_memory_gb: None,
+                grant_fingerprint: None,
+            };
+            let mut job = json!({
+                "attempt": 2,
+                "loggers": [{"api_key":"synthetic"}],
+                "run": {"workspace_id":"ws", "resolved_config":{
+                    "model":"base",
+                    "loggers":[{"kind":"wandb","integration_id":"one"},
+                               {"kind":"mlflow","integration_id":"two","api_key":"synthetic"}]
+                }}
+            });
+
+            let mut completion = json!({"status":"cancelled","run":job["run"]});
+            strip_worker_loggers(&mut completion, cloud, &worker);
+            assert_eq!(
+                completion,
+                json!({"status":"cancelled","run":{
+                    "workspace_id":"ws","resolved_config":{"model":"base"}
+                }})
+            );
+            for _ in 0..2 {
+                prepare_loggers(&store, &mut job, cloud, &worker)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    job,
+                    json!({"attempt":2,"run":{"workspace_id":"ws","resolved_config":{"model":"base"}}})
+                );
+            }
+        }
+    }
 }

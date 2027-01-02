@@ -40,6 +40,25 @@ fn split_groups_stay_together_and_snapshot_version_survives() {
 }
 
 #[test]
+fn training_seed_is_independent_of_the_holdout() {
+    let rows = vec![record(); 24];
+    let mut req = request(json!({"kind":"sft"}));
+    req["split"] = json!({"seed":75});
+    let original = plan(&req, &rows, 1).unwrap();
+    assert!(original["resolved_config"].get("seed").is_none());
+    for seed in [0, 123, (1_i64 << 53) - 1] {
+        req["recipe"]["seed"] = json!(seed);
+        let mut expected = original.clone();
+        expected["resolved_config"]["seed"] = json!(seed);
+        assert_eq!(plan(&req, &rows, 1).unwrap(), expected);
+    }
+    for bad in [json!(-1), json!(1_i64 << 53), json!(0.5), json!(null)] {
+        req["recipe"]["seed"] = bad;
+        assert!(plan(&req, &rows, 1).is_err());
+    }
+}
+
+#[test]
 fn sft_auto_batch_targets_steps_after_the_split_without_adding_epochs() {
     let records: Vec<_> = (0..1000)
         .map(|i| json!({"id":format!("42-{i}"), "prompt":"Q", "completion":"A"}))
@@ -152,21 +171,51 @@ fn sft_counts_only_trainable_rows_and_replays_the_old_schedule() {
 
 #[test]
 fn saved_rules_must_be_supported_by_the_recipe() {
-    for rule in ["auto@1", "auto@4"] {
+    for rule in ["auto@1", "auto@4", "auto@5"] {
         let req = request(json!({"kind":"sft"}));
         let err = grad_core::plan_with_rule(&req, &[record()], 1, Some(rule)).unwrap_err();
         assert!(err.to_string().contains("Unsupported saved SFT rule"));
     }
     let req = request(json!({"kind":"dpo"}));
     let rows = [json!({"prompt":"Q","chosen":"yes","rejected":"no"})];
+    let legacy = grad_core::plan_with_rule(&req, &rows, 1, Some("auto@2")).unwrap();
+    assert_eq!(legacy["resolved_config"]["rule_version"], "auto@2");
     assert_eq!(
-        grad_core::plan_with_rule(&req, &rows, 1, Some("auto@2")).unwrap(),
+        grad_core::plan_with_rule(&req, &rows, 1, Some("auto@5")).unwrap(),
         plan(&req, &rows, 1).unwrap()
     );
     for rule in ["auto@1", "auto@3", "invalid"] {
         let err = grad_core::plan_with_rule(&req, &rows, 1, Some(rule)).unwrap_err();
         assert!(err.to_string().contains("Unsupported saved DPO rule"));
     }
+}
+
+#[test]
+fn dpo_replays_the_previous_schedule_for_blank_preferences() {
+    let mut req = request(json!({"kind":"dpo","model":"test/tiny-qwen3"}));
+    req["split"] = json!({"eval_fraction":0});
+    let mut records = vec![json!({"prompt":"2+2?","chosen":"","rejected":"3"}); 100];
+    records[0]["chosen"] = json!("4");
+
+    let saved = grad_core::plan_with_rule(&req, &records, 1, Some("auto@2")).unwrap();
+    assert_eq!(saved["usable_records"], 100);
+    assert_eq!(saved["resolved_config"]["rule_version"], "auto@2");
+    assert_eq!(saved["resolved_config"]["batch_size"], 25);
+    assert_eq!(saved["estimated_steps"], 4);
+
+    let current = plan(&req, &records, 1).unwrap();
+    assert_eq!(current["usable_records"], 1);
+    assert_eq!(current["resolved_config"]["rule_version"], "auto@5");
+    assert_eq!(current["resolved_config"]["batch_size"], 8);
+    assert_eq!(current["estimated_steps"], 1);
+    assert_ne!(
+        saved["resolved_config"]["lr"],
+        current["resolved_config"]["lr"]
+    );
+    assert_eq!(
+        current,
+        grad_core::plan_with_rule(&req, &records, 1, Some("auto@5")).unwrap()
+    );
 }
 
 #[test]
@@ -255,7 +304,7 @@ fn sft_distinguishes_empty_answers_from_missing_loss() {
 
 fn vision_catalog(template: &str) -> grad_core::Catalog {
     let models = json!([{
-        "id":"test/vision","family":"llm","adapters":["lora"],"calibrated_lrs":{"sft":0.0007},
+        "id":"test/vision","family":"llm","adapters":["lora"],"calibrated_lrs":{"sft":0.0007,"distill":0.0007},
         "price_per_million_tokens_usd":0.4,"max_context_tokens":1024,
         "modalities":["text","image"],"template_revision":template
     }]);
@@ -459,7 +508,7 @@ fn preference_training_keeps_its_existing_auto_batch() {
     let records = vec![json!({"prompt":"Q","chosen":"yes","rejected":"no"}); 1000];
     let p = plan(&request(json!({"kind":"dpo"})), &records, 1).unwrap();
     assert_eq!(p["resolved_config"]["batch_size"], 128);
-    assert_eq!(p["resolved_config"]["rule_version"], "auto@2");
+    assert_eq!(p["resolved_config"]["rule_version"], "auto@5");
 }
 
 #[test]
@@ -605,6 +654,7 @@ fn registry_and_service_only_requests_are_explicit() {
 
 fn trajectory(role: &str, answer: &str) -> Value {
     json!({
+        "schema":"grad.trajectory/1",
         "group_id":"pair",
         "role":role,
         "input":{"messages":[{"role":"user","content":"How many?"}]},
@@ -641,13 +691,344 @@ fn preference_pairs_strip_a_repeated_prompt_before_estimation() {
         "rejected":[{"role":"user","content":"Q"},{"role":"assistant","content":"no"}]
     });
     let p = plan(&req, &[simple], 1).unwrap();
-    assert_eq!(p, plan(&req, &[repeated], 1).unwrap());
-    assert!(plan(
-        &req,
-        &[json!({"prompt":"Q","chosen":"yes","rejected":"yes"})],
+    assert_eq!(p, plan(&req, std::slice::from_ref(&repeated), 1).unwrap());
+    let implicit = json!({"chosen":repeated["chosen"],"rejected":repeated["rejected"]});
+    assert_eq!(p, plan(&req, &[implicit], 1).unwrap());
+
+    for identical in [
+        json!({"prompt":"Q","chosen":"yes","rejected":"yes"}),
+        json!({"chosen":repeated["chosen"],"rejected":repeated["chosen"]}),
+    ] {
+        let error = plan(&req, &[identical], 1).unwrap_err().to_string();
+        assert!(error.contains("are identical"), "{error}");
+    }
+}
+
+#[test]
+fn dpo_counts_a_trajectory_group_only_when_a_pair_survives() {
+    let mut req = request(json!({"kind":"dpo"}));
+    req["split"] = json!({"eval_fraction":0});
+    let mut rows = vec![trajectory("chosen", "Two"), trajectory("rejected", "Two")];
+    let error = plan(&req, &rows, 1).unwrap_err().to_string();
+    assert!(error.contains("are identical"), "{error}");
+
+    rows.push(json!({"prompt":"2+2?","chosen":"4","rejected":"3"}));
+    let mixed = plan(&req, &rows, 1).unwrap();
+    assert_eq!(mixed["usable_records"], 1);
+    assert!(mixed["warnings"].to_string().contains("2 of 3 records"));
+    let saved = grad_core::plan_with_rule(&req, &rows, 1, Some("auto@2")).unwrap();
+    assert_eq!(saved["usable_records"], 2);
+
+    rows.push(trajectory("rejected", "One"));
+    let partial = plan(&req, &rows, 1).unwrap();
+    assert_eq!(partial["usable_records"], 2);
+    assert!(partial["warnings"].to_string().contains("1 of 4 records"));
+    rows.remove(1);
+    let clean = plan(&req, &rows, 1).unwrap();
+    assert_eq!(partial["estimated_tokens"], clean["estimated_tokens"]);
+    assert_eq!(partial["estimated_steps"], clean["estimated_steps"]);
+
+    rows[2]["input"]["messages"][0]["content"] = json!("Another question");
+    let error = plan(&req, &rows, 1).unwrap_err().to_string();
+    assert!(error.contains("different prompts"), "{error}");
+}
+
+#[test]
+fn dpo_validates_completions_after_extracting_messages() {
+    let mut req = request(json!({"kind":"dpo"}));
+    req["split"] = json!({"eval_fraction":0});
+    for content in [
+        json!("  "),
+        json!(null),
+        json!([{"type":"text","text":" "}]),
+    ] {
+        let row =
+            json!({"prompt":"Q","chosen":[{"role":"assistant","content":content}],"rejected":"no"});
+        let error = plan(&req, std::slice::from_ref(&row), 1)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("non-empty 'chosen'"), "{error}");
+        assert!(grad_core::plan_with_rule(&req, &[row], 1, Some("auto@2")).is_ok());
+    }
+    let reasoning = json!({"prompt":"Q","chosen":[{"role":"assistant","content":"","reasoning_content":"think"}],"rejected":"no"});
+    assert_eq!(plan(&req, &[reasoning], 1).unwrap()["usable_records"], 1);
+
+    let numeric = json!({"prompt":"Q","chosen":[{"role":"assistant","content":[{"type":"text","text":42}]}],"rejected":"no"});
+    let blank = json!({"prompt":"Q","chosen":"","rejected":[{"role":"user","content":"Q"},{"role":"assistant","content":"A"}]});
+    assert_eq!(
+        plan(&req, &[numeric, blank], 1).unwrap()["usable_records"],
         1
-    )
-    .is_err());
+    );
+
+    let mut rows = vec![trajectory("chosen", "Two"), trajectory("rejected", " ")];
+    let error = plan(&req, &rows, 1).unwrap_err().to_string();
+    assert!(error.contains("non-empty 'rejected'"), "{error}");
+    rows.push(trajectory("rejected", "One"));
+    rows.push(json!({"group_id":"pair","role":"rejected","prompt":"unrelated"}));
+    let mixed = plan(&req, &rows, 1).unwrap();
+    assert_eq!(mixed["usable_records"], 1);
+    assert!(mixed["warnings"].to_string().contains("2 of 4 records"));
+}
+
+#[test]
+fn dpo_checks_ambiguous_numbers_after_stripping_shared_turns() {
+    let mut req = request(json!({"kind":"dpo"}));
+    req["split"] = json!({"eval_fraction":0});
+    let user = json!({"role":"user","content":"Q"});
+    let answer = |v: Value| json!({"role":"assistant","content":[{"type":"text","text":v}]});
+    let digits = "[18446744073709551616]";
+    let mut row = json!({
+        "chosen":[user, answer(serde_json::from_str(digits).unwrap())],
+        "rejected":[user, answer(json!(digits)), answer(json!("extra"))]
+    });
+    let err = plan(&req, &[row.clone()], 1).unwrap_err().to_string();
+    assert!(err.contains("Quote large numbers"), "{err}");
+
+    // With an explicit prompt, the shared assistant answer is retained.
+    row["prompt"] = json!("Q");
+    assert_eq!(plan(&req, &[row.clone()], 1).unwrap()["usable_records"], 1);
+    row["chosen"]
+        .as_array_mut()
+        .unwrap()
+        .push(answer(json!(" ")));
+    let err = plan(&req, &[row.clone()], 1).unwrap_err().to_string();
+    assert!(err.contains("Quote large numbers"), "{err}");
+    row["chosen"][2] = answer(json!("different"));
+    assert_eq!(plan(&req, &[row], 1).unwrap()["usable_records"], 1);
+}
+
+#[test]
+fn dpo_skips_pairs_unusable_under_both_numeric_spellings() {
+    let mut req = request(json!({"kind":"dpo"}));
+    req["split"] = json!({"eval_fraction":0});
+    let valid = json!({"prompt":"Q","chosen":"yes","rejected":"no"});
+    let clean = plan(&req, std::slice::from_ref(&valid), 1).unwrap();
+    let answer = |v: Value| json!({"role":"assistant","content":[{"type":"text","text":v}]});
+    let digits = "[18446744073709551616]";
+    let mut row = json!({
+        "chosen":[answer(serde_json::from_str(digits).unwrap())],
+        "rejected":[answer(json!(digits)), answer(json!("extra"))]
+    });
+    let mixed = plan(&req, &[valid.clone(), row.clone()], 1).unwrap();
+    assert_eq!(mixed["usable_records"], 1);
+    assert_eq!(mixed["estimated_tokens"], clean["estimated_tokens"]);
+
+    // A shared first turn would now supply a prompt for two distinct replies.
+    row["chosen"]
+        .as_array_mut()
+        .unwrap()
+        .push(answer(json!("different")));
+    let err = plan(&req, &[valid, row], 1).unwrap_err().to_string();
+    assert!(err.contains("Quote large numbers"), "{err}");
+}
+
+#[test]
+fn local_dpo_snapshot_preserves_source_integer_text() {
+    for (token, expected) in [
+        ("18446744073709551615", None),
+        ("-9223372036854775808", None),
+        ("-9223372036854775809", Some("-9223372036854775809")),
+        ("-0", Some("0")),
+        ("-0.0", Some("-0.0")),
+        (
+            r#"{"b":[18446744073709551617,1e20],"a":-0}"#,
+            Some("{'b': [18446744073709551617, 1e+20], 'a': 0}"),
+        ),
+        (r#"{"18446744073709551616":"18446744073709551616"}"#, None),
+        ("18446744073709551616.0", Some("1.8446744073709552e+19")),
+        ("1e20", Some("1e+20")),
+        (
+            r#"[18446744073709551617,"\ud83e\udee9"]"#,
+            Some(r"[18446744073709551617, '\U0001fae9']"),
+        ),
+    ] {
+        let line = r#"{"schema":"grad.trajectory/1","group_id":"pair","role":"chosen",
+            "metadata":{"id":"18446744073709551617"},
+            "output":{"turns":[{"role":"assistant","content":[{"type":"text","text":TOKEN}]}]}}"#
+            .replace("TOKEN", token);
+        let mut expected_row: Value = serde_json::from_str(&line).unwrap();
+        if let Some(text) = expected {
+            expected_row["output"]["turns"][0]["content"][0]["text"] = json!(text);
+        }
+        let row = grad_core::prepare_dpo_snapshot(&line).unwrap();
+        assert_eq!(row, expected_row, "{token}");
+    }
+}
+
+#[test]
+fn dpo_detects_a_partial_numeric_prefix_that_supplies_a_prompt() {
+    let mut req = request(json!({"kind":"dpo","model":"test/tiny-qwen3"}));
+    req["split"] = json!({"eval_fraction":0});
+    let answer = |v: Value| json!({"role":"assistant","content":[{"type":"text","text":v}]});
+    let digits = "[18446744073709551616]";
+    let first = answer(serde_json::from_str(digits).unwrap());
+    let last = answer(json!([1e20]));
+    for middle in [vec![], vec![answer(json!("shared"))]] {
+        let mut chosen = vec![first.clone()];
+        let mut rejected = vec![answer(json!(digits))];
+        chosen.extend_from_slice(&middle);
+        rejected.extend_from_slice(&middle);
+        chosen.push(last.clone());
+        rejected.push(answer(json!("[100000000000000000000]")));
+        let mut row = json!({"chosen":chosen, "rejected":rejected});
+        let err = plan(&req, &[row.clone()], 1).unwrap_err().to_string();
+        assert!(err.contains("Quote large numbers"), "{err}");
+
+        // Production templates require a user message. Don't silently skip
+        // the ambiguous row in a mixed dataset and fail later during rendering.
+        let mut production = request(json!({"kind":"dpo"}));
+        production["split"] = req["split"].clone();
+        let valid = json!({"prompt":"Q","chosen":"yes","rejected":"no"});
+        let err = plan(&production, &[valid, row.clone()], 1)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Quote large numbers"), "{err}");
+
+        // Quoting each value as rendered by the trainer removes the ambiguity.
+        row["chosen"][0] = answer(json!(digits));
+        row["chosen"][middle.len() + 1] = answer(json!("[1e+20]"));
+        assert_eq!(plan(&req, &[row], 1).unwrap()["usable_records"], 1);
+    }
+}
+
+#[test]
+fn dpo_normalizes_text_parts_before_comparing_and_estimating() {
+    let mut req = request(json!({"kind":"dpo"}));
+    req["split"] = json!({"eval_fraction":0});
+    let answer = |v: Value| json!([{"role":"assistant","content":[{"type":"text","text":v}]}]);
+    let row = |a, b| json!({"prompt":"Q","chosen":answer(a),"rejected":answer(b)});
+    let same = row(json!(42), json!("42"));
+    assert!(plan(&req, &[same], 1)
+        .unwrap_err()
+        .to_string()
+        .contains("identical"));
+    for (value, rendered) in [
+        (json!(1.2e-5), "1.2e-05"),
+        (json!(1e20), "1e+20"),
+        (
+            json!(["\u{200b}", "\u{ad}", "\u{e0001}"]),
+            r"['\u200b', '\xad', '\U000e0001']",
+        ),
+        (json!(["\u{1fae9}"]), r"['\U0001fae9']"),
+        (json!({"é": ["水"]}), r"{'\xe9': ['\u6c34']}"),
+        (json!([1e-8]), "[1e-08]"),
+        (json!(-1e-9), "-1e-09"),
+        (
+            json!({"z":[true,null],"a":"it's a test"}),
+            r#"{'z': [True, None], 'a': "it's a test"}"#,
+        ),
+        (
+            json!(["a\nb", "a\tb", "a\\b"]),
+            r#"['a\nb', 'a\tb', 'a\\b']"#,
+        ),
+    ] {
+        let identical = row(value, json!(rendered));
+        let error = plan(&req, &[identical], 1).unwrap_err().to_string();
+        assert!(error.contains("identical"), "{error}");
+    }
+    let literal = row(json!(["\u{1fae9}"]), json!("['\u{1fae9}']"));
+    assert_eq!(plan(&req, &[literal], 1).unwrap()["usable_records"], 1);
+    for (value, rendered) in [
+        (json!(true), "True"),
+        (json!(false), "False"),
+        (Value::Null, "None"),
+    ] {
+        let distinct = row(value.clone(), json!(value.to_string()));
+        assert_eq!(plan(&req, &[distinct], 1).unwrap()["usable_records"], 1);
+        let same = row(value, json!(rendered));
+        assert!(plan(&req, &[same], 1)
+            .unwrap_err()
+            .to_string()
+            .contains("identical"));
+    }
+    // Parse the payload just like a stored dataset segment. The original
+    // integer's digits are no longer recoverable from a rounded f64.
+    let large: Value = serde_json::from_str(r#"{"prompt":"Q","chosen":[{"role":"assistant","content":[{"type":"text","text":18446744073709551616}]}],"rejected":[{"role":"assistant","content":[{"type":"text","text":"18446744073709551616"}]}]}"#).unwrap();
+    let err = plan(&req, &[large], 1).unwrap_err().to_string();
+    assert!(err.contains("Quote large numbers"), "{err}");
+    for (payload, rendered) in [
+        ("[18446744073709551616]", "[18446744073709551616]"),
+        (
+            r#"{"a":[-18446744073709551616,18446744073709551617]}"#,
+            "{'a': [-18446744073709551616, 18446744073709551617]}",
+        ),
+    ] {
+        let nested: Value = serde_json::from_str(payload).unwrap();
+        for pair in [
+            row(nested.clone(), json!(rendered)),
+            row(json!(rendered), nested.clone()),
+        ] {
+            let err = plan(&req, &[pair], 1).unwrap_err().to_string();
+            assert!(err.contains("Quote large numbers"), "{err}");
+        }
+        let different = row(nested, json!(format!("{rendered} more")));
+        assert_eq!(plan(&req, &[different], 1).unwrap()["usable_records"], 1);
+    }
+    for value in [1e20, -1e20, 1e30] {
+        let float = row(json!(value), json!("different"));
+        assert_eq!(plan(&req, &[float], 1).unwrap()["usable_records"], 1);
+    }
+    let mut multipart: Value = serde_json::from_str(r#"{
+        "prompt":"Q",
+        "chosen":[{"role":"assistant","content":[{"type":"text","text":[18446744073709551616]},{"type":"text","text":"yes"}]}],
+        "rejected":[{"role":"assistant","content":[{"type":"text","text":"[18446744073709551616]"},{"type":"text","text":"no"}]}]
+    }"#).unwrap();
+    assert_eq!(
+        plan(&req, std::slice::from_ref(&multipart), 1).unwrap()["usable_records"],
+        1
+    );
+    multipart["rejected"][0]["content"][1]["text"] = json!("yes");
+    let err = plan(&req, &[multipart], 1).unwrap_err().to_string();
+    assert!(err.contains("Quote large numbers"), "{err}");
+    let quoted = row(json!("18446744073709551616"), json!("18446744073709551617"));
+    assert_eq!(plan(&req, &[quoted], 1).unwrap()["usable_records"], 1);
+    let exact = row(json!(u64::MAX), json!(u64::MAX.to_string()));
+    assert!(plan(&req, &[exact], 1)
+        .unwrap_err()
+        .to_string()
+        .contains("identical"));
+    let distinct = row(json!(1), json!(1.0));
+    let clean = plan(&req, std::slice::from_ref(&distinct), 1).unwrap();
+    let user = json!({"role":"user","content":"Q"});
+    let blank =
+        json!({"messages":[],"chosen":[user],"rejected":[user,{"role":"assistant","content":"x"}]});
+    let mixed = plan(&req, &[distinct, blank], 1).unwrap();
+    assert_eq!(mixed["usable_records"], 1);
+    assert_eq!(mixed["estimated_tokens"], clean["estimated_tokens"]);
+    let object = json!({"answer":"x".repeat(512)});
+    let string = json!(format!("{{'answer': '{}'}}", "x".repeat(512)));
+    let structured = plan(&req, &[row(object, json!("no"))], 1).unwrap();
+    let plain = plan(&req, &[row(string, json!("no"))], 1).unwrap();
+    assert_eq!(structured["estimated_tokens"], plain["estimated_tokens"]);
+    assert!(
+        structured["estimated_tokens"].as_u64().unwrap()
+            > clean["estimated_tokens"].as_u64().unwrap()
+    );
+}
+
+#[test]
+fn dpo_mixed_dataset_counts_only_valid_preference_pairs() {
+    let mut req = request(json!({"kind":"dpo"}));
+    req["split"] = json!({"eval_fraction":0});
+    let valid = json!({"prompt":"2+2?","chosen":"4","rejected":"3"});
+    let clean = plan(&req, std::slice::from_ref(&valid), 1).unwrap();
+    let records = [
+        valid,
+        json!({"prompt":"2+2?","chosen":"4","rejected":"4"}),
+        json!({"prompt":"2+2?","chosen":"4","rejected":"  "}),
+    ];
+    assert_eq!(plan(&req, &records[..2], 1).unwrap()["usable_records"], 1);
+    let mixed = plan(&req, &records, 1).unwrap();
+    assert_eq!(mixed["usable_records"], 1);
+    assert_eq!(mixed["estimated_steps"], clean["estimated_steps"]);
+    assert_eq!(mixed["estimated_tokens"], clean["estimated_tokens"]);
+    let warnings = mixed["warnings"].to_string();
+    assert!(warnings.contains("2 of 3 records"), "{warnings}");
+    assert!(warnings.contains("are identical"), "{warnings}");
+    assert!(
+        warnings.contains("non-empty 'rejected' response"),
+        "{warnings}"
+    );
 }
 
 #[test]
@@ -698,6 +1079,184 @@ fn grpo_uses_references_across_record_shapes_and_caps_steps() {
     req["recipe"]["max_steps"] = json!(100);
     let all = plan(&req, &records, 1).unwrap();
     assert!(all["estimated_tokens"].as_u64() > limited["estimated_tokens"].as_u64());
+}
+
+#[test]
+fn grpo_admits_user_images_only_on_image_models() {
+    let catalog = |modalities: Value| {
+        let models = json!([{
+            "id":"test/vision","family":"llm","adapters":["lora"],"calibrated_lrs":{"grpo":0.00002},
+            "price_per_million_tokens_usd":0.4,"max_context_tokens":1024,
+            "modalities":modalities,"template_revision":"qwen3.5@1"
+        }]);
+        grad_core::Catalog::configured(true, Some(&models.to_string())).unwrap()
+    };
+    let mut req = request(
+        json!({"kind":"grpo","model":"test/vision","validator":"exact_match","batch_size":1,"max_tokens":16}),
+    );
+    req["split"] = json!({"eval_fraction":0.0});
+    let image = json!({"type":"image_url","image_url":{"url":"data:image/png;base64,ABCD"}});
+    let asked = json!({"messages":[{"role":"user","content":[image, {"type":"text","text":"Top bar?"}]}],
+        "expected_output":"42"});
+    let vision = catalog(json!(["text", "image"]));
+    assert_eq!(
+        vision.plan(&req, std::slice::from_ref(&asked), 1).unwrap()["usable_records"],
+        1
+    );
+
+    let answered = json!({"messages":[{"role":"user","content":"Q"},
+        {"role":"assistant","content":[image]}],"expected_output":"42"});
+    let err = vision.plan(&req, &[answered], 1).unwrap_err().to_string();
+    assert!(err.contains("Only user and tool messages"), "{err}");
+
+    let err = catalog(json!(["text"]))
+        .plan(&req, &[asked], 1)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("image-capable model"), "{err}");
+}
+
+#[test]
+fn grpo_warns_that_oversized_image_prompts_are_skipped_not_truncated() {
+    let models = json!([{
+        "id":"test/vision","family":"llm","adapters":["lora"],"calibrated_lrs":{"grpo":0.00002},
+        "price_per_million_tokens_usd":0.4,"max_context_tokens":1024,
+        "modalities":["text","image"],"template_revision":"qwen3.5@1"
+    }]);
+    let catalog = grad_core::Catalog::configured(true, Some(&models.to_string())).unwrap();
+    let mut req = request(
+        json!({"kind":"grpo","model":"test/vision","validator":"exact_match","batch_size":1,"max_tokens":16}),
+    );
+    req["split"] = json!({"eval_fraction":0.0});
+    let image = json!({"type":"image_url","image_url":{"url":"data:image/png;base64,ABCD"}});
+    let ask = |text: String, with_image: bool| {
+        let mut content = vec![json!({"type":"text","text":text})];
+        if with_image {
+            content.insert(0, image.clone());
+        }
+        json!({"messages":[{"role":"user","content":content}],"expected_output":"42"})
+    };
+    let short = ask("Top bar?".into(), true);
+    let long_image = ask("x ".repeat(3000), true);
+    let long_text = ask("x ".repeat(3000), false);
+    let words = |p: &Value| p["warnings"].to_string();
+
+    let fits = catalog.plan(&req, std::slice::from_ref(&short), 1).unwrap();
+    let mixed = catalog
+        .plan(
+            &req,
+            &[short.clone(), long_image.clone(), long_text.clone()],
+            1,
+        )
+        .unwrap();
+    // The oversized image record stays usable (only the trainer knows its real size) ...
+    assert_eq!(mixed["usable_records"], 3);
+    let w = words(&mixed);
+    assert!(
+        w.contains("1 training image records are estimated to exceed 1024 tokens"),
+        "{w}"
+    );
+    assert!(
+        w.contains("skips an image prompt that does not fit instead of truncating it"),
+        "{w}"
+    );
+    assert!(w.contains("Step and token estimates exclude them"), "{w}");
+    // ... the text record keeps the ordinary truncation warning, counted without the image one ...
+    assert!(
+        w.contains("1 training records exceed 1024 tokens and will be truncated"),
+        "{w}"
+    );
+    // ... and the schedule covers the two rows that will train.
+    assert_eq!(mixed["estimated_steps"], 2);
+    let text_only = catalog
+        .plan(&req, &[short.clone(), long_text.clone()], 1)
+        .unwrap();
+    assert_eq!(mixed["estimated_tokens"], text_only["estimated_tokens"]);
+    assert!(!words(&fits).contains("image records"));
+    assert!(!words(&text_only).contains("image records"));
+
+    // When every training row may be skipped, the plan still stands but says so.
+    let only = catalog
+        .plan(&req, std::slice::from_ref(&long_image), 1)
+        .unwrap();
+    assert_eq!(only["usable_records"], 1);
+    assert_eq!(only["estimated_steps"], 1);
+    assert!(words(&only).contains("Training may have no usable examples"));
+
+    // Held-out image prompts that may not fit are reported too.
+    req["split"] = json!({"eval_fraction":0.5,"seed":3});
+    let held: Vec<Value> = (0..8)
+        .map(|i| {
+            let mut r = if i % 2 == 0 {
+                long_image.clone()
+            } else {
+                short.clone()
+            };
+            r["id"] = json!(format!("r{i}"));
+            r
+        })
+        .collect();
+    let split = catalog.plan(&req, &held, 1).unwrap();
+    assert_eq!(split["usable_records"], 8);
+    assert!(
+        words(&split).contains("held-out image records"),
+        "{}",
+        words(&split)
+    );
+
+    // Only held-out records oversized: no training-records sentence.
+    let rows: Vec<Value> = (0..12)
+        .map(|i| {
+            let mut r = if i < 6 {
+                short.clone()
+            } else {
+                long_image.clone()
+            };
+            r["id"] = json!(format!("r{i}"));
+            r
+        })
+        .collect();
+    let plans: Vec<Value> = (0..40)
+        .filter_map(|seed| {
+            req["split"] = json!({"eval_fraction":0.5,"seed":seed});
+            catalog.plan(&req, &rows, 1).ok()
+        })
+        .collect();
+    let eval_only = plans.iter().find(|p| {
+        !words(p).contains("training image records") && words(p).contains("held-out image records")
+    });
+    assert!(
+        eval_only.is_some(),
+        "no split put every oversized record in held-out"
+    );
+    assert!(!words(eval_only.unwrap()).contains("0 training image records"));
+}
+
+#[test]
+fn grpo_plans_the_prompt_the_trainer_samples_including_a_final_tool_result() {
+    let models = json!([{
+        "id":"test/vision","family":"llm","adapters":["lora"],"calibrated_lrs":{"grpo":0.00002},
+        "price_per_million_tokens_usd":0.4,"max_context_tokens":1024,
+        "modalities":["text","image"],"template_revision":"qwen3.5@1"
+    }]);
+    let catalog = grad_core::Catalog::configured(true, Some(&models.to_string())).unwrap();
+    let mut req = request(
+        json!({"kind":"grpo","model":"test/vision","validator":"exact_match","batch_size":1,"max_tokens":16}),
+    );
+    req["split"] = json!({"eval_fraction":0.0});
+    let image = json!({"type":"image_url","image_url":{"url":"data:image/png;base64,ABCD"}});
+    let call = json!({"role":"assistant","content":"","tool_calls":[{"id":"c1","type":"function",
+        "function":{"name":"screenshot","arguments":"{}"}}]});
+    // The tool result carries the image and a long caption: the trainer samples from it.
+    let ends_in_tool = json!({"messages":[{"role":"user","content":"What does it show?"}, call,
+        {"role":"tool","tool_call_id":"c1","content":[image, {"type":"text","text":"x ".repeat(3000)}]}],
+        "expected_output":"42"});
+    let p = catalog.plan(&req, &[ends_in_tool], 1).unwrap();
+    let w = p["warnings"].to_string();
+    assert!(
+        w.contains("1 training image records are estimated to exceed"),
+        "{w}"
+    );
 }
 
 #[test]
@@ -870,4 +1429,263 @@ fn inkling_rejects_unservable_ranks_before_execution() {
         .unwrap_err()
         .to_string()
         .contains("rank at most 32"));
+}
+
+#[test]
+fn qwen_inline_image_grid_drives_preview_and_plan_cost() {
+    // Headers of synthetic 1280x2240 images. JPEG dimensions come after the first probe.
+    let headers = [
+        "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAABQAAAAjACAIAAADnuRfUAAAg",
+        "data:image/webp;base64,UklGRiAUAABXRUJQVlA4IBQUAADwXQKdASoABcAIPm02mUmk",
+        "data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/2wBDAQkJCQwLDBgNDRgyIRwhMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjL/wAARCAjABQADASIAAhEBAxEB/8QA",
+    ];
+    let row = |url: &str| {
+        json!({"messages":[
+            {"role":"user","content":[{"type":"image_url","image_url":{"url":url}}]},
+            {"role":"assistant","content":"ok"}
+        ]})
+    };
+    let model = "qwen/qwen3.5-2b";
+    let req = request(json!({"kind":"sft","model":model}));
+    let fallback = plan(&req, &[row("data:image/png;base64,ABCD")], 1).unwrap();
+    for header in headers {
+        let invoice = row(header);
+        let view = preview(&invoice, model).unwrap();
+        let p = plan(&req, &[invoice], 1).unwrap();
+        assert_eq!(view["estimated_tokens"], p["estimated_tokens"]);
+        assert_eq!(p["resolved_config"]["rule_version"], "auto@4");
+        assert_eq!(
+            p,
+            grad_core::plan_with_rule(&req, &[row(header)], 1, Some("auto@4")).unwrap()
+        );
+        let old = grad_core::plan_with_rule(&req, &[row(header)], 1, Some("auto@3")).unwrap();
+        assert_eq!(old["resolved_config"]["rule_version"], "auto@3");
+        assert_eq!(old["estimated_tokens"], fallback["estimated_tokens"]);
+        assert_eq!(
+            p["estimated_tokens"].as_u64().unwrap(),
+            fallback["estimated_tokens"].as_u64().unwrap() + 2800 - 512,
+            "{header}"
+        );
+        assert!(
+            p["estimated_cost_usd"].as_f64().unwrap()
+                > fallback["estimated_cost_usd"].as_f64().unwrap()
+        );
+    }
+}
+
+#[test]
+fn dpo_replays_the_old_image_rule_without_rejecting_blank_preference_strings() {
+    let mut req = request(json!({"kind":"dpo","model":"qwen/qwen3.5-2b"}));
+    req["split"] = json!({"eval_fraction":0});
+    let row = json!({"prompt":[{"role":"user","content":[{
+        "type":"image_url","image_url":{
+            "url":"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAABQAAAAjACAIAAADnuRfUAAAg"
+        }
+    }]}],"chosen":"yes","rejected":"no"});
+    let mut blank = row.clone();
+    blank["rejected"] = json!("");
+    let records = [row, blank];
+
+    let old = grad_core::plan_with_rule(&req, &records, 1, Some("auto@4")).unwrap();
+    let new = grad_core::plan_with_rule(&req, &records, 1, Some("auto@5")).unwrap();
+    assert_eq!(old["resolved_config"]["rule_version"], "auto@4");
+    assert_eq!(old["usable_records"], 2);
+    assert_eq!(new["resolved_config"]["rule_version"], "auto@5");
+    assert_eq!(new["usable_records"], 1);
+    assert_eq!(new, plan(&req, &records, 1).unwrap());
+    assert!(old["estimated_tokens"].as_u64().unwrap() > new["estimated_tokens"].as_u64().unwrap());
+}
+
+#[test]
+fn qwen_grid_counts_each_image_and_preserves_legacy_replay() {
+    let image = json!({"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAABQAAAAjACAIAAADnuRfUAAAg"}});
+    let invoice = json!({"messages":[{"role":"user","content":[image,image]},{"role":"assistant","content":"ok"}]});
+    let req = request(json!({"kind":"sft","model":"test/vision"}));
+    for template in ["qwen3.5@1", "qwen3.6@1", "qwen3.8@1"] {
+        let catalog = vision_catalog(template);
+        let view = catalog.preview_options(&invoice, &req["recipe"]).unwrap();
+        assert!((5600..5700).contains(&view["estimated_tokens"].as_u64().unwrap()));
+        let saved = catalog
+            .plan_with_rule(&req, std::slice::from_ref(&invoice), 1, Some("auto@2"))
+            .unwrap();
+        assert!((1024..1124).contains(&saved["estimated_tokens"].as_u64().unwrap()));
+    }
+}
+
+#[test]
+fn image_grid_reaches_preference_rollout_and_distillation_estimates() {
+    let model = "qwen/qwen3.5-2b";
+    let row = |data: &str| {
+        json!({"prompt":[{"role":"user","content":[
+        {"type":"image_url","image_url":{"url":format!("data:image/png;base64,{data}")}}
+    ]}],"chosen":"yes","rejected":"no","expected_output":"yes"})
+    };
+    let invoice = [row("iVBORw0KGgoAAAANSUhEUgAABQAAAAjACAIAAADnuRfUAAAg")];
+    let fallback = [row("ABCD")];
+    for (recipe, repeats) in [
+        (json!({"kind":"dpo","model":model}), 2),
+        (json!({"kind":"reward","model":model}), 2),
+        (
+            json!({"kind":"grpo","model":model,"group_size":4,"max_tokens":16,"kl_coef":0.0}),
+            8,
+        ),
+        (
+            json!({"kind":"distill","model":model,"teacher":"external/teacher","rollout":{"kind":"off_policy","max_new_tokens":8}}),
+            1,
+        ),
+    ] {
+        let req = request(recipe);
+        let catalog = grad_core::Catalog::configured(true, None).unwrap();
+        let run = |rows: &[Value], rule: Option<&str>| {
+            if req["recipe"]["kind"] == "distill" {
+                catalog.plan_with_labels_and_rule(req.clone(), rows, 1, rule)
+            } else {
+                catalog.plan_with_rule(&req, rows, 1, rule)
+            }
+            .unwrap()
+        };
+        let current = run(&invoice, None);
+        let old = run(&invoice, Some("auto@2"));
+        let current_rule = if req["recipe"]["kind"] == "dpo" {
+            "auto@5"
+        } else {
+            "auto@4"
+        };
+        assert_eq!(current, run(&invoice, Some(current_rule)));
+        assert_eq!(
+            old["estimated_tokens"],
+            run(&fallback, None)["estimated_tokens"]
+        );
+        assert_eq!(
+            current["estimated_tokens"].as_u64().unwrap(),
+            old["estimated_tokens"].as_u64().unwrap() + repeats * (2800 - 512),
+            "{req}"
+        );
+    }
+}
+
+#[test]
+fn gemma_uses_pooled_patches_for_image_plans() {
+    let invoice = json!({"messages":[{"role":"user","content":[
+        {"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAABQAAAAjACAIAAADnuRfUAAAg"}}
+    ]},{"role":"assistant","content":"ok"}]});
+    let req = request(json!({"kind":"sft","model":"test/vision"}));
+    for template in ["gemma4@1", "gemma4-e@1"] {
+        let catalog = vision_catalog(template);
+        let rows = std::slice::from_ref(&invoice);
+        let current = catalog.plan(&req, rows, 1).unwrap();
+        let old = catalog
+            .plan_with_rule(&req, rows, 1, Some("auto@3"))
+            .unwrap();
+        assert_eq!(
+            current["estimated_tokens"].as_u64().unwrap() + 512 - 266,
+            old["estimated_tokens"].as_u64().unwrap()
+        );
+    }
+}
+
+#[test]
+fn off_policy_image_history_respects_training_overrides() {
+    let catalog = vision_catalog("qwen3.5@1");
+    let fraction = |mode: &str, flag: Option<bool>| {
+        let mut req = request(
+            json!({"kind":"distill","model":"test/vision","train_on":mode,
+            "teacher":"external/teacher","rollout":{"kind":"off_policy","max_new_tokens":8}}),
+        );
+        req["split"] = json!({"eval_fraction":0.0});
+        let mut row = json!({"prompt":[{"role":"user","content":[
+            {"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAQAAAAEACAIAAADTED8x"}}
+        ]},{"role":"assistant","content":"the previous answer"}]});
+        if let Some(flag) = flag {
+            row["prompt"][1]["train"] = json!(flag);
+        }
+        catalog
+            .plan_with_labels_and_rule(req, &[row], 1, None)
+            .unwrap()["trained_token_fraction"]
+            .as_f64()
+            .unwrap()
+    };
+    let last = fraction("last", None);
+    let all = fraction("all_assistant", None);
+    assert!(all > last);
+    assert_eq!(fraction("last", Some(true)), all);
+    assert_eq!(fraction("all_assistant", Some(false)), last);
+}
+
+#[test]
+fn off_policy_excludes_truncated_images_from_mixed_student_estimates() {
+    let catalog = vision_catalog("qwen3.5@1");
+    let mut req = request(json!({"kind":"distill","model":"test/vision",
+        "teacher":"external/teacher","rollout":{"kind":"off_policy","max_new_tokens":8}}));
+    req["split"] = json!({"eval_fraction":0.0});
+    let image = json!({"prompt":[{"role":"user","content":[
+        {"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAABQAAAAjACAIAAADnuRfUAAAg"}}
+    ]}],"expected_output":"yes"});
+    let plan = |rows: &[Value]| {
+        catalog
+            .plan_with_labels_and_rule(req.clone(), rows, 1, None)
+            .unwrap()
+    };
+    let system = json!({"role":"system","content":"instructions"});
+    for bad in [
+        json!({"prompt":[system]}),
+        json!({"input":{"messages":[system]}}),
+    ] {
+        let err = catalog
+            .plan_with_labels_and_rule(req.clone(), &[image.clone(), bad], 1, None)
+            .unwrap_err();
+        assert!(err.to_string().contains("no user message"));
+    }
+    for skipped in [json!({"messages":[system]}), json!({"prompt":[]})] {
+        assert_eq!(
+            plan(&[image.clone(), skipped])["estimated_tokens"],
+            plan(std::slice::from_ref(&image))["estimated_tokens"]
+        );
+    }
+    let mut small = image.clone();
+    small["prompt"][0]["content"][0]["image_url"]["url"] =
+        json!("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAQAAAAEACAIAAADTED8x");
+    let fitting = plan(std::slice::from_ref(&small));
+    assert!(fitting["trained_token_fraction"].as_f64().unwrap() > 0.0);
+    let mut full = small.clone();
+    full["prompt"][0]["content"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"type":"text","text":"long prompt ".repeat(2048)}));
+    let with_full = plan(&[small.clone(), full]);
+    assert_eq!(with_full["estimated_tokens"], fitting["estimated_tokens"]);
+    assert_eq!(with_full["estimated_steps"], fitting["estimated_steps"]);
+    assert!(with_full["warnings"]
+        .to_string()
+        .contains("exclude those rows"));
+    small["tools"] = json!([{"type":"function","function":{"name":"lookup"}}]);
+    assert_eq!(
+        fitting["estimated_tokens"],
+        plan(&[small])["estimated_tokens"]
+    );
+    let mixed = plan(&[record(), image.clone()]);
+    assert_eq!(
+        mixed["estimated_tokens"],
+        plan(&[record()])["estimated_tokens"]
+    );
+    assert!(mixed["warnings"].to_string().contains("exclude those rows"));
+    let assistant = json!({"role":"assistant","content":"previous"});
+    let valid = plan(std::slice::from_ref(&image));
+    assert!(valid["estimated_tokens"].as_u64().unwrap() > 0);
+    for skipped in [
+        json!({"messages":[assistant]}),
+        json!({"prompt":[assistant]}),
+        json!({"input":{"messages":[assistant]}}),
+    ] {
+        let with_skipped = plan(&[image.clone(), skipped]);
+        assert_eq!(with_skipped["estimated_tokens"], valid["estimated_tokens"]);
+        assert_eq!(with_skipped["estimated_steps"], valid["estimated_steps"]);
+    }
+    let user = json!({"role":"user","content":"question"});
+    let trailing = json!({"messages":[user, assistant, image["prompt"][0]]});
+    let labeled = json!({"messages":[user, assistant]});
+    let actual = plan(&[record(), trailing]);
+    let expected = plan(&[record(), labeled]);
+    assert_eq!(actual["estimated_tokens"], expected["estimated_tokens"]);
+    assert_eq!(actual["estimated_steps"], expected["estimated_steps"]);
 }

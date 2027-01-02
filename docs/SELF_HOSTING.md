@@ -2,35 +2,55 @@
 
 For local training versus server uploads, trace capture, and private judge routing, see [Data Handling](DATA_HANDLING.md).
 
-The Rust server uses **PostgreSQL 17** for metadata, queues, trainer sessions and final results. Self-hosted workers share **S3-compatible object storage**. For a single machine, `grad local` manages PostgreSQL and Valkey and stores files on the local filesystem. No Node.js runtime is required.
+The Rust server uses **PostgreSQL 17** for metadata, queues, trainer sessions and final results. Self-hosted workers share **S3-compatible object storage**. The single-machine workspace uses SQLite and local files.
 
 `grad-server` is a training and evaluation control plane; to serve trained artifacts self-hosted, download the verified bundle with `grad artifacts download` and load it on vLLM, SGLang, or the standalone loaders in [ARTIFACT_FORMATS.md](ARTIFACT_FORMATS.md).
 
-## Local stack
+## Local workspace
 
-Install the Grad release and run it as a regular user on Linux or macOS. The first launch installs a checksum-verified PostgreSQL distribution. The release includes Valkey and the compiled dashboard. Neither database exposes a TCP port. Both use private sockets under your account.
+Install Grad on Linux or macOS. The first local workspace command starts one authenticated API on loopback. Grad sets up Python on demand for training and Hugging Face imports. Closing the dashboard leaves the API running for SDK clients and queued jobs.
 
 ```bash
-grad local                     # auto-select the device, Ctrl-C to stop
-grad local up -d --device cpu  # alternatively, start in the background
+grad --profile local datasets import hf gradiated/yoda --split train
+grad --profile local ui
+# For scripts, start the API without opening a browser.
+grad --profile local ui --no-open
 export GRADIATED_PROFILE=local
-grad local status
-grad ui
-grad local logs --tail 100 --follow
-grad local down
+# Stop the workspace after training finishes.
+grad ui --stop
 ```
 
-The API binds to loopback and prefers port 18787. Use `--port` to pin it. Grad writes the actual URL and credentials to the `local` profile and keeps any existing default profile. Use `--device` or `GRAD_TRAINER_DEVICE` to select the training device. Queued and interactive training use the same Python worker. Tiny models including `test/tiny-qwen3` and `test/tiny-bert` let you try the workflow on CPU.
+The local server imports public Hugging Face datasets without using your Hugging Face login. It uses the same split selection and column mapping as hosted imports. Local imports accept up to 200,000 records and 128 MiB of normalized JSONL. Use `--limit` to try a smaller sample. File imports still work offline.
 
-Data lives under `$XDG_DATA_HOME/gradiated/local/native` (default `~/.local/share/gradiated/local/native`). Valkey persists an append-only log and syncs it every second. A crash can lose recent stream updates. PostgreSQL retains the completed operations. Set `GRAD_DATABASE_URL` to use a dedicated existing PostgreSQL database or `REDIS_URL` to use an existing Valkey instance. Grad applies migrations to the selected database. Keep the local files together with their database when backing up.
+Grad prefers port 18787 and saves the URL and random key in the `local` profile. Set `GRAD_PORT` to pin a port or `GRAD_TRAINER_DEVICE` to select a device before first use. Restart the API to change either setting. No database or cache service is required. The local API supports projects, file imports, dataset records, training, run history, cancellation and artifact downloads. Use a self-hosted or Cloud profile for interactive trainer sessions, private integrations and evaluations.
+
+The default directory is `~/.local/share/gradiated/local/workspace`, or `$XDG_DATA_HOME/gradiated/local/workspace`. It holds `workspace.sqlite3`, staged data, bundles and `grad-server.log`. Stop the workspace before copying the whole directory for backup. A restart picks up waiting jobs. Grad marks a training job interrupted during execution as failed to avoid silently repeating it. Transfer tickets expire after 15 minutes or at restart. Grad removes staged uploads older than 24 hours at startup and hourly while running. Imported records stay in SQLite.
+
+### Upgrading from a local PostgreSQL workspace
+
+**SQLite starts empty.** Grad keeps the previous data on disk. It does not import datasets, run history or artifacts automatically.
+
+If the previous server is running, the new CLI can still use it with `--profile local`. If it is stopped and you need its data, start it with your previous release before using the new workspace. Finish or cancel active jobs and download any datasets and artifacts you need. For example, to move the latest version of a dataset named `mini`, use the new CLI while the old server is running.
+
+```bash
+grad --profile local datasets download mini --output ./mini.jsonl
+# Older servers cannot check for active jobs. Finish them and verify exports first.
+grad ui --stop --force
+# The next local workspace command starts SQLite.
+grad --profile local datasets push mini ./mini.jsonl
+```
+
+Grad preserves the old `local/native` data directory, reserves the previous port and archives the managed profile as `local-postgres` with a suffix if needed. To export after switching, stop the SQLite workspace with `grad ui --stop`. Use the previous release with a separate private configuration directory (`XDG_CONFIG_HOME`) and the same data directory. In that configuration, restore the archived profile as `local` including its secrets key before starting the old server. Compose volumes and external databases remain separate.
+
+### Self-hosted filesystem transfers
 
 New filesystem transfers use encrypted, signed links. Treat the entire URL as sensitive. Each API process keeps its private signing key in memory. PostgreSQL stores the public verification key and a separate payload encryption key so replicas can read links after restarts. Protect database backups accordingly. Each process rotates its keys daily and checks registration every 30 seconds during use and before signing each fold input list. Concurrent requests share a registration check. After a lookup error, the API can keep signing for up to 60 seconds from the last successful check. Requests share a two-second retry delay within that window. Once it ends, the next request retries immediately. A confirmed missing or changed registration requires a new key. Redeeming a link still requires PostgreSQL. After a restore, request fresh links if earlier ones fail. S3 deployments use S3 presigning instead.
 
 **Upgrading filesystem deployments** — Drain active uploads and downloads before switching all API replicas together. Older replicas cannot read encrypted links. The new server can still verify unexpired signed plaintext links from preview builds with a registered public key. Earlier process-local and integration-key tickets require fresh links. Retry interrupted transfers after upgrading.
 
-**Upgrading from Compose.** Stop the previous stack using the previous CLI. Preserve the volumes and export any data you want to move. The native server starts with separate storage and does not import Docker volumes. When Grad detects old Compose state it saves the previous local profile as `local-compose` (with a numeric suffix if needed). `grad local reset --yes` deletes local native data. It leaves Compose volumes alone.
-
 ## Container deployments
+
+Before a rolling upgrade, pause file imports and wait for pending dataset versions to become readable. Resume file imports and start sending import metadata after **all Grad server replicas** finish upgrading. An older replica can skip pending metadata or report success for an inline import whose rows a reset discarded.
 
 Compose remains available for testing the images and exercising presigned S3 transfers against SeaweedFS. Use the deployment files directly. Set `GRAD_AUTH_MODE=api_key`, `GRAD_ADMIN_API_KEY_HASH` (SHA-256 hex of your `GRADIATED_API_KEY`), `GRAD_TRAINER_API_KEY`, `GRAD_SECRETS_KEY` (32 random bytes, base64 encoded), `GRAD_S3_ACCESS_KEY`, `GRAD_S3_SECRET_KEY` and a URL-safe `GRAD_POSTGRES_PASSWORD` in your environment. Keep these values outside version control and reuse them when restarting.
 
@@ -45,7 +65,7 @@ To include test models and the CPU inference service, set `GRAD_DEV_INFERENCE_AP
 
 ### AMD training without Gradiated Cloud
 
-On Linux with a compatible AMD GPU, use `grad local --device rocm:0`.
+On Linux with a compatible AMD GPU, use `GRAD_TRAINER_DEVICE=rocm:0 grad --profile local ui`.
 For a source deployment using Compose directly, the following example selects
 GPU 0 on a host where its render node is `renderD128`. Adjust the node and
 `GRAD_AMD_DEVICE_INDEX` together for other allocations. Keep the existing
@@ -143,8 +163,8 @@ the compatibility, template and drain checks on rollback.
 
 ## Security controls
 
-- **Loopback local defaults:** `grad local up` binds all exposed ports strictly to `127.0.0.1`, keeps Postgres internal, enables `AUTH_MODE=api_key`, and generates random credentials.
-- **API keys & credential hygiene:** on self-hosted servers (`AUTH_MODE=api_key`), both the CLI and all four SDKs authenticate with workspace API keys (`grad login --base-url URL --api-key KEY` or `GRADIATED_BASE_URL` + `GRADIATED_API_KEY`; mint keys with `grad keys create`). On Gradiated Cloud, the CLI can also issue short-lived training credentials to SDKs after `grad login`. `grad login` and `grad local up` write `$XDG_CONFIG_HOME/gradiated/config.json` with mode `0600` in a `0700` directory; `grad doctor` warns if permissions loosen.
+- **Loopback local defaults**. The SQLite workspace binds to `127.0.0.1` and authenticates API requests with a generated workspace key.
+- **API keys & credential hygiene:** on self-hosted servers (`AUTH_MODE=api_key`), both the CLI and all four SDKs authenticate with workspace API keys (`grad login --base-url URL --api-key KEY` or `GRADIATED_BASE_URL` + `GRADIATED_API_KEY`; mint keys with `grad keys create`). On Gradiated Cloud, the CLI can also issue short-lived training credentials to SDKs after `grad login`. `grad login` and the local workspace write `$XDG_CONFIG_HOME/gradiated/config.json` with mode `0600` in a `0700` directory; `grad doctor` warns if permissions loosen.
 - **Unprivileged containers & isolated pools:** all images run non-root. In Helm, `workers.import` isolates integration credentials and source syncs from GPU pods, `NetworkPolicy` restricts ingress/egress, and `INTERNAL_PORT` separates internal routes from public traffic.
 - **No remote media fetches (SSRF protection):** multimodal inputs accept only inline base64 data URIs or workspace-scoped `POST /v1/media` uploads; `http(s)://` and `file://` URLs are rejected (`422 invalid_media_uri`).
 
@@ -156,7 +176,7 @@ the compatibility, template and drain checks on rollback.
 | `AUTH_MODE` | `api_key` | `api_key` (requires `ADMIN_API_KEY_HASH`), `none` (dev only; enforces loopback/private `Host` and CORS guards), or `cloud` ([CLOUD_MODE.md](CLOUD_MODE.md)). |
 | `AUTH_MODE_NONE_ALLOW_REMOTE` | `false` | Allows `AUTH_MODE=none` on a non-loopback `HOST` (private networks only). |
 | `ADMIN_API_KEY_HASH` | none | SHA-256 hex of the bootstrap admin key used to mint workspace keys via `/v1/keys`. |
-| `TRAINER_API_KEY` or `TRAINER_API_KEY_HASH` | none | Platform worker key (all job kinds) for `GRAD_WORKER_AUTH=static`. |
+| `TRAINER_API_KEY` or `TRAINER_API_KEY_HASH` | none | Platform worker key for `GRAD_WORKER_AUTH=static`. Grants all kinds when self-hosted. Cloud excludes imports and dataset folds. |
 | `TRAINER_KEYS_JSON` | none | Scoped static worker keys by job kind: `[{"label": "gpu", "sha256": "<hex>", "kinds": ["train", "trainer"]}]`. |
 | `GRAD_WORKER_AUTH` | `static` | Comma-separated worker auth modes tried in order: `static`, `kubernetes`, `lease`. |
 | `GRAD_WORKER_K8S_SERVICE_ACCOUNTS` | none | `kubernetes` mode map of `namespace/serviceaccount` to allowed job kinds. |
@@ -192,9 +212,9 @@ the compatibility, template and drain checks on rollback.
 | `SHUTDOWN_DRAIN_SECONDS` | `0` | Grace window on SIGTERM where `/health/ready` returns 503 while in-flight requests finish (Helm: `5`). |
 | `JOB_EVENT_RETENTION_DAYS` | `90` | Days to retain run metrics and job events. |
 | `ORPHAN_BLOB_DAYS` | `7` | Days before unreferenced job blobs and staged uploads are deleted. |
-| `METRICS_ENABLED` | `true` | Expose Prometheus metrics at `/metrics` and KEDA queue depth at `/metrics/queue`. |
-| `METRICS_PORT` | the API port | Optional separate listener port for `/metrics` and `/metrics/queue`. |
-| `METRICS_TOKEN` | none | Require `Authorization: Bearer <token>` on metrics endpoints. |
+| `METRICS_ENABLED` | auto | Without a token or dedicated port, the server warns and disables both routes. Explicit `true` requires one of those settings at startup. Set `false` to disable metrics without a warning. |
+| `METRICS_PORT` | unset | Serve metrics on a separate port instead of the API port. Restrict access to your monitoring network if you omit the token. |
+| `METRICS_TOKEN` | none | Require `Authorization: Bearer <token>` on both endpoints. Surrounding whitespace is trimmed. Whitespace-only values fail startup. Without a token, neither endpoint is available on the API port. |
 | `METRICS_WORKSPACE_LABEL` | `false` | Emit per-workspace `grad_workspace_jobs{workspace}` gauge (use only with small workspace counts). |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | none (tracing off) | Enable OpenTelemetry OTLP/HTTP tracing (supports standard `OTEL_*` env vars). |
 | `UI_ENABLED` | `true` (`false` with `AUTH_MODE=cloud`) | Serve the built-in Web UI at `/`. |
@@ -211,13 +231,81 @@ the compatibility, template and drain checks on rollback.
 
 ### Worker authentication
 
-Workers authenticate `/v1/trainer-jobs/*` requests using `GRAD_WORKER_TOKEN`, `GRAD_WORKER_TOKEN_FILE` (re-read automatically on rotation), or `TRAINER_API_KEY`. Configure `GRAD_WORKER_AUTH` as a comma-separated list of modes tried in order:
+For machines registered with `grad worker start`, route `/v1/workers` and its subpaths to the workspace API over HTTPS. Keep the platform's `/v1/trainer-jobs/` endpoints on the private network.
+
+Registered workers use `/v1/workers/trainer-jobs/` for training assigned to their registration. Upgrade the server and worker CLI together and restart registered workers. The 0.11.0 worker uses the old private path and cannot claim jobs from the updated server.
+
+For laptop reports, recovery and remote file submissions, also allow `/v1/device-runs`, `/v1/device-checkpoints` and `/v1/training-inputs` and their subpaths alongside the existing workspace routes. The worker needs outbound access to signed storage URLs. For local blob storage, also route the ticket endpoints `/uploads/`, `/objects/` and `/downloads/` under the configured public URL.
+
+Platform workers authenticate `/v1/trainer-jobs/*` requests using `GRAD_WORKER_TOKEN`, `GRAD_WORKER_TOKEN_FILE` (re-read automatically on rotation), or `TRAINER_API_KEY`. Configure `GRAD_WORKER_AUTH` as a comma-separated list of modes tried in order:
 
 | Mode | How it works | Recommended for |
 | --- | --- | --- |
-| `static` (default) | Constant-time SHA-256 match against `TRAINER_KEYS_JSON` (scoped by job kind) or `TRAINER_API_KEY(_HASH)`. | `grad local up`, Docker Compose, small VM fleets. |
+| `static` (default) | Constant-time SHA-256 match against `TRAINER_KEYS_JSON` (scoped by job kind) or `TRAINER_API_KEY(_HASH)`. | Docker Compose, small VM fleets. |
 | `kubernetes` | Projected 1-hour ServiceAccount JWT (`aud: grad`) verified via Kubernetes `TokenReview` and mapped via `GRAD_WORKER_K8S_SERVICE_ACCOUNTS`. Zero static secrets to rotate; tolerates 15-min API server blips for previously verified tokens. | Production Kubernetes (Helm chart default). |
 | `lease` | Short-lived `gradwt_` tokens (max 7 days) minted by an external fleet orchestrator on `INTERNAL_PORT`, bound to `host_id`, `kinds`, and `gpu_memory_gb`. | Elastic/borrowed GPU fleets outside the cluster. |
+
+In Cloud mode, any credential granting `train` or `trainer` loses `import` and
+`dataset` access, including the legacy all-kinds worker key. This applies to
+static, Kubernetes and leased workers regardless of the job kinds they request.
+Cloud also rejects import and fold leases from training-capable orchestrators,
+even for a separate lease on the same host. Each request using a Cloud lease
+can use only kinds still granted to its issuer. Removing an issuer invalidates
+its leases when replicas load the new configuration. Drain affected work before
+narrowing or removing an issuer and revoke its old leases. The issuer label
+identifies the orchestrator across key rotations and in job ownership records.
+Never reassign a label to a different orchestrator.
+Self-hosted workers keep their configured job kinds.
+
+Before upgrading a Cloud deployment with `lease` in `GRAD_WORKER_AUTH`,
+configure the same `GRAD_ORCHESTRATOR_KEYS_JSON` on **every API replica**,
+including those without `INTERNAL_PORT`. Cloud lease mode refuses to start
+with an empty or missing issuer list. The API checks this before opening
+the job store or running migrations. Disable lease mode when removing the
+last issuer. Each replica verifies the issuer label and permissions on
+claims and heartbeats. A partial list still causes HTTP 401 for omitted
+issuers. Check all active issuer labels before rolling any replica. Keep
+the issuance listener private and enable it only where needed.
+
+For local Cloud storage, a dedicated `import` grant on an enabled static
+key, Kubernetes service account or lease issuer tells the API to queue
+uploads. Configure the same import pool on every replica. HTTP 202 can
+mean queued even with zero workers, so an autoscaler can see demand.
+Only configure a pool you operate. For leased imports, ensure the
+orchestrator can reach a private issuance listener on at least one replica.
+Verify a cold import from zero and monitor the backlog with the
+[GradNoWorkersForQueuedJobs](#gradnoworkersforqueuedjobs) alert. Jobs wait for an
+authorized CPU worker even if a previous lease expires or is revoked.
+
+Without a configured import pool, Cloud logs a startup warning. Eligible
+local uploads use inline validation (128 MiB limit, no worker normalization).
+Queued imports, including uploads to object storage, need a CPU worker even
+when small. They keep worker normalization and do not have this inline limit.
+Enable the chart's Prometheus rules or equivalent queue monitoring before rollout.
+
+Cloud rejects `GRAD_LOCAL_WORKER=1` at startup because the embedded worker
+combines training and imports. Disable it and provision separate pools before
+upgrading. Set GPU autoscalers to `/metrics/queue?kinds=train` and CPU import
+autoscalers to `/metrics/queue?kinds=import`. Without a filter, the default
+remains `train,import` in both Cloud and self-hosted deployments.
+
+Before upgrading Cloud, provision a separate trusted CPU identity for imports
+and dataset folds. For leases, use a dedicated orchestrator with a distinct
+label. Keep its credentials and grants off external GPUs. Verify that the CPU
+pool can claim both kinds. Stop new imports and folds on mixed workers, then
+wait for all their in-flight imports and folds to finish, including those on
+split leases from training orchestrators. Roll the API only after both counts
+reach zero. Otherwise the upgraded API rejects their heartbeats and completions
+with HTTP 401 or 403, leaving jobs pending until lease expiry.
+
+For a host with a prior mixed lease, drain all its jobs, revoke the old lease
+and issue a fresh training-only lease with a new ID. Retirement checks every
+grant issued for the host and lease pair, including revoked grants. Reusing the
+old ID will keep returning `retired: false`. For job kinds the issuer has
+lost, the Cloud active-worker list shows its own busy workers until the job
+lease expires or ownership clears. This does not authorize further claims,
+heartbeats or completions. For kinds still granted, the active list continues
+to report ownership past lease expiry. Always check retirement before release.
 
 Lease token API (on `INTERNAL_PORT` with an orchestrator bearer key from `GRAD_ORCHESTRATOR_KEYS_JSON`):
 
@@ -229,7 +317,7 @@ Authorization: Bearer <orchestrator key>
 DELETE /internal/v1/worker-tokens/lease-8c1f
 ```
 
-For rolling GPU upgrades, `GET /internal/v1/workers/active` also returns `ready_lease_ids`. These leases belong to the caller, are valid and reported GPU capacity for both training and interactive jobs within the past 15 seconds. Use a distinct lease ID for each host. Grad omits IDs shared by multiple live hosts. Wait for the replacement to report readiness across multiple polls. A missing or empty list cannot establish readiness.
+For rolling GPU upgrades, `GET /internal/v1/workers/active` also returns `ready_lease_ids`. These leases belong to the caller, are valid and reported GPU capacity for both training and interactive jobs within the past 15 seconds. In Cloud, the caller must still have both `train` and `trainer` permissions. Removing either clears the readiness list even if a recent GPU report covers both. Use a distinct lease ID for each host. Grad omits IDs shared by multiple live hosts. Wait for the replacement to report readiness across multiple polls. A missing or empty list cannot establish readiness.
 
 Upgrade all API replicas and at least one training worker before submitting embedding runs or creating interactive encoder sessions. Both require a worker advertising `encoder_trainer_v1`. Older workers can still claim other recipes and LoRA sessions during the rollout.
 
@@ -399,7 +487,7 @@ kubectl -n grad create secret generic grad \
 ### 2. Install the chart
 
 ```bash
-GRAD_VERSION=0.8.0
+GRAD_VERSION=0.14.0
 helm upgrade --install grad oci://registry-1.docker.io/gradiated/grad --version "$GRAD_VERSION" \
   --namespace grad \
   --set secrets.create=false --set secrets.existingSecret=grad \
@@ -424,6 +512,17 @@ Sign in from the CLI with `grad login --base-url https://grad.internal.example -
 ## Monitoring
 
 `grad-server` exports `grad_*` Prometheus metrics at `/metrics` (full reference: [METRICS.md](METRICS.md)) on dedicated port `9464` in Helm. Trainer workers export `grad_trainer_*` metrics (step latency, tokens/s, NVML GPU utilization/memory, setup timing, checkpoints) on `GRAD_WORKER_METRICS_PORT` (`9465`).
+
+Before upgrading a standalone server that serves `/metrics` or `/metrics/queue` on the API port, set `METRICS_TOKEN` and configure Prometheus and KEDA to send the same bearer token. For anonymous scrapes, set `METRICS_PORT` and restrict that listener to the monitoring network.
+
+**Compose:** Export a dedicated random `GRAD_METRICS_TOKEN` before starting the `observability` profile. Compose passes it to the server as `METRICS_TOKEN` and mounts it as a secret for the bundled Prometheus. External scrapers can keep the published API port and must send the same bearer token. Without the token, the default Compose stack serves neither metrics route.
+
+To rotate `GRAD_METRICS_TOKEN`, export the new value and update any external scrapers. Recreate both running services so Prometheus reloads its mounted secret. A normal `up -d` can leave Prometheus using the old token and receiving HTTP 401. Reuse the original project name, Compose files in order, profiles, environment files and environment variables, including any overrides such as `-f server/docker-compose.dev-models.yml --profile dev-models`. For the base stack, run this from the repository root.
+
+```bash
+docker compose -f server/docker-compose.yml --profile observability run --rm check-metrics-token &&
+docker compose -f server/docker-compose.yml --profile observability up -d --wait --no-deps --force-recreate grad-server prometheus
+```
 
 Enable the full monitoring bundle with `kube-prometheus-stack`:
 
@@ -535,7 +634,150 @@ Any job active at snapshot time resumes automatically from its latest checkpoint
 
 ## Retention
 
+Managed Cloud checks the workspace retention period through the product auth
+reader. A missing policy or failed lookup never enables expiration. A configured
+period (7–365 days) applies to inactive datasets after their latest update or
+job completion, per-example evaluation outputs after completion and expiring
+intermediate checkpoints. Released models and best and final checkpoints are
+excluded. Deleting a dataset detaches finished jobs and preserves run history.
+Cleanup of unreferenced objects is asynchronous. Versioned storage can retain
+noncurrent versions independently. Self-hosted servers do not poll Cloud.
+
+If a local file disappears, verify the original volume is mounted at
+`GRAD_STORAGE_DIR`. Grad retries each missing primary file every five minutes
+for `ORPHAN_BLOB_DAYS` (seven days by default). After that, the orphan scan
+takes over. It removes unreferenced files older than that threshold on the
+next pass that sees them, including after a remount. An unavailable storage
+root keeps retries pending. A missing file alone does not confirm physical
+deletion.
+
+After switching to S3, keep the original `GRAD_STORAGE_DIR` mounted and writable
+until legacy local dataset parts are gone. Their layout is outside the orphan
+scan, so missing legacy files stay queued for retry until removed by Grad.
+To match the hash in the log to a row in `grad_content_cleanup`, compare it with
+`encode(sha256(convert_to(key, 'UTF8')), 'hex')` in PostgreSQL.
+
 - **Run checkpoints:** active runs retain their last 3 checkpoints plus their best by eval score. Kept checkpoints expire after `checkpoint_ttl_days` (default 30), while every completed run's best and final checkpoints are retained permanently.
 - **Trainer checkpoints:** expire according to `ttl_s` / `checkpoint_ttl_s` (`PATCH /v1/checkpoints/{id}` updates TTL or makes them permanent).
 - **Released artifacts:** immutable and never expire (promoting a checkpoint copies it under `artifacts/`).
 - **Events & staged uploads:** run events retain for `JOB_EVENT_RETENTION_DAYS` (90); unused uploads and orphan blobs sweep after 7 days.
+
+### Uploaded training media
+
+Images and WAV audio uploaded via `POST /v1/media` follow the workspace
+retention period when workspace retention is configured. The clock starts
+at the latest upload or completion of a trainer operation using the file,
+whichever came later. Pending operations keep their media available.
+Uploading the same file again refreshes its lifetime within that workspace.
+
+## Permanent S3 version cleanup
+
+On versioned S3, ordinary deletes hide files. A successful dataset DELETE
+confirms the catalog change. It does not confirm destruction of every copy.
+For UUID workspaces, opt in with `GRAD_QUEUE_VERSION_PURGE=true` on all
+servers and run `grad-server purge-versions` once a minute with no overlapping
+invocations. Run migrations first. Use the same database, bucket and region
+as the API and a separate identity with ListBucketVersions and
+DeleteObjectVersion only on the approved prefixes. Never grant the API those
+permissions. Test with disposable data before enabling this irreversible mode.
+
+After a successful S3 delete, maintenance queues eligible keys. The worker
+checks the workspace against dataset deletion records, expired evaluations,
+retired training media, finished dataset and import job outputs or expired
+intermediate run checkpoints. For encrypted checkpoints and live trainer
+exports it can also retire the separate job staging key under `ws/` once
+the job finishes. A queued run waiting for secure checkpoint delivery can
+also release its checkpoint staging upload during the hold. In both cases
+the workspace, job, attempt and digest must match the published record.
+The worker locks and checks references again, requires a current delete
+marker before deleting any data versions and verifies the exact key afterward.
+A reused key with a live version blocks deletion. Released artifacts and best
+and final checkpoints are excluded. Objects deleted before activation, all
+staged files under `uploads/` and files without ownership evidence keep the
+bucket lifecycle. Orphan scans still control when untracked files are found.
+
+Monitor nonzero exits and the age of the oldest queued request in
+`grad_version_purge`. Each run considers at most 32 keys and deletes up
+to 32 immutable versions per key. Longer histories stay queued. Each batch
+starts at the latest delete marker and rechecks ownership and references.
+Only a final listing without data versions confirms deletion. Incomplete
+listings without a safe continuation require investigation. Failed keys
+retry after five minutes.
+
+By default, more than 1,000 queued keys stops the worker. Requests waiting
+on unfinished training runs and interactive trainers are excluded. Eligible
+staging uploads for runs held for secure resume count toward the limit. Before
+raising the threshold, verify the backlog against expected deletions and
+compare logged key hashes with the database. For a reviewed recovery, set `versionPurgeQueueLimit`
+in Helm or `GRAD_VERSION_PURGE_QUEUE_LIMIT` on the worker to a finite
+integer from 1 to 100000 covering the verified backlog. The next invocation
+can drain existing requests without database edits. This does not change
+batch sizes. Remove the override after recovery and before rolling back to
+an older chart. Stop the worker to pause destruction. Disabling `GRAD_QUEUE_VERSION_PURGE` stops new purge
+requests. Ordinary deletion continues in the original bucket, including
+pending cleanup. Noncurrent versions from those deletes follow bucket
+lifecycle. Existing purge requests remain queued for the worker. Neither
+action restores erased versions. This does not purge PostgreSQL backups or external
+copies.
+
+The Helm switch `versionPurgeEnabled` requires AWS S3 without a custom
+endpoint and separate AWS workload identities. In this mode the API does
+not read static AWS credentials from the runtime Secret. Set `versionPurgeImage` to
+a reviewed `repository@sha256:<digest>` after the API rollout passes. API
+image changes leave this pin untouched. Set `versionPurgeDatabaseSecret`
+to a separate Secret containing `database-url`. The worker needs SELECT,
+DELETE and UPDATE (retry_at) on `grad_version_purge`, plus read access to
+the ownership and reference columns queried in `server/store/src/purge.rs`
+and `server/store/src/referenced.sql`. Do not reuse the API or migration
+role.
+
+The existing column grants suffice for an image upgrade. Before enabling
+encrypted model writes, grant the dedicated purge role and API collector
+`SELECT (trainer_id, attempt) ON grad_artifacts` in addition to those grants.
+Keep both columns readable until encrypted staging cleanup finishes. Without
+them the purge worker defers trainer and encrypted checkpoint staging keys.
+No access to artifact manifests or key material is needed.
+
+Bind the S3 identity to `<release>-version-purge`. With chart-managed
+networking, configure `networkPolicy.workerDnsTo` and explicit
+`networkPolicy.versionPurgeEgress` destinations and ports for PostgreSQL,
+Pod Identity and S3. With external networking, enforce equivalent isolation.
+
+The worker retries hidden versions while a temporary reference exists.
+A live replacement retires the stale request without erasing any versions.
+Never grant the worker access to `uploads/`. A presigned PUT can replace a
+staged file between the age check and the ordinary S3 delete. The delete
+can hide that replacement. The worker excludes all files under `uploads/` from
+permanent deletion, even after a completed import. The ordinary orphan
+sweep defaults to seven days. Configure bucket lifecycle expiration for
+noncurrent versions separately. Workspace retention does not shorten it.
+
+**Upgrading an existing purge deployment requires a coordinated pause.**
+Before starting the Helm upgrade or running migration 0063, stop every old
+API collector, suspend the CronJob and wait for running purge Jobs to exit.
+Helm runs the migration hook before replacing API pods. Older collectors
+use the old queue key and older workers ignore the bucket. Keep the feature
+disabled through migrations 0063 and 0064 and the API rollout. After the
+API passes its health checks, pin a compatible worker and re-enable purge.
+Do not start old binaries against the migrated database with purge enabled.
+
+Before changing buckets, stop new writes and drain **both**
+`grad_content_cleanup` and `grad_version_purge` against the original bucket.
+Then pause collectors and Jobs for the switch. Pending orphan replays with
+no `purge_bucket` and legacy purge requests with an empty `bucket` need
+independent evidence of the original bucket before
+an operator fills it in. A missing object in a new bucket proves nothing
+about the original delete.
+Mismatched or unknown buckets and mutable `null` versions require operator
+review. Restore the original bucket configuration or reconcile the affected
+keys independently. Never retarget queued requests to a replacement bucket.
+The worker does not delete `null` versions, which a PUT can replace if
+versioning is suspended.
+
+The CronJob schedules only on nodes labelled
+`gradiated.com.node-restriction.kubernetes.io/purge-egress=verified`.
+Use NodeRestriction and grant this label only after verifying that egress
+is denied from pod creation until policies take effect. Standard-mode VPC
+CNI alone does not meet that requirement. Keep the feature off unless
+the startup isolation check passes, and remove the label before changing
+the verified network configuration.

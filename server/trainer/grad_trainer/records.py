@@ -166,6 +166,124 @@ def message(item: dict[str, Any], default_role: str) -> dict[str, Any]:
     return msg
 
 
+def _result_content(content: Any) -> Any:
+    """A ``tool_result`` block's content: text or content blocks as they are, other data as JSON."""
+    if content is None or content == []:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        # A file listing can have a "type" too. Only flatten a list of actual content parts.
+        if any(_result_media(b) for b in content) or all(
+            isinstance(b, str) or (
+                isinstance(b, dict) and b.get("type") in (None, "text", "input_text", "output_text")
+                and isinstance(b.get("text"), str)
+            )
+            for b in content
+        ):
+            return content
+    # Arrow returns native datetime and Decimal scalars, including inside nested structures.
+    return json.dumps(content, ensure_ascii=False, default=str)
+
+
+def _result_media(block: Any) -> bool:
+    # Preserve OpenAI media and keep unsupported Anthropic media out of training text.
+    if not isinstance(block, dict):
+        return False
+    kind = block.get("type")
+    if kind in ("image_url", "input_audio"):
+        return block.get(kind) is not None
+    if kind in ("image", "audio", "video") and isinstance(block.get("data"), str):
+        mime = block.get("mimeType")
+        if isinstance(mime, str) and mime.lower().startswith(f"{kind}/"):
+            return True
+    return (kind in ("image", "document") and "source" in block) or (kind == "search_result" and "content" in block)
+
+
+def _group_calls(parts: list[Any], explicit: list[Any], results: list[dict[str, Any]]) -> list[Any]:
+    """Merge parallel calls in explicit order, keeping inline-only calls near their neighbors."""
+    inline = _anthropic_tool_calls(parts)
+    if not inline or not explicit:
+        return inline or explicit
+    ids = [str(c["id"]) if isinstance(c, dict) and c.get("id") else "" for c in explicit]
+    indices = {cid: i for i, cid in enumerate(ids) if cid}
+    inline_ids = {c["id"] for c in inline}
+    order = {str(r["tool_use_id"]): i for i, r in enumerate(results) if r.get("tool_use_id")}
+    calls = []
+    start = 0
+    for call in inline:
+        cid = call["id"]
+        index = indices.get(cid)
+        if index is None:
+            # Independent calls in the two lists have no mutual ordering.
+            # Break ties by result position without crossing a shared call.
+            while (
+                start < len(ids)
+                and ids[start] not in inline_ids
+                and order.get(ids[start], len(results)) < order.get(cid, -1)
+            ):
+                calls.append(explicit[start])
+                start += 1
+            calls.append(call)
+        elif index >= start:
+            calls.extend(explicit[start:index + 1])
+            start = index + 1
+    calls.extend(explicit[start:])
+    return calls
+
+
+def turn_messages(item: dict[str, Any], default_role: str) -> list[dict[str, Any]]:
+    """One provider turn as chat messages. Anthropic puts the results of parallel tool calls, and any
+    text the user adds, in one user turn: each ``tool_result`` block becomes its own ``tool`` message
+    with its call's id, and the blocks around them keep the turn's role and order."""
+    content = item.get("content")
+    if not isinstance(content, list) or not any(isinstance(b, dict) and b.get("type") == "tool_result" for b in content):
+        return [message(item, default_role)]
+    # Each fragment owns the consecutive results that follow it. An explicit
+    # call belongs at its inline tool_use, or otherwise with its matching result.
+    groups: list[tuple[list[Any], list[dict[str, Any]]]] = [([], [])]
+    positions: dict[str, int] = {}
+    for block in content:
+        kind = block.get("type") if isinstance(block, dict) else None
+        if kind == "tool_result":
+            groups[-1][1].append(block)
+            call_id = block.get("tool_use_id") or item.get("tool_call_id")
+            if call_id:
+                positions.setdefault(str(call_id), len(groups) - 1)
+        else:
+            if groups[-1][1]:
+                # Blocks that would render nothing do not interrupt parallel results.
+                if kind != "tool_use" and not _has_media_parts([block]) and not _flatten_content([block]):
+                    continue
+                groups.append(([], []))
+            groups[-1][0].append(block)
+            if kind == "tool_use" and block.get("id"):
+                positions[str(block["id"])] = len(groups) - 1
+
+    # Bucket in the original tool_calls order, independent of result order.
+    calls_by_group: list[list[Any]] = [[] for _ in groups]
+    for call in item.get("tool_calls") or []:
+        cid = str(call["id"]) if isinstance(call, dict) and call.get("id") else ""
+        calls_by_group[positions.get(cid, 0)].append(call)
+
+    once = {k: item[k] for k in ("reasoning_content", "reasoning") if item.get(k)}
+    base = {k: v for k, v in item.items() if k not in ("tool_calls", "reasoning_content", "reasoning")}
+    tool_name = item.get("name") if item.get("role", default_role) == "tool" else None
+    out: list[dict[str, Any]] = []
+    for (parts, results), explicit in zip(groups, calls_by_group):
+        calls = _group_calls(parts, explicit, results)
+        if parts or calls or once:
+            turn = message({**base, **once, "content": parts, "tool_calls": calls}, default_role)
+            if turn["content"] or calls or once:
+                out.append(turn)
+            once.clear()
+        for block in results:
+            call_id = block.get("tool_use_id") or item.get("tool_call_id")
+            result = {"content": _result_content(block.get("content")), "tool_call_id": call_id, "name": tool_name}
+            out.append(message(result, "tool"))
+    return out
+
+
 def coerce_messages(value: Any, default_role: str = "user", depth: int = 0) -> list[dict[str, Any]]:
     """Chat messages from the many shapes providers use: a string, a message, a list of
     messages, ``{"messages": [...]}``, ``{"message": ...}`` or ``{"content": ...}``."""
@@ -175,19 +293,19 @@ def coerce_messages(value: Any, default_role: str = "user", depth: int = 0) -> l
         return [{"role": default_role, "content": value}]
     if isinstance(value, dict):
         if "role" in value:
-            return [message(value, default_role)]
+            return turn_messages(value, default_role)
         if isinstance(value.get("messages"), list):
             return coerce_messages(value["messages"], default_role, depth + 1)
         if "message" in value:
             return coerce_messages(value["message"], default_role, depth + 1)
         if isinstance(value.get("content"), (str, list)):
-            return [message({"role": default_role, **value}, default_role)]
+            return turn_messages({"role": default_role, **value}, default_role)
         return [{"role": default_role, "content": json.dumps(value, sort_keys=True)}]
     if isinstance(value, list):
         out: list[dict[str, Any]] = []
         for item in value:
             if isinstance(item, dict) and "role" in item:
-                out.append(message(item, default_role))
+                out.extend(turn_messages(item, default_role))
             elif isinstance(item, dict) and "message" in item:
                 out.extend(coerce_messages(item["message"], default_role, depth + 1))
             elif isinstance(item, str):
@@ -197,23 +315,20 @@ def coerce_messages(value: Any, default_role: str = "user", depth: int = 0) -> l
 
 
 def coerce_scores(raw: Any) -> dict[str, float]:
-    """``{name: number}``, ``[{name, value}]`` or aggregated ``{name: {avg}}`` → ``{name: float}``."""
+    """``{name: value}``, ``[{name, value}]`` or aggregated ``{name: {avg}}`` → ``{name: float}``.
+    Values convert as in ``score_value``: true / false become 1.0 / 0.0."""
     out: dict[str, float] = {}
     if isinstance(raw, list):
         for item in raw:
-            if isinstance(item, dict) and item.get("name"):
-                val = item.get("value")
-                if isinstance(val, (int, float)) and not isinstance(val, bool) and (num := score_value(val)) is not None:
-                    out[str(item["name"])] = num
+            if isinstance(item, dict) and item.get("name") and (num := score_value(item.get("value"))) is not None:
+                out[str(item["name"])] = num
         return out
     if not isinstance(raw, dict):
         return out
     for k, v in raw.items():
-        if isinstance(v, (int, float)) and not isinstance(v, bool) and (num := score_value(v)) is not None:
+        value = v.get("avg") if isinstance(v, dict) else v
+        if (num := score_value(value)) is not None:
             out[str(k)] = num
-        elif isinstance(v, dict) and isinstance(v.get("avg"), (int, float)) and not isinstance(v.get("avg"), bool):
-            if (num := score_value(v["avg"])) is not None:
-                out[str(k)] = num
     return out
 
 
@@ -348,18 +463,18 @@ class MergedDataset(Sequence[dict[str, Any]]):
         out = workdir / "dataset.parquet"
         con = dataset_sql.connect(temp_dir=str(workdir / "duckdb-tmp"))
         try:
-            columns = (*dataset_sql.MERGED_COLUMNS, "json_extract_string(payload, '$.group_id') AS group_id")
             schema = None
             writer: pq.ParquetWriter | None = None
             keys: list[pa.RecordBatch] = []
-            for batch in dataset_sql.iter_merged(con, dataset_sql.Plan.from_wire(wire), columns=columns):
+            plan_local = dataset_sql.Plan.from_wire(wire)
+            for batch in dataset_sql.training_batches(con, plan_local):
                 if writer is None:
                     schema = batch.schema
                     writer = pq.ParquetWriter(out, schema, compression="zstd")
                 writer.write_batch(batch, row_group_size=_ROW_GROUP)
                 keys.append(_own_copy(batch.select(list(_SPLIT_KEYS))))
             if writer is None:
-                empty = con.execute(f"SELECT {', '.join(columns)} FROM ({dataset_sql._EMPTY})").to_arrow_table()
+                empty = con.execute(f"SELECT {', '.join(dataset_sql.TRAINING_COLUMNS)} FROM ({dataset_sql._EMPTY})").to_arrow_table()
                 pq.write_table(empty, out)
             else:
                 writer.close()

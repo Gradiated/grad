@@ -19,7 +19,7 @@ use sha2::{Digest, Sha256};
 
 pub(super) async fn load(store: &Store, ws: &str, id: &str) -> Result<Value> {
     store
-        .eval_by_id(ws, id)
+        .eval_by_id(ws, id, None)
         .await
         .map(|row| crate::console::Resource::Eval.decorate(row))
         .map_err(|e| match e {
@@ -183,7 +183,7 @@ pub(super) async fn outputs(
     Extension(user): Extension<Principal>,
     Path(id): Path<String>,
     Query(q): Query<Filter>,
-) -> Result<Json<Value>> {
+) -> Result<crate::access_audit::Page> {
     let ws = user.require("runs:read")?;
     let eval = load(&state.store, ws, &id).await?;
     let page = q.page()?;
@@ -221,7 +221,7 @@ pub(super) async fn outputs(
             row.as_object_mut().unwrap().remove("trajectory");
         }
     }
-    Ok(Json(response))
+    Ok(crate::access_audit::page(Json(response), "data"))
 }
 
 pub(super) async fn results(
@@ -229,7 +229,7 @@ pub(super) async fn results(
     Extension(user): Extension<Principal>,
     Path(id): Path<String>,
     Query(q): Query<Filter>,
-) -> Result<Json<Value>> {
+) -> Result<crate::access_audit::Page> {
     outcomes(&state, user.require("runs:read")?, &id, &q, false).await
 }
 
@@ -238,7 +238,7 @@ pub(super) async fn failures(
     Extension(user): Extension<Principal>,
     Path(id): Path<String>,
     Query(q): Query<Filter>,
-) -> Result<Json<Value>> {
+) -> Result<crate::access_audit::Page> {
     outcomes(&state, user.require("runs:read")?, &id, &q, true).await
 }
 
@@ -248,7 +248,7 @@ async fn outcomes(
     id: &str,
     q: &Filter,
     failures: bool,
-) -> Result<Json<Value>> {
+) -> Result<crate::access_audit::Page> {
     let eval = load(&state.store, ws, id).await?;
     if eval["status"] != "completed" {
         return Err(conflict(
@@ -268,7 +268,7 @@ async fn outcomes(
     if failures {
         response["eval_id"] = json!(id);
     }
-    Ok(Json(response))
+    Ok(crate::access_audit::page(Json(response), "data"))
 }
 
 fn client_env(eval: &Value) -> Result<()> {
@@ -535,8 +535,6 @@ pub(super) async fn insert(
                     / 1e8
             )
         };
-        // Never allow an output to supply a storage key. Only the server can mint one.
-        row.as_object_mut().unwrap().remove("trajectory_key");
         if !row["trajectory"].is_null() {
             let trajectory = &row["trajectory"];
             if !trajectory["messages"].is_array()
@@ -545,21 +543,10 @@ pub(super) async fn insert(
             {
                 return Err(Problem::invalid("Malformed evaluation trajectory."));
             }
-            let bytes = serde_json::to_vec(trajectory).unwrap();
-            if bytes.len() > 16 * 1024 {
-                let key = format!(
-                    "evals/{ws}/{}/trajectories/{}.json",
-                    text(eval, "id"),
-                    hex::encode(Sha256::digest(&bytes))
-                );
-                store.objects()?.put(&key, bytes).await?;
-                row["trajectory"] = Value::Null;
-                row["trajectory_key"] = json!(key);
-            }
         }
     }
     Ok(store
-        .insert_eval_outputs(text(eval, "id"), guard, rows)
+        .insert_eval_outputs(ws, text(eval, "id"), guard, rows)
         .await?)
 }
 

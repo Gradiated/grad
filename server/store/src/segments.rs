@@ -41,10 +41,41 @@ pub fn parquet_rows(bytes: Vec<u8>) -> Result<Vec<Value>> {
     decode_rows(bytes, true, &mut None)
 }
 
+pub(crate) async fn preview_jsonl(
+    bytes: Vec<u8>,
+    remaining: usize,
+    expected_digest: Option<String>,
+) -> Result<(Vec<Value>, usize)> {
+    tokio::task::spawn_blocking(move || {
+        use std::io::Read;
+        let mut raw = Vec::new();
+        flate2::read::MultiGzDecoder::new(bytes.as_slice())
+            .take(remaining as u64 + 1)
+            .read_to_end(&mut raw)
+            .map_err(|_| StoreError::InvalidPart)?;
+        let left = remaining
+            .checked_sub(raw.len())
+            .ok_or(StoreError::PreviewTooLarge)?;
+        if expected_digest.is_some_and(|digest| digest != hash(&raw)) {
+            return Err(StoreError::InvalidPart);
+        }
+        let rows = serde_json::Deserializer::from_slice(&raw)
+            .into_iter::<Value>()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|_| StoreError::InvalidPart)?;
+        Ok((rows, left))
+    })
+    .await
+    .map_err(|_| StoreError::Storage)?
+}
+
 pub(crate) async fn preview_rows(bytes: Vec<u8>, remaining: usize) -> Result<(Vec<Value>, usize)> {
     tokio::task::spawn_blocking(move || {
         let mut budget = Some(remaining);
-        let rows = decode_rows(bytes, true, &mut budget)?;
+        let rows = decode_rows(bytes, true, &mut budget).map_err(|error| match error {
+            StoreError::InvalidRecord => StoreError::InvalidPart,
+            other => other,
+        })?;
         Ok((rows, budget.unwrap_or_default()))
     })
     .await
@@ -202,7 +233,8 @@ fn visible(mut row: Value) -> Option<Value> {
     Some(row)
 }
 
-pub(crate) fn merge(rows: Vec<Value>) -> Vec<Value> {
+/// Apply score updates and hide internal source fields for a versioned snapshot.
+pub fn merge(rows: Vec<Value>) -> Vec<Value> {
     merge_for_source(rows)
         .into_iter()
         .filter_map(visible)
@@ -301,6 +333,10 @@ pub(crate) fn merge_for_source(rows: Vec<Value>) -> Vec<Value> {
 }
 
 pub(crate) fn columns(records: &[Value], export: bool) -> Result<RecordBatch> {
+    columns_at(records, export, 0)
+}
+
+fn columns_at(records: &[Value], export: bool, offset: i64) -> Result<RecordBatch> {
     let mut ids = StringBuilder::new();
     let mut hashes = Vec::new();
     let mut ts = Vec::new();
@@ -370,7 +406,9 @@ pub(crate) fn columns(records: &[Value], export: bool) -> Result<RecordBatch> {
     if !export {
         cols.push((
             "seq",
-            Arc::new(Int64Array::from_iter_values(0..records.len() as i64)),
+            Arc::new(Int64Array::from_iter_values(
+                offset..offset + records.len() as i64,
+            )),
             false,
         ));
         cols.push((
@@ -413,17 +451,34 @@ pub(crate) fn columns(records: &[Value], export: bool) -> Result<RecordBatch> {
     batch.with_schema(Arc::new(schema)).map_err(bad)
 }
 
+const BATCH_ROWS: usize = 16_384;
+
 pub(crate) fn encode(records: &[Value], export: bool) -> Result<Vec<u8>> {
+    encode_batches(records, |rows, offset| columns_at(rows, export, offset))
+}
+
+// A URL refresh can rebuild a plan signed by an older replica. Preserve the
+// per-batch numbering of these base files, consumed in physical row order.
+pub(crate) fn encode_snapshot(records: &[Value]) -> Result<Vec<u8>> {
+    encode_batches(records, |rows, _| columns(rows, false))
+}
+
+fn encode_batches(
+    records: &[Value],
+    batch: impl Fn(&[Value], i64) -> Result<RecordBatch>,
+) -> Result<Vec<u8>> {
     let mut buf = Vec::new();
     let props = WriterProperties::builder()
         .set_compression(Compression::ZSTD(Default::default()))
         .build();
-    let mut chunks = records.chunks(16384);
-    let first = columns(chunks.next().unwrap_or_default(), export)?;
+    let mut chunks = records.chunks(BATCH_ROWS);
+    let first = batch(chunks.next().unwrap_or_default(), 0)?;
     let mut writer = ArrowWriter::try_new(&mut buf, first.schema(), Some(props)).map_err(bad)?;
     writer.write(&first).map_err(bad)?;
+    let mut offset = first.num_rows() as i64;
     for chunk in chunks {
-        writer.write(&columns(chunk, export)?).map_err(bad)?;
+        writer.write(&batch(chunk, offset)?).map_err(bad)?;
+        offset += chunk.len() as i64;
     }
     writer.close().map_err(bad)?;
     Ok(buf)
@@ -432,6 +487,37 @@ pub(crate) fn encode(records: &[Value], export: bool) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn legacy_preview_counts_all_gzip_members_and_checks_the_raw_digest() {
+        fn gzip(raw: &[u8]) -> Vec<u8> {
+            use std::io::Write;
+            let mut writer = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            writer.write_all(raw).unwrap();
+            writer.finish().unwrap()
+        }
+        let first = b"{\"id\":1}\n";
+        let second = b"{\"id\":2}\n";
+        let bytes = [gzip(first), gzip(second)].concat();
+        let raw = [first.as_slice(), second.as_slice()].concat();
+        let (rows, left) = preview_jsonl(bytes.clone(), raw.len() + 1, Some(hash(&raw)))
+            .await
+            .unwrap();
+        assert_eq!(rows, [json!({"id":1}), json!({"id":2})]);
+        assert_eq!(left, 1);
+        assert!(matches!(
+            preview_jsonl(bytes.clone(), raw.len() - 1, None).await,
+            Err(StoreError::PreviewTooLarge)
+        ));
+        assert!(matches!(
+            preview_jsonl(bytes, raw.len(), Some(hash(first))).await,
+            Err(StoreError::InvalidPart)
+        ));
+        assert!(matches!(
+            preview_jsonl(gzip(b"{"), 1, None).await,
+            Err(StoreError::InvalidPart)
+        ));
+    }
+
     #[test]
     fn trainer_and_store_read_each_others_parquet() {
         let Some(python) = std::env::var_os("GRAD_TEST_PYTHON") else {
@@ -455,6 +541,37 @@ segments.write_table(segments.rows_table([segments.record_to_row(r,n) for n,r in
             .arg(path).arg(&output).arg(json!(data).to_string()).status().unwrap();
         assert!(result.success());
         assert_eq!(parquet_rows(std::fs::read(output).unwrap()).unwrap(), data);
+    }
+
+    #[test]
+    fn new_parts_keep_arrival_order_and_published_parts_keep_their_task_indexes() {
+        let rows: Vec<_> = (0..16_385).map(|id| json!({"id":id.to_string()})).collect();
+        let current = encode(&rows, false).unwrap();
+        let file = SerializedFileReader::new(bytes::Bytes::from(current.clone())).unwrap();
+        let last = file
+            .get_row_iter(None)
+            .unwrap()
+            .last()
+            .unwrap()
+            .unwrap()
+            .to_json_value();
+        assert_eq!(last["seq"], BATCH_ROWS);
+        assert_eq!(parquet_rows(current).unwrap(), rows);
+
+        let mut old = Vec::new();
+        let first = columns(&rows[..BATCH_ROWS], false).unwrap();
+        let mut writer = ArrowWriter::try_new(&mut old, first.schema(), None).unwrap();
+        writer.write(&first).unwrap();
+        writer
+            .write(&columns(&rows[BATCH_ROWS..], false).unwrap())
+            .unwrap();
+        writer.close().unwrap();
+        // Old parts restart seq at zero per batch. Published cursors and
+        // evaluation progress already index the stable sort by that column.
+        let legacy = parquet_rows(old).unwrap();
+        assert_eq!(legacy[0], rows[0]);
+        assert_eq!(legacy[1], rows[BATCH_ROWS]);
+        assert_eq!(legacy[2..], rows[1..BATCH_ROWS]);
     }
 
     #[tokio::test]

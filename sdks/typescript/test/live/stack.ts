@@ -1,7 +1,7 @@
 /**
  * Starts grad-test-stack (the shared live stack) for the live tests.
  * They skip cleanly when the binary is missing (run
- * `cargo build --bin grad-test-stack --bin grad-server`) or GRAD_SKIP_LIVE=1.
+ * `cargo build --locked -p grad-server -p grad-test-stack --bin grad-server --bin grad-test-stack`) or GRAD_SKIP_LIVE=1.
  */
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
@@ -21,7 +21,7 @@ export interface StackInfo {
   trainer_key: string;
   inference_url: string;
   cloud_url: string | null;
-  /** grad-server's internal listener (Cloud: service JWTs from the fake Cloud's /_control/service-token). */
+  /** grad-server's internal listener (Cloud: OAuth tokens from the fake Cloud's /_control/service-access-token). */
   internal_url: string;
   workspace_id: string;
   mode: "cloud" | "self_hosted";

@@ -11,6 +11,7 @@ use axum::Router;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use clap::Parser;
 use containers::Services;
+pub use containers::{bucket, Bucket, TestBucket};
 use serde::Serialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -27,9 +28,20 @@ use tokio::{
 };
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+pub const METRICS_TOKEN: &str = "grad_e2e_metrics_token";
+
+/// Configure the in-process server in single-test integration binaries.
+pub fn enable_test_metrics() {
+    env::remove_var("METRICS_PORT");
+    env::set_var("METRICS_ENABLED", "true");
+    env::set_var("METRICS_TOKEN", METRICS_TOKEN);
+}
+
 const API_KEY: &str = "grad_e2e_admin_key";
 const TRAINER_KEY: &str = "grad_e2e_trainer_key";
 const ORCHESTRATOR_KEY: &str = "grad_e2e_orchestrator_key";
+// Synthetic identity for the local Cloud fixture's independent CPU worker.
+const IMPORT_FIXTURE: &str = "grad-test-import-worker";
 const CLOUD_WORKSPACE_ID: &str = "0198ae5a-2529-7c1a-801b-dc9d5f876a90";
 const JUDGES: [&str; 3] = [
     "anthropic/claude-sonnet-5-5",
@@ -188,6 +200,9 @@ fn server_command(
         .env("GRAD_DEV_MODELS", "1")
         .env("GRAD_STORAGE_DIR", scratch.join("storage"))
         .env("GRAD_JUDGE_MODELS_JSON", serde_json::to_string(&judges)?)
+        .env_remove("METRICS_PORT")
+        .env("METRICS_ENABLED", "true")
+        .env("METRICS_TOKEN", METRICS_TOKEN)
         .env("TRAINER_API_KEY", TRAINER_KEY)
         .env("GRAD_WORKER_AUTH", "static,lease")
         .env("GRAD_ORCHESTRATOR_KEYS_JSON", orchestrators.to_string())
@@ -254,6 +269,14 @@ async fn launch(
     }
     let workspace = if let Some(cloud) = cloud {
         server
+            .env(
+                "TRAINER_KEYS_JSON",
+                json!([{
+                    "sha256":hex::encode(Sha256::digest(IMPORT_FIXTURE)),
+                    "kinds":["import"]
+                }])
+                .to_string(),
+            )
             .env_remove("GRAD_INFERENCE_BASE_URL")
             .envs(&cloud.env);
         CLOUD_WORKSPACE_ID
@@ -291,6 +314,8 @@ async fn launch(
     ];
     let mut eval = Command::new(&native);
     eval.args(["worker", "--kinds", "eval"])
+        .env_remove("GRAD_WORKER_TOKEN")
+        .env_remove("GRAD_WORKER_TOKEN_FILE")
         .envs(worker_env)
         .env("GRAD_WORKER_ID", "harness-eval-worker")
         .env("GRAD_LEASE_SECONDS", "30");
@@ -313,6 +338,8 @@ async fn launch(
     let mut worker = Command::new(python);
     worker
         .args(["-m", "grad_trainer.worker"])
+        .env_remove("GRAD_WORKER_TOKEN")
+        .env_remove("GRAD_WORKER_TOKEN_FILE")
         .current_dir(trainer)
         .envs(worker_env)
         .env("PYTHONPATH", ".")
@@ -332,6 +359,21 @@ async fn launch(
         if !args.online {
             worker.env("GRAD_OFFLINE", "1").env("HF_HUB_OFFLINE", "1");
         }
+    }
+    if args.cloud {
+        if args.worker != "none" {
+            worker.env("GRAD_WORKER_KINDS", "train,trainer");
+            processes.spawn(&mut worker)?;
+            worker
+                .env_remove("GRAD_WORKER_METRICS_PORT")
+                .env("GRAD_WORKER_KINDS", "import,dataset");
+        }
+        // With --worker none, run folds only as before.
+        worker
+            .env("TRAINER_API_KEY", IMPORT_FIXTURE)
+            .env("GRAD_WORKER_GPU", "none")
+            .env("GRAD_WORKER_ID", "harness-import-worker")
+            .env("GRAD_WORKDIR", scratch.join("import-worker"));
     }
     processes.spawn(&mut worker)?;
     let ui = (!args.cloud && repo.join("server/ui/dist/index.html").exists())

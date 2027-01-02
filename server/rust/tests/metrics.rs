@@ -19,6 +19,26 @@ use tokio::{
 };
 use uuid::Uuid;
 
+#[test]
+fn invalid_metrics_settings_fail_before_database_access() {
+    let addr = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_grad-server"))
+        .env_clear()
+        .envs(std::env::vars_os().filter(|(k, _)| k == "LLVM_PROFILE_FILE"))
+        .env("PORT", addr.port().to_string())
+        .env("AUTH_MODE", "none")
+        .env("DATABASE_URL", "invalid database configuration")
+        .env("METRICS_ENABLED", "true")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("Set METRICS_TOKEN"), "{stderr}");
+}
+
 const NOT_RESTORED: &str = "not restored, so the panels that read it stay empty";
 
 /// Series the chart's alerts or the dashboard read that grad-server does not
@@ -32,14 +52,6 @@ const NOT_EXPORTED: &[(&str, &str)] = &[
     (
         "grad_run_phase_duration_seconds_sum",
         "gradiated-internal#208",
-    ),
-    (
-        "grad_storage_operation_duration_seconds_bucket",
-        "gradiated-internal#191",
-    ),
-    (
-        "grad_storage_operation_errors_total",
-        "gradiated-internal#191",
     ),
     ("grad_auth_cache_lookups_total", NOT_RESTORED),
     ("grad_billed_cost_usd_total", NOT_RESTORED),
@@ -704,7 +716,9 @@ async fn exercise(url: String, refs: BTreeMap<String, BTreeSet<String>>) {
     let tmp = tempfile::tempdir().unwrap();
     let cloud = tempfile::tempdir().unwrap();
     let token = Uuid::new_v4().to_string();
-    for mode in ["separate", "public", "disabled"] {
+    let ui = tempfile::tempdir().unwrap();
+    std::fs::write(ui.path().join("index.html"), "fixture").unwrap();
+    for mode in ["separate", "public", "default", "disabled", "anonymous"] {
         let public = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let private = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = public.local_addr().unwrap();
@@ -715,7 +729,8 @@ async fn exercise(url: String, refs: BTreeMap<String, BTreeSet<String>>) {
             .envs(std::env::vars_os().filter(|(k, _)| k == "LLVM_PROFILE_FILE"))
             .env("DATABASE_URL", &url)
             .env("PORT", addr.port().to_string())
-            .env("UI_ENABLED", "0")
+            .env("UI_ENABLED", "1")
+            .env("UI_DIR", ui.path())
             .env("GRAD_STORAGE_DIR", tmp.path())
             .env("AUTH_MODE", "none")
             .env("DEFAULT_WORKSPACE_ID", "example")
@@ -747,8 +762,14 @@ async fn exercise(url: String, refs: BTreeMap<String, BTreeSet<String>>) {
                 .env("GRAD_CLOUD_JWT_ISSUER", "https://issuer.test")
                 .env("GRAD_CLOUD_BILLING_URL", &billing)
                 .env("GRAD_CLOUD_PRICES_URL", format!("{billing}/prices"));
+        } else if mode == "public" {
+            command.env("METRICS_TOKEN", format!(" {token}\n"));
+        } else if mode == "anonymous" {
+            command.env("METRICS_PORT", internal.port().to_string());
         } else if mode == "disabled" {
-            command.env("METRICS_ENABLED", "0");
+            command
+                .env("METRICS_ENABLED", "0")
+                .env("METRICS_TOKEN", &token);
         }
         let proxy = if mode == "public" {
             valkey_proxy(&mut command).await
@@ -797,17 +818,35 @@ async fn exercise(url: String, refs: BTreeMap<String, BTreeSet<String>>) {
         );
         let url = format!("http://{addr}/metrics");
         if mode != "public" {
-            assert_eq!(http.get(&url).send().await.unwrap().status(), 404);
-            assert_eq!(
-                http.get(format!("{url}/queue"))
-                    .send()
-                    .await
-                    .unwrap()
-                    .status(),
-                404
-            );
+            for route in ["", "/queue"] {
+                for accept in ["*/*", "text/html"] {
+                    assert_eq!(
+                        http.get(format!("{url}{route}"))
+                            .header("accept", accept)
+                            .send()
+                            .await
+                            .unwrap()
+                            .status(),
+                        404
+                    );
+                }
+            }
         }
-        if mode == "disabled" {
+        if mode == "anonymous" {
+            for route in ["", "/queue"] {
+                assert_eq!(
+                    http.get(format!("http://{internal}/metrics{route}"))
+                        .send()
+                        .await
+                        .unwrap()
+                        .status(),
+                    200
+                );
+            }
+            worker.kill().await.unwrap();
+            continue;
+        }
+        if matches!(mode, "disabled" | "default") {
             worker.kill().await.unwrap();
             continue;
         }
@@ -825,32 +864,34 @@ async fn exercise(url: String, refs: BTreeMap<String, BTreeSet<String>>) {
                     .status(),
                 404
             );
-            for route in ["", "/queue"] {
-                let denied = http.get(format!("{base}{route}")).send().await.unwrap();
-                assert_eq!(denied.status(), 401);
-                assert_eq!(
-                    denied.headers()["www-authenticate"],
-                    "Bearer realm=\"metrics\""
-                );
-                assert_eq!(
-                    http.get(format!("{base}{route}"))
-                        .bearer_auth("invalid")
-                        .send()
-                        .await
-                        .unwrap()
-                        .status(),
-                    401
-                );
-            }
         }
-        let get = |route: &str| {
-            let req = http.get(format!("{base}{route}"));
-            if mode == "separate" {
-                req.bearer_auth(&token)
-            } else {
-                req
-            }
-        };
+        for route in ["", "/queue"] {
+            let denied = http.get(format!("{base}{route}")).send().await.unwrap();
+            assert_eq!(denied.status(), 401);
+            assert_eq!(
+                denied.headers()["www-authenticate"],
+                "Bearer realm=\"metrics\""
+            );
+            assert_eq!(
+                http.get(format!("{base}{route}"))
+                    .bearer_auth("invalid")
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                401
+            );
+        }
+        for separator in ["  ", "\t"] {
+            let response = http
+                .get(format!("{base}/queue"))
+                .header("authorization", format!("Bearer{separator}{token}"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200);
+        }
+        let get = |route: &str| http.get(format!("{base}{route}")).bearer_auth(&token);
         let res = get("").send().await.unwrap();
         assert_eq!(res.status(), 200);
         assert!(res.headers()["content-type"]

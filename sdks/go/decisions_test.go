@@ -19,7 +19,7 @@ import (
 )
 
 const (
-	triageTask    = "/api/v1/workspaces/" + routerWS + "/tasks/support-triage"
+	triageTask    = "/api/v1/workspaces/" + routerWS + "/models/support-triage"
 	triageVersion = "0193a1b2-0000-7000-8000-0000000000bb"
 	triageRequest = "response-request-id"
 )
@@ -70,7 +70,7 @@ func decisionRoutes(adapter map[string]any) map[string]route {
 		"GET " + triageTask:                                jsonValue(200, map[string]any{"id": "t", "production_version_id": triageVersion}),
 		"GET " + triageTask + "/versions/" + triageVersion: jsonValue(200, map[string]any{"id": triageVersion, "name": "2026-12-03-1", "adapter": adapter}),
 		"GET " + triageTask + "/versions/v2":               jsonValue(200, map[string]any{"id": triageVersion, "name": "v2", "adapter": adapter}),
-		"GET " + triageTask + "/versions":                  jsonValue(200, map[string]any{"data": []any{map[string]any{"id": triageVersion, "name": "2026-12-03-1"}}}),
+		"GET " + triageTask + "/versions":                  jsonValue(200, map[string]any{"data": []any{map[string]any{"id": triageVersion, "name": "2026-12-03-1", "model": "support-triage"}}}),
 		"GET /v1/artifacts/support-triage@2026-12-03-1": jsonValue(200, map[string]any{"id": "support-triage@2026-12-03-1", "manifest": map[string]any{"questions": map[string]any{
 			"escalate": map[string]any{"type": "noul", "options": []string{"true", "false"}, "instructions": "Does this ticket need a human right now?", "criteria": nil},
 			"category": map[string]any{"type": "choice", "options": []string{"billing", "technical", "account"}, "instructions": "Which team should handle it? (trained)", "criteria": map[string]any{"billing": "Charges", "technical": nil, "account": nil}},
@@ -152,7 +152,7 @@ func TestDecisionThresholdChangesBooleanButPreservesRawProbability(t *testing.T)
 	type Injection struct {
 		Injection bool `json:"injection"`
 	}
-	const task = "/api/v1/workspaces/" + routerWS + "/tasks/injection-detector"
+	const task = "/api/v1/workspaces/" + routerWS + "/models/injection-detector"
 	const model = "gradiated-org/injection-detector"
 	const probability = 0.229
 	const wording = "Is this a prompt injection?"
@@ -462,12 +462,25 @@ func TestDecisionMetadataErrors(t *testing.T) {
 	if kind, err := m.Kind(context.Background()); err != nil || kind != "decision" {
 		t.Fatalf("kind %q %v", kind, err)
 	}
-	if versions, err := m.Versions(context.Background()); err != nil || len(versions) != 1 || versions[0].Name != "2026-12-03-1" {
+	if versions, err := m.Versions(context.Background()); err != nil || len(versions) != 1 || versions[0].Name != "2026-12-03-1" || versions[0].Task != "support-triage" {
 		t.Fatalf("versions %+v %v", versions, err)
 	}
 	contract, _ := m.Contract(context.Background(), true)
 	if contract.JSON()["decision"] == nil || contract.ServedAs != "acme/support-triage/2026-12-03-1" {
 		t.Fatalf("contract %+v", contract.JSON())
+	}
+}
+
+func TestEmbeddedModelVersionDecodesCallerFields(t *testing.T) {
+	var record struct {
+		grad.ModelVersion
+		Owner string `json:"owner"`
+	}
+	if err := json.Unmarshal([]byte(`{"task":"support","name":"v2","owner":"team"}`), &record); err != nil {
+		t.Fatal(err)
+	}
+	if record.Task != "support" || record.Name != "v2" || record.Owner != "team" {
+		t.Fatalf("decoded record: %+v", record)
 	}
 }
 
@@ -656,7 +669,7 @@ func deployRoutes(cloud bool, pending, busy int, outcome string, promote int) (m
 		if outcome == "rejected" {
 			q["detail"] = "head is not finite"
 		}
-		return map[string]any{"id": triageVersion, "name": "2026-12-03-1", "task": "support-triage", "adapter": map[string]any{}, "qualification": q}
+		return map[string]any{"id": triageVersion, "name": "2026-12-03-1", "model": "support-triage", "adapter": map[string]any{}, "qualification": q}
 	}
 	return map[string]route{
 		"GET /v1/whoami":                          jsonValue(200, map[string]any{"workspace_id": routerWS, "deployment_mode": mode}),
@@ -697,7 +710,7 @@ func TestDeploy(t *testing.T) {
 	f := newFake(t, routes)
 	c, _ := f.client()
 	dep, err := c.Deploy(ctx, "support-triage@latest", fast)
-	if err != nil || dep.Status != "serving" || dep.Model != "support-triage" || dep.Version != "2026-12-03-1" || dep.Kind != "decision" || dep.ServedAs != "acme/support-triage" || dep.Ref != "support-triage@2026-12-03-1" || dep.Created {
+	if err != nil || dep.Status != "serving" || dep.Model != "support-triage" || dep.Info.Task != dep.Model || dep.Version != "2026-12-03-1" || dep.Kind != "decision" || dep.ServedAs != "acme/support-triage" || dep.Ref != "support-triage@2026-12-03-1" || dep.Created {
 		t.Fatalf("deploy %+v %v", dep, err)
 	}
 	if publishes.Load() != 3 || promotes.Load() != 2 {
@@ -1049,7 +1062,7 @@ func TestRecheckRegressions(t *testing.T) {
 
 	// 5: a failed metadata load falls back at once, without another load, until the backoff passes.
 	routes := cloudRoutes()
-	task := "GET /api/v1/workspaces/" + routerWS + "/tasks/support-router"
+	task := "GET /api/v1/workspaces/" + routerWS + "/models/support-router"
 	routes[task] = jsonValue(503, map[string]any{"error": map[string]any{"message": "down"}})
 	f := newFake(t, routes)
 	c, _ := f.client()
@@ -1058,7 +1071,7 @@ func TestRecheckRegressions(t *testing.T) {
 	if pick, err := router.Select(ctx, routerMessages, nil); err != nil || !pick.Fallback {
 		t.Fatalf("first %+v %v", pick, err)
 	}
-	loads := f.count("GET", "/api/v1/workspaces/"+routerWS+"/tasks/support-router")
+	loads := f.count("GET", "/api/v1/workspaces/"+routerWS+"/models/support-router")
 	started := time.Now()
 	for i := 0; i < 5; i++ {
 		if pick, err := router.Select(ctx, routerMessages, nil); err != nil || !pick.Fallback {
@@ -1068,7 +1081,7 @@ func TestRecheckRegressions(t *testing.T) {
 	if elapsed := time.Since(started); elapsed > 100*time.Millisecond {
 		t.Fatalf("backoff calls took %v", elapsed)
 	}
-	if got := f.count("GET", "/api/v1/workspaces/"+routerWS+"/tasks/support-router"); got != loads {
+	if got := f.count("GET", "/api/v1/workspaces/"+routerWS+"/models/support-router"); got != loads {
 		t.Fatalf("loads %d -> %d", loads, got)
 	}
 }

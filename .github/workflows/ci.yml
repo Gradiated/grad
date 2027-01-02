@@ -91,7 +91,7 @@ jobs:
           files: server/ui/coverage/lcov.info
 
       - name: Build the server with the dashboard
-        run: cargo build --locked --bin grad-server --bin grad-test-stack
+        run: cargo build --locked -p grad-server -p grad-test-stack --bin grad-server --bin grad-test-stack
 
       - name: Check the dataset schemas against OpenAPI
         run: cargo run --locked -p grad-server --example record-schema -- --check
@@ -149,7 +149,7 @@ jobs:
           name: server-bins
 
       - name: Build Grad for live trainer tests
-        run: cargo build --locked --bin grad-server --bin grad-test-stack
+        run: cargo build --locked -p grad-server -p grad-test-stack --bin grad-server --bin grad-test-stack
 
       - name: Install pinned CPU torch stack
         run: |
@@ -261,7 +261,7 @@ jobs:
 
       # The live suites start grad-test-stack (its own Postgres container).
       - name: Build Grad for live tests
-        run: cargo build --locked --bin grad-server --bin grad-test-stack
+        run: cargo build --locked -p grad-server -p grad-test-stack --bin grad-server --bin grad-test-stack
 
       # The live stacks run the reference worker on `python3`; it validates bundles
       # with jsonschema (hash-pinned from server/trainer/requirements-cpu.lock).
@@ -334,7 +334,7 @@ jobs:
 
   native-macos:
     name: Native local lifecycle (macOS arm64)
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 40
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
@@ -355,11 +355,35 @@ jobs:
         with:
           name: native-macos
 
-      - name: Build and exercise the native stack
+      - name: Build and exercise the SQLite workspace
         run: |
-          cargo build --locked --bin grad --bin grad-server
-          scripts/build-valkey target/debug
+          cargo build --locked -p grad-cli --bin grad
+          cargo build --locked -p grad-server --bin grad-server
           GRAD_BIN="$PWD/target/debug/grad" tests/native/smoke.sh
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/inference-assets
+          key: inference-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('cli/src/native/releases.json') }}
+
+      - name: Exercise local inference on Apple Silicon
+        timeout-minutes: 10
+        env:
+          TMPDIR: /tmp
+        run: python3 tests/native/inference.py --cache "$RUNNER_TEMP/inference-assets"
+
+      # Full Swift + Metal builds are expensive. Run on manual validation
+      # and keep the standard llama.cpp smoke test on every pull request.
+      - name: Exercise the MLX worker through the CLI
+        if: github.event_name == 'workflow_dispatch'
+        timeout-minutes: 25
+        env:
+          TMPDIR: /tmp
+        run: |
+          xcrun metal -v || xcodebuild -downloadComponent MetalToolchain
+          bash cli/mlx/build.sh
+          cp target/grad-mlx/{grad-mlx,mlx.metallib} target/debug/
+          python3 tests/native/inference.py --mlx
 
       - name: Save the Rust build cache
         if: github.ref == 'refs/heads/main' && steps.rust-cache.outputs.hit != 'true'
@@ -371,7 +395,7 @@ jobs:
 
   rust:
     name: Rust server, SDK and CLI (coverage gate)
-    runs-on: ubuntu-24.04 # Match the Linux release toolchain for musl and Valkey.
+    runs-on: ubuntu-24.04 # Match the Linux release toolchain for musl.
     permissions:
       contents: read
       id-token: write # Codecov OIDC upload
@@ -426,18 +450,22 @@ jobs:
           pnpm -C server/ui exec vite build
           echo "GRAD_UI_ASSETS=$PWD/server/ui/dist" >> "$GITHUB_ENV"
 
-      - name: Build the bundled Valkey server for native lifecycle tests
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y musl-tools
-          scripts/build-valkey "$RUNNER_TEMP/grad-valkey"
-          echo "GRAD_VALKEY_BIN=$RUNNER_TEMP/grad-valkey/grad-valkey-server" >> "$GITHUB_ENV"
-
       - name: Build native CLI, server and test harness
-        run: cargo build --locked --bin grad --bin grad-server --bin grad-test-stack
+        run: |
+          cargo build --locked -p grad-cli --bin grad
+          cargo build --locked -p grad-server -p grad-test-stack --bin grad-server --bin grad-test-stack
 
       - name: Exercise native startup, restart and shutdown
-        run: GRAD_SMOKE_IMPORT=1 GRAD_BIN="$PWD/target/debug/grad" tests/native/smoke.sh
+        run: GRAD_BIN="$PWD/target/debug/grad" tests/native/smoke.sh
+
+      - name: Train, reconnect, resume and dispatch to a private worker
+        timeout-minutes: 10
+        run: |
+          for scenario in drop registered historical; do
+            psql "$GRAD_TEST_DATABASE_URL" -v ON_ERROR_STOP=1 -c "CREATE DATABASE device_$scenario"
+            GRAD_TEST_DATABASE_URL="${GRAD_TEST_DATABASE_URL%/*}/device_$scenario?sslmode=disable" \
+              python3 tests/native/device_runs.py --tiny "--$scenario"
+          done
 
       - name: Install the reference worker dependencies
         run: scripts/install-jsonschema.sh
@@ -468,8 +496,9 @@ jobs:
           cargo install cargo-llvm-cov --locked --version 0.9.2
           export GRAD_TEST_STACK="$PWD/target/debug/grad-test-stack"
           export GRAD_TEST_NATIVE_SERVER="$PWD/target/llvm-cov-target/debug/grad-server"
-          export GRAD_TEST_MANAGED_POSTGRES=1
           cargo llvm-cov --locked --workspace --exclude grad-test-stack --no-report
+          LLVM_PROFILE_FILE="$PWD/target/llvm-cov-target/grad-%p-%m.profraw" \
+            GRAD_SMOKE_TRAIN=1 GRAD_BIN="$PWD/target/llvm-cov-target/debug/grad" tests/native/smoke.sh
           # Include the SDK driving the instrumented native server and eval worker.
           python3 -m pip install "httpx==0.29.0"
           LLVM_PROFILE_FILE="$PWD/target/llvm-cov-target/grad-%p-%m.profraw" \
@@ -542,7 +571,7 @@ jobs:
           name: cli
 
       - name: Build the grad CLI
-        run: cargo build --locked --bin grad
+        run: cargo build --locked -p grad-cli --bin grad
 
       - name: Python SDK dependencies
         run: |
@@ -634,6 +663,82 @@ jobs:
             echo "ok: refuses $why: ${out##*error calling fail: }"
           }
           base=(--set storage.s3Bucket=artifacts --set secrets.databaseUrl="$db")
+          product=("${base[@]}" --set cloud.tokenUrl=https://api.gradiated.com/api/auth/oauth2/token)
+          # Run the same product audience cases as grad-server, including exact Helm errors.
+          while read -r expected audience; do
+            if out=$(helm template grad "$chart" "${product[@]}" --set-json "cloud.tokenEndpointAudience=$audience" --show-only templates/api-deployment.yaml 2>&1); then
+              [[ $expected == allow && $out == *"audience: $audience"* ]] || { echo "unexpected projection for $audience"; exit 1; }
+            else
+              case "$expected" in
+                private) reason="Keep cloud.tokenEndpointAudience on the product issuer" ;;
+                invalid) reason="Invalid cloud.tokenEndpointAudience" ;;
+                *) echo "unexpected rejection of $audience"; exit 1 ;;
+              esac
+              [[ $out == *"$reason"* ]] || { echo "wrong rejection for $audience"; exit 1; }
+            fi
+          done < server/rust/tests/fixtures/product-audiences.txt
+          mcp=("${base[@]}" --set api.authMode=cloud,cloud.mcpJwksConfigMap=mcp-public-r1)
+          refuses "MCP keys in off mode" "${mcp[@]}"
+          refuses "MCP without keys" "${base[@]}" --set api.authMode=cloud,cloud.mcpIssuerMode=compat
+          refuses "MCP outside Cloud" "${mcp[@]}" --set api.authMode=api_key,cloud.mcpIssuerMode=compat
+          refuses "MCP override" "${mcp[@]}" --set cloud.mcpIssuerMode=private-only --set-string api.env.GRAD_CLOUD_MCP_ISSUER_MODE=compat
+          refuses "MCP auth mode override" "${mcp[@]}" --set cloud.mcpIssuerMode=compat --set-string api.env.AUTH_MODE=api_key
+          helm template grad "$chart" "${base[@]}" --set cloud.mcpIssuerMode=null --show-only templates/api-deployment.yaml > "$RUNNER_TEMP/mcp-off.yaml"
+          if grep -Fq 'GRAD_CLOUD_MCP_' "$RUNNER_TEMP/mcp-off.yaml"; then echo "Missing MCP mode must default to off"; exit 1; fi
+          if grep -Fq 'GRAD_CLOUD_DELEGATION_' "$RUNNER_TEMP/mcp-off.yaml"; then echo "Private deployment exchange must default to off"; exit 1; fi
+          delegation=("${base[@]}" --namespace training --set serviceAccount.name=grad-server,api.authMode=cloud,cloud.delegationCAConfigMap=delegation-ca-r1 \
+            --set cloud.internalApiUrl=http://api-training-internal.gradiated.svc:3005,cloud.jwtIssuer=https://api.gradiated.com \
+            --set cloud.tokenUrl=http://api-training-internal.gradiated.svc:3005/api/auth/oauth2/token)
+          refuses "private deployment exchange outside Cloud" "${delegation[@]}" --set api.authMode=api_key
+          refuses "private exchange without product issuer" "${delegation[@]}" --set cloud.tokenUrl=
+          refuses "private exchange with another identity" "${delegation[@]}" --set serviceAccount.name=other
+          refuses "private audience for product credentials" "${delegation[@]}" --set cloud.tokenEndpointAudience=https://auth.gradiated.svc/api/auth/oauth2/token
+          refuses "private service as login issuer" "${delegation[@]}" --set cloud.jwtIssuer=https://auth.gradiated.svc
+          for host in auth.gradiated auth.gradiated.svc.cluster.local auth.gradiated.svc.corp.internal 192.0.2.1; do
+            refuses "private endpoint alias $host" "${delegation[@]}" --set "cloud.internalApiUrl=https://$host:3445,cloud.tokenUrl=https://$host:3445/api/auth/oauth2/token"
+          done
+          helm template grad "$chart" "${delegation[@]}" --set cloud.internalApiUrl=https://api-training-internal.gradiated.svc,cloud.tokenUrl=https://api-training-internal.gradiated.svc:443/api/auth/oauth2/token >/dev/null
+          refuses "private audience alias for product credentials" "${delegation[@]}" --set cloud.tokenEndpointAudience=https://auth.gradiated.svc:3445/api/auth/oauth2/token
+          for key in GRAD_CLOUD_INTERNAL_AUDIENCE GRAD_CLOUD_TRAINING_AUDIENCE GRAD_CLOUD_DELEGATION_ASSERTION_FILE GRAD_CLOUD_DELEGATION_CA_FILE GRAD_CLOUD_CLIENT_ASSERTION_FILE AUTH_MODE; do
+            refuses "private exchange override $key" "${delegation[@]}" --set-string api.env."$key"=other
+          done
+          helm template grad "$chart" "${delegation[@]}" --show-only templates/api-deployment.yaml > "$RUNNER_TEMP/delegation.yaml"
+          for want in 'GRAD_CLOUD_DELEGATION_CA_FILE, value: /var/run/secrets/gradiated/delegation/ca.crt' 'GRAD_CLOUD_DELEGATION_ASSERTION_FILE, value: /var/run/secrets/gradiated/delegation/token' 'mountPath: /var/run/secrets/gradiated/delegation, readOnly: true' 'name: "delegation-ca-r1"' 'audience: "https://auth.gradiated.svc/api/auth/oauth2/token"' 'expirationSeconds: 600' 'audience: "https://api.gradiated.com/api/auth/oauth2/token"'; do
+            grep -qF "$want" "$RUNNER_TEMP/delegation.yaml" || { echo "missing delegation setting $want"; exit 1; }
+          done
+          for mode in compat private-only; do
+            helm template grad "$chart" "${mcp[@]}" --set cloud.mcpIssuerMode="$mode" --show-only templates/api-deployment.yaml > "$RUNNER_TEMP/mcp.yaml"
+            grep -Fq "GRAD_CLOUD_MCP_ISSUER_MODE, value: \"$mode\"" "$RUNNER_TEMP/mcp.yaml"
+            grep -Fq "GRAD_CLOUD_MCP_JWKS_FILE, value: /etc/grad/mcp/jwks.json" "$RUNNER_TEMP/mcp.yaml"
+            grep -Fq "mountPath: /etc/grad/mcp, readOnly: true" "$RUNNER_TEMP/mcp.yaml"
+            grep -Fq 'name: "mcp-public-r1"' "$RUNNER_TEMP/mcp.yaml"
+          done
+          pin="registry.example.org/worker@sha256:$(printf '%064d' 1)"
+          purge=("${base[@]}" --set versionPurgeEnabled=true,versionPurgeDatabaseSecret=purge-db --set-string versionPurgeImage="$pin")
+          refuses "purge with a custom S3 endpoint" "${purge[@]}" --set storage.s3Endpoint=https://objects.example.org
+          refuses "purge with static keys" "${purge[@]}" --set secrets.awsAccessKeyId=example,secrets.awsSecretAccessKey=example
+          refuses "an unpinned purge image" "${purge[@]}" --set-string versionPurgeImage=worker:latest
+          refuses "a shared purge Secret" "${purge[@]}" --set versionPurgeDatabaseSecret=grad-grad
+          refuses "a disabled queue breaker" "${purge[@]}" --set versionPurgeQueueLimit=0
+          refuses "an excessive queue limit" "${purge[@]}" --set versionPurgeQueueLimit=100001
+          refuses "unconfigured purge egress" "${purge[@]}" --set networkPolicy.enabled=true
+          helm template grad "$chart" "${purge[@]}" --set api.image.tag=canary > "$RUNNER_TEMP/purge.yaml"
+          if grep -Fq GRAD_VERSION_PURGE_QUEUE_LIMIT "$RUNNER_TEMP/purge.yaml"; then exit 1; fi
+          grep -Fq "$pin" "$RUNNER_TEMP/purge.yaml"
+          if grep -Eq 'AWS_ACCESS_KEY_ID|AWS_SECRET_ACCESS_KEY' "$RUNNER_TEMP/purge.yaml"; then exit 1; fi
+          grep -Fq "mountPath: /tmp" "$RUNNER_TEMP/purge.yaml"
+          grep -Fq "purge-db" "$RUNNER_TEMP/purge.yaml"
+          helm template other "$chart" "${purge[@]}" --set networkPolicy.enabled=true,api.env.API_ONLY=example,versionPurgeQueueLimit=1500 --set-string api.env.AWS_REQUEST_PAYER=true \
+            --set 'networkPolicy.workerDnsTo[0].ipBlock.cidr=10.1.1.1/32,networkPolicy.versionPurgeEgress[0].to[0].ipBlock.cidr=10.2.2.2/32,networkPolicy.versionPurgeEgress[0].ports[0].port=5432' \
+            --show-only templates/version-purge.yaml > "$RUNNER_TEMP/purge-policy.yaml"
+          grep -Fq "kind: NetworkPolicy" "$RUNNER_TEMP/purge-policy.yaml"
+          grep -Fq 'GRAD_VERSION_PURGE_QUEUE_LIMIT, value: "1500"' "$RUNNER_TEMP/purge-policy.yaml"
+          grep -Fq 'AWS_REQUEST_PAYER, value: "true"' "$RUNNER_TEMP/purge-policy.yaml"
+          if grep -Fq API_ONLY "$RUNNER_TEMP/purge-policy.yaml"; then exit 1; fi
+          grep -Fq "serviceAccountName: other-version-purge" "$RUNNER_TEMP/purge-policy.yaml"
+          grep -Fq "purge-versions" "$RUNNER_TEMP/purge.yaml"
+          grep -Fq "GRAD_QUEUE_VERSION_PURGE" "$RUNNER_TEMP/purge.yaml"
+          grep -Fq "node-restriction.kubernetes.io/purge-egress" "$RUNNER_TEMP/purge.yaml"
           # A dedicated migration Secret must change only the hook's database reference.
           migration_case=(--set storage.s3Bucket=artifacts,secrets.create=false,secrets.existingSecret=runtime-db,database.caBundle.configMap.name=postgres-ca)
           helm template grad "$chart" "${migration_case[@]}" > "$RUNNER_TEMP/shared-db.yaml"
@@ -826,6 +931,8 @@ jobs:
               --set storage.s3Bucket=cloud-artifacts \
               --set secrets.databaseUrl="$db" \
               --set api.authMode=cloud \
+              --namespace training --set serviceAccount.name=grad-server,cloud.delegationCAConfigMap=delegation-ca-r1 \
+              --set cloud.mcpIssuerMode=compat,cloud.mcpJwksConfigMap=mcp-public-r1 \
               --set cloud.internalApiUrl=http://api-training-internal.gradiated.svc:3005 \
               --set cloud.tokenUrl=http://api-training-internal.gradiated.svc:3005/api/auth/oauth2/token \
               --set cloud.jwtIssuer=https://api.gradiated.com
@@ -857,6 +964,12 @@ jobs:
         run: |
           scripts/test-release-plan
           python3 scripts/test_release_notes.py
+
+      - name: Check CLI package layout and checksum handling
+        run: |
+          python3 -m venv .packaging
+          .packaging/bin/pip install wheel==0.46.3
+          .packaging/bin/python scripts/cli-packages/test_build.py
 
   secrets:
     name: Secret Scan

@@ -622,6 +622,16 @@ async fn env_eval(api: &Api, url: &str) {
     check(api.post("/evals/plan", &defaults), 422).await;
     defaults["baseline_eval"]["id"] = json!(id);
     check(api.post("/evals/plan", &defaults), 200).await;
+    // Expiry detaches the old input. A replacement can reuse its name and version.
+    db.execute("UPDATE grad_evals SET dataset_id=NULL WHERE id=$1", &[&id])
+        .await
+        .unwrap();
+    let error = check(api.post("/evals/plan", &defaults), 422).await;
+    assert_eq!(error["code"], "baseline_mismatch");
+    assert_eq!(
+        api.get(&format!("/evals/{id}")).await["status"],
+        "completed"
+    );
     let second = check(api.post("/evals", &body), 202).await;
     let cancel = format!("/evals/{}/cancel", second["id"].as_str().unwrap());
     for _ in 0..2 {

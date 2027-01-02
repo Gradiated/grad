@@ -60,7 +60,7 @@ pub(super) fn score_request(name: &str, mut body: Value) -> Result<Value> {
     Ok(body)
 }
 
-fn rubric(items: &mut [Value]) -> Result<()> {
+pub(crate) fn rubric(items: &mut [Value]) -> Result<()> {
     if !(1..=32).contains(&items.len()) {
         return Err(Problem::invalid("Provide 1 to 32 rubric items."));
     }
@@ -111,6 +111,7 @@ fn rubric(items: &mut [Value]) -> Result<()> {
                 if matches!(
                     text(item, "validator"),
                     "json"
+                        | "json_fenced"
                         | "non_empty"
                         | "exact_match"
                         | "final_number"
@@ -121,7 +122,14 @@ fn rubric(items: &mut [Value]) -> Result<()> {
             "regex" => {
                 super::scoring::compile(item)?;
             }
-            "judge" if !text(item, "model").is_empty() => {}
+            "judge" => {
+                if text(item, "model").trim().is_empty() {
+                    return Err(Problem::invalid(format!(
+                        "Judge rubric item '{}' requires a model.",
+                        text(item, "name")
+                    )));
+                }
+            }
             "code" => {}
             _ => {
                 return Err(Problem::invalid(
@@ -138,6 +146,20 @@ pub(super) struct Task {
     pub prompt: Vec<Value>,
     pub answer: Option<String>,
     expected: Option<String>,
+}
+
+fn generation_tool_tokens(row: &Value) -> usize {
+    row["tools"]
+        .as_array()
+        .or_else(|| row["input"]["tools"].as_array())
+        .filter(|tools| !tools.is_empty())
+        .map_or(0, |tools| {
+            Value::Array(tools.clone())
+                .to_string()
+                .encode_utf16()
+                .count()
+                .div_ceil(4)
+        })
 }
 
 fn content(m: &Value) -> String {
@@ -228,7 +250,7 @@ async fn target(
     name: &str,
     judge: bool,
     prices: &crate::billing::Prices,
-) -> Result<Value> {
+) -> Result<(Value, String)> {
     let id = name.trim().to_lowercase();
     let mut catalog = state.models.iter().find(|m| m["id"] == id).cloned();
     let mut serving = id.clone();
@@ -295,10 +317,49 @@ async fn target(
     } else {
         model["price_per_million_tokens_usd"].clone()
     };
-    Ok(
+    // A judge override may only supply pricing/modalities. Artifacts use
+    // the base model's processor, never the artifact's serving alias.
+    let revision = model["template_revision"]
+        .as_str()
+        .or_else(|| {
+            state.models.iter().find(|m| m["id"] == model["id"])?["template_revision"].as_str()
+        })
+        .unwrap_or_default();
+    Ok((
         json!({"inference_model":serving,"artifact_id":artifact_id,"price_per_million_tokens":price,
         "modalities":model.get("modalities").cloned().unwrap_or(json!(["text"]))}),
-    )
+        revision.to_owned(),
+    ))
+}
+
+// Text is shared. Only charge each judge for the modalities judge_messages
+// actually forwards. Rates are per million tokens, including repeated rubrics.
+#[derive(Default)]
+struct Rates {
+    text: f64,
+    audio: f64,
+    images: Vec<(String, f64)>,
+}
+
+impl Rates {
+    fn add(&mut self, target: &Value, revision: String, calls: usize) {
+        let price = target["price_per_million_tokens"].as_f64().unwrap_or(0.) * calls as f64;
+        self.text += price;
+        let modalities = array(&target["modalities"]);
+        if modalities.iter().any(|m| m == "audio") {
+            self.audio += price;
+        }
+        if modalities.iter().any(|m| m == "image") {
+            self.images.push((revision, price));
+        }
+    }
+
+    fn image_cost(&self, image: &grad_core::ImageEstimate) -> f64 {
+        self.images
+            .iter()
+            .map(|(revision, price)| image.tokens(revision) as f64 * price)
+            .sum()
+    }
 }
 
 fn comparable(rubric: &Value) -> Vec<Value> {
@@ -320,6 +381,19 @@ fn comparable(rubric: &Value) -> Vec<Value> {
     }
     items.sort_by(|a, b| text(a, "name").cmp(text(b, "name")));
     items
+}
+
+fn inference_unavailable(cloud: bool) -> Problem {
+    Problem::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "inference_unavailable",
+        "Inference unavailable",
+        if cloud {
+            "Hosted inference is unavailable. Try again later or contact support with the request ID."
+        } else {
+            "Configure GRAD_INFERENCE_BASE_URL or GRAD_JUDGE_BASE_URL for server-side inference."
+        },
+    )
 }
 
 pub(crate) async fn prepare(
@@ -395,16 +469,9 @@ pub(crate) async fn prepare(
             ));
         }
     }
-    let missing = || {
-        Problem::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "inference_unavailable",
-            "Inference unavailable",
-            "Configure GRAD_INFERENCE_BASE_URL or GRAD_JUDGE_BASE_URL for server-side inference.",
-        )
-    };
+    let hosted = state.cloud.is_some() || state.billing.enabled();
     if mode == "eval" && super::scoring::endpoint(false).is_none() {
-        return Err(missing());
+        return Err(inference_unavailable(hosted));
     }
     let dataset = state
         .store
@@ -435,7 +502,7 @@ pub(crate) async fn prepare(
     let prices = state.billing.prices().await?;
     let mut judges = Vec::new();
     let mut judge_targets = json!({});
-    let mut judge_price = 0.;
+    let mut judge_rates = Rates::default();
     let mut judge_count = 0;
     for item in &items {
         if item["kind"] == "code" {
@@ -443,35 +510,40 @@ pub(crate) async fn prepare(
         }
         if item["kind"] == "judge" {
             if super::scoring::endpoint(true).is_none() {
-                return Err(missing());
+                return Err(inference_unavailable(hosted));
             }
             let name = text(item, "model");
             if judge_targets.get(name).is_none() {
                 judges.push(name.to_owned());
-                judge_targets[name] = target(state, ws, name, true, &prices).await?;
+                let (judge, revision) = target(state, ws, name, true, &prices).await?;
+                let calls = items
+                    .iter()
+                    .filter(|i| i["kind"] == "judge" && i["model"] == name)
+                    .count();
+                judge_rates.add(&judge, revision, calls);
+                judge_targets[name] = judge;
             }
             judge_count += 1;
-            judge_price += judge_targets[name]["price_per_million_tokens"]
-                .as_f64()
-                .unwrap_or(0.);
         }
     }
     let mut targets = json!({});
-    let mut model_price = 0.;
+    let mut model_rates = Rates::default();
     if score {
         targets["record"] = json!({"inference_model":"record","price_per_million_tokens":0});
     } else if !env {
         for name in &request.models {
-            targets[name] = target(state, ws, name, false, &prices).await?;
-            model_price += targets[name]["price_per_million_tokens"]
-                .as_f64()
-                .unwrap_or(0.);
+            let (model, revision) = target(state, ws, name, false, &prices).await?;
+            model_rates.add(&model, revision, 1);
+            targets[name] = model;
         }
     }
     let mut count = 0usize;
     let mut skipped = 0;
     let mut scored = 0;
     let mut tokens = 0;
+    let mut media_cost = 0.;
+    let mut tool_tokens = 0usize;
+    let model_count = request.models.len() as f64;
     let estimate = |s: &str| s.trim().encode_utf16().count().div_ceil(4);
     let mut rows =
         super::remote::snapshot_records(&state.store, ws, dataset_id, Some(version)).await?;
@@ -504,15 +576,15 @@ pub(crate) async fn prepare(
             .iter()
             .flat_map(|message| array(&message["content"]))
         {
-            let (kind, units) = match text(part, "type") {
+            let kind = match text(part, "type") {
                 "image_url"
                     if part["image_url"]["url"]
                         .as_str()
                         .is_some_and(|url| url.starts_with("data:image/")) =>
                 {
-                    ("image", 512)
+                    "image"
                 }
-                "input_audio" if part["input_audio"]["data"].is_string() => ("audio", 256),
+                "input_audio" if part["input_audio"]["data"].is_string() => "audio",
                 "text" | "" => continue,
                 _ => {
                     return Err(invalid(
@@ -534,7 +606,16 @@ pub(crate) async fn prepare(
                     "The requested model cannot handle this input modality.",
                 ));
             }
-            tokens += units;
+            media_cost += if kind == "image" {
+                let image = grad_core::ImageEstimate::from_part(part);
+                model_rates.image_cost(&image) + model_count * judge_rates.image_cost(&image)
+            } else {
+                256. * (model_rates.audio + model_count * judge_rates.audio)
+            };
+        }
+        // generation_request forwards tools to the model, not to the judge.
+        if !score && !env {
+            tool_tokens += generation_tool_tokens(row);
         }
         tokens += estimate(&t.prompt.iter().map(content).collect::<Vec<_>>().join("\n"));
         tokens += if score {
@@ -552,7 +633,7 @@ pub(crate) async fn prepare(
         };
         let other = state
             .store
-            .eval_by_id(ws, text(base, "id"))
+            .eval_by_id(ws, text(base, "id"), Some(dataset_id))
             .await
             .map_err(|e| match e {
                 grad_store::StoreError::NotFound => mismatch(),
@@ -560,7 +641,6 @@ pub(crate) async fn prepare(
             })?;
         if other["status"] != "completed"
             || other["mode"] != mode
-            || other["task_source"]["dataset"] != dataset_name
             || other["task_source"]["version"] != version
             || !array(&other["models"]).contains(&base["model"])
             || comparable(&other["rubric"]) != comparable(&json!(items))
@@ -618,11 +698,10 @@ pub(crate) async fn prepare(
     if outputs > i32::MAX as usize {
         return Err(Problem::invalid("Too many evaluation outputs."));
     }
-    let cost = (tokens as f64 * samples as f64 * model_price
-        + (tokens + count * 400) as f64
-            * request.models.len() as f64
-            * samples as f64
-            * judge_price)
+    let cost = ((tokens + tool_tokens) as f64 * model_rates.text
+        + (tokens + count * 400) as f64 * model_count * judge_rates.text
+        + media_cost)
+        * samples as f64
         / 1e6;
     let mut warnings = Vec::new();
     if skipped > 0 {
@@ -718,6 +797,109 @@ fn same_environment(a: &Value, b: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn judge_requires_a_nonblank_model() {
+        let mut judge = json!({"kind":"judge","name":"quality","prompt":"Score the response."});
+        for model in [
+            None,
+            Some(json!(null)),
+            Some(json!("")),
+            Some(json!("  ")),
+            Some(json!(42)),
+        ] {
+            if let Some(value) = model {
+                judge["model"] = value;
+            }
+            let err = rubric(std::slice::from_mut(&mut judge)).unwrap_err();
+            assert_eq!(err.status, StatusCode::UNPROCESSABLE_ENTITY);
+            assert_eq!(err.code(), "validation_error");
+            assert!(err.detail().contains("quality"));
+            assert!(err.detail().contains("model"));
+        }
+        judge["model"] = json!("qwen/qwen3.5-9b");
+        rubric(&mut [judge]).unwrap();
+    }
+
+    #[test]
+    fn judge_model_schema_recognizes_blank_names_in_byte_mode() {
+        let api: Value =
+            serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/openapi.json"))).unwrap();
+        let pattern = &api["components"]["schemas"]["EvalRubricItem"]["then"]["properties"]
+            ["model"]["not"]["pattern"];
+        let blank = regex::bytes::RegexBuilder::new(pattern.as_str().unwrap())
+            .unicode(false)
+            .build()
+            .unwrap();
+        for name in [
+            "тест",
+            "quality",
+            "\u{85}\u{200a} ",
+            "\u{2028}тест\n",
+            "\u{feff}",
+        ] {
+            assert_eq!(
+                blank.is_match(name.as_bytes()),
+                name.trim().is_empty(),
+                "{name:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn inference_guidance_matches_the_deployment() {
+        let hosted = inference_unavailable(true);
+        assert_eq!(hosted.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(hosted.code(), "inference_unavailable");
+        assert!(!hosted.detail().contains("GRAD_"));
+        assert!(hosted.detail().contains("support"));
+        let local = inference_unavailable(false);
+        assert!(local.detail().contains("GRAD_INFERENCE_BASE_URL"));
+        assert!(local.detail().contains("GRAD_JUDGE_BASE_URL"));
+    }
+
+    #[test]
+    fn generation_tools_use_the_same_precedence_as_the_teacher_request() {
+        let tools = json!([{"type":"function","function":{"name":"lookup"}}]);
+        let direct = generation_tool_tokens(&json!({"tools":tools}));
+        assert!(direct > 0);
+        assert_eq!(
+            direct,
+            generation_tool_tokens(&json!({"input":{"tools":tools}}))
+        );
+        assert_eq!(
+            0,
+            generation_tool_tokens(&json!({"tools":[],"input":{"tools":tools}}))
+        );
+    }
+
+    #[test]
+    fn rates_charge_only_forwarded_media_at_each_targets_grid_and_price() {
+        let part = json!({"image_url":{"url":"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAABQAAAAjACAIAAADnuRfUAAAg"}});
+        let image = grad_core::ImageEstimate::from_part(&part);
+        let mut rates = Rates::default();
+        rates.add(
+            &json!({"modalities":["text"],"price_per_million_tokens":9.}),
+            "qwen3.5@1".into(),
+            1,
+        );
+        assert_eq!(rates.image_cost(&image), 0.);
+        rates.add(
+            &json!({"modalities":["image"],"price_per_million_tokens":2.}),
+            "qwen3.5@1".into(),
+            1,
+        );
+        rates.add(
+            &json!({"modalities":["image","audio"],"price_per_million_tokens":3.}),
+            "gemma4@1".into(),
+            2,
+        );
+        // 40x70 Qwen patches and 12x22 Gemma pooled patches.
+        assert_eq!(rates.image_cost(&image), 2. * 2800. + 6. * 264.);
+        assert_eq!(rates.text, 17.);
+        assert_eq!(rates.audio, 6.);
+        assert_eq!(image.tokens("unknown"), 512);
+    }
 
     #[test]
     fn partial_environment_pins_use_the_missing_fields_default() {

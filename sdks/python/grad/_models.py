@@ -16,7 +16,7 @@ from pathlib import Path
 from threading import Lock
 from typing import TYPE_CHECKING, Any, ClassVar, Generic, Literal, TypeVar
 
-from ._errors import NotAvailableInV0Error, PaginationLoopError, RunFailedError
+from ._errors import EvalFailedError, NotAvailableInV0Error, PaginationLoopError, RunFailedError
 from ._format import format_eval_plan, format_eval_summary, format_plan, format_render, format_usage_summary
 from .media import MediaItem
 from .records import Trajectory
@@ -387,9 +387,17 @@ class Dataset(APIObject):
         self._update_from(self._need_client().datasets.push(self.name, records, **kwargs))
         return self
 
-    def import_file(self, path: str | Path, *, connector: str = "auto", format: str = "auto") -> ImportJob:
+    def import_file(
+        self, path: str | Path, *,
+        connector: str = "auto",
+        format: str = "auto",
+        metadata: Mapping[str, Any] | None = None,
+        idempotency_key: str | None = None,
+    ) -> ImportJob:
         """Upload a JSONL/JSON/Parquet file and start an import job; call ``.wait()`` on it."""
-        job: ImportJob = self._need_client().datasets.import_file(self.name, path, connector=connector, format=format)
+        job: ImportJob = self._need_client().datasets.import_file(
+            self.name, path, connector=connector, format=format, metadata=metadata, idempotency_key=idempotency_key,
+        )
         return job
 
     def render(self, **kwargs: Any) -> RenderPreview:
@@ -700,7 +708,7 @@ class Plan(APIObject):
     estimated_tokens: int = 0
     estimated_cost_usd: float = 0.0
     estimated_duration_s: int = 0
-    """Cloud wall-clock estimate including model load, training, evals and checkpoints."""
+    """Cloud wall-clock estimate in seconds. Zero means unavailable, including for local workspaces."""
     min_gpu_memory_gb: float | None = None
     """GPU memory the run needs (the base's requirement plus a teacher loaded beside it)."""
     price_per_million_tokens: float = 0.0
@@ -887,6 +895,8 @@ class Run(APIObject):
     name: str
     status: str
     workspace_id: str | None = None
+    local_workspace: bool = False
+    compute: str | None = None
     project_id: str | None = None
     dataset_id: str | None = None
     dataset_name: str | None = None
@@ -1578,14 +1588,19 @@ class Eval(APIObject):
     def wait(self, *, timeout: float | None = None, rubric: Any = None, raise_on_failure: bool = True, on_progress: Any = None) -> Eval:
         """Block until the eval completes, scoring local ``Scorer`` functions when it awaits them.
         An agent eval (``evals.create(env=...)``) first runs its missing rollouts here
-        (``on_progress(done, total)`` after each) and completes."""
+        (``on_progress(done, total)`` after each) and completes. Raises :class:`grad.EvalFailedError`
+        unless the eval completed; this eval is updated first."""
         if self._env_run is not None:
             try:
                 self.refresh()
                 self._env_run.run(self, on_progress=on_progress)
             finally:
                 self._env_run.release()
-        final = self._need_client().evals.wait(self.id, timeout=timeout, rubric=rubric or self._local_rubric, raise_on_failure=raise_on_failure)
+        try:
+            final = self._need_client().evals.wait(self.id, timeout=timeout, rubric=rubric or self._local_rubric, raise_on_failure=raise_on_failure)
+        except EvalFailedError as exc:
+            self._update_from(exc.eval)
+            raise
         self._update_from(final)
         return self
 

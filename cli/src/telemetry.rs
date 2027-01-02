@@ -18,8 +18,8 @@ use std::time::Duration;
 
 use crate::cli::{
     ArtifactsCmd, CheckpointsCmd, Command, ConfigCmd, DatasetImportCmd, DatasetsCmd, DocsCmd,
-    EnvsCmd, EvalsCmd, Global, ImportsCmd, IntegrationsCmd, KeysCmd, LegacyEvalCmd, LocalCmd,
-    ModelsCmd, RunSnapshotsCmd, RunsCmd, SourcesCmd, TelemetryCmd, ToolsCmd,
+    EnvsCmd, EvalsCmd, Global, ImportsCmd, IntegrationsCmd, KeysCmd, LegacyEvalCmd, ModelsCmd,
+    RunSnapshotsCmd, RunsCmd, SourcesCmd, TelemetryCmd, ToolsCmd,
 };
 use crate::commands::Ctx;
 use crate::output::{
@@ -81,7 +81,6 @@ pub struct CommandMeta {
     pub skip_telemetry: bool,
     pub target_mode_override: Option<&'static str>,
     pub auth_method: Option<&'static str>,
-    pub local_detach: Option<bool>,
     pub format: Option<&'static str>,
     pub provider: Option<&'static str>,
     pub recipe: Option<&'static str>,
@@ -118,8 +117,6 @@ struct TelemetryProperties {
     error_kind: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     auth_method: Option<&'static str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    local_detach: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     format: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -306,7 +303,6 @@ impl TelemetrySession {
                 outcome,
                 error_kind,
                 auth_method: self.meta.auth_method,
-                local_detach: self.meta.local_detach,
                 format: self.meta.format,
                 provider: self.meta.provider,
                 recipe: self.meta.recipe,
@@ -1121,15 +1117,37 @@ pub fn extract_command_meta(cmd: &Command, global: &Global) -> CommandMeta {
             target_mode_override: Some("none"),
             ..Default::default()
         },
+        Command::Chat(_)
+        | Command::Launch { .. }
+        | Command::Ps
+        | Command::Stop { .. }
+        | Command::Logs { .. }
+        | Command::Infer(_)
+        | Command::Target { .. }
+        | Command::Capabilities { .. } => CommandMeta {
+            skip_telemetry: true,
+            ..Default::default()
+        },
+        #[cfg(unix)]
+        Command::Optimize { .. } => CommandMeta {
+            skip_telemetry: true,
+            ..Default::default()
+        },
         Command::Models { action } => CommandMeta {
             command: match action {
                 ModelsCmd::List { .. } => "models list",
                 ModelsCmd::Get { .. } => "models get",
+                _ => {
+                    return CommandMeta {
+                        skip_telemetry: true,
+                        ..Default::default()
+                    }
+                }
             },
             command_group: "train",
             recipe: match action {
-                ModelsCmd::List { recipe } => normalize_recipe(recipe.as_deref()),
-                ModelsCmd::Get { .. } => None,
+                ModelsCmd::List { recipe, .. } => normalize_recipe(recipe.as_deref()),
+                _ => None,
             },
             ..Default::default()
         },
@@ -1304,7 +1322,18 @@ pub fn extract_command_meta(cmd: &Command, global: &Global) -> CommandMeta {
             command_group: "train",
             ..Default::default()
         },
+        Command::Compute { .. } => CommandMeta {
+            command: "compute list",
+            command_group: "train",
+            ..Default::default()
+        },
+        Command::Worker { .. } => CommandMeta {
+            command: "worker",
+            command_group: "train",
+            ..Default::default()
+        },
         Command::Train(a) => CommandMeta {
+            skip_telemetry: a.count,
             command: if a.plan { "train plan" } else { "train" },
             command_group: "train",
             recipe: normalize_recipe(a.spec.recipe.as_deref()),
@@ -1323,12 +1352,23 @@ pub fn extract_command_meta(cmd: &Command, global: &Global) -> CommandMeta {
                 ..Default::default()
             },
             RunsCmd::Create(a) => CommandMeta {
+                skip_telemetry: a.count,
                 command: if a.plan { "runs plan" } else { "runs create" },
                 command_group: "train",
                 recipe: normalize_recipe(a.spec.recipe.as_deref()),
                 wait: Some(a.wait),
                 has_max_cost: Some(a.spec.max_cost_usd.is_some()),
                 has_trainfile: Some(a.spec.file.is_some()),
+                ..Default::default()
+            },
+            RunsCmd::Import { .. } => CommandMeta {
+                command: "runs import",
+                command_group: "train",
+                ..Default::default()
+            },
+            RunsCmd::Sync { .. } => CommandMeta {
+                command: "runs sync",
+                command_group: "train",
                 ..Default::default()
             },
             RunsCmd::List { .. } => CommandMeta {
@@ -1581,6 +1621,7 @@ pub fn extract_command_meta(cmd: &Command, global: &Global) -> CommandMeta {
         },
         Command::Checkpoints { action } => CommandMeta {
             command: match action {
+                CheckpointsCmd::Restore { .. } => "checkpoints restore",
                 CheckpointsCmd::Get { .. } => "checkpoints get",
                 CheckpointsCmd::View { .. } => "checkpoints view",
                 CheckpointsCmd::Update { .. } => "checkpoints update",
@@ -1646,7 +1687,7 @@ pub fn extract_command_meta(cmd: &Command, global: &Global) -> CommandMeta {
             command_group: "ui",
             ..Default::default()
         },
-        Command::Doctor => CommandMeta {
+        Command::Doctor { .. } => CommandMeta {
             command: "doctor",
             command_group: "local",
             ..Default::default()
@@ -1657,50 +1698,6 @@ pub fn extract_command_meta(cmd: &Command, global: &Global) -> CommandMeta {
             skip_telemetry: true,
             target_mode_override: Some("none"),
             ..Default::default()
-        },
-        Command::Local { action: None, .. } => CommandMeta {
-            command: "local up",
-            command_group: "local",
-            target_mode_override: Some("local"),
-            ..Default::default()
-        },
-        Command::Local {
-            action: Some(action),
-            ..
-        } => match action {
-            LocalCmd::Up {
-                detach, no_wait, ..
-            } => CommandMeta {
-                command: "local up",
-                command_group: "local",
-                target_mode_override: Some("local"),
-                local_detach: Some(*detach || *no_wait),
-                ..Default::default()
-            },
-            LocalCmd::Down => CommandMeta {
-                command: "local down",
-                command_group: "local",
-                target_mode_override: Some("local"),
-                ..Default::default()
-            },
-            LocalCmd::Status => CommandMeta {
-                command: "local status",
-                command_group: "local",
-                target_mode_override: Some("local"),
-                ..Default::default()
-            },
-            LocalCmd::Logs { .. } => CommandMeta {
-                command: "local logs",
-                command_group: "local",
-                target_mode_override: Some("local"),
-                ..Default::default()
-            },
-            LocalCmd::Reset { .. } => CommandMeta {
-                command: "local reset",
-                command_group: "local",
-                target_mode_override: Some("local"),
-                ..Default::default()
-            },
         },
         Command::Proxy(_) => CommandMeta {
             command: "proxy",

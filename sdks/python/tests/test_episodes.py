@@ -90,6 +90,18 @@ class Episodes(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "rows.jsonl:1: provide seed"):
                 grad.load_tasks(path)
 
+    def test_load_tasks_preserves_metadata_pairs_and_reports_invalid_rows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "rows.jsonl"
+            row = {"prompt": "go", "metadata": [["seed", {"fixture": "v1"}]]}
+            path.write_text(json.dumps(row))
+            (task,) = grad.load_tasks(path)
+            self.assertEqual(task.seed, {"fixture": "v1"})
+            self.assertEqual(task.metadata, {"seed": task.seed})
+            path.write_text("\n" + json.dumps({"prompt": "go", "metadata": ["invalid"]}))
+            with self.assertRaisesRegex(ValueError, "rows.jsonl:2:"):
+                grad.load_tasks(path)
+
     def test_seed_metadata_is_available_to_the_grader(self):
         row = {"prompt": "go", "metadata": {"seed": {"repo": "private fixture"}}}
         with tempfile.TemporaryDirectory() as tmp:

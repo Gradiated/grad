@@ -9,14 +9,16 @@ Cloud mode configures `grad-server` as the training plane for Gradiated Cloud. E
 | `AUTH_MODE=cloud` | auth | Validates API keys via a Cloud key lookup and `grada_` access tokens via JWKS and a membership lookup. `/v1/keys` manages product API keys ([API keys from the CLI](#api-keys-from-the-cli)). |
 | `GRAD_CLOUD_AUTH_DATABASE_URL` | `AUTH_MODE=cloud` | Postgres URL for the product database. The `grad_auth_reader` role needs schema usage and `EXECUTE` on the two lookup functions below. Verified by `PGSSLROOTCERT` like `DATABASE_URL` ([Postgres TLS](SELF_HOSTING.md#postgres-tls)). |
 | `GRAD_CLOUD_AUTH_POOL_SIZE` | Optional | Maximum product auth connections per API process (1–10, default 10 when unset or blank). Set this in Helm with `api.env.GRAD_CLOUD_AUTH_POOL_SIZE: "1"`. Budget for all replicas, including surge and draining pods, against the shared role limit. Startup validates the size. Connections open lazily. Cloud lookups use transaction-local PostgreSQL limits of 2.5s per statement and 3s idle in a transaction. The client also enforces a 3s deadline for the whole transaction after checkout. Timeouts return 503. A disconnected request retains its slot until cleanup completes or the deadline expires. Only connections without confirmed cleanup are discarded. This leaves the main database pool unchanged. |
-| `GRAD_CLOUD_JWKS_URL` | `AUTH_MODE=cloud` | The product API's JWKS (`/api/auth/jwks`), which signs every Cloud token. |
+| `GRAD_CLOUD_JWKS_URL` | `AUTH_MODE=cloud` | The product API's JWKS (`/api/auth/jwks`) for logins, service tokens and product-issued delegation. |
+| `GRAD_CLOUD_MCP_ISSUER_MODE` | Optional | `off` (default) accepts MCP delegation only from the product API. `compat` accepts either issuer during migration. `private-only` requires the private issuer for MCP delegation. |
+| `GRAD_CLOUD_MCP_JWKS_FILE` | `compat` or `private-only` | Absolute path to a read-only mount of the private issuer's public ES256 JWKS. Omit in `off` mode. Invalid configurations fail startup. |
 | `GRAD_CLOUD_JWT_ISSUER` | `AUTH_MODE=cloud` | Expected `iss` claim (the product API's URL, e.g. `https://api.gradiated.com`). |
 | `GRAD_CLOUD_TRAINING_AUDIENCE` | `AUTH_MODE=cloud` | The `aud` of access tokens for grad, its resource URI. Default: `GRAD_CLOUD_JWT_ISSUER`. |
 | `GRAD_CLOUD_USER_CLIENTS` | `AUTH_MODE=cloud` | Comma-separated client IDs for direct user tokens. When unset, grad-server allows `grad-cli` and `gradiated-console`. An explicitly empty environment variable rejects all direct clients. Helm omits the variable when `cloud.userClients` is empty. MCP delegation is checked separately. |
-| `GRAD_CLOUD_LEGACY_SERVICE_JWTS` | the internal listener | Default `true`: the internal listener also accepts the product's bare service JWTs (`aud` `training`) beside `grada_` service tokens. Keep it `true`: the product still sends bare service JWTs today (`artifacts:pin`, `integrations:usage`, `integrations:rotated`) and issues no training-audience service tokens. Set `false` only once it sends client-credentials tokens on every call. |
-| `GRAD_CLOUD_TOKEN_URL` | service tokens | The product API's OAuth token endpoint, on its private in-cluster training listener, because the product accepts a service-account assertion only there: `http://api-training-internal.gradiated.svc:3005/api/auth/oauth2/token`. grad-server gets a client-credentials token there for every call to the product's internal API, one scope per call, on the internal resource `GRAD_CLOUD_INTERNAL_AUDIENCE` (see [Service tokens to the product](#service-tokens-to-the-product)). `BILLING_MODE=cloud` requires it. It also exchanges a first-party user's token (`grad-cli`, the console) there for a delegated one (`models:read`, `models:deploy` for deploy; `keys:manage` for `/v1/keys`). Set with `GRAD_CLOUD_CLIENT_ASSERTION_FILE`: a kubelet-projected, pod-bound token with audience `https://api.gradiated.com/api/auth/oauth2/token`. Helm `cloud.tokenUrl`. |
+| `GRAD_CLOUD_TOKEN_URL` | service tokens | The product API's OAuth token endpoint, on its private in-cluster training listener, because the product accepts a service-account assertion only there: `http://api-training-internal.gradiated.svc:3005/api/auth/oauth2/token`. grad-server gets a client-credentials token there for every call to the product's internal API, one scope per call, on the internal resource `GRAD_CLOUD_INTERNAL_AUDIENCE` (see [Service tokens to the product](#service-tokens-to-the-product)). `BILLING_MODE=cloud` requires it. By default it also exchanges a first-party user's token (`grad-cli`, the console) there for a delegated one (`models:read` for deployment reads, `models:deploy` for model changes, `playground:issue` for playground credentials, `keys:manage` for `/v1/keys`). Set with `GRAD_CLOUD_CLIENT_ASSERTION_FILE`: a kubelet-projected, pod-bound token with audience `https://api.gradiated.com/api/auth/oauth2/token`. Helm `cloud.tokenUrl`. |
 | `GRAD_CLOUD_CLIENT_ID` | service tokens | grad-server's OAuth client, default `service:grad` (Helm `cloud.clientId`). |
 | `GRAD_CLOUD_CLIENT_ASSERTION_FILE` | service tokens | The projected service-account token grad-server authenticates with (audience: the token endpoint), re-read on every request because the kubelet rotates it. Helm mounts it with `cloud.tokenEndpointAudience`. No stored secret. |
+| `GRAD_CLOUD_DELEGATION_CA_FILE`, `GRAD_CLOUD_DELEGATION_ASSERTION_FILE` | Optional pair | Absolute paths to a dedicated TLS CA bundle and a separate, rotating pod assertion for [private deployment exchanges](#private-deployment-exchanges). Omit both to keep using product OAuth. |
 | `GRAD_CLOUD_INTERNAL_AUDIENCE` | service tokens | The product's internal routes' resource URI. Default: `GRAD_CLOUD_JWT_ISSUER` + `/internal`. |
 | `BILLING_MODE=cloud` | billing | Enables balance checks, price list sync, and usage event export. |
 | `GRAD_CLOUD_BILLING_URL` | `BILLING_MODE=cloud` | Internal billing API base URL (`POST /check` and `POST /usage-events`). |
@@ -34,6 +36,24 @@ Cloud mode configures `grad-server` as the training plane for Gradiated Cloud. E
 Plain `http://` Cloud URLs are permitted only for loopback and in-cluster Services (`*.svc`, `*.svc.cluster.local`); all other URLs must use `https://`. In Helm, configure these under `cloud.*` and store credentials in the `grad` Secret (`cloud-auth-database-url`, `cloud-gateway-token`).
 
 ## Authentication
+
+`POST /v1/deployments/playground-credential` exchanges a member's existing
+`training` login for `playground:issue` in the same workspace. Grad never
+retries with `models:read` or service credentials.
+
+**Manual Cloud release gate.** Hold Grad on the previous build until all
+issuer and receiver replicas support the new scope. After all older API
+replicas drain, refresh the shared client registration from the new API
+build and prevent older builds from starting. Verify that a training-only
+CLI login and the Grad workload can exchange for the single scope and use
+it for the matching workspace POST in an authorized test workspace.
+If the check fails or an older API restarts, keep the hold and repeat the
+registration and verification steps. Do not rely on pod readiness alone.
+
+After promotion, drain older Grad replicas and wait out the delegated
+token lifetime and clock skew before retiring the old receiver permission.
+For rollback, restore receiver compatibility first, roll back and drain
+Grad, then revert API support if necessary.
 
 Before deploying this client, install `public.grad_lookup_key_v1(bytea)` and
 `public.grad_lookup_member_v1(uuid, uuid)` in the product database and verify
@@ -59,11 +79,17 @@ previous setting on that image and stop the upgrade. After upgrading, restoring
 legacy acceptance requires rolling back the image as well as the setting.
 Keep scoped issuance enabled on any product API rollback.
 
+Before upgrading the internal listener, confirm all product callers use
+OAuth client credentials for the training audience. Keep
+`GRAD_CLOUD_LEGACY_SERVICE_JWTS=false` on any older Grad image that can
+serve traffic during rollout or rollback. Older images accept bare service
+JWTs by default. The current image ignores this setting.
+
 Bearer tokens on `/v1` are resolved in order:
 
 1. **`gradr_` refresh tokens**: `401 invalid_token` before any lookup. Refresh tokens are only ever sent to the token endpoint.
-2. **`grada_` access tokens** for the training audience are verified locally against `GRAD_CLOUD_JWKS_URL`. For direct, SDK and MCP user tokens, grad-server checks workspace membership and role through `public.grad_lookup_member_v1`. See the access token rules below.
-3. **Bare JWTs** are no longer accepted as session credentials on `/v1`. The old `GRAD_CLOUD_LEGACY_USER_JWTS` setting has no effect. If a previous login returns `401`, run `grad login` again or refresh the console session. Internal service JWTs belong on the private listener only.
+2. **`grada_` access tokens** for the training audience are verified locally against the configured issuer's keys. For direct, SDK and MCP-delegated user tokens, grad-server checks workspace membership and role through `public.grad_lookup_member_v1`. See the access token rules below.
+3. **Bare JWTs** are no longer accepted as session credentials on `/v1`. The old `GRAD_CLOUD_LEGACY_USER_JWTS` setting has no effect. If a previous login returns `401`, run `grad login` again or refresh the console session.
 4. **Worker credentials** (`static`, `kubernetes`, or `lease`).
 5. **`grad_` API keys** looked up by digest with `public.grad_lookup_key_v1`.
 
@@ -94,15 +120,82 @@ After `grad login`, `grad keys create --name NAME [--expires-in 30d]`, `grad key
 - A key made this way is the console's key: it belongs to the member (`created_by`), has their role, shows in the console's key list, and works for inference and the product API too. Its `scopes` are empty and its `prefix` is `grad_`: the product keeps neither. A request with `scopes` gets `422`.
 - `expires_at` (from `--expires-in`) is optional; without it the key works until revoked, as in the console.
 - The secret appears only in the create response. The CLI prints it once (`data.secret` with `--json`) and never saves it.
-- Only the member's own login (a `GRAD_CLOUD_USER_CLIENTS` client, with no `act` and the `training` scope) can manage keys: an API key, a legacy training JWT or an MCP agent's token gets `403 keys_need_login`, so nothing narrower than a login can mint a key with the member's full role.
+- Only the member's own login (a `GRAD_CLOUD_USER_CLIENTS` client, with no `act` and the `training` scope) can manage keys: an API key, an SDK grant or an MCP agent's token gets `403 keys_need_login`, so nothing narrower than a login can mint a key with the member's full role.
 - The product stores the `Idempotency-Key` on the key. A create retried with the same one (say, after a slow product response) gets `409 idempotency_replay_unavailable` and makes no second key; the first key's secret is gone, so list the keys and revoke it if you do not have it. Members may revoke only their own keys (`403`); a missing key, or one in another workspace, is `404 key_not_found`.
 - Product API errors pass through with their status and code. Unreachable, or a product 401 or 5xx, is `503`.
 
+### Private deployment exchanges
+
+Enable only after every private issuer replica supports `models:read`,
+`models:deploy` and `playground:issue`, and every product receiver accepts
+these private grants. Verify that network policy permits the Grad API to
+reach `https://auth.gradiated.svc:3445/api/auth/oauth2/token`. The training
+audience must equal the product issuer and the resource must be that issuer
+plus `/internal`. Keep the existing product OAuth settings for `keys:manage`
+and all client credentials.
+
+Even with private exchange disabled, use a rotating, pod-bound product
+assertion with a single audience. Grad refuses JWTs with missing, blank or
+multiple audiences and reserves the private service name across cluster
+domains. The product API requires a pod binding and expiration. A legacy
+service-account Secret cannot authenticate this flow.
+
+Before upgrading a product-only installation, check the exact audience in
+`cloud.tokenEndpointAudience` or the manually mounted projection against the
+issuer configuration. Helm and Grad reject surrounding whitespace and control
+characters. Use literal ASCII hostnames without userinfo or percent encoding
+to avoid ambiguous spellings of the private service. For an internationalized
+domain, configure the same ASCII (Punycode) audience on both sides before
+upgrading. Avoid backslashes anywhere in the audience, including in file
+URLs. Use forward slashes as in `file:///var/run/product.sock`.
+
+Bare names cannot contain `@` or `%`. Opaque URIs such as
+`mailto:svc@example.org`, `urn:service:product` and `custom:team%20one` are
+accepted. If the first segment contains `@`, the part after it must be a
+literal ASCII host outside the private service domain. The default
+product audience needs no change.
+
+For the `training/grad-server` ServiceAccount, set Helm
+`cloud.delegationCAConfigMap` to an immutable ConfigMap containing the
+private service's public `ca.crt`. Helm mounts it with a separate 600-second
+assertion for audience `https://auth.gradiated.svc/api/auth/oauth2/token`.
+Use separate projections. This opt-in requires the product issuer
+`https://api.gradiated.com` and the product training listener
+`api-training-internal.gradiated.svc` (HTTP on port 3005 or HTTPS on 443).
+The product token endpoint uses the same origin as the internal API.
+The product assertion must have the sole audience
+`https://api.gradiated.com/api/auth/oauth2/token`. Grad checks both
+audiences at startup and on the bytes sent after each rotation. TokenReview
+authenticates the private assertion. The issuer must echo the single requested
+`scope` and return a Bearer access token with `issued_token_type` set to
+`urn:ietf:params:oauth:token-type:access_token` and an integer `expires_in`
+between 1 and 300 seconds inclusive. The client
+uses only this CA and never follows redirects, uses a proxy or falls back to
+the product endpoint on failure. A partial or unreadable pair fails startup.
+
+Canary all three operations with a direct login in a test workspace and
+check key management and service calls separately. Rotate the CA with
+overlapping trust bundles and a new ConfigMap name per rollout. To roll
+back while product exchange still supports all three scopes, clear
+`cloud.delegationCAConfigMap` and drain private senders before removing
+private verification. If product exchange has been retired, restore and
+verify product support on the issuer and receivers first.
+
+### Migrating MCP delegation
+
+For inbound requests, only the `training:mcp` delegation can use `https://auth.gradiated.svc`. The private token must also have `azp=service:mcp`, a token ID, a start time and a lifetime of at most 300 seconds. A five-second clock allowance applies to start times only. Credentials with additional resource or sender restrictions are rejected. Direct logins, SDK grants and internal service grants require the product issuer. Deployment and key management require a direct login.
+
+With Helm, set `api.authMode=cloud`, `cloud.mcpIssuerMode` and `cloud.mcpJwksConfigMap` together. The ConfigMap in the Grad namespace must contain only the private issuer's **public** key set under `jwks.json`. Use a new immutable ConfigMap name for each revision so the API pods restart and load it. Leave the mode at `"off"` and the name empty until the verifier is deployed.
+
+1. Mount dedicated public keys disjoint from the product keys and roll every Grad replica to `compat` before switching MCP. The private exchange must target the configured training audience, which is the product issuer URL for this exchange.
+2. Confirm delegated requests succeed with current members and fail with removed members. Switch MCP to private issuance. Drain all old senders and allow the last product tokens to expire, including clock skew, before rolling Grad to `private-only`.
+3. Rotate keys by rolling Grad with both public keys first, switching the signer, then removing the old key and restarting replicas after outstanding tokens expire. To roll back a healthy migration, restore `compat` on all replicas before switching MCP back. Do not restore trust in a compromised issuer.
+
 ### Access tokens (`grada_`) and roles
 
-The product API issues them ([`docs/AUTH_TOKENS.md`](https://github.com/Gradiated/gradiated/blob/main/docs/AUTH_TOKENS.md) §4 in Gradiated/gradiated); `grad login` stores them.
+The product API issues login tokens ([`docs/AUTH_TOKENS.md`](https://github.com/Gradiated/gradiated/blob/main/docs/AUTH_TOKENS.md) §4 in Gradiated/gradiated); `grad login` stores them.
 
-- `grada_` + a JWT, sent via `Authorization: Bearer` (never cookies). The header has `alg` exactly `ES256`, `typ` exactly `at+jwt` and a `kid`; then `iss = GRAD_CLOUD_JWT_ISSUER`, `aud` exactly `GRAD_CLOUD_TRAINING_AUDIENCE` (one audience), `exp` within 60 s skew, `iat` at most 60 s ahead, and `exp - iat` at most 600 s.
+- Product tokens use `grada_` + a JWT, sent via `Authorization: Bearer` (never cookies). The header has `alg` exactly `ES256`, `typ` exactly `at+jwt` and a `kid`; then `iss = GRAD_CLOUD_JWT_ISSUER`, `aud` exactly `GRAD_CLOUD_TRAINING_AUDIENCE` (one audience), `exp` within 60 s skew, `iat` at most 60 s ahead, and `exp - iat` at most 600 s.
 - Both direct and delegated user tokens require UUIDs for the user (`sub`), workspace (`ws`) and organization (`org`). Service subjects (`sub = service:<name>`) are rejected on the public API.
 - Direct tokens require a `client_id` allowed by `GRAD_CLOUD_USER_CLIENTS`, the `training` scope and no `act` claim.
 - A direct CLI login can request a training grant at `POST /api/auth/grad/sdk-token`. The CLI uses the selected profile and its refresh lock. The SDK receives a bearer valid for at most five minutes with `client_id=grad-sdk`, no actor and exactly `training:sdk`. This grants dataset, run and artifact read/write access even when the member is an admin. It cannot authorize API key management or another exchange.
@@ -117,7 +210,7 @@ SELECT user_id::text, workspace_id::text, organization_id::text,
 
 No row is `401`; `status` other than `active` (membership or organization inactive, workspace archived) is `403 workspace_suspended`; an `organization_id` other than the token's `org` is `401`.
 
-- JWKS refreshes in the background every 10 min and on unknown `kid` (throttled to 30 s); one key set serves every verifier.
+- The product JWKS refreshes on unknown `kid` (throttled to 30 s). The private JWKS is loaded once at startup and has no network fallback.
 - tests/fixtures/auth-tokens/tokens.json holds valid tokens and every negative case, signed by a throwaway key, for any verifier to test against.
 
 | Role | Effective scopes |
@@ -192,16 +285,58 @@ With `GRAD_CLOUD_GATEWAY_URL` set, eval workers send completions to `{GRAD_CLOUD
 
 ## The internal listener
 
-`INTERNAL_PORT` (Helm: `api.internalPort`, Service `<fullname>-internal`, kept off Ingress and restricted by `networkPolicy.internalIngressFrom`) serves internal product routes authenticated by service tokens. The `grada_` path is unused today: the product still sends bare service JWTs, so keep `GRAD_CLOUD_LEGACY_SERVICE_JWTS=true`. The routes are authenticated by service tokens (`sub = service:<name>`, no `act`, the route's scope): a `grada_` client-credentials token with the training audience (the path names the workspace; service tokens carry no `ws`), or, until `GRAD_CLOUD_LEGACY_SERVICE_JWTS=false`, a bare service JWT (`aud = training`, ES256, at most 10 minutes, `ws` matching the path workspace, the scope in `scopes`):
+`INTERNAL_PORT` (Helm `api.internalPort`, Service `<fullname>-internal`) serves internal product routes. Keep this listener off Ingress and restrict callers with `networkPolicy.internalIngressFrom`.
+
+Callers must use a `grada_` OAuth client-credentials access token for `GRAD_CLOUD_TRAINING_AUDIENCE`. Grad requires a service subject (`sub = service:<name>`) with an identical `client_id` and no `act`, `ws` or `org` claim. Bare JWTs, user tokens and mismatched client identities receive `401`. A verified service without the required grant receives `403`.
+
+Artifact resolution requires `service:inference`. Integration callbacks and shared-run reads require `service:api`. The issuer signs one operation in `scope` and one object in the OAuth `authorization_details` array (RFC 9396). An artifact read uses these claims.
+
+```json
+{
+  "scope": "artifacts:read",
+  "authorization_details": [
+    {
+      "type": "gradiated_artifact",
+      "workspace_id": "38e54275-71af-451e-ae62-a3725b95809d",
+      "identifier": "demo@latest"
+    }
+  ]
+}
+```
+
+The object contains exactly those three fields. Use `gradiated_artifact` for artifact reads and pins, `gradiated_integration` for integration callbacks and `gradiated_run` for shared-run reads. Grad compares the canonical lowercase, hyphenated workspace UUID and the exact decoded artifact reference, integration ID, run ID or trainer ID to the path before accessing storage. Missing or extra details, combined scopes and legacy `resource:` scopes receive `403`.
+
+**Deploy the product issuer first.** Verify every caller sends bound grants, including `runs:share` if sharing is enabled. Drain older replicas and let outstanding unbound tokens expire before upgrading Grad. The previous Grad release ignores the additional claim. Roll back Grad before rolling back the issuer.
 
 | Route | Scope | Behavior |
 | --- | --- | --- |
 | `GET /internal/v1/workspaces/{ws}/integrations/{id}/usage`, `POST …/rotated` | `integrations:usage`, `integrations:rotated` | Integration integrity on Cloud ([Integrations](#integrations)). |
+| `GET /internal/v1/workspaces/{ws}/shared-runs/{id}` | `runs:share` | Returns the shared run view after the product API validates the share signature. |
 | `GET /internal/v1/workspaces/{ws}/artifacts/{id}` | `artifacts:read` or `artifacts:pin` | Returns `{artifact, object, download_url, expires_at}` with a 15-minute signed URL. Grad checks the returned object's full SHA-256 on every call. Reference bundles return `409 artifact_not_servable`. A checksum mismatch returns `409 artifact_checksum_mismatch`. |
 
 Use `artifacts:pin` when publishing to Cloud. For interactive trainer exports up to Cloud's 4 GiB limit, Grad keeps a verified serving copy under `artifacts/` alongside the original job upload. Both remain available for the lifetime of the release. A caller with only `artifacts:read` gets the original download URL and key, which can be under `ws/`. That request never creates a serving copy.
 
 ## Integrations
+
+Cloud training continues to report metrics to Grad. W&B and MLflow export is paused.
+Plans and new runs that specify loggers still require a matching integration and
+include a warning. Omit loggers to skip this validation. The server keeps the
+integration references with the run and removes logger configuration from every
+GPU training claim and completion response, including retries of older jobs.
+It skips logger credential resolution for these claims. Self-hosted managed
+workers retain direct export.
+
+This protection covers training loggers. Import jobs can still carry Hugging Face
+or source-provider credentials. Keep `import` and `dataset` on dedicated trusted
+CPU identities. A worker with the legacy all-kinds `TRAINER_API_KEY` or
+`TRAINER_API_KEY_HASH` can claim imports even if its process normally polls
+only for training. Never provision that credential on an external host. Scope
+the grant on the server and verify the import pool before retiring older keys.
+
+Update all Grad server replicas before relying on this boundary. Earlier servers
+can still deliver credentials. A running job may already have received them.
+Rotate affected tracker keys after draining those attempts. Do not roll back to
+a server that sends tracker credentials to external workers.
 
 In Cloud mode (`AUTH_MODE=cloud`), integrations always live in the main Gradiated API: one `integrations` table, next to the workspace's GitHub and Slack ones, with credentials encrypted under its KMS key. grad never uses its own `grad_integrations` table on Cloud. If migration 0026 made rows there from old workspace secrets, grad ignores them and logs once at boot `N local integrations are ignored in Cloud mode` (a count only). The public `/v1/integrations` API is the same as self-hosted: grad proxies it to the main API, and the console calls the main API directly. Sources, imports and loggers store the integration's id, which grad treats as an opaque string (a UUID on Cloud, `int_…` self-hosted). Without `CLOUD_INTERNAL_API_URL` and the service-token settings (`GRAD_CLOUD_TOKEN_URL`, `GRAD_CLOUD_CLIENT_ASSERTION_FILE`), integration calls answer `503`.
 
@@ -211,7 +346,7 @@ grad calls the main API with an `integrations:resolve` service token under `/api
 | --- | --- |
 | `GET …/integrations?provider=&name=&cursor=&limit=`, `GET …/integrations/{id}` | list and look up (the workspace's training integrations only) |
 | `POST …/integrations`, `PATCH …/integrations/{id}`, `DELETE …/integrations/{id}` | proxied writes; `PATCH` also records test results (`status`, `last_error`, `last_checked_at`) |
-| `POST …/integrations/{id}/resolve` | the record and its credentials, fetched for one use (a sync, an import claim, a train job) and never stored or cached |
+| `POST …/integrations/{id}/resolve` | the record and its credentials, fetched for one use (a sync or an import claim) and never stored or cached |
 
 A record is `{id, name, provider, host, status, last_error, last_checked_at, created_at, updated_at, version}`, with `status` one of `pending`, `active` or `failing`. There is no `allowed_hosts`: the only place a credential may go is the record's `host`. `version` is opaque and changes whenever the host or credentials do. Each `PATCH` sends back the version it is based on: for a rotation, the one grad merged the credentials from; for a test result, the one whose credentials were probed. If the host or credentials changed in between, the main API answers `409 integration_changed` and writes nothing. grad then probes a connection test again (up to three times), and returns `409 integration_changed` for an update so the caller can retry. Creates carry a complete credential set, a host change carries credentials (an empty set for an MLflow server without auth), and a test result carries `last_checked_at`; the main API keeps a newer result over an older one.
 

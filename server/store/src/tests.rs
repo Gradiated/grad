@@ -7,6 +7,8 @@ use tempfile::tempdir;
 use url::Url;
 
 use super::*;
+mod resume;
+mod workspace_objects;
 
 struct Database {
     store: Store,
@@ -494,21 +496,154 @@ fn bundle(id: &str) -> Vec<u8> {
 }
 
 #[tokio::test]
+async fn import_retry_keys_are_shared_with_artifacts_even_after_deduplication() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    let upload = json!({"dataset":"tiny","source":{"kind":"upload","sha256":"a".repeat(64)}});
+    let artifact =
+        json!({"artifact":{"name":"model","source":{"kind":"hf","repo":"example/model"}}});
+    let (job, _) = s
+        .import_dataset("a", upload.clone(), Some("original"), None)
+        .await
+        .unwrap();
+    let (alias, replayed) = s
+        .import_dataset("a", upload.clone(), Some("alias"), None)
+        .await
+        .unwrap();
+    assert!(!replayed);
+    assert_eq!(job["id"], alias["id"]);
+    let mut changed = upload.clone();
+    changed["dataset_metadata"] = json!({"origin":"other"});
+    assert!(matches!(
+        s.import_dataset("a", changed, Some("new"), None).await,
+        Err(StoreError::DatasetBusy)
+    ));
+    let (_, replayed) = s
+        .import_dataset("a", upload.clone(), Some("new"), None)
+        .await
+        .unwrap();
+    assert!(!replayed);
+    for key in ["original", "alias"] {
+        assert!(matches!(
+            s.queue_import("a", &artifact, Some(key)).await,
+            Err(StoreError::IdempotencyReused)
+        ));
+    }
+    let other = s.queue_import("b", &artifact, Some("alias")).await.unwrap();
+    assert_eq!(
+        s.queue_import("b", &artifact, Some("alias")).await.unwrap()["id"],
+        other["id"]
+    );
+    assert!(matches!(
+        s.import_dataset("b", upload, Some("alias"), None).await,
+        Err(StoreError::IdempotencyReused)
+    ));
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn duplicate_inline_rows_wait_only_for_the_matching_version() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    let rows = [
+        json!({"id":"one","prompt":"existing"}),
+        json!({"id":"two","prompt":"pending"}),
+    ];
+    for row in &rows {
+        s.push_records("a", "tiny", std::slice::from_ref(row), json!({}), None)
+            .await
+            .unwrap();
+    }
+    // Version 1 is readable, version 2 is awaiting publication, and a
+    // different import takes the head while the inline import is in flight.
+    s.client().await.unwrap().batch_execute(
+        "UPDATE grad_dataset_versions SET state='pending',ready_at=NULL,record_count=NULL WHERE version=2;
+         UPDATE grad_datasets SET ready_version=1,record_count=1 WHERE name='tiny';"
+    ).await.unwrap();
+    let later = json!({"id":"three","prompt":"later"});
+    let head = json!({"dataset":"tiny","source":{"kind":"upload","sha256":"c".repeat(64)},
+        "dataset_metadata":{"pending_only":false,"third_only":true}});
+    s.import_dataset("a", head, None, Some(std::slice::from_ref(&later)))
+        .await
+        .unwrap();
+    let mut payload = json!({"dataset":"tiny","source":{"kind":"upload","sha256":"a".repeat(64)},"dataset_metadata":{"origin":"local"}});
+    let (job, _) = s
+        .import_dataset("a", payload.clone(), Some("retry"), Some(&rows[..1]))
+        .await
+        .unwrap();
+    assert_eq!(job["status"], "completed");
+    assert!(job["dataset_version"].is_null());
+    let pending = json!({"dataset":"tiny","source":{"kind":"upload","sha256":"b".repeat(64)},"dataset_metadata":{"origin":"second","pending_only":true,"tag":"pending"}});
+    let (job, _) = s
+        .import_dataset("a", pending.clone(), Some("second"), Some(&rows[1..]))
+        .await
+        .unwrap();
+    assert_eq!(job["status"], "running");
+    assert_eq!(
+        s.dataset("a", "tiny").await.unwrap().unwrap()["metadata"]["origin"],
+        "local"
+    );
+    // A newer edit to the published upload wins over the staged fields.
+    payload["dataset_metadata"]["origin"] = json!("latest");
+    s.import_dataset("a", payload, Some("edit"), Some(&rows[..1]))
+        .await
+        .unwrap();
+    let pushed = s
+        .push_records("a", "tiny", &rows[..1], json!({"tag":"push"}), None)
+        .await
+        .unwrap();
+    assert_eq!(pushed["metadata"], json!({"origin":"latest","tag":"push"}));
+    assert_eq!(fold_as_worker(s, &rows, 2).await["status"], "completed");
+    let (done, replayed) = s
+        .import_dataset("a", pending, Some("second"), Some(&rows[1..]))
+        .await
+        .unwrap();
+    assert!(replayed);
+    assert_eq!(done["id"], job["id"]);
+    assert_eq!(done["status"], "completed");
+    assert_eq!(done["dataset_version"], 2);
+    assert_eq!(
+        s.dataset("a", "tiny").await.unwrap().unwrap()["metadata"],
+        json!({"origin":"latest","tag":"push","pending_only":true})
+    );
+    // The edit to version 2 arrived after version 3 was staged. Only the
+    // unrelated fields from version 3 should be added when it publishes.
+    let all = [rows[0].clone(), rows[1].clone(), later];
+    assert_eq!(fold_as_worker(s, &all, 3).await["status"], "completed");
+    assert_eq!(
+        s.dataset("a", "tiny").await.unwrap().unwrap()["metadata"],
+        json!({"origin":"latest","tag":"push","pending_only":true,"third_only":true})
+    );
+    db.cleanup().await;
+}
+
+#[tokio::test]
 async fn successful_publication_and_workspace_scoping() {
     let Some(db) = Database::new().await else {
         return;
     };
     let s = &db.store;
     s.migrate().await.unwrap();
-    s.create_dataset("a", "test", &json!({})).await.unwrap();
-    s.append_records("a", "test", &[json!({"prompt":"abc"})], None)
+    let dataset = s.create_dataset("a", "test", &json!({})).await.unwrap();
+    let payload = json!({"dataset":"test","dataset_id":dataset["id"],"source":{"kind":"upload","sha256":"a"}});
+    let (import, replayed) = s
+        .import_dataset("a", payload, None, Some(&[json!({"prompt":"abc"})]))
         .await
         .unwrap();
+    assert!(!replayed);
+    let id = import["id"].as_str().unwrap();
+    assert_eq!(
+        s.import_record("a", id, false).await.unwrap(),
+        Some(import.clone())
+    );
+    assert!(s.import_record("b", id, false).await.unwrap().is_none());
     let ds = s.dataset_records("a", "test", None).await.unwrap().unwrap();
-    let import = json!({"id":"imp_test","workspace_id":"a","dataset":"test","source":{"kind":"upload","sha256":"a"},"status":"completed"});
-    s.save_import("a", &import).await.unwrap();
-    assert_eq!(s.import("a", "imp_test").await.unwrap(), Some(import));
-    assert!(s.import("b", "imp_test").await.unwrap().is_none());
     let mut run_ids = Vec::new();
     for _ in 0..3 {
         let run = s
@@ -602,6 +737,11 @@ async fn keys_respect_revocation() {
     client.execute("INSERT INTO grad_api_keys(id, workspace_id, name, prefix, key_hash, scopes, created_at)
         VALUES ('key','a','display','grad','digest','[\"runs:read\"]',now())", &[]).await.unwrap();
     let key = s.key_by_hash("digest").await.unwrap().unwrap();
+    client.execute("INSERT INTO grad_api_keys(id,workspace_id,name,prefix,key_hash,scopes,created_at)
+        SELECT 'other',workspace_id,name,prefix,'other-digest',scopes,now() FROM grad_api_keys WHERE id='key'", &[]).await.unwrap();
+    let other = s.key_by_hash("other-digest").await.unwrap().unwrap();
+    assert_eq!(key.name, other.name);
+    assert_ne!(key.id, other.id);
     assert_eq!(key.workspace_id, "a");
     assert_eq!(key.scopes, vec!["runs:read"]);
     client
@@ -811,6 +951,59 @@ async fn snapshots_merge_score_patches_and_export_the_pinned_version() {
     assert!(!s.save_view("a", "empty", &view, &[]).await.unwrap().0);
     assert!(!s.delete_dataset("b", "empty").await.unwrap());
     assert!(s.delete_dataset("a", "empty").await.unwrap());
+
+    // A row owned by a must not grant access to b's objects.
+    let foreign = crate::queue::job_blob("b", id, 1, &blobs::hash("other"));
+    let client = s.client().await.unwrap();
+    client.execute(
+        "UPDATE grad_jobs SET payload=jsonb_set(payload,'{result,files,0,key}',to_jsonb($2::text)) WHERE id=$1",
+        &[&id, &foreign],
+    ).await.unwrap();
+    assert!(matches!(
+        s.export("a", "train", id).await,
+        Err(StoreError::InvalidRecord)
+    ));
+    client
+        .execute(
+            "UPDATE grad_dataset_parts SET key=$1 WHERE version=1",
+            &[&foreign],
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        s.preview_records("a", "train", Some(1)).await,
+        Err(StoreError::InvalidPart)
+    ));
+    drop(client);
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn deleted_snapshot_cannot_publish_an_export_after_name_reuse() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    let rows = [json!({"id":"r","prompt":"one"})];
+    s.push_records("a", "train", &rows, json!({}), None)
+        .await
+        .unwrap();
+    let snapshot = s
+        .dataset_records("a", "train", None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(s.delete_dataset("a", "train").await.unwrap());
+    s.create_dataset("a", "train", &json!({})).await.unwrap();
+    assert!(matches!(
+        s.create_export("a", snapshot, "parquet", false).await,
+        Err(StoreError::NotFound)
+    ));
+    assert!(!db.blobs.path().join("ws/a/jobs").exists());
+    let exports = "SELECT id FROM grad_jobs WHERE payload->>'op'='export'";
+    let jobs = s.db().await.unwrap().query(exports, &[]).await.unwrap();
+    assert!(jobs.is_empty());
     db.cleanup().await;
 }
 
@@ -833,11 +1026,75 @@ async fn fold_as_worker(s: &Store, rows: &[Value], records: usize) -> Value {
 }
 
 #[tokio::test]
-async fn import_completion_leaves_a_pending_version_for_a_worker_fold() {
+async fn reclaimed_imports_keep_their_failure_budget_and_fence_old_claims() {
     let Some(db) = Database::new().await else {
         return;
     };
     let s = &db.store;
+    s.migrate().await.unwrap();
+    let payload =
+        device::result_payload("run_test", "flowers", "tiny", &"f".repeat(64), "staged", 10);
+    for (reason, unstarted) in [
+        ("worker_error", false),
+        ("compute_reclaimed", false),
+        ("compute_reclaimed", true),
+    ] {
+        let s = s.clone().with_job_policy(JobPolicy {
+            max_attempts: 1,
+            max_preemptions: if unstarted { 1 } else { 2 },
+            ..JobPolicy::default()
+        });
+        let import = s.queue_import("a", &payload, None).await.unwrap();
+        let id = import["id"].as_str().unwrap();
+        let mut req = json!({"worker_key":"key","worker_id":"importer","lease_seconds":120});
+        assert_eq!(s.claim_import(&req).await.unwrap().unwrap()["attempt"], 1);
+        req["attempt"] = json!(1);
+        req["status"] = json!("abandoned");
+        req["reason"] = json!("compute_reclaimed");
+        req["unstarted"] = json!(unstarted);
+        assert_eq!(
+            s.import_complete(id, &req).await.unwrap()["status"],
+            "queued"
+        );
+        let replacement = s.claim_import(&req).await.unwrap().unwrap();
+        assert_eq!(replacement["id"], id);
+        assert_eq!(replacement["attempt"], 2);
+        assert!(matches!(
+            s.import_complete(id, &req).await,
+            Err(StoreError::Conflict)
+        ));
+        req["attempt"] = json!(2);
+        req["unstarted"] = json!(false);
+        req["reason"] = json!(reason);
+        assert_eq!(
+            s.import_complete(id, &req).await.unwrap()["status"],
+            "failed"
+        );
+    }
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn import_completion_leaves_a_pending_version_for_a_worker_fold() {
+    benchmark_publication(false).await;
+}
+
+#[tokio::test]
+async fn a_later_rubric_edit_wins_over_pending_benchmark_defaults() {
+    benchmark_publication(true).await;
+}
+
+async fn benchmark_publication(edit: bool) {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    // Exercise worker import completion with and without the Cloud reader.
+    let cloud = db
+        .store
+        .clone()
+        .with_workspace_objects(std::sync::Arc::new(workspace_objects::Memory::default()))
+        .unwrap();
+    let s = if edit { &cloud } else { &db.store };
     s.migrate().await.unwrap();
     let ds = s.create_dataset("a", "big", &json!({})).await.unwrap();
     let existing = [
@@ -845,7 +1102,8 @@ async fn import_completion_leaves_a_pending_version_for_a_worker_fold() {
         json!({"id":"two","prompt":"b"}),
     ];
     s.append_records("a", "big", &existing, None).await.unwrap();
-    let payload = json!({"dataset":"big","dataset_id":ds["id"],"connector":"auto","source":{"kind":"hf","benchmark":"gsm8k","repo":"example/data"}});
+    let rubric = json!([{"name":"custom","kind":"validator","weight":1,"validator":"non_empty"}]);
+    let payload = json!({"dataset":"big","dataset_id":ds["id"],"connector":"auto","source":{"kind":"hf","benchmark":"gsm8k","repo":"example/data"},"dataset_metadata":{"rubric":rubric}});
     let job = s.queue_import("a", &payload, None).await.unwrap();
     let id = job["id"].as_str().unwrap();
     let mut request = json!({"worker_key":"key","worker_id":"importer","lease_seconds":120});
@@ -916,6 +1174,44 @@ async fn import_completion_leaves_a_pending_version_for_a_worker_fold() {
     assert_eq!(timeout["status"], "running");
     assert!(timeout["error"].as_str().unwrap().contains("still pending"));
     assert!(timeout["dataset_version"].is_null());
+    // Shutdown wins the last available claim. A repeated hand-back refunds
+    // it once, and a replacement worker can still publish the import.
+    client
+        .execute(
+            "UPDATE grad_jobs SET max_attempts=1 WHERE kind='dataset'",
+            &[],
+        )
+        .await
+        .unwrap();
+    let worker = json!({"worker_id":"departing","worker_key":"old","lease_seconds":60});
+    let claim = s.claim_fold(&worker).await.unwrap().unwrap();
+    let fold = claim["id"].as_str().unwrap();
+    let returned = json!({"worker_id":"departing","worker_key":"old","attempt":1,
+        "status":"abandoned","reason":"compute_reclaimed","unstarted":true});
+    for _ in 0..2 {
+        assert_eq!(
+            s.fold_complete(fold, &returned).await.unwrap()["status"],
+            "queued"
+        );
+    }
+    let row = client
+        .query_one(
+            "SELECT attempt,max_attempts FROM grad_jobs WHERE id=$1",
+            &[&fold],
+        )
+        .await
+        .unwrap();
+    assert_eq!((row.get::<_, i32>(0), row.get::<_, i32>(1)), (1, 2));
+    let rubric = if edit {
+        let custom =
+            json!([{"name":"newer","kind":"validator","weight":1,"validator":"non_empty"}]);
+        s.push_records("a", "big", &existing, json!({"rubric":custom}), None)
+            .await
+            .unwrap();
+        custom
+    } else {
+        rubric
+    };
     let merged = [existing[0].clone(), rows[0].clone(), rows[1].clone()];
     assert_eq!(fold_as_worker(s, &merged, 3).await["status"], "completed");
     let dataset = s.dataset("a", "big").await.unwrap().unwrap();
@@ -927,6 +1223,7 @@ async fn import_completion_leaves_a_pending_version_for_a_worker_fold() {
         (Some(2), Some(3))
     );
     assert_eq!(dataset["metadata"]["benchmark"]["name"], "gsm8k");
+    assert_eq!(dataset["metadata"]["rubric"], rubric);
     let plan = s
         .folded_plan("a", ds["id"].as_str().unwrap(), 2)
         .await
@@ -969,9 +1266,21 @@ async fn overlapping_imports(reset: bool) {
     let ds = s.create_dataset("a", "overlap", &json!({})).await.unwrap();
     let mut ids = Vec::new();
     let mut rows = Vec::new();
-    let first = json!({"dataset":"overlap","dataset_id":ds["id"],"connector":"auto","source":{"kind":"upload","sha256":"a".repeat(64)}});
+    let file_rubric =
+        json!([{"name":"file","kind":"validator","validator":"non_empty","weight":1}]);
+    let first = json!({"dataset":"overlap","dataset_id":ds["id"],
+        "dataset_metadata":{"first":true,"rubric":file_rubric},
+        "connector":"auto","source":{"kind":"upload","sha256":"a".repeat(64)}});
+    let legacy_rows = [json!({"prompt":"old inline import"})];
+    let legacy_upload =
+        json!({"dataset":"overlap","source":{"kind":"upload","sha256":"c".repeat(64)}});
+    let keyed_rows = [json!({"prompt":"old keyed push"})];
+    let pushed = [json!({"prompt":"pending"})];
+    let upload = json!({"dataset":"overlap","source":{"kind":"upload","sha256":"b".repeat(64)}});
     for n in 1..=2 {
-        let payload = json!({"dataset":"overlap","dataset_id":ds["id"],"connector":"auto","source":{"kind":"hf","repo":"example/data"}});
+        let payload = json!({"dataset":"overlap","dataset_id":ds["id"],"connector":"auto",
+            "source":{"kind":"hf","repo":"example/data","benchmark":"gsm8k"},
+            "dataset_metadata":{"rubric":[{"name":"old"}],"second":true}});
         let job = s
             .queue_import("a", if n == 1 { &first } else { &payload }, None)
             .await
@@ -992,22 +1301,124 @@ async fn overlapping_imports(reset: bool) {
         s.import_part(id, &part).await.unwrap();
         req["status"] = json!("completed");
         s.import_complete(id, &req).await.unwrap();
+        if reset && n == 1 {
+            // An inline import can be waiting on a push that has no job_id.
+            s.push_batch(
+                "a",
+                "overlap",
+                &pushed,
+                json!({}),
+                (Some("push"), Some("digest")),
+            )
+            .await
+            .unwrap();
+            let (waiting, _) = s
+                .import_dataset("a", upload.clone(), None, Some(&pushed))
+                .await
+                .unwrap();
+            assert_eq!(waiting["status"], "running");
+            ids.push(waiting["id"].as_str().unwrap().to_owned());
+
+            // Older inline imports used the job ID as a synthetic append key.
+            // A real push key can have the same prefix and no request hash.
+            s.append_records("a", "overlap", &keyed_rows, Some("imp_user"))
+                .await
+                .unwrap();
+            let part = s
+                .append_records("a", "overlap", &legacy_rows, Some("imp_old"))
+                .await
+                .unwrap();
+            let mut legacy = legacy_upload.clone();
+            legacy["id"] = json!("imp_old");
+            legacy["workspace_id"] = json!("a");
+            legacy["dataset_id"] = ds["id"].clone();
+            legacy["dataset_version"] = part["version"].clone();
+            s.client().await.unwrap().execute(
+                "INSERT INTO grad_jobs(id,workspace_id,kind,status,attempt,max_attempts,payload,created_at,updated_at,finished_at)
+                 VALUES ('imp_old','a','import','completed',1,1,$1,now(),now(),now())", &[&legacy]
+            ).await.unwrap();
+            ids.push("imp_old".into());
+        }
     }
     if reset {
+        // A fresh upload matching the old push cannot edit its replacement.
+        let stale = json!({"dataset":"overlap","source":{"kind":"upload","sha256":"d".repeat(64)},
+            "dataset_metadata":{"second":false}});
+        assert!(matches!(
+            s.import_dataset("a", stale, None, Some(&pushed)).await,
+            Err(StoreError::DatasetBusy)
+        ));
         assert_eq!(
             fold_as_worker(s, &rows[1..], 1).await["status"],
             "completed"
         );
-        let failed = s.import_record("a", &ids[0], false).await.unwrap().unwrap();
-        assert_eq!(failed["status"], "failed");
-        assert!(failed["dataset_version"].is_null());
+        for id in &ids[..ids.len() - 1] {
+            let failed = s.import_record("a", id, false).await.unwrap().unwrap();
+            assert_eq!(failed["status"], "failed");
+            assert!(failed["dataset_version"].is_null());
+        }
+        let metadata = &s.dataset("a", "overlap").await.unwrap().unwrap()["metadata"];
+        assert!(metadata.get("first").is_none());
+        assert_eq!(metadata["second"], true);
         assert_ne!(
             s.queue_import("a", &first, None).await.unwrap()["id"],
             ids[0]
         );
+        let (retry, _) = s
+            .import_dataset("a", upload, None, Some(&pushed))
+            .await
+            .unwrap();
+        assert_ne!(retry["id"], ids[1]);
+        assert_eq!(retry["dataset_version"], 6);
+        let (restored, _) = s
+            .import_dataset("a", legacy_upload, Some("fresh"), Some(&legacy_rows))
+            .await
+            .unwrap();
+        assert_eq!(restored["dataset_version"], 7);
+        let snapshot = s
+            .dataset_records("a", "overlap", None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(snapshot
+            .records
+            .iter()
+            .any(|r| r["prompt"] == "old inline import"));
+        let replay = s
+            .append_records("a", "overlap", &keyed_rows, Some("imp_user"))
+            .await
+            .unwrap();
+        assert_eq!(replay["version"], 7);
+        assert!(matches!(
+            s.append_records("a", "overlap", &legacy_rows, Some("imp_user"))
+                .await,
+            Err(StoreError::Conflict)
+        ));
+        assert!(s
+            .replay_push("a", "overlap", "push", "digest")
+            .await
+            .unwrap()
+            .is_some());
         db.cleanup().await;
         return;
     }
+    // A newer benchmark without rows takes effect before either fold.
+    let empty = json!({"dataset":"overlap","dataset_id":ds["id"],"connector":"auto",
+        "source":{"kind":"hf","repo":"example/data","benchmark":"mmlu"}});
+    let job = s.queue_import("a", &empty, None).await.unwrap();
+    let req = json!({"worker_key":"key","worker_id":"importer","attempt":1,"status":"completed"});
+    s.claim_import(&req).await.unwrap().unwrap();
+    s.import_complete(job["id"].as_str().unwrap(), &req)
+        .await
+        .unwrap();
+    let mut expected = s.dataset("a", "overlap").await.unwrap().unwrap()["metadata"].clone();
+    assert_eq!(expected["benchmark"]["name"], "mmlu");
+    // Only the older benchmark's rubric is superseded. The file import
+    // publishes its own rubric, which the older benchmark must not replace.
+    assert_ne!(expected["rubric"], file_rubric);
+    expected["rubric"] = file_rubric;
+    expected["first"] = json!(true);
+    expected["second"] = json!(true);
     for n in 1..=2 {
         assert_eq!(
             fold_as_worker(s, &rows[..n], n).await["status"],
@@ -1026,6 +1437,81 @@ async fn overlapping_imports(reset: bool) {
             .unwrap()
             .is_some());
     }
+    assert_eq!(
+        s.dataset("a", "overlap").await.unwrap().unwrap()["metadata"],
+        expected
+    );
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn local_legacy_jsonl_reads_stay_rooted_in_the_workspace() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    s.create_dataset("a", "legacy", &json!({})).await.unwrap();
+    let row = json!({"id":"one","prompt":"before"});
+    let raw = format!("{row}\n");
+    let sha = blobs::hash(&raw);
+    let name = format!("{sha}.jsonl.gz");
+    let client = s.client().await.unwrap();
+    client
+        .batch_execute(
+            "UPDATE grad_datasets SET version=1,ready_version=1,record_count=1;
+        INSERT INTO grad_dataset_versions(dataset_id,version,state,created_at,ready_at)
+        SELECT id,1,'ready',now(),now() FROM grad_datasets",
+        )
+        .await
+        .unwrap();
+    client
+        .execute(
+            "INSERT INTO grad_dataset_parts(dataset_id,version,key,sha256,count,created_at,format)
+        SELECT id,1,$1,$2,1,now(),'jsonl' FROM grad_datasets",
+            &[&name, &sha],
+        )
+        .await
+        .unwrap();
+    let mut gz = GzEncoder::new(Vec::new(), Compression::fast());
+    gz.write_all(raw.as_bytes()).unwrap();
+    let bytes = gz.finish().unwrap();
+    for ws in ["b", "a"] {
+        let path = s.object_path(ws, &sha, &name, "jsonl.gz").unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, &bytes).unwrap();
+        let preview = s.preview_records("a", "legacy", None).await;
+        let full = s.dataset_records("a", "legacy", None).await;
+        if ws == "b" {
+            assert!(preview.is_err() && full.is_err());
+        } else {
+            assert_eq!(preview.unwrap().unwrap().records, vec![row.clone()]);
+            assert_eq!(full.unwrap().unwrap().records, vec![row.clone()]);
+        }
+    }
+    // Older catalogs also stored paths relative to the local object root.
+    for ws in ["b", "a"] {
+        let path = format!("{}/{name}", blobs::hash(ws));
+        s.objects()
+            .unwrap()
+            .put(&path, bytes.clone())
+            .await
+            .unwrap();
+        client
+            .execute("UPDATE grad_dataset_parts SET key=$1", &[&path])
+            .await
+            .unwrap();
+        let preview = s.preview_records("a", "legacy", None).await;
+        let full = s.dataset_records("a", "legacy", None).await;
+        if ws == "b" {
+            assert!(matches!(preview, Err(StoreError::InvalidPart)));
+            assert!(matches!(full, Err(StoreError::InvalidPart)));
+        } else {
+            assert_eq!(preview.unwrap().unwrap().records, vec![row.clone()]);
+            assert_eq!(full.unwrap().unwrap().records, vec![row.clone()]);
+        }
+    }
+    drop(client);
     db.cleanup().await;
 }
 
@@ -1212,8 +1698,11 @@ async fn import_worker_can_only_publish_parts_from_its_own_lease() {
     };
     let s = &db.store;
     s.migrate().await.unwrap();
-    let ds = s.create_dataset("a", "remote", &json!({})).await.unwrap();
-    let payload = json!({"dataset":"remote","dataset_id":ds["id"],"connector":"auto","source":{"kind":"hf","repo":"example/data"}});
+    let ds = s
+        .create_dataset("a", "remote", &json!({"keep":true}))
+        .await
+        .unwrap();
+    let payload = json!({"dataset":"remote","dataset_id":ds["id"],"connector":"auto","source":{"kind":"hf","repo":"example/data"},"dataset_metadata":{"origin":"example"}});
     let job = s
         .queue_import("a", &payload, Some("push_remote"))
         .await
@@ -1318,7 +1807,15 @@ async fn import_worker_can_only_publish_parts_from_its_own_lease() {
             .is_none(),
         "pending"
     );
+    assert_eq!(
+        s.dataset("a", "remote").await.unwrap().unwrap()["metadata"],
+        json!({"keep":true})
+    );
     assert_eq!(fold_as_worker(s, &rows, 1).await["status"], "completed");
+    assert_eq!(
+        s.dataset("a", "remote").await.unwrap().unwrap()["metadata"],
+        json!({"keep":true,"origin":"example"})
+    );
     let published = s.import_record("a", id, false).await.unwrap().unwrap();
     assert_eq!(published["status"], "completed");
     assert_eq!(published["dataset_version"], 1);
@@ -1462,12 +1959,12 @@ async fn expanded_delta_compacts_before_leasing_the_next_version() {
         INSERT INTO grad_dataset_folds(id,dataset_id,kind,version,bucket_bits,rows,records,bytes,created_at)
         VALUES('delta','ds_a','delta',1,0,1,1,57600000001,now());
         INSERT INTO grad_dataset_fold_files(fold_id,bucket,ordinal,key,rows,records,bytes)
-        VALUES('delta',0,0,'delta.parquet',1,1,57600000001);
+        VALUES('delta',0,0,'ws/a/delta.parquet',1,1,57600000001);
         INSERT INTO grad_dataset_versions(dataset_id,version,state,record_count,created_at,ready_at,delta_fold)
         VALUES('ds_a',1,'ready',1,now(),now(),'delta');
         INSERT INTO grad_dataset_versions(dataset_id,version,created_at) VALUES('ds_a',2,now());
         INSERT INTO grad_dataset_parts(dataset_id,version,key,count,rows,bytes,format,created_at)
-        VALUES('ds_a',2,'later.parquet',1,1,100,'parquet',now())").await.unwrap();
+        VALUES('ds_a',2,'ws/a/later.parquet',1,1,100,'parquet',now())").await.unwrap();
     assert!(request_fold(s, &mut client, "ds_a").await);
     let req = json!({"worker_id":"folder","worker_key":"k","lease_seconds":60});
     let claim = s.claim_fold(&req).await.unwrap().unwrap();
@@ -1495,7 +1992,28 @@ async fn expanded_delta_compacts_before_leasing_the_next_version() {
     assert_eq!(next["dataset_job"]["delta"], json!([]));
     assert_eq!(
         s.folded_plan("a", "ds_a", 1).await.unwrap().unwrap()["deltas"][0]["key"],
-        "delta.parquet"
+        "ws/a/delta.parquet"
+    );
+    // A worker holding a valid lease cannot publish a plan whose owner changed.
+    let next_id = next["id"].as_str().unwrap();
+    client.execute(
+        "UPDATE grad_jobs SET payload=jsonb_set(payload,'{fold,workspace_id}',to_jsonb('b'::text)) WHERE id=$1",
+        &[&next_id],
+    ).await.unwrap();
+    let kind = if next["dataset_job"]["mode"] == "major" {
+        "base"
+    } else {
+        "delta"
+    };
+    let done = json!({"worker_id":"folder","worker_key":"k","attempt":1,"status":"completed",
+        "fold":{"kind":kind,"bucket_bits":0,"rows":0,"records":0,"files":[]}});
+    assert_eq!(
+        s.fold_complete(next_id, &done).await.unwrap()["status"],
+        "failed"
+    );
+    assert_eq!(
+        s.dataset("a", "wide").await.unwrap().unwrap()["ready_version"],
+        1
     );
     drop(client);
     db.cleanup().await;
@@ -1548,6 +2066,27 @@ async fn provider_queries_only_retain_requested_records() {
         s.source_records("a", id, 1, Some(&keys)).await.unwrap(),
         vec![rows[1].clone()]
     );
+    // Without a fold, filtered reads must still check the part before opening it.
+    let original: String = client
+        .query_one("SELECT key FROM grad_dataset_parts", &[])
+        .await
+        .unwrap()
+        .get(0);
+    let bytes = segments::encode(&rows, false).unwrap();
+    let foreign = format!("{}/{}.parquet", blobs::hash("b"), blobs::hash(&bytes));
+    s.objects().unwrap().put(&foreign, bytes).await.unwrap();
+    client
+        .execute("UPDATE grad_dataset_parts SET key=$1", &[&foreign])
+        .await
+        .unwrap();
+    assert!(matches!(
+        s.source_records("a", id, 1, Some(&keys)).await,
+        Err(StoreError::InvalidPart)
+    ));
+    client
+        .execute("UPDATE grad_dataset_parts SET key=$1", &[&original])
+        .await
+        .unwrap();
     // Same pin after compaction. Now the raw inputs must not be read.
     client.batch_execute("UPDATE grad_datasets SET ready_version=0; UPDATE grad_dataset_versions SET state='pending',ready_at=NULL").await.unwrap();
     s.recover_pending_datasets().await.unwrap();
@@ -2035,12 +2574,20 @@ async fn queue_admission_and_fair_claims_across_replicas() {
         .await
         .unwrap()
         .unwrap();
-    let config = plan("first");
+    let mut config = plan("first");
+    config["min_gpu_memory_gb"] = json!(120);
     let run = s
         .create_run("a", &ds, &config, None, Some("stable"))
         .await
         .unwrap();
-    s.create_run("a", &ds, &config, None, None).await.unwrap();
+    let mut second = config.clone();
+    second["min_gpu_memory_gb"] = json!(140);
+    s.create_run("a", &ds, &second, None, None).await.unwrap();
+    // Only the first run fits the workspace cap, even before a claim.
+    assert_eq!(
+        s.metrics_snapshot(false).await.unwrap().kinds["train"].queued_gpu_gb,
+        120.
+    );
     let payload = json!({"dataset":"examples","source":{"kind":"hf","repo":"example/data"}});
     let creates = tokio::join!(
         s.queue_import("a", &payload, Some("one")),
@@ -2083,6 +2630,10 @@ async fn queue_admission_and_fair_claims_across_replicas() {
     let claimed: Vec<_> = [a.unwrap(), b.unwrap()].into_iter().flatten().collect();
     assert_eq!(claimed.len(), 1);
     assert_eq!(claimed[0]["id"], run["id"]);
+    assert_eq!(
+        s.metrics_snapshot(false).await.unwrap().kinds["train"].queued_gpu_gb,
+        0.
+    );
     let mut holder = replica.client().await.unwrap();
     let tx = holder.transaction().await.unwrap();
     tx.query_one(
@@ -2104,7 +2655,31 @@ async fn queue_admission_and_fair_claims_across_replicas() {
         )
         .await
         .unwrap();
+    // Lease loss exhausts the last attempt. Skip this row before ranking.
+    let client = s.client().await.unwrap();
+    client
+        .execute(
+            "UPDATE grad_jobs SET failed_attempts=max_attempts-1 WHERE id=$1",
+            &[&run["id"].as_str().unwrap()],
+        )
+        .await
+        .unwrap();
     let snapshot = s.metrics_snapshot(false).await.unwrap();
+    let eligible = &snapshot.kinds["train"];
+    assert_eq!(eligible.queued_gpu_gb, 140.);
+    assert_eq!(eligible.jobs["queued"], 1);
+    assert_eq!(eligible.open, 1);
+    assert_eq!(eligible.over_limit, 0);
+    client
+        .execute(
+            "UPDATE grad_jobs SET failed_attempts=0 WHERE id=$1",
+            &[&run["id"].as_str().unwrap()],
+        )
+        .await
+        .unwrap();
+    drop(client);
+    let snapshot = s.metrics_snapshot(false).await.unwrap();
+    assert_eq!(snapshot.kinds["train"].queued_gpu_gb, 120.);
     assert_eq!(snapshot.kinds["train"].open, 1);
     assert_eq!(snapshot.kinds["train"].over_limit, 1);
     let retry = replica.claim_training(&claim).await.unwrap().unwrap();
@@ -2160,6 +2735,18 @@ async fn queue_admission_and_fair_claims_across_replicas() {
         s.run("a", id).await.unwrap().unwrap()["status"],
         "cancelled"
     );
+    // An expired interactive trainer is terminal even with attempts remaining.
+    s.client().await.unwrap().batch_execute(
+        "INSERT INTO grad_jobs (id,workspace_id,kind,status,attempt,max_attempts,payload,min_gpu_memory_gb,lease_expires_at,created_at,updated_at)
+         VALUES ('expired','a','trainer','running',1,3,'{}',120,now()-interval '1 second',now(),now()),
+                ('ready','a','trainer','queued',0,3,'{}',16,NULL,now(),now())"
+    ).await.unwrap();
+    let snapshot = s.metrics_snapshot(false).await.unwrap();
+    let eligible = &snapshot.kinds["trainer"];
+    assert_eq!(eligible.queued_gpu_gb, 16.);
+    assert_eq!(eligible.jobs["queued"], 1);
+    assert_eq!(eligible.open, 1);
+    assert_eq!(eligible.over_limit, 0);
     db.cleanup().await;
 }
 
@@ -2180,8 +2767,8 @@ async fn folded_dataset_plan_uses_pinned_files_without_reading_ingest_parts() {
          VALUES('base','ds_a','base',1,6,94000000,94000000,123,now()),
                ('delta','ds_a','delta',2,6,1,1,20,now());
          INSERT INTO grad_dataset_fold_files(fold_id,bucket,ordinal,key,rows,records,bytes)
-         VALUES('base',2,0,'third',8,8,88),('base',0,1,'second',2,2,11),('base',0,0,'first',1,1,10),
-               ('delta',2,0,'update',1,1,20);
+         VALUES('base',2,0,'ws/a/third',8,8,88),('base',0,1,'ws/a/second',2,2,11),('base',0,0,'ws/a/first',1,1,10),
+               ('delta',2,0,'ws/a/update',1,1,20);
          INSERT INTO grad_dataset_versions(dataset_id,version,state,record_count,base_fold,delta_fold,created_at)
          VALUES('ds_a',1,'ready',94000000,'base',NULL,now()),('ds_a',2,'ready',94000001,'base','delta',now()),
                ('ds_a',3,'ready',94000000,NULL,NULL,now());
@@ -2194,13 +2781,13 @@ async fn folded_dataset_plan_uses_pinned_files_without_reading_ingest_parts() {
     assert_eq!(plan["version"], 2);
     assert_eq!(
         plan["base"][0],
-        json!({"key":"first","bucket":0,"rows":1,"bytes":10})
+        json!({"key":"ws/a/first","bucket":0,"rows":1,"bytes":10})
     );
-    assert_eq!(plan["base"][1]["key"], "second");
-    assert_eq!(plan["base"][2]["key"], "third");
+    assert_eq!(plan["base"][1]["key"], "ws/a/second");
+    assert_eq!(plan["base"][2]["key"], "ws/a/third");
     assert_eq!(
         plan["deltas"],
-        json!([{"key":"update","bucket":2,"rows":1,"bytes":20}])
+        json!([{"key":"ws/a/update","bucket":2,"rows":1,"bytes":20}])
     );
     assert_eq!(
         s.dataset_plan("a", "ds_a", 1).await.unwrap()["deltas"],
@@ -2209,6 +2796,14 @@ async fn folded_dataset_plan_uses_pinned_files_without_reading_ingest_parts() {
     assert!(matches!(
         s.dataset_plan("b", "ds_a", 2).await,
         Err(StoreError::NotFound)
+    ));
+    client
+        .batch_execute("UPDATE grad_dataset_fold_files SET key='ws/b/update' WHERE fold_id='delta'")
+        .await
+        .unwrap();
+    assert!(matches!(
+        s.dataset_plan("a", "ds_a", 2).await,
+        Err(StoreError::InvalidPart)
     ));
     db.cleanup().await;
 }
@@ -2401,6 +2996,86 @@ async fn local_cpu_defers_only_to_compatible_accelerators() {
 }
 
 #[tokio::test]
+async fn untouched_claims_preserve_idle_sessions_and_training_budgets() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = db.store.clone().with_job_policy(JobPolicy {
+        max_preemptions: 2,
+        ..JobPolicy::default()
+    });
+    s.migrate().await.unwrap();
+    let pg = s.client().await.unwrap();
+    // A parked session woke up, but its last pending request expired.
+    pg.batch_execute("INSERT INTO grad_jobs(id,workspace_id,kind,status,max_attempts,payload,created_at,updated_at)
+        VALUES ('trainer','a','trainer','queued',3,'{}',now(),now());
+        INSERT INTO grad_trainers(id,name,model,adapter,max_cost_usd,idle_timeout_s,max_seq_len,price_per_million_tokens,parked_at)
+        VALUES ('trainer','trainer','test/tiny-qwen3','{}',1,60,128,0,now());").await.unwrap();
+    let mut req = json!({"worker_id":"w","worker_key":"key","status":"abandoned","reason":"compute_reclaimed"});
+    let claim = s
+        .claim_trainer(&s.worker_claim(&req).unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    req["attempt"] = claim["attempt"].clone();
+    let returned = s.trainer_complete("trainer", &req).await.unwrap();
+    assert_eq!(returned["trainer"]["status"], "parked");
+    assert!(s
+        .claim_trainer(&s.worker_claim(&req).unwrap())
+        .await
+        .unwrap()
+        .is_none());
+
+    s.create_dataset("a", "train", &json!({})).await.unwrap();
+    s.append_records("a", "train", &[json!({"prompt":"one"})], None)
+        .await
+        .unwrap();
+    let ds = s
+        .dataset_records("a", "train", None)
+        .await
+        .unwrap()
+        .unwrap();
+    let run = s
+        .create_run("a", &ds, &plan("drain"), None, None)
+        .await
+        .unwrap();
+    let id = run["id"].as_str().unwrap();
+    // Untouched returns neither use nor reset the rolling preemption budget.
+    for (unstarted, tokens, expected) in [(false, 0, 1), (true, 0, 1), (true, 0, 1), (true, 12, 2)]
+    {
+        let job = s
+            .claim_training(&s.worker_claim(&req).unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        req["attempt"] = job["attempt"].clone();
+        req["unstarted"] = json!(unstarted);
+        if tokens > 0 {
+            // Actual usage overrides a stale or incorrect worker flag.
+            let lease = s.training_lease(id, &req).await.unwrap();
+            s.flush_training_usage(&lease, tokens).await.unwrap();
+        }
+        s.interrupt_training(id, &req).await.unwrap();
+        let row = pg
+            .query_one(
+                "SELECT status,preemptions,failed_attempts FROM grad_jobs WHERE id=$1",
+                &[&id],
+            )
+            .await
+            .unwrap();
+        assert_eq!(row.get::<_, i32>(1), expected);
+        assert_eq!(row.get::<_, i32>(2), 0);
+        assert_eq!(
+            row.get::<_, &str>(0),
+            if expected == 2 { "failed" } else { "queued" }
+        );
+    }
+    drop(pg);
+    drop(s);
+    db.cleanup().await;
+}
+
+#[tokio::test]
 async fn maintenance_recovers_a_crashed_trainer_without_a_peer_claim() {
     let Some(db) = Database::new().await else {
         return;
@@ -2428,6 +3103,34 @@ async fn maintenance_recovers_a_crashed_trainer_without_a_peer_claim() {
     let req = json!({"worker_id":"host-abc","worker_key":key,"lease_seconds":120});
     let claim = s.worker_claim(&req).unwrap();
     assert_eq!(s.claim_training(&claim).await.unwrap().unwrap()["id"], id);
+    // The worker can die after saving a checkpoint with progress still in flight.
+    let mut checkpoint = req.clone();
+    checkpoint["attempt"] = json!(1);
+    checkpoint["step"] = json!(2);
+    checkpoint["upload_id"] = json!("d".repeat(64));
+    checkpoint["tokens_processed"] = json!(20);
+    let lease = s.training_lease(id, &checkpoint).await.unwrap();
+    for _ in 0..2 {
+        s.record_checkpoint(&lease, &checkpoint, "blob", 10)
+            .await
+            .unwrap();
+    }
+
+    // A conflicting save must roll back its usage along with the checkpoint.
+    checkpoint["upload_id"] = json!("e".repeat(64));
+    checkpoint["tokens_processed"] = json!(30);
+    assert!(matches!(
+        s.record_checkpoint(&lease, &checkpoint, "blob", 10).await,
+        Err(StoreError::Conflict)
+    ));
+
+    s.metric(&lease, &json!({"step":1,"tokens":10}))
+        .await
+        .unwrap();
+    assert_eq!(
+        s.run("a", id).await.unwrap().unwrap()["tokens_processed"],
+        20
+    );
     let retire = || s.retire_idle_trainer("orchestrator:pool", "host", "lease");
     client
         .execute(
@@ -2454,6 +3157,15 @@ async fn maintenance_recovers_a_crashed_trainer_without_a_peer_claim() {
         s.run("a", id).await.unwrap().unwrap()["last_interruption"]["reason"],
         "lease_lost"
     );
+    let billed: i64 = client
+        .query_one(
+            "SELECT sum(tokens)::bigint FROM grad_usage WHERE ref_id=$1",
+            &[&id],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(billed, 20);
     drop(client);
     db.cleanup().await;
 }
@@ -2880,7 +3592,7 @@ async fn eval_handoffs_preserve_progress_and_fence_superseded_leases() {
         Err(StoreError::Conflict)
     ));
     let row = json!({"task_index":0,"task_id":"x","model":"m","sample_index":0,"record":{},"input":[],"output":"yes","prompt_tokens":4});
-    s.insert_eval_outputs("eval", &evals::Guard::Worker(&second), vec![row])
+    s.insert_eval_outputs("a", "eval", &evals::Guard::Worker(&second), vec![row])
         .await
         .unwrap();
     s.abandon_eval("eval", &second, true, None).await.unwrap();
@@ -3007,7 +3719,7 @@ async fn busy_score_writeback_stages_patches_and_releases_the_lease() {
         s.dataset("a", "demo").await.unwrap().unwrap()["ready_version"],
         1
     );
-    let pending = s.eval_by_id("a", "eval").await.unwrap();
+    let pending = s.eval_by_id("a", "eval", None).await.unwrap();
     assert_eq!(pending["status"], "running");
     assert!(pending["scored_dataset_version"].is_null());
     assert!(pending["completed_at"].is_null());
@@ -3015,7 +3727,7 @@ async fn busy_score_writeback_stages_patches_and_releases_the_lease() {
         .batch_execute("UPDATE grad_dataset_versions SET state='superseded' WHERE version=3")
         .await
         .unwrap();
-    let superseded = s.eval_by_id("a", "eval").await.unwrap();
+    let superseded = s.eval_by_id("a", "eval", None).await.unwrap();
     assert_eq!(superseded["status"], "failed");
     assert!(superseded["scored_dataset_version"].is_null());
     client
@@ -3181,6 +3893,12 @@ async fn cancelled_training_can_report_usage_once_without_extending_its_lease() 
         stop["lease_expires_at"]
     );
     assert!(s.training_lease(id, &req).await.is_err());
+    req["tokens_processed"] = json!(-1);
+    assert!(matches!(
+        s.acknowledge_cancel(id, &req).await,
+        Err(StoreError::InvalidTokenCount)
+    ));
+
     req["tokens_processed"] = json!(30);
     let mut wrong = req.clone();
     wrong["attempt"] = json!(2);
@@ -3409,7 +4127,81 @@ async fn collection_reclaims_expired_and_orphaned_objects_but_preserves_shared_b
             VALUES ($1,'w','dataset','completed',2,3,$2,now(),now(),now())",
             &[&id,&payload]).await.unwrap();
     }
+    // A full backlog must not consume this tick's checkpoint deletion budget.
+    client
+        .execute(
+            "INSERT INTO grad_content_cleanup(key,queued_at)
+             SELECT 'unknown-' || n, now()-interval '1 hour' FROM generate_series(1,64) n",
+            &[],
+        )
+        .await
+        .unwrap();
+    let offline = db.blobs.path().join("offline");
+    s.clone()
+        .with_blob_dir(&offline)
+        .sweep_objects(&mut Sweep::default())
+        .await
+        .unwrap();
+    assert!(!offline.exists());
+    let queued = client
+        .query_one("SELECT key FROM grad_content_cleanup", &[])
+        .await
+        .unwrap();
+    assert_eq!(queued.get::<_, String>(0), expired);
+    client
+        .execute("UPDATE grad_content_cleanup SET queued_at=now()", &[])
+        .await
+        .unwrap();
+
+    // A writer can recreate the mount point before storage comes back.
+    // Even after a restart the original queue entry must survive.
+    let restarted = s.clone().with_blob_dir(&offline);
+    restarted
+        .objects()
+        .unwrap()
+        .put(&current, vec![1])
+        .await
+        .unwrap();
+    client
+        .execute(
+            "INSERT INTO grad_content_cleanup(key) VALUES ($1)",
+            &[&current],
+        )
+        .await
+        .unwrap();
+    restarted
+        .sweep_objects(&mut Sweep::default())
+        .await
+        .unwrap();
+    assert!(matches!(
+        restarted.objects().unwrap().head(&current).await,
+        Err(StoreError::NotFound)
+    ));
+
+    // Cleaning a different object on the replacement disk proves nothing
+    // about the expired file on the original volume.
+    client
+        .execute("UPDATE grad_content_cleanup SET queued_at=now()", &[])
+        .await
+        .unwrap();
+    restarted
+        .sweep_objects(&mut Sweep::default())
+        .await
+        .unwrap();
+    let pending = client
+        .query_one("SELECT key,queued_at>now() FROM grad_content_cleanup", &[])
+        .await
+        .unwrap();
+    assert_eq!(pending.get::<_, String>(0), expired);
+    assert!(pending.get::<_, bool>(1));
+
+    // The orphan scan can reclaim the returned file even during retry backoff.
     s.sweep_objects(&mut Sweep::default()).await.unwrap();
+    assert!(client
+        .query("SELECT FROM grad_content_cleanup", &[])
+        .await
+        .unwrap()
+        .is_empty());
     for key in [&expired, &staged, &orphan, &unlisted, &wrong_workspace] {
         assert!(
             matches!(objects.head(key).await, Err(StoreError::NotFound)),
@@ -4043,7 +4835,7 @@ async fn local_folds_accept_more_than_256_inputs_and_need_their_uploads() {
         .batch_execute(&format!(
             "UPDATE grad_datasets SET version=600 WHERE id='{id}';
              INSERT INTO grad_dataset_parts(dataset_id,version,key,count,rows,bytes,created_at,format)
-               SELECT '{id}',v,'part-'||v,1,1,1,now(),'parquet' FROM generate_series(1,600) v;"
+               SELECT '{id}',v,'ws/a/part-'||v,1,1,1,now(),'parquet' FROM generate_series(1,600) v;"
         ))
         .await
         .unwrap();
@@ -4182,6 +4974,265 @@ async fn a_fold_chunk_takes_whole_versions_within_the_row_limit() {
         assert_eq!(input.parts.len(), parts, "{name}: the chunk's parts only");
         tx.rollback().await.unwrap();
     }
+    drop(client);
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn fold_claim_skips_a_busy_dataset_without_using_an_attempt() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    let mut client = s.db().await.unwrap();
+    for ws in ["busy", "available"] {
+        let ds = s.create_dataset(ws, "traces", &json!({})).await.unwrap();
+        let id = ds["id"].as_str().unwrap();
+        s.append_records(ws, "traces", &[json!({"id":"one","prompt":"a"})], None)
+            .await
+            .unwrap();
+        client.execute("UPDATE grad_dataset_versions SET state='pending',ready_at=NULL,record_count=NULL WHERE dataset_id=$1", &[&id]).await.unwrap();
+        client
+            .execute(
+                "UPDATE grad_datasets SET ready_version=0 WHERE id=$1",
+                &[&id],
+            )
+            .await
+            .unwrap();
+        assert!(request_fold(s, &mut client, id).await);
+    }
+    let lock = client.transaction().await.unwrap();
+    lock.query_one(
+        "SELECT FROM grad_datasets WHERE workspace_id='busy' FOR UPDATE",
+        &[],
+    )
+    .await
+    .unwrap();
+    let first = json!({"worker_id":"w1","worker_key":"key"});
+    let second = json!({"worker_id":"w2","worker_key":"key"});
+    let claim = tokio::time::timeout(std::time::Duration::from_secs(2), s.claim_fold(&first))
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(claim["dataset_job"]["workspace_id"], "available");
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(2), s.claim_fold(&second))
+            .await
+            .unwrap()
+            .unwrap()
+            .is_none()
+    );
+    lock.rollback().await.unwrap();
+
+    // Replaying the final attempt while its dataset is busy must renew
+    // the same lease without handing out a plan or taking another job.
+    let id = claim["id"].as_str().unwrap();
+    client
+        .execute(
+            "UPDATE grad_jobs SET max_attempts=attempt,lease_expires_at=now()+interval '10 seconds' WHERE id=$1",
+            &[&id],
+        )
+        .await
+        .unwrap();
+    let lock = client.transaction().await.unwrap();
+    lock.query_one(
+        "SELECT FROM grad_datasets WHERE workspace_id='available' FOR UPDATE",
+        &[],
+    )
+    .await
+    .unwrap();
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(2), s.claim_fold(&first))
+            .await
+            .unwrap()
+            .unwrap()
+            .is_none()
+    );
+    let renewed: bool = lock
+        .query_one(
+            "SELECT status='running' AND attempt=1 AND worker_id='w1' AND worker_key='key'
+                 AND lease_expires_at>now()+interval '60 seconds' FROM grad_jobs WHERE id=$1",
+            &[&id],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert!(renewed);
+    lock.rollback().await.unwrap();
+
+    // A reader pin protects against deletion but allows claims and replays.
+    let pins = client.transaction().await.unwrap();
+    pins.query("SELECT FROM grad_datasets FOR KEY SHARE", &[])
+        .await
+        .unwrap();
+    let replay = tokio::time::timeout(std::time::Duration::from_secs(2), s.claim_fold(&first))
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(replay["id"], claim["id"]);
+    assert_eq!(replay["attempt"], 1);
+    let claim = tokio::time::timeout(std::time::Duration::from_secs(2), s.claim_fold(&second))
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(claim["dataset_job"]["workspace_id"], "busy");
+    assert_eq!(claim["attempt"], 1);
+    pins.rollback().await.unwrap();
+    drop(client);
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn fold_completion_ignores_foreign_checkpoints() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    let ds = s.create_dataset("a", "traces", &json!({})).await.unwrap();
+    let id = ds["id"].as_str().unwrap();
+    for prompt in ["one", "two"] {
+        s.append_records("a", "traces", &[json!({"id":"one","prompt":prompt})], None)
+            .await
+            .unwrap();
+    }
+    let mut client = s.db().await.unwrap();
+    client.batch_execute(
+        "UPDATE grad_dataset_versions SET state='pending',ready_at=NULL,record_count=NULL WHERE version=2;
+         UPDATE grad_datasets SET ready_version=1;
+         INSERT INTO grad_dataset_folds(id,dataset_id,kind,version,bucket_bits,rows,records,bytes,created_at)
+           SELECT 'obsolete',id,'base',1,0,0,0,0,now() FROM grad_datasets;
+         INSERT INTO grad_jobs(id,workspace_id,kind,status,max_attempts,payload,created_at,updated_at)
+           SELECT 'other_'||v,'b','dataset','completed',1,jsonb_build_object(
+               'op','fold','dataset_id',id,'result',jsonb_build_object('version',v,'base_fold','obsolete')),now(),now()
+           FROM grad_datasets CROSS JOIN generate_series(1,2) v"
+    ).await.unwrap();
+    assert!(request_fold(s, &mut client, id).await);
+    let worker = json!({"worker_id":"w","worker_key":"key"});
+    let claim = s.claim_fold(&worker).await.unwrap().unwrap();
+    assert_eq!(claim["dataset_job"]["version"], 2);
+    let done = json!({"worker_id":"w","worker_key":"key","attempt":1,"status":"completed",
+        "fold":{"kind":"delta","bucket_bits":0,"records":1,"files":[]}});
+    let result = s
+        .fold_complete(claim["id"].as_str().unwrap(), &done)
+        .await
+        .unwrap();
+    assert_eq!(result["status"], "completed");
+    let row = client
+        .query_one(
+            "SELECT ready_version,
+           (SELECT count(*) FROM grad_jobs WHERE workspace_id='b' AND payload ? 'result'),
+           (SELECT count(*) FROM grad_dataset_folds WHERE id='obsolete')
+         FROM grad_datasets WHERE id=$1",
+            &[&id],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        row.get::<_, i32>(0),
+        2,
+        "foreign checkpoints cannot stall a publish"
+    );
+    assert_eq!(row.get::<_, i64>(1), 2, "foreign results remain untouched");
+    assert_eq!(
+        row.get::<_, i64>(2),
+        0,
+        "foreign references cannot pin files"
+    );
+    drop(client);
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn a_foreign_fold_failure_does_not_delay_the_dataset_owner() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    let ds = s.create_dataset("a", "traces", &json!({})).await.unwrap();
+    let id = ds["id"].as_str().unwrap();
+    s.append_records("a", "traces", &[json!({"id":"one","prompt":"a"})], None)
+        .await
+        .unwrap();
+    let mut client = s.db().await.unwrap();
+    client
+        .batch_execute(
+            "UPDATE grad_dataset_versions SET state='pending',ready_at=NULL,record_count=NULL;
+             UPDATE grad_datasets SET ready_version=0",
+        )
+        .await
+        .unwrap();
+    assert!(request_fold(s, &mut client, id).await);
+    client
+        .execute(
+            "UPDATE grad_jobs SET workspace_id='b' WHERE kind='dataset'",
+            &[],
+        )
+        .await
+        .unwrap();
+    // Planning would backfill this missing version before checking its keys.
+    client
+        .execute(
+            "DELETE FROM grad_dataset_versions WHERE dataset_id=$1",
+            &[&id],
+        )
+        .await
+        .unwrap();
+    let worker = json!({"worker_id":"w","worker_key":"key"});
+    assert!(s.claim_fold(&worker).await.unwrap().is_none());
+    let rejected = client
+        .query_one(
+            "SELECT status,payload->'fold' FROM grad_jobs WHERE workspace_id='b'",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(rejected.get::<_, &str>(0), "failed");
+    assert_eq!(rejected.get::<_, Value>(1), Value::Null);
+    assert!(client
+        .query(
+            "SELECT FROM grad_dataset_versions WHERE dataset_id=$1",
+            &[&id]
+        )
+        .await
+        .unwrap()
+        .is_empty());
+    // An expired or never-claimed job must also fail before recovery plans it.
+    client.execute("UPDATE grad_jobs SET status='queued',updated_at=now()-interval '11 minutes' WHERE workspace_id='b'", &[]).await.unwrap();
+    s.recover_pending_datasets().await.unwrap();
+    assert!(client
+        .query(
+            "SELECT FROM grad_dataset_versions WHERE dataset_id=$1",
+            &[&id]
+        )
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        client
+            .query_one("SELECT status FROM grad_jobs WHERE workspace_id='b'", &[])
+            .await
+            .unwrap()
+            .get::<_, &str>(0),
+        "failed"
+    );
+    client
+        .execute(
+            "INSERT INTO grad_dataset_versions(dataset_id,version,created_at) VALUES($1,1,now())",
+            &[&id],
+        )
+        .await
+        .unwrap();
+    // Both recovery selection and request_fold must ignore the foreign failure.
+    s.recover_pending_datasets().await.unwrap();
+    let claim = s.claim_fold(&worker).await.unwrap().unwrap();
+    assert_eq!(claim["dataset_job"]["workspace_id"], "a");
+    assert_eq!(claim["dataset_job"]["dataset_id"], id);
     drop(client);
     db.cleanup().await;
 }
@@ -4465,6 +5516,23 @@ async fn a_replayed_fold_claim_keeps_the_version_it_planned() {
         1,
         "version 2 folds next"
     );
+    // Changing a stored input after the lease must not grant fresh URLs.
+    let next = s.claim_fold(&worker).await.unwrap().unwrap();
+    let next_id = next["id"].as_str().unwrap();
+    client.execute(
+        "UPDATE grad_jobs SET payload=jsonb_set(payload,'{fold,parts,0,key}',to_jsonb('ws/b/part'::text)) WHERE id=$1",
+        &[&next_id],
+    ).await.unwrap();
+    assert!(matches!(
+        s.fold_inputs(next_id, 1, "key").await,
+        Err(StoreError::InvalidPart)
+    ));
+    assert!(s.claim_fold(&worker).await.unwrap().is_none());
+    let failed = client
+        .query_one("SELECT status FROM grad_jobs WHERE id=$1", &[&next_id])
+        .await
+        .unwrap();
+    assert_eq!(failed.get::<_, &str>(0), "failed");
     drop(client);
     db.cleanup().await;
 }
@@ -4599,6 +5667,2084 @@ async fn projects_backfill_both_run_kinds_and_preserve_model_origins() {
     };
     let (a, b) = tokio::join!(insert("first"), insert("second"));
     assert_eq!(a, b);
+    drop(c);
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn device_retention_follows_the_latest_verified_step_and_preserves_user_pins() {
+    use crate::device::{DeviceCheckpoint, DeviceReport};
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    let id = "run_012345678901234567890123";
+    let config =
+        json!({"name":"flowers","recipe_kind":"sft","model":"tiny","checkpoint_ttl_days":7});
+    let report = |status| DeviceReport {
+        id,
+        identity: "owner",
+        config: &config,
+        digest: "abc",
+        project: None,
+        steps: 4,
+        offset: 0,
+        metrics: &[],
+        status,
+    };
+    let key = "staging/recovery";
+    let bytes = b"checkpoint".to_vec();
+    let sha = blobs::hash(&bytes);
+    s.objects().unwrap().put(key, bytes).await.unwrap();
+    let upload = |step| {
+        s.save_device_checkpoint(
+            "a",
+            DeviceCheckpoint {
+                execution_identity: "owner".into(),
+                run_id: id.into(),
+                step,
+                upload_id: sha.clone(),
+            },
+            key,
+        )
+    };
+    s.report_device("a", report("running")).await.unwrap();
+    let first = upload(1).await.unwrap();
+    let first_id = first["id"].as_str().unwrap();
+    assert!(first["expires_at"].is_string());
+    s.report_device("a", report("completed")).await.unwrap();
+    let kept = s.checkpoint("a", first_id, None).await.unwrap();
+    assert_eq!(kept["final"], true);
+    assert!(kept["expires_at"].is_null());
+    let second = upload(2).await.unwrap();
+    assert_eq!(second["final"], true);
+    let restored = upload(1).await.unwrap();
+    assert_eq!(restored["final"], false);
+    assert_eq!(restored["expires_at"], first["expires_at"]);
+    let second_id = second["id"].as_str().unwrap();
+    s.checkpoint("a", second_id, Some(&json!({"ttl_s":null})))
+        .await
+        .unwrap();
+    let third = upload(3).await.unwrap();
+    let manual = s.checkpoint("a", second_id, None).await.unwrap();
+    assert_eq!(manual["final"], false);
+    assert!(manual["expires_at"].is_null());
+    let third_id = third["id"].as_str().unwrap();
+    let custom = s
+        .checkpoint("a", third_id, Some(&json!({"ttl_s":3600})))
+        .await
+        .unwrap();
+    assert_eq!(upload(4).await.unwrap()["final"], true);
+    assert_eq!(
+        s.checkpoint("a", third_id, None).await.unwrap()["expires_at"],
+        custom["expires_at"]
+    );
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn device_retry_accepts_a_pre_upgrade_observation() {
+    use crate::device::DeviceReport;
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    let config: Value = serde_json::from_str(
+        r#"{"name":"flowers","recipe_kind":"sft","model":"tiny","warmup":0.09090909090909091,"split":{"seed":9007199254740992}}"#,
+    )
+    .unwrap();
+    let id = "run_012345678901234567890123";
+    let metrics = [json!({"step":1,"loss":0.09090909090909091,"tokens":100})];
+    let report = || DeviceReport {
+        id,
+        identity: "owner",
+        config: &config,
+        digest: "abc",
+        project: None,
+        steps: 2,
+        offset: 0,
+        metrics: &metrics,
+        status: "running",
+    };
+    s.report_device("a", report()).await.unwrap();
+    // Values persisted by 0.12.0 after parsing the original JSON.
+    s.client().await.unwrap().execute(
+        "UPDATE grad_runs SET resolved_config=jsonb_set(resolved_config,'{warmup}','0.09090909090909093') WHERE id=$1",
+        &[&id],
+    ).await.unwrap();
+    s.client().await.unwrap().execute(
+        "UPDATE grad_job_events SET payload=jsonb_set(payload,'{loss}','0.09090909090909093') WHERE job_id=$1 AND type='metric'",
+        &[&id],
+    ).await.unwrap();
+    let mut restarted = config.clone();
+    restarted["warmup"] = json!(0.09090909090909088);
+    for (path, value) in [
+        ("/warmup", json!(0.09)),
+        ("/split/seed", json!(9007199254740993_i64)),
+    ] {
+        let mut changed = restarted.clone();
+        *changed.pointer_mut(path).unwrap() = value;
+        assert!(matches!(
+            s.report_device(
+                "a",
+                DeviceReport {
+                    config: &changed,
+                    ..report()
+                }
+            )
+            .await,
+            Err(StoreError::Conflict)
+        ));
+    }
+    let retry = [
+        metrics[0].clone(),
+        json!({"step":2,"loss":0.05,"tokens":200}),
+    ];
+    let ack = s
+        .report_device(
+            "a",
+            DeviceReport {
+                config: &restarted,
+                metrics: &retry,
+                status: "completed",
+                ..report()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(ack["offset"], 2);
+    let original: String = s
+        .client()
+        .await
+        .unwrap()
+        .query_one(
+            "SELECT resolved_config->>'warmup' FROM grad_runs WHERE id=$1",
+            &[&id],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(original, "0.09090909090909093");
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn device_reports_are_isolated_monotone_and_never_runnable() {
+    use crate::device::DeviceReport;
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    let id = "run_012345678901234567890123";
+    let config = json!({"name":"flowers","recipe_kind":"sft","model":"tiny"});
+    let metrics = [json!({"step":1,"loss":1.1,"tokens":100})];
+    let report = || DeviceReport {
+        id,
+        identity: "owner",
+        config: &config,
+        digest: "abc",
+        project: None,
+        steps: 2,
+        offset: 0,
+        metrics: &metrics,
+        status: "running",
+    };
+    let first = s.report_device("a", report()).await.unwrap();
+    assert_eq!(first["offset"], 1);
+    assert_eq!(s.report_device("a", report()).await.unwrap(), first);
+    // Two imports can report different observations at the same offset.
+    // The losing writer must neither append its suffix nor close the run.
+    let other = [
+        json!({"step":1,"loss":1.2,"tokens":100}),
+        json!({"step":2,"loss":0.8,"tokens":200}),
+    ];
+    assert!(matches!(
+        s.report_device(
+            "a",
+            DeviceReport {
+                metrics: &other,
+                status: "completed",
+                ..report()
+            }
+        )
+        .await,
+        Err(StoreError::Conflict)
+    ));
+    assert_eq!(s.report_device("a", report()).await.unwrap(), first);
+    assert!(s.report_device("b", report()).await.is_err());
+    assert!(s
+        .report_device(
+            "a",
+            DeviceReport {
+                identity: "intruder",
+                ..report()
+            }
+        )
+        .await
+        .is_err());
+    assert!(s
+        .report_device(
+            "a",
+            DeviceReport {
+                offset: 2,
+                ..report()
+            }
+        )
+        .await
+        .is_err());
+    let bytes = b"private recovery data".to_vec();
+    let sha = blobs::hash(&bytes);
+    let key = "staging/recovery";
+    s.objects().unwrap().put(key, bytes).await.unwrap();
+    let checkpoint = |owner: &str, digest: &str| crate::device::DeviceCheckpoint {
+        execution_identity: owner.into(),
+        run_id: id.into(),
+        step: 1,
+        upload_id: digest.into(),
+    };
+    let backup = |owner| s.save_device_checkpoint("a", checkpoint(owner, &sha), key);
+    assert!(backup("intruder").await.is_err());
+    let saved = backup("owner").await.unwrap();
+    assert_eq!(backup("owner").await.unwrap()["id"], saved["id"]);
+    let ckpt = saved["id"].as_str().unwrap();
+    assert!(s.device_checkpoint("a", "intruder", ckpt).await.is_err());
+    assert!(s.device_checkpoint("b", "owner", ckpt).await.is_err());
+    assert_eq!(
+        s.device_checkpoint("a", "owner", ckpt).await.unwrap().0["sha256"],
+        sha
+    );
+    assert!(s.promote_checkpoint("a", ckpt, None).await.is_err());
+    let other = b"new recovery data".to_vec();
+    let digest = blobs::hash(&other);
+    s.objects()
+        .unwrap()
+        .put("staging/other", other)
+        .await
+        .unwrap();
+    let replay = || s.save_device_checkpoint("a", checkpoint("owner", &digest), "staging/other");
+    assert!(matches!(replay().await, Err(StoreError::CheckpointExists)));
+    s.db()
+        .await
+        .unwrap()
+        .execute(
+            "UPDATE grad_artifacts SET expired_at=now() WHERE id=$1",
+            &[&ckpt],
+        )
+        .await
+        .unwrap();
+    assert!(matches!(replay().await, Err(StoreError::CheckpointExpired)));
+    assert!(matches!(
+        backup("owner").await,
+        Err(StoreError::CheckpointExpired)
+    ));
+    assert!(!s.request_device_cancel("a", id, "intruder").await.unwrap());
+    assert!(s.claim_run("worker").await.unwrap().is_none());
+    assert!(s.request_device_cancel("a", id, "owner").await.unwrap());
+    assert_eq!(
+        s.report_device("a", report()).await.unwrap()["cancel_requested"],
+        true
+    );
+    let finish = || DeviceReport {
+        offset: 1,
+        status: "cancelled",
+        metrics: &[],
+        ..report()
+    };
+    // Lose the first ACK, then deliver cancellation with the original batch.
+    s.report_device(
+        "a",
+        DeviceReport {
+            status: "cancelled",
+            ..report()
+        },
+    )
+    .await
+    .unwrap();
+    s.report_device("a", finish()).await.unwrap();
+    assert!(s.report_device("a", report()).await.is_err());
+    assert!(s.resume_training("a", id, None).await.is_err());
+    let run = s.run("a", id).await.unwrap().unwrap();
+    assert_eq!(run["compute"], "local");
+    assert_eq!(run["status"], "cancelled");
+    assert_eq!(run["cost_usd"].as_f64(), Some(0.0));
+    assert_eq!(run["current_step"], 1);
+    assert_eq!(run["cancel_requested"], false);
+    assert!(s.run("b", id).await.unwrap().is_none());
+    let curve = s
+        .metric_curve("a", id, None, 100, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(curve["data"].as_array().unwrap().len(), 1);
+    let c = s.client().await.unwrap();
+    assert!(c
+        .execute("UPDATE grad_jobs SET status='queued' WHERE id=$1", &[&id])
+        .await
+        .is_err());
+    drop(c);
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn training_input_is_workspace_scoped_and_never_appends() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    let sha = "a".repeat(64);
+    let records = [
+        json!({"id":"row:0","messages":[{"role":"user","content":"Hi"},{"role":"assistant","content":"Hello"}]}),
+    ];
+    assert!(s.training_input("a", &sha, None).await.unwrap().is_none());
+    let insert = || s.training_input("a", &sha, Some(&records));
+    let (a, b) = tokio::join!(insert(), insert());
+    let a = a.unwrap().unwrap();
+    let b = b.unwrap().unwrap();
+    assert_eq!(a["version"], 1);
+    assert_eq!(a["id"], b["id"]);
+    assert_eq!(
+        s.training_input("a", &sha, None).await.unwrap().unwrap()["id"],
+        a["id"]
+    );
+    assert!(s.training_input("b", &sha, None).await.unwrap().is_none());
+    let other = format!("{}bbbbbbbbbbbbbbbb", &sha[..48]);
+    assert!(matches!(
+        s.training_input("a", &other, Some(&records)).await,
+        Err(StoreError::Conflict)
+    ));
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn registered_worker_assignments_are_fenced() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    let a = s
+        .register_worker("a", "owner", "lab", "hash-a")
+        .await
+        .unwrap();
+    let b = s
+        .register_worker("b", "owner", "lab", "hash-b")
+        .await
+        .unwrap();
+    assert!(s
+        .register_worker("a", "other", "lab", "hash-other")
+        .await
+        .is_err());
+    let id = a["id"].as_str().unwrap();
+    s.create_dataset("a", "examples", &json!({})).await.unwrap();
+    s.append_records("a", "examples", &[json!({"prompt":"one"})], None)
+        .await
+        .unwrap();
+    let ds = s
+        .dataset_records("a", "examples", None)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut cfg = plan("flowers");
+    cfg["assignment"] = json!(id);
+    cfg["price_per_million_tokens"] = json!(0.0);
+    cfg["owner"] = json!("other");
+    assert!(s.create_run("a", &ds, &cfg, None, None).await.is_err());
+    cfg["owner"] = json!("owner");
+    let run = s.create_run("a", &ds, &cfg, None, None).await.unwrap();
+    assert_eq!(run["compute"], "lab");
+    let demand = s.metrics_snapshot(true).await.unwrap();
+    assert!(demand
+        .kinds
+        .get("train")
+        .is_none_or(|v| v.open == 0 && v.queued_gpu_gb == 0.));
+    assert!(demand.workspaces.is_empty());
+    let poll = |who: &str| json!({"worker_id":who,"worker_key":format!("registered:{who}"),"lease_seconds":120});
+    let managed = json!({"worker_id":"m","worker_key":"managed","lease_seconds":120});
+    assert!(s.claim_run("local").await.unwrap().is_none());
+    assert!(s
+        .claim_training(&s.worker_claim(&managed).unwrap())
+        .await
+        .unwrap()
+        .is_none());
+    assert!(s
+        .claim_training(&s.worker_claim(&poll(b["id"].as_str().unwrap())).unwrap())
+        .await
+        .unwrap()
+        .is_none());
+    let idle = s.registered_workers("a", "owner").await.unwrap();
+    assert_eq!(idle[0]["active_run_id"], Value::Null);
+    let request = poll(id);
+    let registered = s.worker_claim(&request).unwrap();
+    let job = s.claim_training(&registered).await.unwrap().unwrap();
+    let run_id = run["id"].as_str().unwrap();
+    let active = s.registered_workers("a", "owner").await.unwrap();
+    assert_eq!(active[0]["active_run_id"], run_id);
+    assert_eq!(job["id"], run_id);
+    assert_eq!(
+        job["dataset"]["download_url"],
+        format!("/v1/workers/trainer-jobs/{run_id}/dataset?attempt=1")
+    );
+    let mut progress = request.clone();
+    progress["attempt"] = json!(1);
+    let lease = s.training_lease(run_id, &progress).await.unwrap();
+    s.flush_training_usage(&lease, 1024).await.unwrap();
+    assert!(s
+        .db()
+        .await
+        .unwrap()
+        .query_opt("SELECT FROM grad_usage WHERE ref_id=$1", &[&run_id])
+        .await
+        .unwrap()
+        .is_none());
+    s.revoke_worker("a", "other", id).await.unwrap();
+    assert!(s.registered_key("hash-a").await.unwrap().is_some());
+    s.revoke_worker("a", "owner", id).await.unwrap();
+    assert!(s.registered_key("hash-a").await.unwrap().is_none());
+    assert_eq!(
+        s.run("a", run["id"].as_str().unwrap())
+            .await
+            .unwrap()
+            .unwrap()["status"],
+        "cancelled"
+    );
+    let new = s
+        .register_worker("a", "owner", "lab", "hash-new")
+        .await
+        .unwrap();
+    assert_ne!(new["id"], id);
+    // A queued successor fills the only submission slot. Validation belongs
+    // to the current assignment and cannot wait for the successor to run.
+    let limited = s.clone().with_queue_limits(QueueLimits {
+        queued: 1,
+        ..Default::default()
+    });
+    cfg["assignment"] = new["id"].clone();
+    let first = limited
+        .create_run("a", &ds, &cfg, None, None)
+        .await
+        .unwrap();
+    let mut request = poll(new["id"].as_str().unwrap());
+    limited
+        .claim_training(&limited.worker_claim(&request).unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    request["attempt"] = json!(1);
+    let first_id = first["id"].as_str().unwrap();
+    let lease = limited.training_lease(first_id, &request).await.unwrap();
+    let next = limited
+        .create_run("a", &ds, &cfg, None, None)
+        .await
+        .unwrap();
+    assert!(matches!(
+        limited.create_run("a", &ds, &cfg, None, None).await,
+        Err(StoreError::QueueLimit { .. })
+    ));
+    // Managed work has its own queue even when this owner's GPU is offline.
+    limited
+        .create_run("a", &ds, &plan("managed"), None, None)
+        .await
+        .unwrap();
+    assert!(matches!(
+        limited
+            .create_run("a", &ds, &plan("overflow"), None, None)
+            .await,
+        Err(StoreError::QueueLimit { .. })
+    ));
+    let key = "uploads/workspace/pending-adapter";
+    limited
+        .complete_private(&lease, "pending-adapter", key, 1024)
+        .await
+        .unwrap();
+    assert_eq!(
+        s.run("a", first_id).await.unwrap().unwrap()["status"],
+        "completed"
+    );
+    assert!(s
+        .db()
+        .await
+        .unwrap()
+        .query_one(include_str!("referenced.sql"), &[&key])
+        .await
+        .unwrap()
+        .get::<_, bool>(0));
+    assert_eq!(
+        limited
+            .claim_training(
+                &limited
+                    .worker_claim(&poll(new["id"].as_str().unwrap()))
+                    .unwrap()
+            )
+            .await
+            .unwrap()
+            .unwrap()["id"],
+        next["id"]
+    );
+    // The pending validation still counts against its original owner.
+    assert!(matches!(
+        limited.create_run("a", &ds, &cfg, None, None).await,
+        Err(StoreError::QueueLimit { .. })
+    ));
+    let two = s.clone().with_queue_limits(QueueLimits {
+        queued: 2,
+        ..Default::default()
+    });
+    two.create_run("a", &ds, &plan("managed-second"), None, None)
+        .await
+        .unwrap();
+    s.revoke_worker("a", "owner", new["id"].as_str().unwrap())
+        .await
+        .unwrap();
+    let new = s
+        .register_worker("a", "owner", "lab", "hash-next")
+        .await
+        .unwrap();
+    s.create_run("a", &ds, &plan("managed"), None, None)
+        .await
+        .unwrap();
+    assert!(s
+        .claim_training(&s.worker_claim(&poll(new["id"].as_str().unwrap())).unwrap())
+        .await
+        .unwrap()
+        .is_none());
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn submissions_racing_dataset_expiry_return_not_found() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    s.push_records(
+        "a",
+        "train",
+        &[json!({"id":"one","prompt":"abc"})],
+        json!({}),
+        None,
+    )
+    .await
+    .unwrap();
+    let ds = s
+        .dataset_records("a", "train", None)
+        .await
+        .unwrap()
+        .unwrap();
+    let config = json!({"name":"eval","models":["m"],"model_targets":{},"dataset_id":ds.id,
+        "dataset_name":"train","dataset_version":ds.version,"rubric":[],"mode":"eval","samples":1,
+        "temperature":0,"max_tokens":10,"pass_threshold":0.5,"judge_models":[],"judge_targets":{},
+        "local_scorers":[],"total_outputs":1});
+    let snapshot = s
+        .dataset_records("a", "train", None)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut c = s.db().await.unwrap();
+    let tx = c.transaction().await.unwrap();
+    tx.execute("DELETE FROM grad_datasets WHERE id=$1", &[&ds.id])
+        .await
+        .unwrap();
+    let release = async {
+        const WAITERS: &str = "SELECT count(DISTINCT pid) FROM pg_locks
+            WHERE relation='grad_datasets'::regclass AND cardinality(pg_blocking_pids(pid))>0";
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while tx.query_one(WAITERS, &[]).await.unwrap().get::<_, i64>(0) < 3 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("run, eval and export publication must wait for deletion");
+        tx.commit().await.unwrap();
+    };
+    let run_plan = plan("race");
+    let (run, eval, export, ()) = tokio::join!(
+        s.create_run("a", &ds, &run_plan, None, None),
+        s.create_eval("a", &config, None, "test"),
+        s.create_export("a", snapshot, "parquet", false),
+        release
+    );
+    assert!(matches!(run, Err(StoreError::NotFound)), "{run:?}");
+    assert!(matches!(eval, Err(StoreError::NotFound)), "{eval:?}");
+    assert!(matches!(export, Err(StoreError::NotFound)), "{export:?}");
+    let key: String = c
+        .query_one("SELECT key FROM grad_content_cleanup", &[])
+        .await
+        .unwrap()
+        .get(0);
+    let objects = s.objects().unwrap();
+    assert!(objects.head(&key).await.is_ok());
+    s.sweep_objects(&mut Sweep::default()).await.unwrap();
+    assert!(matches!(
+        objects.head(&key).await,
+        Err(StoreError::NotFound)
+    ));
+    assert!(c
+        .query_opt("SELECT id FROM grad_jobs LIMIT 1", &[])
+        .await
+        .unwrap()
+        .is_none());
+    drop(c);
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn workspace_retention_protects_active_runs_and_preserves_history() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    s.create_dataset("a", "train", &json!({})).await.unwrap();
+    s.create_dataset("b", "train", &json!({})).await.unwrap();
+    s.append_records("a", "train", &[json!({"id":"one","prompt":"abc"})], None)
+        .await
+        .unwrap();
+    let ds = s
+        .dataset_records("a", "train", None)
+        .await
+        .unwrap()
+        .unwrap();
+    let run = s
+        .create_run("a", &ds, &plan("one"), None, None)
+        .await
+        .unwrap();
+    let id = run["id"].as_str().unwrap();
+    assert_eq!(
+        s.next_retention_workspace("").await.unwrap().as_deref(),
+        Some("a")
+    );
+    let c = s.db().await.unwrap();
+    c.execute(
+        "UPDATE grad_datasets SET updated_at=now()-interval '10 days'",
+        &[],
+    )
+    .await
+    .unwrap();
+    let key: String = c
+        .query_one(
+            "SELECT key FROM grad_dataset_parts WHERE dataset_id=$1",
+            &[&ds.id],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert!(s.objects().unwrap().head(&key).await.is_ok());
+    assert!(s.expire_content("a", 6).await.is_err());
+    s.expire_content("a", 7).await.unwrap();
+    assert!(s.dataset("a", "train").await.unwrap().is_some());
+    c.execute(
+        "UPDATE grad_jobs SET status='stopped_budget',finished_at=now() WHERE id=$1",
+        &[&id],
+    )
+    .await
+    .unwrap();
+    s.expire_content("a", 7).await.unwrap();
+    assert!(s.dataset("a", "train").await.unwrap().is_some());
+    c.execute(
+        "UPDATE grad_jobs SET finished_at=now()-interval '8 days' WHERE id=$1",
+        &[&id],
+    )
+    .await
+    .unwrap();
+    s.expire_content("a", 7).await.unwrap();
+    assert!(s.dataset("a", "train").await.unwrap().is_none());
+    assert!(s.dataset("b", "train").await.unwrap().is_some());
+    assert_eq!(s.run("a", id).await.unwrap().unwrap()["dataset_id"], ds.id);
+    assert!(matches!(
+        s.resume_training("a", id, Some(10.0)).await,
+        Err(StoreError::Conflict)
+    ));
+    s.sweep_objects(&mut Sweep::default()).await.unwrap();
+    assert!(matches!(
+        s.objects().unwrap().head(&key).await,
+        Err(StoreError::NotFound)
+    ));
+    drop(c);
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn retention_preserves_source_configuration_and_allows_explicit_pending_deletion() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    s.push_records(
+        "a",
+        "logs",
+        &[json!({"id":"x","prompt":"one"})],
+        json!({}),
+        None,
+    )
+    .await
+    .unwrap();
+    let mut c = s.db().await.unwrap();
+    c.batch_execute("UPDATE grad_datasets SET updated_at=now()-interval '10 days',
+        created_at='2025-01-01',metadata='{\"description\":\"logs\"}',idempotency_key='key',request_hash='hash';
+        INSERT INTO grad_sources(id,workspace_id,dataset_id,provider,schedule,status,created_at,updated_at)
+        SELECT 'src','a',id,'test','daily','paused',now(),now() FROM grad_datasets").await.unwrap();
+    let original: String = c
+        .query_one("SELECT dataset_id FROM grad_sources", &[])
+        .await
+        .unwrap()
+        .get(0);
+    // A sync holds this lock while enqueueing its import, before the job is visible.
+    let sync = c.transaction().await.unwrap();
+    sync.query_one("SELECT id FROM grad_sources WHERE id='src' FOR UPDATE", &[])
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        s.expire_content("a", 7).await.unwrap();
+        assert!(s.dataset("a", "logs").await.unwrap().is_some());
+    })
+    .await
+    .expect("cleanup must skip a source that is enqueueing a sync");
+    sync.commit().await.unwrap();
+    s.expire_content("a", 7).await.unwrap();
+    let replacement:String=c.query_one("SELECT d.id FROM grad_sources s JOIN grad_datasets d ON d.id=s.dataset_id
+        WHERE s.id='src' AND s.status='paused' AND s.schedule='daily' AND d.name='logs' AND d.version=0 AND d.record_count=0
+        AND d.created_at='2025-01-01' AND d.metadata->>'description'='logs'
+        AND d.idempotency_key='key' AND d.request_hash='hash'",&[]).await.unwrap().get(0);
+    assert_ne!(original, replacement);
+    assert!(c
+        .query_opt(
+            "SELECT FROM grad_dataset_parts WHERE dataset_id=$1",
+            &[&original]
+        )
+        .await
+        .unwrap()
+        .is_none());
+    c.execute(
+        "INSERT INTO grad_dataset_versions(dataset_id,version,created_at) VALUES($1,1,now())",
+        &[&replacement],
+    )
+    .await
+    .unwrap();
+    let edit = c.transaction().await.unwrap();
+    edit.query_one("SELECT id FROM grad_sources WHERE id='src' FOR UPDATE", &[])
+        .await
+        .unwrap();
+    {
+        let delete = s.delete_dataset("a", "logs");
+        tokio::pin!(delete);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), &mut delete)
+                .await
+                .is_err()
+        );
+        edit.commit().await.unwrap();
+        assert!(delete.await.unwrap());
+    }
+    drop(c);
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn retention_removes_legacy_parts_from_the_original_blob_directory() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let other = tempdir().unwrap();
+    let mut s = db.store.clone();
+    s.objects = Some(Objects::local(other.path().to_owned()));
+    s.migrate().await.unwrap();
+    s.create_dataset("a", "legacy", &json!({})).await.unwrap();
+    let sha = blobs::hash("legacy");
+    let file = format!("{sha}.jsonl.gz");
+    let key = format!("{}/{file}", blobs::hash("a"));
+    let path = s.object_path("a", &sha, &file, "jsonl.gz").unwrap();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, "legacy").unwrap();
+    s.objects()
+        .unwrap()
+        .put(&key, b"unrelated".to_vec())
+        .await
+        .unwrap();
+    let c = s.client().await.unwrap();
+    c.batch_execute(
+        "INSERT INTO grad_dataset_versions(dataset_id,version,state,created_at,ready_at)
+        SELECT id,1,'ready',now(),now() FROM grad_datasets",
+    )
+    .await
+    .unwrap();
+    c.execute(
+        "INSERT INTO grad_dataset_parts(dataset_id,version,key,count,created_at,format)
+        SELECT id,1,$1,1,now(),'jsonl' FROM grad_datasets",
+        &[&file],
+    )
+    .await
+    .unwrap();
+    assert!(s.delete_dataset("a", "legacy").await.unwrap());
+    s.sweep_objects(&mut Sweep::default()).await.unwrap();
+    assert!(!path.exists());
+    assert_eq!(s.objects().unwrap().head(&key).await.unwrap(), 9);
+    drop(c);
+    drop(s);
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn local_cleanup_recovers_after_a_delete_loses_its_commit() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    let c = s.client().await.unwrap();
+    let key = format!("uploads/a/{}", blobs::hash("already deleted"));
+    let objects = s.objects().unwrap();
+    objects.put(&key, vec![1]).await.unwrap();
+    c.execute("INSERT INTO grad_content_cleanup(key) VALUES ($1)", &[&key])
+        .await
+        .unwrap();
+
+    // Simulate the original queue entry surviving a successful unlink.
+    s.sweep_objects(&mut Sweep::default()).await.unwrap();
+    assert!(matches!(
+        objects.head(&key).await,
+        Err(StoreError::NotFound)
+    ));
+    c.execute("INSERT INTO grad_content_cleanup(key) VALUES ($1)", &[&key])
+        .await
+        .unwrap();
+
+    let replacement = tempdir().unwrap();
+    let restarted = s.clone().with_blob_dir(replacement.path());
+    restarted
+        .sweep_objects(&mut Sweep::default())
+        .await
+        .unwrap();
+    let pending = c
+        .query_one("SELECT key,queued_at>now() FROM grad_content_cleanup", &[])
+        .await
+        .unwrap();
+    assert_eq!(pending.get::<_, String>(0), key);
+    assert!(pending.get::<_, bool>(1));
+    // A genuinely absent primary file leaves the retry queue only once
+    // old enough for the normal orphan scan to take over.
+    c.execute("UPDATE grad_content_cleanup SET queued_at=now(),missing_since=missing_since-interval '8 days'", &[])
+        .await
+        .unwrap();
+
+    // A missing root cannot run the orphan scan. Even an old retry stays queued.
+    replacement.close().unwrap();
+    restarted
+        .sweep_objects(&mut Sweep::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        c.execute("UPDATE grad_content_cleanup SET queued_at=now()", &[])
+            .await
+            .unwrap(),
+        1
+    );
+
+    s.sweep_objects(&mut Sweep::default()).await.unwrap();
+    assert!(c
+        .query("SELECT FROM grad_content_cleanup", &[])
+        .await
+        .unwrap()
+        .is_empty());
+    drop(c);
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn unavailable_legacy_storage_does_not_block_other_cleanup() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let mut s = db.store.clone();
+    s.migrate().await.unwrap();
+    let c = s.client().await.unwrap();
+    let legacy = format!("{}/{}.jsonl.gz", blobs::hash("a"), blobs::hash("old"));
+    let upload = format!("uploads/a/{}", blobs::hash("new"));
+    s.objects().unwrap().put(&upload, vec![1]).await.unwrap();
+    c.execute("INSERT INTO grad_content_cleanup(key,queued_at) VALUES ($1,now()-interval '1 minute'),($2,now())", &[&legacy,&upload]).await.unwrap();
+
+    s.blob_dir = None;
+    s.sweep_objects(&mut Sweep::default()).await.unwrap();
+    assert!(matches!(
+        s.objects().unwrap().head(&upload).await,
+        Err(StoreError::NotFound)
+    ));
+    let row = c
+        .query_one("SELECT key,queued_at>now() FROM grad_content_cleanup", &[])
+        .await
+        .unwrap();
+    assert_eq!(row.get::<_, String>(0), legacy);
+    assert!(row.get::<_, bool>(1));
+
+    let root = db.blobs.path().join("legacy");
+    let offline = db.blobs.path().join("offline");
+    let file = root.join(&legacy);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, b"old").unwrap();
+    s.blob_dir = Some(root.clone());
+    std::fs::rename(&root, &offline).unwrap();
+    c.execute("UPDATE grad_content_cleanup SET queued_at=now()", &[])
+        .await
+        .unwrap();
+
+    s.sweep_objects(&mut Sweep::default()).await.unwrap();
+    assert!(!root.exists());
+    let row = c
+        .query_one("SELECT key,queued_at>now() FROM grad_content_cleanup", &[])
+        .await
+        .unwrap();
+    assert_eq!(row.get::<_, String>(0), legacy);
+    assert!(row.get::<_, bool>(1));
+
+    // A job can recreate even the workspace directory on the bare mount point.
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    c.execute("UPDATE grad_content_cleanup SET queued_at=now()", &[])
+        .await
+        .unwrap();
+    s.sweep_objects(&mut Sweep::default()).await.unwrap();
+    let row = c
+        .query_one("SELECT key,queued_at>now() FROM grad_content_cleanup", &[])
+        .await
+        .unwrap();
+    assert_eq!(row.get::<_, String>(0), legacy);
+    assert!(row.get::<_, bool>(1));
+
+    std::fs::remove_dir_all(&root).unwrap();
+    std::fs::rename(&offline, &root).unwrap();
+    c.execute("UPDATE grad_content_cleanup SET queued_at=now()", &[])
+        .await
+        .unwrap();
+    s.sweep_objects(&mut Sweep::default()).await.unwrap();
+    assert!(!file.exists());
+    assert!(c
+        .query("SELECT FROM grad_content_cleanup", &[])
+        .await
+        .unwrap()
+        .is_empty());
+    drop(c);
+    drop(s);
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn retention_only_shortens_checkpoint_lifetimes_for_completed_runs() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    let c = s.db().await.unwrap();
+    c.batch_execute("INSERT INTO grad_jobs(id,workspace_id,kind,status,max_attempts,created_at,updated_at,finished_at)
+        SELECT status,'a','train',status,1,now(),now(),now()-interval '8 days' FROM unnest(ARRAY['completed','failed','stopped_budget']) status;
+        INSERT INTO grad_runs(id,name,dataset_name,dataset_version,recipe_kind,resolved_config,price_per_million_tokens,total_steps)
+        SELECT id,id,'local',0,'sft','{}',0,10 FROM grad_jobs;
+        INSERT INTO grad_artifacts(id,workspace_id,kind,run_id,attempt,step,base_model,recipe_kind,storage_key,sha256,size_bytes,created_at,expires_at)
+        SELECT 'ck_'||id,'a','checkpoint',id,1,10,'base','sft',id,'digest',1,now(),now()+interval '1 day' FROM grad_jobs").await.unwrap();
+    queued_eval(s).await;
+    c.execute("UPDATE grad_evals SET run_id='completed',run_step=10,models=jsonb_build_array('ck_completed') WHERE id='eval'", &[]).await.unwrap();
+    s.expire_content("a", 7).await.unwrap();
+    assert!(s.checkpoint("a", "ck_completed", None).await.is_ok());
+    c.execute(
+        "UPDATE grad_jobs SET status='completed',finished_at=now() WHERE id='eval'",
+        &[],
+    )
+    .await
+    .unwrap();
+    s.expire_content("a", 7).await.unwrap();
+    let shortened: String = c
+        .query_one(
+            "SELECT run_id FROM grad_artifacts WHERE expires_at<=now()",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(shortened, "completed");
+    assert!(matches!(
+        s.trainer_checkpoint("a", "ck_completed").await,
+        Err(StoreError::NotFound)
+    ));
+    drop(c);
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn retention_keeps_in_use_eval_outputs_then_removes_the_trajectory() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    queued_eval(s).await;
+    let c = s.db().await.unwrap();
+    let lease = claim_eval_attempt(s, 1).await;
+    let outputs: Vec<_> = (0..2).map(|i| json!({"task_index":i,"task_id":"task","model":"m","sample_index":0,"record":{},"input":[],"trajectory":{"messages":["x".repeat(17000)]}})).collect();
+    assert!(matches!(
+        s.insert_eval_outputs("b", "eval", &evals::Guard::Worker(&lease), outputs.clone())
+            .await,
+        Err(StoreError::Conflict)
+    ));
+    s.insert_eval_outputs("a", "eval", &evals::Guard::Worker(&lease), outputs)
+        .await
+        .unwrap();
+    let keys = c
+        .query(
+            "SELECT trajectory_key FROM grad_eval_outputs WHERE eval_id='eval'",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(keys.len(), 2);
+    let key: String = keys[0].get(0);
+    assert_eq!(keys[1].get::<_, String>(0), key);
+    assert!(s.objects().unwrap().head(&key).await.is_ok());
+    c.execute("UPDATE grad_jobs SET status='completed',finished_at=now()-interval '10 days' WHERE id='eval'",&[]).await.unwrap();
+    s.expire_content("a", 7).await.unwrap();
+    assert!(c
+        .query_opt(
+            "SELECT FROM grad_eval_outputs WHERE eval_id='eval' LIMIT 1",
+            &[]
+        )
+        .await
+        .unwrap()
+        .is_some());
+    c.execute(
+        "UPDATE grad_jobs SET status='failed',finished_at=now() WHERE id='dependent'",
+        &[],
+    )
+    .await
+    .unwrap();
+    s.expire_content("a", 7).await.unwrap();
+    assert!(c
+        .query_opt(
+            "SELECT FROM grad_eval_outputs WHERE eval_id='eval' LIMIT 1",
+            &[]
+        )
+        .await
+        .unwrap()
+        .is_none());
+    assert!(c
+        .query_one(
+            "SELECT outputs_expired FROM grad_evals WHERE id='eval'",
+            &[]
+        )
+        .await
+        .unwrap()
+        .get::<_, bool>(0));
+    s.sweep_objects(&mut Sweep::default()).await.unwrap();
+    assert!(matches!(
+        s.objects().unwrap().head(&key).await,
+        Err(StoreError::NotFound)
+    ));
+    drop(c);
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn version_purge_requires_the_owners_deletion_and_protects_saved_artifacts() {
+    let Some(mut db) = Database::new().await else {
+        return;
+    };
+    db.store.queue_version_purge = true;
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    let ws = uuid::Uuid::new_v4().to_string();
+    s.push_records(
+        &ws,
+        "train",
+        &[json!({"id":"one","prompt":"abc"})],
+        json!({}),
+        None,
+    )
+    .await
+    .unwrap();
+    let ds = s
+        .dataset_records(&ws, "train", None)
+        .await
+        .unwrap()
+        .unwrap();
+    let hash = "a".repeat(64);
+    let key = format!("ws/{ws}/datasets/{}/{hash}.parquet", ds.id);
+    let mut c = s.db().await.unwrap();
+    let tx = c.transaction().await.unwrap();
+    assert!(!purge::eligible(&tx, &key).await.unwrap());
+    tx.commit().await.unwrap();
+    assert!(s.delete_dataset(&ws, "train").await.unwrap());
+    let tx = c.transaction().await.unwrap();
+    assert!(purge::eligible(&tx, &key).await.unwrap());
+    for denied in [
+        key.replace(&ws, &uuid::Uuid::new_v4().to_string()),
+        format!("artifacts/{ws}/{hash}"),
+        format!("ws/{ws}/jobs/run_unknown/1/{hash}"),
+        format!("evals/{ws}/eval_unknown/trajectories/{hash}.json"),
+        format!("uploads/{ws}/{hash}"),
+        format!("ws/{ws}/datasets/{}/../../{hash}.parquet", ds.id),
+    ] {
+        assert!(!purge::eligible(&tx, &denied).await.unwrap());
+    }
+    tx.commit().await.unwrap();
+    drop(c);
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn media_expiry_skips_noncanonical_keys_before_the_batch_limit() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    let c = s.db().await.unwrap();
+    // The first 64 rows belong to an unsupported storage layout. Only
+    // the final row has the canonical key for this encoded workspace.
+    c.batch_execute(
+        "INSERT INTO grad_media(id,workspace_id,kind,mime,sha256,size_bytes,storage_key,created_at)
+         SELECT 'med_'||lpad(n::text,2,'0'), 'a/b', 'audio','audio/wav', lpad(n::text,64,'0'), 1,
+                (CASE WHEN n=65 THEN 'media/a%2Fb/' ELSE 'media/other/' END)||lpad(n::text,64,'0'),
+                now()-interval '8 days' FROM generate_series(1,65) n",
+    )
+    .await
+    .unwrap();
+    s.expire_content("a/b", 7).await.unwrap();
+    assert_eq!(
+        c.query_one("SELECT count(*) FROM grad_media", &[])
+            .await
+            .unwrap()
+            .get::<_, i64>(0),
+        64
+    );
+    assert_eq!(
+        c.query_one("SELECT key FROM grad_content_cleanup", &[])
+            .await
+            .unwrap()
+            .get::<_, String>(0),
+        format!("media/a%2Fb/{:064}", 65)
+    );
+    drop(c);
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn workspace_media_expiry_respects_live_ops_reuse_and_other_workspaces() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    let save = |ws| s.save_media(ws, "audio", "audio/wav", vec![42]);
+    let a = save("a").await.unwrap();
+    let b = save("b").await.unwrap();
+    let id = a["id"].as_str().unwrap();
+    let key = format!("media/a/{}", a["sha256"].as_str().unwrap());
+    assert_eq!(
+        s.next_retention_workspace("").await.unwrap().as_deref(),
+        Some("a")
+    );
+    let c = s.db().await.unwrap();
+    c.batch_execute("UPDATE grad_media SET created_at=now()-interval '10 days';
+        INSERT INTO grad_jobs(id,workspace_id,kind,status,max_attempts,created_at,updated_at)
+        VALUES ('t','a','trainer','queued',1,now(),now());
+        INSERT INTO grad_trainers(id,name,model,adapter,max_cost_usd,idle_timeout_s,max_seq_len,price_per_million_tokens)
+        VALUES ('t','trainer','test','{}',1,60,512,1);
+        ").await.unwrap();
+    let mut op = trainers::Operation {
+        kind: "sample".into(),
+        seq: Some(1),
+        snapshot: None,
+        client_key: None,
+        deadline_s: 0,
+        tokens: 1,
+        body: json!({"media_id":id}),
+        media_kinds: [(id.to_string(), "image")].into(),
+        adapter: None,
+    };
+    assert!(matches!(
+        s.submit_trainer_op("a", "t", &op).await,
+        Err(trainers::SubmitError::Refused("invalid_media"))
+    ));
+    op.media_kinds.insert(id.to_string(), "audio");
+    let (submitted, created) = s.submit_trainer_op("a", "t", &op).await.unwrap();
+    assert!(created);
+    s.expire_content("a", 7).await.unwrap();
+    assert!(s.media("a", id).await.unwrap().is_some());
+    c.batch_execute("UPDATE grad_trainer_ops SET status='done',finished_at=now()")
+        .await
+        .unwrap();
+    s.expire_content("a", 7).await.unwrap();
+    assert!(s.media("a", id).await.unwrap().is_some());
+    c.batch_execute("UPDATE grad_trainer_ops SET finished_at=now()-interval '8 days'")
+        .await
+        .unwrap();
+    assert_eq!(save("a").await.unwrap()["id"], id);
+    s.expire_content("a", 7).await.unwrap();
+    assert!(s.media("a", id).await.unwrap().is_some());
+    c.batch_execute("UPDATE grad_media SET last_upload_at=created_at")
+        .await
+        .unwrap();
+    s.expire_content("a", 7).await.unwrap();
+    assert!(s.media("a", id).await.unwrap().is_none());
+    assert!(s
+        .media("b", b["id"].as_str().unwrap())
+        .await
+        .unwrap()
+        .is_some());
+    let (replayed, created) = s.submit_trainer_op("a", "t", &op).await.unwrap();
+    assert!(!created);
+    assert_eq!(replayed["id"], submitted["id"]);
+    op.seq = Some(2);
+    assert!(matches!(
+        s.submit_trainer_op("a", "t", &op).await,
+        Err(trainers::SubmitError::Refused("media_not_found"))
+    ));
+    let replacement = save("a").await.unwrap();
+    assert_ne!(replacement["id"], id);
+    s.sweep_objects(&mut Sweep::default()).await.unwrap();
+    assert!(s.objects().unwrap().head(&key).await.is_ok());
+    c.batch_execute("UPDATE grad_media SET created_at=now()-interval '8 days'")
+        .await
+        .unwrap();
+    s.expire_content("a", 7).await.unwrap();
+    s.sweep_objects(&mut Sweep::default()).await.unwrap();
+    assert!(matches!(
+        s.objects().unwrap().head(&key).await,
+        Err(StoreError::NotFound)
+    ));
+    drop(c);
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn purge_keeps_shared_staging_age_gate_and_expired_checkpoint_intents() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    let mut c = s.db().await.unwrap();
+    let ws = uuid::Uuid::new_v4().to_string();
+    let hash = "a".repeat(64);
+    let key = format!("ws/{ws}/jobs/run_1/1/{hash}");
+    c.execute("INSERT INTO grad_jobs(id,workspace_id,kind,status,attempt,max_attempts,created_at,updated_at,payload)
+        VALUES ('run_1',$1,'train','queued',2,3,now(),now(),'{}'),('imp_1',$1,'import','completed',1,1,now(),now(),$2)",
+        &[&ws,&json!({"dataset_id":"ds_1","source":{"kind":"upload","sha256":hash}})]).await.unwrap();
+    c.batch_execute("INSERT INTO grad_runs(id,name,dataset_name,dataset_version,recipe_kind,resolved_config,price_per_million_tokens,total_steps)
+        VALUES ('run_1','t','local',0,'sft','{}',0,10)").await.unwrap();
+    c.execute("INSERT INTO grad_artifacts(id,workspace_id,kind,run_id,attempt,step,base_model,recipe_kind,storage_key,sha256,size_bytes,created_at,expires_at,expired_at)
+        VALUES ('ck',$1,'checkpoint','run_1',1,10,'base','sft',$2,'digest',1,now(),now(),now())",&[&ws,&key]).await.unwrap();
+    let tx = c.transaction().await.unwrap();
+    purge::record_deletion(&tx, &ws, "ds_1").await.unwrap();
+    assert!(!purge::eligible(&tx, &format!("uploads/{ws}/{hash}"))
+        .await
+        .unwrap());
+    assert!(tx
+        .query("SELECT FROM grad_content_cleanup", &[])
+        .await
+        .unwrap()
+        .is_empty());
+    // Exercise both the queue filter and locked ownership recheck as the
+    // old column-scoped role. The synthetic role rolls back with this test.
+    if tx
+        .query_one(
+            "SELECT rolsuper FROM pg_roles WHERE rolname=current_user",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get::<_, bool>(0)
+    {
+        let role = new_id("purge");
+        tx.batch_execute(&format!(
+            "CREATE ROLE {role} NOLOGIN;
+            GRANT USAGE ON SCHEMA {} TO {role};
+            GRANT SELECT(id, workspace_id, kind, finished_at) ON grad_jobs TO {role};
+            GRANT SELECT(workspace_id, run_id, storage_key, kind, expired_at, best, final, sha256)
+                ON grad_artifacts TO {role};
+            SET LOCAL ROLE {role}",
+            db.schema
+        ))
+        .await
+        .unwrap();
+        let defer = format!(
+            "SELECT {} FROM (SELECT $1::text AS key) p",
+            purge::LEGACY_DEFER
+        );
+        assert!(tx
+            .query_one(&defer, &[&key])
+            .await
+            .unwrap()
+            .get::<_, bool>(0));
+        assert!(purge::eligible(&tx, &key).await.unwrap());
+        tx.batch_execute("RESET ROLE").await.unwrap();
+    }
+    assert!(purge::eligible(&tx, &key).await.unwrap());
+    tx.execute("UPDATE grad_artifacts SET best=true", &[])
+        .await
+        .unwrap();
+    assert!(!purge::eligible(&tx, &key).await.unwrap());
+    tx.rollback().await.unwrap();
+    drop(c);
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn encrypted_checkpoint_expiry_preserves_the_version_and_scopes_staging_cleanup() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    let mut c = s.db().await.unwrap();
+    let ws = uuid::Uuid::new_v4().to_string();
+    let sha = blobs::hash(b"payload");
+    let key = queue::job_blob(&ws, "run_1", 1, &sha);
+    let reference = format!(
+        "/encrypted/v1/{}",
+        json!({
+            "object":{"workspaceId":ws,"kind":"checkpoint","sha256":sha,"bytes":7},
+            "version":{"workspaceKeyVersion":2,"versionId":"immutable/1"}
+        })
+    );
+    c.execute("INSERT INTO grad_jobs(id,workspace_id,kind,status,attempt,max_attempts,created_at,updated_at)
+        VALUES ('run_1',$1,'train','running',1,3,now(),now())", &[&ws]).await.unwrap();
+    c.batch_execute("INSERT INTO grad_runs(id,name,dataset_name,dataset_version,recipe_kind,resolved_config,price_per_million_tokens,total_steps)
+        VALUES ('run_1','t','local',0,'sft','{}',0,10)").await.unwrap();
+    c.execute("INSERT INTO grad_artifacts(id,workspace_id,kind,run_id,attempt,step,base_model,recipe_kind,storage_key,sha256,size_bytes,created_at,expires_at)
+        VALUES ('ck',$1,'checkpoint','run_1',1,10,'base','sft',$2,$3,7,now(),now())",
+        &[&ws,&reference,&sha]).await.unwrap();
+    let objects = s.objects().unwrap();
+    objects.put(&key, b"payload".to_vec()).await.unwrap();
+    s.sweep_objects(&mut Sweep::default()).await.unwrap();
+    s.collect_blob(objects, &key, Some(i64::MAX)).await.unwrap();
+    assert!(objects.head(&key).await.is_ok());
+    let tx = c.transaction().await.unwrap();
+    tx.query_one(
+        "SELECT FROM grad_content_cleanup WHERE key=$1 AND queued_at='infinity'",
+        &[&reference],
+    )
+    .await
+    .unwrap();
+    tx.execute(
+        "UPDATE grad_jobs SET status='completed',finished_at=now()",
+        &[],
+    )
+    .await
+    .unwrap();
+    assert!(purge::eligible(&tx, &key).await.unwrap());
+    for denied in [
+        queue::job_blob(&uuid::Uuid::new_v4().to_string(), "run_1", 1, &sha),
+        queue::job_blob(&ws, "run_2", 1, &sha),
+        queue::job_blob(&ws, "run_1", 2, &sha),
+        queue::job_blob(&ws, "run_1", 1, &"b".repeat(64)),
+    ] {
+        assert!(!purge::eligible(&tx, &denied).await.unwrap());
+    }
+    // A legacy checkpoint still referring to the staging key wins.
+    tx.execute("INSERT INTO grad_artifacts(id,workspace_id,kind,run_id,attempt,step,base_model,recipe_kind,storage_key,sha256,size_bytes,created_at)
+        VALUES ('live',$1,'checkpoint','run_1',1,11,'base','sft',$2,$3,7,now())",
+        &[&ws,&key,&sha]).await.unwrap();
+    assert!(!purge::eligible(&tx, &key).await.unwrap());
+    tx.commit().await.unwrap();
+    drop(c);
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn orphan_replay_rechecks_age_and_recovers_a_lost_delete_commit() {
+    use object_store::aws::AmazonS3Builder;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let Some(mut db) = Database::new().await else {
+        return;
+    };
+    let s = &mut db.store;
+    s.migrate().await.unwrap();
+    let ws = uuid::Uuid::new_v4().to_string();
+    let digest = "d".repeat(64);
+    let upload = format!("uploads/{ws}/{digest}");
+    let key = format!("media/{ws}/{digest}");
+    let c = s.db().await.unwrap();
+    c.execute("INSERT INTO grad_jobs(id,workspace_id,kind,status,max_attempts,created_at,updated_at,finished_at,payload)
+        VALUES ('imp_1',$1,'import','completed',1,now(),now(),now(),$2)",
+        &[&ws,&json!({"dataset_id":"ds_1","source":{"kind":"upload","sha256":digest}})]).await.unwrap();
+    c.execute(
+        "INSERT INTO grad_deleted_media(workspace_id,sha256) VALUES ($1,$2)",
+        &[&ws, &digest],
+    )
+    .await
+    .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let builder = AmazonS3Builder::new()
+        .with_access_key_id("fixture")
+        .with_secret_access_key("fixture")
+        .with_bucket_name("grad")
+        .with_region("us-east-1")
+        .with_request_payer(true)
+        .with_allow_http(true)
+        .with_endpoint(format!("http://{}", listener.local_addr().unwrap()))
+        .with_proxy_url("http://127.0.0.1:9")
+        .with_proxy_excludes("127.0.0.1");
+    let other_bucket = Objects::s3(builder.clone().with_bucket_name("other"), None).unwrap();
+    s.objects = Some(Objects::s3(builder, None).unwrap());
+    s.queue_version_purge = true;
+    // A legacy or stale queue entry must be discarded without contacting S3,
+    // even if a completed import matches the digest and workspace.
+    c.execute(
+        "INSERT INTO grad_version_purge(key,bucket) VALUES ($1,'grad')",
+        &[&upload],
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), s.purge_versions())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(c
+        .query("SELECT FROM grad_version_purge", &[])
+        .await
+        .unwrap()
+        .is_empty());
+    c.execute(
+        "INSERT INTO grad_version_purge(key,bucket) VALUES ($1,'previous')",
+        &[&key],
+    )
+    .await
+    .unwrap();
+    assert!(matches!(s.purge_versions().await, Err(StoreError::Storage)));
+    assert!(c
+        .query_one(
+            "SELECT retry_at>now() FROM grad_version_purge WHERE bucket='previous'",
+            &[]
+        )
+        .await
+        .unwrap()
+        .get::<_, bool>(0));
+    c.execute(
+        "DELETE FROM grad_version_purge WHERE bucket='previous'",
+        &[],
+    )
+    .await
+    .unwrap();
+    let marker = format!("<DeleteMarker><Key>{key}</Key><IsLatest>true</IsLatest></DeleteMarker>");
+    let version = format!(
+        "<Version><Key>{key}</Key><IsLatest>false</IsLatest><VersionId>old</VersionId></Version>"
+    );
+    let server = tokio::spawn(async move {
+        let mut requests = vec![];
+        for n in 0..12 {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = BufReader::new(socket);
+            let mut line = String::new();
+            socket.read_line(&mut line).await.unwrap();
+            requests.push(line);
+            loop {
+                let mut header = String::new();
+                if socket.read_line(&mut header).await.unwrap() == 0 || header == "\r\n" {
+                    break;
+                }
+            }
+            let mut status = "200 OK";
+            let mut date = "Wed, 01 Jan 2020 00:00:00 GMT";
+            let mut body = String::new();
+            match n {
+                1=>date="Wed, 01 Jan 2025 00:00:00 GMT",
+                3|4=>status="404 Not Found",
+                5|6|8=>body=format!("<ListVersionsResult><IsTruncated>false</IsTruncated>{marker}{}</ListVersionsResult>",if n<=6{&version}else{""}),
+                7|11=>status="204 No Content",
+                10=>body=format!("<ListVersionsResult><IsTruncated>false</IsTruncated>{marker}{}</ListVersionsResult>",version.replace("old","null")),
+                9=>body=format!("<ListVersionsResult><IsTruncated>false</IsTruncated>{}</ListVersionsResult>",version.replace("false","true")) ,
+                _=>()
+            }
+            let reply=format!("HTTP/1.1 {status}\r\nLast-Modified: {date}\r\nETag: \"test\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len());
+            socket.get_mut().write_all(reply.as_bytes()).await.unwrap();
+        }
+        requests
+    });
+    let objects = s.objects().unwrap();
+    let cutoff = Some(1_700_000_000);
+    // First pass must persist the cutoff without issuing a DELETE.
+    s.collect_blob(objects, &key, cutoff).await.unwrap();
+    assert_eq!(
+        c.query_one("SELECT orphan_before FROM grad_content_cleanup", &[])
+            .await
+            .unwrap()
+            .get::<_, Option<i64>>(0),
+        cutoff
+    );
+    // A replacement appeared after the scan. Drop only the stale intent.
+    let hold_media =
+        "INSERT INTO grad_media(id,workspace_id,kind,mime,sha256,size_bytes,storage_key,created_at)
+        VALUES ('media_1',$1,'audio','audio/wav',$2,1,$3,now())";
+    c.execute(hold_media, &[&ws, &digest, &key]).await.unwrap();
+    s.collect_blob(objects, &key, None).await.unwrap();
+    assert!(c
+        .query("SELECT FROM grad_content_cleanup", &[])
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(c
+        .query("SELECT FROM grad_version_purge", &[])
+        .await
+        .unwrap()
+        .is_empty());
+    c.execute("DELETE FROM grad_media WHERE id='media_1'", &[])
+        .await
+        .unwrap();
+    // Simulate a crash after the S3 delete but before its DB commit. The
+    // persisted intent is sufficient even though the next HEAD returns 404.
+    s.collect_blob(objects, &key, cutoff).await.unwrap();
+    // A changed target must not even issue a HEAD, or mistake a 404
+    // for a successful deletion in the original bucket.
+    let mut paused = s.clone();
+    paused.queue_version_purge = false;
+    for (store, target, bucket) in [
+        (&*s, &other_bucket, Some("grad")),
+        (&*s, objects, None),
+        (&paused, objects, None),
+        (&paused, &other_bucket, Some("grad")),
+    ] {
+        c.execute(
+            "UPDATE grad_content_cleanup SET purge_bucket=$2,queued_at=now() WHERE key=$1",
+            &[&key, &bucket],
+        )
+        .await
+        .unwrap();
+        store.collect_blob(target, &key, cutoff).await.unwrap();
+        let held = c
+            .query_one(
+                "SELECT purge_bucket,queued_at>now() FROM grad_content_cleanup WHERE key=$1",
+                &[&key],
+            )
+            .await
+            .unwrap();
+        assert_eq!(held.get::<_, Option<&str>>(0), bucket);
+        assert!(held.get::<_, bool>(1));
+    }
+    c.execute(
+        "UPDATE grad_content_cleanup SET queued_at=now() WHERE key=$1",
+        &[&key],
+    )
+    .await
+    .unwrap();
+    c.execute(hold_media, &[&ws, &digest, &key]).await.unwrap();
+    s.collect_blob(objects, &key, None).await.unwrap();
+    assert!(c
+        .query_one(
+            "SELECT queued_at>now() FROM grad_content_cleanup WHERE key=$1",
+            &[&key]
+        )
+        .await
+        .unwrap()
+        .get::<_, bool>(0));
+    c.execute("DELETE FROM grad_media WHERE id='media_1'", &[])
+        .await
+        .unwrap();
+    s.collect_blob(objects, &key, None).await.unwrap();
+    assert_eq!(
+        c.query_one("SELECT key FROM grad_version_purge", &[])
+            .await
+            .unwrap()
+            .get::<_, String>(0),
+        key
+    );
+    c.execute("INSERT INTO grad_jobs(id,workspace_id,kind,status,max_attempts,created_at,updated_at,payload)
+        VALUES ('imp_2',$1,'import','queued',1,now(),now(),$2)",
+        &[&ws,&json!({"source":{"kind":"upload","sha256":digest}})]).await.unwrap();
+    assert!(c
+        .query_one(include_str!("referenced.sql"), &[&upload])
+        .await
+        .unwrap()
+        .get::<_, bool>(0));
+    c.execute(
+        "UPDATE grad_jobs SET workspace_id='other' WHERE id='imp_2'",
+        &[],
+    )
+    .await
+    .unwrap();
+    assert!(!c
+        .query_one(include_str!("referenced.sql"), &[&upload])
+        .await
+        .unwrap()
+        .get::<_, bool>(0));
+    c.execute(hold_media, &[&ws, &digest, &key]).await.unwrap();
+    s.purge_versions().await.unwrap();
+    assert_eq!(
+        c.query_one(
+            "SELECT key FROM grad_version_purge WHERE retry_at>now()",
+            &[]
+        )
+        .await
+        .unwrap()
+        .get::<_, String>(0),
+        key
+    );
+    // Drop the temporary media reference. The hidden versions must still be queued.
+    c.execute("DELETE FROM grad_media WHERE id='media_1'", &[])
+        .await
+        .unwrap();
+    c.execute("UPDATE grad_version_purge SET retry_at=now()", &[])
+        .await
+        .unwrap();
+    s.purge_versions().await.unwrap();
+    // A replacement is live. Retire only the stale request.
+    c.execute(
+        "INSERT INTO grad_version_purge(key,bucket) VALUES ($1,'grad')",
+        &[&key],
+    )
+    .await
+    .unwrap();
+    s.purge_versions().await.unwrap();
+    assert!(c
+        .query("SELECT FROM grad_version_purge", &[])
+        .await
+        .unwrap()
+        .is_empty());
+    c.execute(
+        "INSERT INTO grad_version_purge(key,bucket) VALUES ($1,'grad')",
+        &[&key],
+    )
+    .await
+    .unwrap();
+    assert!(matches!(s.purge_versions().await, Err(StoreError::Storage)));
+    assert!(c
+        .query_one("SELECT retry_at>now() FROM grad_version_purge", &[])
+        .await
+        .unwrap()
+        .get::<_, bool>(0));
+    // Bind another eligible key, then disable purging before its first DELETE.
+    // The existing null-version request must remain untouched.
+    let other_digest = "a".repeat(64);
+    let ordinary_key = format!("media/{ws}/{other_digest}");
+    c.execute(
+        "INSERT INTO grad_deleted_media(workspace_id,sha256) VALUES ($1,$2)",
+        &[&ws, &other_digest],
+    )
+    .await
+    .unwrap();
+    c.execute(
+        "INSERT INTO grad_content_cleanup(key) VALUES ($1)",
+        &[&ordinary_key],
+    )
+    .await
+    .unwrap();
+    s.collect_blob(objects, &ordinary_key, None).await.unwrap();
+    paused
+        .collect_blob(&other_bucket, &ordinary_key, None)
+        .await
+        .unwrap();
+    assert!(c
+        .query_one(
+            "SELECT queued_at>now() AND purge_bucket='grad' FROM grad_content_cleanup WHERE key=$1",
+            &[&ordinary_key]
+        )
+        .await
+        .unwrap()
+        .get::<_, bool>(0));
+    c.execute(
+        "UPDATE grad_content_cleanup SET queued_at=now() WHERE key=$1",
+        &[&ordinary_key],
+    )
+    .await
+    .unwrap();
+    paused
+        .collect_blob(objects, &ordinary_key, None)
+        .await
+        .unwrap();
+    assert!(c
+        .query("SELECT FROM grad_content_cleanup", &[])
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        c.query_one("SELECT key FROM grad_version_purge", &[])
+            .await
+            .unwrap()
+            .get::<_, String>(0),
+        key
+    );
+    let requests = tokio::time::timeout(std::time::Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(requests[..5].iter().all(|r| r.starts_with("HEAD ")));
+    assert!(requests[5..11]
+        .iter()
+        .all(|r| r.contains("x-amz-request-payer=requester")));
+    assert!(requests[7].starts_with("DELETE ") && requests[7].contains("versionId=old"));
+    assert!(requests[11].starts_with(&format!("DELETE /grad/{ordinary_key} ")));
+    // Waiting checkpoints must neither consume a batch nor trip the
+    // circuit breaker until the owning run actually finishes.
+    c.execute(
+        "INSERT INTO grad_jobs(id,workspace_id,kind,status,max_attempts,created_at,updated_at)
+        VALUES ('run_wait',$1,'train','queued',1,now(),now()),
+               ('trainer_wait',$1,'trainer','queued',1,now(),now())",
+        &[&ws],
+    )
+    .await
+    .unwrap();
+    c.execute(
+        "INSERT INTO grad_version_purge(key,bucket)
+        SELECT 'ws/'||$1::text||'/jobs/'||CASE WHEN n%2=0 THEN 'run_wait' ELSE 'trainer_wait' END||'/1/'||n,'grad' FROM generate_series(1,1001) n",
+        &[&ws],
+    )
+    .await
+    .unwrap();
+    c.execute(
+        "INSERT INTO grad_version_purge(key,bucket) VALUES ($1,'grad')",
+        &[&upload],
+    )
+    .await
+    .unwrap();
+    s.purge_versions().await.unwrap();
+    assert!(c
+        .query("SELECT FROM grad_version_purge WHERE key=$1", &[&upload])
+        .await
+        .unwrap()
+        .is_empty());
+    c.execute(
+        "UPDATE grad_jobs SET finished_at=now(),status='completed' WHERE id IN ('run_wait','trainer_wait')",
+        &[],
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        s.purge_versions().await,
+        Err(StoreError::Configuration)
+    ));
+    for invalid in [0, -1, 100_001] {
+        assert!(matches!(
+            s.purge_versions_with_limit(invalid).await,
+            Err(StoreError::Configuration)
+        ));
+    }
+    // A reviewed higher ceiling can resume this existing queue. The per-run
+    // batch remains 32, including when a deferred row is counted.
+    s.purge_versions_with_limit(1500).await.unwrap();
+    assert_eq!(
+        c.query_one("SELECT count(*) FROM grad_version_purge", &[])
+            .await
+            .unwrap()
+            .get::<_, i64>(0),
+        1002 - 32
+    );
+    drop(c);
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn stalled_media_and_signers_share_the_transfer_budget() {
+    use tokio::time::{timeout, Duration};
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    let capacity = s.pool.status().max_size;
+    let mut warm = Vec::new();
+    for _ in 0..capacity {
+        warm.push(s.client().await.unwrap());
+    }
+    drop(warm);
+    let uploads = s.media_slots.available_permits();
+    let transfers = s.signer_slots.available_permits();
+    assert!(uploads < transfers);
+    assert_eq!(transfers, capacity - 2);
+    let mut admin = db.admin.client().await.unwrap();
+    let lock = admin.transaction().await.unwrap();
+    let ws = uuid::Uuid::new_v4().to_string();
+    let key = format!("blob:media/{ws}/{}", crate::blobs::hash([42u8]));
+    lock.query_one(
+        "SELECT pg_advisory_xact_lock(hashtextextended($1,0))",
+        &[&key],
+    )
+    .await
+    .unwrap();
+    let burst = futures_util::future::join_all(
+        (0..capacity * 2).map(|_| s.save_media(&ws, "audio", "audio/wav", vec![42])),
+    );
+    let probe = async {
+        // Wait until every admitted upload really is blocked in PostgreSQL.
+        loop {
+            let waiting: i64 = lock
+                .query_one(
+                    "SELECT count(*) FROM pg_locks held JOIN pg_locks blocked
+                 USING (locktype, database, classid, objid, objsubid)
+                 WHERE held.pid=pg_backend_pid() AND held.locktype='advisory'
+                   AND held.granted AND NOT blocked.granted",
+                    &[],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            if waiting == uploads as i64 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(s.transfer_signer(&[1; 32]).await.unwrap().is_none());
+        let first = s.client().await.unwrap();
+        let second = s.client().await.unwrap();
+        first.simple_query("SELECT 1").await.unwrap();
+        second.simple_query("SELECT 1").await.unwrap();
+    };
+    tokio::select! {
+        biased;
+        _=burst=>panic!("uploads completed despite the exclusive lock"),
+        result=timeout(Duration::from_millis(1500),probe)=>result.unwrap(),
+    }
+    // Dropping every caller must leave the blocked transactions in charge
+    // of their permits, even while the collector still owns the blob lock.
+    assert_eq!(s.media_slots.available_permits(), 0);
+    assert_eq!(s.signer_slots.available_permits(), transfers - uploads);
+    let drained = timeout(
+        Duration::from_secs(5),
+        s.media_slots.clone().acquire_many_owned(uploads as u32),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(s.signer_slots.available_permits(), transfers);
+    assert!(s.media(&ws, "missing").await.unwrap().is_none());
+    lock.rollback().await.unwrap();
+    drop(drained);
+    assert!(s
+        .save_media(&ws, "audio", "audio/wav", vec![42])
+        .await
+        .is_ok());
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn media_refresh_can_wait_for_a_trainer_row_lock() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    let ws = uuid::Uuid::new_v4().to_string();
+    let save = || s.save_media(&ws, "audio", "audio/wav", vec![42]);
+    let first = save().await.unwrap();
+    let mut client = s.db().await.unwrap();
+    let tx = client.transaction().await.unwrap();
+    tx.query_one(
+        "SELECT id FROM grad_media WHERE workspace_id=$1 FOR SHARE",
+        &[&ws],
+    )
+    .await
+    .unwrap();
+    let mut refresh = Box::pin(save());
+    tokio::select! {
+        result = &mut refresh => panic!("refresh returned while the trainer held the row: {result:?}"),
+        _ = tokio::time::sleep(std::time::Duration::from_millis(2300)) => {}
+    }
+    tx.commit().await.unwrap();
+    assert_eq!(refresh.await.unwrap()["id"], first["id"]);
+    drop(client);
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn version_purge_drains_large_histories_in_bounded_batches() {
+    exercise_large_history(false, false).await;
+}
+
+#[tokio::test]
+async fn version_purge_preserves_replacement_during_partial_batch() {
+    exercise_large_history(true, false).await;
+}
+
+#[tokio::test]
+async fn version_purge_only_releases_exact_staging_for_held_runs() {
+    exercise_large_history(false, true).await;
+}
+
+async fn exercise_large_history(replace: bool, held: bool) {
+    use object_store::aws::AmazonS3Builder;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let Some(mut db) = Database::new().await else {
+        return;
+    };
+    let s = &mut db.store;
+    s.migrate().await.unwrap();
+    let ws = uuid::Uuid::new_v4().to_string();
+    let digest = "d".repeat(64);
+    let c = s.db().await.unwrap();
+    let key = if held {
+        queue::job_blob(&ws, "run_held", 1, &digest)
+    } else {
+        c.execute(
+            "INSERT INTO grad_deleted_media(workspace_id,sha256) VALUES ($1,$2)",
+            &[&ws, &digest],
+        )
+        .await
+        .unwrap();
+        format!("media/{ws}/{digest}")
+    };
+    c.execute(
+        "INSERT INTO grad_version_purge(key,bucket) VALUES ($1,'grad')",
+        &[&key],
+    )
+    .await
+    .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let builder = AmazonS3Builder::new()
+        .with_access_key_id("fixture")
+        .with_secret_access_key("fixture")
+        .with_bucket_name("grad")
+        .with_region("us-east-1")
+        .with_allow_http(true)
+        .with_endpoint(format!("http://{}", listener.local_addr().unwrap()))
+        .with_proxy_url("http://127.0.0.1:9")
+        .with_proxy_excludes("127.0.0.1");
+    s.objects = Some(Objects::s3(builder, None).unwrap());
+    if held {
+        c.execute("INSERT INTO grad_jobs(id,workspace_id,kind,status,attempt,max_attempts,created_at,updated_at)
+            VALUES ('run_held',$1,'train','queued',1,3,now(),now())", &[&ws]).await.unwrap();
+        c.batch_execute("INSERT INTO grad_runs(id,name,dataset_name,dataset_version,recipe_kind,resolved_config,price_per_million_tokens,total_steps)
+            VALUES ('run_held','t','local',0,'sft','{}',0,10)").await.unwrap();
+        c.execute("INSERT INTO grad_artifacts(id,workspace_id,kind,run_id,attempt,step,base_model,recipe_kind,storage_key,sha256,size_bytes,created_at,final)
+            VALUES ('ck',$1,'checkpoint','run_held',1,10,'base','sft','/encrypted/v1/synthetic',$2,7,now(),true)", &[&ws,&digest]).await.unwrap();
+        // Keep the intent untouched through every guard. No S3 call is allowed.
+        for change in [
+            "UPDATE grad_jobs SET status='queued'",
+            "UPDATE grad_jobs SET payload=jsonb_build_object('encrypted_resume',true),status='running'",
+            "UPDATE grad_jobs SET status='queued'; UPDATE grad_artifacts SET attempt=2",
+            "UPDATE grad_artifacts SET attempt=1,sha256=repeat('a',64)",
+            "UPDATE grad_artifacts SET sha256=repeat('d',64),storage_key='legacy'",
+            "UPDATE grad_artifacts SET storage_key='/encrypted/v1/synthetic';
+             INSERT INTO grad_artifacts(id,workspace_id,kind,run_id,attempt,step,base_model,recipe_kind,storage_key,sha256,size_bytes,created_at)
+             SELECT 'live',workspace_id,'checkpoint',run_id,attempt,11,base_model,recipe_kind,
+             'ws/'||workspace_id||'/jobs/'||run_id||'/1/'||sha256,sha256,size_bytes,now() FROM grad_artifacts WHERE id='ck'",
+        ] {
+            c.batch_execute(change).await.unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(3), s.purge_versions()).await.unwrap().unwrap();
+            c.query_one("SELECT FROM grad_version_purge WHERE key=$1 AND retry_at<=now()", &[&key]).await.unwrap();
+        }
+        c.batch_execute("DELETE FROM grad_artifacts WHERE id='live'")
+            .await
+            .unwrap();
+    }
+    let server = tokio::spawn(async move {
+        let mut deleted = 0;
+        let mut lists = vec![];
+        loop {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = BufReader::new(socket);
+            let mut line = String::new();
+            socket.read_line(&mut line).await.unwrap();
+            loop {
+                let mut header = String::new();
+                if socket.read_line(&mut header).await.unwrap() == 0 || header == "\r\n" {
+                    break;
+                }
+            }
+            let listing = line.starts_with("GET ");
+            let continuation = listing && line.contains("version-id-marker=");
+            if continuation {
+                let url = url::Url::parse(&format!(
+                    "http://fixture{}",
+                    line.split_whitespace().nth(1).unwrap()
+                ))
+                .unwrap();
+                assert!(url
+                    .query_pairs()
+                    .any(|(k, v)| k == "key-marker" && v == key));
+                assert!(url
+                    .query_pairs()
+                    .any(|(k, v)| k == "version-id-marker" && v == "m99"));
+            }
+            let replaced = replace && listing && deleted == 32;
+            let body = if replaced {
+                lists.push(deleted);
+                format!("<ListVersionsResult><IsTruncated>false</IsTruncated><Version><Key>{key}</Key><IsLatest>true</IsLatest><VersionId>new</VersionId></Version></ListVersionsResult>")
+            } else if listing && !continuation {
+                let mut body = format!("<ListVersionsResult><IsTruncated>true</IsTruncated><NextKeyMarker>{key}</NextKeyMarker><NextVersionIdMarker>m99</NextVersionIdMarker>");
+                for n in 0..100 {
+                    body.push_str(&format!("<DeleteMarker><Key>{key}</Key><IsLatest>{}</IsLatest><VersionId>m{n}</VersionId></DeleteMarker>", n == 0));
+                }
+                body.push_str("</ListVersionsResult>");
+                body
+            } else if listing {
+                // The first batch gets 200s but the server retains every version.
+                if lists.len() == 1 {
+                    assert_eq!(deleted, 32);
+                    deleted = 0;
+                }
+                lists.push(deleted);
+                let end = (deleted + 99).min(105);
+                let mut body=format!("<ListVersionsResult><IsTruncated>{}</IsTruncated><DeleteMarker><Key>{key}</Key><IsLatest>false</IsLatest></DeleteMarker>",end<105);
+                if end < 105 {
+                    body.push_str(&format!("<NextKeyMarker>{key}</NextKeyMarker><NextVersionIdMarker>v98</NextVersionIdMarker>"));
+                }
+                for n in deleted..end {
+                    body.push_str(&format!("<Version><Key>{key}</Key><IsLatest>false</IsLatest><VersionId>v{n}</VersionId></Version>"));
+                }
+                body.push_str("</ListVersionsResult>");
+                body
+            } else {
+                assert!(line.starts_with(&format!("DELETE /grad/{key}?")));
+                let url = url::Url::parse(&format!(
+                    "http://fixture{}",
+                    line.split_whitespace().nth(1).unwrap()
+                ))
+                .unwrap();
+                assert!(url
+                    .query_pairs()
+                    .any(|(k, v)| k == "versionId" && v == format!("v{deleted}")));
+                deleted += 1;
+                String::new()
+            };
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket
+                .get_mut()
+                .write_all(response.as_bytes())
+                .await
+                .unwrap();
+            if replaced || (continuation && deleted == 105) {
+                return lists;
+            }
+        }
+    });
+    if replace {
+        s.purge_versions().await.unwrap();
+        assert_eq!(server.await.unwrap(), [0, 32]);
+        assert!(c
+            .query_opt("SELECT FROM grad_version_purge", &[])
+            .await
+            .unwrap()
+            .is_none());
+        drop(c);
+        db.cleanup().await;
+        return;
+    }
+    assert!(matches!(s.purge_versions().await, Err(StoreError::Storage)));
+    assert!(c
+        .query_one("SELECT retry_at > now() FROM grad_version_purge", &[])
+        .await
+        .unwrap()
+        .get::<_, bool>(0));
+    c.execute("UPDATE grad_version_purge SET retry_at=now()", &[])
+        .await
+        .unwrap();
+    for pending in [true, true, true, false] {
+        s.purge_versions().await.unwrap();
+        assert_eq!(
+            c.query_opt("SELECT FROM grad_version_purge", &[])
+                .await
+                .unwrap()
+                .is_some(),
+            pending
+        );
+    }
+    assert_eq!(
+        server.await.unwrap(),
+        [0, 0, 0, 32, 32, 64, 64, 96, 96, 105]
+    );
     drop(c);
     db.cleanup().await;
 }

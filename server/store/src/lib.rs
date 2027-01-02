@@ -9,6 +9,8 @@ pub mod evals;
 pub mod internal;
 mod limits;
 mod maintenance;
+mod purge;
+mod retention;
 pub use maintenance::{JobPolicy, Sweep};
 mod media;
 pub mod metrics;
@@ -22,7 +24,11 @@ mod segments;
 pub mod sources;
 mod timing;
 pub mod trainers;
-pub use segments::{decode as decode_segment, decode_fold_segment, parquet_rows, FoldOverlay};
+pub mod workspace_objects;
+pub use segments::{
+    decode as decode_segment, decode_fold_segment, merge as merge_records, parquet_rows,
+    FoldOverlay,
+};
 mod imports;
 pub use imports::benchmark;
 pub use objects::{workspace_key, Objects, SignedUpload};
@@ -31,14 +37,16 @@ mod blobs;
 mod connection;
 mod datasets;
 pub mod db;
+pub mod device;
 mod events;
 mod jobs;
 mod migrations;
 mod page;
 mod projects;
+mod registered;
 mod runs;
 
-pub use datasets::DatasetRecords;
+pub use datasets::{encode_export, DatasetRecords};
 use deadpool_postgres::{tokio_postgres, Client, Pool};
 pub use jobs::Claim;
 pub use page::RunQuery;
@@ -71,16 +79,36 @@ pub enum StoreError {
     ProjectRequired,
     #[error("invalid run list filter")]
     InvalidFilter,
+    #[error("expected a non-negative integer for tokens_processed")]
+    InvalidTokenCount,
     #[error("the requested resource does not exist")]
     NotFound,
+    #[error("a recovery checkpoint already exists for this step")]
+    CheckpointExists,
+    #[error("the recovery checkpoint for this step has expired")]
+    CheckpointExpired,
     #[error("workspace queue limit reached ({limit})")]
     QueueLimit { limit: i32 },
     #[error("the dataset changed while the provider sync ran")]
     SourceDatasetChanged,
     #[error("the source no longer owns this sync")]
     SourceRemoved,
+    #[error("the original dataset was deleted")]
+    DatasetDeleted,
+    #[error("the dataset reference no longer matches the pinned ID")]
+    DatasetSnapshotMismatch,
     #[error("dataset publication is pending")]
     DatasetBusy,
+    #[error("encrypted dataset exceeds inline write limits")]
+    EncryptedAppendTooLarge,
+    #[error("The encrypted model storage limit is 64 MiB per artifact or checkpoint.")]
+    EncryptedModelTooLarge,
+    #[error("The staged model upload does not match its expected size or digest.")]
+    InvalidModelUpload,
+    #[error("encrypted dataset history exceeded the read budget")]
+    EncryptedHistoryBudget,
+    #[error("operation unavailable for encrypted dataset parts")]
+    EncryptedDataset,
     #[error("dataset exceeds preview limits")]
     PreviewTooLarge,
     #[error("the operation conflicts with current state")]
@@ -91,6 +119,8 @@ pub enum StoreError {
     Unsupported,
     #[error("local blob storage unavailable or corrupt")]
     Storage,
+    #[error("missing or corrupt dataset part")]
+    InvalidPart,
     #[error("unexpected Grad database record")]
     InvalidRecord,
 }
@@ -109,7 +139,9 @@ impl From<tokio_postgres::Error> for StoreError {
 #[derive(Clone)]
 pub struct Store {
     pool: Pool,
+    intent_pool: Option<Pool>,
     signer_slots: std::sync::Arc<tokio::sync::Semaphore>,
+    media_slots: std::sync::Arc<tokio::sync::Semaphore>,
     policy: JobPolicy,
     limits: QueueLimits,
     legacy_models: Vec<String>,
@@ -120,11 +152,16 @@ pub struct Store {
     updates: tokio::sync::broadcast::Sender<std::sync::Arc<str>>,
     blob_dir: Option<PathBuf>,
     objects: Option<Objects>,
+    encrypt_model_writes: bool,
+    staging_slots: std::sync::Arc<tokio::sync::Semaphore>,
+    workspace_objects: Option<std::sync::Arc<dyn workspace_objects::WorkspaceObjects>>,
+    queue_version_purge: bool,
     /// Where maintenance's next batches start: pending datasets, unclaimed folds.
     fold_cursor: std::sync::Arc<std::sync::Mutex<(String, String)>>,
 }
 
 pub struct WorkspaceKey {
+    pub id: String,
     pub name: String,
     pub workspace_id: String,
     pub scopes: Vec<String>,
@@ -132,7 +169,10 @@ pub struct WorkspaceKey {
 
 impl Store {
     pub fn connect_lazy(url: &str) -> Result<Self, StoreError> {
-        Self::from_pool(connection::pool(url, 10)?)
+        let (pool, intents) = connection::store_pools(url)?;
+        let mut store = Self::from_pool(pool)?;
+        store.intent_pool = Some(intents);
+        Ok(store)
     }
 
     /// Dedicated Cloud lookup pool. Never use this for jobs or transfers.
@@ -149,7 +189,11 @@ impl Store {
         let slots = pool.status().max_size.saturating_sub(2).max(1);
         Ok(Self {
             pool,
+            intent_pool: None,
             signer_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(slots)),
+            // Limit uploads to half the transfer budget, leaving signers
+            // capacity even while every admitted upload is stalled.
+            media_slots: std::sync::Arc::new(tokio::sync::Semaphore::new((slots / 2).max(1))),
             policy: JobPolicy::default(),
             limits: QueueLimits::default(),
             legacy_models: vec!["test/tiny-qwen3".into()],
@@ -160,6 +204,10 @@ impl Store {
             updates: tokio::sync::broadcast::Sender::new(256),
             blob_dir: None,
             objects: None,
+            encrypt_model_writes: false,
+            staging_slots: workspace_objects::staging_slots(),
+            workspace_objects: None,
+            queue_version_purge: false,
             fold_cursor: Default::default(),
         })
     }
@@ -167,6 +215,7 @@ impl Store {
     pub fn with_blob_dir(mut self, directory: impl Into<PathBuf>) -> Self {
         self.blob_dir = Some(directory.into());
         self.objects = self.blob_dir.clone().map(Objects::local);
+        self.queue_version_purge = false;
         self
     }
 
@@ -276,11 +325,12 @@ impl Store {
 
     pub async fn key_by_hash(&self, hex_sha256: &str) -> Result<Option<WorkspaceKey>, StoreError> {
         let row = self.db().await?.query_opt(
-            "SELECT name, workspace_id, scopes FROM grad_api_keys WHERE key_hash = $1 AND revoked_at IS NULL",
+            "SELECT id, name, workspace_id, scopes FROM grad_api_keys WHERE key_hash = $1 AND revoked_at IS NULL",
             &[&hex_sha256],
         ).await?;
         row.map(|row| {
             Ok(WorkspaceKey {
+                id: row.try_get("id")?,
                 name: row.try_get("name")?,
                 workspace_id: row.try_get("workspace_id")?,
                 scopes: serde_json::from_value(row.try_get("scopes")?)

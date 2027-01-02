@@ -71,7 +71,7 @@ export interface ResolvedConfig {
   baseURL: string;
   apiKey: string | undefined;
   apiKeySource: "login" | "option" | "env" | "config" | "none";
-  /** Set when no key is configured for a non-loopback server: every request fails with it. */
+  /** Set when a remote server has neither an API key nor a matching CLI login. */
   missingKey?: string | undefined;
 }
 
@@ -185,7 +185,7 @@ class LazyTransport implements TransportLike {
     return this.#pending;
   }
 
-  /** The transport for an API request; fails before sending when no key is configured for a remote server. */
+  /** Fail before sending a remote request without matching credentials. */
   private async ready(): Promise<Transport> {
     const { transport, config } = await this.resolve();
     if (config.missingKey !== undefined) throw new GradUsageError(config.missingKey, "missing_api_key");

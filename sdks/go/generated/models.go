@@ -583,6 +583,8 @@ type CreateEnvironmentRequest struct {
 
 // CreateImportRequest is generated from the OpenAPI schema.
 type CreateImportRequest struct {
+	// Metadata Fields merged on success. A new key can update metadata on a completed upload without adding rows. Replaying the same key leaves metadata unchanged. Grad reserves view and benchmark. Custom rubrics must be valid evaluation rubrics.
+	Metadata  map[string]any                `json:"metadata,omitempty"`
 	Source    ImportSource                  `json:"source"`
 	Connector *CreateImportRequestConnector `json:"connector,omitempty"`
 }
@@ -689,6 +691,8 @@ type CreateTrainerRequest struct {
 
 // CreateUploadRequest is generated from the OpenAPI schema.
 type CreateUploadRequest struct {
+	// ExecutionIdentity Reject a device upload before issuing a ticket if the active account or workspace changed.
+	ExecutionIdentity *string `json:"execution_identity,omitempty"`
 	// Purpose dataset_import (needs datasets:write), artifact_import (artifacts:write), or environment_bundle (runs:write).
 	Purpose   CreateUploadRequestPurpose `json:"purpose"`
 	Filename  string                     `json:"filename"`
@@ -855,6 +859,12 @@ type DatasetRecordsPage struct {
 	Data    []DatasetRecord `json:"data"`
 	// NextCursor Pass back as `cursor` for the next page; null on the last page (every list endpoint).
 	NextCursor *string `json:"next_cursor"`
+}
+
+// DatasetSnapshot is generated from the OpenAPI schema.
+type DatasetSnapshot struct {
+	ID      string `json:"id"`
+	Version int    `json:"version"`
 }
 
 // DatasetVersionSummary is generated from the OpenAPI schema.
@@ -1425,7 +1435,7 @@ func (m *DeployedModel) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// DeployedModelVersion A version of a served model (the Cloud API's version record: status, adapter, qualification, contract).
+// DeployedModelVersion A version of a served model. For artifact-backed LoRA publication, adapter.source.artifact_id is the immutable NAME@VERSION and adapter.source.sha256 is the lowercase hexadecimal SHA-256 of that Grad bundle. Clients must verify both before sending inference input. Older servers without these fields cannot be used for automatic chat.
 type DeployedModelVersion struct {
 	ID   string `json:"id"`
 	Name string `json:"name"`
@@ -1552,6 +1562,63 @@ func (m *DeploymentPlaygroundCredential) UnmarshalJSON(data []byte) error {
 	m.AdditionalProperties = extra
 	return nil
 }
+
+// DeviceCheckpointRequest is generated from the OpenAPI schema.
+type DeviceCheckpointRequest struct {
+	ExecutionIdentity string `json:"execution_identity"`
+	Step              int    `json:"step"`
+	RunID             string `json:"run_id"`
+	UploadID          string `json:"upload_id"`
+}
+
+// DeviceMetric is generated from the OpenAPI schema.
+type DeviceMetric struct {
+	Step         int      `json:"step"`
+	Tokens       int      `json:"tokens"`
+	Loss         float64  `json:"loss"`
+	LR           *float64 `json:"lr,omitempty"`
+	EvalLoss     *float64 `json:"eval_loss,omitempty"`
+	TokensPerSec *float64 `json:"tokens_per_sec,omitempty"`
+}
+
+// DeviceModelRequest is generated from the OpenAPI schema.
+type DeviceModelRequest struct {
+	ExecutionIdentity string `json:"execution_identity"`
+	RunID             string `json:"run_id"`
+	UploadID          string `json:"upload_id"`
+}
+
+// DeviceRunAck is generated from the OpenAPI schema.
+type DeviceRunAck struct {
+	Offset          int    `json:"offset"`
+	CancelRequested bool   `json:"cancel_requested"`
+	ProjectID       string `json:"project_id"`
+}
+
+// DeviceRunReport is generated from the OpenAPI schema.
+type DeviceRunReport struct {
+	RunID             string                `json:"run_id"`
+	ExecutionIdentity string                `json:"execution_identity"`
+	Project           *string               `json:"project,omitempty"`
+	DatasetSHA256     string                `json:"dataset_sha256"`
+	Config            ResolvedRunConfig     `json:"config"`
+	TotalSteps        int                   `json:"total_steps"`
+	Status            DeviceRunReportStatus `json:"status"`
+	// Offset Number of metrics already acknowledged for this execution.
+	Offset  int            `json:"offset"`
+	Metrics []DeviceMetric `json:"metrics"`
+}
+
+// DeviceRunReportStatus is an enumeration of allowed values.
+type DeviceRunReportStatus string
+
+// Values of DeviceRunReportStatus.
+const (
+	DeviceRunReportStatusRunning   DeviceRunReportStatus = "running"
+	DeviceRunReportStatusCompleted DeviceRunReportStatus = "completed"
+	DeviceRunReportStatusFailed    DeviceRunReportStatus = "failed"
+	DeviceRunReportStatusCancelled DeviceRunReportStatus = "cancelled"
+)
 
 // DroLoss `scale * sum(w * (-r * A + 0.5 * beta * (logprob - sampling_logprob)^2))` with `r = exp(logprob - sampling_logprob)`: direct reward optimization with quadratic log-prob regularization strictly masked by `w`. Reads `weights`, `sampling_logprobs` and `advantages`.
 type DroLoss struct {
@@ -1873,77 +1940,95 @@ type EvalReport struct {
 	ClipLow *float64 `json:"clip_low,omitempty"`
 	// ClipHigh Written by: grpo.
 	ClipHigh *float64 `json:"clip_high,omitempty"`
+	// SkippedMediaOverContext Image prompts left out at encoding because they exceed the context minus max_tokens (never truncated). Written by: grpo.
+	SkippedMediaOverContext *int `json:"skipped_media_over_context,omitempty"`
+	// RolloutMediaSkips Training image prompts skipped because the active sampler context shrank below their length. Written by: grpo.
+	RolloutMediaSkips *int `json:"rollout_media_skips,omitempty"`
+	// ContextSkippedPrompts Training prompts not sampled because they no longer fit the active sampler. Written by: grpo.
+	ContextSkippedPrompts *int `json:"context_skipped_prompts,omitempty"`
+	// AttemptedSteps Training batches attempted, including batches that made no update. Written by: grpo.
+	AttemptedSteps *int `json:"attempted_steps,omitempty"`
+	// OptimizerUpdates Training steps that applied an optimizer update. Written by: grpo.
+	OptimizerUpdates *int `json:"optimizer_updates,omitempty"`
+	// MediaTokenGroupsSkipped Rollout groups left out of training because a completion generated an image or audio placeholder token. Written by: grpo.
+	MediaTokenGroupsSkipped *int `json:"media_token_groups_skipped,omitempty"`
 	// AdditionalProperties holds members not declared in the schema (round-tripped verbatim).
 	AdditionalProperties map[string]any `json:"-"`
 }
 
 var knownEvalReportFields = map[string]bool{
-	"metric_name":            true,
-	"metric_mode":            true,
-	"selected_step":          true,
-	"best_step":              true,
-	"final_step":             true,
-	"train_records":          true,
-	"eval_records":           true,
-	"warnings":               true,
-	"eval_loss":              true,
-	"eval_token_accuracy":    true,
-	"trained_token_fraction": true,
-	"train_examples":         true,
-	"eval_examples":          true,
-	"selection_examples":     true,
-	"truncated":              true,
-	"preference_accuracy":    true,
-	"reward_margin":          true,
-	"beta":                   true,
-	"train_pairs":            true,
-	"eval_pairs":             true,
-	"dropped_records":        true,
-	"train_points":           true,
-	"eval_points":            true,
-	"pointwise_brier":        true,
-	"eval_kl":                true,
-	"base_kl":                true,
-	"no_context_kl":          true,
-	"kl_reduction":           true,
-	"num_tokens":             true,
-	"teacher":                true,
-	"rollout":                true,
-	"candidates":             true,
-	"fallback_model":         true,
-	"fallback_quality":       true,
-	"routes_any_traffic":     true,
-	"pareto_summary":         true,
-	"selection_eval_loss":    true,
-	"pareto_curve":           true,
-	"candidate_breakdown":    true,
-	"baselines":              true,
-	"router":                 true,
-	"decision":               true,
-	"ece":                    true,
-	"heads":                  true,
-	"recall_at_1":            true,
-	"recall_at_5":            true,
-	"recall_at_10":           true,
-	"ndcg_at_10":             true,
-	"mrr":                    true,
-	"corpus_size":            true,
-	"baseline":               true,
-	"eval_reward":            true,
-	"eval_pass_at_1":         true,
-	"baseline_reward":        true,
-	"baseline_pass_at_1":     true,
-	"final_train_reward":     true,
-	"mean_train_reward":      true,
-	"zero_var_skip_rate":     true,
-	"mean_completion_tokens": true,
-	"mean_kl_ref":            true,
-	"validator":              true,
-	"advantage":              true,
-	"group_size":             true,
-	"kl_coef":                true,
-	"clip_low":               true,
-	"clip_high":              true,
+	"metric_name":                true,
+	"metric_mode":                true,
+	"selected_step":              true,
+	"best_step":                  true,
+	"final_step":                 true,
+	"train_records":              true,
+	"eval_records":               true,
+	"warnings":                   true,
+	"eval_loss":                  true,
+	"eval_token_accuracy":        true,
+	"trained_token_fraction":     true,
+	"train_examples":             true,
+	"eval_examples":              true,
+	"selection_examples":         true,
+	"truncated":                  true,
+	"preference_accuracy":        true,
+	"reward_margin":              true,
+	"beta":                       true,
+	"train_pairs":                true,
+	"eval_pairs":                 true,
+	"dropped_records":            true,
+	"train_points":               true,
+	"eval_points":                true,
+	"pointwise_brier":            true,
+	"eval_kl":                    true,
+	"base_kl":                    true,
+	"no_context_kl":              true,
+	"kl_reduction":               true,
+	"num_tokens":                 true,
+	"teacher":                    true,
+	"rollout":                    true,
+	"candidates":                 true,
+	"fallback_model":             true,
+	"fallback_quality":           true,
+	"routes_any_traffic":         true,
+	"pareto_summary":             true,
+	"selection_eval_loss":        true,
+	"pareto_curve":               true,
+	"candidate_breakdown":        true,
+	"baselines":                  true,
+	"router":                     true,
+	"decision":                   true,
+	"ece":                        true,
+	"heads":                      true,
+	"recall_at_1":                true,
+	"recall_at_5":                true,
+	"recall_at_10":               true,
+	"ndcg_at_10":                 true,
+	"mrr":                        true,
+	"corpus_size":                true,
+	"baseline":                   true,
+	"eval_reward":                true,
+	"eval_pass_at_1":             true,
+	"baseline_reward":            true,
+	"baseline_pass_at_1":         true,
+	"final_train_reward":         true,
+	"mean_train_reward":          true,
+	"zero_var_skip_rate":         true,
+	"mean_completion_tokens":     true,
+	"mean_kl_ref":                true,
+	"validator":                  true,
+	"advantage":                  true,
+	"group_size":                 true,
+	"kl_coef":                    true,
+	"clip_low":                   true,
+	"clip_high":                  true,
+	"skipped_media_over_context": true,
+	"rollout_media_skips":        true,
+	"context_skipped_prompts":    true,
+	"attempted_steps":            true,
+	"optimizer_updates":          true,
+	"media_token_groups_skipped": true,
 }
 
 // MarshalJSON encodes declared fields plus AdditionalProperties.
@@ -2025,6 +2110,7 @@ type EvalRubricItemValidator string
 // Values of EvalRubricItemValidator.
 const (
 	EvalRubricItemValidatorJSON            EvalRubricItemValidator = "json"
+	EvalRubricItemValidatorJSONFenced      EvalRubricItemValidator = "json_fenced"
 	EvalRubricItemValidatorNonEmpty        EvalRubricItemValidator = "non_empty"
 	EvalRubricItemValidatorExactMatch      EvalRubricItemValidator = "exact_match"
 	EvalRubricItemValidatorFinalNumber     EvalRubricItemValidator = "final_number"
@@ -3498,8 +3584,9 @@ const (
 type PlanRunRequest struct {
 	// Project Workspace project slug. Required when several projects exist.
 	Project *string `json:"project,omitempty"`
-	// Dataset Dataset to train on. The run pins its current version.
-	Dataset string `json:"dataset"`
+	// Dataset Dataset to train on. Defaults to its current version.
+	Dataset         string           `json:"dataset"`
+	DatasetSnapshot *DatasetSnapshot `json:"dataset_snapshot,omitempty"`
 	// Name Run name; the artifact it produces is released as `name@version`.
 	Name   string     `json:"name"`
 	Recipe RecipeSpec `json:"recipe"`
@@ -3511,6 +3598,10 @@ type PlanRunRequest struct {
 // PlanRunResponse is generated from the OpenAPI schema.
 type PlanRunResponse struct {
 	ResolvedConfig ResolvedRunConfig `json:"resolved_config"`
+	// ExistingRunConfig Saved settings of the run that POST /v1/runs would replay for this request and Idempotency-Key. Unless replay_only is true, resolved_config and estimates describe a new run.
+	ExistingRunConfig *ResolvedRunConfig `json:"existing_run_config,omitempty"`
+	// ReplayOnly True when the accepted run's pinned dataset has expired or been deleted. Both configuration fields contain the saved settings. No new training is possible. Counts and estimates are zero for the additional work, pricing and resource fields are zero or null, and warnings explain why. Use the run's cost_usd for historical cost.
+	ReplayOnly *bool `json:"replay_only,omitempty"`
 	// DatasetVersion The dataset version the run would pin.
 	DatasetVersion int `json:"dataset_version"`
 	// UsableRecords Records eligible for the recipe. For SFT, this counts records with a trained target before truncation. Warnings identify uncertain estimates. The trainer checks the actual tokenized context.
@@ -3523,11 +3614,11 @@ type PlanRunResponse struct {
 	EstimatedTokens int `json:"estimated_tokens"`
 	// EstimatedCostUSD Everything the run is expected to bill: training (and teacher) tokens, plus the evals it starts (labeling, recipe.evals). See cost_breakdown.
 	EstimatedCostUSD float64 `json:"estimated_cost_usd"`
-	// EstimatedDurationS Wall-clock estimate in seconds on one H100 80 GB: model load and export, training at the measured tokens/s for this base and recipe, evaluations and checkpoints. Excludes queueing and any labeling eval.
+	// EstimatedDurationS Estimated wall-clock seconds on one H100 80 GB including setup, training, evaluations and export. Excludes queueing and labeling. Zero means no estimate is available, including for local workspaces.
 	EstimatedDurationS int `json:"estimated_duration_s"`
 	// MinGPUMemoryGb GPU memory (GB) this run needs: the base's min_gpu_memory_gb plus a teacher loaded beside it. Null when the base's requirement is unknown.
 	MinGPUMemoryGb *float64 `json:"min_gpu_memory_gb"`
-	// PricePerMillionTokens The base model's price, USD per million tokens.
+	// PricePerMillionTokens The base model's price, USD per million tokens. Zero for the local workspace.
 	PricePerMillionTokens float64 `json:"price_per_million_tokens"`
 	// TrainedTokenFraction The share of tokens that are trained on (the loss mask), the rest being prompt context.
 	TrainedTokenFraction float64 `json:"trained_token_fraction"`
@@ -3666,7 +3757,7 @@ type PushDatasetRequest struct {
 	// UploadID Staged JSONL or gzipped JSONL uploaded via `POST /v1/uploads` (`purpose: "dataset_import"`). Commits all records atomically as one dataset version; mutually exclusive with `records`.
 	UploadID *string            `json:"upload_id,omitempty"`
 	Format   *PushDatasetFormat `json:"format,omitempty"`
-	// Metadata Keys merged into the dataset's metadata.
+	// Metadata Keys merged into the dataset's metadata. A custom rubric must be a nonempty list of valid evaluation rubric items.
 	Metadata map[string]any `json:"metadata,omitempty"`
 }
 
@@ -3713,8 +3804,10 @@ const (
 
 // RecipeSpec is generated from the OpenAPI schema.
 type RecipeSpec struct {
-	Kind    RecipeKind   `json:"kind"`
-	Model   *string      `json:"model,omitempty"`
+	Kind  RecipeKind `json:"kind"`
+	Model *string    `json:"model,omitempty"`
+	// Seed Controls training randomness such as example order. Defaults to split.seed. Setting it leaves the train/eval split unchanged.
+	Seed    *int64       `json:"seed,omitempty"`
 	Adapter *AdapterSpec `json:"adapter,omitempty"`
 	LR      any          `json:"lr,omitempty"`
 	LRScale *float64     `json:"lr_scale,omitempty"`
@@ -3799,7 +3892,7 @@ type RecipeSpec struct {
 	MaxSteps *int `json:"max_steps,omitempty"`
 	// Evals Extra evals on each checkpoint during training (the eval executor, billed like any eval). Results are in run.checkpoint_evals, the run's checkpoint_eval events and eval_report.checkpoint_evals.
 	Evals []RecipeEval `json:"evals,omitzero"`
-	// Loggers Experiment trackers that receive the run's metrics. A tracker that fails is reported and dropped; it never fails the run.
+	// Loggers Self-hosted managed workers export metrics to these trackers. Tracker failures do not fail training. Cloud still validates integration references and warns that export is paused. Metrics remain available in Grad.
 	Loggers []LoggerSpec `json:"loggers,omitzero"`
 }
 
@@ -3892,9 +3985,21 @@ const (
 	RecipeSpecValidatorChoice          RecipeSpecValidator = "choice"
 	RecipeSpecValidatorJSON            RecipeSpecValidator = "json"
 	RecipeSpecValidatorJSONValid       RecipeSpecValidator = "json_valid"
+	RecipeSpecValidatorJSONFenced      RecipeSpecValidator = "json_fenced"
 	RecipeSpecValidatorNonEmpty        RecipeSpecValidator = "non_empty"
 	RecipeSpecValidatorRegex           RecipeSpecValidator = "regex"
 )
+
+// RegisteredWorker is generated from the OpenAPI schema.
+type RegisteredWorker struct {
+	ID          string  `json:"id"`
+	Name        string  `json:"name"`
+	WorkspaceID string  `json:"workspace_id"`
+	CreatedAt   string  `json:"created_at"`
+	LastSeenAt  *string `json:"last_seen_at,omitempty"`
+	// ActiveRunID The training run with an unexpired lease on this registration, when listed.
+	ActiveRunID *string `json:"active_run_id,omitempty"`
+}
 
 // RenderDatasetRequest is generated from the OpenAPI schema.
 type RenderDatasetRequest struct {
@@ -3984,7 +4089,7 @@ type RenderedDatum struct {
 
 // ResolvedRunConfig is generated from the OpenAPI schema.
 type ResolvedRunConfig struct {
-	// RuleVersion Version of the automatic defaults. New SFT plans use `auto@3`, including when the batch size is explicit. Other recipes use `auto@2`. Resumed runs keep their original rule.
+	// RuleVersion Version of the automatic defaults. New DPO plans use `auto@5` to exclude blank preference responses and use dimension-aware image estimates. Other new image plans use `auto@4`. Without images, SFT uses `auto@3` and other recipes use `auto@2`. Resumed runs keep their original rule.
 	RuleVersion string `json:"rule_version"`
 	Dataset     string `json:"dataset"`
 	// DatasetVersion The pinned dataset version.
@@ -3993,6 +4098,8 @@ type ResolvedRunConfig struct {
 	RecipeKind     RecipeKind `json:"recipe_kind"`
 	// Model The base model trained.
 	Model string `json:"model"`
+	// Seed Explicit training seed. When absent, training uses the resolved split seed.
+	Seed *int64 `json:"seed,omitempty"`
 	// TemplateRevision The pinned chat template (`qwen3@3`); evals of the run's checkpoints use it too.
 	TemplateRevision string                   `json:"template_revision"`
 	Adapter          ResolvedRunConfigAdapter `json:"adapter"`
@@ -4681,6 +4788,14 @@ type RouterSplitCounts struct {
 
 // Run is generated from the OpenAPI schema.
 type Run struct {
+	// LocalWorkspace True for runs queued in the SQLite workspace. Workspace IDs alone do not identify the execution environment.
+	LocalWorkspace *bool `json:"local_workspace,omitempty"`
+	// Compute Execution origin. Local for a device reporting progress.
+	Compute *string `json:"compute,omitempty"`
+	// CancelRequested The device has been asked to cancel and has not confirmed yet.
+	CancelRequested *bool `json:"cancel_requested,omitempty"`
+	// DatasetSHA256 Digest of the local input snapshot, when reported.
+	DatasetSHA256 *string `json:"dataset_sha256,omitempty"`
 	// ProjectID Project containing this run in its workspace.
 	ProjectID *string `json:"project_id,omitempty"`
 	// ID Run id (`run_` and 24 hex characters).
@@ -4699,7 +4814,7 @@ type Run struct {
 	ResolvedConfig ResolvedRunConfig `json:"resolved_config"`
 	// MaxCostUSD Hard spend cap in USD (null: none). The run is never billed past it.
 	MaxCostUSD *float64 `json:"max_cost_usd"`
-	// PricePerMillionTokens USD per million tokens processed, fixed when the run was created.
+	// PricePerMillionTokens USD per million tokens processed, fixed when the run was created. Zero for the local workspace.
 	PricePerMillionTokens float64 `json:"price_per_million_tokens"`
 	// TokensProcessed Training tokens processed so far, over every attempt.
 	TokensProcessed int `json:"tokens_processed"`
@@ -4724,7 +4839,7 @@ type Run struct {
 	Autoscaling *bool `json:"autoscaling"`
 	// QueuePosition While queued for a worker: about how many runs start before this one. Claims are fair across workspaces (the workspace with the fewest running runs goes next), so this counts other workspaces' runs too. Approximate; null otherwise.
 	QueuePosition *int `json:"queue_position"`
-	// QueueMessage While queued for a worker: why it waits, ready to show: "Queued behind 3 runs", "Queued: workspace concurrency limit (8 running)" (the workspace runs as many as it may at once), or "Waiting for a GPU with ≥46 GB; online workers have 24 GB". Null when it is next in line, and once it is claimed.
+	// QueueMessage While queued for a worker: why it waits, ready to show: "Queued behind 3 runs", "Queued: workspace concurrency limit (8 running)" (the workspace runs as many as it may at once), or "Waiting for a GPU with ≥46 GB; online workers have 24 GB". Also explains a hold for secure checkpoint delivery. Null when it is next in line, and once it is claimed.
 	QueueMessage *string `json:"queue_message"`
 	// MinGPUMemoryGb GPU memory (GB) the run needs (its plan's min_gpu_memory_gb): only workers with at least this much claim it. Null when unknown.
 	MinGPUMemoryGb *float64     `json:"min_gpu_memory_gb"`
@@ -4732,9 +4847,9 @@ type Run struct {
 	EvalReport     *EvalReport  `json:"eval_report"`
 	// CheckpointEvals recipe.evals results, one per finished eval: a checkpoint (step) on a dataset.
 	CheckpointEvals []CheckpointEvalResult `json:"checkpoint_evals"`
-	// ArtifactID The released artifact (`name@version`) once the run completes; null before.
+	// ArtifactID The released artifact (`name@version`). Null until publication succeeds.
 	ArtifactID *string `json:"artifact_id"`
-	// Error Why the run failed or stopped; null otherwise.
+	// Error Why the run failed or stopped. On a completed device or registered run this can report a later model publication failure. Null otherwise.
 	Error *string `json:"error"`
 	// CreatedAt When the run was created.
 	CreatedAt string `json:"created_at"`
@@ -6031,6 +6146,20 @@ type TrainerUtilization struct {
 	ReadyS  float64 `json:"ready_s"`
 }
 
+// TrainingInputRequest is generated from the OpenAPI schema.
+type TrainingInputRequest struct {
+	// SHA256 Digest of the validated UTF-8 JSONL snapshot.
+	SHA256 string `json:"sha256"`
+	// Commit If absent in this workspace, consume the existing staged upload with this digest.
+	Commit bool `json:"commit"`
+}
+
+// TrainingInputResult is generated from the OpenAPI schema.
+type TrainingInputResult struct {
+	UploadRequired bool     `json:"upload_required"`
+	Dataset        *Dataset `json:"dataset,omitempty"`
+}
+
 // TrajectoryInput is generated from the OpenAPI schema.
 type TrajectoryInput struct {
 	Messages []ChatMessage    `json:"messages,omitzero"`
@@ -6315,6 +6444,12 @@ const (
 
 // WhoamiResponse is generated from the OpenAPI schema.
 type WhoamiResponse struct {
+	// DeviceCheckpointUpload This identity can save recovery checkpoints through the device run API.
+	DeviceCheckpointUpload *bool `json:"device_checkpoint_upload,omitempty"`
+	// DeviceModelUpload This identity can save trained LoRA bundles through the device run API.
+	DeviceModelUpload *bool `json:"device_model_upload,omitempty"`
+	// ExecutionIdentity Opaque binding of the authenticated principal and workspace for reporting device runs. Never a credential.
+	ExecutionIdentity *string `json:"execution_identity,omitempty"`
 	// WorkspaceID Authenticated workspace id.
 	WorkspaceID string `json:"workspace_id"`
 	// WorkspaceName Workspace display name when available, else null.
@@ -6324,4 +6459,15 @@ type WhoamiResponse struct {
 	DeploymentMode DeploymentMode `json:"deployment_mode"`
 	// ConsoleURL The web console's runs page for this workspace when GRAD_CONSOLE_URL is configured; null otherwise. `grad ui` opens it on Gradiated Cloud.
 	ConsoleURL *string `json:"console_url,omitempty"`
+}
+
+// WorkerList is generated from the OpenAPI schema.
+type WorkerList struct {
+	Data []RegisteredWorker `json:"data"`
+}
+
+// WorkerRegistration is generated from the OpenAPI schema.
+type WorkerRegistration struct {
+	Name        string `json:"name"`
+	TokenSHA256 string `json:"token_sha256"`
 }

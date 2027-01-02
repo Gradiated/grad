@@ -508,7 +508,7 @@ func (r *RouterHandle[M]) fetchInfo(ctx context.Context) (*RouterInfo, error) {
 	if r.Ref.Org != "" && r.Ref.Org != id.org {
 		return nil, &RouterError{Message: fmt.Sprintf("router %s belongs to another organization than this API key (%s)", r.Name, id.org)}
 	}
-	base := "/api/v1/workspaces/" + url.PathEscape(id.workspaceID) + "/tasks/" + url.PathEscape(r.Ref.Model)
+	base := "/api/v1/workspaces/" + url.PathEscape(id.workspaceID) + "/models/" + url.PathEscape(r.Ref.Model)
 	reference := r.Ref.Version
 	if reference == "" {
 		var task struct {

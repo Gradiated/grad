@@ -1,6 +1,6 @@
 [package]
 name = "grad-server"
-version = "0.8.0"
+version = "0.14.0"
 edition = "2021"
 license = "MIT"
 rust-version = "1.97"
@@ -11,6 +11,7 @@ description = "Native Grad HTTP server and PostgreSQL migration command"
 kms = ["dep:aws-config", "dep:aws-sdk-kms"]
 
 [dependencies]
+rusqlite = { version = "0.38", features = ["bundled","serde_json"] }
 aws-config = { version = "1", optional = true, default-features = false, features = ["rt-tokio", "default-https-client"] }
 aws-sdk-kms = { version = "1", optional = true, default-features = false, features = ["rt-tokio", "default-https-client"] }
 zeroize = "1"
@@ -47,6 +48,8 @@ uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
 grad-sdk = { path = "../../sdks/rust" }
+grad-test-stack = { path = "../../tests/harness" }
+object_store = { version = "0.12.4", features = ["aws"] }
 promql-parser = "0.11"
 serde_norway = "0.9"
 tokio-postgres = "0.7"

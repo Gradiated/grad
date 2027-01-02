@@ -154,6 +154,20 @@ pub async fn artifacts(ctx: &Ctx, action: ArtifactsCmd) -> CliResult {
             };
             out.note(format!("Downloading {}", reference));
             let res = c.artifacts().download(&reference, &opts).await?;
+            let local_model = if !out.json
+                && ctx.workspace
+                && crate::local::selected(&ctx.global).unwrap_or(false)
+            {
+                crate::native::library::list().ok().and_then(|models| {
+                    let reference = reference.trim().to_ascii_lowercase();
+                    models
+                        .into_iter()
+                        .filter(|a| a.sha256 == res.sha256 && a.size_bytes > 0)
+                        .max_by_key(|a| (a.id == reference, a.name == reference))
+                })
+            } else {
+                None
+            };
             if let Some(dir) = &res.directory {
                 out.line(format!(
                     "✓ Verified {} ({} bytes, sha256 {}) and extracted it to {} ({} file{} checked against its manifest)",
@@ -173,7 +187,7 @@ pub async fn artifacts(ctx: &Ctx, action: ArtifactsCmd) -> CliResult {
                 let fmt = field("format").unwrap_or("");
                 let peft = fmt == "peft_lora"
                     || (fmt.is_empty() && res.files.contains_key("adapter_config.json"));
-                if peft {
+                if local_model.is_none() && peft && !out.json {
                     let base = field("base_model_repo")
                         .or_else(|| field("base_model_ref"))
                         .or_else(|| field("base_model"))
@@ -203,6 +217,11 @@ pub async fn artifacts(ctx: &Ctx, action: ArtifactsCmd) -> CliResult {
                     a.display(),
                     thousands(res.size_bytes as i64)
                 ));
+            }
+            if let Some(model) = local_model {
+                for line in super::local_model::next(&model) {
+                    out.line(line);
+                }
             }
             out.done(&res)
         }

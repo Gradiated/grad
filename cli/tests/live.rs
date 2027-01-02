@@ -1,7 +1,7 @@
 //! Live CLI suite against the real grad-server started by grad-test-stack.
 //!
 //! Skips cleanly when `grad-test-stack` is missing (run
-//! `cargo build --bin grad-test-stack --bin grad-server`) or `GRAD_SKIP_LIVE=1` is set.
+//! `cargo build --locked -p grad-server -p grad-test-stack --bin grad-server --bin grad-test-stack`) or `GRAD_SKIP_LIVE=1` is set.
 //! The torch test also uploads the harness's tiny LoRAs (`grad artifacts
 //! upload`), valid and invalid, and plans continued training from one. It
 //! needs `GRAD_TRAINER_PYTHON` pointing at a Python with the pinned torch stack
@@ -116,17 +116,23 @@ impl Out {
     }
 }
 
-fn grad(home: &Home, args: &[&str], extra_env: &[(&str, &str)]) -> Out {
+fn grad_command(home: &Home, args: &[&str]) -> Command {
     let mut c = Command::new(assert_cmd::cargo::cargo_bin("grad"));
     c.args(args)
         .current_dir(&home.dir)
         .env("HOME", &home.dir)
         .env("XDG_CONFIG_HOME", home.dir.join("xdg"))
+        .env_remove("XDG_DATA_HOME")
         .env("GRAD_TELEMETRY_DISABLED", "1")
         .env_remove("GRADIATED_API_KEY")
         .env_remove("GRADIATED_BASE_URL")
         .env_remove("GRADIATED_PROFILE")
         .stdin(Stdio::null());
+    c
+}
+
+fn grad(home: &Home, args: &[&str], extra_env: &[(&str, &str)]) -> Out {
+    let mut c = grad_command(home, args);
     for (k, v) in extra_env {
         c.env(k, v);
     }
@@ -627,6 +633,113 @@ fn live_self_hosted_quickstart() {
     ok(&grad(&home, &["integrations", "rm", "langfuse"], &[]));
 }
 
+#[test]
+fn live_sweep_groups_effective_settings_and_replays_without_new_runs() {
+    let Some(stack) = start(&["--worker", "reference"]) else {
+        return;
+    };
+    let home = Home::new("sweep");
+    let url = stack.url();
+    let key = stack.key();
+    let env = [
+        ("GRADIATED_BASE_URL", url.as_str()),
+        ("GRADIATED_API_KEY", key.as_str()),
+    ];
+    let invoke = |args: &[&str]| {
+        let output = grad(&home, args, &env);
+        ok(&output);
+        output.json()["data"].clone()
+    };
+    write_sft(&home.dir.join("train.jsonl"), 40);
+    invoke(&[
+        "--json",
+        "datasets",
+        "import",
+        "file",
+        "./train.jsonl",
+        "--dataset",
+        "demo",
+    ]);
+    std::fs::write(
+        home.dir.join("study.yaml"),
+        "\
+name: study
+dataset: demo
+recipe: sft
+model: test/tiny-qwen3
+split: {seed: 7, eval_fraction: 0.2}
+sweep:
+  - {seed: 0}
+  - {seed: 1, epochs: 1}
+  - {seed: [0, 1], split.seed: 19}
+",
+    )
+    .unwrap();
+    let train = [
+        "--json",
+        "train",
+        "-f",
+        "study.yaml",
+        "--max-cost-usd",
+        "2.01",
+        "--idempotency-key",
+        "study-v1",
+        "--wait",
+        "--timeout",
+        "90",
+    ];
+    let report = invoke(&train);
+    assert_eq!(report["run_count"], 4);
+    assert_eq!(report["metrics"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        report["metrics"][0]["parameters"],
+        json!({"epochs": 1, "split.seed": 7})
+    );
+    assert_eq!(
+        report["metrics"][1]["parameters"],
+        json!({"epochs": 1, "split.seed": 19})
+    );
+    for group in report["metrics"].as_array().unwrap() {
+        assert_eq!(group["count"], 2);
+        assert!(group["stddev"].is_number());
+    }
+    let replay = invoke(&train);
+    for (i, row) in report["runs"].as_array().unwrap().iter().enumerate() {
+        assert_eq!(row["status"], "completed");
+        assert_eq!(row["run_id"], replay["runs"][i]["run_id"]);
+        let run = invoke(&["--json", "runs", "get", row["run_id"].as_str().unwrap()]);
+        assert_eq!(run["max_cost_usd"], 0.5025);
+        assert_eq!(run["resolved_config"]["seed"], i % 2);
+        assert_eq!(
+            run["resolved_config"]["split"]["seed"],
+            if i < 2 { 7 } else { 19 }
+        );
+    }
+    // Retry from the saved plan after the original input has expired.
+    let study = home.dir.join("study.yaml");
+    let settings = std::fs::read_to_string(&study).unwrap();
+    std::fs::write(
+        study,
+        format!(
+            "{settings}dataset_snapshot: {}\n",
+            report["dataset_snapshot"]
+        ),
+    )
+    .unwrap();
+    invoke(&["--json", "datasets", "delete", "demo"]);
+    let recovered = invoke(&train);
+    assert_eq!(recovered["estimated_cost_usd"], Value::Null);
+    assert_eq!(recovered["metrics"], report["metrics"]);
+    for (i, row) in report["runs"].as_array().unwrap().iter().enumerate() {
+        let saved = &recovered["runs"][i];
+        assert_eq!(saved["run_id"], row["run_id"]);
+        assert_eq!(saved["artifact_id"], row["artifact_id"]);
+        assert_eq!(saved["cost_usd"], row["cost_usd"]);
+    }
+    let listed = invoke(&["--json", "runs", "list"]);
+    assert_eq!(listed["data"].as_array().unwrap().len(), 4);
+}
+
 /// Run `grad` on a pseudo-terminal (util-linux `script`, 100x30), typing
 /// `keys` after the given delays. Returns the exit code and the raw output.
 fn grad_pty(
@@ -653,6 +766,7 @@ fn grad_pty(
         .current_dir(&home.dir)
         .env("HOME", &home.dir)
         .env("XDG_CONFIG_HOME", home.dir.join("xdg"))
+        .env_remove("XDG_DATA_HOME")
         .env("GRAD_TELEMETRY_DISABLED", "1")
         .env("TERM", "xterm-256color")
         .env_remove("GRADIATED_API_KEY")
@@ -1139,7 +1253,16 @@ fn direct_plan_and_train_share_a_config_without_a_profile() {
     let saved: Value =
         serde_json::from_slice(&std::fs::read(path.parent().unwrap().join("plan.json")).unwrap())
             .unwrap();
-    assert_eq!(saved, plan.json()["data"]);
+    // Free RAM is sampled separately at preview and launch.
+    let stable_plan = |mut value: Value| {
+        value["local_plan"]
+            .as_object_mut()
+            .unwrap()
+            .remove("available_gib")
+            .unwrap();
+        value
+    };
+    assert_eq!(stable_plan(saved), stable_plan(plan.json()["data"].take()));
     assert!(home
         .dir
         .join(output["export"].as_str().unwrap())
@@ -1185,7 +1308,17 @@ fn local_cpu_plan_uses_the_host_without_a_server_or_torch() {
         "--device",
         "cpu",
     ];
-    let remote = grad(&home, &args, &env);
+    let automatic = grad(&home, &args, &env);
+    ok(&automatic);
+    assert!(automatic.stdout.contains("cpu · "));
+    let mut explicit = args.to_vec();
+    explicit.extend(["--compute", "local"]);
+    ok(&grad(&home, &explicit, &env));
+    let remote = grad(
+        &home,
+        &args,
+        &[("GRADIATED_BASE_URL", "http://127.0.0.1:1")],
+    );
     assert_ne!(remote.code, 0);
     assert!(remote.stderr.contains("--direct"));
     let mut local = args.to_vec();
@@ -1271,46 +1404,80 @@ async fn live_cloud_login_deployment_and_service_channels() {
     assert_eq!(promoted["production_version_id"], version["id"]);
 
     let base = format!("{internal}/internal/v1/workspaces/{ws}");
-    for kind in ["service-token", "service-access-token"] {
-        let grant = request(
-            issue(
-                kind,
-                &[
-                    "integrations:usage",
-                    "integrations:rotated",
-                    "artifacts:read",
-                ],
-            ),
-            200,
-        )
-        .await;
-        let key = grant["token"].as_str().unwrap();
-        request(
-            http.get(format!("{base}/artifacts/missing"))
-                .bearer_auth(key),
-            404,
-        )
-        .await;
-        let integration = format!("{base}/integrations/int_missing");
-        request(
-            http.get(format!("{integration}/usage")).bearer_auth(key),
-            200,
-        )
-        .await;
-        let result = request(
-            http.post(format!("{integration}/rotated")).bearer_auth(key),
-            200,
-        )
-        .await;
-        assert_eq!(result["resumed"], json!([]));
-        let restricted = request(issue(kind, &["integrations:usage"]), 200).await;
-        request(
-            http.post(format!("{integration}/rotated"))
-                .bearer_auth(restricted["token"].as_str().unwrap()),
-            403,
-        )
-        .await;
-    }
+    let retired = request(issue("service-token", &["artifacts:read"]), 200).await;
+    request(
+        http.get(format!("{base}/artifacts/missing"))
+            .bearer_auth(retired["token"].as_str().unwrap()),
+        401,
+    )
+    .await;
+
+    let grant = |service: &str, scope: &str, id: &str| {
+        let kind = match service {
+            "service:inference" => "gradiated_artifact",
+            "service:api" => "gradiated_integration",
+            _ => panic!("unexpected fixture service"),
+        };
+        http.post(format!("{cloud}/_control/service-access-token"))
+            .json(&json!({
+                "workspace_id":ws, "service":service, "scopes":[scope],
+                "authorization_details":[{"type":kind, "workspace_id":ws, "identifier":id}]
+            }))
+    };
+    let unbound = request(issue("service-access-token", &["artifacts:read"]), 200).await;
+    request(
+        http.get(format!("{base}/artifacts/missing"))
+            .bearer_auth(unbound["token"].as_str().unwrap()),
+        403,
+    )
+    .await;
+    let read = request(
+        grant("service:inference", "artifacts:read", "missing@latest"),
+        200,
+    )
+    .await;
+    request(
+        http.get(format!("{base}/artifacts/missing%40latest"))
+            .bearer_auth(read["token"].as_str().unwrap()),
+        404,
+    )
+    .await;
+    request(
+        http.get(format!("{base}/artifacts/another"))
+            .bearer_auth(read["token"].as_str().unwrap()),
+        403,
+    )
+    .await;
+    let integration = format!("{base}/integrations/int_missing");
+    let usage = request(
+        grant("service:api", "integrations:usage", "int_missing"),
+        200,
+    )
+    .await;
+    request(
+        http.get(format!("{integration}/usage"))
+            .bearer_auth(usage["token"].as_str().unwrap()),
+        200,
+    )
+    .await;
+    let rotated = request(
+        grant("service:api", "integrations:rotated", "int_missing"),
+        200,
+    )
+    .await;
+    let result = request(
+        http.post(format!("{integration}/rotated"))
+            .bearer_auth(rotated["token"].as_str().unwrap()),
+        200,
+    )
+    .await;
+    assert_eq!(result["resumed"], json!([]));
+    request(
+        http.post(format!("{integration}/rotated"))
+            .bearer_auth(usage["token"].as_str().unwrap()),
+        403,
+    )
+    .await;
 }
 
 /// `/v1/keys` on Cloud: a login creates, lists and revokes the member's own
@@ -1463,4 +1630,452 @@ async fn live_cloud_keys_through_a_login() {
     )
     .await;
     request(http.get(&keys).bearer_auth(&admin), 503).await;
+}
+
+// Exercise the actual CLI, SDK, HTTP server and object store. The tiny trainer
+// stand-in avoids downloading weights in the Rust coverage job. Real optimizer
+// recovery and adapter validation run in tests/native/device_runs.py.
+#[cfg(unix)]
+#[test]
+fn live_device_training_and_private_dispatch() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let Some(stack) = start(&["--auth", "api_key", "--worker", "none"]) else {
+        return;
+    };
+    let home = Home::new("device");
+    let other = Home::new("observer");
+    let runtime = home.dir.join("runtime");
+    fs::write(
+        &runtime,
+        r#"#!/usr/bin/env python3
+import hashlib, io, json, os, pathlib, sys, tarfile
+request = json.load(sys.stdin)
+if request['action'] == 'local_worker':
+    assert request['key'].startswith('gradwr_')
+    assert os.environ['GRAD_WORKER_KINDS'] == 'train'
+    assert pathlib.Path(os.environ['XDG_DATA_HOME']) == pathlib.Path.home() / 'custom-data'
+    assert 'PERSONAL_TOKEN' not in os.environ
+    assert 'HF_TOKEN' not in os.environ
+    assert os.environ["HF_ENDPOINT"] == "https://mirror.invalid"
+    assert os.environ["HF_HUB_DISABLE_IMPLICIT_TOKEN"] == "1"
+    assert os.environ["HF_HOME"] == "/lab/hf"
+    assert os.environ["HF_HUB_CACHE"] == "/lab/models"
+    mirror = os.environ["GRAD_MODELS_MIRROR"]
+    assert mirror in ("/lab/mirror", "s3://fixture/models", "s3://fixture/opt-in")
+    assert os.environ["GRAD_MIRROR_CACHE_ONLY"] == ("0" if mirror == "s3://fixture/opt-in" else "1")
+    assert "AWS_SECRET_ACCESS_KEY" not in os.environ
+    assert os.environ["http_proxy"] == "http://proxy.invalid"
+    assert not any(key.startswith('UV_') for key in os.environ)
+    if pathlib.Path("claim").exists():
+        import urllib.request
+        body = {"worker_id": os.environ["GRAD_WORKER_ID"], "kinds": ["train"], "lease_seconds": 120}
+        claim = urllib.request.Request(request["url"] + "/v1/workers/trainer-jobs/claim",
+            data=json.dumps(body).encode(), headers={"Content-Type": "application/json",
+            "Authorization": "Bearer " + request["key"]})
+        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(claim, timeout=10) as response:
+            assert json.load(response)["job"]
+    sys.exit(0)
+out = pathlib.Path('.grad/runs') / request['run_id']
+out.mkdir(parents=True)
+(out / 'records.sha256').write_text('b'*64)
+(out / 'metrics.jsonl').write_text('{"step":1,"loss":0.5,"tokens":13}\n')
+(out / 'plan.json').write_text(json.dumps(request['resolved']))
+archive = io.BytesIO()
+files = {'state': b'checkpoint payload', 'records.sha256': (out / 'records.sha256').read_bytes()}
+manifest = {'schema':'grad.artifact/1','steps_completed':1,
+            'files':{name:hashlib.sha256(data).hexdigest() for name,data in files.items()}}
+with tarfile.open(fileobj=archive, mode='w:gz') as tar:
+    for name, data in [('manifest.json',json.dumps(manifest).encode()), *files.items()]:
+        entry = tarfile.TarInfo(name)
+        entry.size = len(data)
+        tar.addfile(entry, io.BytesIO(data))
+payload = archive.getvalue()
+sha = hashlib.sha256(payload).hexdigest()
+for step in (1, 2):
+    (pathlib.Path(request['checkpoint_outbox']) / f'{step}-{sha}.recovery').write_bytes(payload)
+# Another writer generation for step 2 has different gzip bytes.
+second = payload + bytes(8)
+digest = hashlib.sha256(second).hexdigest()
+(pathlib.Path(request['checkpoint_outbox']) / f'2-{digest}.recovery').write_bytes(second)
+(out / 'artifact.grad.tar.gz').write_bytes(payload)
+print(json.dumps({"steps_completed": manifest["steps_completed"]}))
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&runtime, fs::Permissions::from_mode(0o700)).unwrap();
+    let run = |who: &Home, args: &[&str]| {
+        let data = who.dir.join(if who.dir == other.dir {
+            "custom-data"
+        } else {
+            ".local/share"
+        });
+        let o = grad(
+            who,
+            &[&["--json"][..], args].concat(),
+            &[
+                ("GRAD_TRAINER_PYTHON", runtime.to_str().unwrap()),
+                ("XDG_DATA_HOME", data.to_str().unwrap()),
+                ("PERSONAL_TOKEN", "must-stay-with-cli"),
+                ("HF_TOKEN", "must-stay-with-cli"),
+                ("HF_ENDPOINT", "https://mirror.invalid"),
+                ("HF_HUB_DISABLE_IMPLICIT_TOKEN", ""),
+                ("HF_HOME", "/lab/hf"),
+                ("HF_HUB_CACHE", "/lab/models"),
+                ("GRAD_MODELS_MIRROR", "/lab/mirror"),
+                ("GRAD_MIRROR_CACHE_ONLY", ""),
+                ("AWS_SECRET_ACCESS_KEY", "fixture"),
+                ("http_proxy", "http://proxy.invalid"),
+                ("no_proxy", "127.0.0.1,localhost"),
+                ("UV_DEFAULT_INDEX", "https://mirror.invalid/simple"),
+            ],
+        );
+        ok(&o);
+        o.json()["data"].clone()
+    };
+    for who in [&home, &other] {
+        ok(&grad(
+            who,
+            &[
+                "login",
+                "--base-url",
+                &stack.url(),
+                "--api-key",
+                &stack.key(),
+            ],
+            &[],
+        ));
+    }
+    write_sft(&home.dir.join("flowers.jsonl"), 14);
+    let train = |target: &str, flags: &[&str]| {
+        run(
+            &home,
+            &[
+                &[
+                    "train",
+                    "--compute",
+                    target,
+                    "--name",
+                    "flowers",
+                    "--recipe",
+                    "sft",
+                    "--batch-size",
+                    "4",
+                    "--epochs",
+                    "1",
+                    "--model",
+                    "qwen/qwen3.5-0.8b",
+                    "--dataset",
+                    "flowers.jsonl",
+                ][..],
+                flags,
+            ]
+            .concat(),
+        )
+    };
+    let local = train("local", &[]);
+    assert_eq!(local["sharing"]["delivered"], true, "{local}");
+    assert_eq!(local["sharing"]["checkpoint_step"], 2);
+    let id = local["run_id"].as_str().unwrap();
+    let state = run(&other, &["runs", "get", id]);
+    assert_eq!(state["status"], "completed");
+    assert_eq!(state["compute"], "local");
+    let checkpoints = run(&other, &["runs", "checkpoints", id]);
+    let entries = checkpoints["data"].as_array().unwrap();
+    assert_eq!(entries.len(), 2);
+    for entry in entries {
+        assert_eq!(entry["expires_at"].is_null(), entry["step"] == 2, "{entry}");
+    }
+    let checkpoint = checkpoints["data"][0]["id"].as_str().unwrap();
+    let restore = ["checkpoints", "restore", checkpoint, "--output", "resume"];
+    assert_eq!(run(&other, &restore)["requires_dataset"], true);
+    assert_eq!(
+        fs::read(other.dir.join("resume/state")).unwrap(),
+        b"checkpoint payload"
+    );
+    assert_ne!(grad(&other, &restore, &[]).code, 0);
+
+    // Prior standalone results are opt-in, with a private preview and a
+    // stable run identity even after the delivery journal was removed.
+    let prior = format!(".grad/runs/run_{}", "1".repeat(32));
+    fs::rename(home.dir.join(".grad/runs").join(id), home.dir.join(&prior)).unwrap();
+    let preview = run(&home, &["runs", "import", &prior]);
+    assert_eq!(preview["submitted"], false);
+    assert!(!preview.to_string().contains("password"));
+    assert_eq!(
+        run(&other, &["runs", "list"])["data"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let import = ["runs", "import", &prior, "--yes"];
+    let wrong = [
+        "runs",
+        "import",
+        &prior,
+        "--yes",
+        "--project",
+        "nonexistent",
+    ];
+    assert_ne!(grad(&home, &wrong, &[]).code, 0);
+    let journal = home
+        .dir
+        .join(".local/share/gradiated/local/device-reports")
+        .join(preview["run_id"].as_str().unwrap());
+    let state = journal.join("state.json");
+    // Fail while reading the first batch to capture the real pre-ACK
+    // journal after correcting a project rejected by the server.
+    let metrics = home.dir.join(&prior).join("metrics.jsonl");
+    let original = fs::read(&metrics).unwrap();
+    fs::write(&metrics, [0xff, b'\n']).unwrap();
+    assert_ne!(grad(&home, &import, &[]).code, 0);
+    fs::write(&metrics, original).unwrap();
+    let pending = fs::read(&state).unwrap();
+    let sent = run(&home, &import);
+
+    // Restore that exact journal as though the server's reply was lost.
+    // Even a conflicting retry must still leave sync able to recover.
+    fs::create_dir_all(&journal).unwrap();
+    fs::set_permissions(&journal, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::File::create(journal.join("delivery.lock")).unwrap();
+    fs::write(&state, b"{").unwrap();
+    let corrupt = grad(&home, &["--json", "runs", "sync"], &[]);
+    assert_ne!(corrupt.code, 0);
+    assert!(corrupt.stderr.contains("invalid_delivery"));
+    assert_eq!(fs::read(&state).unwrap(), b"{");
+    fs::write(&state, pending).unwrap();
+    let rejected = grad(&home, &wrong, &[]);
+    assert_eq!(rejected.code, 5, "{}", rejected.stderr);
+    assert_eq!(run(&home, &["runs", "sync"])["delivered"], 1);
+    assert_eq!(sent["run_id"], preview["run_id"]);
+    assert!(sent["model_import_id"].is_string());
+    assert_eq!(
+        run(
+            &other,
+            &[
+                "runs",
+                "import",
+                home.dir.join(&prior).to_str().unwrap(),
+                "--yes"
+            ]
+        )["model_import_id"],
+        sent["model_import_id"]
+    );
+    assert_eq!(run(&home, &import)["run_id"], sent["run_id"]);
+    assert_eq!(run(&home, &["runs", "sync"])["delivered"], 0);
+
+    let start = ["worker", "start", "--name", "lab", "--device", "cpu"];
+    // Intel Macs support the custom trainer below, but have no managed training lock.
+    #[cfg(any(not(target_os = "macos"), target_arch = "aarch64"))]
+    {
+        fs::copy(&runtime, other.dir.join("runtime")).unwrap();
+        let uv = other.dir.join("uv");
+        fs::write(
+            &uv,
+            r#"#!/usr/bin/env python3
+import os, pathlib, sys
+assert 'PERSONAL_TOKEN' not in os.environ
+assert 'GRAD_WORKER_ID' not in os.environ
+assert os.environ["UV_PYTHON_INSTALL_MIRROR"] == "https://mirror.invalid/python"
+assert os.environ["UV_PYTHON_DOWNLOADS"] == "never"
+assert os.environ["UV_PYTHON_PREFERENCE"] == "only-system"
+assert os.environ["UV_DEFAULT_INDEX"] == "corp=https://mirror.invalid/simple"
+assert os.environ["UV_INDEX_CORP_USERNAME"] == "fixture"
+assert os.environ["UV_INDEX_CORP_PASSWORD"] == "fixture"
+assert os.environ["UV_KEYRING_PROVIDER"] == "subprocess"
+assert os.environ["UV_INDEX_LAB_GPU_USERNAME"] == "fixture"
+assert os.environ["UV_INDEX_LAB_GPU_PASSWORD"] == "fixture"
+assert "UV_INDEX_OTHER_PASSWORD" not in os.environ
+if sys.argv[1] == "run":
+    print(sys.executable)
+elif sys.argv[1] == "venv":
+    bin_dir = pathlib.Path(sys.argv[-1]) / "bin"
+    assert bin_dir.is_relative_to(pathlib.Path("worker-envs").absolute())
+    assert not bin_dir.is_relative_to(pathlib.Path(os.environ["UV_CACHE_DIR"]).absolute())
+    bin_dir.mkdir(parents=True)
+    if pathlib.Path("partial").exists():
+        sys.exit("interrupted before creating Python")
+    (bin_dir.parent / "pyvenv.cfg").touch()
+    (bin_dir / "python").symlink_to(pathlib.Path(__file__).with_name("runtime"))
+else:
+    assert sys.argv[1:3] == ["pip", "install"] and sys.argv[-2] == "-r"
+    assert "--require-hashes" in sys.argv
+    if os.environ.get("UV_NO_INDEX") == "1":
+        sys.exit("installer-private-diagnostic: No space left on device")
+    if os.environ.get("UV_OFFLINE") == "1":
+        import signal, time
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        pathlib.Path("installing").write_text(str(os.getpid()))
+        time.sleep(15)
+        sys.exit("installer outlived cancellation")
+    # The successful retry starts with nohup's ignored disposition.
+    import signal
+    assert signal.getsignal(signal.SIGHUP) == signal.SIG_IGN
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&uv, fs::Permissions::from_mode(0o700)).unwrap();
+        let path = std::env::join_paths(
+            std::iter::once(other.dir.clone())
+                .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+        )
+        .unwrap();
+        let mut managed = grad_command(&other, &start);
+        managed.arg("--json");
+        managed
+            .env_remove("GRAD_TRAINER_PYTHON")
+            .env("XDG_DATA_HOME", other.dir.join("custom-data"))
+            .env("PATH", path)
+            .env("PERSONAL_TOKEN", "must-stay-with-cli")
+            .env("HF_TOKEN", "must-stay-with-cli")
+            .env("HF_ENDPOINT", "https://mirror.invalid")
+            .env_remove("HF_HUB_DISABLE_IMPLICIT_TOKEN")
+            .env("HF_HOME", "/lab/hf")
+            .env("HF_HUB_CACHE", "/lab/models")
+            .env("GRAD_MODELS_MIRROR", "s3://fixture/models")
+            .env_remove("GRAD_MIRROR_CACHE_ONLY")
+            .env("AWS_SECRET_ACCESS_KEY", "fixture")
+            .env("http_proxy", "http://proxy.invalid")
+            .env("no_proxy", "127.0.0.1,localhost")
+            .env("UV_PYTHON_INSTALL_MIRROR", "https://mirror.invalid/python")
+            .env("UV_PYTHON_DOWNLOADS", "never")
+            .env("UV_PYTHON_PREFERENCE", "only-system")
+            .env("UV_CACHE_DIR", "wheel-cache")
+            .env("GRAD_WORKER_ENV_DIR", "worker-envs")
+            .env("UV_INDEX", "lab-gpu=https://lab.invalid/simple")
+            .env("UV_INDEX_LAB_GPU_USERNAME", "fixture")
+            .env("UV_INDEX_LAB_GPU_PASSWORD", "fixture")
+            .env("UV_INDEX_OTHER_PASSWORD", "unrelated")
+            .env("UV_DEFAULT_INDEX", "corp=https://mirror.invalid/simple")
+            .env("UV_INDEX_CORP_USERNAME", "fixture")
+            .env("UV_INDEX_CORP_PASSWORD", "fixture")
+            .env("UV_KEYRING_PROVIDER", "subprocess");
+        // An interrupted venv creation leaves a nonempty directory that uv
+        // refuses to overwrite. The next attempt must reach package install.
+        fs::write(other.dir.join("partial"), "").unwrap();
+        let partial = managed.output().unwrap();
+        fs::remove_file(other.dir.join("partial")).unwrap();
+        assert!(!partial.status.success());
+        assert!(String::from_utf8_lossy(&partial.stderr).contains("create the Python environment"));
+        let failed = managed.env("UV_NO_INDEX", "1").output().unwrap();
+        assert!(!failed.status.success());
+        let error = String::from_utf8_lossy(&failed.stderr);
+        assert!(error.contains("install training packages"), "{error}");
+        assert!(error.contains("Free disk space"), "{error}");
+        assert!(!error.contains("installer-private-diagnostic"));
+        assert_eq!(run(&home, &["worker", "list"])["data"], json!([]));
+        use rustix::process::{kill_process, test_kill_process, Pid, Signal};
+        use std::os::unix::process::CommandExt;
+        // SAFETY: signal is async-signal-safe and only changes the child.
+        unsafe {
+            managed.pre_exec(|| {
+                libc::signal(libc::SIGHUP, libc::SIG_DFL);
+                Ok(())
+            });
+        }
+        let marker = other.dir.join("installing");
+        for (signal, exit, code) in [
+            (Signal::TERM, 143, "terminated"),
+            (Signal::HUP, 129, "terminated"),
+            (Signal::INT, 130, "interrupted"),
+        ] {
+            let mut installing = managed
+                .env_remove("UV_NO_INDEX")
+                .env("UV_OFFLINE", "1")
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(8);
+            let installer = loop {
+                if let Some(pid) = fs::read_to_string(&marker)
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+                    .and_then(Pid::from_raw)
+                {
+                    break pid;
+                }
+                assert!(
+                    installing.try_wait().unwrap().is_none()
+                        && std::time::Instant::now() < deadline
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            };
+            let sent = std::time::Instant::now();
+            kill_process(Pid::from_child(&installing), signal).unwrap();
+            let stopped = installing.wait_with_output().unwrap();
+            assert_eq!(stopped.status.code(), Some(exit));
+            let report: Value = serde_json::from_slice(&stopped.stderr).unwrap();
+            assert_eq!(report["error"]["code"], code);
+            assert_eq!(report["error"]["exit_code"], exit);
+            fs::remove_file(&marker).unwrap();
+            assert!(sent.elapsed() < Duration::from_secs(5));
+            assert_eq!(test_kill_process(installer), Err(rustix::io::Errno::SRCH));
+            assert_eq!(run(&home, &["worker", "list"])["data"], json!([]));
+        }
+        // SAFETY: same as above, this time simulating nohup.
+        unsafe {
+            managed.pre_exec(|| {
+                libc::signal(libc::SIGHUP, libc::SIG_IGN);
+                Ok(())
+            });
+        }
+        let retry = managed.env_remove("UV_OFFLINE").output().unwrap();
+        assert!(
+            retry.status.success(),
+            "{}",
+            String::from_utf8_lossy(&retry.stderr)
+        );
+        let opt_in = managed
+            .env("GRAD_MODELS_MIRROR", "s3://fixture/opt-in")
+            .env("GRAD_MIRROR_CACHE_ONLY", "0")
+            .output()
+            .unwrap();
+        assert!(
+            opt_in.status.success(),
+            "{}",
+            String::from_utf8_lossy(&opt_in.stderr)
+        );
+    }
+    let worker = run(&other, &start);
+    assert_eq!(worker["name"], "lab");
+    // A name owned by a different machine fails before even resolving uv.
+    let conflict = grad_command(&home, &start)
+        .env_remove("GRAD_TRAINER_PYTHON")
+        .env("PATH", &other.dir)
+        .output()
+        .unwrap();
+    assert!(!conflict.status.success());
+    let reason = String::from_utf8_lossy(&conflict.stderr);
+    assert!(reason.contains("registered on another machine"), "{reason}");
+    assert!(!reason.contains("Preparing the training environment"));
+    assert_eq!(run(&other, &start)["id"], worker["id"]);
+    assert_eq!(
+        run(&home, &["worker", "list"])["data"][0]["id"],
+        worker["id"]
+    );
+    assert_eq!(run(&home, &["compute", "list"])[1]["name"], "lab");
+    assert_eq!(train("lab", &["--plan"])["input"]["uploaded"], false);
+    let submit = ["--idempotency-key", "dispatch-live-device"];
+    let job = train("lab", &submit);
+    assert_eq!(train("lab", &submit)["id"], job["id"]);
+    let job_id = job["id"].as_str().unwrap();
+    let state = run(&home, &["runs", "get", job_id]);
+    assert_eq!(state["status"], "queued");
+    assert_eq!(state["compute"], "lab");
+    // The fixture claims without completing. Observe the lease from both
+    // CLI views before draining, independent of how fast a tiny model trains.
+    fs::write(other.dir.join("claim"), "").unwrap();
+    run(&other, &start);
+    assert_eq!(run(&home, &["compute", "list"])[1]["active_run_id"], job_id);
+    assert_eq!(
+        run(&home, &["worker", "list"])["data"][0]["active_run_id"],
+        job_id
+    );
+    assert_eq!(run(&other, &["worker", "drain", "lab"])["draining"], "lab");
+    assert_eq!(
+        run(&home, &["worker", "revoke", "lab"])["revoked"],
+        worker["id"]
+    );
+    assert_eq!(run(&home, &["runs", "get", job_id])["status"], "cancelled");
+    assert_eq!(run(&home, &["worker", "list"])["data"], json!([]));
 }

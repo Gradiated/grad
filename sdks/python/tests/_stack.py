@@ -1,7 +1,7 @@
 """Starts grad-test-stack (the shared live stack) for the live integration tests.
 
 Live tests skip cleanly when ``grad-test-stack`` is missing (run
-``cargo build --bin grad-test-stack --bin grad-server`` once) or ``GRAD_SKIP_LIVE=1`` is set.
+``cargo build --locked -p grad-server -p grad-test-stack --bin grad-server --bin grad-test-stack`` once) or ``GRAD_SKIP_LIVE=1`` is set.
 """
 
 from __future__ import annotations

@@ -62,11 +62,11 @@ macro_rules! string_enum {
 }
 
 pub(crate) const LOGIN_REDIRECTS: &[(bool, &str)] = &[
-    (true, "^(v1/artifact-imports|v1/artifacts|v1/base-models|v1/datasets|v1/environments|v1/evals|v1/imports|v1/projects|v1/runs|v1/trainers|v1/usage|v1/whoami)$"),
+    (true, "^(v1/artifact-imports|v1/artifacts|v1/base-models|v1/datasets|v1/environments|v1/evals|v1/imports|v1/projects|v1/runs|v1/trainers|v1/usage|v1/whoami|v1/workers)$"),
     (false, "^(v1/evals/plan)$"),
     (true, "^(v1/runs/counts)$"),
     (false, "^(v1/runs/plan)$"),
-    (true, "^(v1/usage/summary|v1/artifact-imports/[A-Za-z0-9._~-]+|v1/artifacts/[A-Za-z0-9._~-]+((@|%40)[A-Za-z0-9._~-]+)?|v1/checkpoints/[A-Za-z0-9._~-]+|v1/datasets/[A-Za-z0-9._~-]+|v1/environments/[A-Za-z0-9._~-]+((@|%40)[A-Za-z0-9._~-]+)?|v1/evals/[A-Za-z0-9._~-]+|v1/imports/[A-Za-z0-9._~-]+|v1/media/[A-Za-z0-9._~-]+|v1/runs/[A-Za-z0-9._~-]+|v1/trainers/[A-Za-z0-9._~-]+|v1/artifacts/[A-Za-z0-9._~-]+((@|%40)[A-Za-z0-9._~-]+)?/download|v1/artifacts/[A-Za-z0-9._~-]+((@|%40)[A-Za-z0-9._~-]+)?/download-url|v1/datasets/[A-Za-z0-9._~-]+/records|v1/datasets/[A-Za-z0-9._~-]+/versions|v1/evals/[A-Za-z0-9._~-]+/failures|v1/evals/[A-Za-z0-9._~-]+/outputs|v1/evals/[A-Za-z0-9._~-]+/results|v1/runs/[A-Za-z0-9._~-]+/checkpoints|v1/runs/[A-Za-z0-9._~-]+/events|v1/runs/[A-Za-z0-9._~-]+/examples|v1/runs/[A-Za-z0-9._~-]+/metrics|v1/trainers/[A-Za-z0-9._~-]+/ops|v1/trainers/[A-Za-z0-9._~-]+/sessions|v1/trainers/[A-Za-z0-9._~-]+/snapshots)$"),
+    (true, "^(v1/usage/summary|v1/artifact-imports/[A-Za-z0-9._~-]+|v1/artifacts/[A-Za-z0-9._~-]+((@|%40)[A-Za-z0-9._~-]+)?|v1/checkpoints/[A-Za-z0-9._~-]+|v1/datasets/[A-Za-z0-9._~-]+|v1/environments/[A-Za-z0-9._~-]+((@|%40)[A-Za-z0-9._~-]+)?|v1/evals/[A-Za-z0-9._~-]+|v1/imports/[A-Za-z0-9._~-]+|v1/media/[A-Za-z0-9._~-]+|v1/runs/[A-Za-z0-9._~-]+|v1/trainers/[A-Za-z0-9._~-]+|v1/artifacts/[A-Za-z0-9._~-]+((@|%40)[A-Za-z0-9._~-]+)?/download|v1/artifacts/[A-Za-z0-9._~-]+((@|%40)[A-Za-z0-9._~-]+)?/download-url|v1/datasets/[A-Za-z0-9._~-]+/records|v1/datasets/[A-Za-z0-9._~-]+/versions|v1/device-checkpoints/[A-Za-z0-9._~-]+/download|v1/evals/[A-Za-z0-9._~-]+/failures|v1/evals/[A-Za-z0-9._~-]+/outputs|v1/evals/[A-Za-z0-9._~-]+/results|v1/runs/[A-Za-z0-9._~-]+/checkpoints|v1/runs/[A-Za-z0-9._~-]+/events|v1/runs/[A-Za-z0-9._~-]+/examples|v1/runs/[A-Za-z0-9._~-]+/metrics|v1/trainers/[A-Za-z0-9._~-]+/ops|v1/trainers/[A-Za-z0-9._~-]+/sessions|v1/trainers/[A-Za-z0-9._~-]+/snapshots)$"),
     (false, "^(v1/trainers/[A-Za-z0-9._~-]+/ops/wait)$"),
     (true, "^(v1/datasets/[A-Za-z0-9._~-]+/exports/[A-Za-z0-9._~-]+|v1/trainers/[A-Za-z0-9._~-]+/ops/[A-Za-z0-9._~-]+|v1/trainers/[A-Za-z0-9._~-]+/ops/[A-Za-z0-9._~-]+/stream|v1/trainers/[A-Za-z0-9._~-]+/sessions/[A-Za-z0-9._~-]+/trajectories)$"),
 ];
@@ -499,6 +499,9 @@ pub struct CreateEnvironmentRequest {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CreateImportRequest {
+    /// Fields merged on success. A new key can update metadata on a completed upload without adding rows. Replaying the same key leaves metadata unchanged. Grad reserves view and benchmark. Custom rubrics must be valid evaluation rubrics.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<BTreeMap<String, Value>>,
     pub source: ImportSource,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub connector: Option<CreateImportRequestConnector>,
@@ -679,6 +682,14 @@ pub struct DatasetRecordsPage {
     pub data: Vec<DatasetRecord>,
     /// Pass back as `cursor` for the next page; null on the last page (every list endpoint).
     pub next_cursor: Option<String>,
+}
+
+/// Generated from the OpenAPI schema `DatasetSnapshot`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DatasetSnapshot {
+    pub id: String,
+    pub version: i64,
 }
 
 /// Generated from the OpenAPI schema `DatasetVersionSummary`.
@@ -1015,6 +1026,76 @@ string_enum! {
     DeploymentMode {
         Cloud => "cloud",
         SelfHosted => "self-hosted",
+    }
+}
+
+/// Generated from the OpenAPI schema `DeviceCheckpointRequest`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DeviceCheckpointRequest {
+    pub execution_identity: String,
+    pub step: i64,
+    pub run_id: String,
+    pub upload_id: String,
+}
+
+/// Generated from the OpenAPI schema `DeviceMetric`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DeviceMetric {
+    pub step: i64,
+    pub tokens: i64,
+    pub loss: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lr: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub eval_loss: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tokens_per_sec: Option<f64>,
+}
+
+/// Generated from the OpenAPI schema `DeviceModelRequest`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DeviceModelRequest {
+    pub execution_identity: String,
+    pub run_id: String,
+    pub upload_id: String,
+}
+
+/// Generated from the OpenAPI schema `DeviceRunAck`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DeviceRunAck {
+    pub offset: i64,
+    pub cancel_requested: bool,
+    pub project_id: String,
+}
+
+/// Generated from the OpenAPI schema `DeviceRunReport`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DeviceRunReport {
+    pub run_id: String,
+    pub execution_identity: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    pub dataset_sha256: String,
+    pub config: ResolvedRunConfig,
+    pub total_steps: i64,
+    pub status: DeviceRunReportStatus,
+    /// Number of metrics already acknowledged for this execution.
+    pub offset: i64,
+    pub metrics: Vec<DeviceMetric>,
+}
+
+string_enum! {
+    /// Allowed values of `DeviceRunReportStatus`.
+    DeviceRunReportStatus {
+        Running => "running",
+        Completed => "completed",
+        Failed => "failed",
+        Cancelled => "cancelled",
     }
 }
 
@@ -1415,6 +1496,24 @@ pub struct EvalReport {
     /// Written by: grpo.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub clip_high: Option<f64>,
+    /// Image prompts left out at encoding because they exceed the context minus max_tokens (never truncated). Written by: grpo.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skipped_media_over_context: Option<i64>,
+    /// Training image prompts skipped because the active sampler context shrank below their length. Written by: grpo.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rollout_media_skips: Option<i64>,
+    /// Training prompts not sampled because they no longer fit the active sampler. Written by: grpo.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_skipped_prompts: Option<i64>,
+    /// Training batches attempted, including batches that made no update. Written by: grpo.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attempted_steps: Option<i64>,
+    /// Training steps that applied an optimizer update. Written by: grpo.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub optimizer_updates: Option<i64>,
+    /// Rollout groups left out of training because a completion generated an image or audio placeholder token. Written by: grpo.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub media_token_groups_skipped: Option<i64>,
     /// Members not declared in the schema (round-tripped verbatim).
     #[serde(flatten)]
     pub additional_properties: BTreeMap<String, Value>,
@@ -1485,6 +1584,7 @@ string_enum! {
     /// Allowed values of `EvalRubricItemValidator`.
     EvalRubricItemValidator {
         Json => "json",
+        JsonFenced => "json_fenced",
         NonEmpty => "non_empty",
         ExactMatch => "exact_match",
         FinalNumber => "final_number",
@@ -2216,8 +2316,10 @@ pub struct PlanRunRequest {
     /// Workspace project slug. Required when several projects exist.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
-    /// Dataset to train on. The run pins its current version.
+    /// Dataset to train on. Defaults to its current version.
     pub dataset: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dataset_snapshot: Option<DatasetSnapshot>,
     /// Run name; the artifact it produces is released as `name@version`.
     pub name: String,
     pub recipe: RecipeSpec,
@@ -2233,6 +2335,12 @@ pub struct PlanRunRequest {
 #[serde(default)]
 pub struct PlanRunResponse {
     pub resolved_config: ResolvedRunConfig,
+    /// Saved settings of the run that POST /v1/runs would replay for this request and Idempotency-Key. Unless replay_only is true, resolved_config and estimates describe a new run.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub existing_run_config: Option<ResolvedRunConfig>,
+    /// True when the accepted run's pinned dataset has expired or been deleted. Both configuration fields contain the saved settings. No new training is possible. Counts and estimates are zero for the additional work, pricing and resource fields are zero or null, and warnings explain why. Use the run's cost_usd for historical cost.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replay_only: Option<bool>,
     /// The dataset version the run would pin.
     pub dataset_version: i64,
     /// Records eligible for the recipe. For SFT, this counts records with a trained target before truncation. Warnings identify uncertain estimates. The trainer checks the actual tokenized context.
@@ -2245,11 +2353,11 @@ pub struct PlanRunResponse {
     pub estimated_tokens: i64,
     /// Everything the run is expected to bill: training (and teacher) tokens, plus the evals it starts (labeling, recipe.evals). See cost_breakdown.
     pub estimated_cost_usd: f64,
-    /// Wall-clock estimate in seconds on one H100 80 GB: model load and export, training at the measured tokens/s for this base and recipe, evaluations and checkpoints. Excludes queueing and any labeling eval.
+    /// Estimated wall-clock seconds on one H100 80 GB including setup, training, evaluations and export. Excludes queueing and labeling. Zero means no estimate is available, including for local workspaces.
     pub estimated_duration_s: i64,
     /// GPU memory (GB) this run needs: the base's min_gpu_memory_gb plus a teacher loaded beside it. Null when the base's requirement is unknown.
     pub min_gpu_memory_gb: Option<f64>,
-    /// The base model's price, USD per million tokens.
+    /// The base model's price, USD per million tokens. Zero for the local workspace.
     pub price_per_million_tokens: f64,
     /// The share of tokens that are trained on (the loss mask), the rest being prompt context.
     pub trained_token_fraction: f64,
@@ -2386,6 +2494,9 @@ pub struct RecipeSpec {
     pub kind: RecipeKind,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// Controls training randomness such as example order. Defaults to split.seed. Setting it leaves the train/eval split unchanged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seed: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub adapter: Option<AdapterSpec>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2521,14 +2632,14 @@ pub struct RecipeSpec {
     /// Extra evals on each checkpoint during training (the eval executor, billed like any eval). Results are in run.checkpoint_evals, the run's checkpoint_eval events and eval_report.checkpoint_evals.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub evals: Option<Vec<RecipeEval>>,
-    /// Experiment trackers that receive the run's metrics. A tracker that fails is reported and dropped; it never fails the run.
+    /// Self-hosted managed workers export metrics to these trackers. Tracker failures do not fail training. Cloud still validates integration references and warns that export is paused. Metrics remain available in Grad.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub loggers: Option<Vec<LoggerSpec>>,
 }
 
 impl RecipeSpec {
     /// Every property name in the schema.
-    pub const FIELDS: &'static [&'static str] = &["kind", "model", "adapter", "lr", "lr_scale", "batch_size", "epochs", "schedule", "warmup", "train_on", "thinking", "preserve_thinking", "reasoning_effort", "reduction", "select", "checkpoint_ttl_days", "beta", "candidates", "models", "max_quality_drop", "score_range", "context_text", "num_tokens", "temp", "teacher", "rollout", "optimizer", "eval_every", "loss", "pool", "matryoshka_dims", "query_prefix", "doc_prefix", "questions", "max_seq_len", "rubric", "pricing", "fallback", "max_new_tokens", "slot_token", "validator", "validator_pattern", "system_prompt", "group_size", "max_tokens", "temperature", "advantage", "kl_coef", "clip_low", "clip_high", "skip_zero_var", "max_steps", "evals", "loggers"];
+    pub const FIELDS: &'static [&'static str] = &["kind", "model", "seed", "adapter", "lr", "lr_scale", "batch_size", "epochs", "schedule", "warmup", "train_on", "thinking", "preserve_thinking", "reasoning_effort", "reduction", "select", "checkpoint_ttl_days", "beta", "candidates", "models", "max_quality_drop", "score_range", "context_text", "num_tokens", "temp", "teacher", "rollout", "optimizer", "eval_every", "loss", "pool", "matryoshka_dims", "query_prefix", "doc_prefix", "questions", "max_seq_len", "rubric", "pricing", "fallback", "max_new_tokens", "slot_token", "validator", "validator_pattern", "system_prompt", "group_size", "max_tokens", "temperature", "advantage", "kl_coef", "clip_low", "clip_high", "skip_zero_var", "max_steps", "evals", "loggers"];
 }
 
 string_enum! {
@@ -2616,9 +2727,25 @@ string_enum! {
         Choice => "choice",
         Json => "json",
         JsonValid => "json_valid",
+        JsonFenced => "json_fenced",
         NonEmpty => "non_empty",
         Regex => "regex",
     }
+}
+
+/// Generated from the OpenAPI schema `RegisteredWorker`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RegisteredWorker {
+    pub id: String,
+    pub name: String,
+    pub workspace_id: String,
+    pub created_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_seen_at: Option<String>,
+    /// The training run with an unexpired lease on this registration, when listed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_run_id: Option<String>,
 }
 
 /// Generated from the OpenAPI schema `RenderDatasetRequest`.
@@ -2726,7 +2853,7 @@ pub struct RenderedDatum {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ResolvedRunConfig {
-    /// Version of the automatic defaults. New SFT plans use `auto@3`, including when the batch size is explicit. Other recipes use `auto@2`. Resumed runs keep their original rule.
+    /// Version of the automatic defaults. New DPO plans use `auto@5` to exclude blank preference responses and use dimension-aware image estimates. Other new image plans use `auto@4`. Without images, SFT uses `auto@3` and other recipes use `auto@2`. Resumed runs keep their original rule.
     pub rule_version: String,
     pub dataset: String,
     /// The pinned dataset version.
@@ -2735,6 +2862,9 @@ pub struct ResolvedRunConfig {
     pub recipe_kind: RecipeKind,
     /// The base model trained.
     pub model: String,
+    /// Explicit training seed. When absent, training uses the resolved split seed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seed: Option<i64>,
     /// The pinned chat template (`qwen3@3`); evals of the run's checkpoints use it too.
     pub template_revision: String,
     pub adapter: ResolvedRunConfigAdapter,
@@ -3214,6 +3344,18 @@ pub struct RouterSplitCounts {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Run {
+    /// True for runs queued in the SQLite workspace. Workspace IDs alone do not identify the execution environment.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_workspace: Option<bool>,
+    /// Execution origin. Local for a device reporting progress.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compute: Option<String>,
+    /// The device has been asked to cancel and has not confirmed yet.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cancel_requested: Option<bool>,
+    /// Digest of the local input snapshot, when reported.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dataset_sha256: Option<String>,
     /// Project containing this run in its workspace.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub project_id: Option<String>,
@@ -3233,7 +3375,7 @@ pub struct Run {
     pub resolved_config: ResolvedRunConfig,
     /// Hard spend cap in USD (null: none). The run is never billed past it.
     pub max_cost_usd: Option<f64>,
-    /// USD per million tokens processed, fixed when the run was created.
+    /// USD per million tokens processed, fixed when the run was created. Zero for the local workspace.
     pub price_per_million_tokens: f64,
     /// Training tokens processed so far, over every attempt.
     pub tokens_processed: i64,
@@ -3258,7 +3400,7 @@ pub struct Run {
     pub autoscaling: Option<bool>,
     /// While queued for a worker: about how many runs start before this one. Claims are fair across workspaces (the workspace with the fewest running runs goes next), so this counts other workspaces' runs too. Approximate; null otherwise.
     pub queue_position: Option<i64>,
-    /// While queued for a worker: why it waits, ready to show: "Queued behind 3 runs", "Queued: workspace concurrency limit (8 running)" (the workspace runs as many as it may at once), or "Waiting for a GPU with ≥46 GB; online workers have 24 GB". Null when it is next in line, and once it is claimed.
+    /// While queued for a worker: why it waits, ready to show: "Queued behind 3 runs", "Queued: workspace concurrency limit (8 running)" (the workspace runs as many as it may at once), or "Waiting for a GPU with ≥46 GB; online workers have 24 GB". Also explains a hold for secure checkpoint delivery. Null when it is next in line, and once it is claimed.
     pub queue_message: Option<String>,
     /// GPU memory (GB) the run needs (its plan's min_gpu_memory_gb): only workers with at least this much claim it. Null when unknown.
     pub min_gpu_memory_gb: Option<f64>,
@@ -3266,9 +3408,9 @@ pub struct Run {
     pub eval_report: Option<EvalReport>,
     /// recipe.evals results, one per finished eval: a checkpoint (step) on a dataset.
     pub checkpoint_evals: Vec<CheckpointEvalResult>,
-    /// The released artifact (`name@version`) once the run completes; null before.
+    /// The released artifact (`name@version`). Null until publication succeeds.
     pub artifact_id: Option<String>,
-    /// Why the run failed or stopped; null otherwise.
+    /// Why the run failed or stopped. On a completed device or registered run this can report a later model publication failure. Null otherwise.
     pub error: Option<String>,
     /// When the run was created.
     pub created_at: String,
@@ -4122,6 +4264,25 @@ pub struct TrainerUtilization {
     pub ready_s: f64,
 }
 
+/// Generated from the OpenAPI schema `TrainingInputRequest`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TrainingInputRequest {
+    /// Digest of the validated UTF-8 JSONL snapshot.
+    pub sha256: String,
+    /// If absent in this workspace, consume the existing staged upload with this digest.
+    pub commit: bool,
+}
+
+/// Generated from the OpenAPI schema `TrainingInputResult`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TrainingInputResult {
+    pub upload_required: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dataset: Option<Dataset>,
+}
+
 /// Generated from the OpenAPI schema `TrajectoryInput`.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -4305,6 +4466,15 @@ pub struct UsageSummary {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WhoamiResponse {
+    /// This identity can save recovery checkpoints through the device run API.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_checkpoint_upload: Option<bool>,
+    /// This identity can save trained LoRA bundles through the device run API.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_model_upload: Option<bool>,
+    /// Opaque binding of the authenticated principal and workspace for reporting device runs. Never a credential.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub execution_identity: Option<String>,
     /// Authenticated workspace id.
     pub workspace_id: String,
     /// Workspace display name when available, else null.
@@ -4315,6 +4485,21 @@ pub struct WhoamiResponse {
     /// The web console's runs page for this workspace when GRAD_CONSOLE_URL is configured; null otherwise. `grad ui` opens it on Gradiated Cloud.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub console_url: Option<String>,
+}
+
+/// Generated from the OpenAPI schema `WorkerList`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WorkerList {
+    pub data: Vec<RegisteredWorker>,
+}
+
+/// Generated from the OpenAPI schema `WorkerRegistration`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WorkerRegistration {
+    pub name: String,
+    pub token_sha256: String,
 }
 
 /// Largest `limit` accepted by `list_api_keys` (the server clamps larger values).

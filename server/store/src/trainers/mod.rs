@@ -65,7 +65,7 @@ async fn finish(tx: &Transaction<'_>, id: &str, failed: Option<&str>) -> Result<
         // Only a saved state can be resumed. The trainer may already have
         // applied later operations when the worker lost its lease.
         let row = tx.query_one(
-            "SELECT a.id, coalesce(a.step,0), coalesce(a.trainer_seq,0)
+            "SELECT a.id, coalesce(a.step,0), coalesce(a.trainer_seq,0), starts_with(a.storage_key,'/')
              FROM grad_trainers t JOIN grad_jobs j USING (id)
              LEFT JOIN grad_artifacts a ON a.id=t.state_checkpoint_id AND a.workspace_id=j.workspace_id
                  AND a.kind='checkpoint' AND a.expired_at IS NULL AND (a.expires_at IS NULL OR a.expires_at>now())
@@ -76,6 +76,7 @@ async fn finish(tx: &Transaction<'_>, id: &str, failed: Option<&str>) -> Result<
         let step: i32 = row.try_get(1)?;
         let seq: i32 = row.try_get(2)?;
         let message = match checkpoint {
+            Some(ckpt) if row.try_get::<_,bool>(3)? => format!("{reason} Saved checkpoint '{ckpt}' (step {step}) cannot currently be delivered to a trainer worker."),
             Some(ckpt) => format!("{reason} Resume from checkpoint '{ckpt}' (step {step}) using from_checkpoint. Operations after it were lost."),
             None => format!("{reason} No saved state is available. Create a new trainer."),
         };
@@ -148,7 +149,7 @@ impl Store {
             .query_opt(
                 "SELECT jsonb_build_object('model',base_model,'adapter',manifest->'adapter',
             'step',step,'from_artifact_id',manifest->'from_artifact_id'),
-            expired_at IS NOT NULL OR coalesce(expires_at<=now(),false) FROM grad_artifacts
+            expired_at IS NOT NULL OR coalesce(expires_at<=now(),false), starts_with(storage_key,'/') FROM grad_artifacts
             WHERE workspace_id=$1 AND id=$2 AND kind='checkpoint' AND trainer_id IS NOT NULL",
                 &[&ws, &id],
             )
@@ -156,6 +157,9 @@ impl Store {
             .ok_or(StoreError::NotFound)?;
         if row.try_get::<_, bool>(1)? {
             return Err(StoreError::Conflict);
+        }
+        if row.try_get::<_, bool>(2)? {
+            return Err(StoreError::Unsupported);
         }
         Ok(row.try_get(0)?)
     }

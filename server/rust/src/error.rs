@@ -158,6 +158,7 @@ impl From<StoreError> for Problem {
             ),
             StoreError::ProjectRequired => Self::invalid("This workspace has multiple projects. Set the project field to a project name or pass --project NAME in the CLI."),
             StoreError::InvalidFilter => Self::invalid("Invalid list filter."),
+            StoreError::InvalidTokenCount => Self::invalid("Expected a non-negative integer for tokens_processed."),
             StoreError::NotFound => Self::new(
                 StatusCode::NOT_FOUND,
                 "not_found",
@@ -176,9 +177,37 @@ impl From<StoreError> for Problem {
                 "Source removed",
                 "The source no longer owns this sync.",
             ),
+            StoreError::EncryptedDataset => Self::new(
+                StatusCode::CONFLICT,
+                "encrypted_dataset",
+                "Encrypted dataset",
+                "This operation does not yet support encrypted dataset parts.",
+            ),
+            StoreError::InvalidModelUpload => Self::invalid(StoreError::InvalidModelUpload.to_string()),
+            StoreError::EncryptedModelTooLarge => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY, "encrypted_model_too_large", "Encrypted model limit exceeded",
+                StoreError::EncryptedModelTooLarge.to_string(),
+            ),
+            StoreError::EncryptedHistoryBudget => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY, "encrypted_history_budget_exceeded", "Encrypted history read limit exceeded",
+                "The dataset history took too long to read. Check storage latency or reduce the number of active parts. Do not retry automatically.",
+            ),
+            StoreError::EncryptedAppendTooLarge => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY, "encrypted_dataset_too_large", "Encrypted dataset limit exceeded",
+                "This write exceeds the encrypted dataset limit of 100,000 input rows or 32 MiB of stored or decoded data.",
+            ),
             StoreError::PreviewTooLarge => Self::new(
                 StatusCode::UNPROCESSABLE_ENTITY, "dataset_preview_too_large", "Dataset preview unavailable",
                 "This version exceeds the preview limit of 100,000 input rows or 32 MiB of stored parts.",
+            ),
+            StoreError::DatasetDeleted => Self::new(
+                StatusCode::GONE,
+                "dataset_deleted",
+                "Dataset deleted",
+                "The original dataset was deleted. Use a new idempotency key for a new write.",
+            ),
+            StoreError::DatasetSnapshotMismatch => Self::invalid(
+                "The saved dataset snapshot is unavailable in this workspace. Specify --dataset to intentionally select new data.",
             ),
             StoreError::DatasetBusy => Self::new(
                 StatusCode::CONFLICT,
@@ -186,6 +215,18 @@ impl From<StoreError> for Problem {
                 "Dataset is being published",
                 "A dataset version is being published. Retry this write after publication.",
             ).retry_after(Some(5)),
+            StoreError::CheckpointExpired => Self::new(
+                StatusCode::GONE,
+                "checkpoint_expired",
+                "Checkpoint expired",
+                "The recovery checkpoint for this step expired and cannot be reactivated.",
+            ),
+            StoreError::CheckpointExists => Self::new(
+                StatusCode::CONFLICT,
+                "checkpoint_exists",
+                "Checkpoint already saved",
+                "This optimizer step already has a recovery checkpoint.",
+            ),
             StoreError::Conflict => Self::new(
                 StatusCode::CONFLICT,
                 "conflict",
@@ -211,7 +252,7 @@ impl IntoResponse for Problem {
     }
 }
 
-pub(crate) async fn envelope(req: Request, next: Next) -> Response {
+pub(crate) async fn envelope(mut req: Request, next: Next) -> Response {
     let id = req
         .headers()
         .get("x-request-id")
@@ -224,7 +265,16 @@ pub(crate) async fn envelope(req: Request, next: Next) -> Response {
         })
         .cloned()
         .unwrap_or_else(|| format!("req_{}", Uuid::new_v4()).parse().unwrap());
+    if let Ok(value) = id.to_str() {
+        if let Ok(uuid) = Uuid::parse_str(value.strip_prefix("req_").unwrap_or(value)) {
+            req.extensions_mut()
+                .insert(crate::access_audit::RequestId(uuid));
+        }
+    }
     let mut res = next.run(req).await;
+    let audit = res
+        .extensions_mut()
+        .remove::<crate::access_audit::Pending>();
     let problem = if let Some(problem) = res.extensions_mut().remove::<Problem>() {
         Some(problem)
     } else if res.status().is_client_error()
@@ -265,6 +315,9 @@ pub(crate) async fn envelope(req: Request, next: Next) -> Response {
         }
         res = rendered;
     }
+    if let Some(audit) = audit {
+        audit.finish(&mut res);
+    }
     let headers = res.headers_mut();
     headers.insert("x-request-id", id);
     for (name, value) in [
@@ -278,4 +331,34 @@ pub(crate) async fn envelope(req: Request, next: Next) -> Response {
             .or_insert(HeaderValue::from_static(value));
     }
     res
+}
+
+#[test]
+fn invalid_usage_and_unreadable_records_have_distinct_responses() {
+    let usage = Problem::from(StoreError::InvalidTokenCount);
+    assert_eq!(usage.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(usage.detail().contains("tokens_processed"));
+
+    let record = Problem::from(StoreError::InvalidRecord);
+    assert_eq!(record.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(record.code(), "internal_error");
+}
+
+#[test]
+fn encrypted_dataset_requires_a_compatible_operation() {
+    let problem = Problem::from(StoreError::EncryptedDataset);
+    assert_eq!(problem.status, StatusCode::CONFLICT);
+    assert_eq!(problem.code(), "encrypted_dataset");
+    let invalid = Problem::from(StoreError::InvalidModelUpload);
+    assert_eq!(invalid.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(invalid.code(), "validation_error");
+    let model = Problem::from(StoreError::EncryptedModelTooLarge);
+    assert_eq!(model.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(model.code(), "encrypted_model_too_large");
+    let limit = Problem::from(StoreError::EncryptedAppendTooLarge);
+    assert_eq!(limit.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(limit.code(), "encrypted_dataset_too_large");
+    let history = Problem::from(StoreError::EncryptedHistoryBudget);
+    assert_eq!(history.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(history.code(), "encrypted_history_budget_exceeded");
 }

@@ -72,14 +72,17 @@ async fn list(
     Extension(user): Extension<Principal>,
     Path(path): Path<Route>,
     Query(q): Query<Filter>,
-) -> Result<Json<Value>> {
+) -> Result<crate::access_audit::Page> {
     let ws = user.require("runs:read")?;
     load(&state, ws, &path.id).await?;
     let data = state
         .store
         .trajectories(ws, &path.id, path.session.or(q.session).as_deref())
         .await?;
-    Ok(Json(json!({"data":data})))
+    Ok(crate::access_audit::page(
+        Json(json!({"data":data})),
+        "data",
+    ))
 }
 
 async fn clear(

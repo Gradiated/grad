@@ -17,8 +17,9 @@ git clone https://github.com/Gradiated/grad && cd grad
 mise install
 pnpm -C server/ui install --frozen-lockfile
 pnpm -C server/ui exec vite build
-cargo build --locked --bin grad --bin grad-server --bin grad-test-stack
-scripts/build-valkey target/debug  # Linux requires musl-tools
+# Separate builds keep the CLI's JSON parsing features out of the server.
+cargo build --locked -p grad-cli --bin grad
+cargo build --locked -p grad-server -p grad-test-stack --bin grad-server --bin grad-test-stack
 ```
 
 If you want to run the live SDK, CLI, or Web UI browser tests, also install the reference worker's Python dependencies (`jsonschema`, `pyarrow`, and `duckdb`) using the mise-managed Python:
@@ -27,15 +28,15 @@ If you want to run the live SDK, CLI, or Web UI browser tests, also install the 
 mise exec -- scripts/install-jsonschema.sh
 ```
 
-Run the local stack as a regular user.
+Open the local workspace.
 
 ```bash
-target/debug/grad local up -d
+target/debug/grad --profile local ui --no-open
 export GRADIATED_PROFILE=local   # only needed if you already have a Cloud profile
 target/debug/grad doctor
 ```
 
-Use `target/debug/grad local down` to stop it. The local stack registers `test/tiny-qwen3` and `test/tiny-bert` for fast CPU runs without a GPU.
+Use `target/debug/grad ui --stop` to stop it. The SQLite workspace registers `test/tiny-qwen3` and `test/tiny-bert` for fast CPU runs without a GPU.
 
 ## Repo layout
 
@@ -215,6 +216,14 @@ The editor uses the Internal AI Gateway to group related merged PRs and explain 
 Under Settings → Actions → General, keep **Allow GitHub Actions to create and approve pull requests** enabled. The bot dispatches AI review on `main` directly, so the release does not wait for a maintainer to start PR workflows. Once `gradiated-review[bot]` approves the current head, the workflow regenerates the version changes from `main`, checks that only the changelog differs from that result and verifies the notes. It then squash-merges through the normal branch rules, tags the merged commit and dispatches Release. The bot starts the usual main image builds and CI after dispatching Release. Publication does not wait on a second full CI run or a human merge.
 
 If approval is blocked, fix the findings and rerun Draft release. If an approved release failed to merge, resolve outstanding threads and rerun the failed publish job directly. Draft release does not request a second approval on an unchanged head. If another change reached `main` during the merge, the tree comparison stops publication. Inspect intervening changes and correct the version or notes before tagging manually. If the merge succeeded but tagging failed, rerun the publish job. It verifies the recorded squash commit against the approved tree before resuming. If dispatch alone fails, run `gh workflow run release.yml --ref v0.4.0` with the actual tag. Never move a published tag.
+
+### CLI packages
+
+For stable releases, `scripts/cli-packages/build.py` verifies the four CLI archives and builds the npm packages, platform wheels and Nix manifest from their contents. The release includes the npm launcher with versioned GitHub dependencies and an HTML index with hashed wheel links. The website redirects `/grad-cli.tgz` and `/uv/` to these assets on the latest release. To run once, use `uvx --no-index -f https://gradiated.com/uv/ grad-cli --version` or `nix run github:Gradiated/grad/nix -- --version`.
+
+The `nix` branch contains only the generated flake and release metadata. Edit the flake and its lock in `scripts/cli-packages/nix/` on main. The release job updates the distribution branch after GitHub publishes the archives.
+
+Registry publishing is independent of the direct downloads. Use the `release.yml` workflow and `release` environment for trusted publishing. Enable the repository variable `GRAD_CLI_PYPI=true` after registering the PyPI publisher for `grad-cli`. Enable `GRAD_CLI_NPM=true` after bootstrapping the four `@gradiated/cli-{linux,darwin}-{x64,arm64}` packages and then `@gradiated/cli` from the `grad-distributions` artifact's `tarballs/` directory and configuring their npm publishers.
 
 ### Manual releases
 

@@ -943,6 +943,15 @@ async fn promote_run_checkpoint(api: &Api, url: &str) {
         .await;
     assert_eq!(claim["job"]["run"]["id"], id);
     let digest = upload(api, &w, 1, "checkpoint", "sample weights").await;
+    for invalid in [Value::Null, json!(-1), json!(1.5)] {
+        api.worker(
+            &format!("{w}/checkpoints"),
+            json!({"step":1,"upload_id":digest,"tokens_processed":invalid}),
+            422,
+        )
+        .await;
+    }
+
     let saved = api
         .worker(
             &format!("{w}/checkpoints"),
@@ -1088,6 +1097,29 @@ async fn training_claim_recovery(api: &Api, db: &tokio_postgres::Client, artifac
         409,
     )
     .await;
+
+    // A stale worker needs the lease conflict even when its count is invalid.
+    for action in ["checkpoints", "complete"] {
+        api.worker(
+            &format!("/trainer-jobs/{next_id}/{action}"),
+            json!({"attempt":1,"tokens_processed":-1}),
+            409,
+        )
+        .await;
+    }
+
+    // The cancelled lease stays open for a corrected final usage report.
+    api.user(&format!("/runs/{next_id}/cancel"), Value::Null, 200)
+        .await;
+    let complete = format!("/trainer-jobs/{next_id}/complete");
+    for (tokens, code) in [(-1, 422), (1, 200)] {
+        api.worker(
+            &complete,
+            json!({"attempt":2,"status":"cancelled","tokens_processed":tokens}),
+            code,
+        )
+        .await;
+    }
 }
 
 async fn eval_checkpoint(api: &Api, run: &str, checkpoint: &str, digest: &str) {

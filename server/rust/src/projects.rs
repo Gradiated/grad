@@ -10,6 +10,45 @@ use axum::{
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use axum::{
+    routing::{get, put},
+    Router,
+};
+use std::future::Future;
+
+/// Project operations required by the HTTP surface. Neither implementation
+/// exposes a database connection to a route.
+pub(crate) trait Projects: Clone + Send + Sync + 'static {
+    fn list(&self, ws: &str, name: Option<&str>)
+        -> impl Future<Output = Result<Vec<Value>>> + Send;
+    fn create(&self, ws: &str, name: &str) -> impl Future<Output = Result<Option<Value>>> + Send;
+    fn move_run(
+        &self,
+        ws: &str,
+        id: &str,
+        project: &str,
+    ) -> impl Future<Output = Result<bool>> + Send;
+}
+
+impl Projects for grad_store::Store {
+    async fn list(&self, ws: &str, name: Option<&str>) -> Result<Vec<Value>> {
+        Ok(self.projects(ws, name).await?)
+    }
+    async fn create(&self, ws: &str, name: &str) -> Result<Option<Value>> {
+        Ok(self.create_project(ws, name).await?)
+    }
+    async fn move_run(&self, ws: &str, id: &str, project: &str) -> Result<bool> {
+        Ok(self.move_run(ws, id, project).await?)
+    }
+}
+
+pub(crate) fn routes<S: Clone + Send + Sync + 'static, P: Projects>(store: P) -> Router<S> {
+    Router::new()
+        .route("/projects", get(list::<P>).post(create::<P>))
+        .route("/run-projects/{id}", put(move_run::<P>))
+        .with_state(store)
+}
+
 fn valid_name(name: &str) -> Result<&str> {
     grad_core::validate_project_slug(name).map_err(Problem::invalid)
 }
@@ -40,9 +79,9 @@ pub(crate) async fn resolve(
     Ok(project)
 }
 
-pub(super) async fn list(
+async fn list<P: Projects>(
     Query(query): Query<crate::common::List>,
-    State(state): State<AppState>,
+    State(store): State<P>,
     Extension(user): Extension<Principal>,
 ) -> Result<Json<Value>> {
     let ws = user.require("runs:read")?;
@@ -51,7 +90,7 @@ pub(super) async fn list(
     if name.is_some_and(|value| valid_name(value).is_err()) {
         return Ok(Json(json!({"projects": []})));
     }
-    let projects = state.store.projects(ws, name).await?;
+    let projects = store.list(ws, name).await?;
     let mut body = json!({"projects": projects});
     if let Some(name) = name {
         body["matched_name"] = name.into();
@@ -65,15 +104,13 @@ pub(super) struct Create {
     name: String,
 }
 
-pub(super) async fn create(
-    State(state): State<AppState>,
+async fn create<P: Projects>(
+    State(store): State<P>,
     Extension(user): Extension<Principal>,
     Json(body): Json<Create>,
 ) -> Result<(StatusCode, Json<Value>)> {
     let ws = user.require("runs:write")?;
-    let project = state
-        .store
-        .create_project(ws, valid_name(&body.name)?)
+    let project = store.create(ws, valid_name(&body.name)?)
         .await?
         .ok_or_else(|| {
             Problem::new(
@@ -92,20 +129,20 @@ pub(super) struct Move {
     project: String,
 }
 
-pub(super) async fn move_run(
-    State(state): State<AppState>,
+async fn move_run<P: Projects>(
+    State(store): State<P>,
     Extension(user): Extension<Principal>,
     Path(id): Path<String>,
     Json(body): Json<Move>,
 ) -> Result<Json<Value>> {
     let ws = user.require("runs:write")?;
     let name = valid_name(&body.project)?;
-    let matches = state.store.projects(ws, Some(name)).await?;
+    let matches = store.list(ws, Some(name)).await?;
     let project = matches
         .first()
         .ok_or_else(|| Problem::invalid("Unknown project. Check grad projects list."))?;
     let project_id = project["id"].as_str().ok_or_else(Problem::internal)?;
-    if !state.store.move_run(ws, &id, project_id).await? {
+    if !store.move_run(ws, &id, project_id).await? {
         return Err(if id.starts_with("trn_") {
             Problem::missing("trainer", "trainer_not_found", &id)
         } else {

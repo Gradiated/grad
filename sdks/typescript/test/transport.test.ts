@@ -108,7 +108,7 @@ describe("error mapping (tests/fixtures/wire/errors.json)", () => {
     const e = makeAPIError(404, new Headers(), "", cloud);
     expect(e).toBeInstanceOf(errors.FeatureUnavailableError);
     expect([e.status, e.code]).toEqual([404, "cloud_training_unavailable"]);
-    expect(e.message).toContain("grad local up");
+    expect(e.message).toContain("grad --profile local ui --no-open");
     expect(makeAPIError(404, new Headers(), '{"code":"dataset_not_found"}', cloud)).toBeInstanceOf(errors.NotFoundError);
     const other = { ...cloud, url: "https://grad.example.com/v1/datasets" };
     expect(makeAPIError(404, new Headers(), "", other)).toBeInstanceOf(errors.NotFoundError);

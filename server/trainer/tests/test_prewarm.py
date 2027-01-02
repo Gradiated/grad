@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import fcntl
 import io
 import json
 import os
@@ -58,6 +59,10 @@ class PrewarmTests(unittest.TestCase):
     def test_marker_names_what_the_kernels_depend_on(self) -> None:
         versions = {"torch": "2.15.0", "triton": "3.9.0", "fla-core": "0.6.0", "transformers": "5.23.0"}
         name = prewarm.marker_name("NVIDIA H100", versions)
+        with mock.patch("importlib.util.find_spec", return_value=None):
+            reference = prewarm.marker_name("NVIDIA H100", versions)
+        with mock.patch("importlib.util.find_spec", return_value=object()):
+            self.assertNotEqual(reference, prewarm.marker_name("NVIDIA H100", versions))
         self.assertRegex(name, r"^grad-prewarm-[0-9a-f]{16}\.done$")
         self.assertEqual(name, prewarm.marker_name("NVIDIA H100", dict(versions)))
         self.assertNotEqual(name, prewarm.marker_name("NVIDIA B200", versions))
@@ -92,8 +97,14 @@ class PrewarmTests(unittest.TestCase):
             contextlib.redirect_stdout(io.StringIO()) as out,
         ):
             env = {**self.env, "GRAD_WORKER_TOKEN": "gradw_x", "TRAINER_API_KEY": "k", "AWS_SECRET_ACCESS_KEY": "s"}
-            running = prewarm.Prewarm.start("NVIDIA H100", env, device="cuda:1")
-            assert running is not None
+            with tempfile.NamedTemporaryFile() as reservation, open(reservation.name, "ab") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                running = prewarm.Prewarm.start("NVIDIA H100", env, device="cuda:1", compute_fd=lock.fileno())
+                assert running is not None
+                self.addCleanup(running.stop)
+                lock.close()
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(reservation, fcntl.LOCK_EX | fcntl.LOCK_NB)
             package_root = str(Path(prewarm.__file__).resolve().parents[1])
             cmd = spawn.call_args.args[0]
             self.assertEqual(cmd[1:5], ["-I", "-B", "-c", prewarm._ENTRY_POINT])

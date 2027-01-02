@@ -4,7 +4,7 @@ mod transfer;
 use axum::{
     body::Body,
     extract::{Path, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     Extension, Json,
 };
 use flate2::read::MultiGzDecoder;
@@ -21,7 +21,7 @@ use crate::{
     AppState, Principal,
 };
 
-const MAX_BYTES: u64 = 128 * 1024 * 1024;
+pub(crate) const MAX_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_INFLATED: u64 = 256 * 1024 * 1024;
 
 #[derive(Clone)]
@@ -31,7 +31,7 @@ pub(super) struct Uploads {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
-struct Ticket {
+pub(crate) struct Ticket {
     key: String,
     sha: String,
     size: u64,
@@ -64,6 +64,53 @@ impl Uploads {
             .join(sha))
     }
 
+    pub(crate) async fn expire(
+        &self,
+        workspace: &str,
+        age: std::time::Duration,
+    ) -> std::io::Result<()> {
+        let dir = self.directory.join(grad_store::workspace_key(workspace));
+        Self::expire_files(&dir, age, |name| validate_hash(name).is_ok()).await?;
+        // A killed PUT can leave a NamedTempFile in the staging root.
+        Self::expire_files(&self.directory, age, |name| {
+            name.strip_prefix(".tmp").is_some_and(|suffix| {
+                suffix.len() == 6 && suffix.bytes().all(|c| c.is_ascii_alphanumeric())
+            })
+        })
+        .await
+    }
+
+    pub(crate) async fn expire_files(
+        dir: &std::path::Path,
+        age: std::time::Duration,
+        matches: fn(&str) -> bool,
+    ) -> std::io::Result<()> {
+        let mut files = match tokio::fs::read_dir(dir).await {
+            Ok(files) => files,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        while let Some(file) = files.next_entry().await? {
+            if !matches(&file.file_name().to_string_lossy()) {
+                continue;
+            }
+            let meta = match file.metadata().await {
+                Ok(meta) => meta,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
+            if meta.is_file()
+                && meta
+                    .modified()?
+                    .elapsed()
+                    .is_ok_and(|elapsed| elapsed >= age)
+            {
+                tokio::fs::remove_file(file.path()).await?;
+            }
+        }
+        Ok(())
+    }
+
     pub async fn read(
         &self,
         workspace: &str,
@@ -71,13 +118,17 @@ impl Uploads {
         format: Option<&str>,
     ) -> Result<Vec<Value>> {
         let path = self.location(workspace, sha)?;
-        let bytes = tokio::fs::read(path)
-            .await
-            .map_err(|_| Problem::missing("upload", "upload_not_found", sha))?;
         let format = format.unwrap_or("auto").to_owned();
         let sha = sha.to_owned();
         tokio::task::spawn_blocking(move || {
-            if bytes.len() as u64 > MAX_BYTES || hex::encode(Sha256::digest(&bytes)) != sha {
+            let io_error = |error| upload_io_error(error, &sha);
+            let file = std::fs::File::open(path).map_err(io_error)?;
+            let metadata = file.metadata().map_err(io_error)?;
+            if !metadata.is_file() {
+                return Err(Problem::missing("upload", "upload_not_found", &sha));
+            }
+            let bytes = read_inline(file, metadata.len(), &sha)?;
+            if hex::encode(Sha256::digest(&bytes)) != sha {
                 return Err(Problem::invalid(
                     "Staged content does not match the ticket.",
                 ));
@@ -89,7 +140,35 @@ impl Uploads {
     }
 }
 
-fn decode(mut bytes: Vec<u8>, format: &str) -> Result<Vec<Value>> {
+fn upload_io_error(error: std::io::Error, sha: &str) -> Problem {
+    if error.kind() == std::io::ErrorKind::NotFound {
+        Problem::missing("upload", "upload_not_found", sha)
+    } else {
+        Problem::internal()
+    }
+}
+
+fn read_inline(reader: impl Read, size: u64, sha: &str) -> Result<Vec<u8>> {
+    if size > MAX_BYTES {
+        return Err(Problem::invalid(
+            "Local inline processing supports staged uploads up to 128 MiB.",
+        ));
+    }
+    // Read one extra byte to detect growth without buffering the rest.
+    let mut bytes = Vec::with_capacity(size as usize + 1);
+    reader
+        .take(size + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| upload_io_error(error, sha))?;
+    if bytes.len() as u64 != size {
+        return Err(Problem::invalid(
+            "Staged content does not match the ticket.",
+        ));
+    }
+    Ok(bytes)
+}
+
+pub(crate) fn decode(mut bytes: Vec<u8>, format: &str) -> Result<Vec<Value>> {
     if format == "parquet" || (format == "auto" && bytes.starts_with(b"PAR1")) {
         return grad_store::parquet_rows(bytes)
             .map_err(|_| Problem::invalid("Invalid Parquet input."));
@@ -136,6 +215,7 @@ fn decode(mut bytes: Vec<u8>, format: &str) -> Result<Vec<Value>> {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Upload {
+    execution_identity: Option<String>,
     purpose: String,
     filename: String,
     size_bytes: u64,
@@ -145,8 +225,32 @@ pub(super) struct Upload {
 pub(super) async fn ticket(
     State(state): State<AppState>,
     Extension(user): Extension<Principal>,
+    headers: HeaderMap,
     Json(body): Json<Upload>,
 ) -> Result<(StatusCode, Json<Value>)> {
+    let ws = validate_ticket(&user, &headers, &body, |bytes| {
+        state.store.check_model_upload_size(bytes)
+    })?;
+    let key = staging(ws, &body.sha256)?;
+    let ticket = issue(&state, &key, &body.sha256, body.size_bytes, true).await?;
+    Ok((StatusCode::CREATED, Json(ticket)))
+}
+
+fn validate_ticket<'a>(
+    user: &'a Principal,
+    headers: &HeaderMap,
+    body: &Upload,
+    check_checkpoint_size: impl FnOnce(u64) -> std::result::Result<(), grad_store::StoreError>,
+) -> Result<&'a str> {
+    if body
+        .execution_identity
+        .as_deref()
+        .is_some_and(|id| id != user.execution_identity())
+    {
+        return Err(Problem::invalid(
+            "The workspace or account changed before upload.",
+        ));
+    }
     let ws = user.require(match body.purpose.as_str() {
         "dataset_import" => "datasets:write",
         "artifact_import" => "artifacts:write",
@@ -160,9 +264,17 @@ pub(super) async fn ticket(
             "Expected a filename and a non-empty upload of at most 5 GiB.",
         ));
     }
-    let key = staging(ws, &body.sha256)?;
-    let ticket = issue(&state, &key, &body.sha256, body.size_bytes, true).await?;
-    Ok((StatusCode::CREATED, Json(ticket)))
+    // A hint only. Older clients omit it, so publication still checks the staged bytes.
+    if let Some(marker) = headers.get("x-grad-device-checkpoint") {
+        if marker != "1" || body.purpose != "artifact_import" || body.execution_identity.is_none() {
+            return Err(Problem::invalid(
+                "Expected an owner-bound device checkpoint.",
+            ));
+        }
+        user.require("runs:write")?;
+        check_checkpoint_size(body.size_bytes)?;
+    }
+    Ok(ws)
 }
 
 pub(crate) fn staging(ws: &str, sha: &str) -> Result<String> {
@@ -246,7 +358,7 @@ pub(crate) async fn read_records(
 pub(super) async fn receive(
     State(state): State<AppState>,
     Path(token): Path<String>,
-    mut body: Body,
+    body: Body,
 ) -> Result<StatusCode> {
     if !matches!(state.store.objects()?, grad_store::Objects::Local(_)) {
         return Err(invalid());
@@ -256,44 +368,9 @@ pub(super) async fn receive(
         .signers
         .open(&state.store, "PUT", &token)
         .await?;
-    let directory = &state.uploads.directory;
-    tokio::fs::create_dir_all(directory)
-        .await
-        .map_err(|_| Problem::internal())?;
-    let (temp, temp_path) = NamedTempFile::new_in(directory)
-        .map_err(|_| Problem::internal())?
-        .into_parts();
-    let mut file = tokio::fs::File::from_std(temp);
-    let mut remaining = ticket.size;
-    let mut hash = Sha256::new();
-    while let Some(frame) = body.frame().await {
-        let Ok(chunk) = frame
-            .map_err(|_| Problem::invalid("Incomplete upload."))?
-            .into_data()
-        else {
-            continue;
-        };
-        remaining = remaining
-            .checked_sub(chunk.len() as u64)
-            .ok_or_else(|| Problem::invalid("Upload exceeds the ticket's size."))?;
-        hash.update(&chunk);
-        file.write_all(&chunk)
-            .await
-            .map_err(|_| Problem::internal())?;
-    }
-    if remaining != 0 || hex::encode(hash.finalize()) != ticket.sha {
-        return Err(Problem::invalid(
-            "Upload does not match the ticket's size and digest.",
-        ));
-    }
-    file.flush().await.map_err(|_| Problem::internal())?;
-    drop(file);
-    if let Some(key) = ticket.key.strip_prefix("uploads/") {
-        let path = directory.join(key);
-        tokio::fs::create_dir_all(path.parent().ok_or_else(Problem::internal)?)
-            .await
-            .map_err(|_| Problem::internal())?;
-        temp_path.persist(path).map_err(|_| Problem::internal())?;
+    let temp_path = state.uploads.stream(&ticket, body).await?;
+    if ticket.key.starts_with("uploads/") {
+        state.uploads.publish(ticket, temp_path).await?;
     } else {
         state
             .store
@@ -302,6 +379,87 @@ pub(super) async fn receive(
             .await?;
     }
     Ok(StatusCode::OK)
+}
+
+impl Uploads {
+    pub(crate) async fn stream(
+        &self,
+        ticket: &Ticket,
+        mut body: Body,
+    ) -> Result<tempfile::TempPath> {
+        let directory = &self.directory;
+        tokio::fs::create_dir_all(directory)
+            .await
+            .map_err(|_| Problem::internal())?;
+        let (temp, temp_path) = NamedTempFile::new_in(directory)
+            .map_err(|_| Problem::internal())?
+            .into_parts();
+        let mut file = tokio::fs::File::from_std(temp);
+        let mut remaining = ticket.size;
+        let mut hash = Sha256::new();
+        while let Some(frame) = body.frame().await {
+            let Ok(chunk) = frame
+                .map_err(|_| Problem::invalid("Incomplete upload."))?
+                .into_data()
+            else {
+                continue;
+            };
+            remaining = remaining
+                .checked_sub(chunk.len() as u64)
+                .ok_or_else(|| Problem::invalid("Upload exceeds the ticket's size."))?;
+            hash.update(&chunk);
+            file.write_all(&chunk)
+                .await
+                .map_err(|_| Problem::internal())?;
+        }
+        if remaining != 0 || hex::encode(hash.finalize()) != ticket.sha {
+            return Err(Problem::invalid(
+                "Upload does not match the ticket's size and digest.",
+            ));
+        }
+        file.flush().await.map_err(|_| Problem::internal())?;
+        drop(file);
+        Ok(temp_path)
+    }
+    pub(crate) async fn publish(
+        &self,
+        ticket: Ticket,
+        temp_path: tempfile::TempPath,
+    ) -> Result<()> {
+        let path = self.directory.join(
+            ticket
+                .key
+                .strip_prefix("uploads/")
+                .ok_or_else(Problem::internal)?,
+        );
+        tokio::fs::create_dir_all(path.parent().ok_or_else(Problem::internal)?)
+            .await
+            .map_err(|_| Problem::internal())?;
+        temp_path.persist(path).map_err(|_| Problem::internal())?;
+        Ok(())
+    }
+}
+
+impl Upload {
+    pub(crate) fn dataset_ticket(self, ws: &str) -> Result<(Ticket, String)> {
+        if self.purpose != "dataset_import"
+            || !(1..=255).contains(&self.filename.chars().count())
+            || !(1..=MAX_BYTES).contains(&self.size_bytes)
+        {
+            return Err(Problem::invalid(
+                "Expected a dataset upload within the local size limit.",
+            ));
+        }
+        let key = staging(ws, &self.sha256)?;
+        Ok((
+            Ticket {
+                key,
+                sha: self.sha256.clone(),
+                size: self.size_bytes,
+            },
+            self.sha256,
+        ))
+    }
 }
 
 pub(crate) async fn receive_get(
@@ -540,4 +698,96 @@ fn invalid() -> Problem {
         "Invalid transfer ticket",
         "Request a new transfer ticket.",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_owner_bound_device_checkpoints_use_the_final_size_limit_before_signing() {
+        let mut user = Principal {
+            actor: "owner".into(),
+            workspace_name: None,
+            workspace: "workspace".into(),
+            scopes: vec!["artifacts:write".into(), "runs:write".into()],
+        };
+        let mut upload = Upload {
+            purpose: "artifact_import".into(),
+            execution_identity: Some(user.execution_identity()),
+            filename: "archive.tar".into(),
+            size_bytes: 64 * 1024 * 1024 + 1,
+            sha256: "a".repeat(64),
+        };
+        let mut headers = HeaderMap::new();
+        // The encrypted writer is only available in store tests.
+        let reject_large = |bytes| {
+            assert_eq!(bytes, 64 * 1024 * 1024 + 1);
+            Err(grad_store::StoreError::EncryptedModelTooLarge)
+        };
+        assert_eq!(
+            validate_ticket(&user, &headers, &upload, reject_large).unwrap(),
+            "workspace"
+        );
+        headers.insert("x-grad-device-checkpoint", "1".parse().unwrap());
+        let err = validate_ticket(&user, &headers, &upload, reject_large).unwrap_err();
+        assert_eq!(err.status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(err.code(), "encrypted_model_too_large");
+        assert!(validate_ticket(&user, &headers, &upload, |_| Ok(())).is_ok());
+        user.scopes.pop();
+        assert_eq!(
+            validate_ticket(&user, &headers, &upload, |_| unreachable!())
+                .unwrap_err()
+                .status,
+            StatusCode::FORBIDDEN
+        );
+        upload.execution_identity = None;
+        assert_eq!(
+            validate_ticket(&user, &headers, &upload, |_| unreachable!())
+                .unwrap_err()
+                .status,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+    }
+
+    #[tokio::test]
+    async fn missing_or_non_file_staging_paths_report_upload_not_found() {
+        let root = tempfile::tempdir().unwrap();
+        let uploads = Uploads::new(root.path().to_owned());
+        let sha = "a".repeat(64);
+        for directory in [false, true] {
+            if directory {
+                std::fs::create_dir_all(uploads.location("w", &sha).unwrap()).unwrap();
+            }
+            let error = uploads.read("w", &sha, None).await.unwrap_err();
+            assert_eq!(error.status, StatusCode::NOT_FOUND);
+            assert_eq!(error.code(), "upload_not_found");
+        }
+    }
+
+    #[test]
+    fn inline_storage_failures_do_not_report_a_missing_upload() {
+        struct Broken;
+        impl Read for Broken {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("simulated disk failure"))
+            }
+        }
+        let error = read_inline(Broken, 1, "fixture").unwrap_err();
+        assert_eq!(error.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(error.code(), "internal_error");
+        assert!(!error.detail().contains("simulated disk failure"));
+    }
+
+    #[test]
+    fn inline_read_checks_size_before_reading_and_bounds_growth() {
+        let mut input = &b"abcdef"[..];
+        let error = read_inline(&mut input, MAX_BYTES + 1, "fixture").unwrap_err();
+        assert_eq!(error.status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(input, b"abcdef");
+        assert!(read_inline(&mut input, 2, "fixture").is_err());
+        assert_eq!(input, b"def");
+        assert_eq!(read_inline(input, 3, "fixture").unwrap(), b"def");
+        assert!(read_inline(input, 4, "fixture").is_err());
+    }
 }

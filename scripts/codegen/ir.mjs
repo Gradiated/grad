@@ -232,6 +232,7 @@ export const normalizeSchema = (schema, where, schemas) => {
     case "string":
       return withMeta({ k: "prim", t: schema.format === "binary" ? "binary" : "string", ...(schema.format ? { format: schema.format } : {}) });
     case "integer":
+      return withMeta({ k: "prim", t: type, ...(schema.format ? { format: schema.format } : {}) });
     case "number":
     case "boolean":
       return withMeta({ k: "prim", t: type });
@@ -431,7 +432,15 @@ export const buildIR = (spec) => {
       // `Idempotency-Key` is transport policy, not a method argument: the SDK
       // transports generate one per logical call and reuse it across retries.
       const idempotent = params.some((p) => p.in === "header" && p.name.toLowerCase() === IDEMPOTENCY_HEADER);
-      const headerParams = params.filter((p) => p.in === "header" && p.name.toLowerCase() !== IDEMPOTENCY_HEADER).map(toParam);
+      // Optional transport hints use Go WithHeader and TypeScript options.headers.
+      // Adding a positional params argument would break existing callers.
+      const headers = params.filter((p) => p.in === "header" && p.name.toLowerCase() !== IDEMPOTENCY_HEADER);
+      const asOption = (p) => !p.required && p["x-request-option"] === true;
+      const headerParams = headers.filter((p) => !asOption(p)).map(toParam);
+      const requestOptions = headers.filter(asOption).map(({ name, schema }) => {
+        if (schema?.type !== "string") throw new Error(`${where}: request option '${name}' must be a string header.`);
+        return { name, schema };
+      });
       const segments = routePath.split(TEMPLATE_PARAM_RE);
 
       operations.push({
@@ -449,6 +458,7 @@ export const buildIR = (spec) => {
         pathParams,
         queryParams,
         headerParams,
+        requestOptions,
         body: buildBody(op, where, rawSchemas),
         response: buildResponse(op, where, rawSchemas),
       });
@@ -474,6 +484,7 @@ export const extractOperations = (spec) =>
     tags: op.tags,
     internal: op.internal,
     idempotent: op.idempotent,
+    requestOptions: op.requestOptions,
     hasBody: op.body !== null,
     bodyRequired: Boolean(op.body?.required),
     isBinary: op.response.kind === "binary",

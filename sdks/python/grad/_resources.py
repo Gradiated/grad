@@ -241,7 +241,10 @@ class Datasets(_Resource):
         """
         h.check_slug(name, "dataset name")
         if h.is_path_like(records):
-            job = self.import_file(name, records, connector=connector, format=format)  # type: ignore[arg-type]
+            job = self.import_file(
+                name, records, connector=connector, format=format,  # type: ignore[arg-type]
+                metadata=metadata, idempotency_key=idempotency_key,
+            )
             job.wait(timeout=timeout)
             return self.get(name)
         if isinstance(records, (str, bytes, Mapping)):
@@ -345,7 +348,13 @@ class Datasets(_Resource):
                     )
             return Dataset.from_api(last_resp, self._client)
 
-    def import_file(self, name: str, path: str | os.PathLike[str], *, connector: str = "auto", format: str = "auto") -> ImportJob:
+    def import_file(
+        self, name: str, path: str | os.PathLike[str], *,
+        connector: str = "auto",
+        format: str = "auto",
+        metadata: Mapping[str, Any] | None = None,
+        idempotency_key: str | None = None,
+    ) -> ImportJob:
         """Upload a local file and start a server-side import job (``.wait()`` on the result)."""
         file_path = Path(path).expanduser()
         h.check_slug(name, "dataset name")
@@ -362,7 +371,10 @@ class Datasets(_Resource):
                 timeout=max(self._client._transport.timeout, 300.0),
             )
         source = {"kind": "upload", "upload_id": ticket["upload_id"], "format": fmt}
-        return ImportJob.from_api(self._wire.create_dataset_import(name, {"source": source, "connector": connector}), self._client)
+        body: dict[str, Any] = {"source": source, "connector": connector}
+        if metadata is not None:
+            body["metadata"] = dict(metadata)
+        return ImportJob.from_api(self._wire.create_dataset_import(name, body, idempotency_key=idempotency_key), self._client)
 
     def from_hf(
         self,
@@ -1911,7 +1923,7 @@ class Evals(_Resource):
 
             body["baseline_eval"] = _baseline_eval(self._client, baseline_eval)
         if local is not None and local.local_scorers and dataset is not None:
-            sample = next(iter(self._client.datasets.records(dataset, limit=1)), None)
+            sample = next(iter(self._client.datasets.records(dataset, version=dataset_version, limit=1)), None)
             if sample is not None:
                 local.dry_run(sample)
         ev = Eval.from_api(self._wire.create_eval(body, idempotency_key=idempotency_key), self._client)
@@ -2052,6 +2064,9 @@ class Evals(_Resource):
 
         The wait deadline bounds polling and login. A local scorer can finish
         its work, and a score submission started in time gets its HTTP timeout.
+
+        Raises :class:`grad.EvalFailedError` for ``failed`` and ``cancelled`` evals (unless
+        ``raise_on_failure=False``) and :class:`grad.WaitTimeoutError` after ``timeout`` seconds.
         """
         deadline = self._deadline(timeout)
         backoff = h.Backoff(poll_interval)
@@ -2075,8 +2090,13 @@ class Evals(_Resource):
                     except (LoginUnavailable, PollWriteResponseError):
                         pass  # Check which scores are still missing on the next poll.
                 elif ev.status in TERMINAL_EVAL_STATUSES:
-                    if ev.status == "failed" and raise_on_failure:
-                        raise EvalFailedError(f"Eval {ev.id} ({ev.name}) failed: {ev.error or 'no error reported'}", resource=ev, error=ev.error)
+                    if ev.status != "completed" and raise_on_failure:
+                        raise EvalFailedError(
+                            f"Eval {ev.id} ({ev.name}) ended {ev.status}: {ev.error or 'no error reported'}",
+                            resource=ev,
+                            error=ev.error,
+                            code=f"eval_{ev.status}",
+                        )
                     ev._local_rubric = rubric
                     return ev
             if self._expired(deadline):
@@ -2510,8 +2530,6 @@ class Media(_Resource):
                     request_id=resp.headers.get("x-request-id"),
                 ) from None
             return MediaObject.from_api(parsed, self._client)
-
-        import base64
 
         payload = {"kind": resolved_kind, "mime": resolved_mime, "data": base64.b64encode(raw_bytes).decode("ascii")}
         return MediaObject.from_api(self._wire.upload_media(payload), self._client)

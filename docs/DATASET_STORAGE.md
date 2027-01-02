@@ -31,6 +31,231 @@ with a pure-JS Parquet reader (`hyparquet`) using S3 range reads.
 - JSONL exists only at the edges: push, import and download. Downloads default to JSONL and
   take `format="parquet"`.
 
+## Optional Cloud storage for inline parts
+
+A trusted Cloud caller can inject `WorkspaceObjects` with `Store::with_workspace_objects`
+on an isolated store. Auth-only stores reject this at setup. No server configuration enables it. The adapter handles encryption
+and authentication outside Grad. It receives the workspace UUID, object kind, lowercase
+SHA-256 and length of the plaintext Parquet bytes. Reads also require the workspace key
+version and immutable S3 version ID returned by the write.
+
+Only an explicit `Store::push_encrypted_batch` starts encrypted writes to a dataset.
+Installing the adapter leaves ordinary pushes, training snapshots and worker imports
+unchanged. Wait for pending versions and active consumers, including eval writebacks,
+to finish before opting in. Replaying a plaintext batch through the encrypted
+writer returns a conflict. An existing plaintext part cannot serve as proof
+of encrypted publication. Migrate existing parts separately.
+Once a dataset has encrypted parts, every new inline part must use the adapter.
+Worker imports, provider syncs and evals are rejected before queueing. A scheduled
+sync pauses its source without blocking other sources.
+The writer checks the combined preview budget (100,000 rows, 32 MiB stored and
+32 MiB decoded) before publishing an object. Exceeding the limit returns
+HTTP 422 with code `encrypted_dataset_too_large`.
+
+For these parts, `grad_dataset_parts.key` holds `/encrypted/v1/` followed by a JSON
+reference. The leading slash excludes it from regular object access and signing.
+The row digest still identifies records for deduplication. The records endpoint can
+read mixed histories. Missing adapters, invalid references, and mismatched plaintext
+fail the read. A missing pinned object or failed integrity check is an invalid
+part internally. The API returns a generic internal error to avoid exposing
+storage details. Each adapter read or write times out after ten seconds and
+returns unavailable. Initial encrypted pushes, later pushes, inline imports
+and direct record appends to encrypted datasets share the same history limits.
+Each write starts with 15 seconds for history catalog queries and verified
+object fetches, plus 100 ms per active part with a storage key. The allowance
+for starting a read is capped at 45 seconds. Parquet decoding, merging,
+encoding and the final projected-size check are outside that budget.
+PostgreSQL limits each history query and the projected-size check to two
+seconds or the session's shorter timeout.
+The writer restores the previous transaction setting before staging. Part
+insertion, metadata updates and commit use the original database limits.
+Internal evaluation score updates keep their existing per-operation timeouts.
+
+Pool checkout, the ten-second upload and both cleanup intent queries have
+independent limits. Each intent insert or delete has a two-second client
+deadline. The writer claims the intent with a transactional delete before
+upload. A locked intent or conflicting table lock returns HTTP 503 before
+any object bytes are sent. This includes evaluation score writes so that
+an evaluation completing under contention can roll back atomically without
+waiting on maintenance while holding dataset locks. The adapter must enforce
+any earlier grant expiry.
+
+Each append writes only the incoming batch. It still reads the active parts
+in order to merge feedback and calculate the visible count. Only successful
+history operations count toward the aggregate budget. A final read that
+finishes within its own deadline can use up the allowance and still succeed.
+If another history read is needed after that, the write returns HTTP 422
+with `encrypted_history_budget_exceeded` before upload. Avoid automatic
+retries. Check storage latency first. If the limit persists,
+shorten the active history or move the records to a new encrypted dataset.
+
+Before opting in a dataset, check that its history fits its own allowance.
+For example, 20 active parts with storage keys allow 17 seconds of history
+I/O. The 45-second cap applies from 300 such parts. A legacy plaintext read can
+use the remaining allowance, with a ten-second minimum. This can hold
+the dataset lock for up to 45 seconds on one stalled read. Encrypted
+transfers retain their ten-second limit. The history budget plus a final
+wait can take up to 55 seconds. Allow extra time for locks, decoding,
+encoding, upload and publication. A push can commit after the default
+60-second SDK timeout. Reuse the same idempotency key on retry.
+
+A transfer, catalog or PostgreSQL statement timeout during history reads
+or the projected-size check returns HTTP 503 even for long histories.
+On encrypted pushes, a failed connection or a disconnect before response
+headers during a legacy S3 read also returns 503. An HTTP error response
+from S3 follows the normal storage error handling. Use bounded retries
+with backoff. If connection failures persist, check the endpoint, DNS and
+TLS configuration. A slow operation can keep hitting its individual
+timeout before the aggregate budget runs out.
+
+Appending neither compacts nor migrates earlier versions. Any pre-existing
+plaintext remains. New native ingest parts keep increasing sequence numbers
+across Arrow batches. Published versions retain their existing traversal
+order so cursors and resumed evaluation task indexes stay valid. Older native
+parts can have repeated sequence numbers across batches. Reordering those
+parts would also change which duplicate records and scores win on read.
+Rebuilt snapshot plans retain the original numbering within each 16,384-row
+batch. This keeps the base file's size and object key stable when another
+replica refreshes a signed URL during an upgrade. Workers read these base
+rows in physical file order, independent of sequence numbers.
+
+Converting a legacy JSONL part with more than 16,384 rows can produce
+different Parquet bytes and a different object key.
+Conversion retries check the original JSONL key and part ID before
+updating the catalog. Use the key recorded in the published plan or catalog
+when reading an existing version.
+
+PostgreSQL retains the visible record count for each ready version after merging
+updates. Reading that count, readiness or version needs no object access. Dataset
+names, arbitrary dataset metadata and object sizes and digests also remain visible
+in the catalog. Treat user-supplied metadata as potentially sensitive. Do not copy
+row payloads or row attributes there to accelerate queries.
+
+Filtered counts and folds need the underlying Parquet data. DuckDB cannot read these
+encrypted objects directly. Keep encrypted writes disabled for production until
+authorized workers can read pinned Parquet through a trusted decrypting reader,
+protect temporary spill and encrypt derived output. Worker folds, training plans
+and exports currently reject encrypted parts.
+
+Before upload, the writer commits a unique `/encrypted/pending/` entry to
+`grad_content_cleanup` with the workspace, kind, length and digest. Budget up to two
+extra PostgreSQL connections per encrypted writer pool. They open on demand
+and are shared by all clones, independently of publishing transactions.
+The two-second insert timeout starts after the pool supplies a connection.
+The intent deletion commits only with the version reference.
+A failed upload, lost response, publication timeout or rollback leaves a
+pending entry. Legacy maintenance skips both pending entries and deleted
+encrypted version references because their queue deadlines are infinite.
+No automatic cleanup currently processes these entries. An uploaded object
+can remain in storage indefinitely.
+
+Before rollout, the trusted Cloud storage service must reconcile these entries.
+A failed intent claim can leave an entry without an upload. Clear such an
+entry only after verifying that no upload started or can still start for
+that attempt. A missing response alone cannot establish this.
+For uploads, the reconciler must match the workspace, kind, digest and
+length to the upload result, identify the exact immutable version, and rule
+out in-flight publications and live references, including retries of the
+same content. If the version
+or ownership is uncertain, keep the entry and the object. Age alone cannot
+establish that a version is safe to delete. Only clear an orphan's entry
+after confirming the exact version is gone. Never send these entries to
+legacy path-based deletion.
+
+## Model storage on the same isolated store
+
+Installing the reader leaves existing artifact and checkpoint writers unchanged.
+Only store tests can enable encrypted model publication. The
+`Store::with_encrypted_model_writes` constructor is excluded from normal builds
+until workers can restore encrypted checkpoints. In these tests, training
+results, artifact imports, trainer exports and
+run, trainer and device checkpoints store immutable references in
+`grad_artifacts.storage_key`. The same pending entries protect model uploads.
+Dataset writes claim the entry before uploading. Model writes can upload
+before acquiring a job lock, then claim the entry in the transaction that
+publishes the verified version. If that claim fails, the entry remains for
+reconciliation.
+A trainer retry at the same sequence reuses the first live checkpoint
+even if repacking produces different bytes. Closing the trainer makes that
+checkpoint permanent. If the save has expired, closing the trainer publishes
+a new checkpoint and leaves the old one expired. Racing uploads can leave a
+pending entry for reconciliation. The catalog digest and size describe the
+actual bundle. The port buffers whole objects. On this
+store, worker tickets for published bundles over 64 MiB return HTTP 422.
+An interactive trainer skips an oversized autosave with a warning and keeps
+running. An oversized explicit save fails that operation. Parking and closing
+require current state, so the trainer reports failure if the required checkpoint
+exceeds the limit.
+Device checkpoints and device model archives use the same `artifact_import`
+staging ticket and execution identity check. The Rust SDK marks checkpoint
+tickets with `X-Grad-Device-Checkpoint: 1` so this store rejects oversized
+checkpoints before issuing a PUT URL. The CLI keeps the local recovery
+file. Older clients or servers can still stage the file before rejection.
+Checkpoint publication checks the staged size before reading the bytes.
+For both device and registered worker results, the 64 MiB limit applies
+to the repacked model. The importer can remove files from the original archive.
+An oversized repacked model fails the import. The device or registered run
+keeps its completed training status and reports the publication failure and
+import ID in its error field. For managed runs, an oversized required final
+bundle fails the run. Oversized exports and imports fail without retrying.
+A budget or balance stop retains its status and reason
+when the optional final bundle is too large. A staged size or digest mismatch
+fails an artifact import with `invalid_artifact`. For checkpoints it returns
+HTTP 422 so workers can distinguish bad data from a lost lease. The same
+size limit applies when promoting a legacy checkpoint through the encrypted
+writer. Legacy downloads and ordinary self-hosted writes keep streaming.
+
+Authenticated artifact downloads and owner-authorized device restores check
+the reference against the workspace, kind, digest and size before returning
+verified bytes. Each process permits four such responses at a time (up to
+256 MiB of verified payload). A slot stays occupied through the last buffer
+slice. A separate four-slot limit covers encrypted model staging from the
+first read through upload. A cancelled blocking read keeps its slot until
+it exits. Both limits reject excess requests with HTTP 503
+before fetching the object. These bounds exclude transport and adapter overhead.
+
+Encrypted training checkpoint registration checks the lease before staging
+and again under the job lock before publication. The 30-second staging
+deadline covers the size lookup, one verified body read and the upload.
+A retry for the same attempt, step and digest can reuse the recorded
+checkpoint even after the staging object is gone. Import and promotion still
+hold row locks during bounded storage I/O and check the lease or expiry
+again before commit. Losing the lease leaves the unpublished upload for
+reconciliation. Promotion requires the model writer
+for an encrypted source. It reads the pinned checkpoint and writes a new
+artifact version, even for identical bytes. On an opted-in store, promotion
+of a legacy run checkpoint verifies its job path and contents before publication.
+
+Encrypted references cannot be used for download tickets, serving pins or
+worker URLs, including resume and base-model downloads. Continued training
+rejects an encrypted base at planning and enqueue time. If the base becomes
+unsupported later, the claim fails that run so the next poll can advance.
+An active attempt can keep running after saving an encrypted checkpoint.
+If a preemption or lost lease leaves retries, the run stays queued with
+the latest encrypted checkpoint pinned. The scheduler skips the run and
+counts it as blocked. The run exposes the reason in `queue_message` and
+leaves the workspace queue slot free. It can be cancelled and does not
+request another GPU or rewind to an older plaintext checkpoint. Repeated
+resume requests leave the hold intact. Authenticated checkpoint delivery
+and releasing these holds are required before enabling the writer.
+For interactive trainers, an older autosave cannot replace current state
+on drain because acknowledged updates may be missing.
+
+Checkpoint expiry records immutable references for trusted reconciliation.
+On versioned stores, published encrypted run and interactive trainer
+checkpoints and live trainer exports qualify only the staging key matching
+the recorded workspace, job, attempt and digest for legacy version cleanup.
+The orphan and live-reference checks still apply. Version purge waits for
+the run or trainer to finish, except for a queued run waiting for secure
+resume. Its published encrypted checkpoint already preserves the bytes, so
+the matching staging upload can be purged while it waits. Unpublished
+uploads need separate cleanup.
+
+There is no startup wiring. Upload staging and temporary files still contain
+plaintext. Before rollout, Cloud needs a service adapter, protected staging,
+streaming for larger bundles, trusted worker and serving delivery, and cleanup
+of expired, unreferenced and failed-publication versions.
+
 ## Records and the merge rule
 
 A `DatasetRecord` (`spec/openapi.yaml`) can include versioned provider data in
@@ -470,6 +695,25 @@ keeps a JSONL path.
 | Object missing | Reads of that file fail. | `410 dataset_part_missing`. A fold that can't read an input fails, leaving the catalog unchanged. |
 | Concurrent pushes waiting for folds | Each push frees its body slot before waiting and polls one row. | Fold claims are never queued behind waiting pushes (tested). |
 | DuckDB memory on a big bucket | Fold fails. | `memory_limit` plus spill to the job dir; one bucket per query. |
+
+For a fold marked `Invalid dataset input`, verify the job workspace and dataset
+against the catalog. Check the original object owner and digest against a trusted
+manifest or backup. Have the catalog owner restore only verified references for
+that workspace. If provenance is unclear, reingest from a verified source into a
+new dataset. Never relabel a foreign object or disable key checks. Recovery
+retries pending versions automatically with a per-workspace, per-dataset backoff
+of one minute, doubling up to an hour. Each failed retry adds a job until
+the reference is repaired.
+
+A fold job holds the unique active slot for its dataset. Claims reject a
+workspace mismatch before planning. Recovery also retires a mismatched job
+after ten minutes unclaimed and any active lease expires. A URL refresh
+rejects invalid input without closing the lease. At completion a changed
+plan can appear as a result mismatch. Check ownership in all three cases.
+
+Exports from both the original worker and the server store files under
+`ws/{encoded workspace}/jobs/{job ID}/{successful attempt}/{SHA-256}`.
+Keep that exact attempt when restoring an export from backup.
 
 ## Not in v1 (future work)
 

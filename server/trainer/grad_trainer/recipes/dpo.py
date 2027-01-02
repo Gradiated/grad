@@ -108,8 +108,12 @@ class DPOTask(TorchTask):
         self.dropped = 0  # _encode_all adds pairs with nothing left to train
         dropped = [0]
         with setup_step("tokenize"):
-            self.train_pairs, self.train_media = self._encode_all(iter_pairs(train, dropped))
-            self.eval_pairs, self.eval_media = self._encode_all(iter_pairs(held_out, dropped))
+            self.train_pairs, self.train_media = self._encode_all(
+                iter_pairs(train, dropped, rule_version=spec.rule_version)
+            )
+            self.eval_pairs, self.eval_media = self._encode_all(
+                iter_pairs(held_out, dropped, rule_version=spec.rule_version)
+            )
         self.dropped += dropped[0]
         if not self.train_pairs:
             raise RecipeDataError(

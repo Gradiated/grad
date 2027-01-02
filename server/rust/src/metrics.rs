@@ -13,9 +13,9 @@ use futures_util::future::{BoxFuture, FutureExt, Shared};
 use grad_store::{
     billing::UsageBacklog,
     metrics::{
-        Histogram, JobOutcomes, JobTimings, Queries, Snapshot, CHECKPOINT_REASONS,
+        Histogram, JobOutcomes, JobTimings, Queries, Snapshot, StorageOps, CHECKPOINT_REASONS,
         CLAIM_LATENCY_BUCKETS, JOB_DURATION_BUCKETS, JOB_ERROR_CODES, KINDS, REACHABLE_OUTCOMES,
-        STATES,
+        STATES, STORAGE_DURATION_BUCKETS,
     },
     Store,
 };
@@ -34,14 +34,16 @@ use std::{
 use subtle::ConstantTimeEq;
 use time::OffsetDateTime;
 
-struct Settings {
+pub(crate) struct Settings {
     token: Option<[u8; 32]>,
     by_workspace: bool,
     port: Option<u16>,
 }
 
 impl Settings {
-    fn read(value: impl Fn(&str) -> Option<String>) -> Result<Option<Self>, ServerError> {
+    pub(crate) fn read(
+        value: impl Fn(&str) -> Option<String>,
+    ) -> Result<Option<Self>, ServerError> {
         let flag = |name, default| match value(name).as_deref() {
             Some("true" | "1") => Ok(true),
             Some("false" | "0") => Ok(false),
@@ -59,13 +61,28 @@ impl Settings {
                     .ok_or(Invalid("METRICS_PORT must be between 1 and 65535"))
             })
             .transpose()?;
-        let token = value("METRICS_TOKEN")
-            .filter(|s| !s.is_empty())
-            .map(|s| Sha256::digest(s).into());
+        let raw_token = value("METRICS_TOKEN").filter(|s| !s.is_empty());
+        let token = raw_token.as_deref().map(str::trim);
+        if token == Some("") {
+            return Err(Invalid("METRICS_TOKEN cannot contain only whitespace."));
+        }
+        let by_workspace = flag("METRICS_WORKSPACE_LABEL", false)?;
+        // Only a dedicated listener may serve anonymous scrapes.
+        if port.is_none() && token.is_none() {
+            const MISSING: &str =
+                "Set METRICS_TOKEN for API-port scrapes or METRICS_PORT for a dedicated listener.";
+            if value("METRICS_ENABLED").is_some() {
+                return Err(Invalid(MISSING));
+            }
+            eprintln!(
+                "Metrics disabled. {MISSING} Set METRICS_ENABLED=false to silence this warning."
+            );
+            return Ok(None);
+        }
         Ok(Some(Self {
             port,
-            token,
-            by_workspace: flag("METRICS_WORKSPACE_LABEL", false)?,
+            token: token.map(|s| Sha256::digest(s).into()),
+            by_workspace,
         }))
     }
 }
@@ -278,9 +295,10 @@ pub(crate) fn attach(
     store: Store,
     billing: Arc<crate::billing::Billing>,
     health: Arc<crate::maintenance::Health>,
-) -> Result<Listeners, ServerError> {
-    let Some(settings) = Settings::read(|key| std::env::var(key).ok())? else {
-        return Ok((app, None));
+    settings: Option<Settings>,
+) -> Listeners {
+    let Some(settings) = settings else {
+        return (app, None);
     };
     let port = settings.port;
     let probe = Arc::new(Probe::default());
@@ -303,10 +321,10 @@ pub(crate) fn attach(
         .route("/metrics/queue", get(queue))
         .route_layer(middleware::from_fn_with_state(state.clone(), authorize))
         .with_state(state);
-    Ok(match port {
+    match port {
         Some(port) => (app, Some((port, metrics))),
         None => (app.merge(metrics), None),
-    })
+    }
 }
 
 async fn authorize(State(state): State<Arc<Metrics>>, req: Request, next: Next) -> Response {
@@ -315,7 +333,8 @@ async fn authorize(State(state): State<Arc<Metrics>>, req: Request, next: Next) 
         let valid = headers
             .next()
             .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.split_once(' '))
+            .and_then(|s| s.split_once([' ', '\t']))
+            .map(|(scheme, token)| (scheme, token.trim()))
             .filter(|(scheme, token)| scheme.eq_ignore_ascii_case("bearer") && !token.is_empty())
             .is_some_and(|(_, token)| bool::from(expected.ct_eq(&Sha256::digest(token))));
         if !valid || headers.next().is_some() {
@@ -369,7 +388,8 @@ struct Filter {
     kinds: Option<String>,
 }
 
-fn depth(sample: &Sample, filter: &str) -> Value {
+fn depth(sample: &Sample, kinds: Option<&str>) -> Value {
+    let filter = kinds.unwrap_or("train,import");
     let mut desired = BTreeSet::new();
     for kind in filter.split(',').map(str::trim) {
         match kind {
@@ -403,10 +423,7 @@ async fn queue(
         .current(QUEUE_BUDGET)
         .await
         .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-    Ok(Json(depth(
-        &snapshot,
-        filter.kinds.as_deref().unwrap_or("train,import"),
-    )))
+    Ok(Json(depth(&snapshot, filter.kinds.as_deref())))
 }
 
 fn label(s: &str) -> String {
@@ -427,6 +444,11 @@ fn process_metrics(requests: &Requests) -> String {
         out,
         "# TYPE grad_http_requests_total counter\ngrad_http_requests_in_flight {}",
         requests.active.load(Ordering::Relaxed)
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE grad_access_audit_lost_total counter\ngrad_access_audit_lost_total {}",
+        crate::access_audit::LOST_TOTAL.load(Ordering::Relaxed)
     );
     if let Ok(totals) = requests.totals.lock() {
         for ((method, route, status), (count, sum)) in totals.iter() {
@@ -456,12 +478,19 @@ fn format_metrics(sample: &Sample, requests: &Requests, now: Instant) -> String 
         .as_secs_f64();
     let age = |seconds: Option<f64>| seconds.map_or(0., |s| (s + late).max(0.));
     let mut out = process_metrics(requests);
-    let _ = writeln!(out, "# TYPE grad_jobs gauge\n# TYPE grad_jobs_open gauge");
+    let _ = writeln!(out, "# TYPE grad_jobs gauge\n# TYPE grad_jobs_open gauge\n# TYPE grad_queued_gpu_memory_gb gauge");
     // Written with no samples too, so tests/metrics.rs sees every family the
     // alerts and dashboard read. The source families below are too.
     let _ = writeln!(out, "# TYPE grad_worker_phase gauge");
     for (name, k) in &sample.data.kinds {
         let _ = writeln!(out, "grad_jobs_open{{kind=\"{name}\"}} {}", k.open);
+        if matches!(name.as_str(), "train" | "trainer") {
+            let _ = writeln!(
+                out,
+                "grad_queued_gpu_memory_gb{{kind=\"{name}\"}} {}",
+                k.queued_gpu_gb
+            );
+        }
         for status in STATES {
             let _ = writeln!(
                 out,
@@ -867,6 +896,66 @@ fn timing_metrics(body: &mut String, timings: &JobTimings) {
     }
 }
 
+/// Each op the backend can call starts at 0, so the first failure after a
+/// restart raises the error rate GradStorageErrors reads.
+fn with_zero_storage(
+    mut ops: StorageOps,
+    reachable: impl IntoIterator<Item = &'static str>,
+) -> StorageOps {
+    for op in reachable {
+        ops.durations
+            .entry(op)
+            .or_insert_with(|| Histogram::new(STORAGE_DURATION_BUCKETS));
+        ops.errors.entry(op).or_default();
+        ops.cancelled.entry(op).or_default();
+    }
+    ops
+}
+
+fn storage_metrics(body: &mut String, ops: &StorageOps) {
+    family(
+        body,
+        "grad_storage_operation_duration_seconds",
+        "histogram",
+        "Object storage operation duration, by operation.",
+    );
+    for (op, duration) in &ops.durations {
+        let labels = format!("op=\"{}\"", label(op));
+        histogram(
+            body,
+            "grad_storage_operation_duration_seconds",
+            &labels,
+            duration,
+        );
+    }
+    family(
+        body,
+        "grad_storage_operation_errors_total",
+        "counter",
+        "Object storage operations that failed, by operation.",
+    );
+    for (op, count) in &ops.errors {
+        let _ = writeln!(
+            body,
+            "grad_storage_operation_errors_total{{op=\"{}\"}} {count}",
+            label(op)
+        );
+    }
+    family(
+        body,
+        "grad_storage_operations_cancelled_total",
+        "counter",
+        "Object storage operations whose caller stopped waiting before they finished, by operation. They're left out of grad_storage_operation_duration_seconds.",
+    );
+    for (op, count) in &ops.cancelled {
+        let _ = writeln!(
+            body,
+            "grad_storage_operations_cancelled_total{{op=\"{}\"}} {count}",
+            label(op)
+        );
+    }
+}
+
 fn price_metrics(body: &mut String, age: Option<Duration>) {
     gauge(body, "grad_price_list_confirmed", u8::from(age.is_some()));
     // A replica that cannot price work must never look freshest in max(age).
@@ -927,6 +1016,11 @@ async fn scrape(State(state): State<Arc<Metrics>>, headers: HeaderMap) -> Respon
     timing_metrics(
         &mut body,
         &with_zero_timings(grad_store::metrics::job_timings()),
+    );
+    let reachable = state.store.objects().ok().into_iter().flat_map(|o| o.ops());
+    storage_metrics(
+        &mut body,
+        &with_zero_storage(grad_store::metrics::storage_ops(), reachable),
     );
     let health = &state.health;
     gauge(
@@ -1082,9 +1176,9 @@ mod tests {
             failures: [(("train".into(), "sft".into(), "job_error".into()), 3)].into(),
         });
         // Train: 9 recipes, 5 statuses and 3 codes. Eval: 3 and 3.
-        // Import: 2 and 4. Sync and dataset: 2 and 2. Trainer: 2 and 1.
+        // Import: 2 and 5. Sync: 2 and 3. Dataset: 2 and 2. Trainer: 2 and 1.
         assert_eq!(outcomes.durations.len(), 9 * 5 + 3 + 2 * 4);
-        assert_eq!(outcomes.failures.len(), 9 * 3 + 3 + 4 + 2 + 2 + 1);
+        assert_eq!(outcomes.failures.len(), 9 * 3 + 3 + 5 + 3 + 2 + 1);
         let mut body = String::new();
         job_metrics(&mut body, &outcomes);
         for line in [
@@ -1093,6 +1187,8 @@ mod tests {
             r#"grad_job_duration_seconds_bucket{kind="sync",recipe_kind="none",status="failed",le="+Inf"} 0"#,
             r#"grad_job_failures_total{kind="train",recipe_kind="sft",error_code="job_error"} 3"#,
             r#"grad_job_failures_total{kind="eval",recipe_kind="none",error_code="attempts_exhausted"} 0"#,
+            r#"grad_job_failures_total{kind="import",recipe_kind="none",error_code="preemptions_exhausted"} 0"#,
+            r#"grad_job_failures_total{kind="sync",recipe_kind="none",error_code="preemptions_exhausted"} 0"#,
             // The TypeScript server's help, word for word.
             "# HELP grad_job_failures_total Jobs that ended failed, by kind, recipe and error code \
              (attempts_exhausted, preemptions_exhausted, invalid_artifact, source_unavailable, job_error).",
@@ -1300,11 +1396,96 @@ mod tests {
     }
 
     #[test]
+    fn storage_series_start_at_zero_with_the_typescript_buckets() {
+        let mut body = String::new();
+        storage_metrics(&mut body, &StorageOps::default());
+        assert_eq!(
+            body,
+            "# HELP grad_storage_operation_duration_seconds Object storage operation duration, by operation.\n\
+             # TYPE grad_storage_operation_duration_seconds histogram\n\
+             # HELP grad_storage_operation_errors_total Object storage operations that failed, by operation.\n\
+             # TYPE grad_storage_operation_errors_total counter\n\
+             # HELP grad_storage_operations_cancelled_total Object storage operations whose caller stopped \
+             waiting before they finished, by operation. They're left out of \
+             grad_storage_operation_duration_seconds.\n\
+             # TYPE grad_storage_operations_cancelled_total counter\n"
+        );
+        let mut put = Histogram::new(STORAGE_DURATION_BUCKETS);
+        put.observe(0.02);
+        let ops = StorageOps {
+            durations: [("put", put)].into(),
+            errors: [("put", 2)].into(),
+            cancelled: [("get", 3)].into(),
+        };
+        // A storage directory can call every op but the presigners.
+        let local: Vec<_> = grad_store::Objects::local("unused".into()).ops().collect();
+        assert_eq!(local.len(), 8);
+        assert!(!local.iter().any(|op| op.starts_with("presign")));
+        let ops = with_zero_storage(ops, local);
+        assert_eq!(
+            (ops.durations.len(), ops.errors.len(), ops.cancelled.len()),
+            (8, 8, 8)
+        );
+        body.clear();
+        storage_metrics(&mut body, &ops);
+        let bounds = [
+            "0.005", "0.01", "0.025", "0.05", "0.1", "0.25", "0.5", "1", "2.5", "5", "10", "30",
+        ];
+        for (i, bound) in bounds.iter().enumerate() {
+            let below = u8::from(i >= 2);
+            let line = format!(
+                r#"grad_storage_operation_duration_seconds_bucket{{op="put",le="{bound}"}} {below}"#
+            );
+            assert!(
+                body.lines().any(|l| l == line),
+                "{line} missing from {body}"
+            );
+        }
+        for line in [
+            r#"grad_storage_operation_duration_seconds_bucket{op="put",le="+Inf"} 1"#,
+            r#"grad_storage_operation_duration_seconds_count{op="put"} 1"#,
+            r#"grad_storage_operation_duration_seconds_count{op="head"} 0"#,
+            r#"grad_storage_operation_errors_total{op="put"} 2"#,
+            r#"grad_storage_operation_errors_total{op="listOlder"} 0"#,
+            r#"grad_storage_operations_cancelled_total{op="get"} 3"#,
+            r#"grad_storage_operations_cancelled_total{op="put"} 0"#,
+        ] {
+            assert!(
+                body.lines().any(|l| l == line),
+                "{line} missing from {body}"
+            );
+        }
+    }
+
+    #[test]
+    fn api_metrics_require_a_token() {
+        assert!(Settings::read(|_| None).unwrap().is_none());
+        assert!(Settings::read(|k| (k == "METRICS_TOKEN").then(String::new))
+            .unwrap()
+            .is_none());
+        for port in [None, Some("9464")] {
+            assert!(matches!(
+                Settings::read(|k| match k {
+                    "METRICS_PORT" => port.map(str::to_owned),
+                    "METRICS_TOKEN" => Some("  ".into()),
+                    _ => None,
+                }),
+                Err(Invalid("METRICS_TOKEN cannot contain only whitespace."))
+            ));
+        }
+        let dedicated = Settings::read(|k| (k == "METRICS_PORT").then(|| "9464".into()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(dedicated.port, Some(9464));
+        assert!(dedicated.token.is_none() && !dedicated.by_workspace);
+    }
+
+    #[test]
     fn settings_validate_ports_and_flags() {
-        let settings = Settings::read(|_| None).unwrap().unwrap();
-        assert!(settings.port.is_none() && settings.token.is_none() && !settings.by_workspace);
         for (name, value) in [
             ("METRICS_ENABLED", "maybe"),
+            ("METRICS_ENABLED", "true"),
+            ("METRICS_ENABLED", "1"),
             ("METRICS_PORT", "0"),
             ("METRICS_PORT", "65536"),
             ("METRICS_WORKSPACE_LABEL", "?"),
@@ -1319,6 +1500,32 @@ mod tests {
     }
 
     #[test]
+    fn queue_preserves_combined_default_and_separate_pool_filters() {
+        let mut sample = Sample {
+            at: Instant::now(),
+            timestamp: String::new(),
+            data: Snapshot::default(),
+        };
+        for kind in ["train", "trainer", "import", "sync", "dataset", "eval"] {
+            sample
+                .data
+                .kinds
+                .entry(kind.into())
+                .or_default()
+                .jobs
+                .insert("queued".into(), 1);
+        }
+        assert_eq!(depth(&sample, Some("train"))["queued"], 2);
+        assert_eq!(depth(&sample, None)["queued"], 5);
+        assert_eq!(depth(&sample, Some("import"))["queued"], 3);
+        assert_eq!(depth(&sample, Some("train,import"))["queued"], 5);
+        sample.data.kinds.remove("train");
+        sample.data.kinds.remove("trainer");
+        assert_eq!(depth(&sample, Some("train"))["queued"], 0);
+        assert_eq!(depth(&sample, None)["queued"], 3);
+    }
+
+    #[test]
     fn exposition_escapes_labels_and_aggregates_sources() {
         let sample = Sample {
             at: Instant::now(),
@@ -1328,6 +1535,7 @@ mod tests {
                     "train".into(),
                     grad_store::metrics::Kind {
                         tokens_per_second: 18.,
+                        queued_gpu_gb: 120.,
                         gpu_memory_used_bytes: 12345.,
                         gpu_utilization: 0.4,
                         worker_phases: [("training".into(), 1)].into(),
@@ -1373,6 +1581,7 @@ mod tests {
             );
         }
         assert!(text.contains(r#"workspace="a\"b\nc""#));
+        assert!(text.contains(r#"grad_queued_gpu_memory_gb{kind="train"} 120"#));
         assert!(text.contains(r#"grad_worker_phase{kind="train",phase="training"} 1"#));
         assert!(text.contains(r#"grad_worker_tokens_per_second{kind="train"} 18"#));
         assert!(text.contains(r#"grad_worker_gpu_memory_used_bytes{kind="train"} 12345"#));

@@ -112,6 +112,7 @@ impl Api {
         let text = self
             .http
             .get(format!("{}/metrics", self.stack.base_url))
+            .bearer_auth(grad_test_stack::METRICS_TOKEN)
             .send()
             .await?
             .error_for_status()?

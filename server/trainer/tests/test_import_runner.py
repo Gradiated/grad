@@ -59,6 +59,19 @@ class ImportRunnerTests(TempDirCase):
         self.assertNotIn("raw", other)
         self.assertIsNone(record_error(imported))
 
+    def test_boolean_scores_are_imported_as_numbers(self) -> None:
+        path = self.tmpdir() / "scored.jsonl"
+        rows = [
+            {"messages": [{"role": "user", "content": "q"}], "scores": {"passed": True, "refused": False, "helpful": {"avg": True}, "quality": 0.5}},
+            {"prompt": "p", "scores": {"a/x": True, "b/y": False}},
+        ]
+        path.write_text("\n".join(json.dumps(row) for row in rows))
+        _, batches = self.run_import({"type": "file", "path": str(path)})
+        self.assertEqual(
+            [record.get("scores") for record in batches[0]],
+            [{"passed": 1.0, "refused": 0.0, "helpful": 1.0, "quality": 0.5}, {"a/x": 1.0, "b/y": 0.0}],
+        )
+
     def test_a_bad_row_drops_that_row_not_the_import(self) -> None:
         # Bad bytes, a BOM (Windows editors) and a row nested past the parser's limit.
         path = self.tmpdir() / "traces.jsonl"
@@ -540,6 +553,24 @@ class FileFormatDetectionTests(TempDirCase):
         summary, records = self.run_import(path)
         self.assertEqual(summary.records, 2)
         self.assertEqual(records[0]["messages"][0]["role"], "user")
+
+    def test_parquet_tool_results_preserve_non_json_scalars(self) -> None:
+        from datetime import datetime
+        from decimal import Decimal
+
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        payload = {"price": Decimal("12.50"), "at": datetime(2026, 12, 1, 10, 30)}
+        result = {"type": "tool_result", "tool_use_id": "t1", "content": payload}
+        row = {"messages": [{"role": "user", "content": [result]}]}
+        path = self.tmpdir() / "tools.parquet"
+        pq.write_table(pa.Table.from_pylist([row]), path)
+        summary, records = self.run_import(path)
+        self.assertEqual((summary.records, summary.skipped), (1, 0), summary.errors)
+        tool = records[0]["messages"][0]
+        self.assertEqual((tool["role"], tool["tool_call_id"]), ("tool", "t1"))
+        self.assertEqual(json.loads(tool["content"]), {k: str(v) for k, v in payload.items()})
 
     def test_explicit_json_format_requires_an_array(self) -> None:
         path = self.tmpdir() / "import-input"

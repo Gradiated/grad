@@ -1,4 +1,5 @@
 use crate::db::Transaction;
+use crate::workspace_objects::{ModelDownload, ObjectKind};
 use serde_json::Value;
 use std::path::PathBuf;
 
@@ -28,7 +29,7 @@ pub(crate) fn serving_copy_key(
 }
 
 impl crate::Objects {
-    async fn verify_release(
+    pub(crate) async fn verify_release(
         &self,
         key: &str,
         sha: &[u8; 32],
@@ -94,6 +95,40 @@ impl Store {
             .release(workspace, reference)
             .await?
             .map(|(value, _)| value))
+    }
+
+    pub async fn training_artifact(
+        &self,
+        workspace: &str,
+        reference: &str,
+    ) -> Result<Option<Value>, StoreError> {
+        let Some((meta, key)) = self.release(workspace, reference).await? else {
+            return Ok(None);
+        };
+        self.resolve_artifact_key(workspace, text(&meta, "sha256")?, key)?;
+        Ok(Some(meta))
+    }
+
+    /// Resolve metadata and contents from the same immutable release, even for @latest.
+    pub async fn artifact_download(
+        &self,
+        workspace: &str,
+        reference: &str,
+    ) -> Result<Option<(Value, ModelDownload)>, StoreError> {
+        let Some((meta, key)) = self.release(workspace, reference).await? else {
+            return Ok(None);
+        };
+        let sha = text(&meta, "sha256")?;
+        let source = if key.starts_with('/') {
+            let size = meta["size_bytes"]
+                .as_i64()
+                .ok_or(StoreError::InvalidRecord)?;
+            self.download_model(workspace, ObjectKind::Artifact, &key, sha, size)
+                .await?
+        } else {
+            ModelDownload::Legacy(self.resolve_artifact_key(workspace, sha, key)?)
+        };
+        Ok(Some((meta, source)))
     }
 
     pub async fn artifact_key(
@@ -164,6 +199,11 @@ impl Store {
             || key.starts_with(&format!("ws/{}/", crate::workspace_key(workspace)))
         {
             return Ok(key);
+        }
+        // A bare legacy filename needs a local blob directory. Retrying
+        // a claim on an object-only store cannot make that format usable.
+        if self.blob_dir.is_none() {
+            return Err(StoreError::Unsupported);
         }
         self.object_path(workspace, sha, &key, "grad.tar.gz")?;
         Ok(format!("{}/{key}", crate::blobs::hash(workspace)))
@@ -255,7 +295,7 @@ pub(crate) async fn register_import(
     let version = format!("{day}-{seq}");
     let id = format!("{name}@{version}");
     tx.execute("INSERT INTO grad_artifacts(id,workspace_id,kind,name,version,version_day,version_seq,base_model,recipe_kind,format,
-        storage_key,sha256,size_bytes,manifest,created_at) VALUES($1,$2,'release',$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,now())",
-        &[&id,&ws,&name,&version,&day,&seq,&model,&recipe,&format,&key,&sha,&size,&manifest]).await?;
+        storage_key,sha256,size_bytes,manifest,run_id,created_at) VALUES($1,$2,'release',$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,now())",
+        &[&id,&ws,&name,&version,&day,&seq,&model,&recipe,&format,&key,&sha,&size,&manifest,&artifact["provenance"]["run_id"].as_str()]).await?;
     Ok(id)
 }

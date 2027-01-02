@@ -12,8 +12,10 @@ pub mod envs_shell;
 pub mod envs_verify;
 pub mod eval;
 pub mod feedback;
+pub mod inference;
 pub mod integrations;
 pub mod library;
+pub(crate) mod local_model;
 pub mod projects;
 pub mod proxy;
 pub mod run;
@@ -22,6 +24,7 @@ pub mod train;
 pub mod trainers;
 pub mod ui;
 pub mod usage;
+pub mod worker;
 
 use grad_sdk::{
     Client, CursorTrail, Error as SdkError, EvalFilter, ListParams, Run, RunFilter, Trainer,
@@ -48,20 +51,46 @@ pub fn interrupt_message() -> Option<String> {
 
 /// Shared command context.
 pub struct Ctx {
+    pub workspace: bool,
     pub global: Global,
     pub out: Out,
     #[cfg(unix)]
     pub shutdown: tokio::sync::broadcast::Sender<rustix::process::Signal>,
+    #[cfg(unix)]
+    terminal: tokio::sync::Mutex<()>,
 }
 
 impl Ctx {
     pub fn new(global: Global, out: Out) -> Self {
         Ctx {
+            workspace: false,
             global,
             out,
             #[cfg(unix)]
             shutdown: tokio::sync::broadcast::Sender::new(2),
+            #[cfg(unix)]
+            terminal: Default::default(),
         }
+    }
+
+    #[cfg(unix)]
+    pub fn child_handles_interrupt(&self) -> bool {
+        self.terminal.try_lock().is_err()
+    }
+
+    /// The terminal sends SIGINT to the entire foreground process group.
+    /// Let an interactive child decide whether that cancels a turn or exits.
+    pub async fn run_foreground(
+        &self,
+        cmd: &mut tokio::process::Command,
+    ) -> std::io::Result<std::process::ExitStatus> {
+        #[cfg(unix)]
+        let _terminal = if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+            Some(self.terminal.lock().await)
+        } else {
+            None
+        };
+        cmd.kill_on_drop(true).status().await
     }
 
     /// Build an API client from flags, env and the config file without refreshing OAuth tokens.
@@ -153,6 +182,9 @@ impl Ctx {
 
     /// Build an API client, transparently refreshing an expiring OAuth profile first.
     pub async fn client(&self) -> CliResult<Client> {
+        if self.workspace && crate::local::selected(&self.global)? {
+            return crate::local::client().await;
+        }
         crate::oauth::ensure_fresh_token(self).await?;
         self.client_sync()
     }
@@ -550,4 +582,18 @@ pub fn in_range(v: Option<f64>, flag: &str, lo: f64, hi: f64) -> CliResult<Optio
         ))),
         other => Ok(other),
     }
+}
+
+/// Compare using the same URL parser as the HTTP client (including the
+/// default HTTPS port, host casing and dot segments).
+pub(super) fn cloud_endpoint(raw: &str) -> bool {
+    url::Url::parse(&grad_sdk::config::normalize_base_url(raw))
+        .is_ok_and(|u| u.as_str().trim_end_matches('/') == grad_sdk::config::DEFAULT_BASE_URL)
+}
+
+#[test]
+fn cloud_budget_follows_the_parsed_destination() {
+    assert!(cloud_endpoint("https://API.gradiated.com:443/v1/"));
+    assert!(!cloud_endpoint("https://api.gradiated.com:8443"));
+    assert!(!cloud_endpoint("https://api.gradiated.com.test"));
 }

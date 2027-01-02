@@ -16,7 +16,7 @@ Every SDK and the CLI cover the full control-plane API: datasets, trace sources,
 
 - **Choose Python** if you are running client-side RL environments (`Environment`, `ToolsEnvironment`, `MCP`, `ContextCompactor`), PyTorch `CustomLoss`, `SnapshotProxy` for external agent harnesses, `grad.distillation`, `inspect-ai`/`verifiers` adapters, or Python-function eval scorers.
 - **Choose TypeScript, Go, or Rust** for application backends, data pipelines, CI automation, or custom trainer/sampling loops integrated into non-Python services.
-- **Choose the CLI** for interactive exploration, local stacks (`grad local up`), shell scripts, and coding agents (`--json` emits one structured envelope on stdout).
+- **Choose the CLI** for interactive exploration, local workspaces (`grad ui`), shell scripts, and coding agents (`--json` emits one structured envelope on stdout).
 
 ## Shared guarantees
 
@@ -24,7 +24,7 @@ All four SDKs and the CLI follow identical rules so switching between them has z
 
 - **Configuration precedence (highest first):**
   1. Explicit constructor/flag arguments (`api_key`, `base_url`)
-  2. Selected profile (`profile` argument or `GRADIATED_PROFILE`, e.g. `local` after `grad local up`)
+  2. Selected profile (`profile` argument or `GRADIATED_PROFILE`, e.g. `local` after `grad --profile local ui --no-open`)
   3. Environment variables (`GRADIATED_API_KEY`, `GRADIATED_BASE_URL`)
   4. The `default` profile in `$XDG_CONFIG_HOME/gradiated/config.json`
   5. `https://api.gradiated.com`
@@ -38,6 +38,19 @@ All four SDKs and the CLI follow identical rules so switching between them has z
 - **Typed errors & waits:** Every HTTP problem maps to a typed error carrying `status`, `code`, `detail`, and `request_id`. Calling `wait()` on a run raises on any unsuccessful terminal status (`failed`, `cancelled`, `stopped_budget`, `stopped_balance`).
 
 Use [typed decision models](../docs/MODEL_CONTRACTS.md#use-a-trained-decision-model) for trained questions and [provider-native router inputs](../docs/ROUTER_PROVIDER_INPUTS.md) to select a generation model.
+
+## Retrying file imports
+
+Reuse one key for retries of the same import. A fresh upload ticket lets you retry after an upload URL expires. Changing the file or metadata under the same key fails. A new import merges metadata into the dataset on success. A fresh key can update metadata on an already imported file without duplicating rows. If the file is still being imported, wait for publication before changing metadata. Reusing the original key leaves the current metadata alone. After deleting a dataset, use a new key even if you reuse its name. Grad manages the `view` and `benchmark` fields. A custom `rubric` must be a valid, nonempty list of evaluation rubric items. Imports and record pushes reject `null`.
+
+| SDK | File import options |
+| --- | --- |
+| Python | `import_file(path, metadata=fields, idempotency_key=key)` or `push(path, metadata=fields, idempotency_key=key)` |
+| TypeScript | `importFile(path, { metadata: fields, idempotencyKey: key })` |
+| Go | `ImportFile(ctx, path, grad.WithImportMetadata(fields), grad.WithImportIdempotencyKey(key))` |
+| Rust | `ImportFileOptions { metadata: Some(fields), idempotency_key: Some(key), ..Default::default() }` |
+
+Upgrade every server replica before sending import metadata. An older replica can publish a pending version without applying its metadata. In Rust, add `..Default::default()` to existing `ImportFileOptions` and `CreateImportRequest` literals that omit the new fields.
 
 ## Cross-language quick reference
 

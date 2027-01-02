@@ -134,7 +134,7 @@
           "idempotency_key": {
             "type": "string",
             "pattern": "^[\\x21-\\x7e]{1,255}$",
-            "description": "Up to 255 visible ASCII characters (SDKs send a UUIDv4 and reuse it across retries). A create retried with the same key and body returns what the first request created, with `Idempotent-Replayed: true`; the same key with a different body is rejected with 422 `idempotency_key_reused`. The key is stored on the created resource, in the same transaction."
+            "description": "Up to 255 visible ASCII characters (SDKs send a UUIDv4 and reuse it across retries). A create retried with the same key and body returns what the first request created, with `Idempotent-Replayed: true`; the same key with a different body is rejected with 422 `idempotency_key_reused`. The key is stored on the created resource, in the same transaction. In a local workspace, deleting a dataset invalidates its saved create, push, import and export responses. Replaying a deleted resource returns 410 dataset_deleted. Use a new key for a new write, even if the dataset name is reused."
           },
           "name": {
             "type": "string",
@@ -293,7 +293,7 @@
           "idempotency_key": {
             "type": "string",
             "pattern": "^[\\x21-\\x7e]{1,255}$",
-            "description": "Up to 255 visible ASCII characters (SDKs send a UUIDv4 and reuse it across retries). A create retried with the same key and body returns what the first request created, with `Idempotent-Replayed: true`; the same key with a different body is rejected with 422 `idempotency_key_reused`. The key is stored on the created resource, in the same transaction."
+            "description": "Up to 255 visible ASCII characters (SDKs send a UUIDv4 and reuse it across retries). A create retried with the same key and body returns what the first request created, with `Idempotent-Replayed: true`; the same key with a different body is rejected with 422 `idempotency_key_reused`. The key is stored on the created resource, in the same transaction. In a local workspace, deleting a dataset invalidates its saved create, push, import and export responses. Replaying a deleted resource returns 410 dataset_deleted. Use a new key for a new write, even if the dataset name is reused."
           },
           "records": {
             "type": "array",
@@ -894,7 +894,7 @@
           "metadata": {
             "type": "object",
             "additionalProperties": {},
-            "description": "Keys merged into the dataset's metadata."
+            "description": "Keys merged into the dataset's metadata. A custom rubric must be a nonempty list of valid evaluation rubric items."
           }
         },
         "required": [
@@ -1050,7 +1050,7 @@
     {
       "name": "grad_runs_plan",
       "title": "Dry-run a training recipe at zero cost",
-      "description": "Dry-run a training recipe at zero cost",
+      "description": "Planning never reserves an idempotency key. If POST /v1/runs would replay an existing run for this request and Idempotency-Key, a successful plan also includes existing_run_config. If the pinned dataset is gone, PostgreSQL returns replay_only with the saved settings and zero additional work for that exact match. New requests still require a usable dataset. A key conflict returns 422 idempotency_key_reused. For portable retries, preserve the original query string and JSON bytes. PostgreSQL uses both for new runs. Local SQLite workspaces reserialize the parsed JSON and ignore the query string.",
       "operationId": "planRun",
       "cli": "grad train --plan",
       "method": "post",
@@ -1061,7 +1061,7 @@
           "idempotency_key": {
             "type": "string",
             "pattern": "^[\\x21-\\x7e]{1,255}$",
-            "description": "Up to 255 visible ASCII characters (SDKs send a UUIDv4 and reuse it across retries). A create retried with the same key and body returns what the first request created, with `Idempotent-Replayed: true`; the same key with a different body is rejected with 422 `idempotency_key_reused`. The key is stored on the created resource, in the same transaction."
+            "description": "Up to 255 visible ASCII characters (SDKs send a UUIDv4 and reuse it across retries). A create retried with the same key and body returns what the first request created, with `Idempotent-Replayed: true`; the same key with a different body is rejected with 422 `idempotency_key_reused`. The key is stored on the created resource, in the same transaction. In a local workspace, deleting a dataset invalidates its saved create, push, import and export responses. Replaying a deleted resource returns 410 dataset_deleted. Use a new key for a new write, even if the dataset name is reused."
           },
           "project": {
             "type": [
@@ -1078,7 +1078,25 @@
             "minLength": 1,
             "maxLength": 64,
             "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
-            "description": "Dataset to train on. The run pins its current version."
+            "description": "Dataset to train on. Defaults to its current version."
+          },
+          "dataset_snapshot": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "id",
+              "version"
+            ],
+            "properties": {
+              "id": {
+                "type": "string",
+                "minLength": 1
+              },
+              "version": {
+                "type": "integer",
+                "minimum": 1
+              }
+            }
           },
           "name": {
             "type": "string",
@@ -1110,6 +1128,13 @@
                 "type": "string",
                 "minLength": 1,
                 "maxLength": 160
+              },
+              "seed": {
+                "type": "integer",
+                "format": "int64",
+                "minimum": 0,
+                "maximum": 9007199254740991,
+                "description": "Controls training randomness such as example order. Defaults to split.seed. Setting it leaves the train/eval split unchanged."
               },
               "adapter": {
                 "oneOf": [
@@ -1688,6 +1713,7 @@
                           "type": "string",
                           "enum": [
                             "json",
+                            "json_fenced",
                             "non_empty",
                             "exact_match",
                             "final_number",
@@ -1717,6 +1743,25 @@
                         "name",
                         "kind"
                       ],
+                      "if": {
+                        "properties": {
+                          "kind": {
+                            "const": "judge"
+                          }
+                        }
+                      },
+                      "then": {
+                        "required": [
+                          "model"
+                        ],
+                        "properties": {
+                          "model": {
+                            "not": {
+                              "pattern": "^([\\t-\\r ]|| | | | | | | | | | | | | | | | | |　)+$"
+                            }
+                          }
+                        }
+                      },
                       "additionalProperties": false
                     },
                     "minItems": 1,
@@ -1762,6 +1807,7 @@
                   "choice",
                   "json",
                   "json_valid",
+                  "json_fenced",
                   "non_empty",
                   "regex"
                 ],
@@ -1888,6 +1934,7 @@
                             "type": "string",
                             "enum": [
                               "json",
+                              "json_fenced",
                               "non_empty",
                               "exact_match",
                               "final_number",
@@ -1917,6 +1964,25 @@
                           "name",
                           "kind"
                         ],
+                        "if": {
+                          "properties": {
+                            "kind": {
+                              "const": "judge"
+                            }
+                          }
+                        },
+                        "then": {
+                          "required": [
+                            "model"
+                          ],
+                          "properties": {
+                            "model": {
+                              "not": {
+                                "pattern": "^([\\t-\\r ]|| | | | | | | | | | | | | | | | | |　)+$"
+                              }
+                            }
+                          }
+                        },
                         "additionalProperties": false
                       },
                       "minItems": 1,
@@ -2026,7 +2092,7 @@
                 },
                 "minItems": 1,
                 "maxItems": 4,
-                "description": "Experiment trackers that receive the run's metrics. A tracker that fails is reported and dropped; it never fails the run."
+                "description": "Self-hosted managed workers export metrics to these trackers. Tracker failures do not fail training. Cloud still validates integration references and warns that export is paused. Metrics remain available in Grad."
               }
             },
             "required": [
@@ -2085,6 +2151,11 @@
         {
           "name": "dataset",
           "field": "dataset",
+          "location": "body"
+        },
+        {
+          "name": "dataset_snapshot",
+          "field": "dataset_snapshot",
           "location": "body"
         },
         {
@@ -2119,7 +2190,7 @@
     {
       "name": "grad_runs_create",
       "title": "Create and enqueue a training run (pins the dataset version)",
-      "description": "Create and enqueue a training run (pins the dataset version)",
+      "description": "Create and enqueue a training run with the dataset version pinned. Repeating the same request with the same idempotency key returns the existing run with its current status and results.",
       "operationId": "createRun",
       "cli": "grad train",
       "method": "post",
@@ -2130,7 +2201,7 @@
           "idempotency_key": {
             "type": "string",
             "pattern": "^[\\x21-\\x7e]{1,255}$",
-            "description": "Up to 255 visible ASCII characters (SDKs send a UUIDv4 and reuse it across retries). A create retried with the same key and body returns what the first request created, with `Idempotent-Replayed: true`; the same key with a different body is rejected with 422 `idempotency_key_reused`. The key is stored on the created resource, in the same transaction."
+            "description": "Up to 255 visible ASCII characters (SDKs send a UUIDv4 and reuse it across retries). A create retried with the same key and body returns what the first request created, with `Idempotent-Replayed: true`; the same key with a different body is rejected with 422 `idempotency_key_reused`. The key is stored on the created resource, in the same transaction. In a local workspace, deleting a dataset invalidates its saved create, push, import and export responses. Replaying a deleted resource returns 410 dataset_deleted. Use a new key for a new write, even if the dataset name is reused."
           },
           "project": {
             "type": [
@@ -2147,7 +2218,25 @@
             "minLength": 1,
             "maxLength": 64,
             "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
-            "description": "Dataset to train on. The run pins its current version."
+            "description": "Dataset to train on. Defaults to its current version."
+          },
+          "dataset_snapshot": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "id",
+              "version"
+            ],
+            "properties": {
+              "id": {
+                "type": "string",
+                "minLength": 1
+              },
+              "version": {
+                "type": "integer",
+                "minimum": 1
+              }
+            }
           },
           "name": {
             "type": "string",
@@ -2179,6 +2268,13 @@
                 "type": "string",
                 "minLength": 1,
                 "maxLength": 160
+              },
+              "seed": {
+                "type": "integer",
+                "format": "int64",
+                "minimum": 0,
+                "maximum": 9007199254740991,
+                "description": "Controls training randomness such as example order. Defaults to split.seed. Setting it leaves the train/eval split unchanged."
               },
               "adapter": {
                 "oneOf": [
@@ -2757,6 +2853,7 @@
                           "type": "string",
                           "enum": [
                             "json",
+                            "json_fenced",
                             "non_empty",
                             "exact_match",
                             "final_number",
@@ -2786,6 +2883,25 @@
                         "name",
                         "kind"
                       ],
+                      "if": {
+                        "properties": {
+                          "kind": {
+                            "const": "judge"
+                          }
+                        }
+                      },
+                      "then": {
+                        "required": [
+                          "model"
+                        ],
+                        "properties": {
+                          "model": {
+                            "not": {
+                              "pattern": "^([\\t-\\r ]|| | | | | | | | | | | | | | | | | |　)+$"
+                            }
+                          }
+                        }
+                      },
                       "additionalProperties": false
                     },
                     "minItems": 1,
@@ -2831,6 +2947,7 @@
                   "choice",
                   "json",
                   "json_valid",
+                  "json_fenced",
                   "non_empty",
                   "regex"
                 ],
@@ -2957,6 +3074,7 @@
                             "type": "string",
                             "enum": [
                               "json",
+                              "json_fenced",
                               "non_empty",
                               "exact_match",
                               "final_number",
@@ -2986,6 +3104,25 @@
                           "name",
                           "kind"
                         ],
+                        "if": {
+                          "properties": {
+                            "kind": {
+                              "const": "judge"
+                            }
+                          }
+                        },
+                        "then": {
+                          "required": [
+                            "model"
+                          ],
+                          "properties": {
+                            "model": {
+                              "not": {
+                                "pattern": "^([\\t-\\r ]|| | | | | | | | | | | | | | | | | |　)+$"
+                              }
+                            }
+                          }
+                        },
                         "additionalProperties": false
                       },
                       "minItems": 1,
@@ -3095,7 +3232,7 @@
                 },
                 "minItems": 1,
                 "maxItems": 4,
-                "description": "Experiment trackers that receive the run's metrics. A tracker that fails is reported and dropped; it never fails the run."
+                "description": "Self-hosted managed workers export metrics to these trackers. Tracker failures do not fail training. Cloud still validates integration references and warns that export is paused. Metrics remain available in Grad."
               }
             },
             "required": [
@@ -3154,6 +3291,11 @@
         {
           "name": "dataset",
           "field": "dataset",
+          "location": "body"
+        },
+        {
+          "name": "dataset_snapshot",
+          "field": "dataset_snapshot",
           "location": "body"
         },
         {
@@ -3746,7 +3888,7 @@
           "idempotency_key": {
             "type": "string",
             "pattern": "^[\\x21-\\x7e]{1,255}$",
-            "description": "Up to 255 visible ASCII characters (SDKs send a UUIDv4 and reuse it across retries). A create retried with the same key and body returns what the first request created, with `Idempotent-Replayed: true`; the same key with a different body is rejected with 422 `idempotency_key_reused`. The key is stored on the created resource, in the same transaction."
+            "description": "Up to 255 visible ASCII characters (SDKs send a UUIDv4 and reuse it across retries). A create retried with the same key and body returns what the first request created, with `Idempotent-Replayed: true`; the same key with a different body is rejected with 422 `idempotency_key_reused`. The key is stored on the created resource, in the same transaction. In a local workspace, deleting a dataset invalidates its saved create, push, import and export responses. Replaying a deleted resource returns 410 dataset_deleted. Use a new key for a new write, even if the dataset name is reused."
           }
         },
         "required": [
@@ -3793,7 +3935,7 @@
           "idempotency_key": {
             "type": "string",
             "pattern": "^[\\x21-\\x7e]{1,255}$",
-            "description": "Up to 255 visible ASCII characters (SDKs send a UUIDv4 and reuse it across retries). A create retried with the same key and body returns what the first request created, with `Idempotent-Replayed: true`; the same key with a different body is rejected with 422 `idempotency_key_reused`. The key is stored on the created resource, in the same transaction."
+            "description": "Up to 255 visible ASCII characters (SDKs send a UUIDv4 and reuse it across retries). A create retried with the same key and body returns what the first request created, with `Idempotent-Replayed: true`; the same key with a different body is rejected with 422 `idempotency_key_reused`. The key is stored on the created resource, in the same transaction. In a local workspace, deleting a dataset invalidates its saved create, push, import and export responses. Replaying a deleted resource returns 410 dataset_deleted. Use a new key for a new write, even if the dataset name is reused."
           },
           "max_cost_usd": {
             "type": "number",
@@ -4011,7 +4153,7 @@
           "idempotency_key": {
             "type": "string",
             "pattern": "^[\\x21-\\x7e]{1,255}$",
-            "description": "Up to 255 visible ASCII characters (SDKs send a UUIDv4 and reuse it across retries). A create retried with the same key and body returns what the first request created, with `Idempotent-Replayed: true`; the same key with a different body is rejected with 422 `idempotency_key_reused`. The key is stored on the created resource, in the same transaction."
+            "description": "Up to 255 visible ASCII characters (SDKs send a UUIDv4 and reuse it across retries). A create retried with the same key and body returns what the first request created, with `Idempotent-Replayed: true`; the same key with a different body is rejected with 422 `idempotency_key_reused`. The key is stored on the created resource, in the same transaction. In a local workspace, deleting a dataset invalidates its saved create, push, import and export responses. Replaying a deleted resource returns 410 dataset_deleted. Use a new key for a new write, even if the dataset name is reused."
           },
           "name": {
             "type": "string",
@@ -4179,6 +4321,7 @@
                   "type": "string",
                   "enum": [
                     "json",
+                    "json_fenced",
                     "non_empty",
                     "exact_match",
                     "final_number",
@@ -4208,6 +4351,25 @@
                 "name",
                 "kind"
               ],
+              "if": {
+                "properties": {
+                  "kind": {
+                    "const": "judge"
+                  }
+                }
+              },
+              "then": {
+                "required": [
+                  "model"
+                ],
+                "properties": {
+                  "model": {
+                    "not": {
+                      "pattern": "^([\\t-\\r ]|| | | | | | | | | | | | | | | | | |　)+$"
+                    }
+                  }
+                }
+              },
               "additionalProperties": false
             },
             "minItems": 1,
@@ -4357,7 +4519,7 @@
           "idempotency_key": {
             "type": "string",
             "pattern": "^[\\x21-\\x7e]{1,255}$",
-            "description": "Up to 255 visible ASCII characters (SDKs send a UUIDv4 and reuse it across retries). A create retried with the same key and body returns what the first request created, with `Idempotent-Replayed: true`; the same key with a different body is rejected with 422 `idempotency_key_reused`. The key is stored on the created resource, in the same transaction."
+            "description": "Up to 255 visible ASCII characters (SDKs send a UUIDv4 and reuse it across retries). A create retried with the same key and body returns what the first request created, with `Idempotent-Replayed: true`; the same key with a different body is rejected with 422 `idempotency_key_reused`. The key is stored on the created resource, in the same transaction. In a local workspace, deleting a dataset invalidates its saved create, push, import and export responses. Replaying a deleted resource returns 410 dataset_deleted. Use a new key for a new write, even if the dataset name is reused."
           },
           "name": {
             "type": "string",
@@ -4525,6 +4687,7 @@
                   "type": "string",
                   "enum": [
                     "json",
+                    "json_fenced",
                     "non_empty",
                     "exact_match",
                     "final_number",
@@ -4554,6 +4717,25 @@
                 "name",
                 "kind"
               ],
+              "if": {
+                "properties": {
+                  "kind": {
+                    "const": "judge"
+                  }
+                }
+              },
+              "then": {
+                "required": [
+                  "model"
+                ],
+                "properties": {
+                  "model": {
+                    "not": {
+                      "pattern": "^([\\t-\\r ]|| | | | | | | | | | | | | | | | | |　)+$"
+                    }
+                  }
+                }
+              },
               "additionalProperties": false
             },
             "minItems": 1,
@@ -5059,7 +5241,7 @@
           "idempotency_key": {
             "type": "string",
             "pattern": "^[\\x21-\\x7e]{1,255}$",
-            "description": "Up to 255 visible ASCII characters (SDKs send a UUIDv4 and reuse it across retries). A create retried with the same key and body returns what the first request created, with `Idempotent-Replayed: true`; the same key with a different body is rejected with 422 `idempotency_key_reused`. The key is stored on the created resource, in the same transaction."
+            "description": "Up to 255 visible ASCII characters (SDKs send a UUIDv4 and reuse it across retries). A create retried with the same key and body returns what the first request created, with `Idempotent-Replayed: true`; the same key with a different body is rejected with 422 `idempotency_key_reused`. The key is stored on the created resource, in the same transaction. In a local workspace, deleting a dataset invalidates its saved create, push, import and export responses. Replaying a deleted resource returns 410 dataset_deleted. Use a new key for a new write, even if the dataset name is reused."
           }
         },
         "required": [

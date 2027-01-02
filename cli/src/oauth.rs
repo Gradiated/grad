@@ -1338,6 +1338,16 @@ pub fn extract_token_identity(token: &str) -> Option<TokenIdentity> {
 pub const INFERENCE_SESSION_KEY: &str = "oauth_inference_session_id";
 pub const OAUTH_SESSION_ID_KEY: &str = "oauth_session_id";
 
+pub(crate) fn has_inference_grant(profile: &Profile) -> bool {
+    profile_session_id(profile).is_some_and(|id| {
+        profile
+            .extra
+            .get(INFERENCE_SESSION_KEY)
+            .and_then(|v| v.as_str())
+            == Some(id)
+    })
+}
+
 fn profile_session_id(profile: &Profile) -> Option<&str> {
     profile
         .extra
@@ -1454,13 +1464,7 @@ impl LoginSessionBinding {
             base_url,
             profile_name,
             refresh_deadline: None,
-            request_inference: profile_session_id(profile).is_some_and(|id| {
-                profile
-                    .extra
-                    .get(INFERENCE_SESSION_KEY)
-                    .and_then(|v| v.as_str())
-                    == Some(id)
-            }),
+            request_inference: has_inference_grant(profile),
             session_id: profile_session_id(profile).map(str::to_string),
             identity: extract_token_identity(token),
             expected_refresh_token: std::sync::Mutex::new(
@@ -1695,6 +1699,22 @@ fn inference_login_required() -> CliError {
         "inference_login_required",
         "Run grad login to authorize inference.",
     )
+}
+
+/// A credential for inference only. Training tokens never enter this type.
+#[derive(Clone)]
+pub enum InferenceAuth {
+    Login(std::sync::Arc<InferenceSession>),
+    ApiKey(String),
+}
+
+impl InferenceAuth {
+    pub async fn token(&self) -> CliResult<String> {
+        match self {
+            Self::Login(session) => session.clone().token().await,
+            Self::ApiKey(key) => Ok(key.clone()),
+        }
+    }
 }
 
 /// Chat keeps its separate access token in memory. Only the rotated refresh

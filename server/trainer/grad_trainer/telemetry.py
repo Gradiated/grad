@@ -193,12 +193,12 @@ class WorkerTelemetry:
                 self._prom["step_seconds"].observe(seconds)
 
     def observe_checkpoint(
-        self, seconds: float | None, *, reason: str = "periodic", ok: bool = True
+        self, seconds: float | None, *, reason: str = "periodic", ok: bool | None = True
     ) -> None:
-        """A checkpoint saved (``ok``, taking ``seconds``) or lost; ``reason`` is
-        ``periodic`` or ``emergency`` (saved because compute is being reclaimed)."""
+        """Count a save, failure or ambiguous registration conflict (ok=None)."""
         if self._prom:
-            self._prom["checkpoints"].labels(reason=reason, result="ok" if ok else "failed").inc()
+            result = "conflict" if ok is None else ("ok" if ok else "failed")
+            self._prom["checkpoints"].labels(reason=reason, result=result).inc()
             if ok and seconds is not None:
                 self._prom["checkpoint_seconds"].observe(seconds)
 

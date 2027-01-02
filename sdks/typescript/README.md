@@ -8,8 +8,12 @@ TypeScript SDK for `grad`: push datasets, preview and launch fine-tuning runs, s
 ```bash
 npm install @gradiated/grad
 grad login                       # Node.js on Grad Cloud
-# or for a local dev stack:
-grad local up -d                  # local stack with tiny CPU test models (brew install gradiated/tap/grad)
+```
+
+For a local workspace, skip `grad login` and run the following commands.
+
+```bash
+grad --profile local ui --no-open                  # workspace with tiny CPU test models (brew install gradiated/tap/grad)
 export GRADIATED_PROFILE=local    # or set GRADIATED_BASE_URL + GRADIATED_API_KEY (or GRAD_API_KEY)
 ```
 
@@ -234,7 +238,7 @@ The SDK follows the CLI and ignores relative `XDG_CONFIG_HOME` values. Set an ab
 
 Run `grad login` once and keep `grad` on your PATH. `new Grad()` uses your selected CLI profile for training and evaluation. The SDK caches short-lived grants in memory. The CLI renews the login automatically. Set `GRADIATED_PROFILE` to choose another profile before starting the script. CLI login requires standalone Node.js with a standard executable name (`node`, `nodejs`, or a versioned or debug build such as `node-22.1` or `node_g`). The SDK runs a small lookup script with the current Node executable. It skips unrecognized executable names because starting an embedded runtime can relaunch the entire application. Use an API key with custom names such as `custom-node-debug`, Electron, Bun, Deno or packaged applications.
 
-The Grad CLI shipped in v0.8.0 and earlier cannot provide SDK login credentials. Check `grad --version` and upgrade the CLI on your PATH alongside the SDK. For development builds, use the same revision for both.
+The Grad CLI shipped in v0.14.0 and earlier cannot provide SDK login credentials. Check `grad --version` and upgrade the CLI on your PATH alongside the SDK. For development builds, use the same revision for both.
 
 Install `grad` in a trusted directory listed on PATH by absolute path. The SDK skips the working directory, its subdirectories and links into that tree. When you run from your home directory or a local filesystem root, subdirectories are allowed unless that directory contains `.git` or `grad.toml`. On Windows the target must be an `.exe` file. The SDK runs PATH lookup in a separate Node process so it can stop a stalled network lookup. If Node requires a custom library search path on Unix, use absolute directories outside the working tree. The SDK filters library paths before starting either process.
 

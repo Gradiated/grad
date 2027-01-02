@@ -30,7 +30,7 @@ import numpy as np
 from . import logs
 from .bundles import MAX_UPLOAD_BYTES, extract_bundle
 from .engine import STATE_DIR, AdamW, LoraEngine, OpAborted, SnapshotReleased
-from .errors import RecipeConfigError, RecipeDataError
+from .errors import BundleTooLarge, RecipeConfigError, RecipeDataError
 from .losses import Datum, from_wire
 from .multimodal import (
     MAX_MEDIA_BYTES_PER_OP,
@@ -1498,7 +1498,11 @@ def _drive(
     sample_only = spec.get("mode") == "sample"
     sampling = session.sampling
     ref = worker._ref(state)
-    worker._post(state, "ready", session.ready())
+    ready = session.ready()
+    # A drain during model loading still leaves the previous state intact.
+    if state.stop_reason == "reclaimed":
+        return worker._hand_back(state)
+    worker._post(state, "ready", ready)
     worker._phase(state, "waiting")
 
     results = ThreadPoolExecutor(max_workers=1, thread_name_prefix="grad-op-result")
@@ -1579,8 +1583,10 @@ def _drive(
         bundle = job_dir / f"state-{session.applied_seq}.grad.tar.gz"
         info = bundle_directory(directory, bundle, manifest=session.bundle_manifest("checkpoint"))
         shutil.rmtree(directory, ignore_errors=True)
-        upload_id = worker._upload(state, "checkpoint", bundle, info.sha256, info.size_bytes)
-        bundle.unlink(missing_ok=True)
+        try:
+            upload_id = worker._upload(state, "checkpoint", bundle, info.sha256, info.size_bytes)
+        finally:
+            bundle.unlink(missing_ok=True)
         payload: dict[str, Any] = {
             "seq": session.applied_seq,
             "step": session.step,
@@ -1604,8 +1610,10 @@ def _drive(
         bundle = job_dir / f"export-{seq}.grad.tar.gz"
         info = bundle_directory(directory, bundle, manifest=manifest)
         shutil.rmtree(directory, ignore_errors=True)
-        upload_id = worker._upload(state, "artifact", bundle, info.sha256, info.size_bytes)
-        bundle.unlink(missing_ok=True)
+        try:
+            upload_id = worker._upload(state, "artifact", bundle, info.sha256, info.size_bytes)
+        finally:
+            bundle.unlink(missing_ok=True)
         return upload_id, info.manifest
 
     fetcher = _Fetcher(take, state.stop)
@@ -1619,7 +1627,10 @@ def _drive(
             idle_left = float(spec["idle_timeout_s"]) - (time.monotonic() - idle_since)
             if draining or idle_left <= 0:
                 settle()
-                checkpoint = None if sample_only else save("park")
+                try:
+                    checkpoint = None if sample_only else save("park")
+                except BundleTooLarge as exc:
+                    return worker._complete(state, {"status": "failed", "error": f"Cannot park without a current checkpoint. {exc}"})
                 out = worker._post(state, "park", {"checkpoint_id": checkpoint, "draining": draining})
                 if out.get("parked"):
                     state.final_status = "parked"
@@ -1632,7 +1643,10 @@ def _drive(
             if answer.get("close"):
                 settle()
                 if not sample_only:
-                    save("close")
+                    try:
+                        save("close")
+                    except BundleTooLarge as exc:
+                        return worker._complete(state, {"status": "failed", "error": f"Cannot close without a final checkpoint. {exc}"})
                 return worker._complete(state, {"status": "completed", "tokens_processed": 0})
             op = answer.get("op")
             samples_waiting = int(answer.get("samples") or 0) if sampling is not None else 0
@@ -1702,7 +1716,14 @@ def _drive(
                 if autosave_every and op_type == "optim_step" and body.get("result", {}).get("skipped") is False:
                     if session.step % int(autosave_every) == 0:
                         settle()
-                        save("autosave")
+                        try:
+                            save("autosave")
+                        except BundleTooLarge as exc:
+                            if not state.checkpoint_warning_sent:
+                                logs.log("warn", f"Autosave skipped. {exc}")
+                                state.checkpoint_warning_sent = True
+                        else:
+                            state.checkpoint_warning_sent = False
 
             if sampling is not None and samples_waiting and not state.stop.is_set():
                 samples = sampling.claim_samples()

@@ -92,7 +92,7 @@ class Cloud:
     def __call__(self, request: httpx.Request) -> httpx.Response:
         self.seen.append(request)
         path = request.url.raw_path.decode()
-        task = f"/api/v1/workspaces/{WS}/tasks/support-triage"
+        task = f"/api/v1/workspaces/{WS}/models/support-triage"
         if path == "/v1/whoami":
             return httpx.Response(200, json={"workspace_id": WS, "auth_kind": "api_key", "deployment_mode": "cloud", "capabilities": {}})
         if path == "/api/v1/credentials/current":
@@ -287,7 +287,7 @@ class DecideTests(unittest.TestCase):
         r = client(cloud).decision("support-triage@v2", schema=TRIAGE).decide(TICKET)
         self.assertEqual(cloud.bodies()[0]["model"], "acme/support-triage/v2")
         self.assertEqual(r.version, "v2")
-        self.assertNotIn(f"/api/v1/workspaces/{WS}/tasks/support-triage", [x.url.path for x in cloud.seen])
+        self.assertNotIn(f"/api/v1/workspaces/{WS}/models/support-triage", [x.url.path for x in cloud.seen])
 
     def test_structural_drift_raises_contract_mismatch(self) -> None:
         drifted = json.loads(json.dumps(TRIAGE))

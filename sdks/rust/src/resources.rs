@@ -20,8 +20,7 @@ use crate::{enc, Client};
 /// Scores per `POST /v1/evals/{id}/scores` (the server takes up to 10,000).
 const SCORES_PER_REQUEST: usize = 1000;
 
-/// Options of the calls that create a job ([`Runs::create`], [`Evals::create`],
-/// [`Datasets::score`], [`Artifacts::create_import`]).
+/// Options for job creation and checking for an existing run during planning.
 #[derive(Debug, Clone, Default)]
 pub struct CreateOptions {
     /// Your own key, to retry the call (even from another process) without
@@ -374,6 +373,10 @@ pub struct PushProgress {
 /// Options for [`Datasets::import_file`].
 #[derive(Debug, Clone, Default)]
 pub struct ImportFileOptions {
+    /// Keys merged into dataset metadata on successful import.
+    pub metadata: Option<BTreeMap<String, Value>>,
+    /// Reuse this key when retrying the import across processes.
+    pub idempotency_key: Option<String>,
     /// `auto` (default), `jsonl`, `json` or `parquet`.
     pub format: Option<String>,
     /// Connector (`auto`, `openai_chat`, `otel`, `langfuse`, ...).
@@ -465,6 +468,18 @@ impl Datasets<'_> {
             b["metadata"] = Value::Object(m);
         }
         get(self.c, Req::post("/v1/datasets").json(b)).await
+    }
+
+    /// Resolve or commit a single file snapshot, without appending to a named dataset.
+    pub async fn training_input(
+        &self,
+        request: &TrainingInputRequest,
+    ) -> Result<TrainingInputResult> {
+        get(
+            self.c,
+            Req::post("/v1/training-inputs").json(body(request)?),
+        )
+        .await
     }
 
     /// Append records as a new dataset version (creates the dataset if needed).
@@ -685,6 +700,7 @@ impl Datasets<'_> {
                     ..Default::default()
                 },
                 connector: Some(CreateImportRequestConnector::Auto),
+                metadata: None,
             },
         )
         .await
@@ -988,10 +1004,21 @@ impl Datasets<'_> {
 
     /// Start an import job (`POST /v1/datasets/{name}/imports`).
     pub async fn create_import(&self, name: &str, req: &CreateImportRequest) -> Result<ImportJob> {
+        self.start_import(name, req, None).await
+    }
+
+    async fn start_import(
+        &self,
+        name: &str,
+        req: &CreateImportRequest,
+        key: Option<&str>,
+    ) -> Result<ImportJob> {
         check_path_param("dataset name", name)?;
         get(
             self.c,
-            Req::post(format!("/v1/datasets/{}/imports", seg(name))).json(body(req)?),
+            Req::post(format!("/v1/datasets/{}/imports", seg(name)))
+                .key(key)
+                .json(body(req)?),
         )
         .await
     }
@@ -1004,9 +1031,10 @@ impl Datasets<'_> {
         opts: &ImportFileOptions,
     ) -> Result<ImportJob> {
         let ticket = self.c.upload_file(path).await?;
-        self.create_import(
+        self.start_import(
             name,
             &CreateImportRequest {
+                metadata: opts.metadata.clone(),
                 source: ImportSource {
                     kind: ImportSourceKind::Upload,
                     upload_id: Some(ticket.upload_id),
@@ -1018,6 +1046,7 @@ impl Datasets<'_> {
                     .as_deref()
                     .map(CreateImportRequestConnector::from),
             },
+            opts.idempotency_key.as_deref(),
         )
         .await
     }
@@ -1033,8 +1062,15 @@ impl Datasets<'_> {
         connector: Option<String>,
     ) -> Result<ImportJob> {
         let connector = connector.as_deref().map(CreateImportRequestConnector::from);
-        self.create_import(name, &CreateImportRequest { source, connector })
-            .await
+        self.create_import(
+            name,
+            &CreateImportRequest {
+                source,
+                connector,
+                metadata: None,
+            },
+        )
+        .await
     }
 
     /// Connect an observability provider to dataset `name` (see [`Sources::create`]).
@@ -1319,6 +1355,28 @@ pub fn for_each_jsonl(path: &Path, mut f: impl FnMut(usize, Value) -> Result<()>
 }
 
 impl Client {
+    pub async fn workers(&self) -> Result<WorkerList> {
+        get(self, Req::get("/v1/workers")).await
+    }
+
+    pub async fn register_worker(
+        &self,
+        registration: &WorkerRegistration,
+    ) -> Result<RegisteredWorker> {
+        get(self, Req::post("/v1/workers").json(body(registration)?)).await
+    }
+
+    pub async fn revoke_worker(&self, id: &str) -> Result<()> {
+        check_path_param("worker id", id)?;
+        self.t()
+            .send(&Req::new(
+                Method::DELETE,
+                format!("/v1/workers/{}", seg(id)),
+            ))
+            .await
+            .map(drop)
+    }
+
     /// Hash a file, create an upload ticket and stream the bytes to it.
     pub async fn upload_file(&self, path: &Path) -> Result<UploadTicket> {
         self.upload_file_for(path, "dataset_import").await
@@ -1326,6 +1384,16 @@ impl Client {
 
     /// [`Client::upload_file`] for a `purpose` (`dataset_import`, `artifact_import`, or `environment_bundle`).
     async fn upload_file_for(&self, path: &Path, purpose: &str) -> Result<UploadTicket> {
+        self.stage_file(path, purpose, None, None).await
+    }
+
+    async fn stage_file(
+        &self,
+        path: &Path,
+        purpose: &str,
+        owner: Option<&str>,
+        checkpoint_sha256: Option<&str>,
+    ) -> Result<UploadTicket> {
         let meta = std::fs::metadata(path).map_err(|e| Error::io(path, e))?;
         if !meta.is_file() {
             return Err(Error::InvalidInput(format!(
@@ -1340,19 +1408,33 @@ impl Client {
         let sha = tokio::task::spawn_blocking(move || sha256_file(&p))
             .await
             .map_err(|e| Error::InvalidInput(format!("hashing failed: {}", e)))??;
+        if checkpoint_sha256.is_some_and(|digest| digest != sha) {
+            return Err(Error::InvalidInput(
+                "Checkpoint changed before backup".into(),
+            ));
+        }
         let filename = path
             .file_name()
             .map(|f| f.to_string_lossy().into_owned())
             .unwrap_or_else(|| "upload".into());
-        let ticket: UploadTicket = self
-            .t()
-            .json(Req::post("/v1/uploads").json(json!({
-                "purpose": purpose,
-                "filename": filename,
-                "size_bytes": meta.len(),
-                "sha256": sha,
-            })))
-            .await?;
+        let mut request =
+            json!({"purpose":purpose,"filename":filename,"size_bytes":meta.len(),"sha256":sha});
+        if let Some(identity) = owner {
+            request["execution_identity"] = json!(identity);
+        }
+        let mut ticket_request = Req::post("/v1/uploads").json(request);
+        // Keep the body compatible with older servers that reject unknown fields.
+        if checkpoint_sha256.is_some() {
+            ticket_request
+                .headers
+                .push(("x-grad-device-checkpoint".into(), "1".into()));
+        }
+        let ticket: UploadTicket = self.t().json(ticket_request).await?;
+        if ticket.upload_id != sha && owner.is_some() {
+            return Err(Error::InvalidInput(
+                "Unexpected device upload digest".into(),
+            ));
+        }
         let absolute = ticket.url.starts_with("http://") || ticket.url.starts_with("https://");
         let mut req = Req::new(Method::PUT, ticket.url.clone());
         req.absolute = absolute;
@@ -1640,10 +1722,223 @@ fn finish_run(run: Run) -> Result<Run> {
     }
 }
 
+/// A plan with the optional wire values that the typed response defaults to zero.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct PlanWithRawFields {
+    pub plan: PlanRunResponse,
+    pub estimated_cost_usd: Option<f64>,
+    pub split_seed: Option<i64>,
+    pub existing_split_seed: Option<i64>,
+}
+
+impl<'de> serde::Deserialize<'de> for PlanWithRawFields {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        let response = Value::deserialize(deserializer)?;
+        Ok(Self {
+            plan: PlanRunResponse::deserialize(&response).map_err(serde::de::Error::custom)?,
+            estimated_cost_usd: response["estimated_cost_usd"].as_f64(),
+            split_seed: response["resolved_config"]["split"]["seed"].as_i64(),
+            existing_split_seed: response["existing_run_config"]["split"]["seed"].as_i64(),
+        })
+    }
+}
+
+/// A run with the wire values needed to interpret partial status responses.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct RunWithRawConfig {
+    pub run: Run,
+    /// True when the server marked the submission as an idempotent replay.
+    pub replayed: bool,
+    /// False only when a poll had to carry forward the last known status.
+    pub status_reported: bool,
+    /// True if the response supplied `artifact_id`, including an explicit null.
+    pub artifact_id_reported: bool,
+    /// True if the response supplied `error`, including an explicit null.
+    pub error_reported: bool,
+    /// True if the named selection metric was supplied, including an explicit null.
+    pub metric_value_reported: bool,
+    /// Selected checkpoint, without defaulting an omitted step to zero.
+    pub selected_step: Option<i64>,
+    /// Saved configuration before applying SDK defaults or removing placeholders.
+    pub raw_config: Value,
+    /// The reported cost, including an explicit zero. Omitted or null costs are unknown.
+    pub reported_cost_usd: Option<f64>,
+}
+
+// A partial status response can use null where the generated decoder
+// expects a required field. Treat those placeholders like omissions in
+// the typed view only. Leave free-form recipe parameters intact.
+fn omit_config_placeholders(value: &mut Value) {
+    match value {
+        Value::Object(fields) => fields.retain(|key, field| {
+            if !matches!(key.as_str(), "recipe_params" | "betas") {
+                omit_config_placeholders(field);
+            }
+            !field.is_null()
+        }),
+        // The raw view retains every slot. The typed lists of objects
+        // cannot represent a missing entry. Betas above are positional.
+        Value::Array(items) => items.retain_mut(|item| {
+            omit_config_placeholders(item);
+            !item.is_null()
+        }),
+        _ => {}
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for RunWithRawConfig {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        let RunPoll(response) = RunPoll::deserialize(deserializer)?;
+        if !response.status_reported {
+            return Err(serde::de::Error::custom("missing or invalid run status"));
+        }
+        Ok(response)
+    }
+}
+
+// Only the polling path has a previous status to use for a partial response.
+struct RunPoll(RunWithRawConfig);
+
+impl<'de> serde::Deserialize<'de> for RunPoll {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        let mut response = Value::deserialize(deserializer)?;
+        // The generated model defaults missing fields to an empty ID and a
+        // queued status. Neither is evidence of an accepted, pollable run.
+        let id = response["id"].as_str().unwrap_or_default();
+        if id.trim().is_empty() || check_path_param("run id", id).is_err() {
+            return Err(serde::de::Error::custom("missing or invalid run id"));
+        }
+        let status_reported = match &response["status"] {
+            Value::Null => false,
+            Value::String(status) => !status.trim().is_empty(),
+            _ => return Err(serde::de::Error::custom("invalid run status")),
+        };
+        let artifact_id_reported = response.get("artifact_id").is_some();
+        let error_reported = response.get("error").is_some();
+        let report = &response["eval_report"];
+        let metric_value_reported = report["metric_name"]
+            .as_str()
+            .is_some_and(|name| report.get(name).is_some());
+        let selected_step = report["selected_step"].as_i64();
+        let reported_cost_usd = response["cost_usd"].as_f64();
+        let run = Run::deserialize(&response);
+        let config = response
+            .as_object_mut()
+            .and_then(|fields| fields.remove("resolved_config"))
+            .unwrap_or_default();
+        let run = match run {
+            Ok(run) => run,
+            Err(err) => {
+                // Progress fields such as cost_usd can also be placeholders.
+                let fields = response
+                    .as_object_mut()
+                    .ok_or_else(|| serde::de::Error::custom(err))?;
+                fields.retain(|_, value| !value.is_null());
+                if !config.is_null() {
+                    let mut typed = config.clone();
+                    omit_config_placeholders(&mut typed);
+                    response["resolved_config"] = typed;
+                }
+                Run::deserialize(&response).map_err(serde::de::Error::custom)?
+            }
+        };
+        Ok(Self(RunWithRawConfig {
+            run,
+            replayed: false,
+            status_reported,
+            artifact_id_reported,
+            error_reported,
+            metric_value_reported,
+            selected_step,
+            raw_config: config,
+            reported_cost_usd,
+        }))
+    }
+}
+
 impl Runs<'_> {
+    /// Save a hashed recovery archive in the run owner’s workspace.
+    pub async fn save_device_checkpoint(
+        &self,
+        id: &str,
+        identity: &str,
+        step: i64,
+        path: &Path,
+        expected: &str,
+    ) -> Result<Checkpoint> {
+        let ticket = self
+            .c
+            .stage_file(path, "artifact_import", Some(identity), Some(expected))
+            .await?;
+        if ticket.upload_id != expected {
+            return Err(Error::InvalidInput(
+                "Checkpoint changed during backup".into(),
+            ));
+        }
+        let input = DeviceCheckpointRequest {
+            run_id: id.to_owned(),
+            execution_identity: identity.to_owned(),
+            upload_id: ticket.upload_id,
+            step,
+        };
+        get(
+            self.c,
+            Req::post("/v1/device-runs/checkpoint").json(body(&input)?),
+        )
+        .await
+    }
+
+    pub async fn save_device_model(
+        &self,
+        id: &str,
+        identity: &str,
+        path: &Path,
+    ) -> Result<ArtifactImport> {
+        let ticket = self
+            .c
+            .stage_file(path, "artifact_import", Some(identity), None)
+            .await?;
+        let req = DeviceModelRequest {
+            run_id: id.to_owned(),
+            execution_identity: identity.to_owned(),
+            upload_id: ticket.upload_id,
+        };
+        get(self.c, Req::post("/v1/device-runs/model").json(body(&req)?)).await
+    }
+
+    /// Append local progress. Replaying a batch returns the durable cursor.
+    pub async fn report_device(&self, report: &DeviceRunReport) -> Result<DeviceRunAck> {
+        get(self.c, Req::post("/v1/device-runs").json(json!(report))).await
+    }
+
     /// Dry-run a recipe at zero cost.
     pub async fn plan(&self, req: &PlanRunRequest) -> Result<PlanRunResponse> {
         get(self.c, Req::post("/v1/runs/plan").json(body(req)?)).await
+    }
+
+    /// Plan without reserving the key. Use the same options and body as
+    /// [`Self::create`] to check for a previously accepted run. Keep explicit
+    /// zeroes distinct from omitted cost and split seed fields.
+    pub async fn plan_with_raw_fields(
+        &self,
+        req: &PlanRunRequest,
+        opts: &CreateOptions,
+    ) -> Result<PlanWithRawFields> {
+        get(
+            self.c,
+            Req::post("/v1/runs/plan")
+                .key(opts.idempotency_key.as_deref())
+                .json(body(req)?),
+        )
+        .await
     }
 
     /// Create and enqueue a run. Pass your own `idempotency_key` to retry the
@@ -1651,9 +1946,46 @@ impl Runs<'_> {
     /// returned run's `warnings` holds the plan's warnings, such as another
     /// queued or running run with the same name (names aren't unique).
     pub async fn create(&self, req: &PlanRunRequest, opts: &CreateOptions) -> Result<Run> {
+        get(self.c, Self::create_request(req, opts)?).await
+    }
+
+    /// Create a run and retain the saved configuration exactly as returned.
+    /// Use this when an omitted field must be distinguished from an explicit
+    /// zero or another default supplied by the typed decoder.
+    pub async fn create_with_raw_config(
+        &self,
+        req: &PlanRunRequest,
+        opts: &CreateOptions,
+    ) -> Result<RunWithRawConfig> {
+        let (mut response, replayed): (RunWithRawConfig, _) = self
+            .c
+            .t()
+            .json_with_metadata(Self::create_request(req, opts)?, |headers| {
+                headers
+                    .get("idempotent-replayed")
+                    .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"true"))
+            })
+            .await?;
+        response.replayed = replayed;
+        Ok(response)
+    }
+
+    fn create_request(req: &PlanRunRequest, opts: &CreateOptions) -> Result<Req> {
+        Ok(Req::post("/v1/runs")
+            .key(opts.idempotency_key.as_deref())
+            .json(body(req)?))
+    }
+
+    pub async fn create_on_worker(
+        &self,
+        worker: &str,
+        req: &PlanRunRequest,
+        opts: &CreateOptions,
+    ) -> Result<Run> {
+        check_path_param("worker id", worker)?;
         get(
             self.c,
-            Req::post("/v1/runs")
+            Req::post(format!("/v1/workers/{}/runs", seg(worker)))
                 .key(opts.idempotency_key.as_deref())
                 .json(body(req)?),
         )
@@ -1661,6 +1993,37 @@ impl Runs<'_> {
     }
 
     pub async fn get(&self, id: &str) -> Result<Run> {
+        self.get_as(id).await
+    }
+
+    /// Fetch a run and the saved fields returned by this response, using the
+    /// same representation as [`Self::create_with_raw_config`].
+    pub async fn get_with_raw_config(&self, id: &str) -> Result<RunWithRawConfig> {
+        self.get_as(id).await
+    }
+
+    /// Poll an already accepted run by its exact ID. Missing, null or blank status fields
+    /// preserve `previous` and set `status_reported` to false. Callers should
+    /// bound consecutive incomplete polls just as they bound transient errors.
+    pub async fn poll_with_raw_config(
+        &self,
+        id: &str,
+        previous: &RunStatus,
+    ) -> Result<RunWithRawConfig> {
+        let RunPoll(mut response) = self.get_as(id).await?;
+        if response.run.id != id {
+            return Err(Error::RunMismatch {
+                expected: id.to_owned(),
+                actual: response.run.id,
+            });
+        }
+        if !response.status_reported {
+            response.run.status.clone_from(previous);
+        }
+        Ok(response)
+    }
+
+    async fn get_as<T: DeserializeOwned>(&self, id: &str) -> Result<T> {
         check_path_param("run id", id)?;
         get(self.c, Req::get(format!("/v1/runs/{}", seg(id)))).await
     }
@@ -1917,6 +2280,14 @@ pub struct CheckpointUpdate {
 }
 
 impl Checkpoints<'_> {
+    /// Recover a local run into a new directory, verifying the archive before installation.
+    pub async fn restore(&self, id: &str, dest: &Path) -> Result<DownloadedArtifact> {
+        self.c
+            .artifacts()
+            .download_from("device-checkpoints", id, &DownloadOptions::extract(dest))
+            .await
+    }
+
     /// Get an active checkpoint by id.
     pub async fn get(&self, id: &str) -> Result<Checkpoint> {
         check_path_param("checkpoint id", id)?;
@@ -2147,6 +2518,15 @@ impl Artifacts<'_> {
         reference: &str,
         opts: &DownloadOptions,
     ) -> Result<DownloadedArtifact> {
+        self.download_from("artifacts", reference, opts).await
+    }
+
+    async fn download_from(
+        &self,
+        resource: &str,
+        reference: &str,
+        opts: &DownloadOptions,
+    ) -> Result<DownloadedArtifact> {
         check_path_param("artifact reference", reference)?;
         if opts.extract_to.is_none() && opts.archive_to.is_none() {
             return Err(Error::InvalidInput(
@@ -2187,7 +2567,7 @@ impl Artifacts<'_> {
             .unwrap_or_else(|| PathBuf::from("."));
         let mut attempt = 0;
         let (tmp, sha, size) = loop {
-            match self.fetch_bundle(reference, &tmp_parent).await {
+            match self.fetch_bundle(resource, reference, &tmp_parent).await {
                 Ok(x) => break x,
                 Err(e) if e.is_transient() && attempt < self.c.t().max_retries => {
                     tokio::time::sleep(util::backoff(
@@ -2235,10 +2615,15 @@ impl Artifacts<'_> {
         Ok(out)
     }
 
-    async fn fetch_bundle(&self, reference: &str, dir: &Path) -> Result<(TempFile, String, u64)> {
+    async fn fetch_bundle(
+        &self,
+        resource: &str,
+        reference: &str,
+        dir: &Path,
+    ) -> Result<(TempFile, String, u64)> {
         use sha2::{Digest, Sha256};
         use std::io::Write;
-        let mut req = Req::get(format!("/v1/artifacts/{}/download", seg(reference)));
+        let mut req = Req::get(format!("/v1/{resource}/{}/download", seg(reference)));
         req.accept = Some("application/octet-stream");
         req.deadline = Deadline::Streaming;
         let mut resp = self.c.t().send(&req).await?;

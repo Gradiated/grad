@@ -86,6 +86,31 @@ test("every public operation in spec/openapi.yaml is generated for TypeScript an
   assert.ok(go.includes("func (c *Client) ListRunEventsStream("));
 });
 
+test("optional upload hints keep existing positional SDK signatures", async () => {
+  const { files } = await generateAllTargets(specPath);
+  assert.ok(files["sdks/typescript/src/generated/client.ts"].includes("createUpload(body: CreateUploadRequest, options?: RequestOptions)"));
+  assert.ok(files["sdks/go/generated/client.go"].includes("CreateUpload(ctx context.Context, body *CreateUploadRequest, opts ...RequestOption)"));
+  assert.ok(files["sdks/python/grad/_generated/client.py"].includes("x_grad_device_checkpoint: Literal['1'] | None = None"));
+});
+
+test("Python stream calls forward optional headers alongside SSE resume IDs", async () => {
+  const spec = await parseSpecFile(specPath);
+  for (const path of Object.values(spec.paths)) {
+    const op = path.get;
+    if (["downloadArtifact", "listRunEvents"].includes(op?.operationId)) {
+      (op.parameters ??= []).push({ in: "header", name: "X-Hint", schema: { type: "string" }, "x-request-option": true });
+    }
+  }
+  const { files } = await generateFromSpec(spec, { targets: ["py"] });
+  const py = files["sdks/python/grad/_generated/client.py"];
+  const method = (name) => py.split(`    def ${name}(`)[1].split("\n    def ")[0];
+  const hint = `**({"X-Hint": x_hint} if x_hint is not None else {})`;
+  assert.ok(method("download_artifact").includes(`headers={${hint}}, accept=`));
+  const events = method("list_run_events_stream");
+  assert.ok(events.includes(`{${hint}, **({"Last-Event-ID": last_event_id} if last_event_id is not None else {})}`));
+  assert.ok(events.includes('accept="text/event-stream", headers=headers'));
+});
+
 test("every public operation is generated for Python, typed; x-internal ops are left out", async () => {
   const { ir, files } = await generateAllTargets(specPath);
   const py = files["sdks/python/grad/_generated/client.py"];
@@ -200,8 +225,14 @@ test("x-internal operations and the schemas only they use are left out of the pu
 
   const spec = await generateAllTargets(specPath);
   const internal = spec.ir.operations.filter((o) => o.internal).map((o) => o.id).sort();
-  // Worker protocol ops.
-  assert.deepEqual(internal.filter((id) => !/Trainer|ImportRecords|ImportPart/.test(id)), []);
+  // The standalone inference API and worker operations live outside the authenticated SDK.
+  assert.deepEqual(internal.filter((id) => !/Trainer|ImportRecords|ImportPart/.test(id)), [
+    "localInferenceChatCompletions", "localInferenceHealth", "localInferenceMessages",
+    "localInferenceModels", "localInferenceResponses",
+    "registeredWorkerCheckpoints", "registeredWorkerClaim", "registeredWorkerComplete",
+    "registeredWorkerDataset", "registeredWorkerEvents", "registeredWorkerHeartbeat",
+    "registeredWorkerProgress", "registeredWorkerUploads",
+  ]);
   assert.ok(internal.length >= 8, `trainer-job ops are x-internal (${internal.length})`);
   assert.ok(!spec.files["sdks/typescript/src/generated/models.ts"].includes("export interface ClaimJobRequest"));
 });
@@ -222,7 +253,8 @@ test("Idempotency-Key is transport policy and page-size maxima become constants"
   assert.ok(keyed.includes("createRun") && keyed.includes("cancelEval"));
   assert.ok(real.ir.operations.filter((o) => o.idempotent).every((o) => o.method === "POST" && !o.internal));
   const unkeyed = real.ir.operations.filter((o) => o.method === "POST" && !o.internal && !o.idempotent);
-  assert.deepEqual(unkeyed.map((o) => o.id), ["createProject"]);
+  // Device reports key retries by execution and cursor. Only one result can be saved per execution.
+  assert.deepEqual(unkeyed.map((o) => o.id), ["createProject", "registerWorker", "reportDeviceRun", "saveDeviceCheckpoint", "saveDeviceModel", "stageTrainingInput"]);
 });
 
 test("naming helpers sanitize any parameter name", () => {

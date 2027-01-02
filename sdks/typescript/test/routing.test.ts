@@ -27,10 +27,10 @@ const cloud = (server: FakeServer): FakeServer =>
   server
     .on("GET", "/v1/whoami", json({ workspace_id: WS, auth_kind: "api_key", deployment_mode: "cloud" }))
     .on("GET", "/api/v1/credentials/current", json({ workspace_id: WS, organization_slug: "acme" }))
-    .on("GET", `/api/v1/workspaces/${WS}/tasks/support-router`, json({ id: "t", name: "support-router", production_version_id: VERSION }))
+    .on("GET", `/api/v1/workspaces/${WS}/models/support-router`, json({ id: "t", name: "support-router", production_version_id: VERSION }))
     .on(
       "GET",
-      `/api/v1/workspaces/${WS}/tasks/support-router/versions/${VERSION}`,
+      `/api/v1/workspaces/${WS}/models/support-router/versions/${VERSION}`,
       json({ id: VERSION, name: "2026-12-03-1", adapter: { format: "router_bundle", candidates: CANDIDATES, fallback_model: "openai/gpt-5.5" } }),
     )
     .on("POST", "/v1/systemone", () => answer());
@@ -197,7 +197,7 @@ describe("router metadata refresh", () => {
     let current = versions[0]!;
     let reads = 0;
     const server = cloud(new FakeServer())
-      .on("GET", `/api/v1/workspaces/${WS}/tasks/support-router/versions/${VERSION}`, () => {
+      .on("GET", `/api/v1/workspaces/${WS}/models/support-router/versions/${VERSION}`, () => {
         const candidates = versions[Math.min(reads++, versions.length - 1)]!;
         return json({ id: VERSION, name: "v", adapter: { format: "router_bundle", candidates, fallback_model: "openai/gpt-5.5" } });
       })
@@ -227,10 +227,10 @@ describe("metadata under its own budget", () => {
     new FakeServer()
       .on("GET", "/v1/whoami", delayed(ms, () => json({ workspace_id: WS, deployment_mode: "cloud" })))
       .on("GET", "/api/v1/credentials/current", () => json({ workspace_id: WS, organization_slug: "acme" }))
-      .on("GET", `/api/v1/workspaces/${WS}/tasks/support-router`, delayed(ms, () => json({ production_version_id: VERSION })))
+      .on("GET", `/api/v1/workspaces/${WS}/models/support-router`, delayed(ms, () => json({ production_version_id: VERSION })))
       .on(
         "GET",
-        `/api/v1/workspaces/${WS}/tasks/support-router/versions/${VERSION}`,
+        `/api/v1/workspaces/${WS}/models/support-router/versions/${VERSION}`,
         delayed(ms, () => json({ id: VERSION, name: "2026-12-03-1", adapter: { format: "router_bundle", candidates: CANDIDATES, fallback_model: "openai/gpt-5.5" } })),
       )
       .on("POST", "/v1/systemone", () => answer());

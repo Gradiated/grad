@@ -439,7 +439,7 @@ class Router:
         identity = cloud_identity(self._client, deadline, get)
         if self.ref.org is not None and self.ref.org != identity.org:
             raise RouterError(f"router {self.name} belongs to another organization than this API key ({identity.org})")
-        base = f"/api/v1/workspaces/{quote(identity.workspace_id, safe='')}/tasks/{quote(self.ref.model, safe='')}"
+        base = f"/api/v1/workspaces/{quote(identity.workspace_id, safe='')}/models/{quote(self.ref.model, safe='')}"
         reference = self.ref.version
         if reference is None:
             task = _json(_ok(self._send("GET", base, deadline)))

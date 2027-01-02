@@ -28,6 +28,18 @@ pub const ROOT_HELP_GROUPS: &[(&str, &[&str])] = &[
             "fork",
             "papers",
             "train",
+            "compute",
+            "worker",
+            "infer",
+            #[cfg(unix)]
+            "optimize",
+            "chat",
+            "launch",
+            "ps",
+            "stop",
+            "logs",
+            "capabilities",
+            "target",
             "serve",
             "runs",
             "projects",
@@ -55,7 +67,6 @@ pub const ROOT_HELP_GROUPS: &[(&str, &[&str])] = &[
             "completion",
         ],
     ),
-    ("Local", &["local"]),
 ];
 
 /// Subcommands intentionally hidden from root `--help` (and completions) while remaining callable.
@@ -356,6 +367,71 @@ Credentials are written to $XDG_CONFIG_HOME/gradiated/config.json (mode 0600).")
         action: ConfigCmd,
     },
 
+    /// Generate one answer from a catalog or trained model (prompt argument or piped stdin)
+    Infer(InferArgs),
+    /// Compare installed local runtime settings and remember the fastest for this machine
+    #[cfg(unix)]
+    Optimize {
+        /// Measure local PyTorch SFT using synthetic examples and installed weights
+        #[arg(long, conflicts_with_all=["context","quantization"])]
+        training: bool,
+        /// Installed catalog model or trained local version
+        model: String,
+        /// Match a specific installed quantization
+        #[arg(long, value_enum)]
+        quantization: Option<Quantization>,
+        /// Context window in tokens to calibrate
+        #[arg(long, value_parser = clap::value_parser!(u32).range(512..=262144))]
+        context: Option<u32>,
+    },
+    /// Chat with a local or hosted model, or resume a conversation
+    Chat(ChatArgs),
+    /// Show active local models and the loopback endpoint
+    Ps,
+    /// Stop one local model or all local models
+    Stop {
+        /// Running model ID or GGUF path
+        #[arg(required_unless_present = "all", conflicts_with = "all")]
+        model: Option<String>,
+        /// Stop every local model
+        #[arg(long)]
+        all: bool,
+    },
+    /// Show recent local model lifecycle events
+    Logs {
+        /// Filter by model ID or GGUF path
+        model: Option<String>,
+    },
+    /// Start a coding agent with a temporary Grad connection
+    Launch {
+        /// Installed coding agent to start
+        #[arg(value_enum)]
+        agent: CodingAgent,
+        /// Catalog ID, trained local model or GGUF path
+        #[arg(long)]
+        model: String,
+        #[command(flatten)]
+        target: ComputeArgs,
+        #[command(flatten)]
+        download: DownloadArgs,
+        /// Arguments passed through to the agent after --
+        #[arg(last = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Show or change the default inference target without logging out
+    Target {
+        /// Persist this target for future inference
+        #[arg(value_enum)]
+        target: Option<Compute>,
+    },
+    /// Inspect supported inference models and limits
+    Capabilities {
+        /// Limit results to this model ID
+        #[arg(long)]
+        model: Option<String>,
+        #[command(flatten)]
+        target: ComputeArgs,
+    },
     /// List and inspect trainable base models
     #[command(aliases = ["model", "base-models"])]
     Models {
@@ -412,6 +488,16 @@ Use grad runs to manage existing training runs.")]
         action: EnvsCmd,
     },
 
+    /// Discover available training destinations
+    Compute {
+        #[command(subcommand)]
+        action: ComputeCmd,
+    },
+    /// Register and manage your private training machines
+    Worker {
+        #[command(subcommand)]
+        action: WorkerCmd,
+    },
     /// Plan or start a training run
     #[command(after_help = "\
 Examples:
@@ -425,10 +511,17 @@ Examples:
 -f takes the flat YAML written by `grad runs get RUN --yaml`; flags override it.
 --wait streams live metrics and prints the results and next commands.")]
     Train(Box<TrainArgs>),
-    /// Serve a local Grad bundle on loopback at /v1/chat/completions
+    /// Serve models on a shared loopback API or run a local Grad bundle
     Serve {
-        /// Local .grad.tar.gz artifact
+        #[command(flatten)]
+        target: ComputeArgs,
+        /// Model ID, local GGUF, or .grad.tar.gz artifact
         bundle: PathBuf,
+        /// Keep serving after this command exits
+        #[arg(long)]
+        detach: bool,
+        #[command(flatten)]
+        download: DownloadArgs,
         /// Listen on this loopback port
         #[arg(long, default_value_t = 8000)]
         port: u16,
@@ -621,7 +714,7 @@ key (`grad integrations update NAME`) resumes it.")]
     #[command(after_help = "\
 Examples:
   grad ui                         # the runs page
-  grad --profile local ui         # the stack from `grad local up`
+  grad --profile local ui         # open the SQLite workspace
   grad ui --no-open               # print the URL
   grad runs view support-sft      # one run (also datasets, evals, artifacts
                                   # and checkpoints: `grad <resource> view`)
@@ -638,8 +731,13 @@ send to the server, and is never printed. BROWSER overrides the browser command.
 Examples:
   grad doctor
   grad --profile local doctor
-  grad doctor --json")]
-    Doctor,
+  grad doctor --json
+  grad doctor --prepare-training mlx")]
+    Doctor {
+        /// Install and verify one training environment without downloading a model
+        #[arg(long, value_parser = ["mlx", "torch"])]
+        prepare_training: Option<String>,
+    },
 
     /// Generate shell completions
     #[command(
@@ -653,19 +751,6 @@ Examples:
     Completion {
         /// The shell to complete for
         shell: clap_complete::Shell,
-    },
-
-    /// Start or manage the local server, dashboard and training worker
-    #[command(args_conflicts_with_subcommands = true)]
-    Local {
-        /// Training device (auto, cpu, mps, cuda[:N], rocm[:N] or xpu[:N])
-        #[arg(long)]
-        device: Option<String>,
-        /// Port for this server (default 18787)
-        #[arg(long)]
-        port: Option<u16>,
-        #[command(subcommand)]
-        action: Option<LocalCmd>,
     },
 
     /// Start a local OpenAI/Anthropic proxy for BYO evals
@@ -731,6 +816,18 @@ GRAD_TELEMETRY_DISABLED=1).")]
         #[arg(long)]
         confirm: bool,
     },
+}
+
+impl Command {
+    pub fn training_submission(&self) -> Option<&TrainArgs> {
+        match self {
+            Self::Train(args)
+            | Self::Runs {
+                action: RunsCmd::Create(args),
+            } => Some(args),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Subcommand, Debug)]
@@ -897,6 +994,14 @@ pub struct CheckArgs {
 
 #[derive(Args, Debug)]
 pub struct UiArgs {
+    /// Stop the local workspace API and dashboard, keeping all data
+    #[arg(long, conflicts_with_all=["resource","no_open"])]
+    pub stop: bool,
+
+    /// Interrupt running workspace training. Its progress cannot be resumed
+    #[arg(long, requires = "stop")]
+    pub force: bool,
+
     /// No longer takes a resource: `grad <resource> view` opens one
     #[arg(hide = true)]
     pub resource: Option<String>,
@@ -953,11 +1058,136 @@ pub enum ConfigCmd {
     Path,
 }
 
+#[derive(Clone, Copy, Debug, ValueEnum, PartialEq, Eq)]
+pub enum Compute {
+    Local,
+    Cloud,
+}
+
+#[derive(Args, Debug, Default)]
+#[group(multiple = false)]
+pub struct ComputeArgs {
+    /// Where to execute this request
+    #[arg(long, value_enum)]
+    compute: Option<Compute>,
+    /// Use this machine (shorthand for --compute local)
+    #[arg(long)]
+    local: bool,
+    /// Use managed Cloud (shorthand for --compute cloud)
+    #[arg(long)]
+    cloud: bool,
+}
+
+impl ComputeArgs {
+    pub fn selected(&self) -> Option<Compute> {
+        self.compute
+            .or(self.local.then_some(Compute::Local))
+            .or(self.cloud.then_some(Compute::Cloud))
+    }
+}
+
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocalEngine {
+    Auto,
+    LlamaCpp,
+    Mlx,
+}
+
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InferenceDevice {
+    Auto,
+    Cpu,
+}
+
+#[derive(Args, Debug, Default)]
+pub struct DownloadArgs {
+    /// Local runtime (MLX is experimental and text-only on Apple Silicon)
+    #[arg(long, value_enum)]
+    pub engine: Option<LocalEngine>,
+    /// Force CPU placement or use the engine's default
+    #[arg(long, value_enum)]
+    pub device: Option<InferenceDevice>,
+    /// Local weights (auto selects the best fit)
+    #[arg(long, value_enum)]
+    pub quantization: Option<Quantization>,
+    /// Local context window in tokens
+    #[arg(long, value_parser=clap::value_parser!(u32).range(512..=262144))]
+    pub context: Option<u32>,
+    /// Only use installed dependencies and weights
+    #[arg(long)]
+    pub offline: bool,
+    /// Limit uncached model downloads in decimal GB
+    #[arg(long)]
+    pub max_download_gb: Option<f64>,
+}
+
+#[derive(Args, Debug)]
+pub struct InferArgs {
+    /// Model ID, for example qwen/qwen3.5-0.8b
+    pub model: String,
+    /// One user message (reads stdin if omitted)
+    pub prompt: Option<String>,
+    #[command(flatten)]
+    pub target: ComputeArgs,
+    #[command(flatten)]
+    pub download: DownloadArgs,
+    /// Maximum number of generated tokens
+    #[arg(long,default_value_t=128,value_parser=clap::value_parser!(u32).range(1..=32768))]
+    pub max_tokens: u32,
+    /// Sampling temperature from 0 (greedy) to 2
+    #[arg(long, default_value_t = 0.0)]
+    pub temperature: f64,
+}
+
 #[derive(Subcommand, Debug)]
 pub enum ModelsCmd {
-    /// List the server's model catalog
+    /// Pin a trained local version, or follow new successful runs with NAME@latest
+    Use {
+        /// Full version from grad models search NAME --local, or NAME@latest
+        model: String,
+    },
+    /// Register a downloaded Grad bundle in place under a local name
+    Add {
+        /// Local name for the trained model
+        name: String,
+        /// Path to a final .grad.tar.gz training bundle
+        bundle: PathBuf,
+    },
+    /// Prepare a base model or trained version for local use
+    Pull {
+        /// Catalog model ID
+        model: String,
+        #[command(flatten)]
+        download: DownloadArgs,
+    },
+    /// Find models by name. Use --local to see full trained version IDs
+    Search {
+        #[command(flatten)]
+        target: ComputeArgs,
+        /// Case-insensitive substring
+        query: String,
+    },
+    /// Estimate which local models fit the selected device
+    Recommend {},
+    /// Remove Grad-managed files for one model (preview without --yes)
+    Remove {
+        /// Catalog model ID
+        model: String,
+        /// Apply the removal instead of previewing
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Remove obsolete Grad-managed revisions (preview without --yes)
+    Prune {
+        /// Apply the removal instead of previewing
+        #[arg(long)]
+        yes: bool,
+    },
+    /// List the server catalog, or supported inference models with --local or --cloud
     #[command(alias = "ls")]
     List {
+        #[command(flatten)]
+        target: ComputeArgs,
         /// Only models that support this recipe
         #[arg(long, value_name = "RECIPE")]
         recipe: Option<String>,
@@ -965,7 +1195,9 @@ pub enum ModelsCmd {
     /// Get one catalog model
     #[command(aliases = ["show", "inspect"])]
     Get {
-        /// Model id (e.g. qwen/qwen3-8b)
+        #[command(flatten)]
+        target: ComputeArgs,
+        /// Model id (e.g. qwen/qwen3.5-0.8b)
         model: String,
     },
 }
@@ -1366,7 +1598,7 @@ pub struct RunSpecArgs {
     /// Workspace project name, overriding GRAD_PROJECT and grad.toml
     #[arg(long)]
     pub project: Option<String>,
-    /// Run config YAML (as written by `grad runs get RUN --yaml`)
+    /// Run config YAML, optionally with a sweep grid or list of configurations
     #[arg(short = 'f', long = "file", value_name = "FILE")]
     pub file: Option<PathBuf>,
     /// Dataset to train on
@@ -1443,7 +1675,7 @@ pub struct RunSpecArgs {
     #[arg(long, value_name = "FLOAT")]
     pub temp: Option<f64>,
     /// GRPO: deterministic reward validator (default: exact_match)
-    #[arg(long, value_parser = ["exact_match", "contains", "math", "math_equivalence", "final_number", "choice", "json", "json_valid", "non_empty", "regex"])]
+    #[arg(long, value_parser = ["exact_match", "contains", "math", "math_equivalence", "final_number", "choice", "json", "json_valid", "json_fenced", "non_empty", "regex"])]
     pub validator: Option<String>,
     /// GRPO: regular expression pattern when --validator regex is used
     #[arg(long, value_name = "REGEX")]
@@ -1484,42 +1716,103 @@ pub struct RunSpecArgs {
     /// Fraction of records held out for eval
     #[arg(long)]
     pub eval_fraction: Option<f64>,
-    /// Stop the run (status stopped_budget) once it has cost this much
+    /// Training spend limit in USD, divided evenly across a sweep
     #[arg(long, alias = "max-cost", value_name = "USD")]
     pub max_cost_usd: Option<f64>,
+    /// Repeat training with these seeds on the same split (e.g. --seeds 42,123,999)
+    #[arg(long, value_delimiter = ',', value_name = "SEEDS", value_parser = clap::value_parser!(i64).range(0..(1_i64 << 53)))]
+    pub seeds: Option<Vec<i64>>,
     /// Set any recipe parameter, e.g. --set warmup=0.05 or --set adapter.merge_on_export=true (repeatable)
     #[arg(long = "set", value_name = "KEY=VALUE")]
     pub set: Vec<String>,
 }
 
+#[derive(clap::Subcommand, Debug)]
+pub enum ComputeCmd {
+    /// List this machine, the managed service and private training machines
+    List,
+}
+
+#[derive(clap::Subcommand, Debug)]
+pub enum WorkerCmd {
+    /// Register this machine and wait for training jobs over outbound HTTPS
+    Start {
+        /// Machine name to use with grad train --compute
+        #[arg(long)]
+        name: String,
+        /// Run in the background. Revoke the registration to stop polling.
+        #[arg(long)]
+        detach: bool,
+        /// Device for training on this machine (defaults to auto)
+        #[arg(long)]
+        device: Option<String>,
+    },
+    /// List your registered training machines
+    #[command(visible_alias = "status")]
+    List,
+    /// Stop this machine's worker after its current job, keeping the registration
+    Drain {
+        /// Registered machine name
+        name: String,
+    },
+    /// Cancel unfinished work and invalidate this machine's credential
+    Revoke {
+        /// Registered machine name
+        name: String,
+    },
+}
+
+#[derive(Args, Debug, Default)]
+#[group(multiple = false)]
+struct TrainingTarget {
+    /// local, cloud, or the name of a machine registered with grad worker start
+    #[arg(long, value_name = "COMPUTE")]
+    compute: Option<String>,
+    /// Use this machine (shorthand for --compute local)
+    #[arg(long)]
+    local: bool,
+    /// Use managed Cloud (shorthand for --compute cloud)
+    #[arg(long)]
+    cloud: bool,
+}
+
 #[derive(Args, Debug, Default)]
 #[command(allow_negative_numbers = true)]
 pub struct TrainArgs {
-    /// Train synchronously on a local JSONL file or hf:// dataset without a server
-    #[arg(long, visible_alias = "local", conflicts_with_all = ["idempotency_key", "progress_jsonl", "max_cost_usd", "timeout", "cloud"])]
-    pub direct: bool,
-    /// Use the Cloud profile and refuse a non-Cloud endpoint
-    #[arg(long)]
-    pub cloud: bool,
+    #[command(flatten)]
+    target: TrainingTarget,
+    /// Legacy alias for --compute local
+    #[arg(long, conflicts_with = "TrainingTarget", hide = true)]
+    direct: bool,
     /// Train an SFT adapter with a frozen 4-bit NF4 base on CUDA
-    #[arg(long, requires = "direct")]
+    #[arg(long)]
     pub qlora: bool,
     /// Continue a direct run from its last checkpoint in a new run directory
-    #[arg(
-        long,
-        requires = "direct",
-        conflicts_with = "plan",
-        value_name = "RUN_DIR"
-    )]
+    #[arg(long, conflicts_with = "plan", value_name = "RUN_DIR")]
     pub resume: Option<PathBuf>,
+    /// Experimental MLX for local text SFT on Apple Silicon
+    #[arg(long, value_parser=["mlx"], conflicts_with="qlora")]
+    pub engine: Option<String>,
+    /// Quantize the frozen MLX base during loading (4 or 8 bits)
+    #[arg(long, requires="engine", value_parser=["4","8"])]
+    pub mlx_bits: Option<String>,
+    /// Override the local PyTorch SFT token budget per micro-batch
+    #[arg(long, conflicts_with="engine", value_parser=clap::value_parser!(u32).range(1..))]
+    pub micro_batch_tokens: Option<u32>,
     /// Training device on this host (auto, cpu, mps, cuda[:N] or rocm[:N])
-    #[arg(long, requires = "direct")]
+    #[arg(long)]
     pub device: Option<String>,
     /// Also export the completed direct run into its run directory
-    #[arg(long, requires = "direct", conflicts_with = "plan", value_enum)]
+    #[arg(long, conflicts_with = "plan", value_enum)]
     pub export: Option<ExportFormat>,
     #[command(flatten)]
     pub spec: RunSpecArgs,
+    /// Count sweep runs offline without planning or submitting them
+    #[arg(long, conflicts_with_all = ["plan", "wait"])]
+    pub count: bool,
+    /// Retry a sweep originally sent without a project, ignoring project discovery
+    #[arg(long, requires = "idempotency_key", conflicts_with_all = ["project", "count"])]
+    pub omit_project: bool,
     /// Idempotency-Key: rerunning with the same key returns the run it created
     #[arg(long, value_name = "KEY")]
     pub idempotency_key: Option<String>,
@@ -1533,8 +1826,58 @@ pub struct TrainArgs {
     #[arg(long, requires = "wait", conflicts_with_all = ["json", "plan"])]
     pub progress_jsonl: bool,
     /// Give up waiting after this many seconds (the run keeps going)
-    #[arg(long, value_name = "SECS", default_value_t = 86_400)]
-    pub timeout: u64,
+    #[arg(long, value_name = "SECS")]
+    pub timeout: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrainingCompute<'a> {
+    Local,
+    Cloud,
+    Worker(&'a str),
+}
+
+impl TrainArgs {
+    pub fn plan(spec: RunSpecArgs) -> Self {
+        Self {
+            spec,
+            plan: true,
+            ..Self::default()
+        }
+    }
+
+    pub fn compute(&self) -> Option<TrainingCompute<'_>> {
+        match self.target.compute.as_deref() {
+            Some("local") => Some(TrainingCompute::Local),
+            Some("cloud") => Some(TrainingCompute::Cloud),
+            Some(name) => Some(TrainingCompute::Worker(name)),
+            None if self.target.local || self.direct => Some(TrainingCompute::Local),
+            None if self.target.cloud => Some(TrainingCompute::Cloud),
+            None => None,
+        }
+    }
+
+    pub fn validate_mode(&self, direct: bool) -> crate::output::CliResult {
+        use crate::output::CliError;
+        if direct {
+            if self.idempotency_key.is_some()
+                || self.progress_jsonl
+                || self.timeout.is_some()
+                || self.spec.max_cost_usd.is_some()
+            {
+                return Err(CliError::usage("Local training does not support --idempotency-key, --progress-jsonl, --timeout or --max-cost-usd."));
+            }
+        } else if self.qlora
+            || self.resume.is_some()
+            || self.engine.is_some()
+            || self.micro_batch_tokens.is_some()
+            || self.device.is_some()
+            || self.export.is_some()
+        {
+            return Err(CliError::usage("Device, engine, QLoRA, resume, export and micro-batch options require --compute local (also --local or --direct)."));
+        }
+        Ok(())
+    }
 }
 
 /// Which kinds of runs to include in `grad runs list`.
@@ -1580,6 +1923,28 @@ pub enum ProjectsCmd {
 
 #[derive(Subcommand, Debug)]
 pub enum RunsCmd {
+    /// Preview a completed standalone text SFT run or import it into the signed-in workspace
+    Import {
+        /// Original .grad/runs/run_… directory
+        directory: std::path::PathBuf,
+        /// Workspace project to receive the imported run
+        #[arg(long)]
+        project: Option<String>,
+        /// Submit settings, numeric metrics, input fingerprint and model after preview
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Finish sending pending local run reports and models to the original workspace
+    Sync {
+        /// Only sync this pending local run
+        run_id: Option<String>,
+        /// Verify a restored run against its original records.sha256 from a trusted copy
+        #[arg(long, requires = "run_id", value_name = "SHA256")]
+        dataset_sha256: Option<String>,
+        /// Finish a stopped run, keeping its model and readable metrics. Permanently discard missing or corrupt metrics
+        #[arg(long, requires = "run_id")]
+        discard_unsynced_metrics: bool,
+    },
     /// Plan a training run: resolve defaults and estimate cost ($0)
     #[command(after_help = "\
 Examples:
@@ -1765,9 +2130,9 @@ interactive trainers emit updated snapshots. The watch ends with a result or err
     #[command(after_help = "Example (a run that stopped at its cap):
   grad runs resume support-sft --max-cost-usd 40 --wait")]
     Resume {
-        /// Run id or run name (a name must match one resumable run)
+        /// Run id or name of a stopped, failed or cancelled run
         run: String,
-        /// When several resumable runs share the name, resume the newest
+        /// Select the newest stopped, failed or cancelled run, including local and private runs
         #[arg(long)]
         latest: bool,
         /// New cost cap (needed to resume a stopped_budget run)
@@ -1828,6 +2193,14 @@ pub struct RunExamplesArgs {
 
 #[derive(Subcommand, Debug)]
 pub enum CheckpointsCmd {
+    /// Restore your local training state for use with grad train --local --resume
+    Restore {
+        /// Checkpoint id from grad runs checkpoints RUN
+        checkpoint: String,
+        /// New directory for resume state (the original input file is required separately)
+        #[arg(long)]
+        output: std::path::PathBuf,
+    },
     /// Get an active checkpoint by id
     #[command(aliases = ["show", "inspect"])]
     Get {
@@ -2792,56 +3165,6 @@ pub struct SourceLimitArgs {
     pub version_interval: Option<u64>,
 }
 
-#[derive(Subcommand, Debug)]
-pub enum LocalCmd {
-    /// Start the local server and dashboard on loopback
-    #[command(after_help = "\
-Examples:
-  grad local up                   # foreground, Ctrl-C to stop
-  grad local up -d --device cpu   # run in the background
-  grad local up -d --port 18790   # use a specific port
-
-Grad automatically provisions its local services on first launch. It saves
-the URL and access key in the local profile. Use GRADIATED_PROFILE=local
-to target it from another terminal.")]
-    Up {
-        /// Training device (auto, cpu, mps, cuda[:N], rocm[:N] or xpu[:N])
-        #[arg(long)]
-        device: Option<String>,
-        /// Run in the background (automatic with --json or --no-wait)
-        #[arg(long, short = 'd')]
-        detach: bool,
-        /// Loopback port for the API and dashboard (default 18787)
-        #[arg(long)]
-        port: Option<u16>,
-        /// Return once the process starts, before the API is ready
-        #[arg(long)]
-        no_wait: bool,
-        /// How long to wait for the background server to become ready
-        #[arg(long, value_name = "SECS", default_value_t = 180)]
-        timeout: u64,
-    },
-    /// Stop the local server gracefully and keep its data
-    Down,
-    /// Show the local server URL, readiness and training device
-    Status,
-    /// Print the background server log
-    Logs {
-        /// Follow log output until the server stops
-        #[arg(long, short = 'f', conflicts_with = "json")]
-        follow: bool,
-        /// Lines from the end of the log
-        #[arg(long, default_value_t = 200)]
-        tail: usize,
-    },
-    /// Stop the server and delete the managed local database and artifacts
-    Reset {
-        /// Confirm deletion without prompting
-        #[arg(long, short = 'y')]
-        yes: bool,
-    },
-}
-
 #[derive(Args, Debug, Clone, Default)]
 pub struct PageArgs {
     /// Maximum items
@@ -3261,4 +3584,40 @@ pub enum ToolFormat {
     Json,
     Table,
     Csv,
+}
+
+#[derive(clap::ValueEnum, Debug, Clone, Copy)]
+pub enum Quantization {
+    Auto,
+    Q4,
+    Q8,
+}
+
+#[derive(clap::ValueEnum, Debug, Clone, Copy)]
+pub enum CodingAgent {
+    Codex,
+    Claude,
+    Opencode,
+}
+
+#[derive(Args, Debug)]
+pub struct ChatArgs {
+    /// Catalog ID, trained local model or GGUF path
+    pub model: Option<String>,
+    /// Resume by ID or continue the most recent chat
+    #[arg(long,num_args=0..=1,default_missing_value="latest", conflicts_with_all=["ephemeral","model","list"])]
+    pub resume: Option<String>,
+    /// List saved chats
+    #[arg(long, conflicts_with_all=["model","ephemeral"])]
+    pub list: bool,
+    /// Filter saved chats by message text
+    #[arg(long, requires = "list")]
+    pub search: Option<String>,
+    /// Keep this conversation out of history
+    #[arg(long)]
+    pub ephemeral: bool,
+    #[command(flatten)]
+    pub target: ComputeArgs,
+    #[command(flatten)]
+    pub download: DownloadArgs,
 }

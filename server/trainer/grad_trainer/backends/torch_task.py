@@ -3,19 +3,18 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any
 
-import numpy as np
 import torch
 
 from ..config import TrainSpec
-from ..errors import RecipeConfigError, RecipeDataError
+from ..errors import RecipeConfigError
 from ..models import ResolvedModel, describe_model, resolve_model
 from ..runner_types import BaseArtifact
 from ..telemetry import setup_step
-from ..templates import RenderedChat, TokenizedExample, render_chat, tokenize_rendered, tokenize_rendered_batch
 from . import torch_common as tc
 from .runtime import TorchRuntime
+from .text import ChatEncoding
 
 
 class TorchEngine:
@@ -73,7 +72,7 @@ class TorchEngine:
         tc.load_optimizer_state(self.optimizer, directory)
 
 
-class TorchTask(TorchEngine):
+class TorchTask(TorchEngine, ChatEncoding):
     """Language model tasks with a chat renderer and LoRA support."""
 
     def load_lm(self, resolved: ResolvedModel, *, packed: bool = False) -> Any:
@@ -97,40 +96,6 @@ class TorchTask(TorchEngine):
 
     def template_revision(self, resolved: ResolvedModel) -> str:
         return str(self.spec.template_revision or resolved.template_revision)
-
-    # -- encoding ---------------------------------------------------------------------------
-    def render(self, messages: Sequence[dict[str, Any]], record_id: str, **kwargs: Any) -> RenderedChat:
-        options: dict[str, Any] = {
-            "record_id": record_id,
-            "train_on": self.spec.train_on,
-            "thinking": self.spec.thinking,
-            "preserve_thinking": self.spec.preserve_thinking,
-            "reasoning_effort": self.spec.reasoning_effort,
-            "template_revision": self._template,
-        }
-        options.update(kwargs)
-        return render_chat(messages, **options)
-
-    def tokenize(self, rendered: RenderedChat, max_len: int | None) -> TokenizedExample:
-        return tokenize_rendered(rendered, self.tokenizer, max_len=max_len)
-
-    def tokenize_batch(self, rendered: Sequence[RenderedChat], max_len: int | None) -> list[TokenizedExample]:
-        return tokenize_rendered_batch(rendered, self.tokenizer, max_len=max_len)
-
-    def encode_prompt(self, messages: Sequence[dict[str, Any]], record_id: str, max_len: int) -> np.ndarray:
-        """Prompt tokens (int32) ending with the assistant generation header (for classifiers)."""
-        if not messages:
-            raise RecipeDataError(f"Record '{record_id}' has no prompt messages.")
-        rendered = self.render(messages, record_id, add_generation_prompt=True, train_on="last")
-        ids = self.tokenize(rendered, None).input_ids
-        # Keep the end of long prompts: the generation header carries the pooled state.
-        return ids[-max_len:].copy() if len(ids) > max_len else ids
-
-    def generation_ids(self, messages: Sequence[dict[str, Any]], record_id: str) -> list[int]:
-        """``messages`` and the assistant generation header, thinking as the run's ``thinking``
-        (what a teacher or the student generates from)."""
-        rendered = self.render(messages, record_id, add_generation_prompt=True, enable_thinking=self.spec.thinking != "off")
-        return self.tokenize(rendered, None).input_ids.tolist()
 
     # -- loop protocol ----------------------------------------------------------------------
     def accumulate(self, indices: list[int]) -> dict[str, float]:  # pragma: no cover - abstract

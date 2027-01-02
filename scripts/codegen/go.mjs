@@ -140,7 +140,7 @@ export const generateGoFiles = async (ir) => {
         return { type: goT, kind: "any" };
       }
       case "prim":
-        if (node.t === "integer") return { type: "int", kind: "scalar" };
+        if (node.t === "integer") return { type: node.format === "int64" ? "int64" : "int", kind: "scalar" };
         if (node.t === "number") return { type: "float64", kind: "scalar" };
         if (node.t === "boolean") return { type: "bool", kind: "scalar" };
         return { type: "string", kind: "scalar" };

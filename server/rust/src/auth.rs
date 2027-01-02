@@ -22,6 +22,11 @@ pub(crate) struct Principal {
 }
 
 impl Principal {
+    pub fn execution_identity(&self) -> String {
+        hex::encode(Sha256::digest(
+            format!("grad-device-v1\0{}\0{}", self.workspace, self.actor).as_bytes(),
+        ))
+    }
     pub fn require(&self, scope: &'static str) -> Result<&str> {
         let resource = scope.strip_suffix(":read");
         if self.scopes.iter().any(|grant| {
@@ -50,7 +55,7 @@ pub(crate) fn unauthorized() -> Problem {
     )
 }
 
-fn key_hash(headers: &HeaderMap) -> Result<[u8; 32]> {
+pub(crate) fn key_hash(headers: &HeaderMap) -> Result<[u8; 32]> {
     let mut keys = headers.get_all(AUTHORIZATION).iter();
     let value = keys.next().ok_or_else(unauthorized)?;
     if keys.next().is_some() {
@@ -71,8 +76,15 @@ pub(crate) async fn authenticate(
     next: Next,
 ) -> Result<Response> {
     let principal = principal(&state, request.headers()).await?;
+    let audit = crate::access_audit::Access::start(&request, &principal);
     request.extensions_mut().insert(principal);
-    Ok(next.run(request).await)
+    let mut response = next.run(request).await;
+    if let Some(audit) = audit {
+        response
+            .extensions_mut()
+            .insert(crate::access_audit::Pending(audit, state.audit));
+    }
+    Ok(response)
 }
 
 pub(crate) async fn principal(state: &AppState, headers: &HeaderMap) -> Result<Principal> {
@@ -102,7 +114,7 @@ pub(crate) async fn principal(state: &AppState, headers: &HeaderMap) -> Result<P
             .await?
             .ok_or_else(unauthorized)?;
         Principal {
-            actor: format!("key:{}", key.name),
+            actor: format!("key:{}", key.id),
             workspace_name: None,
             workspace: key.workspace_id,
             scopes: key.scopes,
@@ -114,15 +126,43 @@ pub(crate) async fn principal(state: &AppState, headers: &HeaderMap) -> Result<P
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn import_workers_also_run_dataset_jobs() {
-        let worker = |kinds: &[&str]| Worker {
+    fn worker(kinds: &[&str]) -> Worker {
+        Worker {
             grant_fingerprint: None,
             host: None,
             gpu_memory_gb: None,
             key: "key".into(),
             kinds: kinds.iter().map(|k| k.to_string()).collect(),
-        };
+        }
+    }
+
+    #[test]
+    fn cloud_training_identities_cannot_receive_import_or_fold_jobs() {
+        for kind in ["train", "trainer"] {
+            for source in ["import", "dataset"] {
+                let mixed = worker(&[kind, source]);
+                assert!(mixed.clone().for_deployment(false).allows(source));
+                let scoped = mixed.for_deployment(true);
+                assert!(scoped.allows(kind));
+                for denied in ["import", "dataset"] {
+                    assert_eq!(
+                        scoped.require(denied).unwrap_err().status,
+                        StatusCode::FORBIDDEN
+                    );
+                }
+            }
+        }
+        let legacy =
+            worker(&["train", "trainer", "eval", "import", "dataset"]).for_deployment(true);
+        assert_eq!(legacy.kinds, ["train", "trainer", "eval"]);
+        let cpu = worker(&["import"]).for_deployment(true);
+        assert!(cpu.allows("import") && cpu.allows("dataset"));
+        assert!(!cpu.allows("train") && !cpu.allows("trainer"));
+        assert!(worker(&["dataset"]).for_deployment(true).allows("dataset"));
+    }
+
+    #[test]
+    fn import_workers_also_run_dataset_jobs() {
         assert!(worker(&["import", "eval"]).require("dataset").is_ok());
         assert!(worker(&["dataset"]).require("dataset").is_ok());
         assert!(worker(&["dataset"]).require("import").is_err());
@@ -160,7 +200,30 @@ pub(crate) struct Worker {
     pub kinds: Vec<String>,
 }
 
+pub(crate) fn training_capable(kinds: &[String]) -> bool {
+    kinds
+        .iter()
+        .any(|k| matches!(k.as_str(), "train" | "trainer"))
+}
+
+pub(crate) fn source_kind(kind: &str) -> bool {
+    matches!(kind, "import" | "dataset")
+}
+
 impl Worker {
+    // Use the entire authenticated grant before considering any request fields.
+    // An import also implies dataset access, so remove both permissions together.
+    pub(crate) fn for_deployment(mut self, cloud: bool) -> Self {
+        if cloud && training_capable(&self.kinds) {
+            self.kinds.retain(|kind| !source_kind(kind));
+        }
+        self
+    }
+
+    pub fn registered(&self) -> bool {
+        self.key.starts_with("registered:")
+    }
+
     /// Dataset jobs (folds) read and write datasets only: the workers that run
     /// imports run them, as in v0.4.2.
     pub fn allows(&self, kind: &str) -> bool {
@@ -233,15 +296,32 @@ fn decode_hash(value: &str) -> Option<[u8; 32]> {
     Some(hash)
 }
 
+pub(crate) async fn registered_worker(
+    State(state): State<AppState>,
+    req: Request,
+    next: Next,
+) -> Result<Response> {
+    let token = crate::internal::token(req.headers())?;
+    if !token.starts_with("gradwr_") {
+        return Err(unauthorized());
+    }
+    let worker = crate::registered::authenticate(&state, token).await?;
+    dispatch_worker(req, next, worker).await
+}
+
 pub(crate) async fn worker(
     State(state): State<AppState>,
-    mut req: Request,
+    req: Request,
     next: Next,
 ) -> Result<Response> {
     let worker = state
         .worker_auth
         .authenticate(&state, req.headers())
         .await?;
+    dispatch_worker(req, next, worker).await
+}
+
+async fn dispatch_worker(mut req: Request, next: Next, worker: Worker) -> Result<Response> {
     if let Some(id) = req
         .uri()
         .path()

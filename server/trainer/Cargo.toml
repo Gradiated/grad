@@ -1,6 +1,6 @@
 [package]
 name = "grad-runtime"
-version = "0.8.0"
+version = "0.14.0"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/Gradiated/grad"
@@ -9,7 +9,7 @@ description = "Grad's versioned Python trainer runtime for the CLI and server"
 include = [
     "/LICENSE", "/src/**", "/build.rs", "/grad_trainer/**/*.py",
     "/grad_trainer/**/*.json", "/grad_trainer/**/*.jinja",
-    "/grad_trainer/LOCAL_WORKER_PROTOCOL", "/requirements-*.lock",
+    "/grad_trainer/LOCAL_WORKER_PROTOCOL", "/requirements.txt", "/requirements-*.lock",
 ]
 
 [dependencies]
@@ -19,6 +19,9 @@ tar = "0.4"
 tempfile = "3"
 sha2 = "0.10"
 hex = "0.4"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs", "process"] }
 
 [build-dependencies]
 flate2 = "1"

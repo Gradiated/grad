@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "grad-trainer"
-version = "0.8.0"
+version = "0.14.0"
 description = "Gradiated training runtime: torch/transformers/peft recipes, artifact bundles and trace connectors"
 readme = "README.md"
 license = { text = "MIT" }
@@ -43,7 +43,7 @@ where = ["."]
 include = ["grad_trainer*"]
 
 [tool.setuptools.package-data]
-grad_trainer = ["artifact_schemas/*.schema.json", "record.schema.json", "dev_models/*.jinja"]
+grad_trainer = ["inference.json", "artifact_schemas/*.schema.json", "record.schema.json", "dev_models/*.jinja"]
 
 [tool.coverage.run]
 branch = true

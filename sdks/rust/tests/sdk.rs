@@ -164,10 +164,11 @@ async fn no_key_for_a_remote_server_fails_before_sending() {
 
 #[tokio::test]
 async fn connection_errors_name_the_url_and_the_cause() {
-    let port = {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        l.local_addr().unwrap().port()
-    };
+    // Reserve the port without listening. Another test could otherwise
+    // bind its HTTP mock between dropping the listener and this request.
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let port = socket.local_addr().unwrap().port();
     let c = client(&format!("http://127.0.0.1:{}", port)).with_max_retries(0);
     let e = c.models().list().await.unwrap_err();
     assert!(matches!(e, Error::Connection { .. }), "{:?}", e);
@@ -179,7 +180,7 @@ async fn connection_errors_name_the_url_and_the_cause() {
     );
     assert!(msg.contains("/v1/base-models"), "{}", msg);
     assert!(msg.to_lowercase().contains("refused"), "{}", msg);
-    assert!(msg.contains("grad local up"), "{}", msg);
+    assert!(msg.contains("grad --profile local ui --no-open"), "{}", msg);
     assert!(!msg.contains("network_error"));
     assert_eq!(e.status(), 0);
     assert_eq!(e.code(), "connection_error");
@@ -877,6 +878,8 @@ async fn import_file_uploads_without_the_bearer_token() {
             "support-prod",
             &file,
             &ImportFileOptions {
+                metadata: Some([("source_name".into(), json!("demo"))].into()),
+                idempotency_key: Some("retry-42".into()),
                 format: Some("jsonl".into()),
                 connector: Some("openai_chat".into()),
             },
@@ -895,13 +898,20 @@ async fn import_file_uploads_without_the_bearer_token() {
     );
     assert_eq!(put.body, content);
     assert!(put.query().contains("sig=abc"));
-    let imp = srv
+    let commit = srv
         .last("POST", "/v1/datasets/support-prod/imports")
-        .unwrap()
-        .json();
+        .unwrap();
+    assert_eq!(commit.header("idempotency-key"), Some("retry-42"));
+    assert_ne!(
+        srv.last("POST", "/v1/uploads")
+            .unwrap()
+            .header("idempotency-key"),
+        Some("retry-42")
+    );
+    let imp = commit.json();
     assert_eq!(
         imp,
-        json!({"source": {"kind": "upload", "upload_id": "up_1", "format": "jsonl"}, "connector": "openai_chat"})
+        json!({"source": {"kind": "upload", "upload_id": "up_1", "format": "jsonl"}, "connector": "openai_chat", "metadata":{"source_name":"demo"}})
     );
     let done = c.imports().wait("imp_1", &fast_wait()).await.unwrap();
     assert_eq!(done.imported_count, 3);
@@ -1570,6 +1580,300 @@ async fn dataset_scoring_waits_and_filters_stream_ids() {
 }
 
 #[tokio::test]
+async fn plan_with_raw_fields_distinguishes_zero_from_missing_values() {
+    let srv = MockServer::start(|r| {
+        let mut plan = json!({
+            "estimated_tokens":1_000_000, "price_per_million_tokens":1.0,
+            "cost_breakdown":{"train_usd":0.5,"teacher_usd":2.0,"eval_usd":0.25}
+        });
+        match r.json()["name"].as_str() {
+            Some("free") => {
+                plan["estimated_cost_usd"] = json!(0);
+                plan["resolved_config"] = json!({"split":{"seed":0}});
+            }
+            Some("paid") => {
+                plan["estimated_cost_usd"] = json!(2.75);
+                plan["resolved_config"] = json!({"split":{"seed":7}});
+            }
+            _ => {}
+        }
+        Reply::json(200, plan)
+    });
+    let c = client(&srv.url);
+    for (name, cost, seed) in [
+        ("free", Some(0.0), Some(0)),
+        ("paid", Some(2.75), Some(7)),
+        ("legacy", None, None),
+    ] {
+        let req = PlanRunRequest::new("d", name, RecipeSpec::new(RecipeKind::Sft));
+        let response = c
+            .runs()
+            .plan_with_raw_fields(&req, &CreateOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(response.estimated_cost_usd, cost);
+        assert_eq!(response.split_seed, seed);
+        assert_eq!(response.plan, c.runs().plan(&req).await.unwrap());
+    }
+}
+
+#[tokio::test]
+async fn create_with_raw_config_preserves_field_presence_in_one_request() {
+    let srv = MockServer::start(|r| {
+        assert_eq!(r.header("idempotency-key"), Some("sweep-1"));
+        Reply::json(
+            202,
+            json!({
+                "id": "run_1", "status": "queued",
+                "resolved_config": {"seed": 0, "warmup": 0, "future_field": true}
+            }),
+        )
+    });
+    let response = client(&srv.url)
+        .runs()
+        .create_with_raw_config(
+            &PlanRunRequest::new("d", "sft", RecipeSpec::new(RecipeKind::Sft)),
+            &CreateOptions {
+                idempotency_key: Some("sweep-1".into()),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(srv.count("POST", "/v1/runs"), 1);
+    assert!(!response.replayed);
+    assert_eq!(response.run.id, "run_1");
+    assert_eq!(response.run.resolved_config.seed, Some(0));
+    assert_eq!(
+        response.raw_config,
+        json!({"seed":0, "warmup":0, "future_field":true})
+    );
+    assert_eq!(response.reported_cost_usd, None);
+}
+
+#[tokio::test]
+async fn raw_config_uses_the_replay_header_from_the_create_response() {
+    let srv = MockServer::start(|_| {
+        Reply::json(202, json!({"id":"run_1","status":"running"}))
+            .with_header("Idempotent-Replayed", "true")
+    });
+    let response = client(&srv.url)
+        .runs()
+        .create_with_raw_config(
+            &PlanRunRequest::new("d", "sft", RecipeSpec::new(RecipeKind::Sft)),
+            &CreateOptions {
+                idempotency_key: Some("retry".into()),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(response.replayed);
+    assert_eq!(srv.count("POST", "/v1/runs"), 1);
+}
+
+#[tokio::test]
+async fn get_with_raw_config_preserves_omissions_and_validates_the_run_id() {
+    let srv = MockServer::start(|_| {
+        Reply::json(
+            200,
+            json!({
+                "id":"run_1","status":"completed","cost_usd":0.0,"resolved_config":{"warmup":0.0}
+            }),
+        )
+    });
+    let c = client(&srv.url);
+    let response = c.runs().get_with_raw_config("run_1").await.unwrap();
+    assert_eq!(response.run.status, RunStatus::Completed);
+    assert_eq!(response.raw_config, json!({"warmup":0.0}));
+    assert_eq!(response.reported_cost_usd, Some(0.0));
+    assert_eq!(srv.count("GET", "/v1/runs/run_1"), 1);
+    assert!(c.runs().get_with_raw_config("..").await.is_err());
+    assert_eq!(srv.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn raw_config_keeps_null_placeholders_without_masking_invalid_fields() {
+    let srv = MockServer::start(|r| {
+        let mut config =
+            json!({"split":{"seed":null,"train_records":12},"optimizer":{"grad_clip":null}});
+        if r.path().ends_with("bad") {
+            config["lr"] = json!("invalid");
+        }
+        Reply::json(
+            200,
+            json!({"id":"run_1","status":"queued","resolved_config":config}),
+        )
+    });
+    let c = client(&srv.url);
+    let response = c.runs().get_with_raw_config("run_1").await.unwrap();
+    assert_eq!(response.run.resolved_config.split.train_records, 12);
+    let raw = response.raw_config;
+    assert_eq!(raw["split"].get("seed"), Some(&Value::Null));
+    assert_eq!(raw["optimizer"].get("grad_clip"), Some(&Value::Null));
+    assert!(matches!(
+        c.runs().get_with_raw_config("bad").await,
+        Err(Error::Decode { .. })
+    ));
+    assert_eq!(srv.requests().len(), 2);
+}
+
+#[tokio::test]
+async fn raw_config_tolerates_partial_progress_and_nested_array_placeholders() {
+    let srv = MockServer::start(|r| {
+        let mut run = json!({"id":"run_1","status":"queued","cost_usd":null,"current_step":null});
+        if r.path().ends_with("config") {
+            run["resolved_config"] = json!({
+                "checkpoint_evals":[{"name":null,"dataset":"d"},null],
+                "recipe_params":{"opaque":[{"custom":null}]}
+            });
+        } else if r.path().ends_with("invalid") {
+            run["status"] = Value::Null;
+        }
+        Reply::json(200, run)
+    });
+    let c = client(&srv.url);
+    let RunWithRawConfig {
+        run,
+        raw_config: raw,
+        reported_cost_usd,
+        ..
+    } = c.runs().get_with_raw_config("config").await.unwrap();
+    assert_eq!(reported_cost_usd, None);
+    assert_eq!(raw["checkpoint_evals"][0].get("name"), Some(&Value::Null));
+    assert_eq!(raw["checkpoint_evals"].get(1), Some(&Value::Null));
+    assert_eq!(
+        run.resolved_config.checkpoint_evals.unwrap()[0].dataset,
+        "d"
+    );
+    assert_eq!(
+        run.resolved_config.recipe_params["opaque"],
+        json!([{"custom":null}])
+    );
+    let response = c.runs().get_with_raw_config("partial").await.unwrap();
+    assert_eq!(response.run.status, RunStatus::Queued);
+    assert!(response.raw_config.is_null());
+    assert!(matches!(
+        c.runs().get_with_raw_config("invalid").await,
+        Err(Error::Decode { .. })
+    ));
+}
+
+#[tokio::test]
+async fn raw_config_requires_a_usable_id_and_status_even_with_partial_progress() {
+    for mut body in [
+        json!({"status":"queued"}),
+        json!({"id":"run_1"}),
+        json!({"id":" ", "status":"queued"}),
+        json!({"id":"..", "status":"queued"}),
+        json!({"id":"run_1", "status":""}),
+        json!({"id":null, "status":"queued"}),
+        json!({"id":"run_1", "status":null}),
+    ] {
+        for partial in [false, true] {
+            if partial {
+                body["cost_usd"] = Value::Null;
+            }
+            let response = body.clone();
+            let srv = MockServer::start(move |_| Reply::json(200, response.clone()));
+            let result = client(&srv.url).runs().get_with_raw_config("run_1").await;
+            assert!(matches!(result, Err(Error::Decode { .. })), "{body}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn raw_config_poll_carries_forward_only_missing_status_on_the_same_run() {
+    let srv = MockServer::start(|r| {
+        let id = r.path().rsplit('/').next().unwrap();
+        let mut run = json!({"id":id,"cost_usd":0.04});
+        match id {
+            "null" => {
+                run["status"] = Value::Null;
+                run["artifact_id"] = Value::Null;
+                run["error"] = Value::Null;
+                run["current_step"] = Value::Null;
+            }
+            "blank" => run["status"] = json!(" "),
+            "wrong_type" => run["status"] = json!(false),
+            "mismatch" => run["id"] = json!("other"),
+            "completed_mismatch" => run = json!({"id":"other","status":"completed"}),
+            "complete" => run["status"] = json!("completed"),
+            _ => {}
+        }
+        Reply::json(200, run)
+    });
+    let c = client(&srv.url);
+    for id in ["missing", "null", "blank", "complete"] {
+        let response = c
+            .runs()
+            .poll_with_raw_config(id, &RunStatus::Running)
+            .await
+            .unwrap();
+        assert_eq!(response.status_reported, id == "complete");
+        assert_eq!(response.artifact_id_reported, id == "null");
+        assert_eq!(response.error_reported, id == "null");
+        assert_eq!(
+            response.run.status,
+            if id == "complete" {
+                RunStatus::Completed
+            } else {
+                RunStatus::Running
+            }
+        );
+        assert_eq!(response.reported_cost_usd, Some(0.04));
+    }
+    assert!(matches!(
+        c.runs()
+            .poll_with_raw_config("wrong_type", &RunStatus::Running)
+            .await,
+        Err(Error::Decode { .. })
+    ));
+    for id in ["mismatch", "completed_mismatch"] {
+        let error = c
+            .runs()
+            .poll_with_raw_config(id, &RunStatus::Running)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "run_mismatch");
+        assert!(error.to_string().contains(id));
+        assert!(error.to_string().contains("other"));
+    }
+}
+
+#[tokio::test]
+async fn raw_config_decode_errors_include_transport_context() {
+    let srv = MockServer::start(|_| {
+        Reply::json(
+            202,
+            json!({
+                "id":"run_1", "status":"queued", "resolved_config":{"split":{"seed":"oops"}}
+            }),
+        )
+    });
+    let err = client(&srv.url)
+        .runs()
+        .create_with_raw_config(
+            &PlanRunRequest::new("d", "sft", RecipeSpec::new(RecipeKind::Sft)),
+            &CreateOptions::default(),
+        )
+        .await
+        .unwrap_err();
+    let Error::Decode {
+        method,
+        url,
+        message,
+    } = err
+    else {
+        panic!("{err}")
+    };
+    assert_eq!(method, "POST");
+    assert_eq!(url, format!("{}/v1/runs", srv.url));
+    assert!(
+        message.contains("body starts with") && message.contains("run_1"),
+        "{message}"
+    );
+}
+
+#[tokio::test]
 async fn create_returns_the_plan_warnings() {
     let dup = "run support-sft is already running (run_abc); this starts a second one.";
     let srv = MockServer::start(move |r| match (r.method.as_str(), r.path()) {
@@ -1603,6 +1907,48 @@ fn artifact_import(status: &str, extra: Value) -> Value {
         job[k] = v.clone();
     }
     job
+}
+
+#[tokio::test]
+async fn device_checkpoint_preflight_does_not_upload_rejected_bytes_or_limit_model_archives() {
+    let srv = MockServer::start(|r| match (r.method.as_str(), r.path()) {
+        ("POST", "/v1/uploads") if r.header("x-grad-device-checkpoint") == Some("1") => {
+            Reply::problem(422, "encrypted_model_too_large", "too large")
+        }
+        ("POST", "/v1/uploads") => Reply::json(
+            201,
+            json!({
+                "upload_id":r.json()["sha256"], "method":"PUT", "url":"/staging",
+                "headers":{}, "expires_at":"t"
+            }),
+        ),
+        ("PUT", "/staging") => Reply::json(200, json!({})),
+        ("POST", "/v1/device-runs/model") => Reply::json(202, artifact_import("queued", json!({}))),
+        _ => Reply::problem(404, "unexpected", r.path()),
+    });
+    let c = client(&srv.url);
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+    let sha = sha256_file(&path).unwrap();
+    let err = c
+        .runs()
+        .save_device_checkpoint("run", "owner", 1, &path, &sha)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "encrypted_model_too_large");
+    assert_eq!(srv.requests().len(), 1);
+    c.runs()
+        .save_device_model("run", "owner", &path)
+        .await
+        .unwrap();
+    let requests = srv.requests();
+    assert_eq!(requests.len(), 4);
+    for req in &requests[..2] {
+        assert_eq!(req.json()["purpose"], "artifact_import");
+        assert_eq!(req.json()["execution_identity"], "owner");
+    }
+    assert_eq!(requests[0].header("x-grad-device-checkpoint"), Some("1"));
+    assert_eq!(requests[1].header("x-grad-device-checkpoint"), None);
+    assert_eq!(srv.count("PUT", "/staging"), 1);
 }
 
 #[tokio::test]
@@ -1815,6 +2161,8 @@ fn plan_readout_matches_the_other_sdks() {
     ] {
         assert!(text.contains(want), "readout lacks {:?}:\n{}", want, text);
     }
+    let local = PlanRunResponse::default();
+    assert!(!local.to_string().contains("Duration"));
     // The CPU test model needs no GPU.
     assert!(!text.contains("on one GPU"), "{}", text);
     let mut labeled = PlanRunResponse::default();

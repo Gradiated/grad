@@ -6,9 +6,10 @@ HTTP itself is ``httpx`` (pooling, proxies, streaming). This module adds the pol
   ``Retry-After`` (a ``Retry-After`` above 60 s raises at once instead). GET/HEAD/PUT/DELETE, and every request that carries an
   ``Idempotency-Key``, are retried on 408/429/500/502/503/504 and on connection
   failures. The generated client sends a fresh UUIDv4 key with every POST the server
-  accepts one for (or the caller's ``idempotency_key=``) and reuses it across retries,
-  so the server replays the first response instead of starting (and billing) a second
-  run. A keyed request that gets 409 with ``Retry-After`` (the first attempt still
+  accepts one for (or the caller's ``idempotency_key=``) and reuses it across retries
+  to avoid duplicate work. Replaying ``POST /v1/runs`` returns the existing run in
+  its current state. Its status may have changed since the first attempt.
+  A keyed request that gets 409 with ``Retry-After`` (the first attempt still
   running) is retried too. Other POSTs are retried only on 429 and when the
   connection failed before anything was sent. A 429 ``queue_limit`` (the
   workspace's queued-jobs cap) is never retried: it raises
@@ -271,9 +272,9 @@ class Transport:
                 cause=exc,
             )
         if is_loopback(self.base_url):
-            hint = "Is grad running? Start locally with `grad local up` or set GRADIATED_BASE_URL."
+            hint = "Is grad running? Start locally with `grad --profile local ui --no-open` or set GRADIATED_BASE_URL."
         else:
-            hint = "Check GRADIATED_BASE_URL (or Grad(base_url=...)); for a local stack run `grad local up`."
+            hint = "Check GRADIATED_BASE_URL (or Grad(base_url=...)); for a local stack run `grad --profile local ui --no-open`."
         return APIConnectionError(
             f"Cannot reach grad-server at {self.base_url} ({where}): {type(exc).__name__}: {exc}. {hint}",
             method=method,

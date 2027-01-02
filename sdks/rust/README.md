@@ -8,9 +8,13 @@ Rust SDK for `grad`: push datasets, preview and launch fine-tuning runs, stream 
 ```bash
 cargo add grad-sdk serde_json
 cargo add tokio --features macros,rt-multi-thread
-grad login                       # for Cloud
-# Or use a local server instead
-grad local up -d                  # local stack with tiny CPU test models (brew install gradiated/tap/grad)
+grad login                       # Grad Cloud
+```
+
+For a local workspace, skip `grad login` and run the following commands.
+
+```bash
+grad --profile local ui --no-open                  # workspace with tiny CPU test models (brew install gradiated/tap/grad)
 export GRADIATED_PROFILE=local    # or set GRADIATED_BASE_URL + GRADIATED_API_KEY
 ```
 
@@ -139,7 +143,7 @@ let pick = router.select(&messages, grad::SelectOptions::default()).await?;     
 
 Run `grad login` once and keep `grad` on your PATH. `Client::new()` uses your selected CLI profile for training and evaluation. The SDK caches short-lived grants in memory. The CLI renews the login automatically. Set `GRADIATED_PROFILE` to choose another profile before starting the script.
 
-The Grad CLI shipped in v0.8.0 and earlier cannot provide SDK login credentials. Check `grad --version` and upgrade the CLI on your PATH alongside the SDK. For development builds, use the same revision for both.
+The Grad CLI shipped in v0.14.0 and earlier cannot provide SDK login credentials. Check `grad --version` and upgrade the CLI on your PATH alongside the SDK. For development builds, use the same revision for both.
 
 Install `grad` (`grad.exe` on Windows) in a trusted directory listed on PATH by absolute path. The SDK skips the working directory, its subdirectories and links into that tree. When you run from your home directory or a local filesystem root, subdirectories are allowed unless that directory contains `.git` or `grad.toml`.
 

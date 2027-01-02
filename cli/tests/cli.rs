@@ -557,7 +557,6 @@ fn help_is_concise_and_every_command_has_help() {
         vec!["train"],
         vec!["datasets", "import", "file"],
         vec!["eval"],
-        vec!["local", "up"],
         vec!["artifacts", "download"],
         vec!["datasets", "import", "hf"],
         vec!["runs", "inspect"],
@@ -1060,6 +1059,9 @@ if req["action"] == "train":
         "estimated_steps": 5, "min_gpu_memory_gb": 16,
         "device": {"id": req["device"], "name": "Example GPU", "memory_gib": 24}
     }))
+elif req["action"] == "prepare_training":
+    assert req == {"action":"prepare_training","engine":"torch"}
+    print(json.dumps({"id":"mps","name":"Apple Metal","engine":"torch"}))
 elif req["action"] == "device":
     print(json.dumps({"id":"cuda:1", "name":"Example GPU", "memory_gib":24}))
 elif req["action"] == "serve":
@@ -1086,34 +1088,6 @@ else:
         cmd.env("GRAD_TRAINER_PYTHON", uv);
     }
     cmd
-}
-
-#[cfg(unix)]
-#[test]
-fn native_worker_gets_the_selected_device_and_local_stack_settings() {
-    use std::os::unix::fs::PermissionsExt;
-    let sb = Sandbox::new("worker");
-    let server = sb.path("server");
-    std::fs::write(
-        &server,
-        r#"#!/bin/sh
-set -eu
-test "$1" = local
-test "$GRAD_LOCAL_WORKER" = 1
-test "$GRAD_TRAINER_DEVICE" = cuda:1
-echo "$GRAD_LOCAL_DEVICE_INFO"
-"#,
-    )
-    .unwrap();
-    std::fs::set_permissions(&server, std::fs::Permissions::from_mode(0o700)).unwrap();
-    for selector in ["cuda:1", "auto"] {
-        let mut cmd = native_command(&sb, None);
-        cmd.env("GRAD_SERVER_BIN", &server);
-        let r = run(cmd, &["local", "up", "--device", selector]);
-        expect(&r, 0);
-        assert!(r.stdout.contains("Example GPU"));
-        assert!(r.stderr.contains("cuda:1"));
-    }
 }
 
 #[cfg(unix)]
@@ -1152,15 +1126,36 @@ fn native_runtime_handles_local_bundles_and_reports_launch_failures() {
 
 #[cfg(unix)]
 #[test]
-fn direct_plan_shows_the_selected_gpu_and_native_worker_checks_it_before_launch() {
+fn doctor_can_prepare_training_without_a_model_or_login() {
+    let sb = Sandbox::new("doctor-prepare");
+    let r = run(
+        native_command(&sb, None),
+        &["doctor", "--prepare-training", "torch", "--json"],
+    );
+    expect(&r, 0);
+    let response: serde_json::Value = serde_json::from_str(&r.stdout).unwrap();
+    assert_eq!(response["data"]["id"], "mps");
+    assert_eq!(response["data"]["engine"], "torch");
+    expect(
+        &run(sb.grad(None), &["doctor", "--prepare-training", "unknown"]),
+        2,
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn direct_plan_shows_the_selected_gpu() {
     let sb = Sandbox::new("direct-gpu");
     std::fs::write(
         sb.path("demo.jsonl"),
         r#"{"messages":[{"role":"user","content":"hey"},{"role":"assistant","content":"hello"}]}"#,
     )
     .unwrap();
+    // A fake Python supplies the GPU independently of host device nodes.
+    let mut cmd = native_command(&sb, None);
+    cmd.env("GRAD_TRAINER_PYTHON", sb.path("uv"));
     let r = run(
-        native_command(&sb, None),
+        cmd,
         &[
             "train",
             "--direct",
@@ -1185,13 +1180,43 @@ fn direct_plan_shows_the_selected_gpu_and_native_worker_checks_it_before_launch(
     ] {
         assert!(r.stdout.contains(text), "{}", r.stdout);
     }
+}
 
-    let mut cmd = native_command(&sb, None);
-    cmd.env("GRAD_SERVER_BIN", "/bin/sh");
-    let r = run(cmd, &["local", "up", "--device", "cuda:9"]);
-    expect(&r, 1);
-    assert!(r.stderr.contains("device unavailable"), "{}", r.stderr);
-    assert!(!sb.config_path().exists());
+#[test]
+fn explicit_workspace_url_uses_server_response_without_local_metadata() {
+    let sb = Sandbox::new("legacy-duration");
+    for (status, expected) in [("ok", 0), ("ready", 140)] {
+        let srv = MockServer::start(move |r| match r.path() {
+            "/health/ready" => Reply::json(200, json!({"status":status})),
+            "/v1/runs/plan" => {
+                let mut plan = plan_obj();
+                plan["price_per_million_tokens"] = 0.into();
+                plan["estimated_cost_usd"] = 0.into();
+                Reply::json(200, plan)
+            }
+            _ => handler(r),
+        });
+        let result = run(
+            sb.grad(None),
+            &[
+                "--base-url",
+                &srv.url,
+                "--api-key",
+                "grad_cli_test",
+                "train",
+                "--dataset",
+                "support-prod",
+                "--name",
+                "support-router",
+                "--recipe",
+                "router",
+                "--plan",
+                "--json",
+            ],
+        );
+        expect(&result, 0);
+        assert_eq!(result.json()["data"]["estimated_duration_s"], expected);
+    }
 }
 
 #[test]
@@ -1996,19 +2021,19 @@ fn runs_deployments_finds_renamed_versions_by_artifact_and_never_writes() {
                 200,
                 json!({"workspace_id": "ws", "organization_slug": "team"}),
             ),
-            "/api/v1/workspaces/ws/tasks" => Reply::json(
+            "/api/v1/workspaces/ws/models" => Reply::json(
                 200,
                 json!({"data":[{"name":"custom-router"},{"name":"support-router"},{"name":"private"}]}),
             ),
-            "/api/v1/workspaces/ws/tasks/support-router/versions" => Reply::json(
+            "/api/v1/workspaces/ws/models/support-router/versions" => Reply::json(
                 200,
                 json!({"data":[{"id":"other-run","name":"v1","is_production":true,"adapter":{"source":{"artifact_id":"support-router@v2"}}}]}),
             ),
-            "/api/v1/workspaces/ws/tasks/custom-router/versions" => Reply::json(
+            "/api/v1/workspaces/ws/models/custom-router/versions" => Reply::json(
                 200,
                 json!({"data":[{"id":"matched-version","name":"renamed-v4","is_production":true,"status":"available","adapter":{"source":{"artifact_id":"support-router@v1"}}}]}),
             ),
-            "/api/v1/workspaces/ws/tasks/private/versions" => {
+            "/api/v1/workspaces/ws/models/private/versions" => {
                 Reply::problem(403, "forbidden", "model read scope required")
             }
             _ => Reply::problem(404, "not_found", "missing"),
@@ -2073,7 +2098,8 @@ fn reimporting_the_same_file_says_nothing_new_was_added() {
     );
     expect(&r, 0);
     assert!(
-        r.stderr.contains("already imported into support-prod as version 2 (import imp_old); nothing new was added"),
+        r.stderr
+            .contains("is available in support-prod as version 2 (import imp_old)"),
         "{}",
         r.stderr
     );
@@ -2089,6 +2115,10 @@ fn cancel_and_resume_by_name_never_pick_one_of_several_runs() {
                 run_obj("run_old", "dup", "running"),
                 run_obj("run_done", "dup", "completed"),
                 run_obj("run_solo", "solo", "running"),
+                {"id":"run_private","name":"private","status":"failed","compute":"lab"},
+                run_obj("run_cloud1", "private", "stopped_budget"),
+                {"id":"run_local","name":"mixed","status":"failed","compute":"local"},
+                run_obj("run_cloud2", "mixed", "failed"),
                 run_obj("run_s1", "stopped", "stopped_budget"),
                 run_obj("run_s2", "stopped", "cancelled"),
             ], "next_cursor": null}),
@@ -2138,6 +2168,32 @@ fn cancel_and_resume_by_name_never_pick_one_of_several_runs() {
         "{}",
         r.stderr
     );
+    expect(
+        &run(sb.grad(u), &["runs", "resume", "stopped", "--latest"]),
+        0,
+    );
+    assert!(srv.last("POST", "/v1/runs/run_s1/resume").is_some());
+    for (name, newest, older, hint) in [
+        ("private", "run_private", "run_cloud1", "--compute lab"),
+        ("mixed", "run_local", "run_cloud2", "--resume RUN_DIR"),
+    ] {
+        let ambiguous = run(sb.grad(u), &["runs", "resume", name]);
+        expect(&ambiguous, 5);
+        assert!(ambiguous.stderr.contains(newest) && ambiguous.stderr.contains(older));
+        let latest = run(
+            sb.grad(u),
+            &["runs", "resume", name, "--latest", "--max-cost-usd", "5"],
+        );
+        expect(&latest, 2);
+        assert!(
+            latest.stderr.contains(newest) && latest.stderr.contains(hint),
+            "{}",
+            latest.stderr
+        );
+        for id in [newest, older] {
+            assert!(srv.last("POST", &format!("/v1/runs/{id}/resume")).is_none());
+        }
+    }
     let r = run(sb.grad(u), &["runs", "resume", "run_s2"]);
     expect(&r, 0);
     assert!(r.stdout.contains("next attempt"), "{}", r.stdout);
@@ -5252,58 +5308,14 @@ fn view_latest_opens_the_newest_of_each_resource_from_one_list_item() {
 }
 
 #[test]
-fn local_up_and_reset_refuse_remote_profiles() {
-    // r8 code-quality P1: GRADIATED_PROFILE=staging used to make `grad local up`
-    // overwrite staging's key and URL with the local stack's, and `reset` wipe it.
-    let sb = Sandbox::new("local-profile");
+fn workspace_stop_preserves_remote_profiles() {
+    let sb = Sandbox::new("workspace-profile");
     std::fs::create_dir_all(sb.config_path().parent().unwrap()).unwrap();
-    let staging =
-        json!({"base_url": "https://grad.staging.example", "api_key": "grad_staging_key"});
-    std::fs::write(
-        sb.config_path(),
-        json!({"profiles": {"staging": staging}}).to_string(),
-    )
-    .unwrap();
-    let config = || -> Value {
-        serde_json::from_str(&std::fs::read_to_string(sb.config_path()).unwrap()).unwrap()
-    };
-    for (env, args) in [
-        (Some("staging"), vec!["local", "up", "--no-wait"]),
-        (
-            None,
-            vec!["--profile", "staging", "local", "up", "--no-wait"],
-        ),
-        (Some("staging"), vec!["local", "reset", "--yes"]),
-    ] {
-        let mut c = sb.grad(None);
-        if let Some(p) = env {
-            c.env("GRADIATED_PROFILE", p);
-        }
-        let r = run(c, &args);
-        expect(&r, 2);
-        assert!(
-            r.stderr.contains(
-                "profile 'staging' points at https://grad.staging.example, not a local stack"
-            ),
-            "{:?}: {}",
-            args,
-            r.stderr
-        );
-        assert!(r
-            .stderr
-            .contains("Unset GRADIATED_PROFILE or pass --profile local"));
-        assert_eq!(config()["profiles"]["staging"], staging, "{:?}", args);
-        assert!(config()["profiles"].get("local").is_none());
-    }
-    let mut cfg = config();
-    cfg["profiles"]["local"] = staging.clone();
-    std::fs::write(sb.config_path(), cfg.to_string()).unwrap();
-    let r = run(sb.grad(None), &["local", "up", "--no-wait"]);
-    expect(&r, 2);
-    assert!(r
-        .stderr
-        .contains("profile 'local' points at https://grad.staging.example"));
-    assert_eq!(config()["profiles"]["local"], staging);
+    let config=json!({"default_profile":"staging","profiles":{"staging":{"base_url":"https://grad.staging.example","api_key":"grad_staging_key"}}}).to_string();
+    std::fs::write(sb.config_path(), &config).unwrap();
+    let r = run(sb.grad(None), &["--profile", "staging", "ui", "--stop"]);
+    expect(&r, 0);
+    assert_eq!(std::fs::read_to_string(sb.config_path()).unwrap(), config);
 }
 
 #[cfg(unix)]
@@ -6517,6 +6529,7 @@ fn checkpoints_update_and_console_url_and_sampled_usage() {
 
 #[test]
 fn doctor_checks_health_models_permissions_and_failures() {
+    use std::fs;
     let sb = Sandbox::new("doctor");
     let srv = MockServer::start(|req: &Recorded| match (req.method.as_str(), req.path()) {
         ("GET", "/health/ready") => {
@@ -6593,6 +6606,50 @@ fn doctor_checks_health_models_permissions_and_failures() {
         "{}",
         srv_check
     );
+
+    let db = sb
+        .dir
+        .join("data/gradiated/local/workspace/workspace.sqlite3");
+    assert!(!db.exists(), "doctor should not create a workspace");
+    fs::create_dir_all(db.parent().unwrap()).unwrap();
+    fs::write(&db, b"not a database").unwrap();
+    let broken = run(sb.grad(None), &["doctor", "--json"]);
+    expect(&broken, 1);
+    let diagnostics = broken.err_json();
+    let local = diagnostics["error"]["details"]["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "local")
+        .unwrap();
+    assert_eq!(local["status"], "fail");
+    assert!(local["detail"]
+        .as_str()
+        .unwrap()
+        .contains("workspace.sqlite3"));
+    assert!(local["hint"].as_str().unwrap().contains("back up"));
+    assert_eq!(fs::read(&db).unwrap(), b"not a database");
+    fs::remove_file(&db).unwrap();
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch("CREATE TABLE sample(id INTEGER)")
+        .unwrap();
+
+    let lock = rusqlite::Connection::open(&db).unwrap();
+    lock.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    let busy = run(sb.grad(None), &["doctor", "--json"]);
+    expect(&busy, 0);
+    let diagnostics = busy.json();
+    let local = diagnostics["data"]["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "local")
+        .unwrap();
+    assert_eq!(local["status"], "warn");
+    assert!(local["detail"].as_str().unwrap().contains("busy"));
+    assert!(!local["hint"].as_str().unwrap().contains("restor"));
+    drop(lock);
 
     // 2. Permissive 0644 config file triggers a warning in both `grad doctor` and `grad config show`.
     #[cfg(unix)]
@@ -6839,7 +6896,10 @@ fn standardized_verbs_commands_and_aliases() {
     let u = Some(srv.url.as_str());
 
     // 1. models get + base-models / ls aliases
-    let r = run(sb.grad(u), &["models", "get", &first_model, "--json"]);
+    let r = run(
+        sb.grad(u),
+        &["models", "get", &first_model.to_ascii_uppercase(), "--json"],
+    );
     expect(&r, 0);
     assert_eq!(r.json()["data"]["id"], first_model);
     let r = run(sb.grad(u), &["models", "get", "no/such-model"]);
@@ -7825,7 +7885,7 @@ fn router_artifact() -> Value {
 }
 
 fn cloud_version(qualification: &str, production: bool) -> Value {
-    json!({"id": "0198ae50-0000-7d4d-a8be-9f9b44b8c774", "name": "2026-12-03-1", "task": "ticket-triage",
+    json!({"id": "0198ae50-0000-7d4d-a8be-9f9b44b8c774", "name": "2026-12-03-1", "model": "ticket-triage",
            "training_run_id": null, "base_model_id": "gradiated/linden-1", "status": "available",
            "is_production": production, "created_at": "2026-12-03T10:01:00.000Z",
            "adapter": {"format": "decision_bundle"}, "qualification": {"outcome": qualification}})
@@ -7882,9 +7942,9 @@ fn deploy_api(
         ("GET", "/v1/runs/run_2") => Reply::json(200, run_obj("run_2", "ticket-triage", "running")),
         ("GET", "/v1/runs/ticket-triage") => Reply::problem(404, "run_not_found", "Run not found."),
         ("POST", p)
-            if p == format!("/api/v1/workspaces/{}/tasks/ticket-triage/versions", WS)
-                || p == format!("/api/v1/workspaces/{}/tasks/triage/versions", WS)
-                || p == format!("/api/v1/workspaces/{}/tasks/support-router/versions", WS) =>
+            if p == format!("/api/v1/workspaces/{}/models/ticket-triage/versions", WS)
+                || p == format!("/api/v1/workspaces/{}/models/triage/versions", WS)
+                || p == format!("/api/v1/workspaces/{}/models/support-router/versions", WS) =>
         {
             let n = publishes.fetch_add(1, Ordering::SeqCst);
             let q = if n < pending_publishes {
@@ -7895,8 +7955,8 @@ fn deploy_api(
             Reply::json(if n == 0 { 201 } else { 200 }, cloud_version(q, false))
         }
         ("PUT", p)
-            if p.ends_with("/tasks/ticket-triage/production")
-                || p.ends_with("/tasks/support-router/production") =>
+            if p.ends_with("/models/ticket-triage/production")
+                || p.ends_with("/models/support-router/production") =>
         {
             if promotes.fetch_add(1, Ordering::SeqCst) < busy_promotes {
                 Reply::problem(
@@ -7963,7 +8023,7 @@ fn deploy_publishes_waits_promotes_and_prints_how_to_call_it() {
         "{}",
         r.stderr
     );
-    let publish = format!("/api/v1/workspaces/{}/tasks/ticket-triage/versions", WS);
+    let publish = format!("/api/v1/workspaces/{}/models/ticket-triage/versions", WS);
     assert_eq!(srv.count("POST", &publish), 2, "pending, then passed");
     let reqs = srv.requests();
     let body = reqs.iter().find(|q| q.path() == publish).unwrap().json();
@@ -7998,7 +8058,7 @@ fn deploy_publishes_waits_promotes_and_prints_how_to_call_it() {
     assert_eq!(
         srv.count(
             "PUT",
-            &format!("/api/v1/workspaces/{}/tasks/triage/production", WS)
+            &format!("/api/v1/workspaces/{}/models/triage/production", WS)
         ),
         0
     );
@@ -8086,7 +8146,7 @@ sys.modules["litellm"] = litellm
         String::from_utf8_lossy(&result.stdout).trim(),
         "provider reply"
     );
-    let publish = format!("/api/v1/workspaces/{}/tasks/support-router/versions", WS);
+    let publish = format!("/api/v1/workspaces/{}/models/support-router/versions", WS);
     assert_eq!(srv.count("POST", &publish), 1);
 }
 
@@ -8183,7 +8243,7 @@ sys.modules["httpx"] = httpx
 #[test]
 fn deploy_smoke_uses_pinned_version_and_requires_pass_before_explicit_promotion() {
     let sb = Sandbox::new("deploy-smoke");
-    let promote = format!("/api/v1/workspaces/{WS}/tasks/ticket-triage/production");
+    let promote = format!("/api/v1/workspaces/{WS}/models/ticket-triage/production");
     let base_args = [
         "deploy",
         "ticket-triage@latest",
@@ -8355,7 +8415,7 @@ fn deploy_reports_pending_rejected_timeouts_and_self_hosted_servers() {
 /// Gradiated Cloud for `grad check`: a decision model version and a router version.
 fn check_api() -> MockServer {
     MockServer::start(move |r| {
-        let task = |name: &str| format!("/api/v1/workspaces/{}/tasks/{}", WS, name);
+        let task = |name: &str| format!("/api/v1/workspaces/{}/models/{}", WS, name);
         match (r.method.as_str(), r.path()) {
             ("GET", "/v1/whoami") => Reply::json(
                 200,
@@ -8999,4 +9059,42 @@ fn workspace_project_discovery() {
         script(&["run", "--project", "override", "repo/nested/a.py"]),
         "override"
     );
+}
+
+#[test]
+fn trained_model_download_is_bound_to_the_resolved_metadata() {
+    let sb = Sandbox::new("workspace-download");
+    let srv = MockServer::start(move |r| match r.path() {
+        "/v1/artifacts/support%40v1" => Reply::json(
+            200,
+            json!({"id":"support@v1","workspace_id":"alpha","name":"support","version":"v1","sha256":"b".repeat(64),"format":"peft_lora","size_bytes":7}),
+        ),
+        "/v1/artifacts/support%40v1/download" => Reply::bytes(
+            200,
+            vec![("x-artifact-sha256", mock::sha256_hex(b"changed"))],
+            b"changed".to_vec(),
+        ),
+        _ => handler(r),
+    });
+    let args = ["models", "pull", "support@v1"];
+    let result = run(
+        sb.grad(Some(&srv.url)),
+        &["models", "pull", "support@v1", "--offline"],
+    );
+    assert_ne!(result.code, 0);
+    assert!(srv.requests().is_empty());
+    let result = run(sb.grad(Some(&srv.url)), &args);
+    assert_ne!(result.code, 0);
+    assert!(
+        result.stderr.contains("differs from the selected"),
+        "{}",
+        result.stderr
+    );
+    assert_eq!(srv.requests().len(), 2);
+    assert!(!sb
+        .path(&format!(
+            "data/gradiated/local/inference-v2/downloads/{}.grad.tar.gz",
+            "b".repeat(64)
+        ))
+        .exists());
 }

@@ -85,7 +85,7 @@ describe("configuration", () => {
     const grad = new Grad({ configPath: file, fetch: (async (u: string) => { calls.push(u); return new Response("{}"); }) as typeof fetch });
     expect(await grad.config()).toEqual({ baseURL: "https://other.example", apiKeySource: "none" });
     await expect(grad.models.list()).rejects.toThrow(
-      "No API key for https://other.example: run grad login, pass `apiKey`, set GRADIATED_API_KEY, or export GRADIATED_PROFILE=local to use a `grad local up` stack. (the key saved in profile 'default' belongs to https://cloud.example, so it was not sent)",
+      "No API key for https://other.example: run grad login, pass `apiKey`, set GRADIATED_API_KEY, or export GRADIATED_PROFILE=local after starting the workspace with `grad --profile local ui --no-open`. (the key saved in profile 'default' belongs to https://cloud.example, so it was not sent)",
     );
     expect(calls).toEqual([]);
     delete process.env.GRADIATED_BASE_URL;
@@ -129,7 +129,7 @@ describe("configuration", () => {
       return new Response(JSON.stringify({ data: [] }), { status: 200, headers: { "content-type": "application/json" } });
     }) as typeof fetch;
     const missing =
-      "No API key for https://api.test: run grad login, pass `apiKey`, set GRADIATED_API_KEY, or export GRADIATED_PROFILE=local to use a `grad local up` stack.";
+      "No API key for https://api.test: run grad login, pass `apiKey`, set GRADIATED_API_KEY, or export GRADIATED_PROFILE=local after starting the workspace with `grad --profile local ui --no-open`.";
 
     // Selected by name, or picked up as the default profile: no key, so nothing is sent.
     for (const grad of [new Grad({ configPath: file, profile: "cloud", fetch: fetchSpy }), new Grad({ configPath: file, fetch: fetchSpy })]) {
@@ -491,7 +491,9 @@ describe("datasets and imports", () => {
     const file = path.join(dir, "traces.jsonl");
     writeFileSync(file, '{"messages":[]}\n');
 
-    const job = await ds.importFile(file, { connector: "openai_chat", format: "jsonl" }).wait();
+    const job = await ds.importFile(file, {
+      connector: "openai_chat", format: "jsonl", metadata: { source_name: "demo" }, idempotencyKey: "retry-42",
+    }).wait();
     expect(job.status).toBe("completed");
     expect(job.importedCount).toBe(3);
     expect(job.detectedScores).toEqual(["resolved"]);
@@ -507,7 +509,10 @@ describe("datasets and imports", () => {
     // A caller's own fetch gets the file's bytes as a stream with its Content-Length, not a FileBody it can't send.
     expect(put.headers.get("content-length")).toBe("16");
     expect(put.bytes?.toString()).toBe('{"messages":[]}\n');
+    expect(server.callsTo("POST", "/v1/uploads")[0]!.headers.get("idempotency-key")).not.toBe("retry-42");
+    expect(server.callsTo("POST", "/v1/datasets/support-prod/imports")[0]!.headers.get("idempotency-key")).toBe("retry-42");
     expect(server.lastBody("POST", "/v1/datasets/support-prod/imports")).toEqual({
+      metadata: { source_name: "demo" },
       source: { kind: "upload", upload_id: ticket["upload_id" as keyof typeof ticket], format: "jsonl" },
       connector: "openai_chat",
     });

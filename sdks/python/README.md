@@ -50,7 +50,7 @@ directory printed by the CLI. The resumed run writes to a new directory.
 Sign in once with `grad login` for Cloud. For a local server, run the following commands instead.
 
 ```bash
-grad local up -d
+grad --profile local ui --no-open
 export GRADIATED_PROFILE=local
 ```
 
@@ -250,7 +250,7 @@ Explicit API keys, environment keys and saved profile keys take precedence over 
 
 The HTTP options are `timeout=` (default 60 seconds per connect or read) and `max_retries=` (default 2). The SDK renews grants in the background during their last 30 seconds. Requests can keep using the current grant until five seconds before expiry. Without a usable grant, ordinary requests wait for CLI login. Deployed models, version discovery and router selection require a workspace API key. Set `GRADIATED_API_KEY` before creating the client. A training login alone cannot authorize inference. Use the matching Grad CLI for login. Python confirms each launch before the CLI can refresh your login. If process creation stalls for 70 seconds, another request can retry. The original caller can remain blocked in the operating system, but its late helper cannot refresh the login.
 
-The Grad CLI shipped in v0.8.0 and earlier cannot provide SDK login credentials. Check `grad --version` and upgrade the CLI on your PATH alongside the SDK. For development builds, use the same revision for both.
+The Grad CLI shipped in v0.14.0 and earlier cannot provide SDK login credentials. Check `grad --version` and upgrade the CLI on your PATH alongside the SDK. For development builds, use the same revision for both.
 
 Install `grad` in a trusted directory listed on PATH by absolute path. The SDK skips the working directory, its subdirectories and links into that tree. When you run from your home directory or a local filesystem root, subdirectories are allowed unless that directory contains `.git` or `grad.toml`. On Windows the target must be an `.exe` file.
 

@@ -153,6 +153,14 @@ class MetricsTests(unittest.TestCase):
 
 
 class ConfigTests(unittest.TestCase):
+    def test_training_seed_defaults_to_split_seed_but_can_vary_independently(self) -> None:
+        config = {"split": {"seed": 75}}
+        original = parse_train_spec("sft", config)
+        seeded = parse_train_spec("sft", {**config, "seed": 0})
+        self.assertEqual(original.seed, 75)
+        self.assertEqual(seeded.seed, 0)
+        self.assertEqual(seeded.split, original.split)
+
     def test_defaults_and_auto_lr(self) -> None:
         spec = parse_train_spec("dpo", {"model": "qwen/qwen3.5-9b"})
         self.assertAlmostEqual(spec.lr, 2e-5)
@@ -372,6 +380,26 @@ class ModelResolutionTests(TempDirCase):
             with self.assertRaisesRegex(ModelUnavailableError, "offline mode") as ctx:
                 resolve_model("qwen/qwen3.5-9b")
         self.assertFalse(ctx.exception.transient)
+
+    def test_offline_cli_uses_only_completed_mirror_copies(self):
+        from grad_trainer import models
+
+        cache = self.tmpdir()
+        os.environ.update(GRAD_MODELS_CACHE=str(cache), GRAD_MIRROR_CACHE_ONLY="1")
+        args = ("qwen/qwen3.5-4b", None, "s3://bucket/models")
+        os.environ["GRAD_MODELS_MIRROR"] = args[2]
+        with mock.patch.object(models, "_sync_s3_prefix", side_effect=AssertionError), \
+                mock.patch.object(models, "_s3_config", side_effect=AssertionError):
+            self.assertIsNone(models._from_mirror(*args))
+            hub = self.tmpdir()
+            (hub / "config.json").write_text("{}")
+            with mock.patch.object(models, "_hub_config", return_value=hub):
+                self.assertEqual(models.resolve_config(args[0])[0].path, hub)
+            dest = cache / args[0]
+            dest.mkdir(parents=True)
+            (dest / "config.json").write_text("{}")
+            (dest / models.SYNCED_MARKER).touch()
+            self.assertEqual(models._from_mirror(*args).path, dest)
 
     def test_s3_mirror(self) -> None:
         objects = {"models/qwen/qwen3.5-4b/config.json": b"{}", "models/qwen/qwen3.5-4b/model.safetensors": b"w"}

@@ -342,6 +342,8 @@ export interface CreateEnvironmentRequest {
 }
 
 export interface CreateImportRequest {
+  /** Fields merged on success. A new key can update metadata on a completed upload without adding rows. Replaying the same key leaves metadata unchanged. Grad reserves view and benchmark. Custom rubrics must be valid evaluation rubrics. */
+  metadata?: Record<string, unknown> | undefined;
   source: ImportSource;
   connector?: "auto" | "grad_trajectories" | "openai_chat" | "gradiated" | "otel" | "langfuse" | "posthog" | "braintrust" | "langsmith" | undefined;
 }
@@ -417,6 +419,8 @@ export interface CreateTrainerRequest {
 }
 
 export interface CreateUploadRequest {
+  /** Reject a device upload before issuing a ticket if the active account or workspace changed. */
+  executionIdentity?: string | undefined;
   /** dataset_import (needs datasets:write), artifact_import (artifacts:write), or environment_bundle (runs:write). */
   purpose: "dataset_import" | "artifact_import" | "environment_bundle";
   filename: string;
@@ -517,6 +521,11 @@ export interface DatasetRecordsPage {
   data: Array<DatasetRecord>;
   /** Pass back as `cursor` for the next page; null on the last page (every list endpoint). */
   nextCursor: string | null;
+}
+
+export interface DatasetSnapshot {
+  id: string;
+  version: number;
 }
 
 export interface DatasetVersionSummary {
@@ -701,7 +710,7 @@ export interface DeployedModel {
   [key: string]: unknown;
 }
 
-/** A version of a served model (the Cloud API's version record: status, adapter, qualification, contract). */
+/** A version of a served model. For artifact-backed LoRA publication, adapter.source.artifact_id is the immutable NAME@VERSION and adapter.source.sha256 is the lowercase hexadecimal SHA-256 of that Grad bundle. Clients must verify both before sending inference input. Older servers without these fields cannot be used for automatic chat. */
 export interface DeployedModelVersion {
   id: string;
   name: string;
@@ -732,6 +741,47 @@ export interface DeploymentPlaygroundCredential {
   /** ISO-8601 expiry timestamp of the key. */
   expiresAt: string;
   [key: string]: unknown;
+}
+
+export interface DeviceCheckpointRequest {
+  executionIdentity: string;
+  step: number;
+  runId: string;
+  uploadId: string;
+}
+
+export interface DeviceMetric {
+  step: number;
+  tokens: number;
+  loss: number;
+  lr?: number | undefined;
+  evalLoss?: number | undefined;
+  tokensPerSec?: number | undefined;
+}
+
+export interface DeviceModelRequest {
+  executionIdentity: string;
+  runId: string;
+  uploadId: string;
+}
+
+export interface DeviceRunAck {
+  offset: number;
+  cancelRequested: boolean;
+  projectId: string;
+}
+
+export interface DeviceRunReport {
+  runId: string;
+  executionIdentity: string;
+  project?: string | undefined;
+  datasetSha256: string;
+  config: ResolvedRunConfig;
+  totalSteps: number;
+  status: "running" | "completed" | "failed" | "cancelled";
+  /** Number of metrics already acknowledged for this execution. */
+  offset: number;
+  metrics: Array<DeviceMetric>;
 }
 
 /** `scale * sum(w * (-r * A + 0.5 * beta * (logprob - sampling_logprob)^2))` with `r = exp(logprob - sampling_logprob)`: direct reward optimization with quadratic log-prob regularization strictly masked by `w`. Reads `weights`, `sampling_logprobs` and `advantages`. */
@@ -1007,6 +1057,18 @@ export interface EvalReport {
   clipLow?: number | undefined;
   /** Written by: grpo. */
   clipHigh?: number | undefined;
+  /** Image prompts left out at encoding because they exceed the context minus max_tokens (never truncated). Written by: grpo. */
+  skippedMediaOverContext?: number | undefined;
+  /** Training image prompts skipped because the active sampler context shrank below their length. Written by: grpo. */
+  rolloutMediaSkips?: number | undefined;
+  /** Training prompts not sampled because they no longer fit the active sampler. Written by: grpo. */
+  contextSkippedPrompts?: number | undefined;
+  /** Training batches attempted, including batches that made no update. Written by: grpo. */
+  attemptedSteps?: number | undefined;
+  /** Training steps that applied an optimizer update. Written by: grpo. */
+  optimizerUpdates?: number | undefined;
+  /** Rollout groups left out of training because a completion generated an image or audio placeholder token. Written by: grpo. */
+  mediaTokenGroupsSkipped?: number | undefined;
   [key: string]: unknown;
 }
 
@@ -1016,7 +1078,7 @@ export interface EvalRubricItem {
   weight?: number | undefined;
   pattern?: string | undefined;
   flags?: string | undefined;
-  validator?: "json" | "non_empty" | "exact_match" | "final_number" | "choice" | "math_equivalence" | "ifeval" | undefined;
+  validator?: "json" | "json_fenced" | "non_empty" | "exact_match" | "final_number" | "choice" | "math_equivalence" | "ifeval" | undefined;
   model?: string | undefined;
   prompt?: string | undefined;
   /** Code scorers always run in the SDK process (`local`); the eval waits in `awaiting_scores` until the SDK posts their scores. */
@@ -1626,8 +1688,9 @@ export interface PlanEvalResponse {
 export interface PlanRunRequest {
   /** Workspace project slug. Required when several projects exist. */
   project?: string | null | undefined;
-  /** Dataset to train on. The run pins its current version. */
+  /** Dataset to train on. Defaults to its current version. */
   dataset: string;
+  datasetSnapshot?: DatasetSnapshot | undefined;
   /** Run name; the artifact it produces is released as `name@version`. */
   name: string;
   recipe: RecipeSpec;
@@ -1638,6 +1701,10 @@ export interface PlanRunRequest {
 
 export interface PlanRunResponse {
   resolvedConfig: ResolvedRunConfig;
+  /** Saved settings of the run that POST /v1/runs would replay for this request and Idempotency-Key. Unless replay_only is true, resolved_config and estimates describe a new run. */
+  existingRunConfig?: ResolvedRunConfig | undefined;
+  /** True when the accepted run's pinned dataset has expired or been deleted. Both configuration fields contain the saved settings. No new training is possible. Counts and estimates are zero for the additional work, pricing and resource fields are zero or null, and warnings explain why. Use the run's cost_usd for historical cost. */
+  replayOnly?: boolean | undefined;
   /** The dataset version the run would pin. */
   datasetVersion: number;
   /** Records eligible for the recipe. For SFT, this counts records with a trained target before truncation. Warnings identify uncertain estimates. The trainer checks the actual tokenized context. */
@@ -1650,11 +1717,11 @@ export interface PlanRunResponse {
   estimatedTokens: number;
   /** Everything the run is expected to bill: training (and teacher) tokens, plus the evals it starts (labeling, recipe.evals). See cost_breakdown. */
   estimatedCostUsd: number;
-  /** Wall-clock estimate in seconds on one H100 80 GB: model load and export, training at the measured tokens/s for this base and recipe, evaluations and checkpoints. Excludes queueing and any labeling eval. */
+  /** Estimated wall-clock seconds on one H100 80 GB including setup, training, evaluations and export. Excludes queueing and labeling. Zero means no estimate is available, including for local workspaces. */
   estimatedDurationS: number;
   /** GPU memory (GB) this run needs: the base's min_gpu_memory_gb plus a teacher loaded beside it. Null when the base's requirement is unknown. */
   minGpuMemoryGb: number | null;
-  /** The base model's price, USD per million tokens. */
+  /** The base model's price, USD per million tokens. Zero for the local workspace. */
   pricePerMillionTokens: number;
   /** The share of tokens that are trained on (the loss mask), the rest being prompt context. */
   trainedTokenFraction: number;
@@ -1751,7 +1818,7 @@ export interface PushDatasetRequest {
   /** Staged JSONL or gzipped JSONL uploaded via `POST /v1/uploads` (`purpose: "dataset_import"`). Commits all records atomically as one dataset version; mutually exclusive with `records`. */
   uploadId?: string | undefined;
   format?: PushDatasetFormat | undefined;
-  /** Keys merged into the dataset's metadata. */
+  /** Keys merged into the dataset's metadata. A custom rubric must be a nonempty list of valid evaluation rubric items. */
   metadata?: Record<string, unknown> | undefined;
 }
 
@@ -1779,6 +1846,8 @@ export const RecipeKindValues = ["sft", "dpo", "router", "decision", "cartridge"
 export interface RecipeSpec {
   kind: RecipeKind;
   model?: string | undefined;
+  /** Controls training randomness such as example order. Defaults to split.seed. Setting it leaves the train/eval split unchanged. */
+  seed?: number | undefined;
   adapter?: AdapterSpec | undefined;
   lr?: "auto" | number | undefined;
   lrScale?: number | undefined;
@@ -1844,7 +1913,7 @@ export interface RecipeSpec {
   /** CartridgeRecipe: a reserved token that marks where the cartridge goes (default: the first reserved token that tokenizes atomically). */
   slotToken?: string | undefined;
   /** GRPORecipe: built-in deterministic reward validator (default 'exact_match'; 'math' aliases 'math_equivalence', 'json_valid' aliases 'json'). */
-  validator?: "exact_match" | "contains" | "math" | "math_equivalence" | "final_number" | "choice" | "json" | "json_valid" | "non_empty" | "regex" | undefined;
+  validator?: "exact_match" | "contains" | "math" | "math_equivalence" | "final_number" | "choice" | "json" | "json_valid" | "json_fenced" | "non_empty" | "regex" | undefined;
   /** GRPORecipe: regular expression pattern used when validator is 'regex'. */
   validatorPattern?: string | undefined;
   /** GRPORecipe: optional system prompt prepended to every prompt before rollout generation. */
@@ -1869,8 +1938,18 @@ export interface RecipeSpec {
   maxSteps?: number | undefined;
   /** Extra evals on each checkpoint during training (the eval executor, billed like any eval). Results are in run.checkpoint_evals, the run's checkpoint_eval events and eval_report.checkpoint_evals. */
   evals?: Array<RecipeEval> | undefined;
-  /** Experiment trackers that receive the run's metrics. A tracker that fails is reported and dropped; it never fails the run. */
+  /** Self-hosted managed workers export metrics to these trackers. Tracker failures do not fail training. Cloud still validates integration references and warns that export is paused. Metrics remain available in Grad. */
   loggers?: Array<LoggerSpec> | undefined;
+}
+
+export interface RegisteredWorker {
+  id: string;
+  name: string;
+  workspaceId: string;
+  createdAt: string;
+  lastSeenAt?: string | null | undefined;
+  /** The training run with an unexpired lease on this registration, when listed. */
+  activeRunId?: string | null | undefined;
 }
 
 export interface RenderDatasetRequest {
@@ -1915,7 +1994,7 @@ export interface RenderedDatum {
 }
 
 export interface ResolvedRunConfig {
-  /** Version of the automatic defaults. New SFT plans use `auto@3`, including when the batch size is explicit. Other recipes use `auto@2`. Resumed runs keep their original rule. */
+  /** Version of the automatic defaults. New DPO plans use `auto@5` to exclude blank preference responses and use dimension-aware image estimates. Other new image plans use `auto@4`. Without images, SFT uses `auto@3` and other recipes use `auto@2`. Resumed runs keep their original rule. */
   ruleVersion: string;
   dataset: string;
   /** The pinned dataset version. */
@@ -1924,6 +2003,8 @@ export interface ResolvedRunConfig {
   recipeKind: RecipeKind;
   /** The base model trained. */
   model: string;
+  /** Explicit training seed. When absent, training uses the resolved split seed. */
+  seed?: number | undefined;
   /** The pinned chat template (`qwen3@3`); evals of the run's checkpoints use it too. */
   templateRevision: string;
   adapter: {
@@ -2188,6 +2269,14 @@ export interface RouterSplitCounts {
 }
 
 export interface Run {
+  /** True for runs queued in the SQLite workspace. Workspace IDs alone do not identify the execution environment. */
+  localWorkspace?: boolean | undefined;
+  /** Execution origin. Local for a device reporting progress. */
+  compute?: string | undefined;
+  /** The device has been asked to cancel and has not confirmed yet. */
+  cancelRequested?: boolean | undefined;
+  /** Digest of the local input snapshot, when reported. */
+  datasetSha256?: string | undefined;
   /** Project containing this run in its workspace. */
   projectId?: string | undefined;
   /** Run id (`run_` and 24 hex characters). */
@@ -2206,7 +2295,7 @@ export interface Run {
   resolvedConfig: ResolvedRunConfig;
   /** Hard spend cap in USD (null: none). The run is never billed past it. */
   maxCostUsd: number | null;
-  /** USD per million tokens processed, fixed when the run was created. */
+  /** USD per million tokens processed, fixed when the run was created. Zero for the local workspace. */
   pricePerMillionTokens: number;
   /** Training tokens processed so far, over every attempt. */
   tokensProcessed: number;
@@ -2231,7 +2320,7 @@ export interface Run {
   autoscaling: boolean | null;
   /** While queued for a worker: about how many runs start before this one. Claims are fair across workspaces (the workspace with the fewest running runs goes next), so this counts other workspaces' runs too. Approximate; null otherwise. */
   queuePosition: number | null;
-  /** While queued for a worker: why it waits, ready to show: "Queued behind 3 runs", "Queued: workspace concurrency limit (8 running)" (the workspace runs as many as it may at once), or "Waiting for a GPU with ≥46 GB; online workers have 24 GB". Null when it is next in line, and once it is claimed. */
+  /** While queued for a worker: why it waits, ready to show: "Queued behind 3 runs", "Queued: workspace concurrency limit (8 running)" (the workspace runs as many as it may at once), or "Waiting for a GPU with ≥46 GB; online workers have 24 GB". Also explains a hold for secure checkpoint delivery. Null when it is next in line, and once it is claimed. */
   queueMessage: string | null;
   /** GPU memory (GB) the run needs (its plan's min_gpu_memory_gb): only workers with at least this much claim it. Null when unknown. */
   minGpuMemoryGb: number | null;
@@ -2239,9 +2328,9 @@ export interface Run {
   evalReport: EvalReport | null;
   /** recipe.evals results, one per finished eval: a checkpoint (step) on a dataset. */
   checkpointEvals: Array<CheckpointEvalResult>;
-  /** The released artifact (`name@version`) once the run completes; null before. */
+  /** The released artifact (`name@version`). Null until publication succeeds. */
   artifactId: string | null;
-  /** Why the run failed or stopped; null otherwise. */
+  /** Why the run failed or stopped. On a completed device or registered run this can report a later model publication failure. Null otherwise. */
   error: string | null;
   /** When the run was created. */
   createdAt: string;
@@ -2952,6 +3041,18 @@ export interface TrainerUsage {
   sampledTokens?: number | undefined;
 }
 
+export interface TrainingInputRequest {
+  /** Digest of the validated UTF-8 JSONL snapshot. */
+  sha256: string;
+  /** If absent in this workspace, consume the existing staged upload with this digest. */
+  commit: boolean;
+}
+
+export interface TrainingInputResult {
+  uploadRequired: boolean;
+  dataset?: Dataset | undefined;
+}
+
 export interface TrajectoryInput {
   messages?: Array<ChatMessage> | undefined;
   tools?: Array<Record<string, unknown>> | undefined;
@@ -3119,6 +3220,12 @@ export interface WarningEvent {
 }
 
 export interface WhoamiResponse {
+  /** This identity can save recovery checkpoints through the device run API. */
+  deviceCheckpointUpload?: boolean | undefined;
+  /** This identity can save trained LoRA bundles through the device run API. */
+  deviceModelUpload?: boolean | undefined;
+  /** Opaque binding of the authenticated principal and workspace for reporting device runs. Never a credential. */
+  executionIdentity?: string | undefined;
   /** Authenticated workspace id. */
   workspaceId: string;
   /** Workspace display name when available, else null. */
@@ -3128,4 +3235,13 @@ export interface WhoamiResponse {
   deploymentMode: DeploymentMode;
   /** The web console's runs page for this workspace when GRAD_CONSOLE_URL is configured; null otherwise. `grad ui` opens it on Gradiated Cloud. */
   consoleUrl?: string | null | undefined;
+}
+
+export interface WorkerList {
+  data: Array<RegisteredWorker>;
+}
+
+export interface WorkerRegistration {
+  name: string;
+  tokenSha256: string;
 }

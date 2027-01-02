@@ -1,5 +1,6 @@
 //! Native Grad HTTP application. The same router serves an embedded local
 //! listener or the standalone process. Storage owns all SQL and migrations.
+mod access_audit;
 mod artifacts;
 mod auth;
 mod billing;
@@ -12,6 +13,7 @@ mod continuation;
 mod control;
 mod cors;
 mod datasets;
+mod device;
 mod environments;
 mod error;
 pub mod evals;
@@ -24,12 +26,14 @@ mod media;
 mod metrics;
 mod projects;
 mod queue;
+mod registered;
 mod runs;
 mod sources;
 mod tickets;
 mod trainers;
 mod ui;
 mod uploads;
+pub mod workspace;
 
 use axum::{
     extract::{DefaultBodyLimit, State},
@@ -55,10 +59,13 @@ pub enum ServerError {
     Store(#[from] StoreError),
     #[error("HTTP listener error: {0}")]
     Listener(#[from] std::io::Error),
+    #[error("Incomplete access audit drain")]
+    AuditDrain,
 }
 
 #[derive(Clone)]
 struct AppState {
+    audit: access_audit::Writer,
     store: Store,
     local_unauthed: bool,
     draining: Arc<std::sync::atomic::AtomicBool>,
@@ -121,6 +128,10 @@ async fn serve_until(
     config: Config,
     shutdown: impl std::future::Future<Output = ()>,
 ) -> Result<(), ServerError> {
+    // A caller can enable the embedded worker after reading the environment.
+    config.validate_worker()?;
+    let worker_auth = internal::WorkerAuth::from_env(&config)?;
+    let metrics_settings = metrics::Settings::read(|key| std::env::var(key).ok())?;
     let store = Store::connect_lazy(&config.database_url)?
         .with_job_policy(config.policy)
         .with_queue_limits(config.limits)
@@ -146,6 +157,10 @@ async fn serve_until(
             None
         }
     };
+    let _retention = config
+        .cloud
+        .clone()
+        .map(|cloud| maintenance::retention(store.clone(), cloud));
     let _dataset_recovery = datasets::start_recovery(store.clone());
     let scheduler = sources::scheduler(store.clone());
     let _scheduler = tokio_util::task::AbortOnDropHandle::new(scheduler);
@@ -168,8 +183,16 @@ async fn serve_until(
     let grace = config.drain;
     let origins = std::env::var("GRAD_CORS_ORIGINS").unwrap_or_default();
     let billing = Arc::new(billing::Billing::start(store.clone())?);
-    let (app, internal) = router(store.clone(), config, &origins, billing.clone())?;
-    let (app, metrics) = metrics::attach(app, store, billing, health)?;
+    let audit = access_audit::Writer::start()?;
+    let (app, internal) = router(
+        store.clone(),
+        worker_auth,
+        config,
+        &origins,
+        billing.clone(),
+        audit.clone(),
+    )?;
+    let (app, metrics) = metrics::attach(app, store, billing, health, metrics_settings);
     // Keep the worker API online until the embedded trainer has checkpointed
     // and returned its lease. The listener then finishes its normal drain.
     let retiring = draining.clone();
@@ -180,23 +203,29 @@ async fn serve_until(
             tokio::join!(executor.drain(), evaluator.drain());
         }
     };
-    listeners::serve(
+    let result = listeners::serve(
         (listener, app),
         [("internal", internal), ("metrics", metrics)],
         draining,
         grace,
         shutdown,
     )
-    .await
+    .await;
+    // Even a concurrent listener failure must not trigger stderr reporting
+    // when the audit thread may still hold the lock.
+    audit.drain().await?;
+    result
 }
 
 type Listeners = (Router, Option<(u16, Router)>);
 
 fn router(
     store: Store,
+    worker_auth: internal::WorkerAuth,
     config: Config,
     origins: &str,
     billing: Arc<billing::Billing>,
+    audit: access_audit::Writer,
 ) -> Result<Listeners, ServerError> {
     let catalog = grad_core::Catalog::configured(
         config.include_dev,
@@ -204,6 +233,7 @@ fn router(
     )
     .map_err(|_| ServerError::Configuration("Invalid GRAD_EXTRA_MODELS_JSON"))?;
     let state = AppState {
+        audit,
         billing,
         local_notice: config.local_notice().map(Into::into),
         store,
@@ -212,7 +242,7 @@ fn router(
         admin_hash: config.admin_hash,
         cloud: config.cloud,
         workers: Arc::new(config.workers),
-        worker_auth: Arc::new(internal::WorkerAuth::from_env()?),
+        worker_auth: Arc::new(worker_auth),
         trainer_cache: Default::default(),
         workspace: config.workspace.into(),
         models: Arc::new(catalog.public()),
@@ -234,9 +264,19 @@ fn router(
         .merge(checkpoints::routes())
         .merge(sources::routes())
         .route("/trainers", get(runs::trainers))
+        .route(
+            "/device-runs",
+            post(device::report).layer(DefaultBodyLimit::max(128 * 1024)),
+        )
+        .route("/workers", get(registered::list).post(registered::register))
+        .route("/workers/{id}", axum::routing::delete(registered::revoke))
+        .route("/workers/{id}/runs", post(registered::submit))
+        .route("/training-inputs", post(datasets::training_input))
+        .route("/device-runs/model", post(device::save_model))
+        .route("/device-runs/checkpoint", post(device::backup))
+        .route("/device-checkpoints/{id}/download", get(device::restore))
         .route("/runs", get(runs::list).post(runs::create))
-        .route("/projects", get(projects::list).post(projects::create))
-        .route("/run-projects/{id}", put(projects::move_run))
+        .merge(projects::routes(state.store.clone()))
         .route("/runs/counts", get(runs::counts))
         .route("/runs/plan", post(runs::plan))
         .route("/runs/{id}", get(runs::get))
@@ -260,7 +300,18 @@ fn router(
         .merge(evals::internal())
         .layer(middleware::from_fn_with_state(state.clone(), auth::worker))
         .layer(DefaultBodyLimit::max(32 * 1024 * 1024));
-    let api = api.merge(worker_api).merge(trainers::endpoints());
+    // Only the shared training operations belong on public ingress. Keep
+    // managed credentials and the rest of the internal protocol private.
+    let registered_api = queue::routes()
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            auth::registered_worker,
+        ))
+        .layer(DefaultBodyLimit::max(32 * 1024 * 1024));
+    let api = api
+        .nest("/workers", registered_api)
+        .merge(worker_api)
+        .merge(trainers::endpoints());
     let api = Router::new()
         .route("/uploads/{ticket}", put(uploads::receive))
         .nest("/v1", api);
@@ -319,10 +370,14 @@ async fn whoami(
 ) -> Json<Value> {
     let console = console::base().map(|base| format!("{base}/runs"));
     let session = state.cloud.is_some() && cloud::is_session(&headers);
-    Json(
-        json!({"workspace_id":user.workspace, "workspace_name":user.workspace_name, "auth_kind":if state.local_unauthed{"dev"}else if session{"session"}else{"api_key"},
-        "deployment_mode":if state.cloud.is_some(){"cloud"}else{"self-hosted"}, "console_url":console}),
-    )
+    let uploads = user.require("runs:write").is_ok() && user.require("artifacts:write").is_ok();
+    let mut result = json!({
+        "device_checkpoint_upload":uploads, "device_model_upload":uploads,"workspace_id":user.workspace, "workspace_name":user.workspace_name, "auth_kind":if state.local_unauthed{"dev"}else if session{"session"}else{"api_key"},
+        "deployment_mode":if state.cloud.is_some(){"cloud"}else{"self-hosted"}, "console_url":console});
+    if user.require("runs:write").is_ok() {
+        result["execution_identity"] = json!(user.execution_identity());
+    }
+    Json(result)
 }
 
 async fn base_models(State(state): State<AppState>) -> error::Result<Json<Value>> {

@@ -555,6 +555,18 @@ class ProgressTests(unittest.TestCase):
         renderer.start(grad.Run.from_api(run_with(status="queued", phase="queued", total_steps=5, max_cost_usd=1.0, cost_usd=0.0, current_step=0, latest_metric=None, attempt=0)))
         return renderer, buf, clock
 
+    def test_progress_uses_execution_origin_for_eta(self) -> None:
+        for fields, show_eta in (
+            ({"workspace_id": "local"}, True),
+            ({"workspace_id": "local", "local_workspace": True}, False),
+            ({"workspace_id": "cloud", "compute": "local"}, False),
+        ):
+            with self.subTest(fields=fields):
+                renderer, _, clock = self.terminal()
+                renderer.start(grad.Run.from_api(run_with(status="running", total_steps=5, **fields)))
+                lines = self.replay(renderer, clock)
+                self.assertEqual(any("ETA" in line for line in lines), show_eta)
+
     def test_terminal_line_snapshots(self) -> None:
         renderer, buf, clock = self.terminal()
         lines = self.replay(renderer, clock)

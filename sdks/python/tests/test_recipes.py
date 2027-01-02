@@ -6,6 +6,7 @@ import json
 import math
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 
 import _fakes  # noqa: F401
@@ -42,6 +43,7 @@ class RecipeTests(unittest.TestCase):
 
     def test_only_set_fields_are_sent(self) -> None:
         self.assertEqual(SFTRecipe().to_spec(), {"kind": "sft"})
+        self.assertEqual(SFTRecipe(seed=0).to_spec(), {"kind": "sft", "seed": 0})
         spec = SFTRecipe(model="qwen/qwen3-8b", lr=1e-4, lr_scale=2.0, batch_size=64, epochs=2, schedule="cosine", warmup=0.1, train_on="all_assistant", thinking="off", preserve_thinking=True, reduction="per_token", select="last", checkpoint_ttl_days=7).to_spec()
         self.assert_contract(spec)
         self.assertEqual(spec["thinking"], "off")
@@ -564,8 +566,25 @@ class RecordTests(unittest.TestCase):
         self.assertEqual((task.expected, task.max_turns, task.id), ("4", 3, "t1"))
         self.assertEqual(task.prompt_messages(), [{"role": "user", "content": "2+2?"}])
         self.assertEqual(Task.from_dict({"prompt": [{"role": "user", "content": "x"}]}).prompt_messages(), [{"role": "user", "content": "x"}])
-        self.assertEqual(task.to_dict(), {"prompt": "2+2?", "expected_output": "4", "metadata": {"m": 1, "seed": {"orders": {}}}})
+        self.assertEqual(task.to_dict(), {"prompt": "2+2?", "expected_output": "4", "metadata": {"m": 1, "seed": {"orders": {}}, "_grad_task_max_turns": 3}})
+        self.assertEqual(Task.from_dict(task.to_dict()).max_turns, 3)
+        self.assertEqual(task.metadata, {"m": 1})
+        self.assertEqual(Task.from_dict({**task.to_dict(), "max_turns": 2}).max_turns, 2)
+        for invalid in (True, "3", -1, 0, 1.5):
+            self.assertIsNone(Task.from_dict({"metadata": {"_grad_task_max_turns": invalid}}).max_turns)
         self.assertEqual(Task(messages=[{"role": "user", "content": "y"}]).to_dict(), {"messages": [{"role": "user", "content": "y"}]})
+
+    def test_task_turn_limit_is_separate_from_grading_metadata(self) -> None:
+        record = {"prompt": "q", "metadata": {"max_turns": 9}}
+        task = Task.from_dict(record)
+        self.assertIsNone(task.max_turns)
+        capped = replace(task, max_turns=2).to_dict()
+        self.assertTrue(set(capped) <= RECORD_FIELDS)
+        restored = Task.from_dict(capped)
+        self.assertEqual(restored.max_turns, 2)
+        self.assertEqual(restored.metadata, {"max_turns": 9})
+        self.assertEqual(replace(restored, max_turns=None).to_dict(), record)
+        self.assertEqual(Task.from_dict(capped).max_turns, 2)
 
     def test_coerce_record(self) -> None:
         self.assertEqual(coerce_record({"a": 1}), {"a": 1})

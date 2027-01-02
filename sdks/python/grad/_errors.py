@@ -60,7 +60,7 @@ __all__ = [
 _API_KEY_HINT = "Check the API key: set GRADIATED_API_KEY or pass Grad(api_key=...)."
 
 CLOUD_TRAINING_UNAVAILABLE = (
-    "Gradiated Cloud training isn't available yet; run `grad local up` "
+    "Gradiated Cloud training isn't available yet; run `grad --profile local ui --no-open` "
     "or point at your server with --base-url or GRADIATED_BASE_URL."
 )
 
@@ -211,7 +211,7 @@ class ArtifactImportFailedError(JobFailedError):
 
 
 class EvalFailedError(JobFailedError):
-    """An evaluation failed. ``eval`` is the final :class:`grad.Eval`."""
+    """An evaluation ended ``failed`` or ``cancelled`` (code ``eval_<status>``). ``eval`` is the final :class:`grad.Eval`."""
 
     @property
     def eval(self) -> Any:

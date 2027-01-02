@@ -179,10 +179,10 @@ def _load_profile(path: Path, profile: str | None, *, required: bool) -> tuple[s
 
 
 def missing_key_message(base_url: str) -> str:
-    """The error every SDK and the CLI give when no API key is configured for a remote server."""
+    """Explain how to authenticate when a remote server has no matching credentials."""
     return (
         f"No API key for {base_url}: run grad login, pass api_key=, set {ENV_API_KEY}, "
-        f"or export {ENV_PROFILE}=local to use a `grad local up` stack."
+        f"or export {ENV_PROFILE}=local after starting the workspace with `grad --profile local ui --no-open`."
     )
 
 
@@ -216,9 +216,9 @@ def resolve_config(
 
     API keys take precedence over a CLI login. A key saved in a profile is only sent to that profile's
     own base URL. A selected profile that does not exist is an error. ``api_key=""``
-    explicitly disables authentication (for auth-less servers). When no key is found and
-    the server is not on loopback, this raises :class:`GradConfigError` before any
-    request is sent.
+    explicitly disables authentication. Otherwise, when ``require_key`` is set and
+    neither a key nor a login applies to a remote server, this raises
+    :class:`GradConfigError` before sending a request.
     """
     env = os.environ if env is None else env
     sources: dict[str, str] = {}

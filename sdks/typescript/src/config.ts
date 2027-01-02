@@ -140,7 +140,7 @@ export const validateBaseURL = (baseURL: string): void => {
 /** Suggest only credential sources available in this runtime. */
 export const missingKeyMessage = (baseURL: string, cliAvailable: boolean): string => {
   if (cliAvailable) {
-    return `No API key for ${baseURL}: run grad login, pass \`apiKey\`, set GRADIATED_API_KEY, or export GRADIATED_PROFILE=local to use a \`grad local up\` stack.`;
+    return `No API key for ${baseURL}: run grad login, pass \`apiKey\`, set GRADIATED_API_KEY, or export GRADIATED_PROFILE=local after starting the workspace with \`grad --profile local ui --no-open\`.`;
   }
   const local = "For a local Grad stack, pass its loopback URL as `baseURL`.";
   if (!isNode() || process.versions.bun || process.versions.deno) {

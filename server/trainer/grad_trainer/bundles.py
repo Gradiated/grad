@@ -21,6 +21,7 @@ declared and actually-read sizes are capped.
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 import gzip
 import hashlib
 import io
@@ -290,7 +291,7 @@ def read_artifact_bundle(
 
 
 def extract_bundle(
-    bundle_path: Path,
+    bundle_path: Path | IO[bytes],
     dest_dir: Path,
     *,
     max_uncompressed_bytes: int = MAX_EXTRACT_BYTES,
@@ -305,7 +306,8 @@ def extract_bundle(
     manifest_bytes: bytes | None = None
     remaining = max_uncompressed_bytes
     try:
-        with open(bundle_path, "rb") as raw, tarfile.open(fileobj=raw, mode="r:gz") as tf:
+        source = nullcontext(bundle_path) if hasattr(bundle_path, "read") else open(bundle_path, "rb")
+        with source as raw, tarfile.open(fileobj=raw, mode="r:gz") as tf:
             for member in _members(tf, max_members, max_uncompressed_bytes):
                 extracted = tf.extractfile(member)
                 assert extracted is not None

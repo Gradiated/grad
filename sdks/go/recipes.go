@@ -140,6 +140,8 @@ type Common struct {
 	// Model is a catalog model id, or an artifact reference ("name@version")
 	// to keep training its LoRA adapter (SFT and DPO); empty means the recipe default.
 	Model string
+	// Seed controls training randomness. Nil keeps the split seed.
+	Seed *int64
 	// Adapter defaults to LoRA{Rank: 32}.
 	Adapter Adapter
 	// LR is "auto" (default) or a float64 learning rate.
@@ -215,7 +217,7 @@ func (e CheckpointEval) wire() (generated.RecipeEval, error) {
 
 func (c Common) spec(kind generated.RecipeKind) (RecipeSpec, error) {
 	s := RecipeSpec{Kind: kind, Model: optString(c.Model), LR: c.LR, LRScale: optFloat(c.LRScale), BatchSize: optInt(c.BatchSize),
-		Epochs: optInt(c.Epochs), Warmup: optFloat(c.Warmup), CheckpointTTLDays: optInt(c.CheckpointTTLDays)}
+		Seed: c.Seed, Epochs: optInt(c.Epochs), Warmup: optFloat(c.Warmup), CheckpointTTLDays: optInt(c.CheckpointTTLDays)}
 	if c.EvalEvery > 0 {
 		s.EvalEvery = c.EvalEvery
 	}
@@ -576,7 +578,7 @@ func (r EmbeddingRecipe) RecipeSpec() (RecipeSpec, error) {
 type GRPORecipe struct {
 	Common
 	// Validator is the built-in deterministic reward validator (default "exact_match";
-	// also "math"/"math_equivalence", "final_number", "choice", "contains", "json"/"json_valid", "non_empty", "regex").
+	// also "math"/"math_equivalence", "final_number", "choice", "contains", "json"/"json_valid", "json_fenced", "non_empty", "regex").
 	Validator string
 	// ValidatorPattern is the regular expression pattern when Validator is "regex".
 	ValidatorPattern string

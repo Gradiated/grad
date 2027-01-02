@@ -99,16 +99,21 @@ pub(crate) struct TempFile {
     keep: bool,
 }
 
+// Both the downloaded archive and the extracted files may contain
+// optimizer state. Set permissions at creation, before writing any bytes.
+fn new_private_file(path: &Path) -> std::io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.write(true).create_new(true).open(path)
+}
+
 impl TempFile {
     pub fn new_in(dir: &Path, prefix: &str) -> Result<Self> {
         fs::create_dir_all(dir).map_err(|e| Error::io(dir, e))?;
         for _ in 0..8 {
             let path = dir.join(format!(".{}-{}.part", prefix, util::random_hex(8)));
-            match fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path)
-            {
+            match new_private_file(&path) {
                 Ok(file) => {
                     return Ok(TempFile {
                         path,
@@ -282,11 +287,7 @@ pub fn extract_bundle(
         if let Some(parent) = out_path.parent() {
             fs::create_dir_all(parent).map_err(|e| Error::io(parent, e))?;
         }
-        let mut out = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&out_path)
-            .map_err(|e| Error::io(&out_path, e))?;
+        let mut out = new_private_file(&out_path).map_err(|e| Error::io(&out_path, e))?;
         let mut hasher = Sha256::new();
         let mut buf = vec![0u8; 256 * 1024];
         let mut written: u64 = 0;
@@ -462,7 +463,10 @@ impl TempDir {
     pub fn new_in(dir: &Path, prefix: &str) -> Result<Self> {
         fs::create_dir_all(dir).map_err(|e| Error::io(dir, e))?;
         let path = dir.join(format!(".{}-{}.part", prefix, util::random_hex(8)));
-        fs::create_dir(&path).map_err(|e| Error::io(&path, e))?;
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder.create(&path).map_err(|e| Error::io(&path, e))?;
         Ok(TempDir { path, keep: false })
     }
 
@@ -482,6 +486,18 @@ impl Drop for TempDir {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn downloads_are_private_from_creation() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = TempDir::new_in(&std::env::temp_dir(), "grad-permissions").unwrap();
+        let archive = TempFile::new_in(&root.path, "download").unwrap();
+        let extracted = TempDir::new_in(&root.path, "extract").unwrap();
+        for path in [&archive.path, &extracted.path] {
+            assert_eq!(path.metadata().unwrap().permissions().mode() & 0o077, 0);
+        }
+    }
 
     #[test]
     fn an_extraction_never_replaces_the_working_directory_or_its_parents() {

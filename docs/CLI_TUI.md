@@ -123,7 +123,7 @@ When a trainer name matches multiple sessions, `get` and `view` show the newest;
 
 ## Deploying on Gradiated Cloud
 
-`grad deploy REF` publishes an artifact as a version of a model served on Gradiated Cloud, waits until serving has loaded and tested it, makes it the production version, and prints how to call it (curl and Python). It uses the routes the console's Deploy uses: `POST /api/v1/workspaces/{workspace}/tasks/{model}/versions` (`{"artifact": "NAME@VERSION", "name": VERSION}`; publishing the same artifact again returns its version and tests it again) and `PUT /api/v1/workspaces/{workspace}/tasks/{model}/production` (`{"version_id": ...}`), in the workspace `GET /api/v1/credentials/current` names.
+`grad deploy REF` publishes an artifact as a version of a model served on Gradiated Cloud, waits until serving has loaded and tested it, makes it the production version, and prints how to call it (curl and Python). It uses the routes the console's Deploy uses: `POST /api/v1/workspaces/{workspace}/models/{model}/versions` (`{"artifact": "NAME@VERSION", "name": VERSION}`; publishing the same artifact again returns its version and tests it again) and `PUT /api/v1/workspaces/{workspace}/models/{model}/production` (`{"version_id": ...}`), in the workspace `GET /api/v1/credentials/current` names.
 
 - `REF`: an artifact (`NAME@VERSION` or `NAME@latest`), a run (id or name: its released artifact), or an artifact name (its latest version).
 - `--model NAME`: the model to publish under (default: the artifact's name). It is served as `<org>/<model>` (its production version) and `<org>/<model>/<version>` (one version).
