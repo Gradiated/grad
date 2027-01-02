@@ -5,7 +5,10 @@ async fn encrypted_resume_preserves_the_latest_step_and_releases_the_queue() {
     let Some(db) = Database::new().await else {
         return;
     };
-    let s = &db.store;
+    let s = &db.store.clone().with_queue_limits(QueueLimits {
+        queued: 1,
+        ..QueueLimits::default()
+    });
     s.migrate().await.unwrap();
     s.push_batch(
         "a",
@@ -45,6 +48,8 @@ async fn encrypted_resume_preserves_the_latest_step_and_releases_the_queue() {
     let waiting = s.resume_training("a", id, None).await.unwrap();
     assert_eq!(waiting["status"], "queued");
     assert_eq!(waiting["attempt"], 1);
+    assert_eq!(waiting["queue_message"], row.get::<_, &str>(1));
+    assert!(waiting["error"].is_null());
     assert!(!s.needs_worker().await.unwrap());
     assert!(s.claim_run("local").await.unwrap().is_none());
     let snapshot = s.metrics_snapshot(false).await.unwrap();
@@ -63,6 +68,11 @@ async fn encrypted_resume_preserves_the_latest_step_and_releases_the_queue() {
         .create_run("a", &ds, &plan("next"), None, None)
         .await
         .unwrap();
+    // Only the runnable job consumes the one available admission slot.
+    assert!(matches!(
+        s.create_run("a", &ds, &plan("excess"), None, None).await,
+        Err(StoreError::QueueLimit { limit: 1 })
+    ));
     assert_eq!(
         s.claim_training(&claim).await.unwrap().unwrap()["id"],
         next["id"]
@@ -83,10 +93,10 @@ async fn encrypted_resume_preserves_the_latest_step_and_releases_the_queue() {
     assert_eq!(waiting["status"], "queued");
     assert_eq!(waiting["attempt"], 1);
     assert_eq!(waiting["last_interruption"]["reason"], "lease_lost");
-    assert_eq!(
-        s.cancel_run("a", id).await.unwrap().unwrap()["status"],
-        "cancelled"
-    );
+    let cancelled = s.cancel_run("a", id).await.unwrap().unwrap();
+    assert_eq!(cancelled["status"], "cancelled");
+    assert!(cancelled["queue_message"].is_null());
+    assert!(cancelled["error"].is_null());
     drop(c);
     db.cleanup().await;
 }

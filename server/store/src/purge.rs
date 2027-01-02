@@ -90,6 +90,22 @@ pub(crate) async fn eligible(tx: &Transaction<'_>, key: &str) -> Result<bool, St
     Ok(uuid::Uuid::parse_str(ws).is_ok() && tx.query_opt(query, &[&ws, &id]).await?.is_some())
 }
 
+// Use the same gate for the circuit breaker and the locked recheck. A run
+// waiting for secure resume has no worker. Its exact published checkpoint
+// staging upload is disposable, but every other job key must still wait.
+const DEFER_UNFINISHED: &str = r#"EXISTS (
+    SELECT FROM grad_jobs j WHERE split_part(p.key,'/',3)='jobs'
+      AND j.id=split_part(p.key,'/',4) AND j.workspace_id=split_part(p.key,'/',2)
+      AND j.kind IN ('train','trainer') AND j.finished_at IS NULL
+      AND NOT (j.kind='train' AND j.status='queued' AND j.payload @> '{"encrypted_resume":true}'
+        AND EXISTS (SELECT FROM grad_artifacts a
+          WHERE a.workspace_id=j.workspace_id AND a.run_id=j.id AND a.kind='checkpoint'
+            AND starts_with(a.storage_key,'/encrypted/v1/')
+            AND p.key='ws/'||a.workspace_id||'/jobs/'||a.run_id||'/'||a.attempt::text||'/'||a.sha256)
+        AND NOT EXISTS (SELECT FROM grad_artifacts WHERE storage_key=p.key
+          AND (kind<>'checkpoint' OR best OR final OR expired_at IS NULL)))
+)"#;
+
 impl Store {
     /// One bounded invocation, scheduled independently of the API.
     pub async fn purge_versions(&self) -> Result<(), StoreError> {
@@ -115,14 +131,12 @@ impl Store {
             .query(
                 // Holds for an unfinished run cannot be processed yet. Keep
                 // them durable without charging them to the safety limit.
-                "SELECT key,retry_at<=now(),bucket,count(*) OVER () FROM (
+                &format!(
+                    "SELECT key,retry_at<=now(),bucket,count(*) OVER () FROM (
                  SELECT key,retry_at,bucket FROM grad_version_purge p
-                 WHERE NOT EXISTS (
-                     SELECT FROM grad_jobs j WHERE split_part(p.key,'/',3)='jobs'
-                       AND j.id=split_part(p.key,'/',4) AND j.workspace_id=split_part(p.key,'/',2)
-                       AND j.kind IN ('train','trainer') AND j.finished_at IS NULL
-                 ) ORDER BY retry_at LIMIT $1
-                 ) candidates ORDER BY retry_at LIMIT 32",
+                 WHERE NOT {DEFER_UNFINISHED} ORDER BY retry_at LIMIT $1
+                 ) candidates ORDER BY retry_at LIMIT 32"
+                ),
                 &[&(limit + 1)],
             )
             .await?;
@@ -156,11 +170,10 @@ impl Store {
             // Keep the intent until the run finishes, without treating it as a failure.
             if tx
                 .execute(
-                    "UPDATE grad_version_purge SET retry_at=now()+interval '5 minutes'
-                WHERE key=$1 AND bucket=$2 AND split_part(key,'/',3)='jobs' AND EXISTS (
-                    SELECT FROM grad_jobs WHERE id=split_part($1,'/',4)
-                    AND workspace_id=split_part($1,'/',2) AND kind IN ('train','trainer') AND finished_at IS NULL
-                )",
+                    &format!(
+                        "UPDATE grad_version_purge p SET retry_at=now()+interval '5 minutes'
+                         WHERE key=$1 AND bucket=$2 AND {DEFER_UNFINISHED}"
+                    ),
                     &[&key, &bucket],
                 )
                 .await?

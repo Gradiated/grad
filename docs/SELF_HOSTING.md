@@ -686,8 +686,10 @@ checks the workspace against dataset deletion records, expired evaluations,
 retired training media, finished dataset and import job outputs or expired
 intermediate run checkpoints. For encrypted checkpoints and live trainer
 exports it can also retire the separate job staging key under `ws/` once
-the job finishes. The workspace, job, attempt and digest must match the
-published record. It locks and checks references again, requires a current delete
+the job finishes. A queued run waiting for secure checkpoint delivery can
+also release its checkpoint staging upload during the hold. In both cases
+the workspace, job, attempt and digest must match the published record.
+The worker locks and checks references again, requires a current delete
 marker before deleting any data versions and verifies the exact key afterward.
 A reused key with a live version blocks deletion. Released artifacts and best
 and final checkpoints are excluded. Objects deleted before activation, all
@@ -703,7 +705,8 @@ listings without a safe continuation require investigation. Failed keys
 retry after five minutes.
 
 By default, more than 1,000 queued keys stops the worker. Requests waiting
-on unfinished training runs and interactive trainers are excluded. Before
+on unfinished training runs and interactive trainers are excluded. Eligible
+staging uploads for runs held for secure resume count toward the limit. Before
 raising the threshold, verify the backlog against expected deletions and
 compare logged key hashes with the database. For a reviewed recovery, set `versionPurgeQueueLimit`
 in Helm or `GRAD_VERSION_PURGE_QUEUE_LIMIT` on the worker to a finite

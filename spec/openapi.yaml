@@ -3873,7 +3873,8 @@ components:
             - "null"
           description: 'While queued for a worker: why it waits, ready to show: "Queued behind 3 runs", "Queued: workspace
             concurrency limit (8 running)" (the workspace runs as many as it may at once), or "Waiting for a GPU with
-            ≥46 GB; online workers have 24 GB". Null when it is next in line, and once it is claimed.'
+            ≥46 GB; online workers have 24 GB". Also explains a hold for secure checkpoint delivery.
+            Null when it is next in line, and once it is claimed.'
         min_gpu_memory_gb:
           type:
             - number
@@ -3898,12 +3899,13 @@ components:
           type:
             - string
             - "null"
-          description: The released artifact (`name@version`) once the run completes; null before.
+          description: The released artifact (`name@version`). Null until publication succeeds.
         error:
           type:
             - string
             - "null"
-          description: Why the run failed or stopped; null otherwise.
+          description: Why the run failed or stopped. On a completed device or registered run this can report
+            a later model publication failure. Null otherwise.
         created_at:
           type: string
           format: date-time

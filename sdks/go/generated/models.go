@@ -4839,7 +4839,7 @@ type Run struct {
 	Autoscaling *bool `json:"autoscaling"`
 	// QueuePosition While queued for a worker: about how many runs start before this one. Claims are fair across workspaces (the workspace with the fewest running runs goes next), so this counts other workspaces' runs too. Approximate; null otherwise.
 	QueuePosition *int `json:"queue_position"`
-	// QueueMessage While queued for a worker: why it waits, ready to show: "Queued behind 3 runs", "Queued: workspace concurrency limit (8 running)" (the workspace runs as many as it may at once), or "Waiting for a GPU with ≥46 GB; online workers have 24 GB". Null when it is next in line, and once it is claimed.
+	// QueueMessage While queued for a worker: why it waits, ready to show: "Queued behind 3 runs", "Queued: workspace concurrency limit (8 running)" (the workspace runs as many as it may at once), or "Waiting for a GPU with ≥46 GB; online workers have 24 GB". Also explains a hold for secure checkpoint delivery. Null when it is next in line, and once it is claimed.
 	QueueMessage *string `json:"queue_message"`
 	// MinGPUMemoryGb GPU memory (GB) the run needs (its plan's min_gpu_memory_gb): only workers with at least this much claim it. Null when unknown.
 	MinGPUMemoryGb *float64     `json:"min_gpu_memory_gb"`
@@ -4847,9 +4847,9 @@ type Run struct {
 	EvalReport     *EvalReport  `json:"eval_report"`
 	// CheckpointEvals recipe.evals results, one per finished eval: a checkpoint (step) on a dataset.
 	CheckpointEvals []CheckpointEvalResult `json:"checkpoint_evals"`
-	// ArtifactID The released artifact (`name@version`) once the run completes; null before.
+	// ArtifactID The released artifact (`name@version`). Null until publication succeeds.
 	ArtifactID *string `json:"artifact_id"`
-	// Error Why the run failed or stopped; null otherwise.
+	// Error Why the run failed or stopped. On a completed device or registered run this can report a later model publication failure. Null otherwise.
 	Error *string `json:"error"`
 	// CreatedAt When the run was created.
 	CreatedAt string `json:"created_at"`

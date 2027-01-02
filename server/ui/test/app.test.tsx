@@ -524,6 +524,29 @@ describe("runs", () => {
     expect(byText(container, "button", "Cancel")).toBeUndefined();
   });
 
+  it("shows the checkpoint hold even with the previous attempt's last phase", async () => {
+    const run = { ...QUEUED, phase: "training", queue_message: "Waiting for secure delivery of the latest checkpoint." };
+    const { container } = await boot(fakeServer(routes({
+      "GET /v1/runs/run_q1": run,
+      "GET /v1/runs/:id/events": () => sse(""),
+      "GET /v1/runs/:id/checkpoints": { data: [], next_cursor: null },
+    })), "/runs/run_q1");
+    await waitFor(() => expect(container.textContent).toContain(run.queue_message));
+  });
+
+  it("shows a publication warning on a completed device run without offering a retry", async () => {
+    const run = { ...RUN, id: "run_pub", compute: "local", artifact_id: null, error: "Model publication failed (import imp_test)." };
+    const { container } = await boot(fakeServer(routes({
+      "GET /v1/runs/run_pub": run,
+      "GET /v1/runs/:id/events": () => sse(""),
+      "GET /v1/runs/:id/checkpoints": { data: [], next_cursor: null },
+    })), "/runs/run_pub");
+    await waitFor(() => expect(container.textContent).toContain(run.error));
+    expect(container.textContent).toContain("Completed");
+    expect(byText(container, ".page-header button", "Resume")).toBeUndefined();
+    expect(byText(container, ".page-header button", "Download")).toBeUndefined();
+  });
+
   it("ends a stopped_balance run: resumable, not cancellable, not live", async () => {
     const broke = { ...FAILED, id: "run_b1", name: "broke", status: "stopped_balance", error: "The workspace ran out of balance." };
     const { container } = await boot(fakeServer(routes({ "GET /v1/runs/run_b1": broke, "GET /v1/runs/:id/events": () => sse(""), "GET /v1/runs/:id/checkpoints": { data: [], next_cursor: null } })), "/runs/run_b1");

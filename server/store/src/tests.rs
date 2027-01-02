@@ -7512,15 +7512,20 @@ async fn media_refresh_can_wait_for_a_trainer_row_lock() {
 
 #[tokio::test]
 async fn version_purge_drains_large_histories_in_bounded_batches() {
-    exercise_large_history(false).await;
+    exercise_large_history(false, false).await;
 }
 
 #[tokio::test]
 async fn version_purge_preserves_replacement_during_partial_batch() {
-    exercise_large_history(true).await;
+    exercise_large_history(true, false).await;
 }
 
-async fn exercise_large_history(replace: bool) {
+#[tokio::test]
+async fn version_purge_only_releases_exact_staging_for_held_runs() {
+    exercise_large_history(false, true).await;
+}
+
+async fn exercise_large_history(replace: bool, held: bool) {
     use object_store::aws::AmazonS3Builder;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     let Some(mut db) = Database::new().await else {
@@ -7530,14 +7535,18 @@ async fn exercise_large_history(replace: bool) {
     s.migrate().await.unwrap();
     let ws = uuid::Uuid::new_v4().to_string();
     let digest = "d".repeat(64);
-    let key = format!("media/{ws}/{digest}");
     let c = s.db().await.unwrap();
-    c.execute(
-        "INSERT INTO grad_deleted_media(workspace_id,sha256) VALUES ($1,$2)",
-        &[&ws, &digest],
-    )
-    .await
-    .unwrap();
+    let key = if held {
+        queue::job_blob(&ws, "run_held", 1, &digest)
+    } else {
+        c.execute(
+            "INSERT INTO grad_deleted_media(workspace_id,sha256) VALUES ($1,$2)",
+            &[&ws, &digest],
+        )
+        .await
+        .unwrap();
+        format!("media/{ws}/{digest}")
+    };
     c.execute(
         "INSERT INTO grad_version_purge(key,bucket) VALUES ($1,'grad')",
         &[&key],
@@ -7555,6 +7564,33 @@ async fn exercise_large_history(replace: bool) {
         .with_proxy_url("http://127.0.0.1:9")
         .with_proxy_excludes("127.0.0.1");
     s.objects = Some(Objects::s3(builder, None).unwrap());
+    if held {
+        c.execute("INSERT INTO grad_jobs(id,workspace_id,kind,status,attempt,max_attempts,created_at,updated_at)
+            VALUES ('run_held',$1,'train','queued',1,3,now(),now())", &[&ws]).await.unwrap();
+        c.batch_execute("INSERT INTO grad_runs(id,name,dataset_name,dataset_version,recipe_kind,resolved_config,price_per_million_tokens,total_steps)
+            VALUES ('run_held','t','local',0,'sft','{}',0,10)").await.unwrap();
+        c.execute("INSERT INTO grad_artifacts(id,workspace_id,kind,run_id,attempt,step,base_model,recipe_kind,storage_key,sha256,size_bytes,created_at,final)
+            VALUES ('ck',$1,'checkpoint','run_held',1,10,'base','sft','/encrypted/v1/synthetic',$2,7,now(),true)", &[&ws,&digest]).await.unwrap();
+        // Keep the intent untouched through every guard. No S3 call is allowed.
+        for change in [
+            "UPDATE grad_jobs SET status='queued'",
+            "UPDATE grad_jobs SET payload=jsonb_build_object('encrypted_resume',true),status='running'",
+            "UPDATE grad_jobs SET status='queued'; UPDATE grad_artifacts SET attempt=2",
+            "UPDATE grad_artifacts SET attempt=1,sha256=repeat('a',64)",
+            "UPDATE grad_artifacts SET sha256=repeat('d',64),storage_key='legacy'",
+            "UPDATE grad_artifacts SET storage_key='/encrypted/v1/synthetic';
+             INSERT INTO grad_artifacts(id,workspace_id,kind,run_id,attempt,step,base_model,recipe_kind,storage_key,sha256,size_bytes,created_at)
+             SELECT 'live',workspace_id,'checkpoint',run_id,attempt,11,base_model,recipe_kind,
+             'ws/'||workspace_id||'/jobs/'||run_id||'/1/'||sha256,sha256,size_bytes,now() FROM grad_artifacts WHERE id='ck'",
+        ] {
+            c.batch_execute(change).await.unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(3), s.purge_versions()).await.unwrap().unwrap();
+            c.query_one("SELECT FROM grad_version_purge WHERE key=$1 AND retry_at<=now()", &[&key]).await.unwrap();
+        }
+        c.batch_execute("DELETE FROM grad_artifacts WHERE id='live'")
+            .await
+            .unwrap();
+    }
     let server = tokio::spawn(async move {
         let mut deleted = 0;
         let mut lists = vec![];

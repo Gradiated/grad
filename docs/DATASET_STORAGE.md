@@ -233,19 +233,23 @@ unsupported later, the claim fails that run so the next poll can advance.
 An active attempt can keep running after saving an encrypted checkpoint.
 If a preemption or lost lease leaves retries, the run stays queued with
 the latest encrypted checkpoint pinned. The scheduler skips the run and
-counts it as blocked. It can be cancelled and does not request another GPU
-or rewind to an older plaintext checkpoint. Repeated resume requests leave
-the hold intact. Authenticated checkpoint delivery and releasing these holds
-are required before enabling the writer. For interactive trainers, an older
-autosave cannot replace current state on drain because acknowledged updates
-may be missing.
+counts it as blocked. The run exposes the reason in `queue_message` and
+leaves the workspace queue slot free. It can be cancelled and does not
+request another GPU or rewind to an older plaintext checkpoint. Repeated
+resume requests leave the hold intact. Authenticated checkpoint delivery
+and releasing these holds are required before enabling the writer.
+For interactive trainers, an older autosave cannot replace current state
+on drain because acknowledged updates may be missing.
 
 Checkpoint expiry records immutable references for trusted reconciliation.
 On versioned stores, published encrypted run and interactive trainer
 checkpoints and live trainer exports qualify only the staging key matching
 the recorded workspace, job, attempt and digest for legacy version cleanup.
 The orphan and live-reference checks still apply. Version purge waits for
-the run or trainer to finish. Unpublished uploads need separate cleanup.
+the run or trainer to finish, except for a queued run waiting for secure
+resume. Its published encrypted checkpoint already preserves the bytes, so
+the matching staging upload can be purged while it waits. Unpublished
+uploads need separate cleanup.
 
 There is no startup wiring. Upload staging and temporary files still contain
 plaintext. Before rollout, Cloud needs a service adapter, protected staging,

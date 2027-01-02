@@ -3390,7 +3390,7 @@ pub struct Run {
     pub autoscaling: Option<bool>,
     /// While queued for a worker: about how many runs start before this one. Claims are fair across workspaces (the workspace with the fewest running runs goes next), so this counts other workspaces' runs too. Approximate; null otherwise.
     pub queue_position: Option<i64>,
-    /// While queued for a worker: why it waits, ready to show: "Queued behind 3 runs", "Queued: workspace concurrency limit (8 running)" (the workspace runs as many as it may at once), or "Waiting for a GPU with ≥46 GB; online workers have 24 GB". Null when it is next in line, and once it is claimed.
+    /// While queued for a worker: why it waits, ready to show: "Queued behind 3 runs", "Queued: workspace concurrency limit (8 running)" (the workspace runs as many as it may at once), or "Waiting for a GPU with ≥46 GB; online workers have 24 GB". Also explains a hold for secure checkpoint delivery. Null when it is next in line, and once it is claimed.
     pub queue_message: Option<String>,
     /// GPU memory (GB) the run needs (its plan's min_gpu_memory_gb): only workers with at least this much claim it. Null when unknown.
     pub min_gpu_memory_gb: Option<f64>,
@@ -3398,9 +3398,9 @@ pub struct Run {
     pub eval_report: Option<EvalReport>,
     /// recipe.evals results, one per finished eval: a checkpoint (step) on a dataset.
     pub checkpoint_evals: Vec<CheckpointEvalResult>,
-    /// The released artifact (`name@version`) once the run completes; null before.
+    /// The released artifact (`name@version`). Null until publication succeeds.
     pub artifact_id: Option<String>,
-    /// Why the run failed or stopped; null otherwise.
+    /// Why the run failed or stopped. On a completed device or registered run this can report a later model publication failure. Null otherwise.
     pub error: Option<String>,
     /// When the run was created.
     pub created_at: String,

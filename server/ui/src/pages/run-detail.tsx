@@ -149,6 +149,7 @@ export const RunDetailPage = ({ id }: { id: string }) => {
 
       <ErrorBanner error={polled.error} onRetry={polled.reload} stale />
       {run.status === "failed" && run.error && <Banner>{run.error}</Banner>}
+      {run.status === "completed" && run.error && <Banner tone="warn">{run.error}</Banner>}
       {active && run.cancelRequested && <Banner tone="warn">Cancellation requested. Waiting for the training machine to confirm.</Banner>}
       {stopping && <Banner tone="warn">The worker is stopping. Resume becomes available when it releases the run.</Banner>}
       {run.status === "stopped_balance" && <Banner tone="warn">{run.error ?? "Stopped: the workspace ran out of balance."} Resume it once the balance is topped up.</Banner>}
@@ -346,7 +347,7 @@ const Lifecycle = ({ run, stream, now }: { run: Run; stream: RunStreamState; now
             <span style={{ width: `${(progress * 100).toFixed(1)}%` }} />
           </div>
         )}
-        {active && (phase === "queued" || phase === "waiting_for_compute") && run.queueMessage && <Banner tone="info">{run.queueMessage}</Banner>}
+        {active && (run.status === "queued" || phase === "queued" || phase === "waiting_for_compute") && run.queueMessage && <Banner tone="info">{run.queueMessage}</Banner>}
         {active && !run.compute && (phase === "queued" || phase === "waiting_for_compute") && (autoscaling || workersOnline !== null) && (
           <Banner tone="info">
             {autoscaling
