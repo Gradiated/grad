@@ -1656,16 +1656,19 @@ async fn trainer_state_and_exports_use_different_objects_for_the_same_upload() {
     // Repacking the same state can produce a different archive at the same sequence.
     let mut repacked = req.clone();
     repacked["upload_id"] = json!(hash(b"rebundled state"));
-    for reason in ["park", "close"] {
-        repacked["reason"] = json!(reason);
-        assert_eq!(
-            cloud
-                .save_trainer_state("trainer", &repacked)
-                .await
-                .unwrap(),
-            first
-        );
-    }
+    repacked["reason"] = json!("park");
+    assert_eq!(
+        cloud
+            .save_trainer_state("trainer", &repacked)
+            .await
+            .unwrap(),
+        first
+    );
+    repacked["reason"] = json!("close");
+    assert!(matches!(
+        cloud.save_trainer_state("trainer", &repacked).await,
+        Err(StoreError::Conflict)
+    ));
     assert_eq!(port.stored.lock().unwrap().len(), 1);
     client
         .query_one(
@@ -1734,6 +1737,15 @@ async fn trainer_state_and_exports_use_different_objects_for_the_same_upload() {
 
 #[tokio::test]
 async fn trainer_close_replaces_an_expired_save_without_reviving_it() {
+    check_trainer_close(true).await;
+}
+
+#[tokio::test]
+async fn trainer_close_keeps_a_repacked_live_save_permanent() {
+    check_trainer_close(false).await;
+}
+
+async fn check_trainer_close(expired: bool) {
     let Some(db) = Database::new().await else {
         return;
     };
@@ -1752,7 +1764,8 @@ async fn trainer_close_replaces_an_expired_save_without_reviving_it() {
     let data = b"synthetic state";
     let sha = hash(data);
     let req = json!({"worker_id":"w","worker_key":"key","attempt":1,"step":1,
-        "seq":1,"reason":"save_state","ttl_s":300,"upload_id":sha});
+        "seq":1,"reason":"save_state","ttl_s":300,"upload_id":sha,
+        "name":"named save","metadata":{"epoch":1}});
     let stage = crate::queue::job_blob(WS, "trainer", 1, &sha);
     cloud
         .objects()
@@ -1762,17 +1775,28 @@ async fn trainer_close_replaces_an_expired_save_without_reviving_it() {
         .unwrap();
     let first = cloud.save_trainer_state("trainer", &req).await.unwrap();
     let old = first["checkpoint_id"].as_str().unwrap();
-    client
-        .execute(
-            "UPDATE grad_artifacts SET expires_at=now() WHERE id=$1",
+    assert!(!first["expires_at"].is_null());
+    let original_key: String = client
+        .query_one(
+            "SELECT storage_key FROM grad_artifacts WHERE id=$1",
             &[&old],
         )
         .await
-        .unwrap();
-    assert!(matches!(
-        cloud.save_trainer_state("trainer", &req).await,
-        Err(StoreError::CheckpointExpired)
-    ));
+        .unwrap()
+        .get(0);
+    if expired {
+        client
+            .execute(
+                "UPDATE grad_artifacts SET expires_at=now() WHERE id=$1",
+                &[&old],
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            cloud.save_trainer_state("trainer", &req).await,
+            Err(StoreError::CheckpointExpired)
+        ));
+    }
     client
         .execute(
             "UPDATE grad_trainers SET close_seq=next_seq WHERE id='trainer'",
@@ -1792,8 +1816,10 @@ async fn trainer_close_replaces_an_expired_save_without_reviving_it() {
         .await
         .unwrap();
     close["upload_id"] = json!(final_sha);
+    close.as_object_mut().unwrap().remove("metadata");
+    close.as_object_mut().unwrap().remove("name");
     let last = cloud.save_trainer_state("trainer", &close).await.unwrap();
-    assert_ne!(first["checkpoint_id"], last["checkpoint_id"]);
+    assert!(last["expires_at"].is_null());
     assert_eq!(
         cloud.save_trainer_state("trainer", &close).await.unwrap(),
         last
@@ -1802,11 +1828,27 @@ async fn trainer_close_replaces_an_expired_save_without_reviving_it() {
         cloud.save_trainer_state("trainer", &req).await,
         Err(StoreError::CheckpointExpired)
     ));
-    assert_eq!(port.stored.lock().unwrap().len(), 2);
-    client.query_one("SELECT FROM grad_trainers t JOIN grad_artifacts a ON a.id=t.state_checkpoint_id
+    if expired {
+        assert_ne!(first["checkpoint_id"], last["checkpoint_id"]);
+        assert_eq!(port.stored.lock().unwrap().len(), 2);
+        client.query_one("SELECT FROM grad_trainers t JOIN grad_artifacts a ON a.id=t.state_checkpoint_id
          JOIN grad_artifacts old ON old.id=$1 WHERE t.id='trainer' AND old.expires_at<=now()
          AND a.id=$2 AND a.trainer_seq=1 AND a.expires_at IS NULL AND a.storage_key<>old.storage_key",
          &[&old,&last["checkpoint_id"].as_str().unwrap()]).await.unwrap();
+    } else {
+        assert_eq!(last["checkpoint_id"], first["checkpoint_id"]);
+        assert_eq!(last["name"], "named save");
+        assert_eq!(last["metadata"], json!({"epoch":1}));
+        assert_eq!(port.stored.lock().unwrap().len(), 1);
+        client
+            .query_one(
+                "SELECT FROM grad_artifacts WHERE id=$1 AND sha256=$2
+            AND storage_key=$3 AND expires_at IS NULL AND expired_at IS NULL",
+                &[&old, &sha, &original_key],
+            )
+            .await
+            .unwrap();
+    }
     close["status"] = json!("completed");
     cloud.trainer_complete("trainer", &close).await.unwrap();
     drop(client);

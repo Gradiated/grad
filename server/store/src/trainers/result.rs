@@ -129,13 +129,15 @@ impl Store {
             .unwrap_or(json!({}));
         let manifest = json!({"name":body.get("name").unwrap_or(&op["name"]),"reason":body["reason"],"model":trainer["model"],
             "adapter":trainer["adapter"],"seq":seq,"format":"trainer_state","user_metadata":metadata,"from_artifact_id":trainer["from_artifact_id"]});
-        if blob.pending.is_some() && body["reason"] == "close" {
-            if trainer["close_seq"].is_null()
+        let encrypted_close = self.model_writer().is_some() && body["reason"] == "close";
+        if encrypted_close
+            && (trainer["close_seq"].is_null()
                 || seq != int(&trainer, "applied_seq")?
-                || worker::pending(&tx, id).await?
-            {
-                return Err(StoreError::Conflict);
-            }
+                || worker::pending(&tx, id).await?)
+        {
+            return Err(StoreError::Conflict);
+        }
+        if encrypted_close && blob.pending.is_some() {
             // Free the unique sequence for a fresh close. Keep the expired ID,
             // manifest and immutable storage reference for history and cleanup.
             tx.execute(
@@ -147,14 +149,18 @@ impl Store {
             )
             .await?;
         }
-        let row=tx.query_one("INSERT INTO grad_artifacts AS a (id,workspace_id,kind,trainer_id,trainer_seq,base_model,recipe_kind,
+        let row=tx.query_opt("INSERT INTO grad_artifacts AS a (id,workspace_id,kind,trainer_id,trainer_seq,base_model,recipe_kind,
             storage_key,sha256,size_bytes,manifest,attempt,step,expires_at,created_at)
             VALUES($1,$2,'checkpoint',$3,$4,$5,'trainer',$6,$7,$8,$9,$10,$11,now()+$12::bigint*interval '1 second',now())
-            ON CONFLICT(trainer_id,trainer_seq) WHERE kind='checkpoint' AND trainer_id IS NOT NULL DO UPDATE SET id=a.id
+            ON CONFLICT(trainer_id,trainer_seq) WHERE kind='checkpoint' AND trainer_id IS NOT NULL DO UPDATE SET
+                expires_at=CASE WHEN $13 THEN NULL ELSE a.expires_at END,
+                manifest=CASE WHEN $13 THEN a.manifest || jsonb_build_object('reason','close') ELSE a.manifest END
+            WHERE NOT $13 OR (a.expired_at IS NULL AND (a.expires_at IS NULL OR a.expires_at>clock_timestamp()))
             RETURNING jsonb_build_object('checkpoint_id',id,'step',step,'expires_at',expires_at,'name',manifest->'name','metadata',manifest->'user_metadata'),storage_key,
                 expired_at IS NOT NULL OR coalesce(expires_at<=clock_timestamp(),false),
                 coalesce(manifest->>'reason'='close',false)",
-            &[&new_id("ckpt"),&ws,&id,&seq,&text(&trainer,"model")?,&blob.key,&blob.sha,&blob.size,&manifest,&int(body,"attempt")?,&step,&ttl]).await?;
+            &[&new_id("ckpt"),&ws,&id,&seq,&text(&trainer,"model")?,&blob.key,&blob.sha,&blob.size,&manifest,&int(body,"attempt")?,&step,&ttl,&encrypted_close])
+            .await?.ok_or(StoreError::CheckpointExpired)?;
         if self.model_writer().is_some()
             && (row.try_get::<_, bool>(2)?
                 || (row.try_get::<_, bool>(3)? && body["reason"] != "close"))

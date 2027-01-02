@@ -96,9 +96,11 @@ results, artifact imports, trainer exports and
 run, trainer and device checkpoints store immutable references in
 `grad_artifacts.storage_key`. The same pending entries protect model uploads.
 A trainer retry at the same sequence reuses the first live checkpoint
-even if repacking produces different bytes. Racing uploads
-can still leave a pending entry for reconciliation. The catalog digest and
-size describe the actual bundle. The port buffers whole objects. On this
+even if repacking produces different bytes. Closing the trainer makes that
+checkpoint permanent. If the save has expired, closing the trainer publishes
+a new checkpoint and leaves the old one expired. Racing uploads can leave a
+pending entry for reconciliation. The catalog digest and size describe the
+actual bundle. The port buffers whole objects. On this
 store, worker tickets for published bundles over 64 MiB return HTTP 422.
 Device checkpoints and device model archives use the same `artifact_import`
 staging ticket and execution identity check. The Rust SDK marks checkpoint
