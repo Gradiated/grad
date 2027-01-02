@@ -19,10 +19,20 @@ pub(crate) async fn pin(
     };
     let artifact = state
         .store
-        .artifact(ws, reference)
-        .await?
+        .training_artifact(ws, reference)
+        .await
+        .map_err(base_error)?
         .ok_or_else(|| Problem::missing("artifact", "artifact_not_found", reference))?;
     apply(recipe, &artifact).map(Some)
+}
+
+fn base_error(error: grad_store::StoreError) -> Problem {
+    match error {
+        grad_store::StoreError::Unsupported => {
+            Problem::invalid("The starting artifact cannot be delivered to a training worker.")
+        }
+        other => other.into(),
+    }
 }
 
 fn apply(recipe: &mut Map<String, Value>, artifact: &Value) -> Result<Value> {
@@ -80,6 +90,18 @@ fn apply(recipe: &mut Map<String, Value>, artifact: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn unavailable_base_format_is_a_validation_error() {
+        let problem = base_error(grad_store::StoreError::Unsupported);
+        assert_eq!(problem.status, axum::http::StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(problem.code(), "validation_error");
+        assert!(problem.detail().contains("training worker"));
+        assert_eq!(
+            base_error(grad_store::StoreError::Unavailable).status,
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+
     #[test]
     fn continuation_inherits_adapter_and_pins_digest() {
         let mut recipe = json!({"kind":"dpo","model":"tiny@latest"});

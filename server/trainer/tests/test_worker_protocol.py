@@ -831,6 +831,52 @@ class WorkerProtocolTests(unittest.TestCase):
                 self.assertEqual(complete["stop_reason"], reason)
                 self.assertIn("upload_id", complete)
 
+    def test_budget_stop_survives_an_oversized_encrypted_bundle(self) -> None:
+        for reason in ("budget", "insufficient_balance"):
+            with self.subTest(reason):
+                srv = self.server(
+                    jobs=[train_job()],
+                    progress_reply=lambda n, r=reason: {"should_stop": True, "stop_reason": r},
+                    fail_next={"uploads": [422]},
+                )
+                problem = srv._problem(422, "encrypted_model_too_large")
+                with mock.patch.object(srv, "_problem", return_value=problem):
+                    self.worker(srv, StubRunner(checkpoint_at=None)).run_once()
+                [done] = srv.bodies("complete")
+                self.assertEqual(done["status"], "stopped_budget")
+                self.assertEqual(done["stop_reason"], reason)
+                self.assertNotIn("upload_id", done)
+                self.assertFalse(srv.uploads)
+
+    def test_oversized_final_retries_checkpoint_and_honors_buffered_stop(self) -> None:
+        for late in (False, True):
+            with self.subTest(late=late):
+                # Lose the first checkpoint upload. In the late case the budget
+                # reply only reaches the worker on the final progress flush.
+                srv = self.server(
+                    jobs=[train_job()],
+                    progress_reply=lambda n: {"should_stop": True, "stop_reason": "budget"},
+                    fail_next={"uploads": [503, 503, 503, 422], "progress": [503, 503] if late else []},
+                )
+                worker = self.worker(srv, StubRunner(steps=1, checkpoint_at=1 if late else "on_stop"))
+                problem = srv._problem
+
+                def reject(status, code):
+                    return problem(status, "encrypted_model_too_large" if status == 422 else code)
+
+                with mock.patch.object(srv, "_problem", side_effect=reject):
+                    worker.run_once()
+                self.assertEqual([u["kind"] for u in srv.bodies("uploads")][-2:], ["artifact", "checkpoint"])
+                self.assertEqual([c["step"] for c in srv.bodies("checkpoints")], [1])
+                warnings = [e["message"] for e in srv.bodies("events") if e["type"] == "warning"]
+                self.assertTrue(any("after attempting the final model upload" in w for w in warnings), warnings)
+                [done] = srv.bodies("complete")
+                self.assertEqual(done["status"], "stopped_budget")
+                self.assertEqual(done["stop_reason"], "budget")
+                self.assertEqual(done["tokens_processed"], 100)
+                self.assertNotIn("upload_id", done)
+                self.assertNotIn("error", done)
+
     def test_checkpoint_counts_the_step_completed_during_a_balance_stop(self) -> None:
         srv = self.server(jobs=[train_job()])
 
@@ -1353,7 +1399,7 @@ sys.exit(worker.serve_forever())
                 self.assertEqual([c["step"] for c in srv.bodies("checkpoints")], [2, 3])
                 self.assertEqual((labels.reasons, labels.failed), (["periodic"] * 2, ["periodic"]))
                 warnings = [e["message"] for e in srv.bodies("events") if e["type"] == "warning"]
-                retries = [w for w in warnings if "will retry" in w]
+                retries = [w for w in warnings if "may retry" in w]
                 self.assertEqual(len(retries), 2, warnings)
                 self.assertIn("step 1", retries[0])
                 self.assertIn("step 3", retries[1])
@@ -2489,6 +2535,38 @@ sys.exit(worker.serve_forever())
                 raise ModelUnavailableError("no such repo")
 
         self.assertEqual(self.worker(srv, Gone()).run_once()["status"], "failed")
+
+    def test_encrypted_artifact_size_rejection_is_terminal(self) -> None:
+        imported = {**import_job({}), "artifact_import": {"format": "peft_lora"}}
+        for job in (train_job(), imported):
+            with self.subTest(kind=job["kind"]):
+                srv = self.server(jobs=[job], fail_next={"uploads": [422]})
+                worker = self.worker(srv, StubRunner(checkpoint_at=None))
+                problem = srv._problem(422, "encrypted_model_too_large")
+                with (
+                    mock.patch.object(srv, "_problem", return_value=problem),
+                    mock.patch.object(worker_module.artifact_import, "run") as bundle,
+                ):
+                    bundle.return_value = mock.Mock(sha256="a" * 64, size_bytes=64 * 1024**2 + 1)
+                    result = worker.run_once()
+                self.assertEqual(result["status"], "failed")
+                [done] = srv.bodies("complete")
+                self.assertEqual(done["status"], "failed")
+                self.assertIn("storage limit", done["error"])
+                self.assertEqual(len(srv.bodies("uploads")), 1)
+                self.assertFalse(srv.uploads)
+                if job["kind"] == "train":
+                    self.assertEqual(done["tokens_processed"], 300)
+                else:
+                    self.assertEqual(done["error_code"], "invalid_artifact")
+
+    def test_other_upload_validation_errors_keep_their_server_error(self) -> None:
+        srv = self.server(fail_next={"uploads": [422]})
+        worker = self.worker(srv)
+        state = worker_module._JobState(job_id="run_1", attempt=1)
+        with self.assertRaises(ServerError) as raised:
+            worker._upload(state, "artifact", Path(self.tmp.name), "a" * 64, 1)
+        self.assertEqual(raised.exception.code, "injected")
 
     def test_a_bundle_over_the_upload_cap_fails_the_run_and_warns_on_checkpoints(self) -> None:
         # grad-server refuses tickets over 5 GiB: no attempt could upload it, so don't retry.

@@ -101,6 +101,10 @@ pub enum StoreError {
     DatasetBusy,
     #[error("encrypted dataset exceeds inline write limits")]
     EncryptedAppendTooLarge,
+    #[error("The encrypted model storage limit is 64 MiB per artifact or checkpoint.")]
+    EncryptedModelTooLarge,
+    #[error("The staged model upload does not match its expected size or digest.")]
+    InvalidModelUpload,
     #[error("encrypted dataset history exceeded the read budget")]
     EncryptedHistoryBudget,
     #[error("operation unavailable for encrypted dataset parts")]
@@ -148,6 +152,8 @@ pub struct Store {
     updates: tokio::sync::broadcast::Sender<std::sync::Arc<str>>,
     blob_dir: Option<PathBuf>,
     objects: Option<Objects>,
+    encrypt_model_writes: bool,
+    staging_slots: std::sync::Arc<tokio::sync::Semaphore>,
     workspace_objects: Option<std::sync::Arc<dyn workspace_objects::WorkspaceObjects>>,
     queue_version_purge: bool,
     /// Where maintenance's next batches start: pending datasets, unclaimed folds.
@@ -198,6 +204,8 @@ impl Store {
             updates: tokio::sync::broadcast::Sender::new(256),
             blob_dir: None,
             objects: None,
+            encrypt_model_writes: false,
+            staging_slots: workspace_objects::staging_slots(),
             workspace_objects: None,
             queue_version_purge: false,
             fold_cursor: Default::default(),

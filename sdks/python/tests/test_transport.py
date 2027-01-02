@@ -36,6 +36,18 @@ class RequestShapeTests(unittest.TestCase):
         self.assertEqual(sent.header("Content-Type"), "application/json")
         self.assertEqual(sent.json, {"name": "x", "metadata": {"a": 1}})
 
+    def test_checkpoint_hint_is_scoped_to_one_upload_ticket(self) -> None:
+        client, sender, _ = make_client({"POST /v1/uploads": json_reply({}, 201)})
+        body = {"purpose": "artifact_import", "execution_identity": "owner", "filename": "recovery",
+                "size_bytes": 100, "sha256": "a" * 64}
+        client.wire.create_upload(body, x_grad_device_checkpoint="1", idempotency_key="backup")
+        client.wire.create_upload(body)
+        self.assertEqual(sender.sent[0].header("X-Grad-Device-Checkpoint"), "1")
+        self.assertEqual(sender.sent[0].header("Idempotency-Key"), "backup")
+        self.assertIsNone(sender.sent[1].header("X-Grad-Device-Checkpoint"))
+        self.assertTrue(sender.sent[1].header("Idempotency-Key"))
+        self.assertEqual(sender.sent[0].json, body)
+
     def test_query_encoding(self) -> None:
         self.assertEqual(encode_query({"a": True, "b": False, "c": None, "d": [1, 2], "e": "x y"}), "a=true&b=false&d=1&d=2&e=x+y")
         self.assertEqual(encode_query(None), "")

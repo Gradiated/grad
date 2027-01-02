@@ -446,9 +446,13 @@ impl Store {
         let lease = req["lease_seconds"].as_i64().unwrap_or(120).clamp(10, 3600) as i32;
         let expired = tx.query(&format!("UPDATE grad_jobs SET status='failed',finished_at=now(),updated_at=now(),lease_expires_at=NULL,
               worker_key=NULL,worker_id=NULL,last_error='Import worker lease expired'
-            WHERE kind='import' AND status='running' AND attempt>=max_attempts AND lease_expires_at<=now(){}",
+            WHERE kind='import' AND status='running' AND attempt>=max_attempts AND lease_expires_at<=now(){},id",
             outcomes::returning()),&[]).await?;
         let mut done = Finished::read(&expired, Failure::AttemptsExhausted)?;
+        if !expired.is_empty() {
+            let ids: Vec<&str> = expired.iter().map(|row| row.get("id")).collect();
+            report_publication_failures(&tx, &ids, "Import worker lease expired.").await?;
+        }
         let worker = text(req, "worker_id")?;
         let key = text(req, "worker_key")?;
         let held = crate::queue::held_job(&tx, "import", worker, key).await?;
@@ -689,13 +693,50 @@ impl Store {
         let reclaimed = status == "abandoned" && req["reason"] == "compute_reclaimed";
         let preempted = reclaimed && req["unstarted"] != true;
         match status {
-            "completed" if artifact => {
+            "completed" if artifact => 'model: {
                 let sha = digest(req, "upload_id")?;
                 let key = job_blob(ws, id, attempt, &sha);
-                let bytes = self.objects()?.head(&key).await? as i64;
-                let dest = format!("artifacts/{}/{sha}", workspace_key(ws));
-                crate::maintenance::protect_blob(&tx, &dest).await?;
-                self.objects()?.copy(&key, &dest).await?;
+                let head = self.objects()?.head(&key);
+                let bytes = if self.model_writer().is_some() {
+                    use crate::workspace_objects::{bounded_model_io, TRANSFER_TIMEOUT};
+                    bounded_model_io(TRANSFER_TIMEOUT, head).await?
+                } else {
+                    head.await?
+                } as i64;
+                let dest = if self.model_writer().is_some() {
+                    if crate::workspace_objects::model_size(bytes).is_err() {
+                        status = "failed";
+                        error = Some("Encrypted artifacts must be between 1 byte and 64 MiB.");
+                        payload["artifact"]["error_code"] = json!("invalid_artifact");
+                        break 'model;
+                    }
+                    match self
+                        .stage_model_upload(
+                            ws,
+                            crate::workspace_objects::ObjectKind::Artifact,
+                            &key,
+                            &sha,
+                            bytes,
+                        )
+                        .await
+                    {
+                        Ok(object) => object.publish(&tx).await?,
+                        Err(StoreError::InvalidModelUpload) => {
+                            status = "failed";
+                            error = Some(
+                                "The staged upload does not match the artifact digest or size.",
+                            );
+                            payload["artifact"]["error_code"] = json!("invalid_artifact");
+                            break 'model;
+                        }
+                        Err(err) => return Err(err),
+                    }
+                } else {
+                    let dest = format!("artifacts/{}/{sha}", workspace_key(ws));
+                    crate::maintenance::protect_blob(&tx, &dest).await?;
+                    self.objects()?.copy(&key, &dest).await?;
+                    dest
+                };
                 if payload["artifact"]["source"]["kind"] == "hf" {
                     let uri = text(&req["manifest"]["provenance"], "uri")?;
                     let repo = text(&payload["artifact"]["source"], "repo")?;
@@ -868,12 +909,30 @@ impl Store {
             }
             _ => return Err(StoreError::InvalidRecord),
         }
+        // The job lock prevents reassignment, but now() is frozen at BEGIN.
+        // Recheck the lease after encrypted storage I/O before publishing.
+        if artifact && req["status"] == "completed" && self.model_writer().is_some() {
+            tx.query_opt(
+                "SELECT FROM grad_jobs WHERE id=$1 AND lease_expires_at>clock_timestamp()",
+                &[&id],
+            )
+            .await?
+            .ok_or(StoreError::Conflict)?;
+        }
         // Attempt numbers fence stale workers and their staged uploads.
         // Extend the retry ceiling instead of reusing a reclaimed attempt.
         let finished = tx.query(&format!("UPDATE grad_jobs SET status=$2,payload=$3,last_error=$4,worker_id=NULL,worker_key=NULL,lease_expires_at=NULL,
              preemptions=preemptions+$5::bool::int,max_attempts=max_attempts+($6::bool AND $2='queued')::int,
              updated_at=now(),finished_at=CASE WHEN $2='queued' THEN NULL ELSE now() END WHERE id=$1{}", outcomes::returning()),
              &[&id,&status,&payload,&error,&preempted,&reclaimed]).await?;
+        if artifact && status == "failed" && payload["device_run"].is_string() {
+            let reason = if req["status"] == "completed" {
+                error.unwrap_or("Artifact validation failed.")
+            } else {
+                "See the artifact import for details."
+            };
+            report_publication_failures(&tx, &[id], reason).await?;
+        }
         let cause = if reclaimed {
             Failure::PreemptionsExhausted
         } else if req["status"] == "abandoned" {
@@ -883,7 +942,7 @@ impl Store {
         };
         let finished = Finished::read(&finished, cause)?;
         let failure;
-        let outcome = if status == "failed" && req["status"] == "completed" {
+        let outcome = if !artifact && status == "failed" && req["status"] == "completed" {
             failure = json!({"status":"failed","error":error,"error_code":"dataset_input"});
             &failure
         } else {
@@ -913,6 +972,29 @@ impl Store {
         }
         Ok(result)
     }
+}
+
+// A registered or device run finishes before its repack. Report terminal
+// publication failures without changing the training outcome. Never include
+// worker-provided errors in the server-generated message on the parent run.
+async fn report_publication_failures(
+    tx: &crate::db::Transaction<'_>,
+    imports: &[&str],
+    reason: &str,
+) -> Result<()> {
+    tx.execute(
+        "UPDATE grad_jobs j SET updated_at=now(),
+           last_error='Model publication failed (import '||i.id||'). '||$2
+         FROM grad_jobs i, grad_runs r
+         WHERE i.id=ANY($1) AND i.kind='import' AND i.status='failed' AND i.payload ? 'artifact'
+           AND j.id=i.payload->>'device_run' AND j.workspace_id=i.workspace_id
+           AND j.kind='train' AND j.status='completed'
+           AND j.payload->>'executor' IN ('device','registered')
+           AND r.id=j.id AND r.artifact_id IS NULL",
+        &[&imports, &reason],
+    )
+    .await?;
+    Ok(())
 }
 
 async fn lock(

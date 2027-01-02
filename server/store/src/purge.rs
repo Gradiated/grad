@@ -50,20 +50,26 @@ pub(crate) async fn eligible(tx: &Transaction<'_>, key: &str) -> Result<bool, St
             if uuid::Uuid::parse_str(ws).is_err() {
                 return Ok(false);
             }
-            return Ok(tx
-                .query_opt(
-                    "SELECT FROM grad_jobs j
-                WHERE workspace_id=$1 AND id=$2
-                  AND ((finished_at IS NOT NULL AND kind IN ('dataset','import')) OR (kind='train' AND EXISTS (
-                    SELECT FROM grad_artifacts WHERE workspace_id=$1 AND run_id=$2
-                      AND storage_key=$3 AND kind='checkpoint' AND expired_at IS NOT NULL
-                      AND NOT best AND NOT final)))
-                  AND NOT EXISTS (SELECT FROM grad_artifacts WHERE storage_key=$3 AND
-                    (kind <> 'checkpoint' OR best OR final OR expired_at IS NULL))",
-                    &[ws, id, &key],
-                )
-                .await?
-                .is_some());
+            // PostgreSQL checks column grants even on unreachable OR branches.
+            // Keep the original ownership check for pre-encryption roles.
+            let staging = if tx.query_one(LINEAGE_ACCESS, &[]).await?.get::<_, bool>(0) {
+                ENCRYPTED_STAGING
+            } else {
+                ""
+            };
+            let query = format!(
+                "SELECT FROM grad_jobs j
+                 WHERE workspace_id=$1 AND id=$2
+                   AND ((finished_at IS NOT NULL AND kind IN ('dataset','import'))
+                     OR (kind='train' AND EXISTS (
+                       SELECT FROM grad_artifacts WHERE workspace_id=$1 AND run_id=$2
+                         AND storage_key=$3 AND kind='checkpoint' AND expired_at IS NOT NULL
+                         AND NOT best AND NOT final))
+                     {staging})
+                   AND NOT EXISTS (SELECT FROM grad_artifacts WHERE storage_key=$3 AND
+                     (kind <> 'checkpoint' OR best OR final OR expired_at IS NULL))"
+            );
+            return Ok(tx.query_opt(&query, &[ws, id, &key]).await?.is_some());
         }
         ["media", ws, sha] => (
             *ws,
@@ -77,6 +83,52 @@ pub(crate) async fn eligible(tx: &Transaction<'_>, key: &str) -> Result<bool, St
     };
     Ok(uuid::Uuid::parse_str(ws).is_ok() && tx.query_opt(query, &[&ws, &id]).await?.is_some())
 }
+
+const LINEAGE_ACCESS: &str = "SELECT has_column_privilege('grad_artifacts','attempt','SELECT')
+    AND has_column_privilege('grad_artifacts','trainer_id','SELECT')";
+
+// A separate encrypted version owns the bytes. Match only the exact
+// attempt and digest, using the checkpoint and live release partial indexes.
+const ENCRYPTED_STAGING: &str = "
+    OR (kind='trainer' AND (EXISTS (
+      SELECT FROM grad_artifacts WHERE workspace_id=$1 AND trainer_id=$2 AND kind='checkpoint'
+        AND attempt::text=split_part($3,'/',5) AND sha256=split_part($3,'/',6)
+        AND starts_with(storage_key,'/encrypted/v1/'))
+    OR EXISTS (
+      SELECT FROM grad_artifacts WHERE workspace_id=$1 AND trainer_id=$2 AND kind='release'
+        AND expired_at IS NULL AND attempt::text=split_part($3,'/',5) AND sha256=split_part($3,'/',6)
+        AND starts_with(storage_key,'/encrypted/v1/'))))
+    OR (kind='train' AND EXISTS (
+      SELECT FROM grad_artifacts WHERE workspace_id=$1 AND run_id=$2 AND kind='checkpoint'
+        AND attempt::text=split_part($3,'/',5) AND sha256=split_part($3,'/',6)
+        AND starts_with(storage_key,'/encrypted/v1/')))";
+
+// If the purge role has not been upgraded, retain trainer and encrypted
+// staging intents rather than discarding them as ineligible on rollback.
+pub(crate) const LEGACY_DEFER: &str = "EXISTS (
+    SELECT FROM grad_jobs j WHERE split_part(p.key,'/',3)='jobs'
+      AND j.id=split_part(p.key,'/',4) AND j.workspace_id=split_part(p.key,'/',2)
+      AND (j.kind='trainer' OR (j.kind='train' AND (j.finished_at IS NULL
+        OR EXISTS (SELECT FROM grad_artifacts a
+          WHERE a.workspace_id=j.workspace_id AND a.run_id=j.id AND a.kind='checkpoint'
+            AND starts_with(a.storage_key,'/encrypted/v1/') AND a.sha256=split_part(p.key,'/',6)))))
+)";
+
+// Use the same gate for the circuit breaker and the locked recheck. A run
+// waiting for secure resume has no worker. Its exact published checkpoint
+// staging upload is disposable, but every other job key must still wait.
+const DEFER_UNFINISHED: &str = r#"EXISTS (
+    SELECT FROM grad_jobs j WHERE split_part(p.key,'/',3)='jobs'
+      AND j.id=split_part(p.key,'/',4) AND j.workspace_id=split_part(p.key,'/',2)
+      AND j.kind IN ('train','trainer') AND j.finished_at IS NULL
+      AND NOT (j.kind='train' AND j.status='queued' AND j.payload @> '{"encrypted_resume":true}'
+        AND EXISTS (SELECT FROM grad_artifacts a
+          WHERE a.workspace_id=j.workspace_id AND a.run_id=j.id AND a.kind='checkpoint'
+            AND starts_with(a.storage_key,'/encrypted/v1/')
+            AND p.key='ws/'||a.workspace_id||'/jobs/'||a.run_id||'/'||a.attempt::text||'/'||a.sha256)
+        AND NOT EXISTS (SELECT FROM grad_artifacts WHERE storage_key=p.key
+          AND (kind<>'checkpoint' OR best OR final OR expired_at IS NULL)))
+)"#;
 
 impl Store {
     /// One bounded invocation, scheduled independently of the API.
@@ -97,20 +149,27 @@ impl Store {
             return Err(StoreError::Configuration);
         };
         let mut client = self.db().await?;
+        let defer = if client
+            .query_one(LINEAGE_ACCESS, &[])
+            .await?
+            .get::<_, bool>(0)
+        {
+            DEFER_UNFINISHED
+        } else {
+            LEGACY_DEFER
+        };
         // A spike requires operator investigation. Never drain it in small
         // batches that would silently defeat the circuit breaker.
         let rows = client
             .query(
                 // Holds for an unfinished run cannot be processed yet. Keep
                 // them durable without charging them to the safety limit.
-                "SELECT key,retry_at<=now(),bucket,count(*) OVER () FROM (
+                &format!(
+                    "SELECT key,retry_at<=now(),bucket,count(*) OVER () FROM (
                  SELECT key,retry_at,bucket FROM grad_version_purge p
-                 WHERE NOT EXISTS (
-                     SELECT FROM grad_jobs j WHERE split_part(p.key,'/',3)='jobs'
-                       AND j.id=split_part(p.key,'/',4) AND j.workspace_id=split_part(p.key,'/',2)
-                       AND j.kind='train' AND j.finished_at IS NULL
-                 ) ORDER BY retry_at LIMIT $1
-                 ) candidates ORDER BY retry_at LIMIT 32",
+                 WHERE NOT {defer} ORDER BY retry_at LIMIT $1
+                 ) candidates ORDER BY retry_at LIMIT 32"
+                ),
                 &[&(limit + 1)],
             )
             .await?;
@@ -144,11 +203,10 @@ impl Store {
             // Keep the intent until the run finishes, without treating it as a failure.
             if tx
                 .execute(
-                    "UPDATE grad_version_purge SET retry_at=now()+interval '5 minutes'
-                WHERE key=$1 AND bucket=$2 AND split_part(key,'/',3)='jobs' AND EXISTS (
-                    SELECT FROM grad_jobs WHERE id=split_part($1,'/',4)
-                    AND workspace_id=split_part($1,'/',2) AND kind='train' AND finished_at IS NULL
-                )",
+                    &format!(
+                        "UPDATE grad_version_purge p SET retry_at=now()+interval '5 minutes'
+                         WHERE key=$1 AND bucket=$2 AND {defer}"
+                    ),
                     &[&key, &bucket],
                 )
                 .await?

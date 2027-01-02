@@ -96,6 +96,7 @@ impl Store {
             .query_one(
                 "SELECT count(*) FROM grad_jobs WHERE workspace_id=$1
              AND kind IN ('train','import','eval') AND status='queued'
+             AND (kind<>'train' OR NOT (payload ? 'encrypted_resume'))
              AND CASE WHEN payload->>'executor'='registered' THEN payload->>'owner'
                       WHEN kind='import' THEN payload->>'private_owner'
                  END IS NOT DISTINCT FROM $2::text",

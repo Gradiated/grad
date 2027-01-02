@@ -162,8 +162,99 @@ establish that a version is safe to delete. Only clear an orphan's entry
 after confirming the exact version is gone. Never send these entries to
 legacy path-based deletion.
 
-Cloud also needs the service adapter. Upload staging, artifact and checkpoint
-storage still use their existing paths.
+## Model storage on the same isolated store
+
+Installing the reader leaves existing artifact and checkpoint writers unchanged.
+Only store tests can enable encrypted model publication. The
+`Store::with_encrypted_model_writes` constructor is excluded from normal builds
+until workers can restore encrypted checkpoints. In these tests, training
+results, artifact imports, trainer exports and
+run, trainer and device checkpoints store immutable references in
+`grad_artifacts.storage_key`. The same pending entries protect model uploads.
+Dataset writes claim the entry before uploading. Model writes can upload
+before acquiring a job lock, then claim the entry in the transaction that
+publishes the verified version. If that claim fails, the entry remains for
+reconciliation.
+A trainer retry at the same sequence reuses the first live checkpoint
+even if repacking produces different bytes. Closing the trainer makes that
+checkpoint permanent. If the save has expired, closing the trainer publishes
+a new checkpoint and leaves the old one expired. Racing uploads can leave a
+pending entry for reconciliation. The catalog digest and size describe the
+actual bundle. The port buffers whole objects. On this
+store, worker tickets for published bundles over 64 MiB return HTTP 422.
+An interactive trainer skips an oversized autosave with a warning and keeps
+running. An oversized explicit save fails that operation. Parking and closing
+require current state, so the trainer reports failure if the required checkpoint
+exceeds the limit.
+Device checkpoints and device model archives use the same `artifact_import`
+staging ticket and execution identity check. The Rust SDK marks checkpoint
+tickets with `X-Grad-Device-Checkpoint: 1` so this store rejects oversized
+checkpoints before issuing a PUT URL. The CLI keeps the local recovery
+file. Older clients or servers can still stage the file before rejection.
+Checkpoint publication checks the staged size before reading the bytes.
+For both device and registered worker results, the 64 MiB limit applies
+to the repacked model. The importer can remove files from the original archive.
+An oversized repacked model fails the import. The device or registered run
+keeps its completed training status and reports the publication failure and
+import ID in its error field. For managed runs, an oversized required final
+bundle fails the run. Oversized exports and imports fail without retrying.
+A budget or balance stop retains its status and reason
+when the optional final bundle is too large. A staged size or digest mismatch
+fails an artifact import with `invalid_artifact`. For checkpoints it returns
+HTTP 422 so workers can distinguish bad data from a lost lease. The same
+size limit applies when promoting a legacy checkpoint through the encrypted
+writer. Legacy downloads and ordinary self-hosted writes keep streaming.
+
+Authenticated artifact downloads and owner-authorized device restores check
+the reference against the workspace, kind, digest and size before returning
+verified bytes. Each process permits four such responses at a time (up to
+256 MiB of verified payload). A slot stays occupied through the last buffer
+slice. A separate four-slot limit covers encrypted model staging from the
+first read through upload. A cancelled blocking read keeps its slot until
+it exits. Both limits reject excess requests with HTTP 503
+before fetching the object. These bounds exclude transport and adapter overhead.
+
+Encrypted training checkpoint registration checks the lease before staging
+and again under the job lock before publication. The 30-second staging
+deadline covers the size lookup, one verified body read and the upload.
+A retry for the same attempt, step and digest can reuse the recorded
+checkpoint even after the staging object is gone. Import and promotion still
+hold row locks during bounded storage I/O and check the lease or expiry
+again before commit. Losing the lease leaves the unpublished upload for
+reconciliation. Promotion requires the model writer
+for an encrypted source. It reads the pinned checkpoint and writes a new
+artifact version, even for identical bytes. On an opted-in store, promotion
+of a legacy run checkpoint verifies its job path and contents before publication.
+
+Encrypted references cannot be used for download tickets, serving pins or
+worker URLs, including resume and base-model downloads. Continued training
+rejects an encrypted base at planning and enqueue time. If the base becomes
+unsupported later, the claim fails that run so the next poll can advance.
+An active attempt can keep running after saving an encrypted checkpoint.
+If a preemption or lost lease leaves retries, the run stays queued with
+the latest encrypted checkpoint pinned. The scheduler skips the run and
+counts it as blocked. The run exposes the reason in `queue_message` and
+leaves the workspace queue slot free. It can be cancelled and does not
+request another GPU or rewind to an older plaintext checkpoint. Repeated
+resume requests leave the hold intact. Authenticated checkpoint delivery
+and releasing these holds are required before enabling the writer.
+For interactive trainers, an older autosave cannot replace current state
+on drain because acknowledged updates may be missing.
+
+Checkpoint expiry records immutable references for trusted reconciliation.
+On versioned stores, published encrypted run and interactive trainer
+checkpoints and live trainer exports qualify only the staging key matching
+the recorded workspace, job, attempt and digest for legacy version cleanup.
+The orphan and live-reference checks still apply. Version purge waits for
+the run or trainer to finish, except for a queued run waiting for secure
+resume. Its published encrypted checkpoint already preserves the bytes, so
+the matching staging upload can be purged while it waits. Unpublished
+uploads need separate cleanup.
+
+There is no startup wiring. Upload staging and temporary files still contain
+plaintext. Before rollout, Cloud needs a service adapter, protected staging,
+streaming for larger bundles, trusted worker and serving delivery, and cleanup
+of expired, unreferenced and failed-publication versions.
 
 ## Records and the merge rule
 

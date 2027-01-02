@@ -179,6 +179,9 @@ impl Store {
                 id
             }
         };
+        // Undo only the attempted claim if the latest state cannot be delivered.
+        // Keep unrelated lease recovery and the candidate row lock.
+        tx.control("SAVEPOINT training_claim").await?;
         let row = tx
             .query_one(CLAIM.as_str(), &[&worker, &key, &seconds, &id, &replay])
             .await?;
@@ -188,31 +191,59 @@ impl Store {
         } else {
             Timed::claim(&row)?
         };
-        // Validate the immutable base against the same snapshot as the lease,
-        // including on a replay. A broken pin cannot be repaired by retrying.
+        // A private reference must never reach URL signing. Keep the newest
+        // checkpoint intact instead of silently resuming at an older step.
         let base = &job["run"]["resolved_config"]["base_artifact"];
-        if !base.is_null() {
-            let Some(key) = row.try_get::<_, Option<String>>(2)? else {
-                let failed = tx
-                    .query(
-                        &format!(
-                            "UPDATE grad_jobs SET status='failed',finished_at=now(),updated_at=now(),
-                       worker_id=NULL,worker_key=NULL,lease_expires_at=NULL,
-                       last_error='The starting artifact is missing or changed.' WHERE id=$1{}",
-                            outcomes::returning()
-                        ),
-                        &[&id],
-                    )
-                    .await?;
-                done.add(Finished::read(&failed, Failure::JobError)?);
-                outcomes::commit(tx, done).await?;
-                timed.record();
-                return Ok(None);
-            };
+        if job["resume"]["storage_key"]
+            .as_str()
+            .is_some_and(|k| k.starts_with('/'))
+        {
+            tx.control("ROLLBACK TO SAVEPOINT training_claim").await?;
+            if !replay {
+                // A job requeued by an older replica may lack the hold.
+                hold_for_checkpoint(&tx, &id).await?;
+            }
+            outcomes::commit(tx, done).await?;
+            return Ok(None);
+        }
+        let reason = if !base.is_null() {
             let ws = text(&job["run"], "workspace_id")?;
             let sha = text(base, "sha256")?;
-            let key = self.resolve_artifact_key(ws, sha, key)?;
-            job["base"] = json!({"artifact_id":base["id"],"sha256":sha,"storage_key":key});
+            let key = row
+                .try_get::<_, Option<String>>(2)?
+                .map(|key| self.resolve_artifact_key(ws, sha, key))
+                .transpose();
+            match key {
+                Ok(Some(ref key)) => {
+                    job["base"] = json!({"artifact_id":base["id"],"sha256":sha,"storage_key":key});
+                    None
+                }
+                Ok(None) => Some("The starting artifact is missing or changed."),
+                Err(StoreError::Unsupported) => {
+                    Some("The starting artifact cannot be delivered to a training worker.")
+                }
+                Err(err) => return Err(err),
+            }
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            crate::checkpoints::pin(&tx, &id).await?;
+            let failed = tx
+                .query(
+                    &format!(
+                        "UPDATE grad_jobs SET status='failed',finished_at=now(),updated_at=now(),
+                   worker_id=NULL,worker_key=NULL,lease_expires_at=NULL,
+                   last_error=$2 WHERE id=$1{}",
+                        outcomes::returning()
+                    ),
+                    &[&id, &reason],
+                )
+                .await?;
+            done.add(Finished::read(&failed, Failure::JobError)?);
+            outcomes::commit(tx, done).await?;
+            timed.record();
+            return Ok(None);
         }
         let max_attempts: i32 = row.try_get(1)?;
         let attempt = integer(&job, "attempt")?;
@@ -408,9 +439,22 @@ impl Store {
             {
                 return Err(StoreError::Conflict);
             }
+            if tx
+                .query_opt(
+                    "SELECT starts_with(storage_key,'/') FROM grad_artifacts
+                 WHERE run_id=$1 AND kind='checkpoint' AND expired_at IS NULL
+                   AND (expires_at IS NULL OR expires_at>now())
+                 ORDER BY step DESC,attempt DESC LIMIT 1",
+                    &[&id],
+                )
+                .await?
+                .is_some_and(|row| row.get::<_, bool>(0))
+            {
+                return Err(StoreError::Unsupported);
+            }
             tx.execute("UPDATE grad_runs SET max_cost_usd=$2,billed_tokens=billed_tokens+attempt_tokens,attempt_tokens=0 WHERE id=$1",&[&id,&cap]).await?;
             tx.execute(&format!("UPDATE grad_jobs SET status='queued',worker_id=NULL,worker_key=NULL,lease_expires_at=NULL,finished_at=NULL,
-                last_error=NULL,failed_attempts=0,preemptions=0,updated_at=now(),payload=payload||{} WHERE id=$1",
+                last_error=NULL,failed_attempts=0,preemptions=0,updated_at=now(),payload=(payload-'encrypted_resume')||{} WHERE id=$1",
                 timing::CLAIMABLE),&[&id]).await?;
             self.check_admission(&tx, ws, "train").await?;
         }
@@ -423,8 +467,9 @@ impl Store {
         claim: &Claim,
         req: &Value,
         storage: &str,
-        bytes: i64,
+        bytes: impl Into<Option<i64>>,
     ) -> Result<Value, StoreError> {
+        let bytes = bytes.into();
         let step = integer(req, "step")?;
         let sha = text(req, "upload_id")?;
         let format = req["format"].as_str();
@@ -435,9 +480,76 @@ impl Store {
             .clamp(1, 365) as i32;
         let metadata = req.get("metadata").cloned().unwrap_or(json!({}));
         let id = new_id("ckpt");
+        let ws = &claim.workspace_id;
+        let pending = if self.model_writer().is_some() {
+            if !crate::maintenance::owned_key(storage)
+                || storage != job_blob(ws, &claim.id, claim.attempt, sha)
+            {
+                return Err(StoreError::InvalidRecord);
+            }
+            if claim.worker_id != text(req, "worker_id")?
+                || claim.attempt != integer(req, "attempt")?
+            {
+                return Err(StoreError::Conflict);
+            }
+            // Authorize before reading staging. A replay can skip both the read
+            // and the upload, but the result is checked again after the fence.
+            let row = self.db().await?.query_opt(
+                &format!("SELECT EXISTS (SELECT FROM grad_artifacts a
+                  WHERE a.workspace_id=j.workspace_id AND a.run_id=j.id AND a.attempt=j.attempt
+                    AND a.step=$6 AND a.kind='checkpoint')
+                  FROM grad_jobs j WHERE {LEASE} AND {ACTIVE} AND j.workspace_id=$5 AND j.kind='train'"),
+                &[&claim.id, &claim.worker_id, &text(req, "worker_key")?, &claim.attempt, ws, &step],
+            ).await?.ok_or(StoreError::Conflict)?;
+            if row.try_get::<_, bool>(0)? {
+                None
+            } else {
+                Some(
+                    self.stage_model_upload(
+                        ws,
+                        crate::workspace_objects::ObjectKind::Checkpoint,
+                        storage,
+                        sha,
+                        bytes,
+                    )
+                    .await?,
+                )
+            }
+        } else {
+            None
+        };
         let mut client = self.db().await?;
         let tx = client.transaction().await?;
         fence(&tx, &claim.id, req).await?;
+        let (storage, bytes) = if self.model_writer().is_some() {
+            // now() is fixed at BEGIN, including time spent waiting for the job lock.
+            let row = tx
+                .query_opt(
+                    "SELECT a.storage_key, a.sha256, a.size_bytes FROM grad_jobs j
+                 LEFT JOIN grad_artifacts a ON a.workspace_id=j.workspace_id AND a.run_id=j.id
+                  AND a.attempt=j.attempt AND a.step=$4 AND a.kind='checkpoint'
+                 WHERE j.workspace_id=$1 AND j.id=$2 AND j.attempt=$3
+                   AND j.lease_expires_at>clock_timestamp()",
+                    &[ws, &claim.id, &claim.attempt, &step],
+                )
+                .await?
+                .ok_or(StoreError::Conflict)?;
+            if let Some(key) = row.try_get::<_, Option<String>>(0)? {
+                if row.try_get::<_, &str>(1)? != sha {
+                    return Err(StoreError::Conflict);
+                }
+                (key, row.try_get::<_, i64>(2)?)
+            } else {
+                let pending = pending.ok_or(StoreError::Conflict)?;
+                let size = pending.bytes;
+                (pending.publish(&tx).await?, size)
+            }
+        } else {
+            (
+                storage.to_owned(),
+                bytes.ok_or(StoreError::InvalidModelUpload)?,
+            )
+        };
         let recipe = text(&claim.config, "recipe_kind")?;
         record_reported_usage(&tx, &claim.id, req).await?;
         let row=tx.query_opt("INSERT INTO grad_artifacts (workspace_id,id,kind,run_id,attempt,step,eval_score,base_model,recipe_kind,format,
@@ -528,10 +640,24 @@ impl Store {
     /// Avoid provisioning the local ML environment just to browse the dashboard.
     pub async fn needs_worker(&self) -> Result<bool, StoreError> {
         Ok(self.db().await?.query_one("SELECT EXISTS(SELECT 1 FROM grad_jobs WHERE kind IN ('train','trainer','import','dataset')
-            AND payload->>'executor' IS DISTINCT FROM 'registered' AND waiting_on IS NULL AND (status='queued' OR (status='running' AND lease_expires_at<=now()))
+            AND payload->>'executor' IS DISTINCT FROM 'registered' AND waiting_on IS NULL AND NOT (payload ? 'encrypted_resume') AND (status='queued' OR (status='running' AND lease_expires_at<=now()))
             AND (kind<>'dataset' OR (payload->>'op'='fold' AND (payload->>'retry_at' IS NULL
               OR (payload->>'retry_at')::timestamptz<=now()) AND (status='queued' OR attempt<max_attempts))))",&[]).await?.get(0))
     }
+}
+
+// Only authenticated checkpoint delivery can lift this hold. Keep the
+// job cancellable and the newest checkpoint pinned while it waits.
+async fn hold_for_checkpoint(tx: &Transaction<'_>, id: &str) -> Result<(), StoreError> {
+    crate::checkpoints::pin(tx, id).await?;
+    tx.execute(
+        "UPDATE grad_jobs SET payload=payload || jsonb_build_object('encrypted_resume',true),
+         last_error='Waiting for secure delivery of the latest checkpoint.',updated_at=now()
+         WHERE id=$1 AND status='queued'",
+        &[&id],
+    )
+    .await?;
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -563,11 +689,15 @@ async fn interrupt(
     };
     let row = tx.query_one(
         "SELECT j.attempt, j.max_attempts, j.failed_attempts, j.preemptions, r.current_step,
-          (SELECT max(step) FROM grad_artifacts WHERE kind='checkpoint' AND run_id=j.id
-            AND expired_at IS NULL AND (expires_at IS NULL OR expires_at>now())),
+          latest.step,
           EXISTS(SELECT FROM grad_artifacts WHERE kind='checkpoint' AND run_id=j.id AND attempt=j.attempt
-            AND expired_at IS NULL AND (expires_at IS NULL OR expires_at>now())), r.attempt_tokens
-         FROM grad_jobs j JOIN grad_runs r USING(id) WHERE j.id=$1", &[&id]).await?;
+            AND expired_at IS NULL AND (expires_at IS NULL OR expires_at>now())), r.attempt_tokens,
+          coalesce(latest.private,false)
+         FROM grad_jobs j JOIN grad_runs r USING(id)
+         LEFT JOIN LATERAL (SELECT step, starts_with(storage_key,'/') AS private
+            FROM grad_artifacts WHERE kind='checkpoint' AND run_id=j.id
+            AND expired_at IS NULL AND (expires_at IS NULL OR expires_at>now())
+            ORDER BY step DESC,attempt DESC LIMIT 1) latest ON true WHERE j.id=$1", &[&id]).await?;
     let attempt: i32 = row.try_get(0)?;
     let max_attempts: i32 = row.try_get(1)?;
     let mut failures: i32 = row.try_get(2)?;
@@ -616,6 +746,9 @@ async fn interrupt(
         payload["message"] = json!(format!("{message} No attempts remain."));
         event(tx, id, attempt, "attempt", "gave_up", step, &payload).await?;
     } else {
+        if row.try_get(8)? {
+            hold_for_checkpoint(tx, id).await?;
+        }
         event(
             tx,
             id,

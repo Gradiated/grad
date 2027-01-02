@@ -43,6 +43,7 @@ pub(crate) fn layer(raw: &str) -> Result<Option<CorsLayer>, ServerError> {
                     "x-request-id",
                     "x-api-key",
                     "anthropic-version",
+                    "x-grad-device-checkpoint",
                     "x-grad-session",
                     "x-grad-session-id",
                     "x-session-id",
@@ -68,7 +69,7 @@ mod tests {
     use axum::{
         body::Body,
         http::{header, Request},
-        routing::get,
+        routing::post,
         Router,
     };
     use tower::ServiceExt;
@@ -87,7 +88,9 @@ mod tests {
         let cors = layer("https://console.example, http://localhost:9000")
             .unwrap()
             .unwrap();
-        let app = Router::new().route("/", get(|| async {})).layer(cors);
+        let app = Router::new()
+            .route("/v1/uploads", post(|| async {}))
+            .layer(cors);
         for (origin, allowed) in [
             ("https://console.example", true),
             ("http://localhost:9000", true),
@@ -98,9 +101,13 @@ mod tests {
                 .oneshot(
                     Request::builder()
                         .method("OPTIONS")
-                        .uri("/")
+                        .uri("/v1/uploads")
                         .header(header::ORIGIN, origin)
                         .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
+                        .header(
+                            header::ACCESS_CONTROL_REQUEST_HEADERS,
+                            "content-type,x-grad-device-checkpoint",
+                        )
                         .body(Body::empty())
                         .unwrap(),
                 )
@@ -112,6 +119,13 @@ mod tests {
                     .is_some(),
                 allowed
             );
+            if allowed {
+                assert!(res.headers()[header::ACCESS_CONTROL_ALLOW_HEADERS]
+                    .to_str()
+                    .unwrap()
+                    .split(',')
+                    .any(|h| h.trim().eq_ignore_ascii_case("x-grad-device-checkpoint")));
+            }
             assert!(!res
                 .headers()
                 .contains_key(header::ACCESS_CONTROL_ALLOW_CREDENTIALS));

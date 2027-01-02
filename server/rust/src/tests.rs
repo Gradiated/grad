@@ -739,6 +739,38 @@ async fn exercise_device_run(url: String, _schema: String) {
     Store::connect(&url).await.unwrap().migrate().await.unwrap();
     let fixture = Fixture::with_origins("", &url);
     let account = data(fixture.api("/v1/whoami", Value::Null).await).await;
+    // The default store must still issue device tickets above the opt-in limit.
+    let mut upload = json!({"execution_identity":account["execution_identity"],"purpose":"artifact_import",
+        "filename":"checkpoint.tar","size_bytes":64 * 1024 * 1024 + 1,"sha256":"a".repeat(64)});
+    assert_eq!(
+        fixture.api("/v1/uploads", upload.clone()).await.status(),
+        StatusCode::CREATED
+    );
+    let checkpoint = |body: &Value| {
+        fixture.send(
+            Request::post("/v1/uploads")
+                .header(header::AUTHORIZATION, "Bearer fixture-key")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-grad-device-checkpoint", "1")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+    };
+    assert_eq!(checkpoint(&upload).await.status(), StatusCode::CREATED);
+    let mut unbound = upload.clone();
+    unbound
+        .as_object_mut()
+        .unwrap()
+        .remove("execution_identity");
+    assert_eq!(
+        checkpoint(&unbound).await.status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    upload["execution_identity"] = json!("different");
+    assert_eq!(
+        fixture.api("/v1/uploads", upload).await.status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
     let records:Vec<_>=(0..12).map(|i|json!({"id":i.to_string(),"messages":[{"role":"user","content":"private example"},{"role":"assistant","content":"ok"}]})).collect();
     let plan=grad_core::plan(&json!({"name":"flowers","dataset":"local","recipe":{"kind":"sft","model":"qwen/qwen3.5-0.8b"}}),&records,1).unwrap();
     let id = "run_012345678901234567890123";

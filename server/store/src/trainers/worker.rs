@@ -40,10 +40,11 @@ impl Store {
             return Ok(None);
         }
         let mut done = maintenance::expire_leases(&tx).await?;
-        let (id, timed) = if let Some(id) =
-            crate::queue::held_job(&tx, "trainer", worker, key).await?
-        {
-            // Retry after a lost response. Keep the attempt, ready state and pending ops.
+        let held = crate::queue::held_job(&tx, "trainer", worker, key).await?;
+        let replay = held.is_some();
+        let (id, timed) = if let Some(id) = held {
+            // A rejected replay must not roll back unrelated lease expirations.
+            tx.control("SAVEPOINT replay_lease").await?;
             tx.execute(
                 "UPDATE grad_jobs SET lease_seconds=$2,
                  lease_expires_at=now()+$2::int*interval '1 second',updated_at=now() WHERE id=$1",
@@ -61,8 +62,9 @@ impl Store {
             };
             if tx
                 .query_opt(
-                    "SELECT FROM grad_trainers WHERE id=$1 FOR UPDATE SKIP LOCKED",
-                    &[&id],
+                    "SELECT FROM grad_trainers WHERE id=$1 AND ($2 OR task<>'embedding')
+                     FOR UPDATE SKIP LOCKED",
+                    &[&id, &request.capabilities.encoder_trainer],
                 )
                 .await?
                 .is_none()
@@ -82,22 +84,28 @@ impl Store {
         let id = id.as_str();
         let row = tx.query_one(include_str!("claim.sql"), &[&id]).await?;
         let job: Value = row.try_get(0)?;
-        // A downgraded worker retrying a held lease bypasses candidate selection.
-        // Roll back the renewal so the lease can expire normally.
-        if !request.capabilities.encoder_trainer
-            && TrainerTask::from_trainer(&job["trainer"])? == TrainerTask::Embedding
-        {
+        let private = ["resume", "base"].iter().any(|&field| {
+            job[field]["storage_key"]
+                .as_str()
+                .is_some_and(|k| k.starts_with('/'))
+        });
+        let downgraded = !request.capabilities.encoder_trainer
+            && TrainerTask::from_trainer(&job["trainer"])? == TrainerTask::Embedding;
+        if replay && (private || downgraded) {
+            // Leave the active attempt and its original deadline intact.
+            tx.control("ROLLBACK TO SAVEPOINT replay_lease").await?;
+            outcomes::commit(tx, done).await?;
             return Ok(None);
         }
-        if row.try_get::<_, bool>(1)? {
-            done.add(
-                finish(
-                    &tx,
-                    id,
-                    Some("Starting checkpoint or artifact is unavailable."),
-                )
-                .await?,
-            );
+        let reason = if private {
+            Some("The starting checkpoint or artifact cannot be delivered to a trainer worker.")
+        } else if row.try_get::<_, bool>(1)? {
+            Some("Starting checkpoint or artifact is unavailable.")
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            done.add(finish(&tx, id, Some(reason)).await?);
             outcomes::commit(tx, done).await?;
             timed.record();
             return Ok(None);
@@ -349,7 +357,7 @@ impl Store {
             .query_opt(
                 "SELECT jsonb_build_object('storage_key',storage_key,'key',id,
              'base_model',base_model,'checkpoint_id',CASE WHEN kind='checkpoint' THEN id END,
-             'format',CASE WHEN trainer_id IS NOT NULL THEN 'trainer_state' ELSE format END),
+             'format',CASE WHEN kind='checkpoint' AND trainer_id IS NOT NULL THEN 'trainer_state' ELSE format END),
              expired_at IS NOT NULL OR coalesce(expires_at<=now(),false)
              FROM grad_artifacts WHERE workspace_id=$1 AND id=$2 AND kind=$3",
                 &[&ws, &reference, &kind],
@@ -359,6 +367,10 @@ impl Store {
         if row.try_get::<_, bool>(1)? {
             return Err(StoreError::Conflict);
         }
-        Ok(row.try_get(0)?)
+        let adapter: Value = row.try_get(0)?;
+        if text(&adapter, "storage_key")?.starts_with('/') {
+            return Err(StoreError::Unsupported);
+        }
+        Ok(adapter)
     }
 }

@@ -263,6 +263,20 @@ impl Store {
             return Ok((run, true));
         }
         {
+            // Direct store callers can submit a pinned plan without resolving an alias.
+            let base = &config["base_artifact"];
+            if !base.is_null() {
+                let sha = text(base, "sha256")?;
+                let row = tx
+                    .query_opt(
+                        "SELECT storage_key FROM grad_artifacts WHERE workspace_id=$1
+                     AND id=$2 AND kind='release' AND sha256=$3 AND expired_at IS NULL FOR SHARE",
+                        &[&workspace, &text(base, "id")?, &sha],
+                    )
+                    .await?
+                    .ok_or(StoreError::NotFound)?;
+                self.resolve_artifact_key(workspace, sha, row.try_get(0)?)?;
+            }
             crate::datasets::lock_input(&tx, workspace, &dataset.id).await?;
             let mut config = config.clone();
             if let Some(spec) = labels {
@@ -616,6 +630,7 @@ impl Store {
         key: &str,
         bytes: u64,
     ) -> Result<(), StoreError> {
+        // This is import input. Only the repacked model goes to encrypted storage.
         let mut payload = crate::device::result_payload(
             &claim.id,
             text(&claim.config, "name")?,
@@ -649,6 +664,22 @@ impl Store {
         path: Option<&Path>,
         examples: Option<&Value>,
     ) -> Result<(), StoreError> {
+        // A completed run needs its artifact. A budget or balance stop can
+        // still be resumed without publishing its optional final bundle.
+        let limit;
+        let (status, error, path) =
+            if let Some(path) = path.filter(|_| self.model_writer().is_some()) {
+                match self.check_model_upload_size(tokio::fs::metadata(path).await?.len()) {
+                    Ok(()) => (status, error, Some(path)),
+                    Err(_) if status != "completed" => (status, error, None),
+                    Err(err) => {
+                        limit = err.to_string();
+                        ("failed", Some(limit.as_str()), None)
+                    }
+                }
+            } else {
+                (status, error, path)
+            };
         let mut bundle = match path {
             Some(path) => Some(
                 self.renew_while(
@@ -659,7 +690,13 @@ impl Store {
             ),
             None => None,
         };
-        if let (Some((staged, _, _)), Some(path), Ok(objects @ crate::Objects::S3(_))) =
+        let mut pending = None;
+        if let (Some((staged, _, _)), Some(_)) = (&bundle, self.model_writer()) {
+            pending = Some(
+                self.renew_while(claim, staged.stage_artifact(self, &claim.workspace_id))
+                    .await?,
+            );
+        } else if let (Some((staged, _, _)), Some(path), Ok(objects @ crate::Objects::S3(_))) =
             (&mut bundle, path, self.objects())
         {
             let key = format!(
@@ -678,25 +715,27 @@ impl Store {
         let mut client = self.db().await?;
         let tx = client.transaction().await?;
         claim.lock(&tx).await?;
-        if let Some((blob, manifest, report)) = &bundle {
+        if let Some((blob, manifest, report)) = &mut bundle {
             if let Some(examples) = examples {
                 tx.execute("INSERT INTO grad_run_examples (run_id,examples) VALUES ($1,$2) ON CONFLICT(run_id) DO UPDATE SET examples=excluded.examples",&[&claim.id,examples]).await?;
             }
-            if let Ok(objects @ crate::Objects::S3(_)) = self.objects() {
+            if let Some(object) = pending {
+                blob.meta.key = object.publish(&tx).await?;
+            } else if let Ok(objects @ crate::Objects::S3(_)) = self.objects() {
                 crate::maintenance::protect_blob(&tx, &blob.meta.key).await?;
                 objects.head(&blob.meta.key).await?;
             }
             let artifact = artifacts::register(&tx, claim, &blob.meta, manifest, report).await?;
             tx.execute(
                 "UPDATE grad_runs SET artifact_id=$2,eval_report=$3 WHERE id=$1",
-                &[&claim.id, &artifact, &report],
+                &[&claim.id, &artifact, report],
             )
             .await?;
         }
         let done = finish_attempt(&tx, claim, status, error).await?;
-        if let Some((staged, _, _)) =
-            bundle.filter(|_| !matches!(self.objects(), Ok(crate::Objects::S3(_))))
-        {
+        if let Some((staged, _, _)) = bundle.filter(|_| {
+            self.model_writer().is_none() && !matches!(self.objects(), Ok(crate::Objects::S3(_)))
+        }) {
             staged.publish()?;
         }
         outcomes::commit(tx, done).await?;

@@ -87,7 +87,7 @@ pub(crate) async fn candidate(
     let Some(row)=tx.query_opt("UPDATE grad_registered_workers SET last_seen_at=now() WHERE id=$1 AND revoked_at IS NULL RETURNING workspace_id",&[&id]).await? else{return Ok(None)};
     let ws: &str = row.try_get(0)?;
     Ok(tx.query_opt("SELECT id FROM grad_jobs WHERE workspace_id=$1 AND kind='train'
-        AND status='queued' AND payload->>'executor'='registered' AND payload->>'assignment'=$2
+        AND status='queued' AND NOT (payload ? 'encrypted_resume') AND payload->>'executor'='registered' AND payload->>'assignment'=$2
         AND NOT EXISTS (SELECT FROM grad_jobs active WHERE active.status='running' AND active.payload->>'assignment'=$2)
         ORDER BY created_at,id LIMIT 1 FOR UPDATE SKIP LOCKED", &[&ws,&id]).await?.map(|row|row.get(0)))
 }

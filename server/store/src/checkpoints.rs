@@ -1,6 +1,7 @@
 //! Checkpoints are mutable until expiry. Promotions create independent,
 //! immutable releases. Both operations serialize on the checkpoint row.
 use crate::db::Transaction;
+use crate::workspace_objects::ObjectKind;
 use crate::{artifacts::RELEASE, workspace_key, Store, StoreError};
 use serde_json::Value;
 
@@ -77,7 +78,7 @@ impl Store {
         let row=tx.query_opt("SELECT a.storage_key, a.sha256, a.size_bytes, a.format, a.run_id,
             r.name, r.resolved_config->>'model', r.recipe_kind, a.manifest || jsonb_build_object(
             'schema','grad.artifact/1','run_id',a.run_id,'provenance',jsonb_build_object('source','run','run_id',a.run_id),
-            'promoted_from_checkpoint',a.id,'step',a.step,'attempt',a.attempt,'resolved_config',r.resolved_config)
+            'promoted_from_checkpoint',a.id,'step',a.step,'attempt',a.attempt,'resolved_config',r.resolved_config), a.attempt
             FROM grad_artifacts a LEFT JOIN grad_runs r ON r.id=a.run_id
             WHERE a.workspace_id=$1 AND a.id=$2 AND a.kind='checkpoint'
             AND a.expired_at IS NULL AND (a.expires_at IS NULL OR a.expires_at>now()) FOR UPDATE OF a",
@@ -100,9 +101,29 @@ impl Store {
             return Ok(release.try_get(0)?);
         }
         let sha: &str = row.try_get(1)?;
-        let key = format!("artifacts/{}/{sha}", workspace_key(ws));
-        crate::maintenance::protect_blob(&tx, &key).await?;
-        self.objects()?.copy(row.try_get(0)?, &key).await?;
+        let source: &str = row.try_get(0)?;
+        let size = row.try_get(2)?;
+        let key = if source.starts_with('/') {
+            self.stage_model(ws, ObjectKind::Artifact, |_| {
+                self.read_model(ws, ObjectKind::Checkpoint, source, sha, size)
+            })
+            .await?
+            .publish(&tx)
+            .await?
+        } else if self.model_writer().is_some() {
+            if source != crate::queue::job_blob(ws, run, row.try_get(9)?, sha) {
+                return Err(StoreError::InvalidRecord);
+            }
+            self.stage_model_upload(ws, ObjectKind::Artifact, source, sha, size)
+                .await?
+                .publish(&tx)
+                .await?
+        } else {
+            let key = format!("artifacts/{}/{sha}", workspace_key(ws));
+            crate::maintenance::protect_blob(&tx, &key).await?;
+            self.objects()?.copy(source, &key).await?;
+            key
+        };
         let release = Release {
             name,
             model: row.try_get(6)?,
@@ -110,12 +131,23 @@ impl Store {
             format,
             key: &key,
             sha,
-            size: row.try_get(2)?,
+            size,
             manifest: &row.try_get(8)?,
             source: Some((run, id)),
+            trainer: None,
         }
         .insert(&tx, ws)
         .await?;
+        // The row lock excludes edits, but staged I/O can outlive the TTL.
+        if self.model_writer().is_some() {
+            tx.query_opt(
+                "SELECT FROM grad_artifacts WHERE workspace_id=$1 AND id=$2
+                 AND (expires_at IS NULL OR expires_at>clock_timestamp())",
+                &[&ws, &id],
+            )
+            .await?
+            .ok_or(StoreError::NotFound)?;
+        }
         tx.commit().await?;
         Ok(release)
     }
@@ -132,6 +164,7 @@ pub(crate) struct Release<'a> {
     pub size: i64,
     pub manifest: &'a Value,
     pub source: Option<(&'a str, &'a str)>,
+    pub trainer: Option<(&'a str, i32)>,
 }
 
 impl Release<'_> {
@@ -153,11 +186,12 @@ impl Release<'_> {
         let version = format!("{day}-{number}");
         let release = format!("{name}@{version}");
         let (run, checkpoint) = self.source.unzip();
+        let (trainer, attempt) = self.trainer.unzip();
         tx.execute("INSERT INTO grad_artifacts(id,workspace_id,kind,name,version,version_day,version_seq,base_model,
-            recipe_kind,format,storage_key,sha256,size_bytes,manifest,created_at,run_id,source_id)
-            VALUES($1,$2,'release',$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,now(),$14,$15)",
+            recipe_kind,format,storage_key,sha256,size_bytes,manifest,created_at,run_id,source_id,trainer_id,attempt)
+            VALUES($1,$2,'release',$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,now(),$14,$15,$16,$17)",
             &[&release,&ws,&name,&version,&day,&number,&self.model,&self.recipe,&self.format,&self.key,&self.sha,
-              &self.size,&self.manifest,&run,&checkpoint]).await?;
+              &self.size,&self.manifest,&run,&checkpoint,&trainer,&attempt]).await?;
         Ok(tx
             .query_one(
                 &format!("{RELEASE} AND workspace_id=$1 AND id=$2"),

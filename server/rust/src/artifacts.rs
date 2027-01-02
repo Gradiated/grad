@@ -7,6 +7,7 @@ use axum::{
     response::{IntoResponse, Response},
     Extension, Json,
 };
+use grad_store::workspace_objects::ModelDownload;
 use serde_json::{json, Value};
 
 use crate::{
@@ -52,6 +53,11 @@ pub(super) async fn get(
 pub(super) struct Download {
     key: String,
     objects: grad_store::Objects,
+    info: Attachment,
+}
+
+#[derive(Clone)]
+struct Attachment {
     filename: String,
     sha: String,
     size: u64,
@@ -71,7 +77,16 @@ impl Download {
         let path = state
             .store
             .artifact_key(ws, id)
-            .await?
+            .await
+            .map_err(|error| match error {
+                grad_store::StoreError::Unsupported => Problem::new(
+                    StatusCode::CONFLICT,
+                    "artifact_download_url_unavailable",
+                    "Download URL unavailable",
+                    "A download URL is unavailable for this storage format. For encrypted releases, use the authenticated /download endpoint on a server with access to the encrypted store.",
+                ),
+                other => other.into(),
+            })?
             .ok_or_else(|| missing(id))?;
         Self::new(&artifact, path, state.store.objects()?.clone())
     }
@@ -81,6 +96,24 @@ impl Download {
         path: String,
         objects: grad_store::Objects,
     ) -> Result<Self> {
+        Ok(Self {
+            key: path,
+            objects,
+            info: Attachment::new(artifact)?,
+        })
+    }
+
+    pub(crate) async fn stream(self) -> Result<Response> {
+        if self.info.size != self.objects.head(&self.key).await? {
+            return Err(Problem::internal());
+        }
+        let body = Body::from_stream(self.objects.stream(&self.key).await?);
+        Ok(self.info.response(body))
+    }
+}
+
+impl Attachment {
+    fn new(artifact: &Value) -> Result<Self> {
         let text = |field: &str| artifact[field].as_str().ok_or_else(Problem::internal);
         let filename = format!("{}-{}.grad.tar.gz", text("name")?, text("version")?);
         if !filename
@@ -90,8 +123,6 @@ impl Download {
             return Err(Problem::internal());
         }
         Ok(Self {
-            key: path,
-            objects,
             filename,
             sha: text("sha256")?.to_owned(),
             size: artifact["size_bytes"]
@@ -100,15 +131,11 @@ impl Download {
         })
     }
 
-    pub(crate) async fn stream(self) -> Result<Response> {
-        let len = self.objects.head(&self.key).await?;
-        if self.size != len {
-            return Err(Problem::internal());
-        }
-        Ok((
+    fn response(self, body: Body) -> Response {
+        (
             [
                 (header::CONTENT_TYPE, "application/octet-stream".to_owned()),
-                (header::CONTENT_LENGTH, len.to_string()),
+                (header::CONTENT_LENGTH, self.size.to_string()),
                 (
                     header::CONTENT_DISPOSITION,
                     format!("attachment; filename=\"{}\"", self.filename),
@@ -118,9 +145,27 @@ impl Download {
                     self.sha,
                 ),
             ],
-            Body::from_stream(self.objects.stream(&self.key).await?),
+            body,
         )
-            .into_response())
+            .into_response()
+    }
+}
+
+pub(crate) async fn stream_model(
+    store: &grad_store::Store,
+    meta: &Value,
+    source: ModelDownload,
+) -> Result<Response> {
+    match source {
+        ModelDownload::Legacy(key) => {
+            Download::new(meta, key, store.objects()?.clone())?
+                .stream()
+                .await
+        }
+        ModelDownload::Verified(bytes) => {
+            let response = Attachment::new(meta)?.response(Body::from(bytes));
+            Ok(([(header::CACHE_CONTROL, "private, no-store")], response).into_response())
+        }
     }
 }
 
@@ -129,10 +174,12 @@ pub(super) async fn download(
     Extension(user): Extension<Principal>,
     Path(reference): Path<String>,
 ) -> Result<Response> {
-    Download::lookup(&state, &user, &reference)
+    let (meta, source) = state
+        .store
+        .artifact_download(user.require("artifacts:read")?, &reference)
         .await?
-        .stream()
-        .await
+        .ok_or_else(|| missing(&reference))?;
+    stream_model(&state.store, &meta, source).await
 }
 
 pub(super) async fn download_url(
@@ -146,8 +193,8 @@ pub(super) async fn download_url(
             time::OffsetDateTime::now_utc() + time::Duration::minutes(15),
         )?;
         return Ok(Json(
-            json!({"url":url,"expires_at":expires_at,"sha256":grant.sha,
-            "size_bytes":grant.size,"filename":grant.filename}),
+            json!({"url":url,"expires_at":expires_at,"sha256":grant.info.sha,
+            "size_bytes":grant.info.size,"filename":grant.info.filename}),
         ));
     }
     let origin = state.public_url.as_deref().ok_or_else(|| {
@@ -166,8 +213,8 @@ pub(crate) fn download_ticket(
     let (token, expires_at) = tickets.issue(grant.clone())?;
     Ok(Json(json!({
         "url":format!("{origin}/downloads/{token}"),
-        "expires_at":expires_at,"sha256":grant.sha,
-        "size_bytes":grant.size,"filename":grant.filename,
+        "expires_at":expires_at,"sha256":grant.info.sha,
+        "size_bytes":grant.info.size,"filename":grant.info.filename,
     })))
 }
 
@@ -275,4 +322,26 @@ pub(crate) async fn get_import(
             .await?
             .ok_or_else(|| Problem::missing("artifact import", "artifact_import_not_found", &id))?,
     ))
+}
+
+#[tokio::test]
+async fn verified_model_bytes_are_sent_directly_without_a_cacheable_url() {
+    let store = grad_store::Store::connect_lazy("postgres://127.0.0.1:1/unused").unwrap();
+    let meta = json!({"name":"model","version":"1","sha256":"synthetic","size_bytes":3});
+    let owner = std::sync::Arc::<[u8]>::from([1, 2, 3]);
+    let live = std::sync::Arc::downgrade(&owner);
+    let source = ModelDownload::Verified(axum::body::Bytes::from_owner(owner));
+    let response = stream_model(&store, &meta, source).await.unwrap();
+    assert_eq!(
+        response.headers()[header::CACHE_CONTROL],
+        "private, no-store"
+    );
+    assert_eq!(response.headers()[header::CONTENT_LENGTH], "3");
+    assert_eq!(response.headers()["x-artifact-sha256"], "synthetic");
+    assert!(live.upgrade().is_some());
+    let bytes = axum::body::to_bytes(response.into_body(), 3).await.unwrap();
+    assert_eq!(bytes.as_ref(), &[1, 2, 3]);
+    assert!(live.upgrade().is_some());
+    drop(bytes);
+    assert!(live.upgrade().is_none());
 }

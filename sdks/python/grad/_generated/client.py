@@ -3984,9 +3984,9 @@ class GeneratedApiClient:
         """Mint a short-lived token scoped strictly to OpenAI/Anthropic sampling on this trainer."""
         return cast("TrainerEndpointTokenResponse", self._t.request("POST", f"/v1/trainers/{quote_path_param(id, 'id')}/endpoint-tokens", json_body=body, headers={"Idempotency-Key": idempotency_key or new_idempotency_key()}, timeout=timeout))
 
-    def create_upload(self, body: CreateUploadRequest | Mapping[str, Any], *, idempotency_key: str | None = None, timeout: float | None = None) -> UploadTicket:
+    def create_upload(self, body: CreateUploadRequest | Mapping[str, Any], *, x_grad_device_checkpoint: Literal['1'] | None = None, idempotency_key: str | None = None, timeout: float | None = None) -> UploadTicket:
         """Get an upload URL for a file to import (PUT the bytes, then create a dataset import, artifact import, or environment)."""
-        return cast("UploadTicket", self._t.request("POST", "/v1/uploads", json_body=body, headers={"Idempotency-Key": idempotency_key or new_idempotency_key()}, timeout=timeout))
+        return cast("UploadTicket", self._t.request("POST", "/v1/uploads", json_body=body, headers={"Idempotency-Key": idempotency_key or new_idempotency_key(), **({"X-Grad-Device-Checkpoint": x_grad_device_checkpoint} if x_grad_device_checkpoint is not None else {})}, timeout=timeout))
 
     def create_worker_run(self, id: str, body: PlanRunRequest | Mapping[str, Any], *, idempotency_key: str | None = None, timeout: float | None = None) -> Run:
         """Enqueue a catalog SFT run on your registered machine. No managed training charges or automatic fallback.."""
@@ -4178,7 +4178,7 @@ class GeneratedApiClient:
 
     def list_run_events_stream(self, id: str, *, cursor: str | None = None, limit: int | None = None, timeout: float | None = None, last_event_id: str | None = None) -> Response:
         """A run's lifecycle events (phases, metrics, checkpoints, attempts, warnings, logs) (Server-Sent Events stream, resumed after `last_event_id`; read or close the response)."""
-        headers = {"Last-Event-ID": last_event_id} if last_event_id is not None else None
+        headers: dict[str, str] = {**({"Last-Event-ID": last_event_id} if last_event_id is not None else {})}
         return self._t.stream("GET", f"/v1/runs/{quote_path_param(id, 'id')}/events", query={"cursor": cursor, "limit": limit}, accept="text/event-stream", headers=headers, timeout=timeout)
 
     def list_run_examples(self, id: str, *, limit: int | None = None, cursor: str | None = None, fold: Literal['selection', 'report'] | None = None, example_id: str | None = None, q: str | None = None, filter: Literal['disagree', 'cheap', 'strong', 'quality_lost', 'wrong', 'low_confidence', 'improved', 'regressed', 'unchanged'] | None = None, pick: str | None = None, question: str | None = None, class_: str | None = None, timeout: float | None = None) -> RunExamplesPage:
@@ -4315,7 +4315,7 @@ class GeneratedApiClient:
 
     def stream_trainer_op_stream(self, id: str, op_id: str, *, timeout: float | None = None, last_event_id: str | None = None) -> Response:
         """Stream incremental token deltas of a sample op as Server-Sent Events (Server-Sent Events stream, resumed after `last_event_id`; read or close the response)."""
-        headers = {"Last-Event-ID": last_event_id} if last_event_id is not None else None
+        headers: dict[str, str] = {**({"Last-Event-ID": last_event_id} if last_event_id is not None else {})}
         return self._t.stream("GET", f"/v1/trainers/{quote_path_param(id, 'id')}/ops/{quote_path_param(op_id, 'op_id')}/stream", accept="text/event-stream", headers=headers, timeout=timeout)
 
     def sync_source(self, id: str, body: SyncSourceRequest | Mapping[str, Any] | None = None, *, idempotency_key: str | None = None, timeout: float | None = None) -> ImportJob:

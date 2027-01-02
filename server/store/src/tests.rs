@@ -7,6 +7,7 @@ use tempfile::tempdir;
 use url::Url;
 
 use super::*;
+mod resume;
 mod workspace_objects;
 
 struct Database {
@@ -6944,10 +6945,107 @@ async fn purge_keeps_shared_staging_age_gate_and_expired_checkpoint_intents() {
         .await
         .unwrap()
         .is_empty());
+    // Exercise both the queue filter and locked ownership recheck as the
+    // old column-scoped role. The synthetic role rolls back with this test.
+    if tx
+        .query_one(
+            "SELECT rolsuper FROM pg_roles WHERE rolname=current_user",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get::<_, bool>(0)
+    {
+        let role = new_id("purge");
+        tx.batch_execute(&format!(
+            "CREATE ROLE {role} NOLOGIN;
+            GRANT USAGE ON SCHEMA {} TO {role};
+            GRANT SELECT(id, workspace_id, kind, finished_at) ON grad_jobs TO {role};
+            GRANT SELECT(workspace_id, run_id, storage_key, kind, expired_at, best, final, sha256)
+                ON grad_artifacts TO {role};
+            SET LOCAL ROLE {role}",
+            db.schema
+        ))
+        .await
+        .unwrap();
+        let defer = format!(
+            "SELECT {} FROM (SELECT $1::text AS key) p",
+            purge::LEGACY_DEFER
+        );
+        assert!(tx
+            .query_one(&defer, &[&key])
+            .await
+            .unwrap()
+            .get::<_, bool>(0));
+        assert!(purge::eligible(&tx, &key).await.unwrap());
+        tx.batch_execute("RESET ROLE").await.unwrap();
+    }
     assert!(purge::eligible(&tx, &key).await.unwrap());
     tx.execute("UPDATE grad_artifacts SET best=true", &[])
         .await
         .unwrap();
+    assert!(!purge::eligible(&tx, &key).await.unwrap());
+    tx.rollback().await.unwrap();
+    drop(c);
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn encrypted_checkpoint_expiry_preserves_the_version_and_scopes_staging_cleanup() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    let mut c = s.db().await.unwrap();
+    let ws = uuid::Uuid::new_v4().to_string();
+    let sha = blobs::hash(b"payload");
+    let key = queue::job_blob(&ws, "run_1", 1, &sha);
+    let reference = format!(
+        "/encrypted/v1/{}",
+        json!({
+            "object":{"workspaceId":ws,"kind":"checkpoint","sha256":sha,"bytes":7},
+            "version":{"workspaceKeyVersion":2,"versionId":"immutable/1"}
+        })
+    );
+    c.execute("INSERT INTO grad_jobs(id,workspace_id,kind,status,attempt,max_attempts,created_at,updated_at)
+        VALUES ('run_1',$1,'train','running',1,3,now(),now())", &[&ws]).await.unwrap();
+    c.batch_execute("INSERT INTO grad_runs(id,name,dataset_name,dataset_version,recipe_kind,resolved_config,price_per_million_tokens,total_steps)
+        VALUES ('run_1','t','local',0,'sft','{}',0,10)").await.unwrap();
+    c.execute("INSERT INTO grad_artifacts(id,workspace_id,kind,run_id,attempt,step,base_model,recipe_kind,storage_key,sha256,size_bytes,created_at,expires_at)
+        VALUES ('ck',$1,'checkpoint','run_1',1,10,'base','sft',$2,$3,7,now(),now())",
+        &[&ws,&reference,&sha]).await.unwrap();
+    let objects = s.objects().unwrap();
+    objects.put(&key, b"payload".to_vec()).await.unwrap();
+    s.sweep_objects(&mut Sweep::default()).await.unwrap();
+    s.collect_blob(objects, &key, Some(i64::MAX)).await.unwrap();
+    assert!(objects.head(&key).await.is_ok());
+    let tx = c.transaction().await.unwrap();
+    tx.query_one(
+        "SELECT FROM grad_content_cleanup WHERE key=$1 AND queued_at='infinity'",
+        &[&reference],
+    )
+    .await
+    .unwrap();
+    tx.execute(
+        "UPDATE grad_jobs SET status='completed',finished_at=now()",
+        &[],
+    )
+    .await
+    .unwrap();
+    assert!(purge::eligible(&tx, &key).await.unwrap());
+    for denied in [
+        queue::job_blob(&uuid::Uuid::new_v4().to_string(), "run_1", 1, &sha),
+        queue::job_blob(&ws, "run_2", 1, &sha),
+        queue::job_blob(&ws, "run_1", 2, &sha),
+        queue::job_blob(&ws, "run_1", 1, &"b".repeat(64)),
+    ] {
+        assert!(!purge::eligible(&tx, &denied).await.unwrap());
+    }
+    // A legacy checkpoint still referring to the staging key wins.
+    tx.execute("INSERT INTO grad_artifacts(id,workspace_id,kind,run_id,attempt,step,base_model,recipe_kind,storage_key,sha256,size_bytes,created_at)
+        VALUES ('live',$1,'checkpoint','run_1',1,11,'base','sft',$2,$3,7,now())",
+        &[&ws,&key,&sha]).await.unwrap();
     assert!(!purge::eligible(&tx, &key).await.unwrap());
     tx.commit().await.unwrap();
     drop(c);
@@ -7280,14 +7378,15 @@ async fn orphan_replay_rechecks_age_and_recovers_a_lost_delete_commit() {
     // circuit breaker until the owning run actually finishes.
     c.execute(
         "INSERT INTO grad_jobs(id,workspace_id,kind,status,max_attempts,created_at,updated_at)
-        VALUES ('run_wait',$1,'train','queued',1,now(),now())",
+        VALUES ('run_wait',$1,'train','queued',1,now(),now()),
+               ('trainer_wait',$1,'trainer','queued',1,now(),now())",
         &[&ws],
     )
     .await
     .unwrap();
     c.execute(
         "INSERT INTO grad_version_purge(key,bucket)
-        SELECT 'ws/'||$1::text||'/jobs/run_wait/1/'||n,'grad' FROM generate_series(1,1001) n",
+        SELECT 'ws/'||$1::text||'/jobs/'||CASE WHEN n%2=0 THEN 'run_wait' ELSE 'trainer_wait' END||'/1/'||n,'grad' FROM generate_series(1,1001) n",
         &[&ws],
     )
     .await
@@ -7305,7 +7404,7 @@ async fn orphan_replay_rechecks_age_and_recovers_a_lost_delete_commit() {
         .unwrap()
         .is_empty());
     c.execute(
-        "UPDATE grad_jobs SET finished_at=now(),status='completed' WHERE id='run_wait'",
+        "UPDATE grad_jobs SET finished_at=now(),status='completed' WHERE id IN ('run_wait','trainer_wait')",
         &[],
     )
     .await
@@ -7448,15 +7547,20 @@ async fn media_refresh_can_wait_for_a_trainer_row_lock() {
 
 #[tokio::test]
 async fn version_purge_drains_large_histories_in_bounded_batches() {
-    exercise_large_history(false).await;
+    exercise_large_history(false, false).await;
 }
 
 #[tokio::test]
 async fn version_purge_preserves_replacement_during_partial_batch() {
-    exercise_large_history(true).await;
+    exercise_large_history(true, false).await;
 }
 
-async fn exercise_large_history(replace: bool) {
+#[tokio::test]
+async fn version_purge_only_releases_exact_staging_for_held_runs() {
+    exercise_large_history(false, true).await;
+}
+
+async fn exercise_large_history(replace: bool, held: bool) {
     use object_store::aws::AmazonS3Builder;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     let Some(mut db) = Database::new().await else {
@@ -7466,14 +7570,18 @@ async fn exercise_large_history(replace: bool) {
     s.migrate().await.unwrap();
     let ws = uuid::Uuid::new_v4().to_string();
     let digest = "d".repeat(64);
-    let key = format!("media/{ws}/{digest}");
     let c = s.db().await.unwrap();
-    c.execute(
-        "INSERT INTO grad_deleted_media(workspace_id,sha256) VALUES ($1,$2)",
-        &[&ws, &digest],
-    )
-    .await
-    .unwrap();
+    let key = if held {
+        queue::job_blob(&ws, "run_held", 1, &digest)
+    } else {
+        c.execute(
+            "INSERT INTO grad_deleted_media(workspace_id,sha256) VALUES ($1,$2)",
+            &[&ws, &digest],
+        )
+        .await
+        .unwrap();
+        format!("media/{ws}/{digest}")
+    };
     c.execute(
         "INSERT INTO grad_version_purge(key,bucket) VALUES ($1,'grad')",
         &[&key],
@@ -7491,6 +7599,33 @@ async fn exercise_large_history(replace: bool) {
         .with_proxy_url("http://127.0.0.1:9")
         .with_proxy_excludes("127.0.0.1");
     s.objects = Some(Objects::s3(builder, None).unwrap());
+    if held {
+        c.execute("INSERT INTO grad_jobs(id,workspace_id,kind,status,attempt,max_attempts,created_at,updated_at)
+            VALUES ('run_held',$1,'train','queued',1,3,now(),now())", &[&ws]).await.unwrap();
+        c.batch_execute("INSERT INTO grad_runs(id,name,dataset_name,dataset_version,recipe_kind,resolved_config,price_per_million_tokens,total_steps)
+            VALUES ('run_held','t','local',0,'sft','{}',0,10)").await.unwrap();
+        c.execute("INSERT INTO grad_artifacts(id,workspace_id,kind,run_id,attempt,step,base_model,recipe_kind,storage_key,sha256,size_bytes,created_at,final)
+            VALUES ('ck',$1,'checkpoint','run_held',1,10,'base','sft','/encrypted/v1/synthetic',$2,7,now(),true)", &[&ws,&digest]).await.unwrap();
+        // Keep the intent untouched through every guard. No S3 call is allowed.
+        for change in [
+            "UPDATE grad_jobs SET status='queued'",
+            "UPDATE grad_jobs SET payload=jsonb_build_object('encrypted_resume',true),status='running'",
+            "UPDATE grad_jobs SET status='queued'; UPDATE grad_artifacts SET attempt=2",
+            "UPDATE grad_artifacts SET attempt=1,sha256=repeat('a',64)",
+            "UPDATE grad_artifacts SET sha256=repeat('d',64),storage_key='legacy'",
+            "UPDATE grad_artifacts SET storage_key='/encrypted/v1/synthetic';
+             INSERT INTO grad_artifacts(id,workspace_id,kind,run_id,attempt,step,base_model,recipe_kind,storage_key,sha256,size_bytes,created_at)
+             SELECT 'live',workspace_id,'checkpoint',run_id,attempt,11,base_model,recipe_kind,
+             'ws/'||workspace_id||'/jobs/'||run_id||'/1/'||sha256,sha256,size_bytes,now() FROM grad_artifacts WHERE id='ck'",
+        ] {
+            c.batch_execute(change).await.unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(3), s.purge_versions()).await.unwrap().unwrap();
+            c.query_one("SELECT FROM grad_version_purge WHERE key=$1 AND retry_at<=now()", &[&key]).await.unwrap();
+        }
+        c.batch_execute("DELETE FROM grad_artifacts WHERE id='live'")
+            .await
+            .unwrap();
+    }
     let server = tokio::spawn(async move {
         let mut deleted = 0;
         let mut lists = vec![];

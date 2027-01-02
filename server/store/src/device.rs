@@ -1,6 +1,10 @@
 //! Reports append observations to a run. There is deliberately no claim,
 //! billing, retry or scheduling operation in this write path.
-use crate::{events::event, Store, StoreError};
+use crate::{
+    events::event,
+    workspace_objects::{ModelDownload, ObjectKind},
+    Store, StoreError,
+};
 use serde_json::{json, Value};
 
 #[derive(serde::Deserialize)]
@@ -304,15 +308,50 @@ impl Store {
             .map_err(|_| StoreError::InvalidRecord)?
             .try_into()
             .map_err(|_| StoreError::InvalidRecord)?;
-        let key = crate::queue::job_blob(ws, &run, 1, &sha);
+        if self.model_writer().is_some() {
+            let previous = self.db().await?.query_opt(
+                "SELECT id,sha256,expired_at IS NOT NULL OR coalesce(expires_at<=now(),false)
+                 FROM grad_artifacts WHERE workspace_id=$1 AND run_id=$2 AND attempt=1 AND step=$3 AND kind='checkpoint'",
+                &[&ws,&run,&step],
+            ).await?;
+            if let Some(existing) = previous {
+                if existing.try_get::<_, bool>(2)? {
+                    return Err(StoreError::CheckpointExpired);
+                }
+                if existing.try_get::<_, &str>(1)? != sha {
+                    return Err(StoreError::CheckpointExists);
+                }
+                return self
+                    .checkpoint(ws, existing.try_get(0)?, None)
+                    .await
+                    .map_err(|e| match e {
+                        StoreError::Conflict => StoreError::CheckpointExpired,
+                        other => other,
+                    });
+            }
+        }
         let objects = self.objects()?;
-        let size = objects.head(staged).await?;
-        objects.copy(staged, &key).await?;
-        objects.verify_release(&key, &digest, size).await?;
+        let (key, size, pending) = if self.model_writer().is_some() {
+            if staged != format!("uploads/{}/{sha}", crate::workspace_key(ws)) {
+                return Err(StoreError::InvalidRecord);
+            }
+            let object = self
+                .stage_model_upload(ws, ObjectKind::Checkpoint, staged, &sha, None)
+                .await?;
+            (object.key().to_owned(), object.bytes, Some(object))
+        } else {
+            let size = objects.head(staged).await?;
+            let key = crate::queue::job_blob(ws, &run, 1, &sha);
+            objects.copy(staged, &key).await?;
+            objects.verify_release(&key, &digest, size).await?;
+            (key, size as i64, None)
+        };
         let mut client = self.db().await?;
         let tx = client.transaction().await?;
-        crate::maintenance::protect_blob(&tx, &key).await?;
-        objects.head(&key).await?;
+        if pending.is_none() {
+            crate::maintenance::protect_blob(&tx, &key).await?;
+            objects.head(&key).await?;
+        }
         let state = tx
             .query_one(
                 "SELECT status FROM grad_jobs WHERE id=$1 FOR UPDATE",
@@ -322,8 +361,8 @@ impl Store {
         let row=tx.query_opt("INSERT INTO grad_artifacts (workspace_id,id,kind,run_id,attempt,step,base_model,recipe_kind,storage_key,sha256,size_bytes,manifest,created_at,expires_at)
             VALUES($1,$2,'checkpoint',$3,1,$4,$5,'sft',$6,$7,$8,'{}',now(),now()+make_interval(days=>$9))
             ON CONFLICT(run_id,attempt,step) WHERE kind='checkpoint' DO UPDATE SET step=excluded.step
-              RETURNING id,sha256,expired_at IS NOT NULL OR coalesce(expires_at<=now(),false)",
-            &[&ws,&crate::new_id("ckpt"),&run,&step,&model,&key,&sha,&(size as i64),&ttl.clamp(1,365)]).await?.ok_or(StoreError::Conflict)?;
+              RETURNING id,sha256,expired_at IS NOT NULL OR coalesce(expires_at<=now(),false),storage_key",
+            &[&ws,&crate::new_id("ckpt"),&run,&step,&model,&key,&sha,&size,&ttl.clamp(1,365)]).await?.ok_or(StoreError::Conflict)?;
         // Only a live checkpoint can acknowledge a duplicate step. An
         // expired row must never tell the CLI to discard recovery bytes.
         if row.try_get::<_, bool>(2)? {
@@ -331,6 +370,9 @@ impl Store {
         }
         if row.try_get::<_, &str>(1)? != sha {
             return Err(StoreError::CheckpointExists);
+        }
+        if let Some(object) = pending {
+            object.publish_if_stored(&tx, row.try_get(3)?).await?;
         }
         let id: &str = row.try_get(0)?;
         if state.try_get::<_, &str>(0)? == "running" {
@@ -354,18 +396,32 @@ impl Store {
         ws: &str,
         owner: &str,
         id: &str,
-    ) -> Result<(Value, String), StoreError> {
+    ) -> Result<(Value, ModelDownload), StoreError> {
         let row = self
             .db()
             .await?
             .query_opt(
-                "SELECT a.storage_key FROM grad_artifacts a JOIN grad_jobs j ON j.id=a.run_id
+                "SELECT a.storage_key, a.sha256, a.size_bytes FROM grad_artifacts a JOIN grad_jobs j ON j.id=a.run_id
            WHERE a.workspace_id=$1 AND a.id=$2 AND a.kind='checkpoint' AND j.workspace_id=$1
            AND j.payload->>'owner'=$3 AND j.payload->>'executor'='device'",
                 &[&ws, &id, &owner],
             )
             .await?
             .ok_or(StoreError::NotFound)?;
-        Ok((self.checkpoint(ws, id, None).await?, row.try_get(0)?))
+        let meta = self.checkpoint(ws, id, None).await?;
+        let key: String = row.try_get(0)?;
+        let source = if key.starts_with('/') {
+            self.download_model(
+                ws,
+                ObjectKind::Checkpoint,
+                &key,
+                row.try_get(1)?,
+                row.try_get(2)?,
+            )
+            .await?
+        } else {
+            ModelDownload::Legacy(key)
+        };
+        Ok((meta, source))
     }
 }

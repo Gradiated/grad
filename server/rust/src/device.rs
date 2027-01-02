@@ -231,13 +231,11 @@ pub(super) async fn restore(
 ) -> Result<axum::response::Response> {
     let ws = user.require("artifacts:read")?;
     user.require("runs:read")?;
-    let (mut meta, key) = state
+    let (mut meta, source) = state
         .store
         .device_checkpoint(ws, &user.execution_identity(), &id)
         .await?;
     meta["name"] = Value::from("recovery");
     meta["version"] = Value::from(id);
-    crate::artifacts::Download::new(&meta, key, state.store.objects()?.clone())?
-        .stream()
-        .await
+    crate::artifacts::stream_model(&state.store, &meta, source).await
 }

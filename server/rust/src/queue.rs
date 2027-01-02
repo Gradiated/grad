@@ -355,6 +355,16 @@ fn digest<'a>(req: &'a Value, field: &str) -> Result<&'a str> {
         .ok_or_else(|| Problem::invalid("Expected a SHA-256 digest."))
 }
 
+// Registered training results are untrusted import inputs. The managed
+// importer requests its own ticket for the repacked artifact.
+fn published_bundle(job: &str, kind: &str, registered: bool) -> bool {
+    match kind {
+        "checkpoint" => true,
+        "artifact" => !(registered && job == "train"),
+        _ => false,
+    }
+}
+
 async fn upload(
     State(s): State<AppState>,
     Extension(w): Extension<Worker>,
@@ -362,11 +372,13 @@ async fn upload(
     Json(mut req): Json<Value>,
 ) -> Result<Json<Value>> {
     validate(&w, &mut req, Some(&id))?;
-    let ws = match (job_kind(&id)?, req["kind"].as_str()) {
-        ("trainer", Some("checkpoint" | "artifact")) => s.store.trainer_lease(&id, &req).await?,
-        ("import", Some("records" | "artifact")) => s.store.import_lease(&id, &req).await?,
-        ("dataset", Some("records")) => s.store.fold_lease(&id, &req).await?,
-        ("train", Some("checkpoint" | "artifact")) => {
+    let job = job_kind(&id)?;
+    let kind = req["kind"].as_str().unwrap_or_default();
+    let ws = match (job, kind) {
+        ("trainer", "checkpoint" | "artifact") => s.store.trainer_lease(&id, &req).await?,
+        ("import", "records" | "artifact") => s.store.import_lease(&id, &req).await?,
+        ("dataset", "records") => s.store.fold_lease(&id, &req).await?,
+        ("train", "checkpoint" | "artifact") => {
             s.store.training_lease(&id, &req).await?.workspace_id
         }
         _ => return Err(Problem::invalid("Upload kind does not match the job.")),
@@ -376,6 +388,9 @@ async fn upload(
         .as_u64()
         .filter(|n| *n > 0)
         .ok_or_else(|| Problem::invalid("Expected a positive size."))?;
+    if published_bundle(job, kind, w.registered()) {
+        s.store.check_model_upload_size(size)?;
+    }
     let key = job_blob(&ws, &id, attempt(&req)?, sha);
     Ok(Json(uploads::put_url(&s, &key, sha, size).await?))
 }
@@ -423,7 +438,18 @@ async fn checkpoint(
     let lease = s.store.training_lease(&id, &req).await?;
     // Fence stale attempts first, then validate before reading the upload.
     reported_tokens(&req)?;
-    let (key, bytes) = verified(&s, &lease, &req, None).await?;
+    let (key, bytes) = if s.store.writes_encrypted_models() {
+        // The store verifies the exact bytes it encrypts after checking for
+        // a replay. A prior upload may already have left staging.
+        let sha = digest(&req, "upload_id")?;
+        (
+            job_blob(&lease.workspace_id, &lease.id, lease.attempt, sha),
+            None,
+        )
+    } else {
+        let (key, bytes) = verified(&s, &lease, &req, None).await?;
+        (key, Some(bytes))
+    };
     // A private checkpoint can resume only on its assigned machine. It
     // cannot bypass validation by being promoted into a serving release.
     if w.registered() {
@@ -567,6 +593,16 @@ async fn complete(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_raw_registered_training_archives_defer_the_model_limit() {
+        assert!(!published_bundle("train", "artifact", true));
+        assert!(published_bundle("train", "artifact", false));
+        assert!(published_bundle("train", "checkpoint", true));
+        assert!(published_bundle("import", "artifact", false));
+        assert!(published_bundle("trainer", "artifact", false));
+        assert!(!published_bundle("import", "records", false));
+    }
 
     #[tokio::test]
     async fn cloud_and_registered_claims_never_resolve_or_send_loggers() {

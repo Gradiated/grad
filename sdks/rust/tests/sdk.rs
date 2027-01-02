@@ -1869,6 +1869,48 @@ fn artifact_import(status: &str, extra: Value) -> Value {
 }
 
 #[tokio::test]
+async fn device_checkpoint_preflight_does_not_upload_rejected_bytes_or_limit_model_archives() {
+    let srv = MockServer::start(|r| match (r.method.as_str(), r.path()) {
+        ("POST", "/v1/uploads") if r.header("x-grad-device-checkpoint") == Some("1") => {
+            Reply::problem(422, "encrypted_model_too_large", "too large")
+        }
+        ("POST", "/v1/uploads") => Reply::json(
+            201,
+            json!({
+                "upload_id":r.json()["sha256"], "method":"PUT", "url":"/staging",
+                "headers":{}, "expires_at":"t"
+            }),
+        ),
+        ("PUT", "/staging") => Reply::json(200, json!({})),
+        ("POST", "/v1/device-runs/model") => Reply::json(202, artifact_import("queued", json!({}))),
+        _ => Reply::problem(404, "unexpected", r.path()),
+    });
+    let c = client(&srv.url);
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+    let sha = sha256_file(&path).unwrap();
+    let err = c
+        .runs()
+        .save_device_checkpoint("run", "owner", 1, &path, &sha)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "encrypted_model_too_large");
+    assert_eq!(srv.requests().len(), 1);
+    c.runs()
+        .save_device_model("run", "owner", &path)
+        .await
+        .unwrap();
+    let requests = srv.requests();
+    assert_eq!(requests.len(), 4);
+    for req in &requests[..2] {
+        assert_eq!(req.json()["purpose"], "artifact_import");
+        assert_eq!(req.json()["execution_identity"], "owner");
+    }
+    assert_eq!(requests[0].header("x-grad-device-checkpoint"), Some("1"));
+    assert_eq!(requests[1].header("x-grad-device-checkpoint"), None);
+    assert_eq!(srv.count("PUT", "/staging"), 1);
+}
+
+#[tokio::test]
 async fn artifact_upload_tars_a_directory_and_waits_for_the_artifact() {
     let polls = Arc::new(AtomicUsize::new(0));
     let p = polls.clone();

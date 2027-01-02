@@ -63,6 +63,12 @@ impl WorkspaceObjects for Memory {
 async fn auth_only_store_rejects_encrypted_storage_at_setup() {
     let store = crate::Store::connect_auth_lazy("postgres://localhost/unused", 1).unwrap();
     assert!(matches!(
+        store
+            .clone()
+            .with_encrypted_model_writes(Arc::new(Memory::default())),
+        Err(StoreError::Configuration)
+    ));
+    assert!(matches!(
         store.with_workspace_objects(Arc::new(Memory::default())),
         Err(StoreError::Configuration)
     ));
@@ -517,6 +523,86 @@ async fn check_intent_contention(table_lock: bool) {
             .get::<_, String>(0),
         key
     );
+    drop(blocker);
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn outer_staging_timeout_discards_the_blocked_intent_connection() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    db.store.migrate().await.unwrap();
+    let store = db
+        .store
+        .clone()
+        .with_encrypted_model_writes(Arc::new(Memory::default()))
+        .unwrap();
+    let pool = store.intent_pool.as_ref().unwrap();
+    // Warm the connection so the outer deadline expires inside the INSERT.
+    drop(pool.get().await.unwrap());
+    assert_eq!(pool.status().size, 1);
+    let mut client = store.db().await.unwrap();
+    let tx = client.transaction().await.unwrap();
+    tx.batch_execute("LOCK TABLE grad_content_cleanup IN ACCESS EXCLUSIVE MODE")
+        .await
+        .unwrap();
+    let result = bounded_model_io(
+        std::time::Duration::from_millis(200),
+        store.stage_workspace_object(WS, ObjectKind::Checkpoint, vec![1]),
+    )
+    .await;
+    assert!(matches!(result, Err(StoreError::Unavailable)));
+    assert_eq!(pool.status().size, 0);
+    tx.rollback().await.unwrap();
+    drop(client);
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn busy_model_intent_keeps_the_staged_version_for_reconciliation() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    db.store.migrate().await.unwrap();
+    let port = Arc::new(Memory::default());
+    let store = db
+        .store
+        .clone()
+        .with_encrypted_model_writes(port.clone())
+        .unwrap();
+    let model = store
+        .stage_model(WS, ObjectKind::Checkpoint, |_| async {
+            Ok(b"synthetic".to_vec())
+        })
+        .await
+        .unwrap();
+    assert_eq!(port.stored.lock().unwrap().len(), 1);
+    let mut blocker = store.db().await.unwrap();
+    let lock = blocker.transaction().await.unwrap();
+    let intent = "SELECT key FROM grad_content_cleanup WHERE queued_at='infinity'";
+    let key: String = lock
+        .query_one(&format!("{intent} FOR UPDATE"), &[])
+        .await
+        .unwrap()
+        .get(0);
+    let mut client = store.db().await.unwrap();
+    let tx = client.transaction().await.unwrap();
+    assert!(matches!(
+        model.publish(&tx).await,
+        Err(StoreError::Unavailable)
+    ));
+    tx.rollback().await.unwrap();
+    lock.rollback().await.unwrap();
+    assert_eq!(
+        client
+            .query_one(intent, &[])
+            .await
+            .unwrap()
+            .get::<_, String>(0),
+        key
+    );
+    drop(client);
     drop(blocker);
     db.cleanup().await;
 }
@@ -1304,5 +1390,1245 @@ async fn manual_sync_follows_a_source_rebound_by_retention_while_waiting() {
         Err(StoreError::NotFound)
     ));
     drop(client);
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn encrypted_base_cannot_enter_or_block_the_training_queue() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let store = &db.store;
+    store.migrate().await.unwrap();
+    store
+        .push_batch(
+            WS,
+            "train",
+            &[json!({"prompt":"one"})],
+            json!({}),
+            (None, None),
+        )
+        .await
+        .unwrap();
+    let ds = store
+        .dataset_records(WS, "train", None)
+        .await
+        .unwrap()
+        .unwrap();
+    let client = store.client().await.unwrap();
+    let sha = hash(b"synthetic release");
+    let key = crate::queue::job_blob(WS, "original", 1, &sha);
+    client.execute("INSERT INTO grad_artifacts(id,workspace_id,kind,base_model,recipe_kind,storage_key,sha256,size_bytes,name,version,format,created_at)
+        VALUES ('base@1',$1,'release','tiny','sft',$2,$3,17,'base','1','peft_lora',now())",
+        &[&WS, &key, &sha]).await.unwrap();
+    let mut plan = super::plan("continued");
+    plan["resolved_config"]["base_artifact"] = json!({"id":"base@1","sha256":sha});
+    assert!(store
+        .training_artifact(WS, "base@latest")
+        .await
+        .unwrap()
+        .is_some());
+    client
+        .batch_execute("UPDATE grad_artifacts SET expired_at=now() WHERE id='base@1'")
+        .await
+        .unwrap();
+    assert!(matches!(
+        store.create_run(WS, &ds, &plan, None, None).await,
+        Err(StoreError::NotFound)
+    ));
+    client
+        .batch_execute("UPDATE grad_artifacts SET expired_at=NULL WHERE id='base@1'")
+        .await
+        .unwrap();
+    let queued = store.create_run(WS, &ds, &plan, None, None).await.unwrap();
+    let id = queued["id"].as_str().unwrap();
+    client.execute("UPDATE grad_artifacts SET storage_key='/encrypted/v1/synthetic' WHERE workspace_id=$1 AND id='base@1'", &[&WS]).await.unwrap();
+    assert!(matches!(
+        store.create_run(WS, &ds, &plan, None, None).await,
+        Err(StoreError::Unsupported)
+    ));
+    assert!(store.artifact(WS, "base@latest").await.unwrap().is_some());
+    assert!(matches!(
+        store.training_artifact(WS, "base@latest").await,
+        Err(StoreError::Unsupported)
+    ));
+    let req = json!({"worker_id":"w","worker_key":"k","lease_seconds":120});
+    let claim = store.worker_claim(&req).unwrap();
+    assert!(store.claim_training(&claim).await.unwrap().is_none());
+    assert_eq!(
+        store.run(WS, id).await.unwrap().unwrap()["status"],
+        "failed"
+    );
+    // A legacy local base may become undeliverable after a storage switch.
+    client
+        .execute(
+            "UPDATE grad_artifacts SET storage_key=$1 WHERE id='base@1'",
+            &[&format!("{sha}.grad.tar.gz")],
+        )
+        .await
+        .unwrap();
+    let mut object_only = store.clone();
+    object_only.blob_dir = None;
+    plan["resolved_config"]["name"] = json!("legacy");
+    let legacy = store.create_run(WS, &ds, &plan, None, None).await.unwrap();
+    assert!(object_only.claim_training(&claim).await.unwrap().is_none());
+    assert_eq!(
+        store
+            .run(WS, legacy["id"].as_str().unwrap())
+            .await
+            .unwrap()
+            .unwrap()["status"],
+        "failed"
+    );
+    let next = store
+        .create_run(WS, &ds, &super::plan("fresh"), None, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.claim_training(&claim).await.unwrap().unwrap()["id"],
+        next["id"]
+    );
+    drop(client);
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn model_uploads_and_promotion_bind_each_kind_to_the_catalog() {
+    use crate::queue::job_blob;
+    use std::io::Write;
+
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let legacy = &db.store;
+    legacy.migrate().await.unwrap();
+    let port = Arc::new(Memory::default());
+    let cloud = legacy
+        .clone()
+        .with_encrypted_model_writes(port.clone())
+        .unwrap();
+    legacy
+        .push_batch(
+            WS,
+            "train",
+            &[json!({"prompt":"one"})],
+            json!({}),
+            (None, None),
+        )
+        .await
+        .unwrap();
+    let ds = legacy
+        .dataset_records(WS, "train", None)
+        .await
+        .unwrap()
+        .unwrap();
+    let run = cloud
+        .create_run(WS, &ds, &super::plan("trained"), None, None)
+        .await
+        .unwrap();
+    let run = run["id"].as_str().unwrap();
+    let data = super::bundle(run);
+    let sha = hash(&data);
+    let size = data.len() as i64;
+    let req = json!({"worker_id":"w","worker_key":"key","lease_seconds":120,
+        "attempt":1,"step":1,"upload_id":sha,"format":"peft_lora"});
+    cloud
+        .claim_training(&cloud.worker_claim(&req).unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    let lease = cloud.training_lease(run, &req).await.unwrap();
+    let stage = job_blob(WS, run, 1, &sha);
+    let objects = cloud.objects().unwrap();
+    assert!(matches!(
+        cloud
+            .record_checkpoint(&lease, &req, &stage, 64 * 1024 * 1024 + 1)
+            .await,
+        Err(StoreError::EncryptedModelTooLarge)
+    ));
+    objects.put(&stage, vec![0; data.len()]).await.unwrap();
+    assert!(matches!(
+        cloud.record_checkpoint(&lease, &req, &stage, size).await,
+        Err(StoreError::InvalidModelUpload)
+    ));
+    objects.put(&stage, data.clone()).await.unwrap();
+    for declared in [size - 1, size + 1] {
+        assert!(matches!(
+            cloud
+                .record_checkpoint(&lease, &req, &stage, declared)
+                .await,
+            Err(StoreError::InvalidModelUpload)
+        ));
+    }
+    let failing = legacy
+        .clone()
+        .with_encrypted_model_writes(Arc::new(Memory {
+            fail_write: true,
+            ..Memory::default()
+        }))
+        .unwrap();
+    assert!(failing
+        .record_checkpoint(&lease, &req, &stage, size)
+        .await
+        .is_err());
+    assert!(port.stored.lock().unwrap().is_empty());
+    let checkpoint = cloud
+        .record_checkpoint(&lease, &req, &stage, None)
+        .await
+        .unwrap();
+    assert_eq!(checkpoint["size_bytes"], size);
+    objects.delete(&stage).await.unwrap();
+    assert_eq!(
+        checkpoint,
+        cloud
+            .record_checkpoint(&lease, &req, &stage, None)
+            .await
+            .unwrap()
+    );
+    let mut changed = req.clone();
+    let other = hash(b"different checkpoint");
+    changed["upload_id"] = json!(other);
+    assert!(matches!(
+        cloud
+            .record_checkpoint(&lease, &changed, &job_blob(WS, run, 1, &other), None)
+            .await,
+        Err(StoreError::Conflict)
+    ));
+    assert_eq!(port.stored.lock().unwrap().len(), 1);
+    objects.put(&stage, data.clone()).await.unwrap();
+    let id = checkpoint["id"].as_str().unwrap();
+    assert!(!checkpoint.to_string().contains("/encrypted/"));
+    let client = cloud.client().await.unwrap();
+    // A replay cannot deliver this checkpoint. Recover a different expired
+    // run without extending or terminating the active attempt.
+    let expired = cloud
+        .create_run(WS, &ds, &super::plan("lost"), None, None)
+        .await
+        .unwrap();
+    let lost = expired["id"].as_str().unwrap();
+    client
+        .execute(
+            "UPDATE grad_jobs SET status='running',attempt=1,worker_id='other',worker_key='other',
+        lease_expires_at=now()-interval '1 second' WHERE id=$1",
+            &[&lost],
+        )
+        .await
+        .unwrap();
+    let mut retry = req.clone();
+    retry["lease_seconds"] = json!(3600);
+    assert!(cloud
+        .claim_training(&cloud.worker_claim(&retry).unwrap())
+        .await
+        .unwrap()
+        .is_none());
+    client
+        .query_one(
+            "SELECT FROM grad_jobs WHERE id=$1 AND status='running' AND lease_seconds=120",
+            &[&run],
+        )
+        .await
+        .unwrap();
+    client.query_one("SELECT FROM grad_jobs WHERE id=$1 AND status IN ('queued','failed') AND worker_id IS NULL", &[&lost]).await.unwrap();
+    let key: String = client
+        .query_one(
+            "SELECT storage_key FROM grad_artifacts WHERE workspace_id=$1 AND id=$2",
+            &[&WS, &id],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert!(objects.signed_get(&key).await.is_err());
+    assert!(objects.public_get(&key, 900).await.is_err());
+    assert!(legacy.promote_checkpoint(WS, id, None).await.is_err());
+    // Staging is still readable. A bad pinned object must never fall back to it.
+    port.stored.lock().unwrap()[0].2[0] ^= 1;
+    assert!(cloud.promote_checkpoint(WS, id, None).await.is_err());
+    assert!(cloud.artifact(WS, "trained").await.unwrap().is_none());
+    port.stored.lock().unwrap()[0].2[0] ^= 1;
+    let release = cloud
+        .promote_checkpoint(WS, id, Some("promoted"))
+        .await
+        .unwrap();
+    assert_eq!(
+        release,
+        cloud
+            .promote_checkpoint(WS, id, Some("promoted"))
+            .await
+            .unwrap()
+    );
+    let release_id = release["id"].as_str().unwrap();
+    assert_eq!(release["checkpoint_id"], id);
+    assert_eq!(release["sha256"], sha);
+    assert!(cloud.artifact_key(WS, release_id).await.is_err());
+    assert!(cloud
+        .verified_release_key(
+            WS,
+            release_id,
+            &hex::decode(&sha).unwrap().try_into().unwrap(),
+            size as u64,
+            true
+        )
+        .await
+        .is_err());
+    assert!(objects
+        .head(&format!("artifacts/{WS}/{sha}"))
+        .await
+        .is_err());
+    assert!(legacy.artifact_download(WS, release_id).await.is_err());
+    assert!(cloud
+        .artifact_download("other", release_id)
+        .await
+        .unwrap()
+        .is_none());
+    let mut old = req.clone();
+    old["step"] = json!(2);
+    let reader = legacy.clone().with_workspace_objects(port.clone()).unwrap();
+    assert!(matches!(
+        reader.artifact_download(WS, release_id).await.unwrap(),
+        Some((_, ModelDownload::Verified(_)))
+    ));
+    let old = reader
+        .record_checkpoint(&lease, &old, &stage, size)
+        .await
+        .unwrap();
+    let old = old["id"].as_str().unwrap();
+    let mut file = tempfile::NamedTempFile::new().unwrap();
+    file.write_all(&data).unwrap();
+    cloud.complete(&lease, Ok(file.path())).await.unwrap();
+    assert!(!db
+        .blobs
+        .path()
+        .join(hash(WS))
+        .join(format!("{sha}.grad.tar.gz"))
+        .exists());
+    {
+        let mut stored = port.stored.lock().unwrap();
+        assert_eq!(stored.len(), 3);
+        assert_eq!(stored[0].0.kind, ObjectKind::Checkpoint);
+        assert_eq!(stored[1].0.kind, ObjectKind::Artifact);
+        assert_eq!(stored[2].0.kind, ObjectKind::Artifact);
+        stored.remove(0);
+    }
+    cloud
+        .promote_checkpoint(WS, old, Some("from-legacy"))
+        .await
+        .unwrap();
+    legacy
+        .promote_checkpoint(WS, old, Some("unchanged"))
+        .await
+        .unwrap();
+    let (_, source) = cloud
+        .artifact_download(WS, "unchanged")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(source, ModelDownload::Legacy(_)));
+    for name in ["promoted@latest", "trained", "from-legacy"] {
+        let (_, source) = cloud.artifact_download(WS, name).await.unwrap().unwrap();
+        assert!(matches!(source, ModelDownload::Verified(bytes) if bytes == data));
+    }
+    client
+        .execute(
+            "UPDATE grad_artifacts SET storage_key=$1 WHERE id=$2",
+            &[&key, &release_id],
+        )
+        .await
+        .unwrap();
+    assert!(cloud.artifact_download(WS, release_id).await.is_err());
+    client
+        .execute(
+            "UPDATE grad_artifacts SET sha256=repeat('0',64) WHERE name='trained'",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert!(cloud.artifact_download(WS, "trained").await.is_err());
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn device_and_registered_imports_check_the_repacked_model_size() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    db.store.migrate().await.unwrap();
+    let cloud = db
+        .store
+        .clone()
+        .with_encrypted_model_writes(Arc::new(Memory::default()))
+        .unwrap();
+    // Model an oversized archive with a small or oversized importer output.
+    let input = "a".repeat(64);
+    let stage = format!("uploads/{}/{input}", crate::workspace_key(WS));
+    let large = 64 * 1024 * 1024 + 1;
+    for (name, oversized) in [
+        ("device", false),
+        ("oversized", true),
+        ("registered", false),
+        ("registered-large", true),
+        ("registered-rejected", false),
+        ("device-rejected", false),
+        ("device-expired", false),
+    ] {
+        let run_id;
+        if name.starts_with("registered") {
+            let worker = cloud
+                .register_worker(WS, "owner", "lab", "synthetic")
+                .await
+                .unwrap();
+            let id = worker["id"].as_str().unwrap();
+            cloud
+                .push_records(WS, "train", &[json!({"prompt":"one"})], json!({}), None)
+                .await
+                .unwrap();
+            let ds = cloud
+                .dataset_records(WS, "train", None)
+                .await
+                .unwrap()
+                .unwrap();
+            let mut cfg = super::plan(name);
+            cfg["assignment"] = json!(id);
+            cfg["owner"] = json!("owner");
+            cfg["price_per_million_tokens"] = json!(0.0);
+            let run = cloud.create_run(WS, &ds, &cfg, None, None).await.unwrap();
+            run_id = run["id"].as_str().unwrap().to_owned();
+            let request = json!({"worker_id":id, "worker_key":format!("registered:{id}"),"attempt":1,"lease_seconds":120});
+            cloud
+                .claim_training(&cloud.worker_claim(&request).unwrap())
+                .await
+                .unwrap()
+                .unwrap();
+            let lease = cloud
+                .training_lease(run["id"].as_str().unwrap(), &request)
+                .await
+                .unwrap();
+            cloud
+                .complete_private(&lease, &input, &stage, large)
+                .await
+                .unwrap();
+        } else {
+            let run = if name == "device-expired" {
+                "run_312345678901234567890123"
+            } else if name == "device-rejected" {
+                "run_212345678901234567890123"
+            } else if oversized {
+                "run_112345678901234567890123"
+            } else {
+                "run_012345678901234567890123"
+            };
+            run_id = run.to_owned();
+            let config = json!({
+                "name": name, "recipe_kind": "sft", "model": "tiny", "adapter": {"kind":"lora"}
+            });
+            cloud
+                .report_device(
+                    WS,
+                    crate::device::DeviceReport {
+                        id: run,
+                        identity: "owner",
+                        project: None,
+                        digest: "abc",
+                        steps: 4,
+                        offset: 0,
+                        metrics: &[],
+                        status: "completed",
+                        config: &config,
+                    },
+                )
+                .await
+                .unwrap();
+            cloud
+                .save_device_model(WS, "owner", run, &input, &stage, large)
+                .await
+                .unwrap();
+        }
+        let data = b"synthetic repacked model";
+        let sha = hash(data);
+        let req = json!({"worker_id":"w","worker_key":"key","attempt":1,"status":"completed",
+        "upload_id":sha,"manifest":{"format":"peft_lora","base_model":"tiny"}});
+        let job = cloud.claim_import(&req).await.unwrap().unwrap();
+        let job = job["id"].as_str().unwrap();
+        if name == "device-expired" {
+            db.store
+                .client()
+                .await
+                .unwrap()
+                .execute(
+                    "UPDATE grad_jobs SET max_attempts=attempt, lease_expires_at=now() WHERE id=$1",
+                    &[&job],
+                )
+                .await
+                .unwrap();
+            assert!(db.store.claim_import(&req).await.unwrap().is_none());
+            let parent = db.store.run(WS, &run_id).await.unwrap().unwrap();
+            assert_eq!(parent["status"], "completed");
+            assert!(parent["artifact_id"].is_null());
+            let message = parent["error"].as_str().unwrap();
+            assert!(message.contains(job) && message.contains("lease expired"));
+            continue;
+        }
+        if name.ends_with("-rejected") {
+            // The default store also reports a failed repack to the completed run.
+            let mut failed = req.clone();
+            failed["status"] = json!("failed");
+            failed["error_code"] = json!("invalid_artifact");
+            failed["error"] = json!("synthetic worker detail");
+            db.store.import_complete(job, &failed).await.unwrap();
+            let parent = db.store.run(WS, &run_id).await.unwrap().unwrap();
+            assert_eq!(parent["status"], "completed");
+            assert!(parent["artifact_id"].is_null());
+            let message = parent["error"].as_str().unwrap();
+            assert!(message.contains(job) && !message.contains("synthetic worker detail"));
+            continue;
+        }
+        let key = crate::queue::job_blob(WS, job, 1, &sha);
+        cloud
+            .objects()
+            .unwrap()
+            .put(&key, data.to_vec())
+            .await
+            .unwrap();
+        if oversized {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(db.blobs.path().join(&key))
+                .unwrap()
+                .set_len(64 * 1024 * 1024 + 1)
+                .unwrap();
+            let result = cloud.import_complete(job, &req).await.unwrap();
+            assert_eq!(result["status"], "failed");
+            assert_eq!(result["artifact_import"]["error_code"], "invalid_artifact");
+            assert!(result["artifact"].is_null());
+            let parent = cloud.run(WS, &run_id).await.unwrap().unwrap();
+            assert_eq!(parent["status"], "completed");
+            assert!(parent["artifact_id"].is_null());
+            let message = parent["error"].as_str().unwrap();
+            assert!(message.contains(job) && message.contains("64 MiB"));
+            continue;
+        }
+        cloud.import_complete(job, &req).await.unwrap();
+        let parent = cloud.run(WS, &run_id).await.unwrap().unwrap();
+        assert!(parent["artifact_id"].is_string());
+        assert!(parent["error"].is_null());
+        let (_, source) = cloud.artifact_download(WS, name).await.unwrap().unwrap();
+        assert!(matches!(source, ModelDownload::Verified(bytes) if bytes.as_ref() == data));
+    }
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn device_recovery_checks_ownership_and_imports_publish_separate_objects() {
+    use crate::device::{DeviceCheckpoint, DeviceReport};
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    db.store.migrate().await.unwrap();
+    let port = Arc::new(Memory::default());
+    let cloud = db
+        .store
+        .clone()
+        .with_encrypted_model_writes(port.clone())
+        .unwrap();
+    let data = b"synthetic bundle";
+    let sha = hash(data);
+    let stage = format!("uploads/{WS}/{sha}");
+    let objects = cloud.objects().unwrap();
+    objects.put(&stage, data.to_vec()).await.unwrap();
+    let id = "run_012345678901234567890123";
+    cloud
+        .report_device(
+            WS,
+            DeviceReport {
+                id,
+                identity: "owner",
+                project: None,
+                digest: "abc",
+                steps: 4,
+                offset: 0,
+                metrics: &[],
+                status: "running",
+                config: &json!({"name":"flowers","recipe_kind":"sft","model":"tiny"}),
+            },
+        )
+        .await
+        .unwrap();
+    let backup = || DeviceCheckpoint {
+        execution_identity: "owner".into(),
+        run_id: id.into(),
+        step: 1,
+        upload_id: sha.clone(),
+    };
+    // A missing file would fail HEAD. Saturation must reject a cloned
+    // store before any lookup, without using another fixture's capacity.
+    let full = cloud.staging_slots.try_acquire_many(4).unwrap();
+    let missing = hash(b"not staged");
+    let mut absent = backup();
+    absent.upload_id = missing.clone();
+    assert!(matches!(
+        cloud
+            .clone()
+            .save_device_checkpoint(WS, absent, &format!("uploads/{WS}/{missing}"))
+            .await,
+        Err(StoreError::Unavailable)
+    ));
+    assert_eq!(staging_slots().available_permits(), 4);
+    drop(full);
+    // The shared staging endpoint accepts archives larger than a checkpoint.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(db.blobs.path().join(&stage))
+        .unwrap()
+        .set_len(64 * 1024 * 1024 + 1)
+        .unwrap();
+    assert!(matches!(
+        cloud.save_device_checkpoint(WS, backup(), &stage).await,
+        Err(StoreError::EncryptedModelTooLarge)
+    ));
+    objects.put(&stage, b"wrong bytes".to_vec()).await.unwrap();
+    assert!(matches!(
+        cloud.save_device_checkpoint(WS, backup(), &stage).await,
+        Err(StoreError::InvalidModelUpload)
+    ));
+    objects.put(&stage, data.to_vec()).await.unwrap();
+    let checkpoint = cloud
+        .save_device_checkpoint(WS, backup(), &stage)
+        .await
+        .unwrap();
+    assert_eq!(checkpoint["size_bytes"], data.len());
+    let ckpt = checkpoint["id"].as_str().unwrap();
+    // Completion pins the recovery point independently of a later retry.
+    cloud
+        .report_device(
+            WS,
+            DeviceReport {
+                id,
+                identity: "owner",
+                project: None,
+                digest: "abc",
+                steps: 4,
+                offset: 0,
+                metrics: &[],
+                status: "completed",
+                config: &json!({"name":"flowers","recipe_kind":"sft","model":"tiny"}),
+            },
+        )
+        .await
+        .unwrap();
+    cloud.db().await.unwrap().query_one(
+        "SELECT FROM grad_artifacts WHERE id=$1 AND final AND expires_at IS NULL AND device_pin_expires_at IS NOT NULL",
+        &[&ckpt],
+    ).await.unwrap();
+    objects.delete(&stage).await.unwrap();
+    let mut held = Vec::new();
+    for _ in 1..cloud.pool.status().max_size {
+        held.push(cloud.db().await.unwrap());
+    }
+    let retry = cloud
+        .save_device_checkpoint(WS, backup(), &stage)
+        .await
+        .unwrap();
+    drop(held);
+    assert_eq!(retry["id"], ckpt);
+    assert!(cloud.device_checkpoint(WS, "other", ckpt).await.is_err());
+    assert!(db.store.device_checkpoint(WS, "owner", ckpt).await.is_err());
+    assert!(cloud.promote_checkpoint(WS, ckpt, None).await.is_err());
+    let (_, source) = cloud.device_checkpoint(WS, "owner", ckpt).await.unwrap();
+    assert!(matches!(source, ModelDownload::Verified(bytes) if bytes.as_ref() == data));
+    assert!(objects
+        .head(&crate::queue::job_blob(WS, id, 1, &sha))
+        .await
+        .is_err());
+
+    let payload = json!({"artifact":{"name":"imported","base_model":"tiny","format":"peft_lora",
+        "source":{"kind":"upload","upload_id":sha}}});
+    cloud.queue_import(WS, &payload, None).await.unwrap();
+    let req = json!({"worker_id":"w","worker_key":"key","attempt":1,"status":"completed",
+        "upload_id":sha,"manifest":{"format":"peft_lora","base_model":"tiny"}});
+    let job = cloud.claim_import(&req).await.unwrap().unwrap();
+    let job = job["id"].as_str().unwrap();
+    let upload = crate::queue::job_blob(WS, job, 1, &sha);
+    objects.put(&upload, data.to_vec()).await.unwrap();
+    cloud.import_complete(job, &req).await.unwrap();
+    let (_, source) = cloud
+        .artifact_download(WS, "imported")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(source, ModelDownload::Verified(bytes) if bytes.as_ref() == data));
+    assert!(objects
+        .head(&format!("artifacts/{WS}/{sha}"))
+        .await
+        .is_err());
+    assert_eq!(port.stored.lock().unwrap().len(), 2);
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn trainer_state_and_exports_use_different_objects_for_the_same_upload() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    db.store.migrate().await.unwrap();
+    let port = Arc::new(Memory::default());
+    let cloud = db
+        .store
+        .clone()
+        .with_encrypted_model_writes(port.clone())
+        .unwrap();
+    let client = cloud.client().await.unwrap();
+    client.execute("INSERT INTO grad_jobs(id,workspace_id,kind,status,max_attempts,created_at,updated_at,attempt,worker_id,worker_key,lease_expires_at)
+        VALUES ('trainer',$1,'trainer','running',3,now(),now(),1,'w','key',now()+interval '60 seconds')", &[&WS]).await.unwrap();
+    client.batch_execute("INSERT INTO grad_trainers(id,name,model,adapter,max_cost_usd,idle_timeout_s,max_seq_len,price_per_million_tokens,next_seq)
+        VALUES ('trainer','exported','tiny','{}',1,60,128,0,1);
+        INSERT INTO grad_trainer_ops(trainer_id,seq,id,type,status,attempt,request_hash,created_at)
+        VALUES ('trainer',1,'op','export','running',1,'abc',now())").await.unwrap();
+    let data = b"synthetic";
+    let sha = hash(data);
+    let req = json!({"worker_id":"w","worker_key":"key","attempt":1,"step":1,
+        "seq":0,"reason":"autosave","upload_id":sha,"status":"done"});
+    let stage = crate::queue::job_blob(WS, "trainer", 1, &sha);
+    cloud
+        .objects()
+        .unwrap()
+        .put(&stage, data.to_vec())
+        .await
+        .unwrap();
+    cloud
+        .objects()
+        .unwrap()
+        .put(&stage, b"wrong".to_vec())
+        .await
+        .unwrap();
+    assert!(matches!(
+        cloud.save_trainer_state("trainer", &req).await,
+        Err(StoreError::InvalidModelUpload)
+    ));
+    cloud
+        .objects()
+        .unwrap()
+        .put(&stage, data.to_vec())
+        .await
+        .unwrap();
+    let first = cloud.save_trainer_state("trainer", &req).await.unwrap();
+    {
+        let mut connection = cloud.db().await.unwrap();
+        let tx = connection.transaction().await.unwrap();
+        assert!(crate::purge::eligible(&tx, &stage).await.unwrap());
+        assert!(tx
+            .query_one(include_str!("../referenced.sql"), &[&stage])
+            .await
+            .unwrap()
+            .get::<_, bool>(0));
+    }
+    client.execute("INSERT INTO grad_jobs(id,workspace_id,kind,status,max_attempts,created_at,updated_at,attempt,worker_id,worker_key,lease_expires_at)
+        VALUES ('expired',$1,'trainer','running',3,now(),now(),1,'other','other',now()-interval '1 second')", &[&WS]).await.unwrap();
+    client.batch_execute("INSERT INTO grad_trainers(id,name,model,adapter,max_cost_usd,idle_timeout_s,max_seq_len,price_per_million_tokens,next_seq)
+        VALUES ('expired','lost','tiny','{}',1,60,128,0,1)").await.unwrap();
+    assert!(cloud
+        .claim_trainer(&cloud.worker_claim(&req).unwrap())
+        .await
+        .unwrap()
+        .is_none());
+    client
+        .query_one(
+            "SELECT FROM grad_jobs WHERE id='expired' AND status='failed'",
+            &[],
+        )
+        .await
+        .unwrap();
+    client
+        .query_one(
+            "SELECT FROM grad_jobs WHERE id='trainer' AND status='running'
+        AND lease_expires_at<now()+interval '90 seconds'",
+            &[],
+        )
+        .await
+        .unwrap();
+    let replay = cloud.save_trainer_state("trainer", &req).await.unwrap();
+    assert_eq!(first["checkpoint_id"], replay["checkpoint_id"]);
+    // Repacking the same state can produce a different archive at the same sequence.
+    let mut repacked = req.clone();
+    repacked["upload_id"] = json!(hash(b"rebundled state"));
+    repacked["reason"] = json!("park");
+    assert_eq!(
+        cloud
+            .save_trainer_state("trainer", &repacked)
+            .await
+            .unwrap(),
+        first
+    );
+    repacked["reason"] = json!("close");
+    assert!(matches!(
+        cloud.save_trainer_state("trainer", &repacked).await,
+        Err(StoreError::Conflict)
+    ));
+    assert_eq!(port.stored.lock().unwrap().len(), 1);
+    client
+        .query_one(
+            "SELECT FROM grad_artifacts WHERE id=$1 AND sha256=$2",
+            &[&first["checkpoint_id"].as_str().unwrap(), &sha],
+        )
+        .await
+        .unwrap();
+    cloud
+        .trainer_result("trainer", Some(1), None, &req)
+        .await
+        .unwrap();
+    {
+        let mut connection = cloud.db().await.unwrap();
+        let tx = connection.transaction().await.unwrap();
+        // An expired export alone is not evidence for purging a staged upload.
+        tx.execute(
+            "UPDATE grad_artifacts SET expired_at=now() WHERE kind='release'",
+            &[],
+        )
+        .await
+        .unwrap();
+        // Isolate the export from the save of the same bytes.
+        tx.execute(
+            "UPDATE grad_artifacts SET trainer_id=NULL WHERE kind='checkpoint'",
+            &[],
+        )
+        .await
+        .unwrap();
+        assert!(!crate::purge::eligible(&tx, &stage).await.unwrap());
+        tx.execute(
+            "UPDATE grad_artifacts SET expired_at=NULL WHERE kind='release'",
+            &[],
+        )
+        .await
+        .unwrap();
+        assert!(crate::purge::eligible(&tx, &stage).await.unwrap());
+        for other in [
+            stage.replace(WS, "11111111-2222-4333-8444-555555555556"),
+            stage.replace("/trainer/", "/expired/"),
+            stage.replace("/1/", "/2/"),
+            stage.replace(&sha, &hash(b"unpublished")),
+        ] {
+            assert!(!crate::purge::eligible(&tx, &other).await.unwrap());
+        }
+        tx.execute(
+            "UPDATE grad_artifacts SET storage_key=$1 WHERE kind='checkpoint'",
+            &[&stage],
+        )
+        .await
+        .unwrap();
+        assert!(!crate::purge::eligible(&tx, &stage).await.unwrap());
+        tx.rollback().await.unwrap();
+    }
+    let (_, source) = cloud
+        .artifact_download(WS, "exported")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(source, ModelDownload::Verified(bytes) if bytes.as_ref() == data));
+    assert_eq!(
+        port.stored.lock().unwrap()[0].0.kind,
+        ObjectKind::Checkpoint
+    );
+    assert_eq!(
+        cloud
+            .trainer_result("trainer", Some(1), None, &req)
+            .await
+            .unwrap()["accepted"],
+        false
+    );
+    client
+        .batch_execute(
+            "UPDATE grad_trainers SET next_seq=2 WHERE id='trainer';
+        INSERT INTO grad_trainer_ops(trainer_id,seq,id,type,status,attempt,request_hash,created_at)
+        VALUES ('trainer',2,'big','export','running',1,'abc',now())",
+        )
+        .await
+        .unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(db.blobs.path().join(&stage))
+        .unwrap()
+        .set_len(64 * 1024 * 1024 + 1)
+        .unwrap();
+    cloud
+        .trainer_result("trainer", Some(2), None, &req)
+        .await
+        .unwrap();
+    client.query_one("SELECT FROM grad_trainer_ops WHERE id='big' AND status='failed' AND error->>'code'='encrypted_model_too_large'",&[]).await.unwrap();
+    client.execute("UPDATE grad_artifacts SET expires_at=now() WHERE trainer_id='trainer' AND kind='checkpoint'", &[]).await.unwrap();
+    assert!(matches!(
+        cloud.save_trainer_state("trainer", &req).await,
+        Err(StoreError::CheckpointExpired)
+    ));
+    assert_eq!(port.stored.lock().unwrap()[1].0.kind, ObjectKind::Artifact);
+    assert_eq!(port.stored.lock().unwrap().len(), 2);
+    assert!(client
+        .query(
+            "SELECT FROM grad_content_cleanup WHERE starts_with(key, '/encrypted/pending/')",
+            &[]
+        )
+        .await
+        .unwrap()
+        .is_empty());
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn trainer_close_replaces_an_expired_save_without_reviving_it() {
+    check_trainer_close(true).await;
+}
+
+#[tokio::test]
+async fn trainer_close_keeps_a_repacked_live_save_permanent() {
+    check_trainer_close(false).await;
+}
+
+async fn check_trainer_close(expired: bool) {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    db.store.migrate().await.unwrap();
+    let port = Arc::new(Memory::default());
+    let cloud = db
+        .store
+        .clone()
+        .with_encrypted_model_writes(port.clone())
+        .unwrap();
+    let client = cloud.client().await.unwrap();
+    client.execute("INSERT INTO grad_jobs(id,workspace_id,kind,status,max_attempts,created_at,updated_at,attempt,worker_id,worker_key,lease_expires_at)
+        VALUES ('trainer',$1,'trainer','running',3,now(),now(),1,'w','key',now()+interval '60 seconds')", &[&WS]).await.unwrap();
+    client.batch_execute("INSERT INTO grad_trainers(id,name,model,adapter,max_cost_usd,idle_timeout_s,max_seq_len,price_per_million_tokens,next_seq,applied_seq)
+        VALUES ('trainer','close','tiny','{}',1,600,128,0,1,1)").await.unwrap();
+    let data = b"synthetic state";
+    let sha = hash(data);
+    let req = json!({"worker_id":"w","worker_key":"key","attempt":1,"step":1,
+        "seq":1,"reason":"save_state","ttl_s":300,"upload_id":sha,
+        "name":"named save","metadata":{"epoch":1}});
+    let stage = crate::queue::job_blob(WS, "trainer", 1, &sha);
+    cloud
+        .objects()
+        .unwrap()
+        .put(&stage, data.to_vec())
+        .await
+        .unwrap();
+    let first = cloud.save_trainer_state("trainer", &req).await.unwrap();
+    let old = first["checkpoint_id"].as_str().unwrap();
+    assert!(!first["expires_at"].is_null());
+    let original_key: String = client
+        .query_one(
+            "SELECT storage_key FROM grad_artifacts WHERE id=$1",
+            &[&old],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    if expired {
+        client
+            .execute(
+                "UPDATE grad_artifacts SET expires_at=now() WHERE id=$1",
+                &[&old],
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            cloud.save_trainer_state("trainer", &req).await,
+            Err(StoreError::CheckpointExpired)
+        ));
+    }
+    client
+        .execute(
+            "UPDATE grad_trainers SET close_seq=next_seq WHERE id='trainer'",
+            &[],
+        )
+        .await
+        .unwrap();
+    let mut close = req.clone();
+    close["reason"] = json!("close");
+    let final_data = b"synthetic close state";
+    let final_sha = hash(final_data);
+    let final_stage = crate::queue::job_blob(WS, "trainer", 1, &final_sha);
+    cloud
+        .objects()
+        .unwrap()
+        .put(&final_stage, final_data.to_vec())
+        .await
+        .unwrap();
+    close["upload_id"] = json!(final_sha);
+    close.as_object_mut().unwrap().remove("metadata");
+    close.as_object_mut().unwrap().remove("name");
+    let last = cloud.save_trainer_state("trainer", &close).await.unwrap();
+    assert!(last["expires_at"].is_null());
+    assert_eq!(
+        cloud.save_trainer_state("trainer", &close).await.unwrap(),
+        last
+    );
+    let retry = cloud.save_trainer_state("trainer", &req).await;
+    if expired {
+        assert!(matches!(retry, Err(StoreError::CheckpointExpired)));
+        assert_ne!(first["checkpoint_id"], last["checkpoint_id"]);
+        assert_eq!(port.stored.lock().unwrap().len(), 2);
+        client.query_one("SELECT FROM grad_trainers t JOIN grad_artifacts a ON a.id=t.state_checkpoint_id
+         JOIN grad_artifacts old ON old.id=$1 WHERE t.id='trainer' AND old.expires_at<=now()
+         AND a.id=$2 AND a.trainer_seq=1 AND a.expires_at IS NULL AND a.storage_key<>old.storage_key",
+         &[&old,&last["checkpoint_id"].as_str().unwrap()]).await.unwrap();
+    } else {
+        assert_eq!(retry.unwrap(), last);
+        assert_eq!(last["checkpoint_id"], first["checkpoint_id"]);
+        assert_eq!(last["name"], "named save");
+        assert_eq!(last["metadata"], json!({"epoch":1}));
+        assert_eq!(port.stored.lock().unwrap().len(), 1);
+        client
+            .query_one(
+                "SELECT FROM grad_artifacts WHERE id=$1 AND sha256=$2
+            AND storage_key=$3 AND expires_at IS NULL AND expired_at IS NULL",
+                &[&old, &sha, &original_key],
+            )
+            .await
+            .unwrap();
+    }
+    close["status"] = json!("completed");
+    cloud.trainer_complete("trainer", &close).await.unwrap();
+    drop(client);
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn checkpoint_staging_releases_the_job_lock_and_rechecks_the_lease() {
+    use tokio::{
+        sync::Notify,
+        time::{timeout, Duration},
+    };
+
+    #[derive(Default)]
+    struct PausedUpload {
+        started: Notify,
+        resume: Notify,
+    }
+    impl WorkspaceObjects for PausedUpload {
+        fn put<'a>(
+            &'a self,
+            _: &'a WorkspaceObject,
+            _: Vec<u8>,
+        ) -> BoxFuture<'a, Result<ObjectVersion, StoreError>> {
+            Box::pin(async move {
+                self.started.notify_one();
+                self.resume.notified().await;
+                Ok(ObjectVersion {
+                    workspace_key_version: 1,
+                    version_id: "staged".into(),
+                })
+            })
+        }
+        fn get<'a>(
+            &'a self,
+            _: &'a WorkspaceObject,
+            _: &'a ObjectVersion,
+        ) -> BoxFuture<'a, Result<Vec<u8>, StoreError>> {
+            panic!("checkpoint registration must not read the encrypted object")
+        }
+    }
+
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    db.store.migrate().await.unwrap();
+    let port = Arc::new(PausedUpload::default());
+    let store = db
+        .store
+        .clone()
+        .with_encrypted_model_writes(port.clone())
+        .unwrap();
+    store
+        .push_batch(
+            WS,
+            "train",
+            &[json!({"prompt":"one"})],
+            json!({}),
+            (None, None),
+        )
+        .await
+        .unwrap();
+    let dataset = store
+        .dataset_records(WS, "train", None)
+        .await
+        .unwrap()
+        .unwrap();
+    let run = store
+        .create_run(WS, &dataset, &super::plan("training"), None, None)
+        .await
+        .unwrap();
+    let id = run["id"].as_str().unwrap();
+    let data = b"synthetic checkpoint";
+    let size = data.len() as i64;
+    let sha = hash(data);
+    let req = json!({"worker_id":"w","worker_key":"key","lease_seconds":120,
+        "attempt":1,"step":1,"upload_id":sha,"format":"peft_lora"});
+    store
+        .claim_training(&store.worker_claim(&req).unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    let lease = store.training_lease(id, &req).await.unwrap();
+    let key = crate::queue::job_blob(WS, id, 1, &sha);
+    let mut stale = req.clone();
+    stale["worker_key"] = json!("stale");
+    assert!(matches!(
+        store.record_checkpoint(&lease, &stale, &key, size).await,
+        Err(StoreError::Conflict)
+    ));
+    store
+        .objects()
+        .unwrap()
+        .put(&key, data.to_vec())
+        .await
+        .unwrap();
+    let client = store.client().await.unwrap();
+    let revoke = async {
+        port.started.notified().await;
+        client
+            .execute(
+                "UPDATE grad_jobs SET lease_expires_at=now()-interval '1 second' WHERE id=$1",
+                &[&id],
+            )
+            .await
+            .unwrap();
+        port.resume.notify_one();
+    };
+    let (result, ()) = timeout(Duration::from_secs(5), async {
+        tokio::join!(store.record_checkpoint(&lease, &req, &key, size), revoke)
+    })
+    .await
+    .expect("lease changes must not wait for storage");
+    assert!(matches!(result, Err(StoreError::Conflict)));
+    assert!(client
+        .query("SELECT FROM grad_artifacts WHERE run_id=$1", &[&id])
+        .await
+        .unwrap()
+        .is_empty());
+    client
+        .query_one(
+            "SELECT FROM grad_content_cleanup WHERE starts_with(key, '/encrypted/pending/')",
+            &[],
+        )
+        .await
+        .unwrap();
+    drop(client);
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn oversized_training_and_import_results_are_terminal_without_publication() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    db.store.migrate().await.unwrap();
+    let port = Arc::new(Memory::default());
+    let store = db
+        .store
+        .clone()
+        .with_encrypted_model_writes(port.clone())
+        .unwrap();
+    let large = 64 * 1024 * 1024 + 1;
+    db.store.check_model_upload_size(large).unwrap();
+    assert!(matches!(
+        store.check_model_upload_size(0),
+        Err(StoreError::InvalidModelUpload)
+    ));
+    store.check_model_upload_size(large - 1).unwrap();
+    assert!(matches!(
+        store.check_model_upload_size(large),
+        Err(StoreError::EncryptedModelTooLarge)
+    ));
+    store
+        .push_batch(
+            WS,
+            "train",
+            &[json!({"prompt":"one"})],
+            json!({}),
+            (None, None),
+        )
+        .await
+        .unwrap();
+    let ds = store
+        .dataset_records(WS, "train", None)
+        .await
+        .unwrap()
+        .unwrap();
+    let run = store
+        .create_run(WS, &ds, &super::plan("large"), None, None)
+        .await
+        .unwrap();
+    let id = run["id"].as_str().unwrap();
+    let sha = hash(b"synthetic");
+    let req =
+        json!({"worker_id":"w","worker_key":"k","attempt":1,"status":"completed","upload_id":sha});
+    store
+        .claim_training(&store.worker_claim(&req).unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    let lease = store.training_lease(id, &req).await.unwrap();
+    let file = tempfile::NamedTempFile::new().unwrap();
+    file.as_file().set_len(large).unwrap();
+    store.complete(&lease, Ok(file.path())).await.unwrap();
+    let result = store.run(WS, id).await.unwrap().unwrap();
+    assert_eq!(result["status"], "failed");
+    assert!(result["artifact_id"].is_null());
+    for (balance, status, reason) in [
+        (false, "stopped_budget", "Stopped at the training budget"),
+        (true, "stopped_balance", "Insufficient workspace balance"),
+    ] {
+        let run = store
+            .create_run(WS, &ds, &super::plan(status), None, None)
+            .await
+            .unwrap();
+        let id = run["id"].as_str().unwrap();
+        store
+            .claim_training(&store.worker_claim(&req).unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        let lease = store.training_lease(id, &req).await.unwrap();
+        store
+            .stop_training(&lease, balance, Some(file.path()))
+            .await
+            .unwrap();
+        let result = store.run(WS, id).await.unwrap().unwrap();
+        assert_eq!(result["status"], status);
+        assert!(result["error"].as_str().unwrap().starts_with(reason));
+        assert!(result["artifact_id"].is_null());
+    }
+    let payload = json!({"artifact":{"name":"large","base_model":"tiny","format":"peft_lora",
+        "source":{"kind":"upload","upload_id":sha}}});
+    store.queue_import(WS, &payload, None).await.unwrap();
+    let job = store.claim_import(&req).await.unwrap().unwrap();
+    let job = job["id"].as_str().unwrap();
+    let key = crate::queue::job_blob(WS, job, 1, &sha);
+    store.objects().unwrap().put(&key, vec![1]).await.unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(db.blobs.path().join(&key))
+        .unwrap()
+        .set_len(large)
+        .unwrap();
+    let result = store.import_complete(job, &req).await.unwrap();
+    assert_eq!(result["status"], "failed");
+    assert!(result["artifact"].is_null());
+    assert_eq!(result["artifact_import"]["error_code"], "invalid_artifact");
+    let mut invalid = payload;
+    invalid["artifact"]["name"] = json!("mismatch");
+    store.queue_import(WS, &invalid, None).await.unwrap();
+    let job = store.claim_import(&req).await.unwrap().unwrap();
+    let job = job["id"].as_str().unwrap();
+    let key = crate::queue::job_blob(WS, job, 1, &sha);
+    store
+        .objects()
+        .unwrap()
+        .put(&key, b"wrong bytes".to_vec())
+        .await
+        .unwrap();
+    let result = store.import_complete(job, &req).await.unwrap();
+    assert_eq!(result["status"], "failed");
+    assert_eq!(result["artifact_import"]["error_code"], "invalid_artifact");
+    assert!(result["artifact"].is_null());
+    assert!(store.claim_import(&req).await.unwrap().is_none());
+    assert!(port.stored.lock().unwrap().is_empty());
     db.cleanup().await;
 }

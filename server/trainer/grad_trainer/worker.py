@@ -52,7 +52,7 @@ from . import dataset_jobs
 from . import limits, logs, prewarm
 from . import import_runner as connector_import_runner
 from .bundles import MAX_UPLOAD_BYTES, BundleInfo, bundle_directory, extract_bundle
-from .errors import GPUOutOfMemoryError, InvalidManifestError, SourceUnavailableError
+from .errors import BundleTooLarge, GPUOutOfMemoryError, InvalidManifestError, SourceUnavailableError
 from .gpu import ALLOC_CONF, release_gpu_memory
 from .loggers import Loggers
 from .recipes import V0_RECIPES, RecipeRunner, get_recipe_runner
@@ -560,10 +560,6 @@ class _Unanswered(Exception):
 
 class _StopImport(Exception):
     pass
-
-
-class BundleTooLarge(ValueError):
-    """A bundle over grad-server's per-upload cap; retrying can't help."""
 
 
 @dataclass
@@ -1647,10 +1643,16 @@ class TrainerWorker:
                 f"The {kind} bundle is {size / 1e9:.1f} GB, over the {MAX_UPLOAD_BYTES // 1024**3} GiB "
                 "an upload may be."
             )
-        ticket = self._post(
-            state, "uploads", {"kind": kind, "sha256": sha256, "size_bytes": size},
-            deadline=deadline, attempts=1 if deadline is not None else 3,
-        )
+        try:
+            ticket = self._post(
+                state, "uploads", {"kind": kind, "sha256": sha256, "size_bytes": size},
+                deadline=deadline, attempts=1 if deadline is not None else 3,
+            )
+        except ServerError as exc:
+            # The server may enforce a smaller limit than the worker's upload cap.
+            if exc.status == 422 and exc.code == "encrypted_model_too_large":
+                raise BundleTooLarge(f"The {kind} bundle exceeds the encrypted storage limit.") from exc
+            raise
         if ticket.get("method", "PUT") != "PUT":
             raise RuntimeError(f"Unsupported upload method {ticket.get('method')!r}.")
         headers = {str(k): str(v) for k, v in (ticket.get("headers") or {}).items()}
@@ -1681,7 +1683,8 @@ class TrainerWorker:
         return self._retry_later(state, "the dataset changed during the sync", "source_dataset_busy")
 
     def _complete(
-        self, state: _JobState, payload: dict[str, Any], *, provider_sync: bool = False
+        self, state: _JobState, payload: dict[str, Any], *, provider_sync: bool = False,
+        oversized_bundle: str | None = None,
     ) -> dict[str, Any]:
         """Retries until the server answers (see ``_until_answered``): completion is
         idempotent per attempt, and the bundle stays on disk meanwhile."""
@@ -1708,6 +1711,13 @@ class TrainerWorker:
             elif state.stop_reason in ("budget", "insufficient_balance"):
                 payload = {**payload, "status": "stopped_budget", "stop_reason": state.stop_reason}
                 payload.pop("examples", None)
+            # Only a successful run requires a final artifact. A buffered
+            # progress reply above may have made this a resumable stop.
+            if oversized_bundle is not None and payload["status"] == "completed":
+                payload = {
+                    "status": "failed", "error": logs.redact_secrets(oversized_bundle)[:4000],
+                    "tokens_processed": payload["tokens_processed"],
+                }
         state.final_status = str(payload.get("status") or "failed")
         return self._until_answered(
             "/complete",
@@ -1892,8 +1902,8 @@ class TrainerWorker:
                 state.checkpoint_warning_sent = True
                 if retained:
                     message = (
-                        f"Checkpoint at step {step} is unavailable ({exc}). The worker will retry only if "
-                        "the final model uploads and no newer save has replaced this backup."
+                        f"Checkpoint at step {step} is unavailable ({exc}). The worker may retry "
+                        "the latest pending checkpoint after attempting the final model upload."
                     )
                 else:
                     message = f"The checkpoint at step {step} was not saved ({exc})."
@@ -2169,6 +2179,7 @@ class TrainerWorker:
             payload["stop_reason"] = (
                 "insufficient_balance" if state.stop_reason == "insufficient_balance" else "budget"
             )
+        oversized_bundle = None
         artifact_dir = Path(output.artifact_dir)
         if artifact_dir.is_dir() and any(artifact_dir.iterdir()):
             self._phase(state, "uploading")
@@ -2197,15 +2208,15 @@ class TrainerWorker:
                     "artifact upload", lambda: self._upload(state, "artifact", bundle, info.sha256, info.size_bytes)
                 )
             except BundleTooLarge as exc:
-                return self._complete(state, {"status": "failed", "error": str(exc), "tokens_processed": tokens})
-            # The server stores the bundle's own manifest: files, format_version, created_by.
-            payload["manifest"] = info.manifest
+                oversized_bundle = str(exc)
+            else:
+                payload["manifest"] = info.manifest
             pending = state.pending_checkpoint
             if pending and not self._shutdown.is_set() and state.stop_reason != "cancelled":
                 _log(f"Retrying checkpoint step {pending.step} after reconnecting")
                 on_checkpoint(pending.step, pending.score, pending.info, pending.metadata)
         self._phase(state, "completing")
-        return self._complete(state, payload)
+        return self._complete(state, payload, oversized_bundle=oversized_bundle)
 
     def _load_dataset(self, job: dict[str, Any], job_dir: Path) -> Sequence[dict[str, Any]]:
         """The job's merged records, kept on disk (``MergedDataset``): its read plan's segments

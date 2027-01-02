@@ -85,6 +85,31 @@ test("every public operation in spec/openapi.yaml is generated for TypeScript an
   assert.ok(go.includes("func (c *Client) ListRunEventsStream("));
 });
 
+test("optional upload hints keep existing positional SDK signatures", async () => {
+  const { files } = await generateAllTargets(specPath);
+  assert.ok(files["sdks/typescript/src/generated/client.ts"].includes("createUpload(body: CreateUploadRequest, options?: RequestOptions)"));
+  assert.ok(files["sdks/go/generated/client.go"].includes("CreateUpload(ctx context.Context, body *CreateUploadRequest, opts ...RequestOption)"));
+  assert.ok(files["sdks/python/grad/_generated/client.py"].includes("x_grad_device_checkpoint: Literal['1'] | None = None"));
+});
+
+test("Python stream calls forward optional headers alongside SSE resume IDs", async () => {
+  const spec = await parseSpecFile(specPath);
+  for (const path of Object.values(spec.paths)) {
+    const op = path.get;
+    if (["downloadArtifact", "listRunEvents"].includes(op?.operationId)) {
+      (op.parameters ??= []).push({ in: "header", name: "X-Hint", schema: { type: "string" }, "x-request-option": true });
+    }
+  }
+  const { files } = await generateFromSpec(spec, { targets: ["py"] });
+  const py = files["sdks/python/grad/_generated/client.py"];
+  const method = (name) => py.split(`    def ${name}(`)[1].split("\n    def ")[0];
+  const hint = `**({"X-Hint": x_hint} if x_hint is not None else {})`;
+  assert.ok(method("download_artifact").includes(`headers={${hint}}, accept=`));
+  const events = method("list_run_events_stream");
+  assert.ok(events.includes(`{${hint}, **({"Last-Event-ID": last_event_id} if last_event_id is not None else {})}`));
+  assert.ok(events.includes('accept="text/event-stream", headers=headers'));
+});
+
 test("every public operation is generated for Python, typed; x-internal ops are left out", async () => {
   const { ir, files } = await generateAllTargets(specPath);
   const py = files["sdks/python/grad/_generated/client.py"];

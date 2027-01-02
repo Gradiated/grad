@@ -11,11 +11,13 @@ SELECT jsonb_build_object(
     'cost_usd', round((r.billed_tokens + r.attempt_tokens)::numeric * r.price_per_million_tokens::numeric / 1000000,6),
     'current_step',r.current_step, 'total_steps',r.total_steps, 'attempt',j.attempt, 'max_attempts',j.max_attempts,
     'phase',ph.payload->>'phase', 'phase_since',ph.created_at, 'last_interruption',it.event,
-    'workers_online',NULL,'autoscaling',NULL,'queue_position',NULL,'queue_message',NULL,
+    'workers_online',NULL,'autoscaling',NULL,'queue_position',NULL,
+    'queue_message',CASE WHEN j.status='queued' AND j.payload ? 'encrypted_resume' THEN j.last_error END,
     'min_gpu_memory_gb',j.min_gpu_memory_gb, 'latest_metric',r.latest_metric,
     'eval_report', CASE WHEN r.eval_report IS NOT NULL AND r.checkpoint_evals <> '[]'::jsonb
       THEN r.eval_report || jsonb_build_object('checkpoint_evals',r.checkpoint_evals) ELSE r.eval_report END,
-    'checkpoint_evals',r.checkpoint_evals, 'artifact_id',r.artifact_id, 'error',j.last_error,
+    'checkpoint_evals',r.checkpoint_evals, 'artifact_id',r.artifact_id,
+    'error',CASE WHEN j.status IN ('queued','cancelled') AND j.payload ? 'encrypted_resume' THEN NULL ELSE j.last_error END,
     'created_at',j.created_at, 'updated_at',j.updated_at, 'finished_at',j.finished_at
 ) || CASE WHEN j.payload->>'executor'='device' THEN jsonb_build_object('compute','local','dataset_sha256',j.payload->>'input','cancel_requested',j.status='running' AND (j.payload->>'cancel')::bool) WHEN j.payload->>'executor'='registered' THEN jsonb_build_object('compute',j.payload->>'compute') ELSE '{}'::jsonb END
 FROM grad_jobs j JOIN grad_runs r USING (id)
