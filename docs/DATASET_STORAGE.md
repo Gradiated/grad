@@ -39,8 +39,24 @@ and authentication outside Grad. It receives the workspace UUID, object kind, lo
 SHA-256 and length of the plaintext Parquet bytes. Reads also require the workspace key
 version and immutable S3 version ID returned by the write.
 
-Only an explicit `Store::push_encrypted_batch` starts encrypted writes to a dataset.
-Installing the adapter leaves ordinary pushes, training snapshots and worker imports
+To start encrypted writes, call `Store::push_encrypted_batch` explicitly or
+enroll a single new dataset with `Config::set_dataset_canary` in a trusted
+Cloud embedding. The records handlers bind the reader and writer to the
+authenticated actor after checking the required dataset scope. Enrollment binds a canonical workspace UUID and
+a dedicated dataset name. Start with an inline records push. Existing legacy
+and pre-created empty datasets are rejected. Staged uploads are unsupported.
+Set enrollment to false to reject new creation while retaining encrypted
+reads and appends for the existing name. Keep the binding installed.
+
+The optional `DatasetTransport` uses mutual TLS to the fixed internal data
+service with a dedicated trust root and no redirects, proxy or HTTP retries.
+It needs a trusted admission callback bound to the authenticated actor, exact
+object and client certificate. No customer bearer or workspace key travels on
+this channel. Install readers everywhere before enrolling a writer. This
+transport handles only inline dataset parts. It does not enable worker access,
+model storage or decryption of exports.
+
+Installing the adapter alone leaves ordinary pushes, training snapshots and worker imports
 unchanged. Wait for pending versions and active consumers, including eval writebacks,
 to finish before opting in. Replaying a plaintext batch through the encrypted
 writer returns a conflict. An existing plaintext part cannot serve as proof

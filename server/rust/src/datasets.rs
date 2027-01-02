@@ -224,8 +224,8 @@ pub(super) async fn records(
     let ws = user.require("datasets:read")?;
     check_slug(&name)?;
     let page = q.page()?;
-    let dataset = state
-        .store
+    let (store, _) = state.dataset_store(&user, &name)?;
+    let dataset = store
         .page_records(ws, &name, page.version)
         .await?
         .ok_or_else(|| missing(&name))?;
@@ -324,7 +324,10 @@ pub(super) async fn push(
                 .finalize(),
         )
     });
-    if let Some((key, digest)) = key.zip(digest.as_deref()) {
+    let (store, enrollment) = state.dataset_store(&user, &name)?;
+    let canary = enrollment.is_some();
+    // Canary retries also need the store's locked history check.
+    if let (false, Some((key, digest))) = (canary, key.zip(digest.as_deref())) {
         if let Some(dataset) = state.store.replay_push(ws, &name, key, digest).await? {
             return Ok(push_response(dataset, true));
         }
@@ -334,6 +337,9 @@ pub(super) async fn push(
     validate_dataset_rubric(&body.metadata)?;
     let records = match (body.records, body.upload_id, body.format.as_deref()) {
         (Some(records), None, None) if records.len() <= 50_000 => records,
+        (None, Some(_), _) if canary => {
+            return Err(Problem::invalid("This dataset requires inline records."));
+        }
         (None, Some(sha), fmt @ (None | Some("jsonl" | "jsonl.gz"))) => {
             crate::uploads::read_records(&state, ws, &sha, fmt).await?
         }
@@ -344,16 +350,20 @@ pub(super) async fn push(
         }
     };
     let records = validate(records).await?;
-    let (dataset, replayed) = state
-        .store
-        .push_batch(
-            ws,
-            &name,
-            &records,
-            Value::Object(body.metadata),
-            (key, digest.as_deref()),
-        )
-        .await?;
+    let metadata = Value::Object(body.metadata);
+    let identity = (key, digest.as_deref());
+    let (dataset, replayed) = match enrollment {
+        Some(enroll) => {
+            store
+                .push_canary_batch(ws, &name, &records, metadata, identity, enroll)
+                .await?
+        }
+        None => {
+            store
+                .push_batch(ws, &name, &records, metadata, identity)
+                .await?
+        }
+    };
     Ok(push_response(dataset, replayed))
 }
 

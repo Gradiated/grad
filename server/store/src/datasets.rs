@@ -13,6 +13,7 @@ enum Append {
     Inline,
     Push,
     EncryptedPush,
+    Canary { enroll: bool },
 }
 
 #[derive(Clone, Copy)]
@@ -1385,6 +1386,31 @@ impl Store {
             .await
     }
 
+    /// Only a trusted Cloud configuration may select this mode. With enrollment
+    /// paused, an already encrypted dataset stays writable without admitting a new one.
+    pub async fn push_canary_batch(
+        &self,
+        ws: &str,
+        name: &str,
+        records: &[Value],
+        metadata: Value,
+        identity: (Option<&str>, Option<&str>),
+        enroll: bool,
+    ) -> Result<(Value, bool), StoreError> {
+        if self.workspace_objects.is_none() {
+            return Err(StoreError::Unavailable);
+        }
+        self.push_with_mode(
+            ws,
+            name,
+            records,
+            metadata,
+            identity,
+            Append::Canary { enroll },
+        )
+        .await
+    }
+
     async fn push_with_mode(
         &self,
         ws: &str,
@@ -1396,9 +1422,32 @@ impl Store {
     ) -> Result<(Value, bool), StoreError> {
         let mut client = self.db().await?;
         let tx = client.transaction().await?;
+        let proposed = new_id("ds");
         let id:String=tx.query_one("INSERT INTO grad_datasets AS d(id,workspace_id,name,metadata,created_at,updated_at)
             VALUES($1,$2,$3,$4,now(),now()) ON CONFLICT(workspace_id,name) DO UPDATE SET name=EXCLUDED.name RETURNING id",
-            &[&new_id("ds"),&ws,&name,&metadata]).await?.try_get(0)?;
+            &[&proposed,&ws,&name,&metadata]).await?.try_get(0)?;
+        let mode = if let Append::Canary { enroll } = mode {
+            if id == proposed && !enroll {
+                return Err(StoreError::Conflict);
+            }
+            // The upsert holds the row lock. A concurrent creator or a replay
+            // against an existing name must never enroll legacy history.
+            if id != proposed
+                && tx
+                    .query_opt(
+                        "SELECT FROM grad_dataset_parts WHERE dataset_id=$1 AND version=1
+                 AND starts_with(key,'/encrypted/v1/') LIMIT 1",
+                        &[&id],
+                    )
+                    .await?
+                    .is_none()
+            {
+                return Err(StoreError::Conflict);
+            }
+            Append::EncryptedPush
+        } else {
+            mode
+        };
         let (mut result, outcome) = self
             .append_batch(&tx, ws, &id, records, identity, mode)
             .await?;

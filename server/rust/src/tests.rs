@@ -1,3 +1,5 @@
+mod encrypted_dataset;
+
 use std::fs;
 
 use axum::{
