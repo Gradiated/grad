@@ -55,10 +55,15 @@ pub(crate) async fn eligible(tx: &Transaction<'_>, key: &str) -> Result<bool, St
                     "SELECT FROM grad_jobs j
                 WHERE workspace_id=$1 AND id=$2
                   AND ((finished_at IS NOT NULL AND kind IN ('dataset','import'))
-                    OR (kind='trainer' AND EXISTS (
+                    -- Match the partial indexes on trainer checkpoints and live release digests.
+                    OR (kind='trainer' AND (EXISTS (
                       SELECT FROM grad_artifacts WHERE workspace_id=$1 AND trainer_id=$2
-                        AND kind IN ('checkpoint','release') AND starts_with(storage_key,'/encrypted/v1/')
-                        AND attempt::text=$4 AND sha256=$5))
+                        AND kind='checkpoint' AND attempt::text=$4 AND sha256=$5
+                        AND starts_with(storage_key,'/encrypted/v1/'))
+                    OR EXISTS (
+                      SELECT FROM grad_artifacts WHERE workspace_id=$1 AND trainer_id=$2
+                        AND kind='release' AND expired_at IS NULL AND attempt::text=$4 AND sha256=$5
+                        AND starts_with(storage_key,'/encrypted/v1/'))))
                     OR (kind='train' AND EXISTS (
                     SELECT FROM grad_artifacts WHERE workspace_id=$1 AND run_id=$2 AND kind='checkpoint'
                       AND ((storage_key=$3 AND expired_at IS NOT NULL AND NOT best AND NOT final)

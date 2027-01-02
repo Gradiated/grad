@@ -154,8 +154,8 @@ This is a release blocker for enabling the writer.
 
 Checkpoint expiry records immutable references for trusted reconciliation.
 On versioned stores, published encrypted run and interactive trainer
-checkpoints and trainer exports qualify only the staging key matching the
-recorded workspace, job, attempt and digest for legacy version cleanup.
+checkpoints and live trainer exports qualify only the staging key matching
+the recorded workspace, job, attempt and digest for legacy version cleanup.
 The orphan and live-reference checks still apply. Version purge waits for
 the run or trainer to finish. Unpublished uploads need separate cleanup.
 

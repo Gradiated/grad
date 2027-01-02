@@ -1728,9 +1728,23 @@ async fn trainer_state_and_exports_use_different_objects_for_the_same_upload() {
     {
         let mut connection = cloud.db().await.unwrap();
         let tx = connection.transaction().await.unwrap();
+        // An expired export alone is not evidence for purging a staged upload.
+        tx.execute(
+            "UPDATE grad_artifacts SET expired_at=now() WHERE kind='release'",
+            &[],
+        )
+        .await
+        .unwrap();
         // Isolate the export from the save of the same bytes.
         tx.execute(
             "UPDATE grad_artifacts SET trainer_id=NULL WHERE kind='checkpoint'",
+            &[],
+        )
+        .await
+        .unwrap();
+        assert!(!crate::purge::eligible(&tx, &stage).await.unwrap());
+        tx.execute(
+            "UPDATE grad_artifacts SET expired_at=NULL WHERE kind='release'",
             &[],
         )
         .await

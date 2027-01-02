@@ -683,13 +683,15 @@ permissions. Test with disposable data before enabling this irreversible mode.
 
 After a successful S3 delete, maintenance queues eligible keys. The worker
 checks the workspace against dataset deletion records, expired evaluations,
-retired training media,
-finished dataset and import job outputs or expired intermediate run
-checkpoints. It locks and checks references again, requires a current delete
+retired training media, finished dataset and import job outputs or expired
+intermediate run checkpoints. For encrypted checkpoints and live trainer
+exports it can also retire the separate job staging key under `ws/` once
+the job finishes. The workspace, job, attempt and digest must match the
+published record. It locks and checks references again, requires a current delete
 marker before deleting any data versions and verifies the exact key afterward.
 A reused key with a live version blocks deletion. Released artifacts and best
 and final checkpoints are excluded. Objects deleted before activation, all
-staged uploads and files without ownership evidence keep the
+staged files under `uploads/` and files without ownership evidence keep the
 bucket lifecycle. Orphan scans still control when untracked files are found.
 
 Monitor nonzero exits and the age of the oldest queued request in
@@ -701,9 +703,9 @@ listings without a safe continuation require investigation. Failed keys
 retry after five minutes.
 
 By default, more than 1,000 queued keys stops the worker. Requests waiting
-on unfinished training runs are excluded. Before raising the threshold,
-verify the backlog against expected deletions and compare logged key hashes
-with the database. For a reviewed recovery, set `versionPurgeQueueLimit`
+on unfinished training runs and interactive trainers are excluded. Before
+raising the threshold, verify the backlog against expected deletions and
+compare logged key hashes with the database. For a reviewed recovery, set `versionPurgeQueueLimit`
 in Helm or `GRAD_VERSION_PURGE_QUEUE_LIMIT` on the worker to a finite
 integer from 1 to 100000 covering the verified backlog. The next invocation
 can drain existing requests without database edits. This does not change
@@ -724,7 +726,15 @@ to a separate Secret containing `database-url`. The worker needs SELECT,
 DELETE and UPDATE (retry_at) on `grad_version_purge`, plus read access to
 the ownership and reference columns queried in `server/store/src/purge.rs`
 and `server/store/src/referenced.sql`. Do not reuse the API or migration
-role. Bind the S3 identity to `<release>-version-purge`. With chart-managed
+role.
+
+Before switching the pinned purge image, grant the dedicated purge role
+`SELECT (trainer_id, attempt) ON grad_artifacts` in addition to its existing
+column grants. Verify the same access for the API collector before upgrading
+it. PostgreSQL checks these columns for every job key, even with encrypted
+writes disabled. No access to artifact manifests or key material is needed.
+
+Bind the S3 identity to `<release>-version-purge`. With chart-managed
 networking, configure `networkPolicy.workerDnsTo` and explicit
 `networkPolicy.versionPurgeEgress` destinations and ports for PostgreSQL,
 Pod Identity and S3. With external networking, enforce equivalent isolation.
@@ -733,7 +743,7 @@ The worker retries hidden versions while a temporary reference exists.
 A live replacement retires the stale request without erasing any versions.
 Never grant the worker access to `uploads/`. A presigned PUT can replace a
 staged file between the age check and the ordinary S3 delete. The delete
-can hide that replacement. The worker excludes all staged uploads from
+can hide that replacement. The worker excludes all files under `uploads/` from
 permanent deletion, even after a completed import. The ordinary orphan
 sweep defaults to seven days. Configure bucket lifecycle expiration for
 noncurrent versions separately. Workspace retention does not shorten it.
