@@ -1,4 +1,6 @@
 # `grad` Python SDK Cookbook
+[Small-model paper experiments](papers.md) cover Dr. GRPO, DAPO and GKD on interactive trainers.
+
 
 Runnable, self-contained recipes for RL, multi-turn tool agents, MCP, context compaction, on-policy distillation, preference learning, external harness proxying, multimodal training, and RL numerics verification.
 
