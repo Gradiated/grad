@@ -95,7 +95,8 @@ until workers can restore encrypted checkpoints. In these tests, training
 results, artifact imports, trainer exports and
 run, trainer and device checkpoints store immutable references in
 `grad_artifacts.storage_key`. The same pending entries protect model uploads.
-Sequential checkpoint retries reuse the existing version. Racing uploads
+A trainer retry at the same sequence reuses the first live checkpoint
+even if repacking produces different bytes. Racing uploads
 can still leave a pending entry for reconciliation. The catalog digest and
 size describe the actual bundle. The port buffers whole objects. On this
 store, worker tickets for published bundles over 64 MiB return HTTP 422.
@@ -105,8 +106,8 @@ tickets with `X-Grad-Device-Checkpoint: 1` so this store rejects oversized
 checkpoints before issuing a PUT URL. The CLI keeps the local recovery
 file. Older clients or servers can still stage the file before rejection.
 Checkpoint publication checks the staged size before reading the bytes.
-Model imports apply the 64 MiB limit to the repacked output because
-the importer can remove files from the original archive.
+For both device and registered worker results, the 64 MiB limit applies
+to the repacked model. The importer can remove files from the original archive.
 Oversized results fail completed training jobs, exports and artifact imports
 without retrying. A budget or balance stop retains its status and reason
 when the optional final bundle is too large. A staged size or digest mismatch

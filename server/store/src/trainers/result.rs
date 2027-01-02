@@ -55,15 +55,17 @@ impl Store {
                        AND (expired_at IS NOT NULL OR coalesce(expires_at<=clock_timestamp(),false)))",
                     &[&workspace,&id,&int(request,"seq")?,&(request["reason"]=="close")],
                 ).await? {
-                    // A close can replace an expired save at the same sequence
-                    // with different bytes. Match the replay before its digest.
+                    // Repacking can change the bytes without changing the state.
+                    // The first live save owns this sequence and its digest.
                     if row.try_get::<_, bool>(3)? && request["reason"] != "close" {
                         return Err(StoreError::CheckpointExpired);
                     }
-                    if row.try_get::<_,&str>(1)? != sha {
-                        return Err(StoreError::InvalidFilter);
-                    }
-                    return Ok(Blob { key: row.try_get(0)?, pending: None, sha: sha.into(), size: row.try_get(2)? });
+                    return Ok(Blob {
+                        key: row.try_get(0)?,
+                        pending: None,
+                        sha: row.try_get(1)?,
+                        size: row.try_get(2)?,
+                    });
                 }
             }
             let size = self.objects()?.head(&key).await? as i64;
@@ -150,19 +152,17 @@ impl Store {
             VALUES($1,$2,'checkpoint',$3,$4,$5,'trainer',$6,$7,$8,$9,$10,$11,now()+$12::bigint*interval '1 second',now())
             ON CONFLICT(trainer_id,trainer_seq) WHERE kind='checkpoint' AND trainer_id IS NOT NULL DO UPDATE SET id=a.id
             RETURNING jsonb_build_object('checkpoint_id',id,'step',step,'expires_at',expires_at,'name',manifest->'name','metadata',manifest->'user_metadata'),storage_key,
-                sha256, expired_at IS NOT NULL OR coalesce(expires_at<=clock_timestamp(),false),
+                expired_at IS NOT NULL OR coalesce(expires_at<=clock_timestamp(),false),
                 coalesce(manifest->>'reason'='close',false)",
             &[&new_id("ckpt"),&ws,&id,&seq,&text(&trainer,"model")?,&blob.key,&blob.sha,&blob.size,&manifest,&int(body,"attempt")?,&step,&ttl]).await?;
-        if self.model_writer().is_some() {
-            if row.try_get::<_, bool>(3)?
-                || (row.try_get::<_, bool>(4)? && body["reason"] != "close")
-            {
-                return Err(StoreError::CheckpointExpired);
-            }
-            if row.try_get::<_, &str>(2)? != blob.sha {
-                return Err(StoreError::InvalidFilter);
-            }
+        if self.model_writer().is_some()
+            && (row.try_get::<_, bool>(2)?
+                || (row.try_get::<_, bool>(3)? && body["reason"] != "close"))
+        {
+            return Err(StoreError::CheckpointExpired);
         }
+        // A concurrent save may have won the sequence while this one staged.
+        // Leave the losing upload's cleanup intent intact.
         if let Some(object) = blob.pending {
             object.publish_if_stored(&tx, row.try_get(1)?).await?;
         }

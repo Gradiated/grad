@@ -630,11 +630,7 @@ impl Store {
         key: &str,
         bytes: u64,
     ) -> Result<(), StoreError> {
-        if let Err(err) = self.check_model_upload_size(bytes) {
-            return self
-                .finish(claim, "failed", Some(&err.to_string()), None, None)
-                .await;
-        }
+        // This is import input. Only the repacked model goes to encrypted storage.
         let mut payload = crate::device::result_payload(
             &claim.id,
             text(&claim.config, "name")?,

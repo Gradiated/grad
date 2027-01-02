@@ -712,7 +712,7 @@ impl Store {
                     if crate::workspace_objects::model_size(bytes).is_err() {
                         status = "failed";
                         error = Some("Encrypted artifacts must be between 1 byte and 64 MiB.");
-                        payload["artifact"]["error_code"] = json!("invalid_artifact_size");
+                        payload["artifact"]["error_code"] = json!("invalid_artifact");
                         break 'model;
                     }
                     match self

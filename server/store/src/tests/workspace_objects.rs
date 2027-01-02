@@ -1332,7 +1332,7 @@ async fn model_uploads_and_promotion_bind_each_kind_to_the_catalog() {
 }
 
 #[tokio::test]
-async fn device_import_checks_the_repacked_model_size() {
+async fn device_and_registered_imports_check_the_repacked_model_size() {
     let Some(db) = Database::new().await else {
         return;
     };
@@ -1342,43 +1342,80 @@ async fn device_import_checks_the_repacked_model_size() {
         .clone()
         .with_encrypted_model_writes(Arc::new(Memory::default()))
         .unwrap();
-    for (run, name, oversized) in [
-        ("run_012345678901234567890123", "repacked", false),
-        ("run_112345678901234567890123", "oversized", true),
+    // Model an oversized archive with a small or oversized importer output.
+    let input = "a".repeat(64);
+    let stage = format!("uploads/{}/{input}", crate::workspace_key(WS));
+    let large = 64 * 1024 * 1024 + 1;
+    for (name, oversized) in [
+        ("device", false),
+        ("oversized", true),
+        ("registered", false),
     ] {
-        let config = json!({
-            "name": name, "recipe_kind": "sft", "model": "tiny", "adapter": {"kind":"lora"}
-        });
-        cloud
-            .report_device(
-                WS,
-                crate::device::DeviceReport {
-                    id: run,
-                    identity: "owner",
-                    project: None,
-                    digest: "abc",
-                    steps: 4,
-                    offset: 0,
-                    metrics: &[],
-                    status: "completed",
-                    config: &config,
-                },
-            )
-            .await
-            .unwrap();
-        // The device archive can exceed the limit before repacking.
-        let input = "a".repeat(64);
-        cloud
-            .save_device_model(
-                WS,
-                "owner",
-                run,
-                &input,
-                &format!("uploads/{}/{input}", crate::workspace_key(WS)),
-                64 * 1024 * 1024 + 1,
-            )
-            .await
-            .unwrap();
+        if name == "registered" {
+            let worker = cloud
+                .register_worker(WS, "owner", "lab", "synthetic")
+                .await
+                .unwrap();
+            let id = worker["id"].as_str().unwrap();
+            cloud
+                .push_records(WS, "train", &[json!({"prompt":"one"})], json!({}), None)
+                .await
+                .unwrap();
+            let ds = cloud
+                .dataset_records(WS, "train", None)
+                .await
+                .unwrap()
+                .unwrap();
+            let mut cfg = super::plan(name);
+            cfg["assignment"] = json!(id);
+            cfg["owner"] = json!("owner");
+            cfg["price_per_million_tokens"] = json!(0.0);
+            let run = cloud.create_run(WS, &ds, &cfg, None, None).await.unwrap();
+            let request = json!({"worker_id":id, "worker_key":format!("registered:{id}"),"attempt":1,"lease_seconds":120});
+            cloud
+                .claim_training(&cloud.worker_claim(&request).unwrap())
+                .await
+                .unwrap()
+                .unwrap();
+            let lease = cloud
+                .training_lease(run["id"].as_str().unwrap(), &request)
+                .await
+                .unwrap();
+            cloud
+                .complete_private(&lease, &input, &stage, large)
+                .await
+                .unwrap();
+        } else {
+            let run = if oversized {
+                "run_112345678901234567890123"
+            } else {
+                "run_012345678901234567890123"
+            };
+            let config = json!({
+                "name": name, "recipe_kind": "sft", "model": "tiny", "adapter": {"kind":"lora"}
+            });
+            cloud
+                .report_device(
+                    WS,
+                    crate::device::DeviceReport {
+                        id: run,
+                        identity: "owner",
+                        project: None,
+                        digest: "abc",
+                        steps: 4,
+                        offset: 0,
+                        metrics: &[],
+                        status: "completed",
+                        config: &config,
+                    },
+                )
+                .await
+                .unwrap();
+            cloud
+                .save_device_model(WS, "owner", run, &input, &stage, large)
+                .await
+                .unwrap();
+        }
         let data = b"synthetic repacked model";
         let sha = hash(data);
         let req = json!({"worker_id":"w","worker_key":"key","attempt":1,"status":"completed",
@@ -1401,10 +1438,7 @@ async fn device_import_checks_the_repacked_model_size() {
                 .unwrap();
             let result = cloud.import_complete(job, &req).await.unwrap();
             assert_eq!(result["status"], "failed");
-            assert_eq!(
-                result["artifact_import"]["error_code"],
-                "invalid_artifact_size"
-            );
+            assert_eq!(result["artifact_import"]["error_code"], "invalid_artifact");
             assert!(result["artifact"].is_null());
             continue;
         }
@@ -1479,6 +1513,29 @@ async fn device_recovery_checks_ownership_and_imports_publish_separate_objects()
         .await
         .unwrap();
     let ckpt = checkpoint["id"].as_str().unwrap();
+    // Completion pins the recovery point independently of a later retry.
+    cloud
+        .report_device(
+            WS,
+            DeviceReport {
+                id,
+                identity: "owner",
+                project: None,
+                digest: "abc",
+                steps: 4,
+                offset: 0,
+                metrics: &[],
+                status: "completed",
+                config: &json!({"name":"flowers","recipe_kind":"sft","model":"tiny"}),
+            },
+        )
+        .await
+        .unwrap();
+    cloud.db().await.unwrap().query_one(
+        "SELECT FROM grad_artifacts WHERE id=$1 AND final AND expires_at IS NULL AND device_pin_expires_at IS NOT NULL",
+        &[&ckpt],
+    ).await.unwrap();
+    objects.delete(&stage).await.unwrap();
     let mut held = Vec::new();
     for _ in 1..cloud.pool.status().max_size {
         held.push(cloud.db().await.unwrap());
@@ -1596,6 +1653,27 @@ async fn trainer_state_and_exports_use_different_objects_for_the_same_upload() {
         .unwrap();
     let replay = cloud.save_trainer_state("trainer", &req).await.unwrap();
     assert_eq!(first["checkpoint_id"], replay["checkpoint_id"]);
+    // Repacking the same state can produce a different archive at the same sequence.
+    let mut repacked = req.clone();
+    repacked["upload_id"] = json!(hash(b"rebundled state"));
+    for reason in ["park", "close"] {
+        repacked["reason"] = json!(reason);
+        assert_eq!(
+            cloud
+                .save_trainer_state("trainer", &repacked)
+                .await
+                .unwrap(),
+            first
+        );
+    }
+    assert_eq!(port.stored.lock().unwrap().len(), 1);
+    client
+        .query_one(
+            "SELECT FROM grad_artifacts WHERE id=$1 AND sha256=$2",
+            &[&first["checkpoint_id"].as_str().unwrap(), &sha],
+        )
+        .await
+        .unwrap();
     cloud
         .trainer_result("trainer", Some(1), None, &req)
         .await
@@ -1953,10 +2031,7 @@ async fn oversized_training_and_import_results_are_terminal_without_publication(
     let result = store.import_complete(job, &req).await.unwrap();
     assert_eq!(result["status"], "failed");
     assert!(result["artifact"].is_null());
-    assert_eq!(
-        result["artifact_import"]["error_code"],
-        "invalid_artifact_size"
-    );
+    assert_eq!(result["artifact_import"]["error_code"], "invalid_artifact");
     let mut invalid = payload;
     invalid["artifact"]["name"] = json!("mismatch");
     store.queue_import(WS, &invalid, None).await.unwrap();
