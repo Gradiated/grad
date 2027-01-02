@@ -196,7 +196,7 @@ fn run_file(a: &RunSpecArgs) -> CliResult<RunFile> {
     }
     for s in &a.set {
         let (k, v) = trainfile::parse_set(s)?;
-        trainfile::set_path(p, &k, v);
+        trainfile::apply_set(&mut rf, &k, v)?;
     }
     if a.split.is_some() || a.eval_fraction.is_some() {
         let mut split = rf.split.take().unwrap_or_else(|| json!({}));
