@@ -63,7 +63,8 @@ class ResourceWaitTests(unittest.TestCase):
     def test_final_read_cannot_retry(self) -> None:
         path = "GET /v1/runs/run_1"
         queued = fixture("python-run-queued.json")
-        for reply in (queued, problem(408, "timeout"), problem(503, "busy"), timed_out(), problem(401, "unauthorized")):
+        corrupt = Reply(body=b"broken", headers={"content-encoding": "gzip"})
+        for reply in (queued, problem(408, "timeout"), problem(503, "busy"), timed_out(), problem(401, "unauthorized"), corrupt):
             client, sender, clock = make_client({path: [queued, reply, fixture("python-run-completed.json")]}, timeout=0.4)
             login = CliLogin("https://api.test", "work", "fixture")
             login._save(("grada_cached", 300), time.monotonic())

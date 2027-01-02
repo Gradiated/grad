@@ -105,7 +105,8 @@ export class DecisionModel<S, T extends Record<string, unknown> = Infer<S> & Rec
    * Answer your schema's questions about `x`: text, a JSON object or an array such as chat messages.
    * Throws ModelNotFound, ContractMismatch, RateLimited, Unavailable (DeadlineExceeded past the
    * inference timeout) or InvalidInput, unless `default` is given. Credential checks
-   * run before that timeout. A training-only CLI login raises `api_key_required`
+   * run before that timeout. If loading credentials times out, the supplied
+   * default applies. A confirmed training-only CLI login raises `api_key_required`
    * even when a default is provided.
    */
   async decide(x: unknown, options: DecideOptions<T> = {}): Promise<DecisionResult<T>> {

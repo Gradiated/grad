@@ -120,11 +120,15 @@ impl Poller {
             }
             Some(remaining) => tokio::time::timeout(remaining, request)
                 .await
-                .map_err(|_| self.timeout_error(what, id, status))??,
-            None => request.await?,
+                .map_err(|_| self.timeout_error(what, id, status))?,
+            None => request.await,
         };
+        if !grace.is_zero() && matches!(result, Err(Error::LoginUnavailable)) {
+            return Err(self.timeout_error(what, id, status));
+        }
+        let value = result?;
         self.errors = 0;
-        Ok(result)
+        Ok(value)
     }
 
     /// Handle a poll error: Ok(()) to retry later, Err to give up.
@@ -770,18 +774,16 @@ impl Datasets<'_> {
     }
 
     /// Wait for a scoring job and return the dataset whose version
-    /// `scored_dataset_version` carries the scores.
+    /// `scored_dataset_version` carries the scores. The wait timeout applies
+    /// to scoring. Once complete, the dataset fetch uses normal request limits.
     pub async fn wait_scored(
         &self,
         id: &str,
         opts: &WaitOptions,
         on_progress: impl FnMut(&EvalRun),
     ) -> Result<(EvalRun, Dataset)> {
-        let mut poll = Poller::new(opts);
-        let ev = self.c.evals().poll_eval(id, &mut poll, on_progress).await?;
-        let dataset = poll
-            .read("eval", id, "completed", self.get(&ev.task_source.dataset))
-            .await?;
+        let ev = self.c.evals().wait(id, opts, on_progress).await?;
+        let dataset = self.get(&ev.task_source.dataset).await?;
         Ok((ev, dataset))
     }
 
@@ -2977,18 +2979,9 @@ impl Evals<'_> {
         &self,
         id: &str,
         opts: &WaitOptions,
-        on_progress: impl FnMut(&EvalRun),
-    ) -> Result<EvalRun> {
-        self.poll_eval(id, &mut Poller::new(opts), on_progress)
-            .await
-    }
-
-    async fn poll_eval(
-        &self,
-        id: &str,
-        poll: &mut Poller,
         mut on_progress: impl FnMut(&EvalRun),
     ) -> Result<EvalRun> {
+        let mut poll = Poller::new(opts);
         let mut status = String::from("unknown");
         loop {
             match poll

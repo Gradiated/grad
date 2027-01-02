@@ -486,14 +486,17 @@ async fn deadline_sleep_observes_dataset_readiness_after_import() {
 
 #[tokio::test]
 async fn final_status_check_does_not_replay_a_rejected_login() {
-    let calls = AtomicUsize::new(0);
-    let srv = MockServer::start(move |_| {
-        if calls.fetch_add(1, Ordering::SeqCst) == 0 {
-            Reply::json(200, run_json("r", "queued"))
-        } else {
-            Reply::problem(401, "unauthorized", "login expired")
-        }
-    });
+    let rejection_server = || {
+        let calls = AtomicUsize::new(0);
+        MockServer::start(move |_| {
+            if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                Reply::json(200, run_json("r", "queued"))
+            } else {
+                Reply::problem(401, "unauthorized", "login expired")
+            }
+        })
+    };
+    let srv = rejection_server();
     let c = Client::builder()
         .ignore_env(true)
         .ignore_config_file(true)
@@ -504,12 +507,52 @@ async fn final_status_check_does_not_replay_a_rejected_login() {
         })
         .build()
         .unwrap();
-    let opts = WaitOptions::default().timeout(Duration::from_millis(100));
+    let opts = WaitOptions {
+        max_transient_errors: 0,
+        ..WaitOptions::default().timeout(Duration::from_millis(100))
+    };
     assert!(matches!(
         c.runs().wait("r", &opts).await,
-        Err(Error::Authentication(_))
+        Err(Error::WaitTimeout { status, .. }) if status == "queued"
     ));
     assert_eq!(srv.count("GET", "/v1/runs/r"), 2);
+
+    // An ordinary API key cannot be renewed, so its rejection is definitive.
+    let keyed = rejection_server();
+    assert!(matches!(
+        client(&keyed.url).runs().wait("r", &opts).await,
+        Err(Error::Authentication(_))
+    ));
+}
+
+#[tokio::test]
+async fn wait_scored_fetches_the_dataset_after_a_final_poll_completion() {
+    let calls = AtomicUsize::new(0);
+    let srv = MockServer::start(move |r| match r.path() {
+        "/v1/evals/e" => {
+            let done = calls.fetch_add(1, Ordering::SeqCst) > 0;
+            Reply::json(
+                200,
+                json!({
+                    "id": "e", "mode": "score",
+                    "status": if done { "completed" } else { "running" },
+                    "task_source": {"kind":"dataset", "dataset":"logs", "version":3},
+                    "scored_dataset_version": if done { Some(4) } else { None },
+                }),
+            )
+        }
+        "/v1/datasets/logs" => Reply::json(200, json!({"name":"logs", "version":4})),
+        _ => Reply::problem(404, "unexpected", r.path()),
+    });
+    let opts = WaitOptions::default().timeout(Duration::from_millis(100));
+    let (ev, dataset) = client(&srv.url)
+        .datasets()
+        .wait_scored("e", &opts, |_| {})
+        .await
+        .unwrap();
+    assert_eq!(ev.scored_dataset_version, Some(dataset.version));
+    assert_eq!(srv.count("GET", "/v1/evals/e"), 2);
+    assert_eq!(srv.count("GET", "/v1/datasets/logs"), 1);
 }
 
 #[tokio::test]

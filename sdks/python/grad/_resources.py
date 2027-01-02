@@ -153,6 +153,10 @@ class _Resource:
                         return fetch()
                 except TRANSIENT as exc:
                     raise PollExpired from exc
+                except InvalidResponseError as exc:
+                    if isinstance(exc.__cause__, httpx.DecodingError):
+                        raise PollExpired from exc
+                    raise
                 except GradAPIError as exc:
                     if exc.status == 408:
                         raise PollExpired from exc

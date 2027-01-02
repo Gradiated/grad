@@ -709,10 +709,13 @@ impl Transport {
                     if status == StatusCode::UNAUTHORIZED
                         && req.auth
                         && !req.absolute
-                        && self.allow_login_replay
                         && !refreshed_after_401
                     {
                         if let Some(refresher) = &self.token_refresher {
+                            if !self.allow_login_replay {
+                                // A final poll has no budget for renewal and replay.
+                                return Err(Error::LoginUnavailable);
+                            }
                             refreshed_after_401 = true;
                             match (refresher.refresh)(true, sent_token.clone()).await {
                                 Ok(Some(fresh))
