@@ -528,6 +528,38 @@ async fn check_intent_contention(table_lock: bool) {
 }
 
 #[tokio::test]
+async fn outer_staging_timeout_discards_the_blocked_intent_connection() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    db.store.migrate().await.unwrap();
+    let store = db
+        .store
+        .clone()
+        .with_encrypted_model_writes(Arc::new(Memory::default()))
+        .unwrap();
+    let pool = store.intent_pool.as_ref().unwrap();
+    // Warm the connection so the outer deadline expires inside the INSERT.
+    drop(pool.get().await.unwrap());
+    assert_eq!(pool.status().size, 1);
+    let mut client = store.db().await.unwrap();
+    let tx = client.transaction().await.unwrap();
+    tx.batch_execute("LOCK TABLE grad_content_cleanup IN ACCESS EXCLUSIVE MODE")
+        .await
+        .unwrap();
+    let result = bounded_model_io(
+        std::time::Duration::from_millis(200),
+        store.stage_workspace_object(WS, ObjectKind::Checkpoint, vec![1]),
+    )
+    .await;
+    assert!(matches!(result, Err(StoreError::Unavailable)));
+    assert_eq!(pool.status().size, 0);
+    tx.rollback().await.unwrap();
+    drop(client);
+    db.cleanup().await;
+}
+
+#[tokio::test]
 async fn busy_model_intent_keeps_the_staged_version_for_reconciliation() {
     let Some(db) = Database::new().await else {
         return;
@@ -1862,6 +1894,21 @@ async fn device_recovery_checks_ownership_and_imports_publish_separate_objects()
         step: 1,
         upload_id: sha.clone(),
     };
+    // A missing file would fail HEAD. Saturation must reject a cloned
+    // store before any lookup, without using another fixture's capacity.
+    let full = cloud.staging_slots.try_acquire_many(4).unwrap();
+    let missing = hash(b"not staged");
+    let mut absent = backup();
+    absent.upload_id = missing.clone();
+    assert!(matches!(
+        cloud
+            .clone()
+            .save_device_checkpoint(WS, absent, &format!("uploads/{WS}/{missing}"))
+            .await,
+        Err(StoreError::Unavailable)
+    ));
+    assert_eq!(staging_slots().available_permits(), 4);
+    drop(full);
     // The shared staging endpoint accepts archives larger than a checkpoint.
     std::fs::OpenOptions::new()
         .write(true)
@@ -1883,6 +1930,7 @@ async fn device_recovery_checks_ownership_and_imports_publish_separate_objects()
         .save_device_checkpoint(WS, backup(), &stage)
         .await
         .unwrap();
+    assert_eq!(checkpoint["size_bytes"], data.len());
     let ckpt = checkpoint["id"].as_str().unwrap();
     // Completion pins the recovery point independently of a later retry.
     cloud

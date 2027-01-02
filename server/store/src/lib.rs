@@ -153,6 +153,7 @@ pub struct Store {
     blob_dir: Option<PathBuf>,
     objects: Option<Objects>,
     encrypt_model_writes: bool,
+    staging_slots: std::sync::Arc<tokio::sync::Semaphore>,
     workspace_objects: Option<std::sync::Arc<dyn workspace_objects::WorkspaceObjects>>,
     queue_version_purge: bool,
     /// Where maintenance's next batches start: pending datasets, unclaimed folds.
@@ -204,6 +205,7 @@ impl Store {
             blob_dir: None,
             objects: None,
             encrypt_model_writes: false,
+            staging_slots: workspace_objects::staging_slots(),
             workspace_objects: None,
             queue_version_purge: false,
             fold_cursor: Default::default(),

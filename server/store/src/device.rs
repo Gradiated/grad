@@ -331,20 +331,20 @@ impl Store {
             }
         }
         let objects = self.objects()?;
-        let size = objects.head(staged).await?;
-        let (key, pending) = if self.model_writer().is_some() {
+        let (key, size, pending) = if self.model_writer().is_some() {
             if staged != format!("uploads/{}/{sha}", crate::workspace_key(ws)) {
                 return Err(StoreError::InvalidRecord);
             }
             let object = self
-                .stage_model_upload(ws, ObjectKind::Checkpoint, staged, &sha, size as i64)
+                .stage_model_upload(ws, ObjectKind::Checkpoint, staged, &sha, None)
                 .await?;
-            (object.key().to_owned(), Some(object))
+            (object.key().to_owned(), object.bytes, Some(object))
         } else {
+            let size = objects.head(staged).await?;
             let key = crate::queue::job_blob(ws, &run, 1, &sha);
             objects.copy(staged, &key).await?;
             objects.verify_release(&key, &digest, size).await?;
-            (key, None)
+            (key, size as i64, None)
         };
         let mut client = self.db().await?;
         let tx = client.transaction().await?;
@@ -362,7 +362,7 @@ impl Store {
             VALUES($1,$2,'checkpoint',$3,1,$4,$5,'sft',$6,$7,$8,'{}',now(),now()+make_interval(days=>$9))
             ON CONFLICT(run_id,attempt,step) WHERE kind='checkpoint' DO UPDATE SET step=excluded.step
               RETURNING id,sha256,expired_at IS NOT NULL OR coalesce(expires_at<=now(),false),storage_key",
-            &[&ws,&crate::new_id("ckpt"),&run,&step,&model,&key,&sha,&(size as i64),&ttl.clamp(1,365)]).await?.ok_or(StoreError::Conflict)?;
+            &[&ws,&crate::new_id("ckpt"),&run,&step,&model,&key,&sha,&size,&ttl.clamp(1,365)]).await?.ok_or(StoreError::Conflict)?;
         // Only a live checkpoint can acknowledge a duplicate step. An
         // expired row must never tell the CLI to discard recovery bytes.
         if row.try_get::<_, bool>(2)? {

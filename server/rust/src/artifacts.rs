@@ -79,7 +79,10 @@ impl Download {
             .artifact_key(ws, id)
             .await
             .map_err(|error| match error {
-                grad_store::StoreError::Unsupported => Problem::unsupported(
+                grad_store::StoreError::Unsupported => Problem::new(
+                    StatusCode::CONFLICT,
+                    "artifact_download_url_unavailable",
+                    "Download URL unavailable",
                     "A download URL is unavailable for this artifact. Use the authenticated /download endpoint.",
                 ),
                 other => other.into(),

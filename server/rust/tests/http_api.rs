@@ -1223,6 +1223,20 @@ async fn publish_and_download(api: &Api, store: &Store, dir: &std::path::Path, r
         )
     );
     assert_eq!(file.bytes().await.unwrap(), bundle);
+
+    // A private reference must never be signed or turned into a local ticket.
+    store.db().await.unwrap().execute(
+        "UPDATE grad_artifacts SET storage_key='/encrypted/v1/synthetic' WHERE id=$1 AND kind='release'",
+        &[&artifact["id"].as_str().unwrap()],
+    ).await.unwrap();
+    let problem = data(
+        api.request(Method::GET, "/v1/artifacts/smoke@latest/download-url"),
+        409,
+    )
+    .await;
+    assert_eq!(problem["code"], "artifact_download_url_unavailable");
+    assert!(problem["detail"].as_str().unwrap().contains("/download"));
+    assert!(problem.get("url").is_none());
 }
 
 #[cfg(unix)]
