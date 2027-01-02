@@ -1491,7 +1491,7 @@ fn export_files_are_bound_to_the_workspace_job_and_attempt() {
 }
 
 #[tokio::test]
-async fn legacy_history_read_recognizes_s3_timeouts_even_after_retry() {
+async fn legacy_history_read_recognizes_s3_transport_failures_after_retry() {
     use object_store::aws::AmazonS3Builder;
     use std::time::Duration;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -1511,10 +1511,33 @@ async fn legacy_history_read_recognizes_s3_timeouts_even_after_retry() {
     let builder = builder
         .with_proxy_url("http://127.0.0.1:9")
         .with_proxy_excludes("127.0.0.1");
-    for (encrypted, retries) in [(true, 0), (false, 0), (true, 1)] {
+    let accept = || async {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut lines = BufReader::new(&mut socket).lines();
+        while lines
+            .next_line()
+            .await
+            .unwrap()
+            .is_some_and(|s| !s.is_empty())
+        {}
+        socket
+    };
+    #[derive(Debug, Clone, Copy)]
+    enum Retry {
+        None,
+        Stall,
+        Disconnect,
+    }
+    for (encrypted, retry) in [
+        (true, Retry::None),
+        (false, Retry::None),
+        (true, Retry::Stall),
+        (true, Retry::Disconnect),
+        (false, Retry::Disconnect),
+    ] {
         let objects = crate::Objects::s3(
             builder.clone().with_retry(object_store::RetryConfig {
-                max_retries: retries,
+                max_retries: usize::from(!matches!(retry, Retry::None)),
                 ..Default::default()
             }),
             None,
@@ -1522,14 +1545,7 @@ async fn legacy_history_read_recognizes_s3_timeouts_even_after_retry() {
         .unwrap();
         // Keep the connection open with one byte still missing.
         let serve = async {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let mut lines = BufReader::new(&mut socket).lines();
-            while lines
-                .next_line()
-                .await
-                .unwrap()
-                .is_some_and(|s| !s.is_empty())
-            {}
+            let mut socket = accept().await;
             socket
                 .write_all(
                     concat!(
@@ -1540,12 +1556,14 @@ async fn legacy_history_read_recognizes_s3_timeouts_even_after_retry() {
                 )
                 .await
                 .unwrap();
-            // Stall the retry before headers so the client's retry wrapper
-            // reports the final error instead of the original response body.
-            let retry = if retries == 1 {
-                Some(listener.accept().await.unwrap())
-            } else {
-                None
+            // The final GET fails before headers, through the retry wrapper.
+            let retry = match retry {
+                Retry::None => None,
+                Retry::Stall => Some(accept().await),
+                Retry::Disconnect => {
+                    drop(accept().await);
+                    None
+                }
             };
             (socket, retry)
         };
@@ -1556,9 +1574,9 @@ async fn legacy_history_read_recognizes_s3_timeouts_even_after_retry() {
         .await
         .unwrap();
         if encrypted {
-            assert!(matches!(result, Err(StoreError::Unavailable)));
+            assert!(matches!(result, Err(StoreError::Unavailable)), "{retry:?}");
         } else {
-            assert!(matches!(result, Err(StoreError::Storage)));
+            assert!(matches!(result, Err(StoreError::Storage)), "{retry:?}");
         }
     }
 }

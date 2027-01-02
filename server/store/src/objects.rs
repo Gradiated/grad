@@ -275,8 +275,8 @@ fn history_failure(error: object_store::Error) -> Failure {
 
     let mut cause = error.source();
     while let Some(e) = cause {
-        // Match object_store's retryable GET failures. Before response headers
-        // its transparent retry wrapper can expose reqwest directly.
+        // Only classify transport failures here. S3 status responses
+        // retain the normal storage error mapping.
         if let Some(http) = e.downcast_ref::<HttpError>() {
             if matches!(
                 http.kind(),
@@ -289,8 +289,10 @@ fn history_failure(error: object_store::Error) -> Failure {
             }
             break;
         }
+        // Before headers the retry wrapper can expose reqwest directly.
+        // A peer closing an established connection is a request error.
         if let Some(http) = e.downcast_ref::<reqwest::Error>() {
-            if http.is_timeout() || http.is_connect() {
+            if http.is_request() || http.is_timeout() || http.is_connect() {
                 return Failure::Store(StoreError::Unavailable);
             }
             break;

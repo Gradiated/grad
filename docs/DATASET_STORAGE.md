@@ -93,10 +93,12 @@ encoding, upload and publication. A push can commit after the default
 
 A transfer, catalog or PostgreSQL statement timeout during history reads
 or the projected-size check returns HTTP 503 even for long histories.
-A retryable S3 transport failure while reading a legacy part also returns
-503 on an encrypted push. Use bounded retries with backoff. A slow
-operation can keep hitting its individual timeout before the aggregate
-budget runs out.
+On encrypted pushes, a failed connection or a disconnect before response
+headers during a legacy S3 read also returns 503. An HTTP error response
+from S3 follows the normal storage error handling. Use bounded retries
+with backoff. If connection failures persist, check the endpoint, DNS and
+TLS configuration. A slow operation can keep hitting its individual
+timeout before the aggregate budget runs out.
 
 Appending neither compacts nor migrates earlier versions. Any pre-existing
 plaintext remains. New native Parquet parts keep increasing sequence numbers
