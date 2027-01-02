@@ -20,7 +20,8 @@ type BindActor = dyn Fn(&str) -> Arc<dyn WorkspaceObjects> + Send + Sync;
 pub(crate) struct Canary {
     workspace: String,
     dataset: String,
-    enroll: bool,
+    pub(super) enroll: bool,
+    pub(super) reads: tokio::sync::Semaphore,
     bind: Box<BindActor>,
 }
 
@@ -51,6 +52,8 @@ impl crate::Config {
             workspace: workspace.into(),
             dataset: dataset.into(),
             enroll,
+            // Leave six of the store's ten snapshot slots for ordinary reads.
+            reads: tokio::sync::Semaphore::new(4),
             bind: Box::new(bind),
         }));
         Ok(())
@@ -81,14 +84,14 @@ impl crate::AppState {
         &self,
         user: &crate::Principal,
         name: &str,
-    ) -> Result<(grad_store::Store, Option<bool>), StoreError> {
+    ) -> Result<(grad_store::Store, Option<&Canary>), StoreError> {
         let store = self.store.clone();
         let Some(canary) = self.canary_for(&user.workspace, name) else {
             return Ok((store, None));
         };
         Ok((
             store.with_workspace_objects((canary.bind)(&user.actor))?,
-            Some(canary.enroll),
+            Some(canary),
         ))
     }
 }

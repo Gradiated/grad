@@ -13693,7 +13693,8 @@ paths:
               schema:
                 $ref: "#/components/schemas/Problem"
         "503":
-          description: Dependency unavailable.
+          description: Dependency unavailable or the configured Cloud encryption canary has reached its concurrent
+            read limit. Retry with backoff.
           content:
             application/problem+json:
               schema:

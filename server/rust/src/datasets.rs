@@ -225,10 +225,21 @@ pub(super) async fn records(
     let ws = user.require("datasets:read")?;
     check_slug(&name)?;
     let page = q.page()?;
+    // Reserve capacity after resolving the name, before the shared snapshot limit.
+    let mut _canary_read = None;
     let dataset = state
         .store
         .page_records_with(ws, &name, page.version, |resolved| {
-            state.dataset_store(&user, resolved).map(|(store, _)| store)
+            let (store, canary) = state.dataset_store(&user, resolved)?;
+            if let Some(canary) = canary {
+                _canary_read = Some(
+                    canary
+                        .reads
+                        .try_acquire()
+                        .map_err(|_| StoreError::Unavailable)?,
+                );
+            }
+            Ok(store)
         })
         .await?
         .ok_or_else(|| missing(&name))?;
@@ -356,9 +367,9 @@ pub(super) async fn push(
     let metadata = Value::Object(body.metadata);
     let identity = (key, digest.as_deref());
     let (dataset, replayed) = match enrollment {
-        Some(enroll) => {
+        Some(canary) => {
             store
-                .push_canary_batch(ws, &name, &records, metadata, identity, enroll)
+                .push_canary_batch(ws, &name, &records, metadata, identity, canary.enroll)
                 .await?
         }
         None => {

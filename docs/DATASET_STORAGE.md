@@ -47,7 +47,10 @@ reserves one name in one workspace identified by its canonical UUID. Choose
 a new name outside the generated training snapshot namespace (`input-`
 followed by 48 hex digits). Start with an inline records push. Existing
 legacy and pre-created empty datasets are rejected. Reads by name and ID
-use the same encrypted reader.
+share a limit of four concurrent canary reads per server. Excess canary
+reads return HTTP 503 before fetching parts. Retry with backoff. This leaves
+six of the ten snapshot slots available to other datasets even when the
+private service stalls.
 
 Set enrollment to false to prevent new creation while retaining encrypted
 reads and appends. Keep the binding installed. Even while enrollment is

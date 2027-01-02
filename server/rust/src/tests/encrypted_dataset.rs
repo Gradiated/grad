@@ -14,6 +14,8 @@ const PATH: &str = "/v1/datasets/canary/records";
 struct Objects {
     saved: Mutex<Vec<(WorkspaceObject, ObjectVersion, Vec<u8>)>>,
     unavailable: AtomicBool,
+    stall_reads: AtomicBool,
+    read_started: tokio::sync::Notify,
 }
 
 impl WorkspaceObjects for Objects {
@@ -44,6 +46,10 @@ impl WorkspaceObjects for Objects {
         version: &'a ObjectVersion,
     ) -> BoxFuture<'a, Result<Vec<u8>, StoreError>> {
         Box::pin(async move {
+            if self.stall_reads.load(Ordering::Relaxed) {
+                self.read_started.notify_one();
+                return std::future::pending().await;
+            }
             self.saved
                 .lock()
                 .unwrap()
@@ -221,6 +227,25 @@ async fn exercise(url: String, schema: String) {
     let response = active.api(&by_id, Value::Null).await;
     assert_eq!(response.status(), 200);
     assert_eq!(data(response).await, page);
+
+    // Name and ID share the same limit across requests. Stalled canary
+    // fetches leave capacity for ordinary reads, and cancellation frees it.
+    {
+        use futures_util::{stream::FuturesUnordered, StreamExt};
+        port.stall_reads.store(true, Ordering::Relaxed);
+        let mut stalled = FuturesUnordered::new();
+        for path in [PATH, by_id.as_str(), PATH, by_id.as_str()] {
+            stalled.push(active.api(path, Value::Null));
+            tokio::select! {
+                _ = stalled.next() => panic!("expected a stalled canary read"),
+                _ = port.read_started.notified() => {}
+            }
+        }
+        port.stall_reads.store(false, Ordering::Relaxed);
+        assert_eq!(active.api(PATH, Value::Null).await.status(), 503);
+        assert_eq!(active.api(ordinary, Value::Null).await.status(), 200);
+    }
+    assert_eq!(active.api(&by_id, Value::Null).await.status(), 200);
 
     for path in [PATH, by_id.as_str()] {
         let other = Request::get(path)
