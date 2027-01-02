@@ -38,11 +38,31 @@ impl AppendIo {
     where
         StoreError: From<E>,
     {
+        self.wait_with_timeout(workspace_objects::TRANSFER_TIMEOUT, work)
+            .await
+    }
+
+    // Legacy storage has no encrypted-adapter deadline. Let the read use
+    // the remaining allowance, with the same minimum window as a new part.
+    fn legacy_timeout(&self) -> std::time::Duration {
+        self.0
+            .unwrap_or_default()
+            .max(workspace_objects::TRANSFER_TIMEOUT)
+    }
+
+    async fn wait_with_timeout<T, E>(
+        &mut self,
+        limit: std::time::Duration,
+        work: impl std::future::Future<Output = Result<T, E>>,
+    ) -> Result<T, StoreError>
+    where
+        StoreError: From<E>,
+    {
         if self.0.is_none() {
             return work.await.map_err(StoreError::from);
         }
         self.charge(async {
-            crate::db::watchdog(workspace_objects::TRANSFER_TIMEOUT, work)
+            crate::db::watchdog(limit, work)
                 .await
                 .ok_or(StoreError::Unavailable)?
                 .map_err(StoreError::from)
@@ -72,10 +92,10 @@ impl AppendIo {
     }
 
     fn allow_parts(&mut self, parts: impl Iterator) {
-        // Allow up to 60 seconds for successful history I/O. The last
-        // operation can finish under its own deadline before we charge it.
+        // Leave room inside the SDKs' 60s request timeout for one last
+        // 10s operation and 5s of non-history work and response delivery.
         if let Some(left) = &mut self.0 {
-            *left += std::time::Duration::from_millis(100 * parts.take(450).count() as u64);
+            *left += std::time::Duration::from_millis(100 * parts.take(300).count() as u64);
         }
     }
 }
@@ -710,7 +730,7 @@ impl Store {
                             &key,
                             "jsonl.gz",
                         )?;
-                        io.wait(async {
+                        io.wait_with_timeout(io.legacy_timeout(), async {
                             tokio::fs::read(path).await.map_err(|error| {
                                 if error.kind() == std::io::ErrorKind::NotFound {
                                     StoreError::InvalidPart
@@ -721,7 +741,8 @@ impl Store {
                         })
                         .await?
                     } else {
-                        io.wait(self.objects()?.get(&key)).await?
+                        io.wait_with_timeout(io.legacy_timeout(), self.objects()?.get(&key))
+                            .await?
                     };
                     let expected = if local { digest } else { None };
                     let (part, remaining) = segments::preview_jsonl(bytes, limit, expected).await?;
@@ -760,7 +781,8 @@ impl Store {
                         ))
                         .await?
                     } else {
-                        io.wait(self.objects()?.get(&key)).await?
+                        io.wait_with_timeout(io.legacy_timeout(), self.objects()?.get(&key))
+                            .await?
                     };
                     if let Some(left) = budget {
                         let (part, remaining) = segments::preview_rows(bytes, left).await?;
@@ -1500,7 +1522,19 @@ async fn append_io_charges_only_waits_and_caps_long_histories() {
     let mut capped = AppendIo::for_mode(Append::Push, true);
     assert_eq!(capped.0, Some(Duration::from_secs(15)));
     capped.allow_parts(0..usize::MAX);
-    assert_eq!(capped.0, Some(Duration::from_secs(60)));
+    assert_eq!(capped.0, Some(Duration::from_secs(45)));
+    assert_eq!(capped.legacy_timeout(), Duration::from_secs(45));
+    let mut history = AppendIo::for_mode(Append::Push, true);
+    assert_eq!(history.legacy_timeout(), Duration::from_secs(15));
+    history.allow_parts(0..400);
+    let allowance = history.0.unwrap();
+    for used in 0..allowance.as_secs() {
+        let spent = Duration::from_secs(used);
+        history.0 = Some(allowance - spent);
+        assert!(history.legacy_timeout() >= allowance - spent);
+        assert!(spent + history.legacy_timeout() <= Duration::from_secs(55));
+        assert!(spent + workspace_objects::TRANSFER_TIMEOUT <= Duration::from_secs(55));
+    }
     // A transfer can time out after the allowance runs out. Its own
     // error must win, even when the remaining budget is only 1 ms.
     budget.0 = Some(Duration::from_millis(1));

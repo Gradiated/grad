@@ -63,7 +63,7 @@ returns unavailable. Both initial encrypted pushes and ordinary pushes to an
 already encrypted dataset have an aggregate history budget. They allow
 15 seconds for catalog queries, verified object fetches and the
 projected-size check, plus 100 ms per active part with a
-storage key, capped at 60 seconds total. Parquet decoding, merging and
+storage key, capped at 45 seconds total. Parquet decoding, merging and
 encoding are outside that budget. From the history read onward, PostgreSQL
 also limits each statement in that push transaction to two seconds or the
 session's shorter timeout. This releases row locks if a query stalls even
@@ -81,10 +81,15 @@ the push returns HTTP 422 with `encrypted_history_budget_exceeded` before
 upload. Avoid automatic retries. Shorten the active history or move the
 records to a new encrypted dataset if this persists.
 
-The last operation can run past the remaining allowance by up to ten
-seconds so its own deadline can decide the outcome. A transfer or catalog
-watchdog expiry or a PostgreSQL statement timeout during this phase
-returns HTTP 503 even for long histories. Use bounded retries with backoff.
+A legacy plaintext part can use the full remaining history allowance, with
+a minimum timeout of ten seconds. Encrypted transfers retain their
+ten-second limit. The history budget and final wait together allow up to
+55 seconds, leaving five seconds within the default 60-second SDK timeout
+for other work and response delivery. Large decodes, lock waits and uploads
+can still require a longer client timeout.
+
+A transfer, catalog or PostgreSQL statement timeout during the history
+read returns HTTP 503 even for long histories. Use bounded retries with backoff.
 A slow query can keep hitting its per-statement limit before the aggregate
 budget runs out.
 
