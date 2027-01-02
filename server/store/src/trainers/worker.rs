@@ -357,7 +357,7 @@ impl Store {
             .query_opt(
                 "SELECT jsonb_build_object('storage_key',storage_key,'key',id,
              'base_model',base_model,'checkpoint_id',CASE WHEN kind='checkpoint' THEN id END,
-             'format',CASE WHEN trainer_id IS NOT NULL THEN 'trainer_state' ELSE format END),
+             'format',CASE WHEN kind='checkpoint' AND trainer_id IS NOT NULL THEN 'trainer_state' ELSE format END),
              expired_at IS NOT NULL OR coalesce(expires_at<=now(),false)
              FROM grad_artifacts WHERE workspace_id=$1 AND id=$2 AND kind=$3",
                 &[&ws, &reference, &kind],

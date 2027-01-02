@@ -131,6 +131,15 @@ async fn trainer_keeps_encrypted_state_and_adapters_out_of_worker_urls() {
             Err(StoreError::Unsupported)
         ));
     }
+    c.batch_execute(
+        "UPDATE grad_artifacts SET trainer_id='trainer',storage_key='legacy' WHERE id='release@1'",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        s.trainer_adapter("a", "release@1", false).await.unwrap()["format"],
+        "peft_lora"
+    );
     assert!(s.claim_trainer(&claim).await.unwrap().is_none());
     s.trainer_heartbeat("trainer", &req).await.unwrap();
     c.batch_execute("UPDATE grad_jobs SET status='queued',worker_id=NULL,worker_key=NULL,lease_expires_at=NULL WHERE id='trainer'").await.unwrap();

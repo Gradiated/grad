@@ -731,11 +731,12 @@ the ownership and reference columns queried in `server/store/src/purge.rs`
 and `server/store/src/referenced.sql`. Do not reuse the API or migration
 role.
 
-Before switching the pinned purge image, grant the dedicated purge role
-`SELECT (trainer_id, attempt) ON grad_artifacts` in addition to its existing
-column grants. Verify the same access for the API collector before upgrading
-it. PostgreSQL checks these columns for every job key, even with encrypted
-writes disabled. No access to artifact manifests or key material is needed.
+The existing column grants suffice for an image upgrade. Before enabling
+encrypted model writes, grant the dedicated purge role and API collector
+`SELECT (trainer_id, attempt) ON grad_artifacts` in addition to those grants.
+Keep both columns readable until encrypted staging cleanup finishes. Without
+them the purge worker defers trainer and encrypted checkpoint staging keys.
+No access to artifact manifests or key material is needed.
 
 Bind the S3 identity to `<release>-version-purge`. With chart-managed
 networking, configure `networkPolicy.workerDnsTo` and explicit

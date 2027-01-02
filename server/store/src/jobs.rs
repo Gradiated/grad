@@ -270,7 +270,7 @@ impl Store {
                 let row = tx
                     .query_opt(
                         "SELECT storage_key FROM grad_artifacts WHERE workspace_id=$1
-                     AND id=$2 AND kind='release' AND sha256=$3 FOR SHARE",
+                     AND id=$2 AND kind='release' AND sha256=$3 AND expired_at IS NULL FOR SHARE",
                         &[&workspace, &text(base, "id")?, &sha],
                     )
                     .await?

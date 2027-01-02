@@ -446,9 +446,13 @@ impl Store {
         let lease = req["lease_seconds"].as_i64().unwrap_or(120).clamp(10, 3600) as i32;
         let expired = tx.query(&format!("UPDATE grad_jobs SET status='failed',finished_at=now(),updated_at=now(),lease_expires_at=NULL,
               worker_key=NULL,worker_id=NULL,last_error='Import worker lease expired'
-            WHERE kind='import' AND status='running' AND attempt>=max_attempts AND lease_expires_at<=now(){}",
+            WHERE kind='import' AND status='running' AND attempt>=max_attempts AND lease_expires_at<=now(){},id",
             outcomes::returning()),&[]).await?;
         let mut done = Finished::read(&expired, Failure::AttemptsExhausted)?;
+        if !expired.is_empty() {
+            let ids: Vec<&str> = expired.iter().map(|row| row.get("id")).collect();
+            report_publication_failures(&tx, &ids, "Import worker lease expired.").await?;
+        }
         let worker = text(req, "worker_id")?;
         let key = text(req, "worker_key")?;
         let held = crate::queue::held_job(&tx, "import", worker, key).await?;
@@ -915,33 +919,20 @@ impl Store {
             .await?
             .ok_or(StoreError::Conflict)?;
         }
-        // A registered or device run finishes before its repack. Report a
-        // failed publication without rewriting the training outcome. Only
-        // server-generated validation details belong on the parent run.
-        if artifact && status == "failed" && self.model_writer().is_some() {
-            if let Some(run) = payload["device_run"].as_str() {
-                let reason = if req["status"] == "completed" {
-                    error.unwrap_or("Artifact validation failed.")
-                } else {
-                    "See the artifact import for details."
-                };
-                let message = format!("Model publication failed (import {id}). {reason}");
-                tx.execute(
-                    "UPDATE grad_jobs j SET last_error=$3,updated_at=now() FROM grad_runs r
-                     WHERE j.id=$1 AND j.workspace_id=$2 AND j.kind='train' AND j.status='completed'
-                       AND j.payload->>'executor' IN ('device','registered')
-                       AND r.id=j.id AND r.artifact_id IS NULL",
-                    &[&run, &ws, &message],
-                )
-                .await?;
-            }
-        }
         // Attempt numbers fence stale workers and their staged uploads.
         // Extend the retry ceiling instead of reusing a reclaimed attempt.
         let finished = tx.query(&format!("UPDATE grad_jobs SET status=$2,payload=$3,last_error=$4,worker_id=NULL,worker_key=NULL,lease_expires_at=NULL,
              preemptions=preemptions+$5::bool::int,max_attempts=max_attempts+($6::bool AND $2='queued')::int,
              updated_at=now(),finished_at=CASE WHEN $2='queued' THEN NULL ELSE now() END WHERE id=$1{}", outcomes::returning()),
              &[&id,&status,&payload,&error,&preempted,&reclaimed]).await?;
+        if artifact && status == "failed" && payload["device_run"].is_string() {
+            let reason = if req["status"] == "completed" {
+                error.unwrap_or("Artifact validation failed.")
+            } else {
+                "See the artifact import for details."
+            };
+            report_publication_failures(&tx, &[id], reason).await?;
+        }
         let cause = if reclaimed {
             Failure::PreemptionsExhausted
         } else if req["status"] == "abandoned" {
@@ -981,6 +972,29 @@ impl Store {
         }
         Ok(result)
     }
+}
+
+// A registered or device run finishes before its repack. Report terminal
+// publication failures without changing the training outcome. Never include
+// worker-provided errors in the server-generated message on the parent run.
+async fn report_publication_failures(
+    tx: &crate::db::Transaction<'_>,
+    imports: &[&str],
+    reason: &str,
+) -> Result<()> {
+    tx.execute(
+        "UPDATE grad_jobs j SET updated_at=now(),
+           last_error='Model publication failed (import '||i.id||'). '||$2
+         FROM grad_jobs i, grad_runs r
+         WHERE i.id=ANY($1) AND i.kind='import' AND i.status='failed' AND i.payload ? 'artifact'
+           AND j.id=i.payload->>'device_run' AND j.workspace_id=i.workspace_id
+           AND j.kind='train' AND j.status='completed'
+           AND j.payload->>'executor' IN ('device','registered')
+           AND r.id=j.id AND r.artifact_id IS NULL",
+        &[&imports, &reason],
+    )
+    .await?;
+    Ok(())
 }
 
 async fn lock(

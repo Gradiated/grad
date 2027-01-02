@@ -1428,6 +1428,18 @@ async fn encrypted_base_cannot_enter_or_block_the_training_queue() {
         .await
         .unwrap()
         .is_some());
+    client
+        .batch_execute("UPDATE grad_artifacts SET expired_at=now() WHERE id='base@1'")
+        .await
+        .unwrap();
+    assert!(matches!(
+        store.create_run(WS, &ds, &plan, None, None).await,
+        Err(StoreError::NotFound)
+    ));
+    client
+        .batch_execute("UPDATE grad_artifacts SET expired_at=NULL WHERE id='base@1'")
+        .await
+        .unwrap();
     let queued = store.create_run(WS, &ds, &plan, None, None).await.unwrap();
     let id = queued["id"].as_str().unwrap();
     client.execute("UPDATE grad_artifacts SET storage_key='/encrypted/v1/synthetic' WHERE workspace_id=$1 AND id='base@1'", &[&WS]).await.unwrap();
@@ -1755,6 +1767,8 @@ async fn device_and_registered_imports_check_the_repacked_model_size() {
         ("registered", false),
         ("registered-large", true),
         ("registered-rejected", false),
+        ("device-rejected", false),
+        ("device-expired", false),
     ] {
         let run_id;
         if name.starts_with("registered") {
@@ -1793,7 +1807,11 @@ async fn device_and_registered_imports_check_the_repacked_model_size() {
                 .await
                 .unwrap();
         } else {
-            let run = if oversized {
+            let run = if name == "device-expired" {
+                "run_312345678901234567890123"
+            } else if name == "device-rejected" {
+                "run_212345678901234567890123"
+            } else if oversized {
                 "run_112345678901234567890123"
             } else {
                 "run_012345678901234567890123"
@@ -1830,14 +1848,35 @@ async fn device_and_registered_imports_check_the_repacked_model_size() {
         "upload_id":sha,"manifest":{"format":"peft_lora","base_model":"tiny"}});
         let job = cloud.claim_import(&req).await.unwrap().unwrap();
         let job = job["id"].as_str().unwrap();
-        if name == "registered-rejected" {
-            // An importer can hit the ticket limit before staging any bytes.
+        if name == "device-expired" {
+            db.store
+                .client()
+                .await
+                .unwrap()
+                .execute(
+                    "UPDATE grad_jobs SET max_attempts=attempt, lease_expires_at=now() WHERE id=$1",
+                    &[&job],
+                )
+                .await
+                .unwrap();
+            assert!(db.store.claim_import(&req).await.unwrap().is_none());
+            let parent = db.store.run(WS, &run_id).await.unwrap().unwrap();
+            assert_eq!(parent["status"], "completed");
+            assert!(parent["artifact_id"].is_null());
+            let message = parent["error"].as_str().unwrap();
+            assert!(message.contains(job) && message.contains("lease expired"));
+            continue;
+        }
+        if name.ends_with("-rejected") {
+            // The default store also reports a failed repack to the completed run.
             let mut failed = req.clone();
             failed["status"] = json!("failed");
             failed["error_code"] = json!("invalid_artifact");
             failed["error"] = json!("synthetic worker detail");
-            cloud.import_complete(job, &failed).await.unwrap();
-            let parent = cloud.run(WS, &run_id).await.unwrap().unwrap();
+            db.store.import_complete(job, &failed).await.unwrap();
+            let parent = db.store.run(WS, &run_id).await.unwrap().unwrap();
+            assert_eq!(parent["status"], "completed");
+            assert!(parent["artifact_id"].is_null());
             let message = parent["error"].as_str().unwrap();
             assert!(message.contains(job) && !message.contains("synthetic worker detail"));
             continue;

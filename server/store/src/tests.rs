@@ -6945,12 +6945,47 @@ async fn purge_keeps_shared_staging_age_gate_and_expired_checkpoint_intents() {
         .await
         .unwrap()
         .is_empty());
+    // Exercise both the queue filter and locked ownership recheck as the
+    // old column-scoped role. The synthetic role rolls back with this test.
+    if tx
+        .query_one(
+            "SELECT rolsuper FROM pg_roles WHERE rolname=current_user",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get::<_, bool>(0)
+    {
+        let role = new_id("purge");
+        tx.batch_execute(&format!(
+            "CREATE ROLE {role} NOLOGIN;
+            GRANT USAGE ON SCHEMA {} TO {role};
+            GRANT SELECT(id, workspace_id, kind, finished_at) ON grad_jobs TO {role};
+            GRANT SELECT(workspace_id, run_id, storage_key, kind, expired_at, best, final, sha256)
+                ON grad_artifacts TO {role};
+            SET LOCAL ROLE {role}",
+            db.schema
+        ))
+        .await
+        .unwrap();
+        let defer = format!(
+            "SELECT {} FROM (SELECT $1::text AS key) p",
+            purge::LEGACY_DEFER
+        );
+        assert!(tx
+            .query_one(&defer, &[&key])
+            .await
+            .unwrap()
+            .get::<_, bool>(0));
+        assert!(purge::eligible(&tx, &key).await.unwrap());
+        tx.batch_execute("RESET ROLE").await.unwrap();
+    }
     assert!(purge::eligible(&tx, &key).await.unwrap());
     tx.execute("UPDATE grad_artifacts SET best=true", &[])
         .await
         .unwrap();
     assert!(!purge::eligible(&tx, &key).await.unwrap());
-    tx.commit().await.unwrap();
+    tx.rollback().await.unwrap();
     drop(c);
     db.cleanup().await;
 }
