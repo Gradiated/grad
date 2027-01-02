@@ -477,6 +477,8 @@ jobs:
         run: |
           rustup component add rustfmt clippy
           cargo fmt --check -p grad-cli -p gradiated-auth -p grad-runtime -p grad-server -p grad-store -p grad-core -p grad-test-stack
+          # Check the SDK without Tokio features enabled by tests or the CLI.
+          cargo check --locked -p grad-sdk --lib
           cargo clippy --locked --workspace --all-targets -- -D warnings
           cargo clippy --locked -p gradiated-auth --all-targets --all-features -- -D warnings
           cargo clippy --locked -p gradiated-auth --all-targets --no-default-features -- -D warnings

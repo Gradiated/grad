@@ -479,6 +479,7 @@ impl DeployedModel {
     }
 
     async fn get(&self, path: &str) -> Result<Value> {
+        self.transport.require_workspace_key()?;
         let mut t = self.transport.clone();
         t.max_retries = self.max_retries;
         t.json(Req::get(path))

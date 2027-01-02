@@ -5,7 +5,7 @@ import {
   defaultSleep,
   type Sleep,
 } from "./transport.js";
-import { WaitTimeoutError } from "./errors.js";
+import { GradUsageError, WaitTimeoutError } from "./errors.js";
 
 /** How long wait() polls when no timeoutMs is given. */
 export const DEFAULT_WAIT_TIMEOUT_MS = 24 * 3600 * 1000;
@@ -28,16 +28,28 @@ export interface PollContext {
 
 export const defaultPollContext: PollContext = { sleep: defaultSleep, now: () => Date.now() };
 
+/** A temporary failure before a request reached the server. */
+export class TemporaryLoginError extends GradUsageError {
+  constructor() {
+    super("Grad login temporarily unavailable. Retry the request.", "login_unavailable");
+  }
+}
+
 /** Errors worth riding out while polling: no response, timeouts, 408/429/5xx. */
 export const isTransient = (error: unknown): boolean => {
   if (error instanceof APIUserAbortError) return false;
-  if (error instanceof APIConnectionError) return true;
+  if (error instanceof TemporaryLoginError || error instanceof APIConnectionError) return true;
   if (error instanceof APIError) {
     if (error.code === "inference_unavailable") return false;
     return error.status === 408 || error.status === 429 || error.status >= 500;
   }
   return false;
 };
+
+// A login outage can precede the very first connection. Other opening
+// failures use the transport's normal request retry budget.
+export const canReconnect = (error: unknown, connected: boolean): boolean =>
+  error instanceof TemporaryLoginError || (connected && isTransient(error));
 
 const abortError = (what: string, signal: AbortSignal): APIUserAbortError =>
   new APIUserAbortError(`Stopped waiting for ${what}.`, { code: "aborted", cause: signal.reason });

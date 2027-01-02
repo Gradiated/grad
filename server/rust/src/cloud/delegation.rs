@@ -142,7 +142,7 @@ impl Cloud {
             }
         };
         let p = self.verify(jwt).await?;
-        if self.is_direct(&p) {
+        if self.is_direct(&p) || Self::is_sdk(&p) {
             return Ok(p);
         }
         if matches!(self.delegation, Delegation::Private(_)) {
@@ -162,7 +162,7 @@ impl Cloud {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cloud::{role_scopes, ServiceRoute};
+    use crate::cloud::{role_scopes, Limit, ServiceRoute};
     use axum::http::{header::AUTHORIZATION, HeaderMap, StatusCode};
     use ring::{
         rand::SystemRandom,
@@ -246,6 +246,20 @@ mod tests {
         direct["azp"] = json!("grad-cli");
         direct["scope"] = json!("training");
         direct.as_object_mut().unwrap().remove("act");
+        let mut sdk = direct.clone();
+        sdk["client_id"] = json!("grad-sdk");
+        sdk["azp"] = json!("grad-sdk");
+        sdk["scope"] = json!("training:sdk");
+        let sdk_token = sign(&product, &sdk);
+        let mut long_sdk = sdk.clone();
+        long_sdk["exp"] = json!(now + 301);
+        let mut long_login = direct.clone();
+        long_login["exp"] = json!(now + 600);
+        let mut sdk_headers = HeaderMap::new();
+        sdk_headers.insert(
+            AUTHORIZATION,
+            format!("Bearer grada_{sdk_token}").parse().unwrap(),
+        );
         let mut headers = HeaderMap::new();
         headers.insert(
             AUTHORIZATION,
@@ -263,6 +277,13 @@ mod tests {
                 .unwrap()
                 .act
                 .is_none());
+            assert!(Cloud::is_sdk(&cloud.verify_user(&sdk_token).await.unwrap()));
+            assert!(!cloud.is_login(&sdk_headers).await.unwrap());
+            assert!(cloud.verify_user(&sign(&product, &long_sdk)).await.is_err());
+            assert!(cloud
+                .verify_user(&sign(&product, &long_login))
+                .await
+                .is_ok());
             assert_eq!(
                 cloud.verify_user(&sign(&product, &old)).await.is_ok(),
                 mode != Some("private-only")
@@ -304,7 +325,7 @@ mod tests {
             assert_eq!(json!(user.ws.unwrap().to_string()), grant["ws"]);
             assert_eq!(json!(user.org.unwrap().to_string()), grant["org"]);
             assert!(!cloud.is_login(&headers).await.unwrap());
-            assert!(!role_scopes("admin", None, true)
+            assert!(!role_scopes("admin", None, Limit::Mcp)
                 .unwrap()
                 .iter()
                 .any(|s| s == "admin"));

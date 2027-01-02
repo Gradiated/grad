@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import {
   Artifact,
@@ -17,7 +17,8 @@ import {
   type ChatMessage,
 } from "../src/index.js";
 import type { SampledAssistantMessage } from "../src/generated/models.js";
-import { CODEC } from "../src/generated/client.js";
+import { TemporaryLoginError } from "../src/polling.js";
+import { ApiClient, CODEC } from "../src/generated/client.js";
 import { convertKeys } from "../src/transport.js";
 import { FakeServer, json, makeGrad, wire, type Call } from "./helpers.js";
 
@@ -239,6 +240,24 @@ describe("Trainer", () => {
     expect(await created.result()).toMatchObject({ loss: 1.25 });
     await next.result();
     expect(fake.ops.map((o) => o.seq)).toEqual([1, 2]);
+  });
+
+  it("reconciles a login failure on retry after the first POST landed", async () => {
+    const { fake, grad } = setup();
+    const trainer = await grad.trainers.create({ model: "test/tiny-qwen3", maxCostUsd: 5 });
+    const send = ApiClient.prototype.trainerForwardBackward;
+    const spy = vi.spyOn(ApiClient.prototype, "trainerForwardBackward").mockImplementationOnce(async function (this: ApiClient, ...args) {
+      await send.apply(this, args);
+      throw new TemporaryLoginError();
+    });
+
+    try {
+      await expect(trainer.forwardBackward([{ tokens: [1, 2] }]).result()).resolves.toMatchObject({ loss: 1.25 });
+      await trainer.optimStep(optim.adamW({ lr: 1e-4 })).result();
+      expect(fake.ops.map((o) => o.seq)).toEqual([1, 2]);
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it("a 409 seq_conflict (a second client) is that future's error", async () => {
@@ -671,6 +690,21 @@ describe("Trainer phase 2", () => {
     });
     expect(out.checkpoint).toMatchObject({ id: "ckpt_meta", step: 2, expiresAt: "2026-11-30T00:00:00Z", metadata: { score: 0.95 } });
     expect(out.checkpoint).toBeInstanceOf(Checkpoint);
+  });
+
+  it("preserves the resolved API root for relative presigned results", async () => {
+    const op = fx.ops.forward!;
+    const server = new FakeServer()
+      .on("POST", "/team//v1/trainers", json(fx.trainer, 202))
+      .on("POST", `/team/${T}/forward`, json({ ...op, seq: 1, status: "done", result: null, result_url: "result?sig=x" }, 202))
+      .on("GET", "/team//result", json(op.result));
+    const { grad } = makeGrad(server, { baseURL: "https://example.test/team//v1" });
+    const trainer = await grad.trainers.create({ model: "test/tiny-qwen3", maxCostUsd: 5 });
+    const out = await trainer.forward([{ tokens: [5, 6, 7] }]).result();
+    expect(out.logprobs[0]).toEqual(new Float32Array([0, -1.5, -0.25]));
+    const get = server.callsTo("GET", "/team//result")[0]!;
+    expect(get.url.search).toBe("?sig=x");
+    expect(get.headers.has("authorization")).toBe(false);
   });
 
   it("decodes presigned result_url JSON even with Content-Type: application/octet-stream or missing Content-Type", async () => {

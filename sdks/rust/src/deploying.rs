@@ -69,6 +69,7 @@ impl Client {
     /// Errors: code `deploy_unavailable` (self-hosted), `run_has_no_artifact`, `deploy_rejected`,
     /// `deploy_timeout` ([`Error::Model`]), or the API error.
     pub async fn deploy(&self, reference: &str, options: DeployOptions) -> Result<Deployment> {
+        self.t().require_workspace_key()?;
         let me = self.whoami().await?;
         if !matches!(me.deployment_mode, DeploymentMode::Cloud) {
             return Err(deploy_error("deploy_unavailable", format!("deploy is Gradiated Cloud only: this is a {} grad server, which trains models but doesn't serve them. Download the artifact and serve it yourself: docs/ARTIFACT_FORMATS.md has a reference loader for every format", me.deployment_mode.as_str())));

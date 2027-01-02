@@ -75,6 +75,7 @@ impl Check {
 
 fn build_doctor_client(ctx: &Ctx) -> Result<Client, SdkError> {
     let mut b = Client::builder()
+        .without_sdk_login()
         .timeout(CMD_TIMEOUT)
         .connect_timeout(Duration::from_secs(3))
         .max_retries(0);
@@ -104,7 +105,7 @@ fn oauth_profile_for(cfg: &config::ResolvedConfig) -> Option<Profile> {
             .and_then(|f| f.profiles.get(pname).cloned())
             .filter(|p| p.api_key.is_none() && p.has_oauth()),
         // Unset: no token yet (it will refresh); Argument: the login's token,
-        // which the CLI passes itself (the SDK sends API keys only).
+        // which the CLI passes directly.
         Source::Unset | Source::Argument => cfg
             .config_path
             .as_deref()

@@ -41,7 +41,7 @@ const PYTHON_INIT =
  */
 export const generateFromSpec = async (spec, { targets = ["ts", "py", "go", "rs"], rustModels } = {}) => {
   const ir = buildIR(spec);
-  const pub = publicIR(ir);
+  const pub = targets.some(target => target !== "py") ? publicIR(ir) : undefined;
   const ops = extractOperations(spec);
   const files = {};
   if (targets.includes("ts")) {

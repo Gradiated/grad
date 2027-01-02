@@ -15,7 +15,7 @@ gradiated-auth = { git = "https://github.com/Gradiated/grad", rev = "<full commi
 
 Crypto (feature `verify`) uses `aws-lc-rs` only (`=1.18.0`, no default features); there is no `ring` or `openssl`. Other dependencies: `base64`, `serde`, `serde_json`, `tokio` (`sync`, `time`), `uuid`, and `reqwest` with the `http` feature. It builds with Rust 1.97+ (`rust-version`, the toolchain CI builds with) and `cargo --locked`.
 
-User logins, refresh tokens and the config lock are the `grad` CLI's alone, and the SDKs take API keys only. This crate has no client side.
+User logins, refresh tokens and the config lock are the `grad` CLI's alone, and the SDKs can request short-lived training grants through the CLI. This crate has no client side.
 
 ## Features
 

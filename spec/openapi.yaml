@@ -8,12 +8,21 @@ info:
     the training audience. Direct user tokens require the training scope, no
     act claim and a client_id listed in GRAD_CLOUD_USER_CLIENTS (defaults to
     grad-cli and gradiated-console). Other direct clients receive HTTP 401.
+    SDK grants require client_id grad-sdk, no act claim and training:sdk as
+    the only scope. The iat and exp claims are JSON numbers representing
+    whole seconds from 0 through 9007199254740991, including values written
+    with a zero fractional part. The signed lifetime (exp minus iat) must be
+    between 1 and 300 seconds inclusive. Even for admins, the server grants
+    six scopes:
+    datasets:read, datasets:write, runs:read, runs:write, artifacts:read and
+    artifacts:write. These apply wherever a route accepts them. Routes that
+    require only authentication are also available.
     MCP delegation requires service:mcp as both client_id and actor (act.sub)
     with training:mcp as the only scope. GRAD_CLOUD_MCP_ISSUER_MODE defaults
     to off (product issuer only). Leave GRAD_CLOUD_MCP_JWKS_FILE unset
     in off mode or startup fails. During migration compat accepts either
     issuer for MCP delegation. In private-only mode product-issued MCP
-    delegations receive HTTP 401. Direct logins always use the product issuer.
+    delegations receive HTTP 401. Direct logins and SDK grants always use the product issuer.
     Private delegations require https://auth.gradiated.svc and its separate
     mounted public keys, azp=service:mcp, a nonempty jti, iat <= nbf < exp
     and a lifetime of at most 300 seconds. The jti identifies a bearer token
@@ -22,9 +31,11 @@ info:
     iss, aud, sub, ws, org, client_id, azp, act (sub only), scope, jti,
     iat, nbf and exp. The product issuer may omit nbf. Unknown restrictions
     are rejected on both delegation paths.
-    Both paths check current membership
+    All user tokens require current membership
     in the token's workspace and organization. MCP permissions are limited
-    even for admins. Bare training JWTs and gradr_ refresh tokens
+    even for admins. Cloud /v1/deployments/* routes require a direct user login.
+    SDK grants and MCP tokens receive HTTP 403 before any exchange for model access.
+    Bare training JWTs and gradr_ refresh tokens
     receive HTTP 401. Run grad login again to replace an old user session.
     Internal product routes on Gradiated Cloud require a scoped grada_ OAuth
     client-credentials access token for the training audience with a service

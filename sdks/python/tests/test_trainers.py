@@ -659,6 +659,21 @@ class Retries(unittest.TestCase):
         trainer.optim_step(optim.AdamW(lr=1e-4))
         self.assertEqual([p.json["seq"] for p in op_posts(sender)], [1, 1])
 
+    def test_login_failure_after_submission_returns_future_and_resyncs(self) -> None:
+        trainer, server, _ = setup()
+        wire = trainer._need_client().wire
+        send = wire.trainer_optim_step
+
+        def lost_reply(*args: Any) -> None:
+            send(*args)
+            raise tr.LoginUnavailable("renewal failed")
+
+        with mock.patch.object(wire, "trainer_optim_step", side_effect=lost_reply):
+            lost = trainer.optim_step(optim.AdamW(lr=1e-4))
+        self.assertIsInstance(lost.exception(), tr.LoginUnavailable)
+        self.assertEqual(server.next_seq, 2)
+        self.assertEqual(trainer.save_state().seq, 2)
+
     def test_when_even_the_trainer_read_fails_the_next_op_resyncs_its_seq(self) -> None:
         trainer, server, sender = setup(max_retries=0)
         calls = {"n": 0}

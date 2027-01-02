@@ -295,7 +295,8 @@ impl<M: Candidate> Router<M> {
 
     /// The model to call for `messages` (exactly as you will send them to the LLM).
     ///
-    /// On any router failure, or when your candidates don't match the deployed router's, it
+    /// A training-only CLI login returns [`Error::Config`] even with a fallback.
+    /// On router failures, or when your candidates don't match the deployed router's, it
     /// returns the fallback with `fallback: true` and logs a warning (`log::warn!`); with
     /// `strict` it returns the error instead. Invalid arguments are always [`Error::InvalidInput`].
     pub async fn select(
@@ -378,6 +379,7 @@ impl<M: Candidate> Router<M> {
                 options.candidates.as_deref(),
             )?),
         };
+        self.transport.require_workspace_key()?;
         if fallback.is_none() && self.cached().is_none() {
             // No fallback known yet: the first metadata load (the trained fallback) gets its own
             // budget before selecting, so failing open never has nothing to fall back to.
@@ -678,6 +680,7 @@ impl<M: Candidate> Router<M> {
     }
 
     async fn get(&self, path: &str) -> Result<Value> {
+        self.transport.require_workspace_key()?;
         self.transport.json(Req::get(path)).await
     }
 

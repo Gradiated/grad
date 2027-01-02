@@ -60,6 +60,17 @@ pub struct PhaseEvent {
     pub gpu: Option<GpuInfo>,
 }
 
+impl PhaseEvent {
+    fn run_status(&self) -> RunStatus {
+        match self.phase {
+            RunPhase::Queued | RunPhase::WaitingForCompute => RunStatus::Queued,
+            // The wire contract reserves stopping for cancellation with a live lease.
+            RunPhase::Stopping => RunStatus::Cancelled,
+            _ => RunStatus::Running,
+        }
+    }
+}
+
 /// One training step's metrics.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -188,16 +199,32 @@ impl RunEvent {
         match self {
             RunEvent::Completed(done) => *run = done.run.clone(),
             RunEvent::Phase(p) => {
+                // Stopping reports cancellation while the worker drains, before a final snapshot.
+                let stopping =
+                    run.status == RunStatus::Cancelled && run.phase == Some(RunPhase::Stopping);
+                let status = p.run_status();
+                if p.meta.attempt < run.attempt || run.status == RunStatus::Completed {
+                    return;
+                }
+                // Workers may still report drain phases after cancellation.
+                if stopping && p.meta.attempt == run.attempt && status != RunStatus::Queued {
+                    return;
+                }
+                if run.finished_at.is_some() || (run.status.is_terminal() && !stopping) {
+                    // Queued events can carry attempt 1 even before the first claim.
+                    // Only a newer worker attempt proves that the run resumed.
+                    if p.meta.attempt <= run.attempt || status != RunStatus::Running {
+                        return;
+                    }
+                    run.finished_at = None;
+                    run.error = None;
+                }
+                if status == RunStatus::Running || p.phase == RunPhase::Stopping {
+                    run.attempt = p.meta.attempt;
+                }
                 run.phase = Some(p.phase.clone());
                 run.phase_since = Some(p.meta.timestamp.clone());
-                if !run.status.is_terminal() {
-                    run.status =
-                        if matches!(p.phase, RunPhase::Queued | RunPhase::WaitingForCompute) {
-                            RunStatus::Queued
-                        } else {
-                            RunStatus::Running
-                        };
-                }
+                run.status = status;
             }
             RunEvent::Attempt(a) if a.event == AttemptKind::Interrupted => {
                 if let Some(reason) = &a.reason {
@@ -248,8 +275,8 @@ pub struct RunEventStream {
 }
 
 /// Dropped or refused event streams in a row before a followed stream gives up (the same in all four SDKs).
-/// It applies once the stream has been open: a first connection that fails (after the client's usual
-/// request retries) is returned at once.
+/// A temporary CLI renewal failure also uses this budget before the stream opens.
+/// Other initial connection failures surface after the usual request retries.
 pub const MAX_EVENT_RECONNECTS: u32 = 20;
 
 impl RunEventStream {
@@ -398,7 +425,10 @@ impl RunEventStream {
             }
             if self.resp.is_none() {
                 if let Err(e) = self.connect().await {
-                    if self.connected && e.is_transient() && self.failures < self.max_reconnects {
+                    if (self.connected || matches!(e, Error::LoginUnavailable))
+                        && e.is_transient()
+                        && self.failures < self.max_reconnects
+                    {
                         self.backoff().await;
                         continue;
                     }

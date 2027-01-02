@@ -19,7 +19,7 @@ import { GradUsageError, RunFailedError, WaitTimeoutError } from "../errors.js";
 import { formatPlan } from "../format.js";
 import { collect, pages, Paginator, statusQuery } from "../pagination.js";
 import { Pending } from "../pending.js";
-import { isTransient, pollUntil, type WaitOptions } from "../polling.js";
+import { canReconnect, pollUntil, type WaitOptions } from "../polling.js";
 import { type Recipe, toRecipeSpec } from "../recipes.js";
 import { Artifact, downloadArtifact, type DownloadOptions, type DownloadResult } from "./artifacts.js";
 import { datasetName, type DatasetRef } from "./datasets.js";
@@ -297,7 +297,7 @@ export class Run {
         }
         // The stream closed without `completed` (proxy timeout, deploy): reconnect.
       } catch (error) {
-        if (request.signal?.aborted || !connected || !isTransient(error)) throw error;
+        if (request.signal?.aborted || !canReconnect(error, connected)) throw error;
         lastError = error;
       }
       failures += 1;

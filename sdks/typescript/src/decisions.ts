@@ -1,6 +1,7 @@
 import { type Contract, type ContractCheck, type ContractQuestion } from "./contracts.js";
 import type { Core } from "./core.js";
-import { DeployedModel, type DeployedModelOptions, DEFAULT_CONCURRENCY, InvalidInput, ModelNotFound, RateLimited, record, runMany, systemOneLatency, systemOneRequestId, Unavailable, type Usage, usageFrom } from "./deployed.js";
+import { CONTRACT_LOAD_TIMEOUT_MS, DeadlineExceeded, DeployedModel, type DeployedModelOptions, DEFAULT_CONCURRENCY, InvalidInput, ModelNotFound, RateLimited, record, runMany, systemOneLatency, systemOneRequestId, Unavailable, type Usage, usageFrom, withDeadline } from "./deployed.js";
+import { WorkspaceKeyError } from "./transport.js";
 import { DecisionSchemaError, decisionQuestions, type Infer, jsonSchemaOf, type LocalQuestion, localFingerprint, questionJson } from "./schemas.js";
 
 /** A yes/no answer: `value` is `probability >= threshold` (0.5 by default). */
@@ -103,14 +104,24 @@ export class DecisionModel<S, T extends Record<string, unknown> = Infer<S> & Rec
   /**
    * Answer your schema's questions about `x`: text, a JSON object or an array such as chat messages.
    * Throws ModelNotFound, ContractMismatch, RateLimited, Unavailable (DeadlineExceeded past the
-   * timeout) or InvalidInput, unless `default` is given.
+   * inference timeout) or InvalidInput, unless `default` is given. Credential checks
+   * run before that timeout. If loading credentials times out, the supplied
+   * default applies. A confirmed training-only CLI login raises `api_key_required`
+   * even when a default is provided.
    */
   async decide(x: unknown, options: DecideOptions<T> = {}): Promise<DecisionResult<T>> {
     const state = stateOf(x);
     const questions = await this.#questions;
     const asked = this.asked(questions, options.only);
-    const deadline = Date.now() + (options.timeoutMs ?? this.timeoutMs);
     try {
+      // Resolve credentials before starting the inference deadline, even for short calls.
+      const trainingOnly = await withDeadline(
+        this.core.usesCliLogin(),
+        Date.now() + CONTRACT_LOAD_TIMEOUT_MS,
+        () => new DeadlineExceeded("Timed out loading Grad credentials.", { code: "timeout" }),
+      );
+      if (trainingOnly) throw new WorkspaceKeyError();
+      const deadline = Date.now() + (options.timeoutMs ?? this.timeoutMs);
       const contract = await this.checkedContract(deadline);
       const body = { model: contract.servedAs, state, questions: Object.fromEntries(asked.map((q) => [q.name, this.wording(contract, q)])) };
       const { data, id, headers } = await this.post("/v1/systemone", body, deadline);

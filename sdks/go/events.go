@@ -165,7 +165,7 @@ func (r *Run) Events(ctx context.Context, opts EventsOptions) iter.Seq2[RunEvent
 				return
 			}
 			failures++
-			if !connected || !isTransient(err) || failures > MaxEventReconnects {
+			if (!connected && !errors.Is(err, errTemporaryLogin)) || !isTransient(err) || failures > MaxEventReconnects {
 				yield(RunEvent{}, err)
 				return
 			}

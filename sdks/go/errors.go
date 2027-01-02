@@ -133,6 +133,9 @@ func IsNotFound(err error) bool {
 
 // isTransient reports whether polling should keep going after err.
 func isTransient(err error) bool {
+	if errors.Is(err, errTemporaryLogin) {
+		return true
+	}
 	var conn *ConnectionError
 	if errors.As(err, &conn) {
 		return true

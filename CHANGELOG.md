@@ -9,15 +9,23 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ### Breaking changes
 
+- With only a CLI login, all four SDKs require a workspace API key for router selection. Python and TypeScript decision calls also reject a confirmed CLI-only login, even with a default. TypeScript can use the default if loading credentials times out. Set `GRADIATED_API_KEY` for inference.
+- The TypeScript SDK now applies one `timeoutMs` budget per attempt across all redirect hops, including requests with an API key.
 - **Cloud training loggers.** Metrics stay in Grad while W&B and MLflow export is paused to keep credentials off GPU workers. [#378](https://github.com/Gradiated/grad/pull/378)
 - **Run planning.** `POST /v1/runs/plan` now checks `Idempotency-Key`. A conflicting key returns 422. Omit the header for an independent quote.
 - **Cloud workers.** Training credentials can no longer claim imports or dataset folds. Use a separate trusted CPU pool and disable the embedded worker before upgrading. Cloud lease mode requires issuer configuration on every API replica.
 
 ### Added
 
+- Use `grad login` for training in Python, Node.js, Go and Rust. API keys still take precedence. TypeScript reports `apiKeySource: "login"` for CLI credentials ([#279](https://github.com/Gradiated/grad/pull/279)).
 - Run hyperparameter grids or selected combinations with `grad train`. Use `--seeds` for repeated trials, `--count` for an offline count and `--plan` for the total estimate. Upgrade the server first for independent training seeds.
 - Set the training seed independently of the data split with `recipe.seed`. Go callers can use `grad.Common{Seed: grad.Int64(42)}` for the full seed range.
 - Recover accepted sweep runs after dataset expiry. The planner marks these matches `replay_only`, and the CLI reports `estimated_cost_usd: null` when a fresh quote is unavailable.
+
+### Fixed
+
+- Rust `wait_scored` fetches dataset metadata with the normal request timeout after scoring completes, even on the last poll.
+- Rust waits return `WaitTimeout` with the last known status if the final check encounters a transient error, an unreadable response or a rejected renewable login. A rejected API key still returns `Authentication`.
 
 ## [0.14.0] - 2026-12-31
 
