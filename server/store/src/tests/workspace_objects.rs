@@ -12,6 +12,7 @@ pub(super) struct Memory {
     stored: Mutex<Vec<(WorkspaceObject, ObjectVersion, Vec<u8>)>>,
     reads: AtomicUsize,
     idle_pool_on_read: Option<deadpool_postgres::Pool>,
+    stall_read: Option<tokio::sync::Notify>,
     fail_write: bool,
     stall_write: bool,
 }
@@ -52,6 +53,10 @@ impl WorkspaceObjects for Memory {
             if let Some(pool) = &self.idle_pool_on_read {
                 let status = pool.status();
                 assert_eq!(status.available, status.size);
+            }
+            if let Some(started) = &self.stall_read {
+                started.notify_one();
+                return std::future::pending().await;
             }
             self.stored
                 .lock()
@@ -398,6 +403,64 @@ async fn record_pages_bind_by_resolved_name_and_release_the_pool_before_fetch() 
         assert_eq!(page.records, rows);
     }
     assert_eq!(port.reads.load(Ordering::Relaxed), 2);
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn stalled_page_shares_the_snapshot_limit_with_legacy_reads_until_cancelled() {
+    use tokio::time::{timeout, Duration};
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    db.store.migrate().await.unwrap();
+    let port = Arc::new(Memory {
+        stall_read: Some(tokio::sync::Notify::new()),
+        ..Memory::default()
+    });
+    let store = db
+        .store
+        .clone()
+        .with_workspace_objects(port.clone())
+        .unwrap();
+    let rows = [json!({"id":"one","prompt":"synthetic"})];
+    store
+        .push_encrypted_batch(WS, "canary", &rows, json!({}), (None, None))
+        .await
+        .unwrap();
+    db.store
+        .push_batch(WS, "ordinary", &rows, json!({}), (None, None))
+        .await
+        .unwrap();
+
+    let slots = &db.store.dataset_read_slots;
+    let limit = db.store.pool.status().max_size;
+    assert_eq!(slots.available_permits(), limit);
+    let reserved = slots.try_acquire_many((limit - 1) as u32).unwrap();
+    let legacy = db.store.clone();
+    let ordinary = legacy.dataset_records(WS, "ordinary", None);
+    tokio::pin!(ordinary);
+    {
+        let stalled = store.page_records(WS, "canary", None);
+        tokio::pin!(stalled);
+        tokio::select! {
+            _ = &mut stalled => panic!("read did not stall"),
+            _ = port.stall_read.as_ref().unwrap().notified() => {}
+        }
+        assert_eq!(slots.available_permits(), 0);
+        let pool = store.pool.status();
+        assert_eq!(pool.available, pool.size);
+        assert!(timeout(Duration::from_millis(100), &mut ordinary)
+            .await
+            .is_err());
+    }
+    let page = timeout(Duration::from_secs(3), ordinary)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(page.records, rows);
+    drop(reserved);
+    assert_eq!(slots.available_permits(), limit);
     db.cleanup().await;
 }
 

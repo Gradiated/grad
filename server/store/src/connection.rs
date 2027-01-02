@@ -13,6 +13,8 @@ use url::Url;
 
 use crate::StoreError;
 
+pub(crate) const POOL_TIMEOUT: Duration = Duration::from_secs(10);
+
 pub(crate) fn store_pools(url: &str) -> Result<(Pool, Pool), StoreError> {
     let (config, tls) = database_settings(url)?;
     // Both pools are lazy. Only encrypted writers open the extra connections.
@@ -36,7 +38,7 @@ fn database_settings(url: &str) -> Result<(Config, MakeRustlsConnect), StoreErro
 }
 
 fn build(config: Config, tls: MakeRustlsConnect, max_size: usize) -> Result<Pool, StoreError> {
-    let timeout = Some(Duration::from_secs(10));
+    let timeout = Some(POOL_TIMEOUT);
     Pool::builder(Manager::new(config, tls))
         .runtime(Runtime::Tokio1)
         .max_size(max_size)

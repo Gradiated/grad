@@ -977,6 +977,15 @@ impl Store {
         if version > ready {
             return Ok(None);
         }
+        // Preserve the pool's former snapshot concurrency limit through merge.
+        // Wait before loading the part list, without holding a connection.
+        let _read = tokio::time::timeout(
+            crate::connection::POOL_TIMEOUT,
+            self.dataset_read_slots.acquire(),
+        )
+        .await
+        .map_err(|_| StoreError::Unavailable)?
+        .map_err(|_| StoreError::Unavailable)?;
         let mut client = self.db().await?;
         let tx = client.transaction().await?;
         if !matches!(mode, PartRead::Full) {

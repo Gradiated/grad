@@ -142,6 +142,7 @@ impl From<tokio_postgres::Error> for StoreError {
 pub struct Store {
     pool: Pool,
     intent_pool: Option<Pool>,
+    dataset_read_slots: std::sync::Arc<tokio::sync::Semaphore>,
     signer_slots: std::sync::Arc<tokio::sync::Semaphore>,
     media_slots: std::sync::Arc<tokio::sync::Semaphore>,
     policy: JobPolicy,
@@ -188,9 +189,11 @@ impl Store {
     fn from_pool(pool: Pool) -> Result<Self, StoreError> {
         // Leave capacity for health checks and ordinary requests even when
         // all transfer queries are waiting on stalled database connections.
-        let slots = pool.status().max_size.saturating_sub(2).max(1);
+        let capacity = pool.status().max_size;
+        let slots = capacity.saturating_sub(2).max(1);
         Ok(Self {
             pool,
+            dataset_read_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(capacity)),
             intent_pool: None,
             signer_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(slots)),
             // Limit uploads to half the transfer budget, leaving signers

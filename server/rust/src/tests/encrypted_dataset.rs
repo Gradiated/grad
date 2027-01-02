@@ -208,6 +208,16 @@ async fn exercise(url: String, schema: String) {
     let page = data(active.api(PATH, Value::Null).await).await;
     assert_eq!(page["data"][0]["prompt"], "private");
 
+    // A reserved explicit target must fail before previewing the encrypted source.
+    let response = active
+        .api("/v1/datasets/canary/filter", json!({"name":"canary"}))
+        .await;
+    assert_eq!(response.status(), 422);
+    assert_eq!(
+        data(response).await["detail"],
+        "This dataset requires inline records."
+    );
+
     let response = active.api(&by_id, Value::Null).await;
     assert_eq!(response.status(), 200);
     assert_eq!(data(response).await, page);
