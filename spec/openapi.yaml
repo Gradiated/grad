@@ -598,7 +598,8 @@ components:
           type: string
           pattern: ^[0-9a-f]{64}$
           description: 'Staged JSONL or gzipped JSONL uploaded via `POST /v1/uploads` (`purpose: "dataset_import"`). Commits all
-            records atomically as one dataset version; mutually exclusive with `records`.'
+            records atomically as one dataset version. Mutually exclusive with `records`. For the configured Cloud
+            encryption canary, send inline `records` instead. Committing an `upload_id` returns HTTP 422 even if staging succeeded.'
         format:
           $ref: "#/components/schemas/PushDatasetFormat"
         metadata:
@@ -13345,7 +13346,8 @@ paths:
               schema:
                 $ref: "#/components/schemas/Problem"
         "422":
-          description: Validation failed.
+          description: Validation failed. The configured Cloud encryption canary name is reserved for inline record pushes.
+            Creating an empty dataset with that name returns validation_error.
           content:
             application/problem+json:
               schema:
@@ -13566,7 +13568,8 @@ paths:
               schema:
                 $ref: "#/components/schemas/Problem"
         "422":
-          description: Validation failed. Encrypted datasets return encrypted_dataset_too_large for inline size limits
+          description: Validation failed. The configured Cloud encryption canary accepts only inline records and returns
+            validation_error for upload_id. Encrypted datasets return encrypted_dataset_too_large for inline size limits
             or encrypted_history_budget_exceeded when another history read is needed after the budget runs out.
             Do not automatically retry an exhausted history budget.
           content:
@@ -14110,7 +14113,8 @@ paths:
               schema:
                 $ref: "#/components/schemas/Problem"
         "422":
-          description: Validation failed.
+          description: Validation failed. A view targeting the configured Cloud encryption canary name returns validation_error.
+            That name is reserved for inline record pushes.
           content:
             application/problem+json:
               schema:
@@ -14351,7 +14355,9 @@ paths:
               schema:
                 $ref: "#/components/schemas/Problem"
         "422":
-          description: Validation failed. Inline imports into encrypted datasets return encrypted_dataset_too_large
+          description: Validation failed. The configured Cloud encryption canary rejects imports with validation_error
+            before creating the dataset or queuing a job, even before the first push. Send inline records to the
+            records endpoint instead. Inline imports into other encrypted datasets return encrypted_dataset_too_large
             for inline size limits or encrypted_history_budget_exceeded when another history read is needed
             after the budget runs out. Do not automatically retry an exhausted history budget.
           content:
@@ -20163,7 +20169,8 @@ paths:
               schema:
                 $ref: "#/components/schemas/Problem"
         "422":
-          description: Validation failed.
+          description: Validation failed. The configured Cloud encryption canary accepts only inline record pushes.
+            Connecting a source to that dataset returns validation_error.
           content:
             application/problem+json:
               schema:

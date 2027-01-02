@@ -881,7 +881,7 @@
           "upload_id": {
             "type": "string",
             "pattern": "^[0-9a-f]{64}$",
-            "description": "Staged JSONL or gzipped JSONL uploaded via `POST /v1/uploads` (`purpose: \"dataset_import\"`). Commits all records atomically as one dataset version; mutually exclusive with `records`."
+            "description": "Staged JSONL or gzipped JSONL uploaded via `POST /v1/uploads` (`purpose: \"dataset_import\"`). Commits all records atomically as one dataset version. Mutually exclusive with `records`. For the configured Cloud encryption canary, send inline `records` instead. Committing an `upload_id` returns HTTP 422 even if staging succeeded."
           },
           "format": {
             "type": "string",

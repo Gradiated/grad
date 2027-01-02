@@ -261,6 +261,7 @@ pub(super) async fn filter(
     let source_id = ds.id.clone();
     let requested = input.name.clone();
     let (target, view, rows) = input.apply(ds, body)?;
+    s.require_non_canary(ws, &target)?;
     // Hosted views created before source IDs were recorded used a different
     // generated name. Check the original publication before reusing one.
     let legacy = json!({"source":name,"version":view["version"],"filter":view["filter"]});

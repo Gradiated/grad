@@ -42,11 +42,17 @@ version and immutable S3 version ID returned by the write.
 To start encrypted writes, call `Store::push_encrypted_batch` explicitly or
 enroll a single new dataset with `Config::set_dataset_canary` in a trusted
 Cloud embedding. The records handlers bind the reader and writer to the
-authenticated actor after checking the required dataset scope. Enrollment binds a canonical workspace UUID and
-a dedicated dataset name. Start with an inline records push. Existing legacy
-and pre-created empty datasets are rejected. Staged uploads are unsupported.
-Set enrollment to false to reject new creation while retaining encrypted
-reads and appends for the existing name. Keep the binding installed.
+authenticated actor after checking the required dataset scope. Enrollment
+reserves one name in one workspace identified by its canonical UUID. Choose
+a new name outside the generated training snapshot namespace (`input-`
+followed by 48 hex digits). Start with an inline records push. Existing
+legacy and pre-created empty datasets are rejected. Reads by name and ID
+use the same encrypted reader.
+
+Set enrollment to false to prevent new creation while retaining encrypted
+reads and appends. Keep the binding installed. Even while enrollment is
+paused, empty dataset creation, staged commits, imports, source connections
+and views targeting the reserved name return HTTP 422.
 
 The optional `DatasetTransport` uses mutual TLS to the fixed internal data
 service with a dedicated trust root and no redirects, proxy or HTTP retries.

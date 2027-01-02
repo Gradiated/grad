@@ -62,6 +62,7 @@ pub(super) async fn create(
     let body: NewDataset = serde_json::from_slice(&raw)
         .map_err(|_| Problem::invalid("Expected dataset name and optional metadata."))?;
     check_slug(&body.name)?;
+    state.require_non_canary(ws, &body.name)?;
     let key = idempotency(&headers)?;
     let path = query.map(|q| format!("?{q}")).unwrap_or_default();
     let digest = hex::encode(
@@ -224,9 +225,11 @@ pub(super) async fn records(
     let ws = user.require("datasets:read")?;
     check_slug(&name)?;
     let page = q.page()?;
-    let (store, _) = state.dataset_store(&user, &name)?;
-    let dataset = store
-        .page_records(ws, &name, page.version)
+    let dataset = state
+        .store
+        .page_records_with(ws, &name, page.version, |resolved| {
+            state.dataset_store(&user, resolved).map(|(store, _)| store)
+        })
         .await?
         .ok_or_else(|| missing(&name))?;
     let result =
@@ -441,6 +444,7 @@ pub(super) async fn import(
 ) -> Result<(StatusCode, HeaderMap, Json<Value>)> {
     let ws = user.require("datasets:write")?;
     check_slug(&name)?;
+    state.require_non_canary(ws, &name)?;
     let connector = body.connector.as_deref().unwrap_or("auto");
     let key = idempotency(&headers)?;
     if !matches!(

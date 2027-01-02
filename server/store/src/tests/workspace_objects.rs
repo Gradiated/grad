@@ -11,6 +11,7 @@ const WS: &str = "11111111-2222-4333-8444-555555555555";
 pub(super) struct Memory {
     stored: Mutex<Vec<(WorkspaceObject, ObjectVersion, Vec<u8>)>>,
     reads: AtomicUsize,
+    idle_pool_on_read: Option<deadpool_postgres::Pool>,
     fail_write: bool,
     stall_write: bool,
 }
@@ -48,6 +49,10 @@ impl WorkspaceObjects for Memory {
     ) -> BoxFuture<'a, Result<Vec<u8>, StoreError>> {
         Box::pin(async move {
             self.reads.fetch_add(1, Ordering::Relaxed);
+            if let Some(pool) = &self.idle_pool_on_read {
+                let status = pool.status();
+                assert_eq!(status.available, status.size);
+            }
             self.stored
                 .lock()
                 .unwrap()
@@ -355,6 +360,44 @@ async fn stalled_upload_releases_the_dataset_and_preserves_its_cleanup_intent() 
         .push_encrypted_batch(WS, "stalled", &rows, json!({}), (None, None))
         .await
         .unwrap();
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn record_pages_bind_by_resolved_name_and_release_the_pool_before_fetch() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    db.store.migrate().await.unwrap();
+    let port = Arc::new(Memory {
+        idle_pool_on_read: Some(db.store.pool.clone()),
+        ..Memory::default()
+    });
+    let store = db
+        .store
+        .clone()
+        .with_workspace_objects(port.clone())
+        .unwrap();
+    let rows = [json!({"id":"one","prompt":"synthetic"})];
+    let (dataset, _) = store
+        .push_encrypted_batch(WS, "canary", &rows, json!({}), (None, None))
+        .await
+        .unwrap();
+    let id = dataset["id"].as_str().unwrap();
+    for reference in [id, "canary"] {
+        let page = db
+            .store
+            .page_records_with(WS, reference, None, |name| {
+                assert_eq!(name, "canary");
+                Ok(store.clone())
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(page.id, id);
+        assert_eq!(page.records, rows);
+    }
+    assert_eq!(port.reads.load(Ordering::Relaxed), 2);
     db.cleanup().await;
 }
 

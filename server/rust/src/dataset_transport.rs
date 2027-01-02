@@ -39,6 +39,10 @@ impl crate::Config {
             || !Uuid::parse_str(workspace)
                 .is_ok_and(|id| !id.is_nil() && id.to_string() == workspace)
             || dataset.len() > 64
+            // Training snapshots use these names outside the records API.
+            || dataset.strip_prefix("input-").is_some_and(|suffix| {
+                suffix.len() == 48 && suffix.bytes().all(|b| b.is_ascii_hexdigit())
+            })
             || grad_core::validate_project_slug(dataset).is_err()
         {
             return Err(StoreError::Configuration);
@@ -54,17 +58,32 @@ impl crate::Config {
 }
 
 impl crate::AppState {
+    fn canary_for(&self, workspace: &str, name: &str) -> Option<&Canary> {
+        self.dataset_canary
+            .as_deref()
+            .filter(|c| c.workspace == workspace && c.dataset == name)
+    }
+
+    pub(crate) fn require_non_canary(
+        &self,
+        workspace: &str,
+        name: &str,
+    ) -> crate::error::Result<()> {
+        if self.canary_for(workspace, name).is_some() {
+            return Err(crate::error::Problem::invalid(
+                "This dataset requires inline records.",
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) fn dataset_store(
         &self,
         user: &crate::Principal,
         name: &str,
     ) -> Result<(grad_store::Store, Option<bool>), StoreError> {
         let store = self.store.clone();
-        let Some(canary) = self
-            .dataset_canary
-            .as_ref()
-            .filter(|c| c.workspace == user.workspace && c.dataset == name)
-        else {
+        let Some(canary) = self.canary_for(&user.workspace, name) else {
             return Ok((store, None));
         };
         Ok((

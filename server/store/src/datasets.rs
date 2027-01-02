@@ -4,7 +4,7 @@ mod recovery;
 use crate::db::Transaction;
 use crate::workspace_objects::{self, ObjectKind};
 use crate::{blobs::hash, segments, workspace_key};
-use crate::{new_id, text, RunQuery, Store, StoreError};
+use crate::{new_id, text, tokio_postgres, RunQuery, Store, StoreError};
 use serde_json::{json, Value};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -755,9 +755,31 @@ impl Store {
         mode: PartRead,
         io: &mut AppendIo,
     ) -> Result<(Vec<Value>, Option<usize>), StoreError> {
+        let rows = io.wait(Self::part_rows(tx, id, version)).await?;
+        self.read_part_rows(ws, rows, mode, io).await
+    }
+
+    async fn part_rows(
+        tx: &Transaction<'_>,
+        id: &str,
+        version: i32,
+    ) -> Result<Vec<tokio_postgres::Row>, tokio_postgres::Error> {
+        tx.query(
+            "SELECT key,sha256,format,resets,bytes FROM grad_dataset_parts
+             WHERE dataset_id=$1 AND version<=$2 ORDER BY version,batch,id",
+            &[&id, &version],
+        )
+        .await
+    }
+
+    async fn read_part_rows(
+        &self,
+        ws: &str,
+        rows: Vec<tokio_postgres::Row>,
+        mode: PartRead,
+        io: &mut AppendIo,
+    ) -> Result<(Vec<Value>, Option<usize>), StoreError> {
         let mut budget = (!matches!(mode, PartRead::Full)).then_some(32 * 1024 * 1024usize);
-        let rows=io.wait(tx.query("SELECT key,sha256,format,resets,bytes FROM grad_dataset_parts WHERE dataset_id=$1 AND version<=$2 ORDER BY version,batch,id",
-                  &[&id,&version])).await?;
         let mut records = Vec::new();
         let offset = rows
             .iter()
@@ -868,6 +890,23 @@ impl Store {
             .await
     }
 
+    /// Bind the reader to the canonical name and keep the resolved ID even
+    /// when the request uses an alias or the name is later reused.
+    pub async fn page_records_with(
+        &self,
+        workspace: &str,
+        reference: &str,
+        version: Option<u64>,
+        bind: impl FnOnce(&str) -> Result<Store, StoreError>,
+    ) -> Result<Option<DatasetRecords>, StoreError> {
+        let Some(dataset) = self.dataset(workspace, reference).await? else {
+            return Ok(None);
+        };
+        bind(text(&dataset, "name")?)?
+            .read_resolved_records(workspace, dataset, version, None, PartRead::Records)
+            .await
+    }
+
     /// The HTTP preview still merges raw parts. Check its working set
     /// before fetching anything, including for single-record lookups.
     pub async fn preview_records(
@@ -914,6 +953,18 @@ impl Store {
         let Some(dataset) = self.dataset(workspace, reference).await? else {
             return Ok(None);
         };
+        self.read_resolved_records(workspace, dataset, version, expected_id, mode)
+            .await
+    }
+
+    async fn read_resolved_records(
+        &self,
+        workspace: &str,
+        dataset: Value,
+        version: Option<u64>,
+        expected_id: Option<&str>,
+        mode: PartRead,
+    ) -> Result<Option<DatasetRecords>, StoreError> {
         let id = text(&dataset, "id")?.to_owned();
         if expected_id.is_some_and(|expected| expected != id) {
             return Err(StoreError::DatasetSnapshotMismatch);
@@ -931,11 +982,16 @@ impl Store {
         if !matches!(mode, PartRead::Full) {
             Self::check_read_size(&tx, &id, version as i32).await?;
         }
-        let records = segments::merge(
-            self.read_parts_for_version(&tx, workspace, &id, version as i32, mode)
-                .await?,
-        );
+        // Ready versions have immutable part references. Release the pool
+        // slot before fetching objects or decoding the snapshot.
+        let rows = Self::part_rows(&tx, &id, version as i32).await?;
         tx.commit().await?;
+        drop(client);
+
+        let (records, _) = self
+            .read_part_rows(workspace, rows, mode, &mut AppendIo(None))
+            .await?;
+        let records = segments::merge(records);
         Ok(Some(DatasetRecords {
             id,
             name,

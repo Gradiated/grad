@@ -96,6 +96,7 @@ async fn exercise(url: String, schema: String) {
                 ("local", "canary"),
                 ("AAAAAAAA-2222-4333-8444-555555555555", "canary"),
                 (WS, "*"),
+                (WS, "input-000000000000000000000000000000000000000000000000"),
                 (WS, ""),
             ] {
                 assert!(config
@@ -123,10 +124,62 @@ async fn exercise(url: String, schema: String) {
             .unwrap()
     };
 
+    let content = format!("{}\n", json!({"prompt":"import","completion":"private"}));
+    let sha = hex::encode(Sha256::digest(&content));
+    let ticket = data(active.api("/v1/uploads", json!({
+        "purpose":"dataset_import","filename":"input.jsonl","size_bytes":content.len(),"sha256":sha
+    })).await).await;
+    let upload = Request::put(ticket["url"].as_str().unwrap())
+        .body(Body::from(content))
+        .unwrap();
+    assert_eq!(active.send(upload).await.status(), 200);
+    let source = json!({"source":{"kind":"upload","upload_id":sha}});
+    for app in [&active, &paused] {
+        let response = app.api("/v1/datasets/canary/imports", source.clone()).await;
+        assert_eq!(response.status(), 422);
+        assert_eq!(
+            app.api("/v1/datasets/canary", Value::Null).await.status(),
+            404
+        );
+    }
+    assert_eq!(
+        active
+            .api("/v1/datasets/normal-import/imports", source)
+            .await
+            .status(),
+        202
+    );
+    assert_eq!(
+        active
+            .api("/v1/datasets", json!({"name":"canary"}))
+            .await
+            .status(),
+        422
+    );
+
+    let response = active
+        .api(
+            "/v1/datasets/canary/sources",
+            json!({"provider":{"kind":"langfuse"}}),
+        )
+        .await;
+    assert_eq!(response.status(), 422);
+    assert_eq!(
+        data(response).await["detail"],
+        "This dataset requires inline records."
+    );
+
     // A name collision cannot convert existing history, even on an exact replay.
     assert_eq!(paused.send(push(PATH)).await.status(), 409);
     let ordinary = "/v1/datasets/ordinary/records";
     assert_eq!(active.send(push(ordinary)).await.status(), 200);
+    assert_eq!(
+        active
+            .api("/v1/datasets/ordinary/filter", json!({"name":"canary"}))
+            .await
+            .status(),
+        422
+    );
     let collision = fixture(Some("ordinary"));
     assert_eq!(collision.send(push(ordinary)).await.status(), 409);
     assert_eq!(collision.api(ordinary, records("more")).await.status(), 409);
@@ -143,7 +196,11 @@ async fn exercise(url: String, schema: String) {
     assert!(port.saved.lock().unwrap().is_empty());
 
     port.unavailable.store(false, Ordering::Relaxed);
-    assert_eq!(active.send(push(PATH)).await.status(), 200);
+    let created = active.send(push(PATH)).await;
+    assert_eq!(created.status(), 200);
+    let dataset = data(created).await;
+    let id = dataset["id"].as_str().unwrap();
+    let by_id = format!("/v1/datasets/{id}/records");
     let replay = active.send(push(PATH)).await;
     assert_eq!(replay.status(), 200);
     assert_eq!(replay.headers()["idempotent-replayed"], "true");
@@ -151,11 +208,17 @@ async fn exercise(url: String, schema: String) {
     let page = data(active.api(PATH, Value::Null).await).await;
     assert_eq!(page["data"][0]["prompt"], "private");
 
-    let other = Request::get(PATH)
-        .header(header::AUTHORIZATION, "Bearer other-key")
-        .body(Body::empty())
-        .unwrap();
-    assert_eq!(active.send(other).await.status(), 404);
+    let response = active.api(&by_id, Value::Null).await;
+    assert_eq!(response.status(), 200);
+    assert_eq!(data(response).await, page);
+
+    for path in [PATH, by_id.as_str()] {
+        let other = Request::get(path)
+            .header(header::AUTHORIZATION, "Bearer other-key")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(active.send(other).await.status(), 404);
+    }
     let other = Request::post(PATH)
         .header(header::AUTHORIZATION, "Bearer other-key")
         .header(header::CONTENT_TYPE, "application/json")
