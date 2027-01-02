@@ -24,14 +24,8 @@ from typing import Any, Protocol, Sequence
 import numpy as np
 
 from .errors import RecipeDataError
+from .fipo import MAX_K3, MAX_LOG_RATIO, FIPOConfig, _promote, compute_fipo_influence
 from .multimodal import MediaItem
-
-# Clamp log-ratio before exp() so extreme off-policy divergence never overflows fp32 to inf/NaN
-# (exp(20) ~= 4.85e8 is far beyond any PPO clip bound and stays finite under multiplication and JSON).
-MAX_LOG_RATIO = 20.0
-# Upper cap on per-token Schulman k3 KL penalty ``exp(delta) - delta - 1`` so off-policy outliers
-# cannot blow up loss or gradients (exact for delta <= 2.61, i.e. ratio >= 0.073).
-MAX_K3 = 10.0
 
 
 @dataclass(frozen=True)
@@ -221,15 +215,16 @@ class PPO(_PolicyGradient):
     def _is_clipped(self, r: Any, adv: Any) -> Any:
         return ((adv > 0) & (r > 1.0 + self.clip_high)) | ((adv < 0) & (r < 1.0 - self.clip_low))
 
-    def terms(self, logprobs: Any, values: dict[str, Any]) -> Any:
+    def _surrogate(self, r: Any, adv: Any) -> Any:
         import torch
 
-        r = self.ratio(logprobs, values)
-        adv = values["adv"]
         lo, hi = 1.0 - self.clip_low, 1.0 + self.clip_high
         clipped = self._is_clipped(r, adv)
         bound = torch.where(adv > 0, hi * adv, lo * adv)
-        surrogate = torch.where(clipped, bound, r * adv)
+        return torch.where(clipped, bound, r * adv)
+
+    def terms(self, logprobs: Any, values: dict[str, Any]) -> Any:
+        surrogate = self._surrogate(self.ratio(logprobs, values), values["adv"])
         return (values["w"] * -surrogate).sum()
 
     def stats(self, logprobs: Any, values: dict[str, Any], *, entropy: Any = None) -> Stats:
@@ -264,7 +259,8 @@ class GRPOKL(PPO):
         ref_lp = _field(datums, "ref_logprobs", self.name)
         return Prepared(base.mask, {**base.arrays, "ref_lp": ref_lp}, base.scale, base.weight_sum)
 
-    def _k3(self, logprobs: Any, ref_lp: Any) -> Any:
+    @staticmethod
+    def _k3(logprobs: Any, ref_lp: Any) -> Any:
         import torch
 
         delta = torch.clamp(ref_lp - logprobs, -MAX_LOG_RATIO, MAX_LOG_RATIO)
@@ -280,6 +276,130 @@ class GRPOKL(PPO):
         base = super().stats(logprobs, values, entropy=entropy)
         k3 = _stat(self._k3(logprobs.detach(), values["ref_lp"]))
         return {**base, "kl_ref": ("mean", k3.sum())}
+
+
+@dataclass
+class _FIPOTokens:
+    lp: Any
+    slp: Any
+    adv: Any
+    w: Any
+    ratio: Any
+    dual: Any
+    diagnostics: dict[str, Any]
+
+
+class FIPO(PPO):
+    """PPO with detached, per-datum future-KL influence and optional dual clipping."""
+
+    name = "fipo"
+    segment_aware = True
+    needs_entropy = True
+
+    def __init__(
+        self, scale: float | None = None, clip_low: float = 0.2, clip_high: float = 0.2,
+        fipo: FIPOConfig | None = None,
+    ) -> None:
+        for value in (clip_low, clip_high, 1.0 if scale is None else scale):
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise RecipeDataError("FIPO scale and PPO clip bounds must be numbers.")
+        super().__init__(scale, clip_low, clip_high)
+        if fipo is not None and not isinstance(fipo, FIPOConfig):
+            raise RecipeDataError("fipo must be a FIPOConfig.")
+        self.fipo = fipo or FIPOConfig()
+
+    def prepare(self, datums: Sequence[Datum]) -> Prepared:
+        base = super().prepare(datums)
+        for i, arr in enumerate(base.mask):
+            if np.any(arr < 0):
+                raise RecipeDataError(f"data[{i}].weights must be non-negative for {self.name}.")
+        base.arrays["pos"] = [np.arange(len(d.tokens), dtype=np.float32) for d in datums]
+        return base
+
+    def _inputs(self, logprobs: Any, values: dict[str, Any], segment: Any) -> _FIPOTokens:
+        import torch
+
+        _, diag = compute_fipo_influence(
+            logprobs, values["slp"], values["adv"], self.fipo,
+            weights=values["w"], segment=segment, positions=values.get("pos"),
+        )
+        inactive = ~diag["active"]
+        w = _promote(values["w"]).masked_fill(inactive, 0)
+        lp = _promote(logprobs).masked_fill(inactive, 0)
+        adv = values["adv"].to(lp.dtype).masked_fill(inactive, 0)
+        slp = values["slp"].to(lp.dtype).masked_fill(inactive, 0)
+        r = self.ratio(lp, {"slp": slp})
+        c = self.fipo.dual_clip
+        dual = (adv < 0) & (r > c) if c is not None else torch.zeros_like(inactive)
+        return _FIPOTokens(lp, slp, adv, w, r, dual, diag)
+
+    def terms(self, logprobs: Any, values: dict[str, Any], *, segment: Any = None, context: Any = None) -> Any:
+        import torch
+
+        tokens = self._inputs(logprobs, values, segment)
+        surrogate = self._surrogate(tokens.ratio, tokens.adv)
+        if self.fipo.dual_clip is not None:
+            surrogate = torch.where(tokens.dual, self.fipo.dual_clip * tokens.adv, surrogate)
+        return (tokens.w * tokens.diagnostics["influence_weight"] * -surrogate).sum()
+
+    def stats(
+        self, logprobs: Any, values: dict[str, Any], *, segment: Any = None, context: Any = None, entropy: Any = None,
+    ) -> Stats:
+        tokens = self._inputs(logprobs.detach(), values, segment)
+        diag = tokens.diagnostics
+        inactive = ~diag["active"]
+        if entropy is not None:
+            entropy = entropy.masked_fill(inactive, 0)
+        influence = _stat(diag["influence_weight"].masked_fill(inactive, 0))
+        r = tokens.ratio.masked_fill(inactive, 0)
+        return {
+            **self._base_stats(tokens.lp, {"slp": tokens.slp}, r, entropy=entropy),
+            "clip_fraction": ("mean", _stat(self._is_clipped(r, tokens.adv)).sum()),
+            "fipo_future_kl_mean": ("mean", _stat(diag["future_kl"]).sum()),
+            "fipo_influence_weight_mean": ("mean", influence.sum()),
+            "fipo_influence_weight_max": ("max", influence.max() if influence.numel() else influence.new_zeros(())),
+            "fipo_clip_fraction": ("mean", _stat(diag["clipped"]).sum()),
+            "fipo_safety_fraction": ("mean", _stat(diag["safety_triggered"]).sum()),
+            "fipo_dual_clip_fraction": ("mean", _stat(tokens.dual).sum()),
+        }
+
+
+class FIPOKL(FIPO):
+    """FIPO plus GRPOKL's reference penalty, independent of future influence."""
+
+    name = "fipo_kl"
+
+    def __init__(
+        self, *, clip_low: float = 0.2, clip_high: float = 0.2, kl_coef: float = 0.04,
+        scale: float | None = None, fipo: FIPOConfig | None = None,
+    ) -> None:
+        super().__init__(scale, clip_low, clip_high, fipo)
+        if isinstance(kl_coef, bool) or not isinstance(kl_coef, (float, int)) or not 0 <= kl_coef <= 10:
+            raise RecipeDataError("fipo_kl kl_coef must be a finite number in [0, 10].")
+        self.kl_coef = float(kl_coef)
+
+    def prepare(self, datums: Sequence[Datum]) -> Prepared:
+        base = super().prepare(datums)
+        base.arrays["ref_lp"] = _field(datums, "ref_logprobs", self.name)
+        return base
+
+    def _reference(self, logprobs: Any, values: dict[str, Any]) -> Any:
+        inactive = ~(values["w"] > 0)
+        lp = _promote(logprobs).masked_fill(inactive, 0)
+        return GRPOKL._k3(lp, values["ref_lp"].to(lp.dtype).masked_fill(inactive, 0))
+
+    def terms(self, logprobs: Any, values: dict[str, Any], *, segment: Any = None, context: Any = None) -> Any:
+        pg = super().terms(logprobs, values, segment=segment, context=context)
+        if self.kl_coef == 0:
+            return pg
+        w = _promote(values["w"]).masked_fill(~(values["w"] > 0), 0)
+        return pg + (w * (self.kl_coef * self._reference(logprobs, values))).sum()
+
+    def stats(
+        self, logprobs: Any, values: dict[str, Any], *, segment: Any = None, context: Any = None, entropy: Any = None,
+    ) -> Stats:
+        base = super().stats(logprobs, values, segment=segment, context=context, entropy=entropy)
+        return {**base, "kl_ref": ("mean", _stat(self._reference(logprobs.detach(), values)).sum())}
 
 
 class CISPO(_PolicyGradient):

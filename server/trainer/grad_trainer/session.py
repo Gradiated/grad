@@ -939,7 +939,7 @@ class Session:
     def inferred_recipe_kind(self) -> str:
         """Infer the export ``recipe_kind`` from the losses trained on this session."""
         used = getattr(self.engine, "loss_types", set())
-        if used & {"importance_sampling", "ppo", "cispo", "dro", "stable_reinforce"}:
+        if used & {"importance_sampling", "ppo", "fipo", "fipo_kl", "cispo", "dro", "stable_reinforce"}:
             return "rl"
         if used & {"simpo", "orpo", "kto"}:
             return "dpo"

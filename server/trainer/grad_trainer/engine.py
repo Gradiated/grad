@@ -600,7 +600,8 @@ class LoraEngine:
                 trained += int(out.logprobs.numel())
                 if stats is not None:
                     if segment_aware:
-                        raw_stats = stats(out.logprobs, out.values, segment=out.segment, context=batch_context)
+                        extra = {"entropy": out.entropy} if needs_entropy else {}
+                        raw_stats = stats(out.logprobs, out.values, segment=out.segment, context=batch_context, **extra)
                     elif needs_entropy:
                         raw_stats = stats(out.logprobs, out.values, entropy=out.entropy)
                     else:
