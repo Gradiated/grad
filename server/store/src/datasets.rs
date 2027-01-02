@@ -8,7 +8,8 @@ use crate::{new_id, text, RunQuery, Store, StoreError};
 use serde_json::{json, Value};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Append {
+enum Append {
+    EvalScores,
     Inline,
     Push,
     EncryptedPush,
@@ -20,6 +21,109 @@ pub(crate) enum PartRead {
     Preview,
     // Only the records endpoint and inline merge may open encrypted parts.
     Records,
+}
+
+// Eval score updates share the larger evaluation completion transaction.
+struct AppendIo(Option<std::time::Duration>);
+
+impl AppendIo {
+    fn for_mode(mode: Append, encrypted: bool) -> Self {
+        Self(
+            (encrypted && mode != Append::EvalScores).then_some(std::time::Duration::from_secs(15)),
+        )
+    }
+
+    async fn wait<T, E>(
+        &mut self,
+        work: impl std::future::Future<Output = Result<T, E>>,
+    ) -> Result<T, StoreError>
+    where
+        StoreError: From<E>,
+    {
+        self.wait_with_timeout(workspace_objects::TRANSFER_TIMEOUT, work)
+            .await
+    }
+
+    // Legacy storage has no encrypted-adapter deadline. Let the read use
+    // the remaining allowance, with the same minimum window as a new part.
+    fn legacy_timeout(&self) -> std::time::Duration {
+        self.0
+            .unwrap_or_default()
+            .max(workspace_objects::TRANSFER_TIMEOUT)
+    }
+
+    async fn legacy_part(
+        &mut self,
+        objects: &crate::Objects,
+        key: &str,
+    ) -> Result<Vec<u8>, StoreError> {
+        if self.0.is_none() {
+            return objects.get(key).await;
+        }
+        self.wait_with_timeout(self.legacy_timeout(), objects.get_for_history(key))
+            .await
+    }
+
+    async fn wait_with_timeout<T, E>(
+        &mut self,
+        limit: std::time::Duration,
+        work: impl std::future::Future<Output = Result<T, E>>,
+    ) -> Result<T, StoreError>
+    where
+        StoreError: From<E>,
+    {
+        if self.0.is_none() {
+            return work.await.map_err(StoreError::from);
+        }
+        self.charge(Self::bounded(limit, work)).await
+    }
+
+    async fn bounded<T, E>(
+        limit: std::time::Duration,
+        work: impl std::future::Future<Output = Result<T, E>>,
+    ) -> Result<T, StoreError>
+    where
+        StoreError: From<E>,
+    {
+        crate::db::watchdog(limit, work)
+            .await
+            .ok_or(StoreError::Unavailable)?
+            .map_err(StoreError::from)
+            .map_err(append_query_error)
+    }
+
+    // Only refuse to start another history read. Keep a successful last read
+    // even if it spent the remaining allowance. Individual timeouts remain retryable.
+    async fn charge<T>(
+        &mut self,
+        bounded: impl std::future::Future<Output = Result<T, StoreError>>,
+    ) -> Result<T, StoreError> {
+        let Some(left) = &mut self.0 else {
+            return bounded.await;
+        };
+        if left.is_zero() {
+            return Err(StoreError::EncryptedHistoryBudget);
+        }
+        let start = std::time::Instant::now();
+        let value = bounded.await?;
+        *left = left.saturating_sub(start.elapsed());
+        Ok(value)
+    }
+
+    fn allow_parts(&mut self, parts: impl Iterator) {
+        // Cap the allowance for starting another read at 45s. CPU, locks and publication
+        // can still take the entire push past a client's request timeout.
+        if let Some(left) = &mut self.0 {
+            *left += std::time::Duration::from_millis(100 * parts.take(300).count() as u64);
+        }
+    }
+}
+
+fn append_query_error(error: StoreError) -> StoreError {
+    match error {
+        StoreError::Query(code) if code == "57014" => StoreError::Unavailable,
+        other => other,
+    }
 }
 
 fn append_error(error: StoreError) -> StoreError {
@@ -292,11 +396,30 @@ impl Store {
         let id = text(&dataset, "id")?;
         let mut client = self.db().await?;
         let tx = client.transaction().await?;
-        let result = self
+        let (result, _) = self
             .append_in(&tx, workspace, id, records, idempotency_key)
             .await?;
         tx.commit().await?;
         Ok(result)
+    }
+
+    pub(crate) async fn append_scores_in(
+        &self,
+        tx: &Transaction<'_>,
+        workspace: &str,
+        id: &str,
+        patches: &[Value],
+        eval: &str,
+    ) -> Result<(Value, WriteOutcome), StoreError> {
+        self.append_batch(
+            tx,
+            workspace,
+            id,
+            patches,
+            (Some(eval), None),
+            Append::EvalScores,
+        )
+        .await
     }
 
     pub(crate) async fn append_in(
@@ -306,18 +429,16 @@ impl Store {
         id: &str,
         records: &[Value],
         idempotency_key: Option<&str>,
-    ) -> Result<Value, StoreError> {
-        Ok(self
-            .append_batch(
-                tx,
-                workspace,
-                id,
-                records,
-                (idempotency_key, None),
-                Append::Inline,
-            )
-            .await?
-            .0)
+    ) -> Result<(Value, WriteOutcome), StoreError> {
+        self.append_batch(
+            tx,
+            workspace,
+            id,
+            records,
+            (idempotency_key, None),
+            Append::Inline,
+        )
+        .await
     }
 
     // New admissions pin the dataset. Provider follow-ups still have an
@@ -333,7 +454,7 @@ impl Store {
             .is_some())
     }
 
-    pub(crate) async fn append_batch(
+    async fn append_batch(
         &self,
         tx: &Transaction<'_>,
         workspace: &str,
@@ -362,7 +483,9 @@ impl Store {
             outcome = WriteOutcome::Created;
             // Each accepted write can pin its own version. Bound the outstanding
             // queue rather than silently skipping versions promised to callers.
-            if current.saturating_sub(ready) >= 32 && mode != Append::Inline {
+            if current.saturating_sub(ready) >= 32
+                && matches!(mode, Append::Push | Append::EncryptedPush)
+            {
                 return Err(StoreError::DatasetBusy);
             }
             for (i, r) in data.iter_mut().enumerate() {
@@ -397,12 +520,28 @@ impl Store {
                     return Err(StoreError::DatasetBusy);
                 }
             }
+            let mut io = AppendIo::for_mode(mode, encrypted);
+            // A client watchdog alone leaves a blocked query holding the dataset
+            // lock. Limit history statements without changing publication timeouts.
+            let previous_limit = if io.0.is_some() {
+                let row = io
+                    .wait(tx.query_one(
+                        "SELECT setting, set_config('statement_timeout',
+                        least(nullif(setting::int,0),2000)::text, true)
+                     FROM pg_settings WHERE name='statement_timeout'",
+                        &[],
+                    ))
+                    .await?;
+                Some(row.try_get::<_, String>(0)?)
+            } else {
+                None
+            };
             let (history, remaining) = if current != ready {
                 (None, None)
             } else {
                 let read = async {
-                    Self::check_read_size(tx, id, current).await?;
-                    self.read_parts_budgeted(tx, workspace, id, current, PartRead::Records)
+                    io.wait(Self::check_read_size(tx, id, current)).await?;
+                    self.read_parts_budgeted(tx, workspace, id, current, PartRead::Records, &mut io)
                         .await
                 }
                 .await;
@@ -447,9 +586,21 @@ impl Store {
             let (key, legacy) = if encrypted {
                 // Check the same stored and decoded limits as page_records before
                 // the first external side effect. Compression can hide large rows.
-                Self::check_projected_size(tx, id, current, n, size)
-                    .await
-                    .map_err(append_error)?;
+                // History is complete. Validation and timeout restoration still
+                // have independent deadlines even if no read budget remains.
+                let check = Self::check_projected_size(tx, id, current, n, size);
+                if let Some(limit) = previous_limit {
+                    AppendIo::bounded(workspace_objects::TRANSFER_TIMEOUT, check)
+                        .await
+                        .map_err(append_error)?;
+                    AppendIo::bounded(
+                        workspace_objects::TRANSFER_TIMEOUT,
+                        tx.query_one("SELECT set_config('statement_timeout',$1,true)", &[&limit]),
+                    )
+                    .await?;
+                } else {
+                    check.await.map_err(append_error)?;
+                }
                 segments::preview_rows(bytes.clone(), remaining.ok_or(StoreError::InvalidPart)?)
                     .await
                     .map_err(append_error)?;
@@ -588,7 +739,10 @@ impl Store {
         version: i32,
         mode: PartRead,
     ) -> Result<Vec<Value>, StoreError> {
-        Ok(self.read_parts_budgeted(tx, ws, id, version, mode).await?.0)
+        Ok(self
+            .read_parts_budgeted(tx, ws, id, version, mode, &mut AppendIo(None))
+            .await?
+            .0)
     }
 
     async fn read_parts_budgeted(
@@ -598,15 +752,21 @@ impl Store {
         id: &str,
         version: i32,
         mode: PartRead,
+        io: &mut AppendIo,
     ) -> Result<(Vec<Value>, Option<usize>), StoreError> {
         let mut budget = (!matches!(mode, PartRead::Full)).then_some(32 * 1024 * 1024usize);
-        let rows=tx.query("SELECT key,sha256,format,resets,bytes FROM grad_dataset_parts WHERE dataset_id=$1 AND version<=$2 ORDER BY version,batch,id",
-                  &[&id,&version]).await?;
+        let rows=io.wait(tx.query("SELECT key,sha256,format,resets,bytes FROM grad_dataset_parts WHERE dataset_id=$1 AND version<=$2 ORDER BY version,batch,id",
+                  &[&id,&version])).await?;
         let mut records = Vec::new();
         let offset = rows
             .iter()
             .rposition(|r| r.get::<_, bool>("resets"))
             .unwrap_or_default();
+        io.allow_parts(
+            rows[offset..]
+                .iter()
+                .filter(|row| row.get::<_, Option<&str>>("key").is_some()),
+        );
         for row in rows.into_iter().skip(offset) {
             let Some(key) = row.try_get::<_, Option<String>>("key")? else {
                 continue;
@@ -620,7 +780,6 @@ impl Store {
             }
             match format {
                 "jsonl" if budget.is_some() => {
-                    use std::io::Read;
                     let limit = budget.unwrap_or_default();
                     let digest: Option<String> = row.try_get("sha256")?;
                     let bytes = if local {
@@ -630,32 +789,23 @@ impl Store {
                             &key,
                             "jsonl.gz",
                         )?;
-                        tokio::fs::read(path).await.map_err(|error| {
-                            if error.kind() == std::io::ErrorKind::NotFound {
-                                StoreError::InvalidPart
-                            } else {
-                                StoreError::Storage
-                            }
-                        })?
+                        io.wait_with_timeout(io.legacy_timeout(), async {
+                            tokio::fs::read(path).await.map_err(|error| {
+                                if error.kind() == std::io::ErrorKind::NotFound {
+                                    StoreError::InvalidPart
+                                } else {
+                                    StoreError::Storage
+                                }
+                            })
+                        })
+                        .await?
                     } else {
-                        self.objects()?.get(&key).await?
+                        io.legacy_part(self.objects()?, &key).await?
                     };
-                    let mut raw = Vec::new();
-                    flate2::read::MultiGzDecoder::new(bytes.as_slice())
-                        .take(limit as u64 + 1)
-                        .read_to_end(&mut raw)
-                        .map_err(|_| StoreError::InvalidPart)?;
-                    budget = Some(
-                        limit
-                            .checked_sub(raw.len())
-                            .ok_or(StoreError::PreviewTooLarge)?,
-                    );
-                    if local && Some(hash(&raw)) != digest {
-                        return Err(StoreError::InvalidPart);
-                    }
-                    for item in serde_json::Deserializer::from_slice(&raw).into_iter::<Value>() {
-                        records.push(item.map_err(|_| StoreError::InvalidPart)?);
-                    }
+                    let expected = if local { digest } else { None };
+                    let (part, remaining) = segments::preview_jsonl(bytes, limit, expected).await?;
+                    budget = Some(remaining);
+                    records.extend(part);
                 }
                 "jsonl" if local => {
                     records.extend(
@@ -679,16 +829,17 @@ impl Store {
                             .workspace_objects
                             .as_deref()
                             .ok_or(StoreError::Unavailable)?;
-                        workspace_objects::get(
+                        // The workspace adapter already enforces the transfer timeout.
+                        io.charge(workspace_objects::get(
                             port,
                             ws,
                             ObjectKind::Dataset,
                             &key,
                             row.try_get("bytes")?,
-                        )
+                        ))
                         .await?
                     } else {
-                        self.objects()?.get(&key).await?
+                        io.legacy_part(self.objects()?, &key).await?
                     };
                     if let Some(left) = budget {
                         let (part, remaining) = segments::preview_rows(bytes, left).await?;
@@ -879,7 +1030,7 @@ impl Store {
         let n = records.len();
         let mut base = Vec::new();
         if n > 0 {
-            let bytes = tokio::task::spawn_blocking(move || segments::encode(&records, false))
+            let bytes = tokio::task::spawn_blocking(move || segments::encode_snapshot(&records))
                 .await
                 .map_err(|_| StoreError::Storage)??;
             let key = format!(
@@ -1105,7 +1256,7 @@ impl Store {
             }
             value
         } else {
-            self.append_in(&tx, ws, &id, records, None).await?
+            self.append_in(&tx, ws, &id, records, None).await?.0
         };
         tx.commit().await?;
         Ok((n == 1, dataset))
@@ -1376,4 +1527,231 @@ fn export_files_are_bound_to_the_workspace_job_and_attempt() {
             Err(StoreError::InvalidRecord)
         ));
     }
+}
+
+#[tokio::test]
+async fn legacy_history_read_recognizes_s3_transport_failures_after_retry() {
+    use object_store::aws::AmazonS3Builder;
+    use std::time::Duration;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let builder = AmazonS3Builder::new()
+        .with_access_key_id("fixture")
+        .with_secret_access_key("fixture")
+        .with_region("us-east-1")
+        .with_bucket_name("grad")
+        .with_endpoint(format!("http://{addr}"))
+        .with_client_options(
+            object_store::ClientOptions::new()
+                .with_allow_http(true)
+                .with_timeout(Duration::from_millis(500)),
+        );
+    let builder = builder
+        .with_proxy_url("http://127.0.0.1:9")
+        .with_proxy_excludes("127.0.0.1");
+    let accept = || async {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut lines = BufReader::new(&mut socket).lines();
+        while lines
+            .next_line()
+            .await
+            .unwrap()
+            .is_some_and(|s| !s.is_empty())
+        {}
+        socket
+    };
+    #[derive(Debug, Clone, Copy)]
+    enum Retry {
+        None,
+        Stall,
+        Disconnect,
+    }
+    for (encrypted, retry) in [
+        (true, Retry::None),
+        (false, Retry::None),
+        (true, Retry::Stall),
+        (true, Retry::Disconnect),
+        (false, Retry::Disconnect),
+    ] {
+        let objects = crate::Objects::s3(
+            builder.clone().with_retry(object_store::RetryConfig {
+                max_retries: usize::from(!matches!(retry, Retry::None)),
+                ..Default::default()
+            }),
+            None,
+        )
+        .unwrap();
+        // Keep the connection open with one byte still missing.
+        let serve = async {
+            let mut socket = accept().await;
+            socket
+                .write_all(
+                    concat!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nETag: \"a\"\r\n",
+                        "Last-Modified: Wed, 21 Oct 2015 07:28:00 GMT\r\n\r\nx"
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            // The final GET fails before headers, through the retry wrapper.
+            let retry = match retry {
+                Retry::None => None,
+                Retry::Stall => Some(accept().await),
+                Retry::Disconnect => {
+                    drop(accept().await);
+                    None
+                }
+            };
+            (socket, retry)
+        };
+        let mut io = AppendIo::for_mode(Append::Push, encrypted);
+        let result = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(io.legacy_part(&objects, "ws/team/data.parquet"), serve).0
+        })
+        .await
+        .unwrap();
+        if encrypted {
+            assert!(matches!(result, Err(StoreError::Unavailable)), "{retry:?}");
+        } else {
+            assert!(matches!(result, Err(StoreError::Storage)), "{retry:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn rebuilt_snapshots_keep_the_previous_size_and_key() {
+    use parquet::{arrow::ArrowWriter, basic::Compression, file::properties::WriterProperties};
+    let rows: Vec<_> = (0..20_000).map(|i| json!({"id":i.to_string()})).collect();
+    // Simulate the server that signed the original plan before the upgrade.
+    let mut old = Vec::new();
+    let props = WriterProperties::builder()
+        .set_compression(Compression::ZSTD(Default::default()))
+        .build();
+    let first = segments::columns(&rows[..16_384], false).unwrap();
+    let mut writer = ArrowWriter::try_new(&mut old, first.schema(), Some(props)).unwrap();
+    writer.write(&first).unwrap();
+    writer
+        .write(&segments::columns(&rows[16_384..], false).unwrap())
+        .unwrap();
+    writer.close().unwrap();
+
+    let blobs = tempfile::tempdir().unwrap();
+    let store = Store::connect_lazy("postgres://localhost/unused")
+        .unwrap()
+        .with_blob_dir(blobs.path());
+    let plan = store.snapshot_plan("a", "ds", 1, rows).await.unwrap();
+    let file = &plan["base"][0];
+    assert_eq!(file["bytes"], old.len());
+    assert_eq!(
+        file["key"],
+        format!(
+            "ws/{}/datasets/ds/plans/{}.parquet",
+            workspace_key("a"),
+            hash(&old)
+        )
+    );
+}
+
+#[tokio::test]
+async fn stalled_history_operation_is_retryable_even_near_the_budget_limit() {
+    let mut budget = AppendIo(Some(std::time::Duration::from_millis(5)));
+    assert!(matches!(
+        budget
+            .wait_with_timeout(
+                std::time::Duration::from_millis(10),
+                std::future::pending::<Result<(), StoreError>>(),
+            )
+            .await,
+        Err(StoreError::Unavailable)
+    ));
+}
+
+#[tokio::test]
+async fn append_io_charges_only_waits_and_caps_long_histories() {
+    use std::time::Duration;
+    for (mode, encrypted) in [
+        (Append::Inline, false),
+        (Append::EvalScores, true),
+        (Append::Push, false),
+    ] {
+        let mut unbounded = AppendIo::for_mode(mode, encrypted);
+        unbounded.allow_parts(0..200);
+        assert!(unbounded.0.is_none());
+    }
+    assert_eq!(
+        AppendIo::for_mode(Append::Inline, true).0,
+        Some(Duration::from_secs(15))
+    );
+    let mut budget = AppendIo::for_mode(Append::EncryptedPush, true);
+    assert_eq!(budget.0, Some(Duration::from_secs(15)));
+    budget
+        .wait(async {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            Ok::<_, StoreError>(())
+        })
+        .await
+        .unwrap();
+    let left = budget.0.unwrap();
+    assert!(left < Duration::from_secs(15));
+    // Work between waits (including decoding, merge and encoding) costs no I/O time.
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    assert_eq!(budget.0, Some(left));
+    budget.allow_parts(0..200);
+    assert_eq!(budget.0, Some(left + Duration::from_secs(20)));
+    let mut capped = AppendIo::for_mode(Append::Push, true);
+    assert_eq!(capped.0, Some(Duration::from_secs(15)));
+    capped.allow_parts(0..usize::MAX);
+    assert_eq!(capped.0, Some(Duration::from_secs(45)));
+    assert_eq!(capped.legacy_timeout(), Duration::from_secs(45));
+    let mut history = AppendIo::for_mode(Append::Push, true);
+    assert_eq!(history.legacy_timeout(), Duration::from_secs(15));
+    history.allow_parts(0..400);
+    let allowance = history.0.unwrap();
+    for used in 0..allowance.as_secs() {
+        let spent = Duration::from_secs(used);
+        history.0 = Some(allowance - spent);
+        assert!(history.legacy_timeout() >= allowance - spent);
+        assert!(spent + history.legacy_timeout() <= Duration::from_secs(55));
+        assert!(spent + workspace_objects::TRANSFER_TIMEOUT <= Duration::from_secs(55));
+    }
+    // A transfer can time out after the allowance runs out. Its own
+    // error must win, even when the remaining budget is only 1 ms.
+    budget.0 = Some(Duration::from_millis(1));
+    assert!(matches!(
+        budget
+            .charge(async {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                Err::<(), _>(StoreError::Unavailable)
+            })
+            .await,
+        Err(StoreError::Unavailable)
+    ));
+    // The final read may finish within its own deadline after spending the
+    // last millisecond. Its result is still usable.
+    let last = budget
+        .wait(async {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            Ok::<_, StoreError>(42)
+        })
+        .await
+        .unwrap();
+    assert_eq!(last, 42);
+    assert_eq!(budget.0, Some(Duration::ZERO));
+    // Validation is still allowed, but a further history fetch must not start.
+    AppendIo::bounded(workspace_objects::TRANSFER_TIMEOUT, async {
+        Ok::<_, StoreError>(())
+    })
+    .await
+    .unwrap();
+    let mut started = false;
+    let next = budget
+        .wait(async {
+            started = true;
+            Ok::<_, StoreError>(())
+        })
+        .await;
+    assert!(matches!(next, Err(StoreError::EncryptedHistoryBudget)));
+    assert!(!started);
 }

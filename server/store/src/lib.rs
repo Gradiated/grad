@@ -105,6 +105,8 @@ pub enum StoreError {
     EncryptedModelTooLarge,
     #[error("The staged model upload does not match its expected size or digest.")]
     InvalidModelUpload,
+    #[error("encrypted dataset history exceeded the read budget")]
+    EncryptedHistoryBudget,
     #[error("operation unavailable for encrypted dataset parts")]
     EncryptedDataset,
     #[error("dataset exceeds preview limits")]

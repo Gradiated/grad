@@ -253,8 +253,8 @@ impl Store {
             let mut scored_version = None;
             if let Some(patches) = report["patches"].as_array().filter(|v| !v.is_empty()) {
                 let row=tx.query_one("SELECT workspace_id,dataset_id FROM grad_evals JOIN grad_jobs USING(id) WHERE id=$1",&[&id]).await?;
-                let dataset = self
-                    .append_in(&tx, row.try_get(0)?, row.try_get(1)?, patches, Some(id))
+                let (dataset, _) = self
+                    .append_scores_in(&tx, row.try_get(0)?, row.try_get(1)?, patches, id)
                     .await?;
                 scored_version = dataset["version"].as_i64().map(|n| n as i32);
             }

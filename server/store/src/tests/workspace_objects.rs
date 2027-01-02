@@ -2,6 +2,7 @@ use super::Database;
 use crate::{blobs::hash, workspace_objects::*, Objects, StoreError};
 use futures_util::future::BoxFuture;
 use serde_json::json;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 const WS: &str = "11111111-2222-4333-8444-555555555555";
@@ -9,6 +10,7 @@ const WS: &str = "11111111-2222-4333-8444-555555555555";
 #[derive(Default)]
 pub(super) struct Memory {
     stored: Mutex<Vec<(WorkspaceObject, ObjectVersion, Vec<u8>)>>,
+    reads: AtomicUsize,
     fail_write: bool,
     stall_write: bool,
 }
@@ -45,6 +47,7 @@ impl WorkspaceObjects for Memory {
         version: &'a ObjectVersion,
     ) -> BoxFuture<'a, Result<Vec<u8>, StoreError>> {
         Box::pin(async move {
+            self.reads.fetch_add(1, Ordering::Relaxed);
             self.stored
                 .lock()
                 .unwrap()
@@ -145,11 +148,153 @@ async fn trusted_reads_require_bound_identity_version_and_plaintext() {
         ));
     }
     assert!(get(&port, WS, Dataset, &key, size + 1).await.is_err());
+    assert_eq!(port.reads.load(Ordering::Relaxed), 1);
     port.stored.lock().unwrap()[0].2[0] ^= 1;
     assert!(matches!(
         get(&port, WS, Dataset, &key, size).await,
         Err(StoreError::InvalidPart)
     ));
+}
+
+#[tokio::test]
+async fn encrypted_delta_accepts_long_legacy_histories_without_reencoding_them() {
+    use flate2::{write::GzEncoder, Compression};
+    use std::io::Write;
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    db.store.migrate().await.unwrap();
+    let port = Arc::new(Memory::default());
+    let store = db
+        .store
+        .clone()
+        .with_workspace_objects(port.clone())
+        .unwrap();
+    store
+        .create_dataset(WS, "legacy", &json!({}))
+        .await
+        .unwrap();
+    let raw = b"{\"id\":5,\"prompt\":\"old\"}\n{\"prompt\":\"missing\"}\n";
+    let sha = hash(raw);
+    let key = format!("{sha}.jsonl.gz");
+    let path = store.object_path(WS, &sha, &key, "jsonl.gz").unwrap();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut gz = GzEncoder::new(Vec::new(), Compression::fast());
+    gz.write_all(raw).unwrap();
+    std::fs::write(path, gz.finish().unwrap()).unwrap();
+    let client = store.client().await.unwrap();
+    client
+        .batch_execute(
+            "UPDATE grad_datasets SET version=200,ready_version=200,record_count=400;
+         INSERT INTO grad_dataset_versions(dataset_id,version,state,created_at,ready_at)
+         SELECT id,n,'ready',now(),now() FROM grad_datasets CROSS JOIN generate_series(1,200) n",
+        )
+        .await
+        .unwrap();
+    client
+        .execute(
+            "INSERT INTO grad_dataset_parts(dataset_id,version,key,sha256,count,created_at,format)
+         SELECT id,n,$1,$2,2,now(),'jsonl' FROM grad_datasets CROSS JOIN generate_series(1,200) n",
+            &[&key, &sha],
+        )
+        .await
+        .unwrap();
+    drop(client);
+    let next = [json!({"id":"next","prompt":"new"})];
+    let (dataset, _) = store
+        .push_encrypted_batch(WS, "legacy", &next, json!({}), (None, None))
+        .await
+        .unwrap();
+    assert_eq!(dataset["record_count"], 401);
+    assert_eq!(port.stored.lock().unwrap().len(), 1);
+    let delta = port.stored.lock().unwrap()[0].2.clone();
+    assert_eq!(crate::segments::parquet_rows(delta).unwrap(), next);
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn encrypted_appends_write_only_the_delta_and_preserve_pending_feedback() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    db.store.migrate().await.unwrap();
+    let port = Arc::new(Memory::default());
+    let store = db
+        .store
+        .clone()
+        .with_workspace_objects(port.clone())
+        .unwrap();
+    let score = json!({"id":"late","scores":{"quality":1.0},"metadata":{"score_update":true}});
+    let (dataset, _) = store
+        .push_encrypted_batch(WS, "compact", &[score], json!({}), (None, None))
+        .await
+        .unwrap();
+    let id = dataset["id"].as_str().unwrap();
+    for n in 2..=32 {
+        store
+            .append_records(
+                WS,
+                id,
+                &[json!({"id":format!("row-{n}"),"prompt":"hello"})],
+                None,
+            )
+            .await
+            .unwrap();
+    }
+    let old = store
+        .page_records(WS, id, Some(32))
+        .await
+        .unwrap()
+        .unwrap()
+        .records;
+    assert_eq!(old.len(), 31);
+    let next = [json!({"id":"last","prompt":"before feedback"})];
+    for _ in 0..2 {
+        store
+            .append_records(WS, id, &next, Some("retry"))
+            .await
+            .unwrap();
+    }
+    assert_eq!(port.stored.lock().unwrap().len(), 33);
+    assert_eq!(
+        store
+            .page_records(WS, id, Some(32))
+            .await
+            .unwrap()
+            .unwrap()
+            .records,
+        old
+    );
+    let versions = store
+        .versions(WS, "compact", &crate::RunQuery::default())
+        .await
+        .unwrap();
+    let version = &versions["data"][0];
+    assert_eq!(version["version"], 33);
+    assert_eq!(version["kind"], "push");
+    assert_eq!(version["counts"]["written_rows"], 1);
+    let delta = port.stored.lock().unwrap()[32].2.clone();
+    assert_eq!(crate::segments::parquet_rows(delta).unwrap(), next);
+    let latest = store
+        .append_records(
+            WS,
+            id,
+            &[json!({"id":"late","prompt":"after feedback"})],
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(latest["record_count"], 33);
+    let result = store
+        .page_records(WS, id, None)
+        .await
+        .unwrap()
+        .unwrap()
+        .records;
+    assert_eq!(result[..31], old);
+    assert_eq!(result[31], next[0]);
+    assert_eq!(result[32]["scores"]["quality"], 1.0);
+    db.cleanup().await;
 }
 
 #[tokio::test]
@@ -240,6 +385,193 @@ async fn encrypted_writes_can_record_intents_with_every_publisher_connection_in_
         .unwrap()
         .is_empty());
     drop(clients);
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn encrypted_history_deadline_ends_before_publication() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    db.store.migrate().await.unwrap();
+    let port = Arc::new(Memory::default());
+    let store = db
+        .store
+        .clone()
+        .with_workspace_objects(port.clone())
+        .unwrap();
+    let client = store.client().await.unwrap();
+    // Give each push a transaction-local limit distinct from both the
+    // history deadline and the session default.
+    client
+        .batch_execute(
+            "
+        CREATE FUNCTION push_limit() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+            PERFORM set_config('statement_timeout','7s',true);
+            RETURN NEW;
+        END $$;
+        CREATE TRIGGER set_limit BEFORE INSERT ON grad_datasets
+            FOR EACH ROW EXECUTE FUNCTION push_limit();
+        CREATE FUNCTION check_limit() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+            IF current_setting('statement_timeout') <> '7s' THEN
+                RAISE EXCEPTION 'history deadline still active on %', TG_TABLE_NAME;
+            END IF;
+            RETURN NEW;
+        END $$;
+        CREATE TRIGGER part_limit BEFORE INSERT ON grad_dataset_parts
+            FOR EACH ROW EXECUTE FUNCTION check_limit();
+        CREATE TRIGGER metadata_limit BEFORE UPDATE OF metadata ON grad_datasets
+            FOR EACH ROW EXECUTE FUNCTION check_limit();",
+        )
+        .await
+        .unwrap();
+    let first = [json!({"id":"first","prompt":"synthetic"})];
+    store
+        .push_encrypted_batch(WS, "deadline", &first, json!({}), (None, None))
+        .await
+        .unwrap();
+    let next = [json!({"id":"next","prompt":"synthetic"})];
+    let metadata = json!({"source":"synthetic"});
+    let (result, replayed) = store
+        .push_batch(WS, "deadline", &next, metadata.clone(), (None, None))
+        .await
+        .unwrap();
+    assert!(!replayed);
+    assert_eq!(result["version"], 2);
+    assert_eq!(result["metadata"], metadata);
+    assert_eq!(port.stored.lock().unwrap().len(), 2);
+    assert!(client
+        .query("SELECT FROM grad_content_cleanup", &[])
+        .await
+        .unwrap()
+        .is_empty());
+    drop(client);
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn busy_intent_prevents_upload_and_releases_the_dataset() {
+    check_intent_contention(false).await;
+}
+
+#[tokio::test]
+async fn busy_cleanup_table_prevents_upload_and_releases_the_dataset() {
+    check_intent_contention(true).await;
+}
+
+async fn check_intent_contention(table_lock: bool) {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    db.store.migrate().await.unwrap();
+    let port = Arc::new(Memory::default());
+    let store = db
+        .store
+        .clone()
+        .with_workspace_objects(port.clone())
+        .unwrap();
+    store
+        .create_dataset(WS, "publication", &json!({}))
+        .await
+        .unwrap();
+    let pending = store
+        .stage_workspace_object(WS, ObjectKind::Dataset, b"synthetic".to_vec())
+        .await
+        .unwrap();
+    let mut blocker = store.db().await.unwrap();
+    let lock = blocker.transaction().await.unwrap();
+    if table_lock {
+        lock.batch_execute("LOCK TABLE grad_content_cleanup IN ACCESS EXCLUSIVE MODE")
+            .await
+            .unwrap();
+    }
+    let intent = "SELECT key FROM grad_content_cleanup WHERE queued_at='infinity'";
+    let key: String = lock
+        .query_one(&format!("{intent} FOR UPDATE"), &[])
+        .await
+        .unwrap()
+        .get(0);
+    {
+        let mut client = store.db().await.unwrap();
+        let tx = client.transaction().await.unwrap();
+        tx.query_one("SELECT id FROM grad_datasets FOR UPDATE", &[])
+            .await
+            .unwrap();
+        assert!(matches!(
+            tokio::time::timeout(std::time::Duration::from_secs(6), pending.publish(&tx)).await,
+            Ok(Err(StoreError::Unavailable))
+        ));
+        tokio::time::timeout(std::time::Duration::from_secs(3), tx.rollback())
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    // A client-side deadline alone can leave a DELETE waiting on the server
+    // and holding the dataset row until the intent blocker releases it.
+    lock.query_one("SELECT id FROM grad_datasets FOR UPDATE NOWAIT", &[])
+        .await
+        .unwrap();
+    assert!(port.stored.lock().unwrap().is_empty());
+    lock.rollback().await.unwrap();
+    assert_eq!(
+        blocker
+            .query_one(intent, &[])
+            .await
+            .unwrap()
+            .get::<_, String>(0),
+        key
+    );
+    drop(blocker);
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn busy_model_intent_keeps_the_staged_version_for_reconciliation() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    db.store.migrate().await.unwrap();
+    let port = Arc::new(Memory::default());
+    let store = db
+        .store
+        .clone()
+        .with_encrypted_model_writes(port.clone())
+        .unwrap();
+    let model = store
+        .stage_model(WS, ObjectKind::Checkpoint, |_| async {
+            Ok(b"synthetic".to_vec())
+        })
+        .await
+        .unwrap();
+    assert_eq!(port.stored.lock().unwrap().len(), 1);
+    let mut blocker = store.db().await.unwrap();
+    let lock = blocker.transaction().await.unwrap();
+    let intent = "SELECT key FROM grad_content_cleanup WHERE queued_at='infinity'";
+    let key: String = lock
+        .query_one(&format!("{intent} FOR UPDATE"), &[])
+        .await
+        .unwrap()
+        .get(0);
+    let mut client = store.db().await.unwrap();
+    let tx = client.transaction().await.unwrap();
+    assert!(matches!(
+        model.publish(&tx).await,
+        Err(StoreError::Unavailable)
+    ));
+    tx.rollback().await.unwrap();
+    lock.rollback().await.unwrap();
+    assert_eq!(
+        client
+            .query_one(intent, &[])
+            .await
+            .unwrap()
+            .get::<_, String>(0),
+        key
+    );
+    drop(client);
+    drop(blocker);
     db.cleanup().await;
 }
 
@@ -436,6 +768,11 @@ async fn inline_parts_round_trip_without_worker_or_plaintext_fallback() {
         db.store.append_records(WS, id, &extra, None).await,
         Err(StoreError::Unavailable)
     ));
+    assert!(matches!(
+        cloud.append_records(WS, id, &extra, None).await,
+        Err(StoreError::EncryptedAppendTooLarge)
+    ));
+    assert!(port.stored.lock().unwrap().is_empty());
     assert!(cloud.delete_dataset(WS, "mixed").await.unwrap());
     assert!(client
         .query_opt(

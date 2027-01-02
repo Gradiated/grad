@@ -59,7 +59,71 @@ read mixed histories. Missing adapters, invalid references, and mismatched plain
 fail the read. A missing pinned object or failed integrity check is an invalid
 part internally. The API returns a generic internal error to avoid exposing
 storage details. Each adapter read or write times out after ten seconds and
-returns unavailable. The adapter must enforce any earlier grant expiry.
+returns unavailable. Initial encrypted pushes, later pushes, inline imports
+and direct record appends to encrypted datasets share the same history limits.
+Each write starts with 15 seconds for history catalog queries and verified
+object fetches, plus 100 ms per active part with a storage key. The allowance
+for starting a read is capped at 45 seconds. Parquet decoding, merging,
+encoding and the final projected-size check are outside that budget.
+PostgreSQL limits each history query and the projected-size check to two
+seconds or the session's shorter timeout.
+The writer restores the previous transaction setting before staging. Part
+insertion, metadata updates and commit use the original database limits.
+Internal evaluation score updates keep their existing per-operation timeouts.
+
+Pool checkout, the ten-second upload and both cleanup intent queries have
+independent limits. Each intent insert or delete has a two-second client
+deadline. The writer claims the intent with a transactional delete before
+upload. A locked intent or conflicting table lock returns HTTP 503 before
+any object bytes are sent. This includes evaluation score writes so that
+an evaluation completing under contention can roll back atomically without
+waiting on maintenance while holding dataset locks. The adapter must enforce
+any earlier grant expiry.
+
+Each append writes only the incoming batch. It still reads the active parts
+in order to merge feedback and calculate the visible count. Only successful
+history operations count toward the aggregate budget. A final read that
+finishes within its own deadline can use up the allowance and still succeed.
+If another history read is needed after that, the write returns HTTP 422
+with `encrypted_history_budget_exceeded` before upload. Avoid automatic
+retries. Check storage latency first. If the limit persists,
+shorten the active history or move the records to a new encrypted dataset.
+
+Before opting in a dataset, check that its history fits its own allowance.
+For example, 20 active parts with storage keys allow 17 seconds of history
+I/O. The 45-second cap applies from 300 such parts. A legacy plaintext read can
+use the remaining allowance, with a ten-second minimum. This can hold
+the dataset lock for up to 45 seconds on one stalled read. Encrypted
+transfers retain their ten-second limit. The history budget plus a final
+wait can take up to 55 seconds. Allow extra time for locks, decoding,
+encoding, upload and publication. A push can commit after the default
+60-second SDK timeout. Reuse the same idempotency key on retry.
+
+A transfer, catalog or PostgreSQL statement timeout during history reads
+or the projected-size check returns HTTP 503 even for long histories.
+On encrypted pushes, a failed connection or a disconnect before response
+headers during a legacy S3 read also returns 503. An HTTP error response
+from S3 follows the normal storage error handling. Use bounded retries
+with backoff. If connection failures persist, check the endpoint, DNS and
+TLS configuration. A slow operation can keep hitting its individual
+timeout before the aggregate budget runs out.
+
+Appending neither compacts nor migrates earlier versions. Any pre-existing
+plaintext remains. New native ingest parts keep increasing sequence numbers
+across Arrow batches. Published versions retain their existing traversal
+order so cursors and resumed evaluation task indexes stay valid. Older native
+parts can have repeated sequence numbers across batches. Reordering those
+parts would also change which duplicate records and scores win on read.
+Rebuilt snapshot plans retain the original numbering within each 16,384-row
+batch. This keeps the base file's size and object key stable when another
+replica refreshes a signed URL during an upgrade. Workers read these base
+rows in physical file order, independent of sequence numbers.
+
+Converting a legacy JSONL part with more than 16,384 rows can produce
+different Parquet bytes and a different object key.
+Conversion retries check the original JSONL key and part ID before
+updating the catalog. Use the key recorded in the published plan or catalog
+when reading an existing version.
 
 PostgreSQL retains the visible record count for each ready version after merging
 updates. Reading that count, readiness or version needs no object access. Dataset
@@ -78,13 +142,25 @@ Before upload, the writer commits a unique `/encrypted/pending/` entry to
 extra PostgreSQL connections per encrypted writer pool. They open on demand
 and are shared by all clones, independently of publishing transactions.
 The two-second insert timeout starts after the pool supplies a connection.
-Publication clears the entry in the transaction that saves the version reference.
-A failed upload, lost response or rollback leaves a reconciliation candidate.
-A candidate is not permission to delete content. Resolve the immutable version
-and check all live references first. Both pending entries and deleted object
-references stay in the cleanup queue with an infinite deadline
-so legacy maintenance never processes them. Before rollout, Cloud needs a service
-adapter, trusted version cleanup and reconciliation of failed publications.
+The intent deletion commits only with the version reference.
+A failed upload, lost response, publication timeout or rollback leaves a
+pending entry. Legacy maintenance skips both pending entries and deleted
+encrypted version references because their queue deadlines are infinite.
+No automatic cleanup currently processes these entries. An uploaded object
+can remain in storage indefinitely.
+
+Before rollout, the trusted Cloud storage service must reconcile these entries.
+A failed intent claim can leave an entry without an upload. Clear such an
+entry only after verifying that no upload started or can still start for
+that attempt. A missing response alone cannot establish this.
+For uploads, the reconciler must match the workspace, kind, digest and
+length to the upload result, identify the exact immutable version, and rule
+out in-flight publications and live references, including retries of the
+same content. If the version
+or ownership is uncertain, keep the entry and the object. Age alone cannot
+establish that a version is safe to delete. Only clear an orphan's entry
+after confirming the exact version is gone. Never send these entries to
+legacy path-based deletion.
 
 ## Model storage on the same isolated store
 
@@ -95,6 +171,10 @@ until workers can restore encrypted checkpoints. In these tests, training
 results, artifact imports, trainer exports and
 run, trainer and device checkpoints store immutable references in
 `grad_artifacts.storage_key`. The same pending entries protect model uploads.
+Dataset writes claim the entry before uploading. Model writes can upload
+before acquiring a job lock, then claim the entry in the transaction that
+publishes the verified version. If that claim fails, the entry remains for
+reconciliation.
 A trainer retry at the same sequence reuses the first live checkpoint
 even if repacking produces different bytes. Closing the trainer makes that
 checkpoint permanent. If the save has expired, closing the trainer publishes
