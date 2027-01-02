@@ -205,15 +205,16 @@ class LazyTransport implements TransportLike {
   }
 
   /** A transport for presigned URLs on `target`'s origin: no API key, no default headers. */
-  private async keyless(url: string): Promise<{ transport: Transport; path: string }> {
+  private async keyless(url: string, fetch = this.#options.fetch): Promise<{ transport: Transport; path: string }> {
     const { config } = await this.resolve();
-    const target = new URL(url, `${config.baseURL.replace(/\/+$/, "")}/`);
+    // The resolved root may end in a significant slash left by removing /v1.
+    const target = new URL(url, `${config.baseURL}/`);
     const transport = new Transport({
       baseURL: target.origin,
       apiKey: undefined,
       timeoutMs: this.#options.timeoutMs,
       maxRetries: this.#options.maxRetries,
-      fetch: this.#options.fetch,
+      fetch,
       userAgent: this.#options.userAgent,
       sleep: this.#options.sleep,
       random: this.#options.random,
@@ -229,22 +230,11 @@ class LazyTransport implements TransportLike {
 
   /** PUTs to an upload URL without the API key (presigned S3 or the server's signed blob route). */
   async upload(url: string, headers: Record<string, string>, file: { path: string; sizeBytes: number }, options?: RequestOptions): Promise<RawResponse> {
-    const { config } = await this.resolve();
-    const target = new URL(url, `${config.baseURL.replace(/\/+$/, "")}/`);
     const { uploadFetch } = await import("./node/files.js");
-    const uploader = new Transport({
-      baseURL: target.origin,
-      apiKey: undefined,
-      timeoutMs: this.#options.timeoutMs,
-      maxRetries: this.#options.maxRetries,
-      fetch: uploadFetch(this.#options.fetch),
-      userAgent: this.#options.userAgent,
-      sleep: this.#options.sleep,
-      random: this.#options.random,
-    });
+    const { transport, path } = await this.keyless(url, uploadFetch(this.#options.fetch));
     // No per-attempt deadline: a multi-GB upload outlasts any request timeout. `signal` still cancels it.
-    return uploader.raw(
-      { method: "PUT", path: `${target.pathname}${target.search}`, body: new FileBody(file.path, file.sizeBytes), headers: Object.entries(headers), accept: "*/*" },
+    return transport.raw(
+      { method: "PUT", path, body: new FileBody(file.path, file.sizeBytes), headers: Object.entries(headers), accept: "*/*" },
       { ...options, timeoutMs: Number.POSITIVE_INFINITY },
     );
   }

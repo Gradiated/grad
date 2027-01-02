@@ -522,6 +522,20 @@ describe("datasets and imports", () => {
     await expect(ds.importFile(path.join(dir, "missing.jsonl"))).rejects.toThrow(/File not found/);
   });
 
+  it("preserves the resolved API root for relative presigned uploads", async () => {
+    const server = new FakeServer()
+      .on("POST", "/team//v1/uploads", json({ upload_id: "upl", method: "PUT", url: "blob?sig=x", headers: {}, expires_at: "t" }, 201))
+      .on("PUT", "/team//blob", new Response(null, { status: 200 }))
+      .on("POST", "/team//v1/datasets/d/imports", json(wire("import-job-queued.json"), 202));
+    const { grad } = makeGrad(server, { baseURL: "https://example.test/team//v1" });
+    const file = path.join(scratch(), "traces.jsonl");
+    writeFileSync(file, "{}\n");
+    await grad.datasets.importFile("d", file);
+    const put = server.callsTo("PUT", "/team//blob")[0]!;
+    expect(put.url.search).toBe("?sig=x");
+    expect(put.headers.has("authorization")).toBe(false);
+  });
+
   it("uploads to a presigned cross-origin URL with only the ticket headers", async () => {
     const server = new FakeServer()
       .on("POST", "/v1/uploads", json({ upload_id: "upl_s3", method: "PUT", url: "https://bucket.s3.example/key?X-Amz-Signature=abc", headers: { "x-amz-checksum-sha256": "z" }, expires_at: "t" }, 201))

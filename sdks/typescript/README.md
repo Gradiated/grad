@@ -244,7 +244,7 @@ Install `grad` in a trusted directory listed on PATH by absolute path. The SDK s
 
 When a grant has 30 seconds or less left, the next request starts a shared background renewal. Requests can keep using that grant until five seconds before expiry, including during a temporary outage. A 401 or an explicit CLI refusal stops reuse immediately. Requests without a usable grant wait for renewal.
 
-A CLI login gives the SDK read and write access to datasets, runs and artifacts. To list data sources, use an API key with `sources:read`.
+A CLI login gives the SDK read and write access to datasets, runs and artifacts. To list data sources, use an API key with `sources:read`. For router selections and model decisions, set a workspace API key. Both check credentials before starting the inference timeout. With only a CLI login, they raise `api_key_required` even if you supply a fallback or default.
 
 Explicit API keys, environment keys and saved profile keys take precedence over login. Use `GRADIATED_API_KEY` for CI. A saved credential stays bound to its server. Local stacks still work without a Cloud login. If a local profile selects a CLI login, keep `grad` on PATH or choose a profile without a saved login.
 

@@ -832,6 +832,35 @@ it.skipIf(process.platform === "win32")("evicts a rejected replay grant before a
   }
 });
 
+it.skipIf(process.platform === "win32")("rejects a cold CLI login before the decision fallback deadline", async () => {
+  const home = mkdtempSync(join(tmpdir(), "grad-decision-"));
+  const fetch = vi.fn<typeof globalThis.fetch>();
+  try {
+    for (const key of ["GRADIATED_API_KEY", "GRAD_API_KEY", "GRADIATED_PROFILE", "GRADIATED_BASE_URL"]) {
+      vi.stubEnv(key, undefined);
+    }
+    vi.stubEnv("XDG_CONFIG_HOME", home);
+    mkdirSync(join(home, "gradiated"));
+    writeFileSync(join(home, "gradiated/config.json"), JSON.stringify({
+      profiles: { default: { base_url: "https://training.example", oauth_session_id: "fixture-session" } },
+    }));
+    const schema = { type: "object", properties: { flag: { type: "boolean" } }, required: ["flag"] };
+    const decision = new Grad({ fetch }).decision("model", { schema });
+    await decision.questions();
+    vi.useFakeTimers();
+    const result = decision.decide("hello", { timeoutMs: 1, default: { flag: false } });
+    // Let decide() resume after schema validation, but keep the profile read pending.
+    await Promise.resolve();
+    vi.advanceTimersByTime(2);
+    await expect(result).rejects.toMatchObject({ code: "api_key_required" });
+    expect(fetch).not.toHaveBeenCalled();
+  } finally {
+    vi.useRealTimers();
+    vi.unstubAllEnvs();
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
 it.skipIf(process.platform === "win32")("renews a CLI login at expiry and once on 401", async () => {
   const home = mkdtempSync(join(tmpdir(), "grad-login-"));
   const url = "https://training.example/TeamA//v1";

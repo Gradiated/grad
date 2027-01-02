@@ -692,6 +692,21 @@ describe("Trainer phase 2", () => {
     expect(out.checkpoint).toBeInstanceOf(Checkpoint);
   });
 
+  it("preserves the resolved API root for relative presigned results", async () => {
+    const op = fx.ops.forward!;
+    const server = new FakeServer()
+      .on("POST", "/team//v1/trainers", json(fx.trainer, 202))
+      .on("POST", `/team/${T}/forward`, json({ ...op, seq: 1, status: "done", result: null, result_url: "result?sig=x" }, 202))
+      .on("GET", "/team//result", json(op.result));
+    const { grad } = makeGrad(server, { baseURL: "https://example.test/team//v1" });
+    const trainer = await grad.trainers.create({ model: "test/tiny-qwen3", maxCostUsd: 5 });
+    const out = await trainer.forward([{ tokens: [5, 6, 7] }]).result();
+    expect(out.logprobs[0]).toEqual(new Float32Array([0, -1.5, -0.25]));
+    const get = server.callsTo("GET", "/team//result")[0]!;
+    expect(get.url.search).toBe("?sig=x");
+    expect(get.headers.has("authorization")).toBe(false);
+  });
+
   it("decodes presigned result_url JSON even with Content-Type: application/octet-stream or missing Content-Type", async () => {
     for (const headers of [{ "content-type": "application/octet-stream" }, {} as Record<string, string>]) {
       const { server, grad } = setup();
