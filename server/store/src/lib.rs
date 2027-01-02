@@ -101,7 +101,7 @@ pub enum StoreError {
     DatasetBusy,
     #[error("encrypted dataset exceeds inline write limits")]
     EncryptedAppendTooLarge,
-    #[error("The encrypted model storage limit is 64 MiB per artifact or checkpoint.")]
+    #[error("Encrypted model transfers allow 64 MiB per object, or up to 512 MiB for staged downloads when enabled.")]
     EncryptedModelTooLarge,
     #[error("The staged model upload does not match its expected size or digest.")]
     InvalidModelUpload,

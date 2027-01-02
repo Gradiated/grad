@@ -8,6 +8,11 @@ use std::sync::Arc;
 use tokio::sync::{Semaphore, SemaphorePermit};
 use uuid::Uuid;
 
+mod recovery;
+pub use recovery::ModelStage;
+
+const INLINE_BYTES: i64 = 64 * 1024 * 1024;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ObjectKind {
@@ -45,6 +50,17 @@ pub trait WorkspaceObjects: Send + Sync {
         object: &'a WorkspaceObject,
         version: &'a ObjectVersion,
     ) -> BoxFuture<'a, Result<Vec<u8>, StoreError>>;
+
+    /// Trusted Cloud adapters may stage a larger model for an authenticated
+    /// download. Only an explicit authorized commit may publish the stage.
+    fn stage_download<'a>(
+        &'a self,
+        _object: &'a WorkspaceObject,
+        _version: &'a ObjectVersion,
+        _stage: &'a mut ModelStage,
+    ) -> BoxFuture<'a, Result<(), StoreError>> {
+        Box::pin(async { Err(StoreError::EncryptedModelTooLarge) })
+    }
 }
 
 impl Store {
@@ -278,6 +294,27 @@ async fn read(
     bytes: i64,
     expected_sha: Option<&str>,
 ) -> Result<Vec<u8>, StoreError> {
+    let Reference { object, version } = pinned_reference(ws, kind, key, bytes, expected_sha)?;
+    let plaintext = tokio::time::timeout(TRANSFER_TIMEOUT, port.get(&object, &version))
+        .await
+        .map_err(|_| StoreError::Unavailable)?
+        .map_err(|err| match err {
+            StoreError::NotFound | StoreError::InvalidPart => StoreError::InvalidPart,
+            other => storage_error(other),
+        })?;
+    if plaintext.len() as u64 != object.bytes || hash(&plaintext) != object.sha256 {
+        return Err(StoreError::InvalidPart);
+    }
+    Ok(plaintext)
+}
+
+fn pinned_reference(
+    ws: &str,
+    kind: ObjectKind,
+    key: &str,
+    bytes: i64,
+    expected_sha: Option<&str>,
+) -> Result<Reference, StoreError> {
     let raw = key.strip_prefix(PREFIX).ok_or(StoreError::InvalidPart)?;
     let Reference { object, version } =
         serde_json::from_str(raw).map_err(|_| StoreError::InvalidPart)?;
@@ -294,22 +331,12 @@ async fn read(
     {
         return Err(StoreError::InvalidPart);
     }
-    let plaintext = tokio::time::timeout(TRANSFER_TIMEOUT, port.get(&object, &version))
-        .await
-        .map_err(|_| StoreError::Unavailable)?
-        .map_err(|err| match err {
-            StoreError::NotFound | StoreError::InvalidPart => StoreError::InvalidPart,
-            other => storage_error(other),
-        })?;
-    if plaintext.len() as u64 != object.bytes || hash(&plaintext) != object.sha256 {
-        return Err(StoreError::InvalidPart);
-    }
-    Ok(plaintext)
+    Ok(Reference { object, version })
 }
 
-// The port buffers whole objects. Larger bundles need a streaming adapter.
+// Whole-object operations keep the inline limit, including every write.
 pub(crate) fn model_size(bytes: i64) -> Result<usize, StoreError> {
-    if bytes > 64 * 1024 * 1024 {
+    if bytes > INLINE_BYTES {
         return Err(StoreError::EncryptedModelTooLarge);
     }
     if bytes <= 0 {
@@ -323,6 +350,7 @@ pub(crate) fn model_size(bytes: i64) -> Result<usize, StoreError> {
 pub enum ModelDownload {
     Legacy(String),
     Verified(Bytes),
+    Staged(Vec<Bytes>),
 }
 
 struct DownloadBuffer {
@@ -420,6 +448,15 @@ impl Store {
         sha: &str,
         bytes: i64,
     ) -> Result<ModelDownload, StoreError> {
+        if bytes > INLINE_BYTES {
+            let port = self
+                .workspace_objects
+                .as_deref()
+                .ok_or(StoreError::EncryptedModelTooLarge)?;
+            let pin = pinned_reference(ws, kind, key, bytes, Some(sha)).map_err(storage_error)?;
+            return recovery::download(port, pin).await;
+        }
+
         // Share at most four 64 MiB payloads across downloads and device restores.
         static SLOTS: Semaphore = Semaphore::const_new(4);
         bounded_download(&SLOTS, self.read_model(ws, kind, key, sha, bytes)).await

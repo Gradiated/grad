@@ -156,17 +156,34 @@ pub(crate) async fn stream_model(
     meta: &Value,
     source: ModelDownload,
 ) -> Result<Response> {
-    match source {
+    let (size, body) = match source {
         ModelDownload::Legacy(key) => {
-            Download::new(meta, key, store.objects()?.clone())?
+            return Download::new(meta, key, store.objects()?.clone())?
                 .stream()
-                .await
+                .await;
         }
-        ModelDownload::Verified(bytes) => {
-            let response = Attachment::new(meta)?.response(Body::from(bytes));
-            Ok(([(header::CACHE_CONTROL, "private, no-store")], response).into_response())
+        ModelDownload::Verified(bytes) => (bytes.len() as u64, Body::from(bytes)),
+        ModelDownload::Staged(chunks) => {
+            let size = chunks
+                .iter()
+                .try_fold(0u64, |total, chunk| total.checked_add(chunk.len() as u64))
+                .ok_or_else(Problem::internal)?;
+            let stream = futures_util::stream::iter(
+                chunks.into_iter().map(Ok::<_, std::convert::Infallible>),
+            );
+            (size, Body::from_stream(stream))
         }
+    };
+
+    let info = Attachment::new(meta)?;
+    if info.size != size {
+        return Err(Problem::internal());
     }
+    Ok((
+        [(header::CACHE_CONTROL, "private, no-store")],
+        info.response(body),
+    )
+        .into_response())
 }
 
 pub(super) async fn download(
@@ -344,4 +361,58 @@ async fn verified_model_bytes_are_sent_directly_without_a_cacheable_url() {
     assert!(live.upgrade().is_some());
     drop(bytes);
     assert!(live.upgrade().is_none());
+}
+
+#[tokio::test]
+async fn staged_download_releases_sent_chunks_and_drops_the_rest_on_disconnect() {
+    use axum::body::Bytes;
+    use futures_util::StreamExt;
+    use std::sync::Arc;
+
+    let store = grad_store::Store::connect_lazy("postgres://127.0.0.1:1/unused").unwrap();
+    let meta = json!({"name":"model","version":"1","sha256":"synthetic","size_bytes":5});
+    let first = Arc::<[u8]>::from([1, 2]);
+    let last = Arc::<[u8]>::from([3, 4, 5]);
+    let sent = Arc::downgrade(&first);
+    let pending = Arc::downgrade(&last);
+    let source = ModelDownload::Staged(vec![Bytes::from_owner(first), Bytes::from_owner(last)]);
+    let response = stream_model(&store, &meta, source).await.unwrap();
+    assert_eq!(
+        response.headers()[header::CACHE_CONTROL],
+        "private, no-store"
+    );
+    assert_eq!(response.headers()[header::CONTENT_LENGTH], "5");
+    assert_eq!(response.headers()["x-artifact-sha256"], "synthetic");
+    assert!(!response.headers().contains_key(header::LOCATION));
+
+    let mut stream = response.into_body().into_data_stream();
+    let chunk = stream.next().await.unwrap().unwrap();
+    assert_eq!(chunk.as_ref(), &[1, 2]);
+    assert!(sent.upgrade().is_some());
+    drop(chunk);
+    assert!(sent.upgrade().is_none());
+    assert!(pending.upgrade().is_some());
+    drop(stream);
+    assert!(pending.upgrade().is_none());
+}
+
+#[tokio::test]
+async fn staged_download_checks_the_complete_length_before_returning_headers() {
+    use axum::body::Bytes;
+
+    let store = grad_store::Store::connect_lazy("postgres://127.0.0.1:1/unused").unwrap();
+    for size in [2, 3, 4] {
+        let meta = json!({"name":"model","version":"1","sha256":"synthetic","size_bytes":size});
+        let source =
+            ModelDownload::Staged(vec![Bytes::from_static(b"ab"), Bytes::from_static(b"c")]);
+        let result = stream_model(&store, &meta, source).await;
+        if size == 3 {
+            let bytes = axum::body::to_bytes(result.unwrap().into_body(), 3)
+                .await
+                .unwrap();
+            assert_eq!(bytes.as_ref(), b"abc");
+        } else {
+            assert!(result.is_err());
+        }
+    }
 }
