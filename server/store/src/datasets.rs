@@ -586,10 +586,15 @@ impl Store {
                     .await
                     .map_err(append_error)?;
                 if let Some(limit) = previous_limit {
-                    io.wait(
+                    // Restoring session state is independent of the history budget.
+                    crate::db::watchdog(
+                        workspace_objects::TRANSFER_TIMEOUT,
                         tx.query_one("SELECT set_config('statement_timeout',$1,true)", &[&limit]),
                     )
-                    .await?;
+                    .await
+                    .ok_or(StoreError::Unavailable)?
+                    .map_err(StoreError::from)
+                    .map_err(append_query_error)?;
                 }
                 segments::preview_rows(bytes.clone(), remaining.ok_or(StoreError::InvalidPart)?)
                     .await

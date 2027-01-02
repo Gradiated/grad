@@ -73,7 +73,8 @@ Internal evaluation score updates keep their existing per-operation timeouts.
 Pool checkout, the ten-second upload and both cleanup intent queries have
 independent limits. Each intent insert or delete has a two-second client
 deadline. The writer claims the intent with a transactional delete before
-upload. A locked intent fails immediately, before any object bytes are sent.
+upload. A locked intent or conflicting table lock returns HTTP 503 before
+any object bytes are sent.
 The adapter must enforce any earlier grant expiry.
 
 Each append writes only the incoming batch. It still reads the active parts
@@ -111,7 +112,9 @@ parts can have repeated sequence numbers across batches. Reordering those
 parts would also change which duplicate records and scores win on read.
 Rebuilding a snapshot or converting a legacy JSONL part with more than
 16,384 rows can now produce different Parquet bytes and a different object
-key. Conversion retries check the original JSONL key and part ID before
+key. Snapshot plans put these rows in a single base file. The trainer reads
+base rows in physical file order, independent of sequence numbers.
+Conversion retries check the original JSONL key and part ID before
 updating the catalog. Use the key recorded in the published plan or catalog
 when reading an existing version.
 

@@ -112,18 +112,28 @@ impl PendingUpload<'_> {
     ) -> Result<String, StoreError> {
         // Claim the intent before PUT. Its deletion commits with the part,
         // so a rollback or lost upload response leaves it for reconciliation.
-        let deleted = crate::db::watchdog(
-            INTENT_TIMEOUT,
+        let deleted = crate::db::watchdog(INTENT_TIMEOUT, async {
+            // SKIP LOCKED only covers rows. Acquire the DELETE's table lock
+            // without waiting behind DDL while we hold the dataset lock.
+            tx.batch_execute("LOCK TABLE grad_content_cleanup IN ROW EXCLUSIVE MODE NOWAIT")
+                .await?;
             tx.execute(
                 "DELETE FROM grad_content_cleanup WHERE key=(
                     SELECT key FROM grad_content_cleanup
                     WHERE key=$1 AND queued_at='infinity' FOR UPDATE SKIP LOCKED
                 )",
                 &[&self.intent],
-            ),
-        )
+            )
+            .await
+        })
         .await
-        .ok_or(StoreError::Unavailable)??;
+        .ok_or(StoreError::Unavailable)?
+        .map_err(|err| match StoreError::from(err) {
+            StoreError::Query(code) if matches!(code.as_str(), "55P03" | "57014") => {
+                StoreError::Unavailable
+            }
+            other => other,
+        })?;
         if deleted != 1 {
             return Err(StoreError::Unavailable);
         }

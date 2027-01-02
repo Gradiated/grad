@@ -447,6 +447,15 @@ async fn encrypted_history_deadline_ends_before_publication() {
 
 #[tokio::test]
 async fn busy_intent_prevents_upload_and_releases_the_dataset() {
+    check_intent_contention(false).await;
+}
+
+#[tokio::test]
+async fn busy_cleanup_table_prevents_upload_and_releases_the_dataset() {
+    check_intent_contention(true).await;
+}
+
+async fn check_intent_contention(table_lock: bool) {
     let Some(db) = Database::new().await else {
         return;
     };
@@ -467,6 +476,11 @@ async fn busy_intent_prevents_upload_and_releases_the_dataset() {
         .unwrap();
     let mut blocker = store.db().await.unwrap();
     let lock = blocker.transaction().await.unwrap();
+    if table_lock {
+        lock.batch_execute("LOCK TABLE grad_content_cleanup IN ACCESS EXCLUSIVE MODE")
+            .await
+            .unwrap();
+    }
     let intent = "SELECT key FROM grad_content_cleanup WHERE queued_at='infinity'";
     let key: String = lock
         .query_one(&format!("{intent} FOR UPDATE"), &[])
