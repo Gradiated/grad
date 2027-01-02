@@ -979,7 +979,7 @@ impl Store {
         }
         // Preserve the pool's former snapshot concurrency limit through merge.
         // Wait before loading the part list, without holding a connection.
-        let (_read, mut client) = tokio::time::timeout(crate::connection::POOL_TIMEOUT, async {
+        let (_read, mut client) = crate::db::watchdog(crate::connection::POOL_TIMEOUT, async {
             let permit = self
                 .dataset_read_slots
                 .acquire()
@@ -988,7 +988,7 @@ impl Store {
             self.db().await.map(|client| (permit, client))
         })
         .await
-        .map_err(|_| StoreError::Unavailable)??;
+        .ok_or(StoreError::Unavailable)??;
         let tx = client.transaction().await?;
         if !matches!(mode, PartRead::Full) {
             Self::check_read_size(&tx, &id, version as i32).await?;
@@ -1655,16 +1655,30 @@ async fn snapshot_permit_and_checkout_share_one_timeout() {
     let _client = store.db().await.unwrap();
     let permit = store.dataset_read_slots.try_acquire().unwrap();
     tokio::time::pause();
-    let start = Instant::now();
-    let dataset = json!({"id":"ds_test","name":"example","ready_version":1});
-    let (result, ()) = tokio::join!(
-        store.read_resolved_records("fixture", dataset, None, None, PartRead::Records),
-        async {
-            sleep(Duration::from_secs(6)).await;
-            drop(permit);
-        }
-    );
+    let read = || {
+        let dataset = json!({"id":"ds_test","name":"example","ready_version":1});
+        crate::metrics::recorded(store.read_resolved_records(
+            "fixture",
+            dataset,
+            None,
+            None,
+            PartRead::Records,
+        ))
+    };
+
+    // Waiting only for a snapshot permit never touches PostgreSQL.
+    let (counts, result) = read().await;
     assert!(matches!(result, Err(StoreError::Unavailable)));
+    assert_eq!(counts, (0, 0, 0));
+
+    // The remaining four seconds expire during checkout. Count one DB error.
+    let start = Instant::now();
+    let ((counts, result), ()) = tokio::join!(read(), async {
+        sleep(Duration::from_secs(6)).await;
+        drop(permit);
+    });
+    assert!(matches!(result, Err(StoreError::Unavailable)));
+    assert_eq!(counts, (1, 1, 0));
     assert!(start.elapsed() >= crate::connection::POOL_TIMEOUT);
     assert!(start.elapsed() < crate::connection::POOL_TIMEOUT + Duration::from_secs(1));
     assert_eq!(store.dataset_read_slots.available_permits(), 1);
