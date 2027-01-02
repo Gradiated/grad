@@ -40,6 +40,11 @@ pub(super) fn internal(path: &str) -> Result<Url> {
 }
 
 pub(super) async fn authorize(scope: &str, subject: Option<&str>) -> Result<String> {
+    if subject.is_none() {
+        if let Some(result) = super::deployment_exchange::authorize_service_from_env(scope).await {
+            return result;
+        }
+    }
     let endpoint = base(&setting("GRAD_CLOUD_TOKEN_URL")?).ok_or_else(Problem::unavailable)?;
     let resource = match setting("GRAD_CLOUD_INTERNAL_AUDIENCE") {
         Ok(resource) => resource,
