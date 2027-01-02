@@ -218,14 +218,15 @@ impl DeploymentExchange {
             _ => return Err(invalid()),
         };
         let resource = format!("{issuer}/internal");
+        let product = get("GRAD_CLOUD_CLIENT_ASSERTION_FILE")
+            .map(PathBuf::from)
+            .ok_or_else(invalid)?;
         let internal = get("CLOUD_INTERNAL_API_URL")
             .and_then(|s| base(&s))
             .ok_or_else(invalid)?;
-        let product = get("GRAD_CLOUD_CLIENT_ASSERTION_FILE").map(PathBuf::from);
-        let endpoint = match get("GRAD_CLOUD_TOKEN_URL") {
-            Some(raw) => Some(base(&raw).ok_or_else(invalid)?),
-            None => None,
-        };
+        let endpoint = get("GRAD_CLOUD_TOKEN_URL")
+            .and_then(|s| base(&s))
+            .ok_or_else(invalid)?;
         if !ca.is_absolute()
             || !assertion.is_absolute()
             || ca == assertion
@@ -233,26 +234,18 @@ impl DeploymentExchange {
             || issuer != "https://api.gradiated.com"
             || get("GRAD_CLOUD_CLIENT_ID").is_some_and(|id| id != "service:grad")
             || get("GRAD_CLOUD_INTERNAL_AUDIENCE").is_some_and(|v| v != resource)
+            || !product.is_absolute()
+            || endpoint.origin() != internal.origin()
+            || !product_endpoint(&endpoint)
             || internal.path() != "/"
             || internal.query().is_some()
         {
             return Err(invalid());
         }
-        if let Some(ref product) = product {
-            if !product.is_absolute()
-                || !std::fs::read_to_string(product)
-                    .is_ok_and(|s| projection_allowed(&s, Some(PRODUCT_AUDIENCE)))
-            {
-                return Err(invalid());
-            }
-        }
-        if let Some(ref endpoint) = endpoint {
-            if endpoint.origin() != internal.origin() || !product_endpoint(endpoint) {
-                return Err(invalid());
-            }
-        }
         if !std::fs::read_to_string(&assertion)
             .is_ok_and(|s| projection_allowed(&s, Some(PRIVATE_AUDIENCE)))
+            || !std::fs::read_to_string(&product)
+                .is_ok_and(|s| projection_allowed(&s, Some(PRODUCT_AUDIENCE)))
         {
             return Err(invalid());
         }
@@ -285,6 +278,11 @@ impl DeploymentExchange {
 }
 
 pub(super) async fn authorize_service_from_env(scope: &str) -> Option<Result<String>> {
+    // Only scopes issued by auth.gradiated.svc route here; other channels
+    // (such as evals:versions and traces:pull) stay on the product path until migrated.
+    if !SERVICE_SCOPES.contains(&scope) {
+        return None;
+    }
     let ca = env::var("GRAD_CLOUD_DELEGATION_CA_FILE")
         .ok()
         .filter(|s| !s.trim().is_empty());
@@ -293,9 +291,6 @@ pub(super) async fn authorize_service_from_env(scope: &str) -> Option<Result<Str
         .filter(|s| !s.trim().is_empty());
     if ca.is_none() && assertion.is_none() {
         return None;
-    }
-    if !SERVICE_SCOPES.contains(&scope) {
-        return Some(Err(Problem::unavailable()));
     }
     let (Some(ca), Some(assertion)) = (ca, assertion) else {
         return Some(Err(Problem::unavailable()));
@@ -614,44 +609,11 @@ IU1rI5PXvOYRgQlfZ4nQlR8=
         }
     }
 
-    #[test]
-    fn private_exchange_also_works_without_retired_product_token_settings() {
-        let temp = tempfile::tempdir().unwrap();
-        let ca = temp.path().join("ca.crt");
-        let assertion = temp.path().join("token");
-        std::fs::write(
-            &ca,
-            "-----BEGIN CERTIFICATE-----
-MIIBjTCCATOgAwIBAgIUQD3w4cd39wu7xp49CmrqXvzmvQkwCgYIKoZIzj0EAwIw
-HDEaMBgGA1UEAwwRZ3JhZC10ZXN0LmludmFsaWQwHhcNMjcwMTAxMDg1MTU0WhcN
-MzYxMjI5MDg1MTU0WjAcMRowGAYDVQQDDBFncmFkLXRlc3QuaW52YWxpZDBZMBMG
-ByqGSM49AgEGCCqGSM49AwEHA0IABJUP6r+VVnx9AzR4jtWlfY1Qx+gjPiNi8v0H
-mFQhrzitk+NXCuJU6nEHtWiKQS/cUqAvlnd1vsxajPQDsooLvSKjUzBRMB0GA1Ud
-DgQWBBQQ4GAHeHAlLIz9gzmmFnUEou19iTAfBgNVHSMEGDAWgBQQ4GAHeHAlLIz9
-gzmmFnUEou19iTAPBgNVHRMBAf8EBTADAQH/MAoGCCqGSM49BAMCA0gAMEUCICwY
-PZGt02ro3QAqXvU+FfWSEnZPUztoEfg5JNZRZ7F+AiEAhTxW1FlK2khI6twD41fj
-IU1rI5PXvOYRgQlfZ4nQlR8=
------END CERTIFICATE-----
-",
-        )
-        .unwrap();
-        std::fs::write(&assertion, projected(json!([PRIVATE_AUDIENCE]))).unwrap();
-        let read = DeploymentExchange::read(
-            &|key| {
-                match key {
-                    "CLOUD_INTERNAL_API_URL" => {
-                        Some("http://api-training-internal.gradiated.svc:3005")
-                    }
-                    "GRAD_CLOUD_DELEGATION_CA_FILE" => ca.to_str(),
-                    "GRAD_CLOUD_DELEGATION_ASSERTION_FILE" => assertion.to_str(),
-                    _ => None,
-                }
-                .map(str::to_owned)
-            },
-            PRODUCT,
-            PRODUCT,
-        );
-        assert!(matches!(read, Ok(Some(_))));
+    #[tokio::test]
+    async fn unmigrated_service_scopes_fall_through_to_product_path() {
+        for scope in ["evals:versions", "traces:pull", "models:read"] {
+            assert!(authorize_service_from_env(scope).await.is_none());
+        }
     }
 
     #[tokio::test]
