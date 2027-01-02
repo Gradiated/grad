@@ -326,6 +326,9 @@ pub(super) async fn push(
     let ws = user.require("datasets:write")?;
     check_slug(&name)?;
     let key = idempotency(&headers)?;
+    if state.is_canary_id(ws, &name).await? {
+        return Err(Problem::invalid("Push records using the dataset name."));
+    }
     let digest = key.map(|_| {
         let suffix = query
             .filter(|s| !s.is_empty())
@@ -455,7 +458,7 @@ pub(super) async fn import(
 ) -> Result<(StatusCode, HeaderMap, Json<Value>)> {
     let ws = user.require("datasets:write")?;
     check_slug(&name)?;
-    state.require_import_target(ws, &name).await?;
+    state.require_non_canary(ws, &name)?;
     let connector = body.connector.as_deref().unwrap_or("auto");
     let key = idempotency(&headers)?;
     if !matches!(
@@ -471,6 +474,9 @@ pub(super) async fn import(
             | "langsmith"
     ) {
         return Err(Problem::invalid("Unknown connector."));
+    }
+    if state.is_canary_id(ws, &name).await? {
+        return Err(Problem::invalid("This dataset requires inline records."));
     }
     let mut source = body.source;
     let upload = match source["kind"].as_str() {

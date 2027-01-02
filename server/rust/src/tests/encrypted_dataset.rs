@@ -208,6 +208,16 @@ async fn exercise(url: String, schema: String) {
     let id = dataset["id"].as_str().unwrap();
     let by_id = format!("/v1/datasets/{id}/records");
     for app in [&active, &paused] {
+        // A push takes a name. Never create an unencrypted namesake of
+        // the reserved dataset when a client reuses its read URL.
+        for body in [records("private"), json!({"upload_id":sha})] {
+            let response = app.api(&by_id, body).await;
+            assert_eq!(response.status(), 422);
+            assert_eq!(
+                data(response).await["detail"],
+                "Push records using the dataset name."
+            );
+        }
         let response = app
             .api(
                 &format!("/v1/datasets/{id}/imports"),

@@ -13570,8 +13570,9 @@ paths:
               schema:
                 $ref: "#/components/schemas/Problem"
         "422":
-          description: Validation failed. The configured Cloud encryption canary accepts only inline records and returns
-            validation_error for upload_id. Encrypted datasets return encrypted_dataset_too_large for inline size limits
+          description: Validation failed. Push inline records to the configured Cloud encryption canary by name.
+            Using its dataset ID as the name or sending upload_id returns validation_error.
+            Encrypted datasets return encrypted_dataset_too_large for inline size limits
             or encrypted_history_budget_exceeded when another history read is needed after the budget runs out.
             Do not automatically retry an exhausted history budget.
           content:

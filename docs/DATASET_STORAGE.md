@@ -47,7 +47,9 @@ authenticated actor after checking the required dataset scope. Enrollment
 reserves one name in one workspace identified by its canonical UUID. Choose
 a new name outside the generated training snapshot namespace (`input-`
 followed by 48 hex digits). Start with an inline records push. Existing
-legacy and pre-created empty datasets are rejected. Reads by name and ID
+legacy and pre-created empty datasets are rejected. Push by name. Using the
+canary ID as the name returns HTTP 422 to prevent creation of a separate
+unencrypted dataset. Reads by name and ID
 share a limit of four concurrent canary reads per server. Excess canary
 reads return HTTP 503 before fetching parts. Retry with backoff. This leaves
 six of the ten snapshot slots available to other datasets even when the

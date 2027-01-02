@@ -82,25 +82,26 @@ impl crate::AppState {
         Ok(())
     }
 
-    // Unlike name-only writes, imports also accept dataset IDs. Resolve those
-    // before replay, staging reads or provider access in the canary workspace.
-    pub(super) async fn require_import_target(
+    // Grad allocates dataset IDs with new_id("ds"). Ordinary names never
+    // need a second lookup. Only check IDs in the configured workspace.
+    pub(super) async fn is_canary_id(
         &self,
         workspace: &str,
         reference: &str,
-    ) -> crate::error::Result<()> {
-        self.require_non_canary(workspace, reference)?;
-        if self
-            .dataset_canary
-            .as_ref()
-            .is_some_and(|c| c.workspace == workspace)
+    ) -> crate::error::Result<bool> {
+        if !reference.starts_with("ds_")
+            || !self
+                .dataset_canary
+                .as_ref()
+                .is_some_and(|c| c.workspace == workspace)
         {
-            if let Some(dataset) = self.store.dataset(workspace, reference).await? {
-                let name = dataset["name"].as_str().ok_or(StoreError::InvalidRecord)?;
-                self.require_non_canary(workspace, name)?;
-            }
+            return Ok(false);
         }
-        Ok(())
+        let Some(dataset) = self.store.dataset(workspace, reference).await? else {
+            return Ok(false);
+        };
+        let name = dataset["name"].as_str().ok_or(StoreError::InvalidRecord)?;
+        Ok(self.canary_for(workspace, name).is_some())
     }
 
     pub(super) fn dataset_store(
