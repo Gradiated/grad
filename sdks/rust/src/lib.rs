@@ -130,6 +130,7 @@ impl ClientBuilder {
     /// API key (default: env `GRADIATED_API_KEY`, then config file).
     pub fn api_key(mut self, key: impl Into<String>) -> Self {
         self.inputs.api_key = Some(key.into());
+        self.login_token = false;
         self
     }
 

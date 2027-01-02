@@ -22,6 +22,11 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 - Set the training seed independently of the data split with `recipe.seed`. Go callers can use `grad.Common{Seed: grad.Int64(42)}` for the full seed range.
 - Recover accepted sweep runs after dataset expiry. The planner marks these matches `replay_only`, and the CLI reports `estimated_cost_usd: null` when a fresh quote is unavailable.
 
+### Fixed
+
+- Rust `wait_scored` fetches dataset metadata with the normal request timeout after scoring completes, even on the last poll.
+- Rust waits return `WaitTimeout` with the last known status if the final check encounters a transient error, an unreadable response or a rejected renewable login. A rejected API key still returns `Authentication`.
+
 ## [0.14.0] - 2026-12-31
 
 - Require a metrics token on the API listener ([#371](https://github.com/Gradiated/grad/pull/371))

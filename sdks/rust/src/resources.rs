@@ -123,7 +123,12 @@ impl Poller {
                 .map_err(|_| self.timeout_error(what, id, status))?,
             None => request.await,
         };
-        if !grace.is_zero() && matches!(result, Err(Error::LoginUnavailable)) {
+        // The extra check is best-effort, even with no normal retries.
+        if !grace.is_zero()
+            && result
+                .as_ref()
+                .is_err_and(|e| e.is_transient() || matches!(e, Error::Decode { .. }))
+        {
             return Err(self.timeout_error(what, id, status));
         }
         let value = result?;
@@ -172,10 +177,16 @@ impl Poller {
     }
 }
 
+#[cfg(test)]
 #[tokio::test]
 async fn late_wakeup_cannot_restart_the_final_poll_budget() {
     let mut poll = Poller::new(&WaitOptions::default().timeout(Duration::from_secs(1)));
-    poll.start -= Duration::from_secs(2);
+    let elapsed = Duration::from_secs(2);
+    if let Some(start) = poll.start.checked_sub(elapsed) {
+        poll.start = start;
+    } else {
+        tokio::time::sleep(elapsed).await;
+    }
     poll.final_read = true;
     let result = poll.read("run", "r", "queued", async { Ok(()) }).await;
     assert!(matches!(result, Err(Error::WaitTimeout { .. })));
@@ -773,9 +784,9 @@ impl Datasets<'_> {
         .await
     }
 
-    /// Wait for a scoring job and return the dataset whose version
-    /// `scored_dataset_version` carries the scores. The wait timeout applies
-    /// to scoring. Once complete, the dataset fetch uses normal request limits.
+    /// Wait for score publication and return the eval and current dataset metadata.
+    /// The head may have advanced. Use the eval's `scored_dataset_version` to
+    /// read the scored records. The dataset fetch uses normal request limits.
     pub async fn wait_scored(
         &self,
         id: &str,

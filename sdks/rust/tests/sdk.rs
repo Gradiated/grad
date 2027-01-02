@@ -438,14 +438,21 @@ async fn expired_wait_does_not_start_a_status_request() {
 
 #[tokio::test]
 async fn deadline_sleep_allows_one_final_status_check() {
-    let opts = WaitOptions::default().timeout(Duration::from_millis(100));
-    for last in ["completed", "running", "unavailable"] {
+    let opts = WaitOptions {
+        max_transient_errors: 0,
+        ..WaitOptions::default().timeout(Duration::from_millis(100))
+    };
+    for last in ["completed", "running", "unavailable", "timeout", "corrupt"] {
         let calls = AtomicUsize::new(0);
         let srv = MockServer::start(move |_| {
             if calls.fetch_add(1, Ordering::SeqCst) == 0 {
                 Reply::json(200, run_json("r", "queued"))
             } else if last == "unavailable" {
                 Reply::problem(503, "busy", "try again")
+            } else if last == "timeout" {
+                Reply::problem(408, "timeout", "try again")
+            } else if last == "corrupt" {
+                Reply::bytes(200, vec![], b"{".to_vec())
             } else {
                 Reply::json(200, run_json("r", last))
             }
@@ -523,6 +530,33 @@ async fn final_status_check_does_not_replay_a_rejected_login() {
         client(&keyed.url).runs().wait("r", &opts).await,
         Err(Error::Authentication(_))
     ));
+
+    // A configured refresher can decline to replace the API key.
+    for (override_login, fresh) in [(false, None), (true, None), (false, Some("grada_fresh"))] {
+        let srv = rejection_server();
+        let mut builder = Client::builder()
+            .ignore_env(true)
+            .ignore_config_file(true)
+            .base_url(&srv.url);
+        if override_login {
+            builder = builder.cli_login_token("grada_old");
+        }
+        let fallback = builder
+            .api_key("grad_test_key")
+            .cli_login_token_refresher(move |force, _| async move {
+                assert!(!force, "the final poll must not replay");
+                Ok(fresh.map(str::to_owned))
+            })
+            .build()
+            .unwrap();
+        let result = fallback.runs().wait("r", &opts).await;
+        if fresh.is_some() {
+            assert!(matches!(result, Err(Error::WaitTimeout { .. })));
+        } else {
+            assert!(matches!(result, Err(Error::Authentication(_))));
+        }
+        assert_eq!(srv.count("GET", "/v1/runs/r"), 2);
+    }
 }
 
 #[tokio::test]
@@ -541,7 +575,10 @@ async fn wait_scored_fetches_the_dataset_after_a_final_poll_completion() {
                 }),
             )
         }
-        "/v1/datasets/logs" => Reply::json(200, json!({"name":"logs", "version":4})),
+        // An append advanced the head after the scores were published.
+        "/v1/datasets/logs" => {
+            Reply::json(200, json!({"name":"logs", "version":5, "ready_version":4}))
+        }
         _ => Reply::problem(404, "unexpected", r.path()),
     });
     let opts = WaitOptions::default().timeout(Duration::from_millis(100));
@@ -550,7 +587,8 @@ async fn wait_scored_fetches_the_dataset_after_a_final_poll_completion() {
         .wait_scored("e", &opts, |_| {})
         .await
         .unwrap();
-    assert_eq!(ev.scored_dataset_version, Some(dataset.version));
+    assert_eq!(ev.scored_dataset_version, Some(4));
+    assert_eq!((dataset.version, dataset.ready_version), (5, 4));
     assert_eq!(srv.count("GET", "/v1/evals/e"), 2);
     assert_eq!(srv.count("GET", "/v1/datasets/logs"), 1);
 }
@@ -1682,20 +1720,21 @@ async fn dataset_scoring_waits_and_filters_stream_ids() {
                        "task_source": {"kind": "dataset", "dataset": "logs", "version": 3}}),
             )
         }
-        ("GET", "/v1/datasets/logs") => {
-            Reply::json(200, json!({"id": "ds_1", "name": "logs", "version": 3}))
-        }
+        ("GET", "/v1/datasets/logs") => Reply::json(
+            200,
+            json!({"id": "ds_1", "name": "logs", "version": 4, "ready_version": 4}),
+        ),
         ("GET", "/v1/datasets/logs/records") => {
             if r.query().contains("cursor=c1") {
                 Reply::json(
                     200,
-                    json!({"dataset": "logs", "version": 3, "total": 3, "next_cursor": null,
+                    json!({"dataset": "logs", "version": 4, "total": 3, "next_cursor": null,
                            "data": [{"id": "c", "prompt": "long one"}]}),
                 )
             } else {
                 Reply::json(
                     200,
-                    json!({"dataset": "logs", "version": 3, "total": 3, "next_cursor": "c1",
+                    json!({"dataset": "logs", "version": 4, "total": 3, "next_cursor": "c1",
                            "data": [{"id": "a", "prompt": "hi"}, {"prompt": "no id"}]}),
                 )
             }
@@ -1747,7 +1786,7 @@ async fn dataset_scoring_waits_and_filters_stream_ids() {
     let sent = srv.requests().pop().unwrap();
     assert_eq!(
         sent.json(),
-        json!({"ids": ["a"], "version": 3, "name": "short"})
+        json!({"ids": ["a"], "version": 4, "name": "short"})
     );
 }
 

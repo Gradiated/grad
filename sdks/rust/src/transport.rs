@@ -713,8 +713,14 @@ impl Transport {
                     {
                         if let Some(refresher) = &self.token_refresher {
                             if !self.allow_login_replay {
-                                // A final poll has no budget for renewal and replay.
-                                return Err(Error::LoginUnavailable);
+                                // Only a renewable bearer could benefit from replay.
+                                // A rejected fallback key remains an authentication error.
+                                if sent_token.is_some()
+                                    && (self.is_login_token || sent_token != self.api_key)
+                                {
+                                    return Err(Error::LoginUnavailable);
+                                }
+                                return Err(self.problem(resp, req, &url).await);
                             }
                             refreshed_after_401 = true;
                             match (refresher.refresh)(true, sent_token.clone()).await {
