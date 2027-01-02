@@ -40,7 +40,14 @@ impl Session {
             .map_err(|_| Problem::internal())?
             .push(&user.workspace)
             .push("api-keys");
-        let secret = transport::authorize("keys:manage", Some(token(headers)?.secret)).await?;
+        let secret = match &cloud.deployment_exchange {
+            Some(exchange) => {
+                exchange
+                    .authorize("keys:manage", token(headers)?.secret)
+                    .await?
+            }
+            None => transport::authorize("keys:manage", Some(token(headers)?.secret)).await?,
+        };
         Ok(Self { secret, keys })
     }
 

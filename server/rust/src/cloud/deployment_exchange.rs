@@ -1,4 +1,6 @@
-//! Deployment and playground delegation from a direct product login.
+//! Private OAuth client for `auth.gradiated.svc`: member delegations
+//! (`models:read`, `models:deploy`, `playground:issue`, `keys:manage`) and
+//! service `client_credentials` grants.
 use super::{
     base,
     transport::{request_token, Assertion, ACCESS_TYPE},
@@ -8,7 +10,13 @@ use crate::error::{Problem, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use reqwest::Client;
 use serde_json::Value;
-use std::{path::PathBuf, time::Duration};
+use std::{
+    collections::HashMap,
+    env,
+    path::{Path, PathBuf},
+    sync::{Mutex, OnceLock},
+    time::Duration,
+};
 
 const PRIVATE_ENDPOINT: &str = "https://auth.gradiated.svc:3445/api/auth/oauth2/token";
 
@@ -141,8 +149,52 @@ pub(super) fn product_endpoint(endpoint: &reqwest::Url) -> bool {
         && endpoint.query().is_none()
 }
 
-/// Only the deployment bridge uses this client. Product credentials and key
-/// management keep their own assertion, endpoint and trust roots.
+const SERVICE_SCOPES: &[&str] = &[
+    "billing:prices",
+    "billing:check",
+    "billing:usage",
+    "integrations:resolve",
+    "actions:record",
+];
+
+fn build_private_client(ca: &Path) -> std::result::Result<Client, ()> {
+    let pem = std::fs::read(ca).map_err(|_| ())?;
+    let roots = reqwest::Certificate::from_pem_bundle(&pem).map_err(|_| ())?;
+    if roots.is_empty() {
+        return Err(());
+    }
+    roots
+        .into_iter()
+        .fold(
+            Client::builder()
+                .https_only(true)
+                .no_proxy()
+                .tls_built_in_root_certs(false)
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(Duration::from_secs(2))
+                .timeout(Duration::from_secs(6)),
+            reqwest::ClientBuilder::add_root_certificate,
+        )
+        .build()
+        .map_err(|_| ())
+}
+
+fn cached_private_client(ca: &Path) -> Result<Client> {
+    static CLIENTS: OnceLock<Mutex<HashMap<PathBuf, Client>>> = OnceLock::new();
+    let cache = CLIENTS.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(client) = guard.get(ca) {
+            return Ok(client.clone());
+        }
+    }
+    let client = build_private_client(ca).map_err(|_| Problem::unavailable())?;
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(ca.to_path_buf(), client.clone());
+    }
+    Ok(client)
+}
+
+/// Private issuer client for Grad member delegations and service tokens.
 pub(super) struct DeploymentExchange {
     client: Client,
     assertion: PathBuf,
@@ -166,15 +218,14 @@ impl DeploymentExchange {
             _ => return Err(invalid()),
         };
         let resource = format!("{issuer}/internal");
-        let product = get("GRAD_CLOUD_CLIENT_ASSERTION_FILE")
-            .map(PathBuf::from)
-            .ok_or_else(invalid)?;
         let internal = get("CLOUD_INTERNAL_API_URL")
             .and_then(|s| base(&s))
             .ok_or_else(invalid)?;
-        let endpoint = get("GRAD_CLOUD_TOKEN_URL")
-            .and_then(|s| base(&s))
-            .ok_or_else(invalid)?;
+        let product = get("GRAD_CLOUD_CLIENT_ASSERTION_FILE").map(PathBuf::from);
+        let endpoint = match get("GRAD_CLOUD_TOKEN_URL") {
+            Some(raw) => Some(base(&raw).ok_or_else(invalid)?),
+            None => None,
+        };
         if !ca.is_absolute()
             || !assertion.is_absolute()
             || ca == assertion
@@ -182,38 +233,30 @@ impl DeploymentExchange {
             || issuer != "https://api.gradiated.com"
             || get("GRAD_CLOUD_CLIENT_ID").is_some_and(|id| id != "service:grad")
             || get("GRAD_CLOUD_INTERNAL_AUDIENCE").is_some_and(|v| v != resource)
-            || !product.is_absolute()
-            || endpoint.origin() != internal.origin()
-            || !product_endpoint(&endpoint)
             || internal.path() != "/"
             || internal.query().is_some()
         {
             return Err(invalid());
         }
-        let pem = std::fs::read(ca).map_err(|_| invalid())?;
-        let roots = reqwest::Certificate::from_pem_bundle(&pem).map_err(|_| invalid())?;
-        if roots.is_empty()
-            || !std::fs::read_to_string(&assertion)
-                .is_ok_and(|s| projection_allowed(&s, Some(PRIVATE_AUDIENCE)))
-            || !std::fs::read_to_string(&product)
-                .is_ok_and(|s| projection_allowed(&s, Some(PRODUCT_AUDIENCE)))
+        if let Some(ref product) = product {
+            if !product.is_absolute()
+                || !std::fs::read_to_string(product)
+                    .is_ok_and(|s| projection_allowed(&s, Some(PRODUCT_AUDIENCE)))
+            {
+                return Err(invalid());
+            }
+        }
+        if let Some(ref endpoint) = endpoint {
+            if endpoint.origin() != internal.origin() || !product_endpoint(endpoint) {
+                return Err(invalid());
+            }
+        }
+        if !std::fs::read_to_string(&assertion)
+            .is_ok_and(|s| projection_allowed(&s, Some(PRIVATE_AUDIENCE)))
         {
             return Err(invalid());
         }
-        let client = roots
-            .into_iter()
-            .fold(
-                Client::builder()
-                    .https_only(true)
-                    .no_proxy()
-                    .tls_built_in_root_certs(false)
-                    .redirect(reqwest::redirect::Policy::none())
-                    .connect_timeout(Duration::from_secs(2))
-                    .timeout(Duration::from_secs(6)),
-                reqwest::ClientBuilder::add_root_certificate,
-            )
-            .build()
-            .map_err(|_| invalid())?;
+        let client = build_private_client(&ca).map_err(|_| invalid())?;
         Ok(Some(Self {
             client,
             assertion,
@@ -224,7 +267,7 @@ impl DeploymentExchange {
     pub(super) async fn authorize(&self, scope: &str, subject: &str) -> Result<String> {
         if !matches!(
             scope,
-            "models:read" | "models:deploy" | super::deployments::PLAYGROUND_SCOPE
+            "models:read" | "models:deploy" | super::deployments::PLAYGROUND_SCOPE | "keys:manage"
         ) {
             return Err(Problem::unavailable());
         }
@@ -241,6 +284,54 @@ impl DeploymentExchange {
     }
 }
 
+pub(super) async fn authorize_service_from_env(scope: &str) -> Option<Result<String>> {
+    let ca = env::var("GRAD_CLOUD_DELEGATION_CA_FILE")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let assertion = env::var("GRAD_CLOUD_DELEGATION_ASSERTION_FILE")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    if ca.is_none() && assertion.is_none() {
+        return None;
+    }
+    if !SERVICE_SCOPES.contains(&scope) {
+        return Some(Err(Problem::unavailable()));
+    }
+    let (Some(ca), Some(assertion)) = (ca, assertion) else {
+        return Some(Err(Problem::unavailable()));
+    };
+    let ca_path = PathBuf::from(ca);
+    let assertion_path = PathBuf::from(assertion);
+    if !ca_path.is_absolute() || !assertion_path.is_absolute() || ca_path == assertion_path {
+        return Some(Err(Problem::unavailable()));
+    }
+    let resource = match super::transport::setting("GRAD_CLOUD_INTERNAL_AUDIENCE") {
+        Ok(resource) => resource,
+        Err(_) => match super::transport::setting("GRAD_CLOUD_JWT_ISSUER") {
+            Ok(issuer) => format!("{}/internal", issuer.trim_end_matches('/')),
+            Err(e) => return Some(Err(e)),
+        },
+    };
+    let client = match cached_private_client(&ca_path) {
+        Ok(client) => client,
+        Err(e) => return Some(Err(e)),
+    };
+    let data = match request_token(
+        client.post(PRIVATE_ENDPOINT),
+        Assertion::Private(&assertion_path),
+        "service:grad",
+        &resource,
+        scope,
+        None,
+    )
+    .await
+    {
+        Ok(data) => data,
+        Err(e) => return Some(Err(e)),
+    };
+    Some(private_service_grant(&data, scope))
+}
+
 fn private_grant(data: &Value, scope: &str) -> Result<String> {
     if data["scope"] != scope
         || !data["token_type"]
@@ -248,6 +339,26 @@ fn private_grant(data: &Value, scope: &str) -> Result<String> {
             .is_some_and(|kind| kind.eq_ignore_ascii_case("Bearer"))
         || data["issued_token_type"] != ACCESS_TYPE
         || !matches!(data["expires_in"].as_u64(), Some(1..=300))
+    {
+        return Err(Problem::unavailable());
+    }
+    data["access_token"]
+        .as_str()
+        .filter(|s| {
+            gradiated_auth::classify_token(s)
+                .is_ok_and(|token| token.kind == gradiated_auth::TokenKind::Access)
+        })
+        .map(str::to_owned)
+        .ok_or_else(Problem::unavailable)
+}
+
+fn private_service_grant(data: &Value, scope: &str) -> Result<String> {
+    if data["scope"] != scope
+        || !data["token_type"]
+            .as_str()
+            .is_some_and(|kind| kind.eq_ignore_ascii_case("Bearer"))
+        || !data["issued_token_type"].is_null()
+        || !matches!(data["expires_in"].as_u64(), Some(1..=600))
     {
         return Err(Problem::unavailable());
     }
@@ -459,7 +570,12 @@ IU1rI5PXvOYRgQlfZ4nQlR8=
 
     #[test]
     fn requires_single_scope_short_lived_access_response() {
-        for scope in ["models:read", "models:deploy", "playground:issue"] {
+        for scope in [
+            "models:read",
+            "models:deploy",
+            "playground:issue",
+            "keys:manage",
+        ] {
             let response = json!({"access_token":"grada_synthetic","token_type":"Bearer",
                 "issued_token_type": ACCESS_TYPE, "expires_in":300,"scope":scope});
             assert!(private_grant(&response, scope).is_ok());
@@ -479,6 +595,63 @@ IU1rI5PXvOYRgQlfZ4nQlR8=
                 assert!(private_grant(&invalid, scope).is_err());
             }
         }
+        for scope in SERVICE_SCOPES {
+            let response = json!({"access_token":"grada_synthetic","token_type":"Bearer",
+                "expires_in":600,"scope":scope});
+            assert!(private_service_grant(&response, scope).is_ok());
+            for (field, value) in [
+                ("access_token", json!("gradr_synthetic")),
+                ("token_type", json!("Basic")),
+                ("issued_token_type", json!(ACCESS_TYPE)),
+                ("scope", json!("models:read")),
+                ("expires_in", json!(601)),
+                ("expires_in", json!(0)),
+            ] {
+                let mut invalid = response.clone();
+                invalid[field] = value;
+                assert!(private_service_grant(&invalid, scope).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn private_exchange_also_works_without_retired_product_token_settings() {
+        let temp = tempfile::tempdir().unwrap();
+        let ca = temp.path().join("ca.crt");
+        let assertion = temp.path().join("token");
+        std::fs::write(
+            &ca,
+            "-----BEGIN CERTIFICATE-----
+MIIBjTCCATOgAwIBAgIUQD3w4cd39wu7xp49CmrqXvzmvQkwCgYIKoZIzj0EAwIw
+HDEaMBgGA1UEAwwRZ3JhZC10ZXN0LmludmFsaWQwHhcNMjcwMTAxMDg1MTU0WhcN
+MzYxMjI5MDg1MTU0WjAcMRowGAYDVQQDDBFncmFkLXRlc3QuaW52YWxpZDBZMBMG
+ByqGSM49AgEGCCqGSM49AwEHA0IABJUP6r+VVnx9AzR4jtWlfY1Qx+gjPiNi8v0H
+mFQhrzitk+NXCuJU6nEHtWiKQS/cUqAvlnd1vsxajPQDsooLvSKjUzBRMB0GA1Ud
+DgQWBBQQ4GAHeHAlLIz9gzmmFnUEou19iTAfBgNVHSMEGDAWgBQQ4GAHeHAlLIz9
+gzmmFnUEou19iTAPBgNVHRMBAf8EBTADAQH/MAoGCCqGSM49BAMCA0gAMEUCICwY
+PZGt02ro3QAqXvU+FfWSEnZPUztoEfg5JNZRZ7F+AiEAhTxW1FlK2khI6twD41fj
+IU1rI5PXvOYRgQlfZ4nQlR8=
+-----END CERTIFICATE-----
+",
+        )
+        .unwrap();
+        std::fs::write(&assertion, projected(json!([PRIVATE_AUDIENCE]))).unwrap();
+        let read = DeploymentExchange::read(
+            &|key| {
+                match key {
+                    "CLOUD_INTERNAL_API_URL" => {
+                        Some("http://api-training-internal.gradiated.svc:3005")
+                    }
+                    "GRAD_CLOUD_DELEGATION_CA_FILE" => ca.to_str(),
+                    "GRAD_CLOUD_DELEGATION_ASSERTION_FILE" => assertion.to_str(),
+                    _ => None,
+                }
+                .map(str::to_owned)
+            },
+            PRODUCT,
+            PRODUCT,
+        );
+        assert!(matches!(read, Ok(Some(_))));
     }
 
     #[tokio::test]
