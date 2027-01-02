@@ -97,21 +97,21 @@ fn storage_error(err: StoreError) -> StoreError {
     }
 }
 
-/// A storage write can outlive its publishing transaction, including when
-/// the request is cancelled before the service returns an S3 version.
 #[must_use]
-pub(crate) struct PendingObject {
-    key: String,
+pub(crate) struct PendingUpload<'a> {
+    port: &'a dyn WorkspaceObjects,
+    object: WorkspaceObject,
+    plaintext: Vec<u8>,
     intent: String,
 }
 
-impl PendingObject {
+impl PendingUpload<'_> {
     pub(crate) async fn publish(
         self,
         tx: &crate::db::Transaction<'_>,
     ) -> Result<String, StoreError> {
-        // A dropped request cannot cancel a DELETE already waiting in
-        // PostgreSQL. Never wait for a busy intent while holding dataset locks.
+        // Claim the intent before PUT. Its deletion commits with the part,
+        // so a rollback or lost upload response leaves it for reconciliation.
         let deleted = crate::db::watchdog(
             INTENT_TIMEOUT,
             tx.execute(
@@ -127,7 +127,20 @@ impl PendingObject {
         if deleted != 1 {
             return Err(StoreError::Unavailable);
         }
-        Ok(self.key)
+        let Self {
+            port,
+            object,
+            plaintext,
+            ..
+        } = self;
+        let version = tokio::time::timeout(TRANSFER_TIMEOUT, port.put(&object, plaintext))
+            .await
+            .map_err(|_| StoreError::Unavailable)?
+            .map_err(storage_error)?;
+        version.validate()?;
+        let reference = serde_json::to_string(&Reference { object, version })
+            .map_err(|_| StoreError::Unavailable)?;
+        Ok(format!("{PREFIX}{reference}"))
     }
 }
 
@@ -137,7 +150,7 @@ impl Store {
         ws: &str,
         kind: ObjectKind,
         plaintext: Vec<u8>,
-    ) -> Result<PendingObject, StoreError> {
+    ) -> Result<PendingUpload<'_>, StoreError> {
         let port = self
             .workspace_objects
             .as_deref()
@@ -177,15 +190,10 @@ impl Store {
             .await
             .ok_or(StoreError::Unavailable)??;
         }
-        let version = tokio::time::timeout(TRANSFER_TIMEOUT, port.put(&object, plaintext))
-            .await
-            .map_err(|_| StoreError::Unavailable)?
-            .map_err(storage_error)?;
-        version.validate()?;
-        let reference = serde_json::to_string(&Reference { object, version })
-            .map_err(|_| StoreError::Unavailable)?;
-        Ok(PendingObject {
-            key: format!("{PREFIX}{reference}"),
+        Ok(PendingUpload {
+            port,
+            object,
+            plaintext,
             intent,
         })
     }

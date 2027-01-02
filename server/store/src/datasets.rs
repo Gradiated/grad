@@ -9,6 +9,7 @@ use serde_json::{json, Value};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Append {
+    EvalScores,
     Inline,
     Push,
     EncryptedPush,
@@ -22,13 +23,14 @@ pub(crate) enum PartRead {
     Records,
 }
 
-// Bound history queries and verified object fetches for pushes to encrypted
-// datasets. Inline writes may be part of a larger transaction (e.g. eval results).
+// Eval score updates share the larger evaluation completion transaction.
 struct AppendIo(Option<std::time::Duration>);
 
 impl AppendIo {
     fn for_mode(mode: Append, encrypted: bool) -> Self {
-        Self((encrypted && mode != Append::Inline).then_some(std::time::Duration::from_secs(15)))
+        Self(
+            (encrypted && mode != Append::EvalScores).then_some(std::time::Duration::from_secs(15)),
+        )
     }
 
     async fn wait<T, E>(
@@ -78,6 +80,7 @@ impl AppendIo {
                 .await
                 .ok_or(StoreError::Unavailable)?
                 .map_err(StoreError::from)
+                .map_err(append_query_error)
         })
         .await
     }
@@ -109,6 +112,13 @@ impl AppendIo {
         if let Some(left) = &mut self.0 {
             *left += std::time::Duration::from_millis(100 * parts.take(300).count() as u64);
         }
+    }
+}
+
+fn append_query_error(error: StoreError) -> StoreError {
+    match error {
+        StoreError::Query(code) if code == "57014" => StoreError::Unavailable,
+        other => other,
     }
 }
 
@@ -389,8 +399,25 @@ impl Store {
         Ok(result)
     }
 
-    // Callers joining a larger transaction must not set a push-specific
-    // statement timeout. Only push_with_mode handles cancellation through commit.
+    pub(crate) async fn append_scores_in(
+        &self,
+        tx: &Transaction<'_>,
+        workspace: &str,
+        id: &str,
+        patches: &[Value],
+        eval: &str,
+    ) -> Result<(Value, WriteOutcome), StoreError> {
+        self.append_batch(
+            tx,
+            workspace,
+            id,
+            patches,
+            (Some(eval), None),
+            Append::EvalScores,
+        )
+        .await
+    }
+
     pub(crate) async fn append_in(
         &self,
         tx: &Transaction<'_>,
@@ -452,7 +479,9 @@ impl Store {
             outcome = WriteOutcome::Created;
             // Each accepted write can pin its own version. Bound the outstanding
             // queue rather than silently skipping versions promised to callers.
-            if current.saturating_sub(ready) >= 32 && mode != Append::Inline {
+            if current.saturating_sub(ready) >= 32
+                && matches!(mode, Append::Push | Append::EncryptedPush)
+            {
                 return Err(StoreError::DatasetBusy);
             }
             for (i, r) in data.iter_mut().enumerate() {
@@ -488,18 +517,21 @@ impl Store {
                 }
             }
             let mut io = AppendIo::for_mode(mode, encrypted);
-            if io.0.is_some() {
-                // A client watchdog alone leaves a blocked statement running
-                // with the dataset locked. Bound the rest of this push in
-                // PostgreSQL too, preserving any shorter session limit.
-                io.wait(tx.query_one(
-                    "SELECT set_config('statement_timeout',
+            // A client watchdog alone leaves a blocked query holding the dataset
+            // lock. Limit history statements without changing publication timeouts.
+            let previous_limit = if io.0.is_some() {
+                let row = io
+                    .wait(tx.query_one(
+                        "SELECT setting, set_config('statement_timeout',
                         least(nullif(setting::int,0),2000)::text, true)
                      FROM pg_settings WHERE name='statement_timeout'",
-                    &[],
-                ))
-                .await?;
-            }
+                        &[],
+                    ))
+                    .await?;
+                Some(row.try_get::<_, String>(0)?)
+            } else {
+                None
+            };
             let (history, remaining) = if current != ready {
                 (None, None)
             } else {
@@ -553,10 +585,15 @@ impl Store {
                 io.wait(Self::check_projected_size(tx, id, current, n, size))
                     .await
                     .map_err(append_error)?;
+                if let Some(limit) = previous_limit {
+                    io.wait(
+                        tx.query_one("SELECT set_config('statement_timeout',$1,true)", &[&limit]),
+                    )
+                    .await?;
+                }
                 segments::preview_rows(bytes.clone(), remaining.ok_or(StoreError::InvalidPart)?)
                     .await
                     .map_err(append_error)?;
-                // Checkout, intent insert, upload and publication each have their own timeout.
                 let key = self
                     .stage_workspace_object(workspace, ObjectKind::Dataset, bytes)
                     .await?
@@ -1352,7 +1389,6 @@ impl Store {
         let id:String=tx.query_one("INSERT INTO grad_datasets AS d(id,workspace_id,name,metadata,created_at,updated_at)
             VALUES($1,$2,$3,$4,now(),now()) ON CONFLICT(workspace_id,name) DO UPDATE SET name=EXCLUDED.name RETURNING id",
             &[&new_id("ds"),&ws,&name,&metadata]).await?.try_get(0)?;
-        // The encrypted append's statement timeout remains active through commit.
         async {
             let (mut result, outcome) = self
                 .append_batch(&tx, ws, &id, records, identity, mode)
@@ -1367,10 +1403,7 @@ impl Store {
             Ok((result, replayed))
         }
         .await
-        .map_err(|err| match err {
-            StoreError::Query(code) if code == "57014" => StoreError::Unavailable,
-            other => other,
-        })
+        .map_err(append_query_error)
     }
 
     pub async fn create_export(
@@ -1600,13 +1633,17 @@ async fn append_io_charges_only_waits_and_caps_long_histories() {
     use std::time::Duration;
     for (mode, encrypted) in [
         (Append::Inline, false),
-        (Append::Inline, true),
+        (Append::EvalScores, true),
         (Append::Push, false),
     ] {
         let mut unbounded = AppendIo::for_mode(mode, encrypted);
         unbounded.allow_parts(0..200);
         assert!(unbounded.0.is_none());
     }
+    assert_eq!(
+        AppendIo::for_mode(Append::Inline, true).0,
+        Some(Duration::from_secs(15))
+    );
     let mut budget = AppendIo::for_mode(Append::EncryptedPush, true);
     assert_eq!(budget.0, Some(Duration::from_secs(15)));
     budget

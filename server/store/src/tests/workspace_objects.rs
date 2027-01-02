@@ -383,65 +383,51 @@ async fn encrypted_writes_can_record_intents_with_every_publisher_connection_in_
 }
 
 #[tokio::test]
-async fn postgres_stops_a_stalled_encrypted_push_and_releases_the_dataset() {
+async fn encrypted_history_deadline_ends_before_publication() {
     let Some(db) = Database::new().await else {
         return;
     };
     db.store.migrate().await.unwrap();
+    let port = Arc::new(Memory::default());
     let store = db
         .store
         .clone()
-        .with_workspace_objects(Arc::new(Memory::default()))
+        .with_workspace_objects(port.clone())
+        .unwrap();
+    let client = store.client().await.unwrap();
+    // Give each push a transaction-local limit distinct from both the
+    // history deadline and the session default.
+    client
+        .batch_execute(
+            "
+        CREATE FUNCTION push_limit() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+            PERFORM set_config('statement_timeout','7s',true);
+            RETURN NEW;
+        END $$;
+        CREATE TRIGGER set_limit BEFORE INSERT ON grad_datasets
+            FOR EACH ROW EXECUTE FUNCTION push_limit();
+        CREATE FUNCTION check_limit() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+            IF current_setting('statement_timeout') <> '7s' THEN
+                RAISE EXCEPTION 'history deadline still active on %', TG_TABLE_NAME;
+            END IF;
+            RETURN NEW;
+        END $$;
+        CREATE TRIGGER part_limit BEFORE INSERT ON grad_dataset_parts
+            FOR EACH ROW EXECUTE FUNCTION check_limit();
+        CREATE TRIGGER metadata_limit BEFORE UPDATE OF metadata ON grad_datasets
+            FOR EACH ROW EXECUTE FUNCTION check_limit();",
+        )
+        .await
         .unwrap();
     let first = [json!({"id":"first","prompt":"synthetic"})];
     store
         .push_encrypted_batch(WS, "deadline", &first, json!({}), (None, None))
         .await
         .unwrap();
-    let blocker = store.client().await.unwrap();
-    // Both the part insert and the subsequent metadata merge run under
-    // the same transaction-local statement timeout.
-    blocker
-        .batch_execute(
-            "
-        CREATE FUNCTION stall_push() RETURNS trigger LANGUAGE plpgsql AS $$
-        BEGIN PERFORM pg_sleep(15); RETURN NEW; END $$;",
-        )
-        .await
-        .unwrap();
     let next = [json!({"id":"next","prompt":"synthetic"})];
     let metadata = json!({"source":"synthetic"});
-    for (operation, table) in [
-        ("INSERT", "grad_dataset_parts"),
-        ("UPDATE OF metadata", "grad_datasets"),
-    ] {
-        blocker
-            .batch_execute(&format!(
-                "CREATE TRIGGER stall BEFORE {operation} ON {table}
-             FOR EACH ROW EXECUTE FUNCTION stall_push()"
-            ))
-            .await
-            .unwrap();
-        let write = store.push_batch(WS, "deadline", &next, metadata.clone(), (None, None));
-        let result = tokio::time::timeout(std::time::Duration::from_secs(8), write).await;
-        assert!(
-            matches!(result, Ok(Err(StoreError::Unavailable))),
-            "{operation}: {result:?}"
-        );
-        let row = blocker
-            .query_one(
-                "SELECT version,metadata FROM grad_datasets FOR UPDATE NOWAIT",
-                &[],
-            )
-            .await
-            .unwrap();
-        assert_eq!(row.get::<_, i32>(0), 1);
-        assert_eq!(row.get::<_, serde_json::Value>(1), json!({}));
-        blocker
-            .batch_execute(&format!("DROP TRIGGER stall ON {table}"))
-            .await
-            .unwrap();
-    }
     let (result, replayed) = store
         .push_batch(WS, "deadline", &next, metadata.clone(), (None, None))
         .await
@@ -449,20 +435,27 @@ async fn postgres_stops_a_stalled_encrypted_push_and_releases_the_dataset() {
     assert!(!replayed);
     assert_eq!(result["version"], 2);
     assert_eq!(result["metadata"], metadata);
-    drop(blocker);
+    assert_eq!(port.stored.lock().unwrap().len(), 2);
+    assert!(client
+        .query("SELECT FROM grad_content_cleanup", &[])
+        .await
+        .unwrap()
+        .is_empty());
+    drop(client);
     db.cleanup().await;
 }
 
 #[tokio::test]
-async fn busy_intent_does_not_keep_dataset_locked_after_failed_publication() {
+async fn busy_intent_prevents_upload_and_releases_the_dataset() {
     let Some(db) = Database::new().await else {
         return;
     };
     db.store.migrate().await.unwrap();
+    let port = Arc::new(Memory::default());
     let store = db
         .store
         .clone()
-        .with_workspace_objects(Arc::new(Memory::default()))
+        .with_workspace_objects(port.clone())
         .unwrap();
     store
         .create_dataset(WS, "publication", &json!({}))
@@ -500,6 +493,7 @@ async fn busy_intent_does_not_keep_dataset_locked_after_failed_publication() {
     lock.query_one("SELECT id FROM grad_datasets FOR UPDATE NOWAIT", &[])
         .await
         .unwrap();
+    assert!(port.stored.lock().unwrap().is_empty());
     lock.rollback().await.unwrap();
     assert_eq!(
         blocker

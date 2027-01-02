@@ -59,27 +59,30 @@ read mixed histories. Missing adapters, invalid references, and mismatched plain
 fail the read. A missing pinned object or failed integrity check is an invalid
 part internally. The API returns a generic internal error to avoid exposing
 storage details. Each adapter read or write times out after ten seconds and
-returns unavailable. Both initial encrypted pushes and ordinary pushes to an
-already encrypted dataset have an aggregate history budget. They allow
-15 seconds for catalog queries, verified object fetches and the
-projected-size check, plus 100 ms per active part with a
-storage key, capped at 45 seconds total. Parquet decoding, merging and
-encoding are outside that budget. From the history read onward, PostgreSQL
-also limits each statement in that push transaction to two seconds or the
-session's shorter timeout. This releases row locks if a query stalls even
-after a client disconnects. Other writes, including internal score
-updates, keep their existing per-operation timeouts. Pool checkout, the
-ten-second upload and both cleanup intent queries have independent
-limits. Each intent insert or publication delete has two seconds. If another
-transaction holds the cleanup row, publication fails immediately and leaves
-the intent for reconciliation. The adapter must enforce any earlier grant expiry.
+returns unavailable. Initial encrypted pushes, later pushes, inline imports
+and direct record appends to encrypted datasets share the same history limits.
+Each write allows 15 seconds for catalog queries, verified object fetches
+and the projected-size check, plus 100 ms per active part with a storage
+key, capped at 45 seconds total. Parquet decoding, merging and
+encoding are outside that budget. PostgreSQL limits each history query and
+the projected-size check to two seconds or the session's shorter timeout.
+The writer restores the previous transaction setting before staging. Part
+insertion, metadata updates and commit use the original database limits.
+Internal evaluation score updates keep their existing per-operation timeouts.
+
+Pool checkout, the ten-second upload and both cleanup intent queries have
+independent limits. Each intent insert or delete has a two-second client
+deadline. The writer claims the intent with a transactional delete before
+upload. A locked intent fails immediately, before any object bytes are sent.
+The adapter must enforce any earlier grant expiry.
 
 Each append writes only the incoming batch. It still reads the active parts
 in order to merge feedback and calculate the visible count. Only successful
 history operations count toward the aggregate budget. If they exhaust it,
-the push returns HTTP 422 with `encrypted_history_budget_exceeded` before
-upload. Avoid automatic retries. Shorten the active history or move the
-records to a new encrypted dataset if this persists.
+the write returns HTTP 422 with `encrypted_history_budget_exceeded` before
+upload. Slow but successful reads can also exhaust the budget. Avoid
+automatic retries. Check storage latency first. If the limit persists,
+shorten the active history or move the records to a new encrypted dataset.
 
 Before opting in a dataset, check that its history fits its own allowance.
 For example, 20 active parts with storage keys allow 17 seconds of history
@@ -129,7 +132,7 @@ Before upload, the writer commits a unique `/encrypted/pending/` entry to
 extra PostgreSQL connections per encrypted writer pool. They open on demand
 and are shared by all clones, independently of publishing transactions.
 The two-second insert timeout starts after the pool supplies a connection.
-Publication clears the entry in the transaction that saves the version reference.
+The intent deletion commits only with the version reference.
 A failed upload, lost response, publication timeout or rollback leaves a
 pending entry. Legacy maintenance skips both pending entries and deleted
 encrypted version references because their queue deadlines are infinite.
