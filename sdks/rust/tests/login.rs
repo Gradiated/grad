@@ -140,6 +140,8 @@ async fn renews_sdk_grant_before_expiry_and_once_on_401() {
         .unwrap();
     let err = Client::new().models().list().await.unwrap_err();
     assert!(err.to_string().contains("grad login"));
+    assert!(err.to_string().contains("grad --version"));
+    assert!(err.to_string().contains("upgrade"));
 
     for (initial, failure) in [
         ("early", "invalid"),
@@ -257,6 +259,9 @@ async fn renews_sdk_grant_before_expiry_and_once_on_401() {
         &helper,
         r#"#!/bin/sh
 [ -z "$GRADIATED_API_KEY" ] && [ -z "$GRAD_API_KEY" ] || exit 1
+if [ -n "$TEST_GRAD_LIBRARY_PATH" ]; then
+    [ "$LD_LIBRARY_PATH" = "$TEST_GRAD_LIBRARY_PATH" ] && [ -z "${LD_PRELOAD+x}" ] || exit 1
+fi
 [ "$(dd bs=1 count=1 2>/dev/null)" = '?' ] || exit 1
 printf '+'
 [ "$(cat)" = '!' ] || exit 1
@@ -281,6 +286,17 @@ fi
     env::set_var("PATH", format!("{}:/bin:/usr/bin", home.display()));
     env::set_var("GRADIATED_API_KEY", "ignored");
     env::set_var("GRAD_API_KEY", "ignored");
+    #[cfg(target_os = "linux")]
+    {
+        let lib = home.join("lib");
+        fs::create_dir(&lib).unwrap();
+        env::set_var("TEST_GRAD_LIBRARY_PATH", lib.canonicalize().unwrap());
+        env::set_var(
+            "LD_LIBRARY_PATH",
+            env::join_paths([env::current_dir().unwrap(), lib]).unwrap(),
+        );
+        env::set_var("LD_PRELOAD", "");
+    }
     let isolated = Client::builder().ignore_env(true).build().unwrap();
     let models = isolated.models();
     let (first, second) = tokio::join!(models.list(), models.list());

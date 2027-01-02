@@ -434,18 +434,83 @@ class HelperTests(unittest.TestCase):
             with self.assertRaises(grad.GradConfigError):
                 login.token(deadline=time.monotonic() + 1)
 
-    def test_login_helper_does_not_inherit_loader_settings(self):
+    def helper_env(self, **settings):
         with (
-            patch.dict(os.environ, LD_LIBRARY_PATH=".", LD_PRELOAD="fixture", DYLD_INSERT_LIBRARIES="fixture"),
+            patch.dict(os.environ, settings, clear=True),
             patch("grad._login_cli._find_cli", return_value=sys.executable),
             patch("grad._login_cli.subprocess.Popen", side_effect=OSError) as popen,
             self.assertRaises(OSError),
         ):
             _login_cli.exchange([], "fixture-session", time.monotonic() + 10, time.monotonic)
+        return popen.call_args.kwargs["env"]
 
-        env = popen.call_args.kwargs["env"]
+    def test_login_helper_does_not_inherit_loader_settings(self):
+        env = self.helper_env(LD_LIBRARY_PATH=".", LD_PRELOAD="fixture", DYLD_INSERT_LIBRARIES="fixture")
         self.assertEqual(env["GRAD_SDK_PENDING_SESSION"], "fixture-session")
         self.assertFalse(any(k.startswith(("LD_", "DYLD_")) for k in env))
+
+    @unittest.skipUnless(os.name == "posix", "Unix library paths")
+    def test_login_helper_preserves_only_external_library_directories(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            cwd, lib, other = root / "checkout", root / "lib", root / "other"
+            nested = cwd / "lib"
+            nested.mkdir(parents=True)
+            lib.mkdir()
+            other.mkdir()
+            (root / "alias").symlink_to(lib)
+            (root / "in").symlink_to(nested)
+            (cwd / "out").symlink_to(other)
+            (root / "file").touch()
+            entries = ["", ".", "../lib", cwd, nested, root / "in", cwd / "out", root / "file", root / "missing"]
+            for index, char in enumerate(":;$"):
+                target = root / f"bad{char}path"
+                target.mkdir()
+                alias = root / f"link{index}"
+                alias.symlink_to(target)
+                entries.append(alias)
+            (root / "$ORIGIN").symlink_to(other)
+            entries.extend([root / "$ORIGIN", root / "alias", other, lib, ""])
+            expected = f"{lib}:{other}"
+            settings = dict(
+                HOME=str(cwd),
+                LD_LIBRARY_PATH=";".join(map(str, entries)),
+                LD_PRELOAD="fixture",
+                DYLD_LIBRARY_PATH=":".join(map(str, entries)),
+                DYLD_FALLBACK_LIBRARY_PATH=f"{nested}:{lib}",
+                DYLD_INSERT_LIBRARIES="fixture",
+            )
+            for platform, allowed in (
+                ("linux", {"LD_LIBRARY_PATH": expected}),
+                ("darwin", {"DYLD_LIBRARY_PATH": expected, "DYLD_FALLBACK_LIBRARY_PATH": str(lib)}),
+                ("win32", {}),
+            ):
+                with self.subTest(platform=platform), patch.object(sys, "platform", platform):
+                    with contextlib.chdir(cwd):
+                        env = self.helper_env(**settings)
+                        self.assertEqual({k: v for k, v in env.items() if k.startswith(("LD_", "DYLD_"))}, allowed)
+                    with contextlib.chdir("/"):
+                        env = self.helper_env(**settings)
+                        self.assertFalse(any(k.startswith(("LD_", "DYLD_")) for k in env))
+
+    @unittest.skipUnless(os.name == "posix", "Unix library paths")
+    def test_login_helper_skips_unverifiable_library_ancestors(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            lib, other, cwd = root / "restricted/lib", root / "other", root / "checkout"
+            lib.mkdir(parents=True)
+            other.mkdir()
+            cwd.mkdir()
+            samefile = os.path.samefile
+
+            def restricted(directory, cwd):
+                if Path(directory) == lib.parent:
+                    raise PermissionError
+                return samefile(directory, cwd)
+
+            with contextlib.chdir(cwd), patch.object(sys, "platform", "linux"), patch.object(os.path, "samefile", restricted):
+                env = self.helper_env(LD_LIBRARY_PATH=f"{lib}:{other}")
+                self.assertEqual(env["LD_LIBRARY_PATH"], str(other))
 
     def test_cli_unavailable_status_permits_bounded_fallback(self):
         login = CliLogin("https://training.example", "work", "fixture-session")

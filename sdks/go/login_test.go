@@ -104,6 +104,9 @@ func TestCLILogin(t *testing.T) {
 	if _, err := grad.NewClient().Models.List(context.Background()); !errors.As(err, &loginErr) || loginErr.Code != "login_unavailable" || !strings.Contains(err.Error(), "grad login") {
 		t.Fatal("a failed login exchange should point to grad login")
 	}
+	if !strings.Contains(loginErr.Message, "grad --version") || !strings.Contains(loginErr.Message, "upgrade") {
+		t.Fatal("login guidance should mention checking and upgrading the CLI")
+	}
 	if err := os.WriteFile(state, []byte("double"), 0600); err != nil {
 		t.Fatal(err)
 	}

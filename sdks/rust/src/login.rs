@@ -17,7 +17,7 @@ use tokio::{
 
 const PHASE_TIMEOUT: Duration = Duration::from_secs(65);
 const MAX_GRANT_SECONDS: u64 = 300;
-pub(crate) const ERROR: &str = "Grad login unavailable. Retry the request. If it keeps failing, check that grad is on PATH and run grad login.";
+pub(crate) const ERROR: &str = "Grad login unavailable. Retry the request. If it keeps failing, check grad --version, upgrade the Grad CLI on PATH if needed and run grad login.";
 
 #[derive(Deserialize)]
 struct Grant {
@@ -159,17 +159,70 @@ fn start_from_path<T>(
     Err(ErrorKind::NotFound.into())
 }
 
+#[cfg(unix)]
+fn library_path(
+    os: &str,
+    name: &[u8],
+    value: &std::ffi::OsStr,
+    cwd: &Path,
+) -> Option<std::ffi::OsString> {
+    use std::{collections::HashSet, ffi::OsStr, os::unix::ffi::OsStrExt};
+
+    let semicolons = match (os, name) {
+        ("linux", b"LD_LIBRARY_PATH") => true,
+        ("macos", b"DYLD_LIBRARY_PATH" | b"DYLD_FALLBACK_LIBRARY_PATH") => false,
+        _ => return None,
+    };
+    // Libraries never get the executable lookup's home or root exception.
+    let checkout = directory_id(cwd).ok()?;
+    let outside = |dir: &Path| {
+        dir.ancestors()
+            .all(|parent| directory_id(parent).is_ok_and(|id| id != checkout))
+    };
+    let mut seen = HashSet::new();
+    let dirs = value
+        .as_bytes()
+        .split(|&b| b == b':' || (semicolons && b == b';'))
+        .filter_map(|entry| {
+            let dir = Path::new(OsStr::from_bytes(entry));
+            if !dir.is_absolute() || entry.contains(&b'$') {
+                return None;
+            }
+            let resolved = dir.canonicalize().ok()?;
+            // Check both sides of links, including loader syntax introduced by a target.
+            if resolved
+                .as_os_str()
+                .as_bytes()
+                .iter()
+                .any(|b| b":;$".contains(b))
+                || !resolved.is_dir()
+                || (dir != resolved && !outside(dir))
+                || !outside(&resolved)
+            {
+                return None;
+            }
+            seen.insert(resolved.clone()).then_some(resolved)
+        });
+    let paths = std::env::join_paths(dirs).ok()?;
+    (!paths.is_empty()).then_some(paths)
+}
+
 fn start(args: [String; 2], session: String, deadline: Instant) -> io::Result<Child> {
+    let cwd = std::env::current_dir()?;
     let spawn = |cli: &Path| {
-        if Instant::now() >= deadline {
-            return Err(std::io::ErrorKind::TimedOut.into());
-        }
         let mut command = Command::new(cli);
-        for (key, _) in std::env::vars_os() {
+        for (key, _value) in std::env::vars_os() {
             let name = key.as_encoded_bytes();
             if name.starts_with(b"LD_") || name.starts_with(b"DYLD_") {
-                command.env_remove(key);
+                command.env_remove(&key);
+                #[cfg(unix)]
+                if let Some(paths) = library_path(std::env::consts::OS, name, &_value, &cwd) {
+                    command.env(key, paths);
+                }
             }
+        }
+        if Instant::now() >= deadline {
+            return Err(std::io::ErrorKind::TimedOut.into());
         }
         command
             .arg("__sdk-credential")
@@ -189,7 +242,7 @@ fn start(args: [String; 2], session: String, deadline: Instant) -> io::Result<Ch
     start_from_path(
         cfg!(windows),
         &std::env::var_os("PATH").ok_or(ErrorKind::NotFound)?,
-        &std::env::current_dir()?,
+        &cwd,
         spawn,
     )
 }
@@ -820,6 +873,108 @@ fn nested_installs_are_allowed_only_from_home_or_root_outside_projects() {
     assert!(allows_nested_install(Path::new("/"), None));
     std::fs::write(dir.join("grad.toml"), "").unwrap();
     assert!(!allows_nested_install(dir, Some(dir)));
+}
+
+#[cfg(unix)]
+#[test]
+fn library_paths_preserve_order_and_only_allow_platform_search_keys() {
+    use std::{env::join_paths, fs, os::unix::fs::symlink};
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let cwd = root.join("checkout");
+    let first = root.join("installed libs");
+    let second = root.join("other");
+    let alias = root.join("alias");
+    for dir in [&cwd, &first, &second] {
+        fs::create_dir(dir).unwrap();
+    }
+    symlink(&first, &alias).unwrap();
+    let expected = join_paths([&first, &second]).unwrap();
+    let mixed = format!(
+        ":.;{};{}::{}:",
+        alias.display(),
+        second.display(),
+        first.display()
+    );
+    assert_eq!(
+        library_path("linux", b"LD_LIBRARY_PATH", mixed.as_ref(), &cwd).as_ref(),
+        Some(&expected)
+    );
+    let paths = join_paths([&alias, &second, &first]).unwrap();
+    for key in ["DYLD_LIBRARY_PATH", "DYLD_FALLBACK_LIBRARY_PATH"] {
+        assert_eq!(
+            library_path("macos", key.as_bytes(), &paths, &cwd).as_ref(),
+            Some(&expected)
+        );
+        assert_eq!(library_path("linux", key.as_bytes(), &paths, &cwd), None);
+    }
+    for (os, key) in [
+        ("macos", "LD_LIBRARY_PATH"),
+        ("macos", "DYLD_INSERT_LIBRARIES"),
+        ("linux", "LD_PRELOAD"),
+        ("linux", "LD_AUDIT"),
+    ] {
+        assert_eq!(library_path(os, key.as_bytes(), &paths, &cwd), None);
+    }
+    let joined = format!("{};{}", first.display(), second.display());
+    assert_eq!(
+        library_path("macos", b"DYLD_LIBRARY_PATH", joined.as_ref(), &cwd),
+        None
+    );
+    assert_eq!(
+        library_path("linux", b"LD_LIBRARY_PATH", &paths, Path::new("/")),
+        None
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn library_paths_omit_unverified_checkout_and_loader_sensitive_entries() {
+    use std::{env::join_paths, fs, os::unix::fs::symlink};
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let cwd = root.join("checkout");
+    let nested = cwd.join("lib");
+    let external = root.join("installed");
+    fs::create_dir_all(&nested).unwrap();
+    fs::create_dir(&external).unwrap();
+    fs::write(root.join("file"), b"").unwrap();
+    symlink(&cwd, root.join("checkout-alias")).unwrap();
+    symlink(&nested, root.join("nested-alias")).unwrap();
+    symlink(&external, cwd.join("out")).unwrap();
+    symlink(&external, root.join("$ORIGIN")).unwrap();
+    let mut invalid = vec![
+        "".into(),
+        ".".into(),
+        "lib".into(),
+        cwd.clone(),
+        nested,
+        root.join("checkout-alias"),
+        root.join("checkout-alias/out"),
+        root.join("nested-alias"),
+        cwd.join("out"),
+        root.join("$ORIGIN"),
+        root.join("file"),
+        root.join("missing"),
+    ];
+    for (name, target) in [("colon", "a:b"), ("semicolon", "a;b"), ("dollar", "a$b")] {
+        fs::create_dir(root.join(target)).unwrap();
+        symlink(root.join(target), root.join(name)).unwrap();
+        invalid.push(root.join(name));
+    }
+    let entries = join_paths(&invalid).unwrap();
+    for (os, key) in [("linux", "LD_LIBRARY_PATH"), ("macos", "DYLD_LIBRARY_PATH")] {
+        assert_eq!(library_path(os, key.as_bytes(), &entries, &cwd), None);
+        assert_eq!(
+            library_path(
+                os,
+                key.as_bytes(),
+                external.as_os_str(),
+                &root.join("missing")
+            ),
+            None
+        );
+    }
 }
 
 #[cfg(unix)]

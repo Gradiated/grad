@@ -23,7 +23,7 @@ var errTemporaryLogin = errors.New("temporary CLI login outage")
 var errLoginSetup = errors.New("CLI login helper unavailable")
 
 func loginError() *GradError {
-	return &GradError{Code: "login_unavailable", Message: "Grad login unavailable. Retry the request. If it keeps failing, check that grad is on PATH and run grad login."}
+	return &GradError{Code: "login_unavailable", Message: "Grad login unavailable. Retry the request. If it keeps failing, check grad --version, upgrade the Grad CLI on PATH if needed and run grad login."}
 }
 
 func cliLogin(baseURL, profile, session string) (func(context.Context, string) (string, error), func(string)) {
@@ -218,6 +218,50 @@ func allowsNestedInstall(cwd os.FileInfo) bool {
 	return true
 }
 
+type loginLookup struct {
+	cwd        os.FileInfo
+	stat       func(string) (os.FileInfo, error)
+	executable bool
+}
+
+func (lookup loginLookup) outsideCheckout(dir string, canonical bool) bool {
+	for ancestor := dir; ; {
+		info, err := lookup.stat(ancestor)
+		if err != nil {
+			// Only compare verified local paths when a parent denies metadata.
+			// An alias or another share may hide the checkout's identity.
+			if !lookup.executable || !canonical || ancestor == dir || !errors.Is(err, os.ErrPermission) {
+				return false
+			}
+			root, err := os.Getwd()
+			if err != nil {
+				return false
+			}
+			root, err = resolveLoginPath(root)
+			if err != nil || strings.HasPrefix(filepath.VolumeName(root), `\`) {
+				return false
+			}
+			rel, err := filepath.Rel(root, dir)
+			return err == nil && (rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+		}
+		if os.SameFile(info, lookup.cwd) {
+			return lookup.executable && ancestor != dir && allowsNestedInstall(lookup.cwd)
+		}
+		parent := filepath.Dir(ancestor)
+		// Dir cleans away ".." and can skip the checkout in an original
+		// Unix path. Walk the spelling supplied by the caller as well.
+		if !canonical && runtime.GOOS != "windows" {
+			if i := strings.LastIndexByte(strings.TrimRight(ancestor, "/"), '/'); i > 0 {
+				parent = ancestor[:i]
+			}
+		}
+		if parent == ancestor {
+			return true
+		}
+		ancestor = parent
+	}
+}
+
 // A bare executable name on Windows can stop at ErrDot before reaching
 // the installed CLI. Search absolute PATH entries without a shell or PATHEXT.
 func findLoginCLI(path string, windows bool, stat func(string) (os.FileInfo, error)) (string, error) {
@@ -225,34 +269,7 @@ func findLoginCLI(path string, windows bool, stat func(string) (os.FileInfo, err
 	if err != nil {
 		return "", err
 	}
-	outsideCheckout := func(dir string, canonical bool) bool {
-		for ancestor := dir; ; ancestor = filepath.Dir(ancestor) {
-			info, err := stat(ancestor)
-			if err != nil {
-				// Only compare verified local paths when a parent denies metadata.
-				// An alias or another share may hide the checkout's identity.
-				if !canonical || ancestor == dir || !errors.Is(err, os.ErrPermission) {
-					return false
-				}
-				root, err := os.Getwd()
-				if err != nil {
-					return false
-				}
-				root, err = resolveLoginPath(root)
-				if err != nil || strings.HasPrefix(filepath.VolumeName(root), `\`) {
-					return false
-				}
-				rel, err := filepath.Rel(root, dir)
-				return err == nil && (rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)))
-			}
-			if os.SameFile(info, cwd) {
-				return ancestor != dir && allowsNestedInstall(cwd)
-			}
-			if filepath.Dir(ancestor) == ancestor {
-				return true
-			}
-		}
-	}
+	lookup := loginLookup{cwd: cwd, stat: stat, executable: true}
 	name := "grad"
 	if windows {
 		name = "grad.exe"
@@ -275,11 +292,11 @@ func findLoginCLI(path string, windows bool, stat func(string) (os.FileInfo, err
 		}
 		// Still walk the original entry for junctions. Case normalization alone
 		// permits the same restricted-parent fallback as the resolved spelling.
-		if original != dir && !outsideCheckout(original, windows && strings.EqualFold(original, dir)) {
+		if original != dir && !lookup.outsideCheckout(original, windows && strings.EqualFold(original, dir)) {
 			continue
 		}
 		targetDir := filepath.Dir(target)
-		if !outsideCheckout(dir, true) || (targetDir != dir && !outsideCheckout(targetDir, true)) {
+		if !lookup.outsideCheckout(dir, true) || (targetDir != dir && !lookup.outsideCheckout(targetDir, true)) {
 			continue
 		}
 		if !windows {
@@ -292,6 +309,62 @@ func findLoginCLI(path string, windows bool, stat func(string) (os.FileInfo, err
 		}
 	}
 	return "", exec.ErrNotFound
+}
+
+func loginLibraryPath(platform, key, value string) string {
+	switch {
+	case platform == "linux" && key == "LD_LIBRARY_PATH":
+		value = strings.ReplaceAll(value, ";", ":")
+	case platform == "darwin" && (key == "DYLD_LIBRARY_PATH" || key == "DYLD_FALLBACK_LIBRARY_PATH"):
+	default:
+		return ""
+	}
+
+	cwd, err := os.Stat(".")
+	if err != nil {
+		return ""
+	}
+	lookup := loginLookup{cwd: cwd, stat: os.Stat}
+	var dirs []string
+	seen := make(map[string]bool)
+	for _, entry := range strings.Split(value, ":") {
+		if !filepath.IsAbs(entry) || strings.Contains(entry, "$") {
+			continue
+		}
+		dir, err := resolveLoginPath(entry)
+		// Symlink targets can introduce loader separators or substitutions.
+		if err != nil || !filepath.IsAbs(dir) || strings.ContainsAny(dir, ":;$") || seen[dir] {
+			continue
+		}
+		if entry != dir && !lookup.outsideCheckout(entry, false) {
+			continue
+		}
+		if info, err := os.Stat(dir); err != nil || !info.IsDir() || !lookup.outsideCheckout(dir, true) {
+			continue
+		}
+		seen[dir] = true
+		dirs = append(dirs, dir)
+	}
+	return strings.Join(dirs, ":")
+}
+
+func loginEnvironment(env []string, session, platform string) []string {
+	filtered := []string{"GRAD_SDK_PENDING_SESSION=" + session}
+	for _, entry := range env {
+		key, value, _ := strings.Cut(entry, "=")
+		if strings.HasPrefix(key, "LD_") || strings.HasPrefix(key, "DYLD_") {
+			if path := loginLibraryPath(platform, key, value); path != "" {
+				filtered = append(filtered, key+"="+path)
+			}
+			continue
+		}
+		switch strings.ToUpper(key) {
+		case EnvAPIKey, EnvAPIKeyAlt, "GRAD_SDK_SESSION", "GRAD_SDK_PENDING_SESSION":
+			continue
+		}
+		filtered = append(filtered, entry)
+	}
+	return filtered
 }
 
 // Multiple clients can retry while the OS is still resolving an old PATH.
@@ -343,18 +416,7 @@ func (out *loginOutput) run(ctx context.Context, baseURL, profile, session strin
 		return context.DeadlineExceeded
 	}
 	cmd := exec.CommandContext(ctx, cli, "__sdk-credential", "--profile="+profile, "--base-url="+baseURL, "--confirm")
-	cmd.Env = []string{"GRAD_SDK_PENDING_SESSION=" + session}
-	for _, entry := range os.Environ() {
-		key, _, _ := strings.Cut(entry, "=")
-		if strings.HasPrefix(key, "LD_") || strings.HasPrefix(key, "DYLD_") {
-			continue
-		}
-		switch strings.ToUpper(key) {
-		case EnvAPIKey, EnvAPIKeyAlt, "GRAD_SDK_SESSION", "GRAD_SDK_PENDING_SESSION":
-			continue
-		}
-		cmd.Env = append(cmd.Env, entry)
-	}
+	cmd.Env = loginEnvironment(os.Environ(), session, runtime.GOOS)
 	// A launcher may exit while its descendants still hold the output pipes.
 	cmd.WaitDelay = time.Second
 	input, err := cmd.StdinPipe()

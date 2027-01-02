@@ -20,7 +20,7 @@ const stopChild = (child: ChildProcess) => {
   child.stderr?.destroy();
 };
 
-const loginError = () => new GradUsageError("Grad login unavailable. Retry the request. If it keeps failing, check that grad is on PATH and run grad login.", "login_unavailable");
+const loginError = () => new GradUsageError("Grad login unavailable. Retry the request. If it keeps failing, check grad --version, upgrade the Grad CLI on PATH if needed and run grad login.", "login_unavailable");
 
 const temporaryStartupFailure = (error: unknown) => {
   if (!error || typeof error !== "object") return false;

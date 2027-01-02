@@ -38,16 +38,16 @@ def _allows_nested_install() -> bool:
     return True
 
 
-def _outside_checkout(directory: str, resolved: str) -> bool:
+def _outside_checkout(directory: str, resolved: str, *, library: bool = False) -> bool:
     base = Path(directory)
     for parent in (base, *base.parents):
         try:
             if os.path.samefile(os.path.join(str(parent), ""), os.curdir):
-                return parent != base and _allows_nested_install()
+                return not library and parent != base and _allows_nested_install()
         except PermissionError:
             # Only a verified, same-drive local path can disambiguate a
             # restricted ancestor. Never guess across junctions or shares.
-            if parent == base:
+            if library or parent == base:
                 return False
             cwd = Path(os.path.realpath(os.curdir, strict=True).removeprefix("\\\\?\\"))
             install = Path(resolved.removeprefix("\\\\?\\"))
@@ -67,6 +67,39 @@ def _outside_checkout_tree(directory: str, resolved: str, parent: str) -> bool:
         and (directory == resolved or _outside_checkout(resolved, resolved))
         and (parent == resolved or _outside_checkout(parent, parent))
     )
+
+
+def _library_paths() -> dict[str, str]:
+    if sys.platform == "linux":
+        keys = ("LD_LIBRARY_PATH",)
+    elif sys.platform == "darwin":
+        keys = ("DYLD_LIBRARY_PATH", "DYLD_FALLBACK_LIBRARY_PATH")
+    else:
+        return {}
+
+    safe = {}
+    for key in keys:
+        paths = os.environ.get(key, "")
+        if key == "LD_LIBRARY_PATH":
+            paths = paths.replace(";", ":")
+        directories: dict[str, None] = {}
+        for entry in paths.split(":"):
+            if not entry.startswith("/") or "$" in entry:
+                continue
+            try:
+                resolved = os.path.realpath(entry, strict=True)
+                # Resolving a link can introduce a separator or loader substitution.
+                if any(char in resolved for char in ":;$") or not os.path.isdir(resolved):
+                    continue
+                if entry != resolved and not _outside_checkout(entry, resolved, library=True):
+                    continue
+                if _outside_checkout(resolved, resolved, library=True):
+                    directories[resolved] = None
+            except OSError:
+                continue
+        if directories:
+            safe[key] = ":".join(directories)
+    return safe
 
 
 def _find_cli() -> str:
@@ -250,12 +283,14 @@ def _close_helper(child: subprocess.Popen[bytes]) -> None:
 def exchange(args: list[str], session: str, startup_deadline: float, authorize: Callable[[], float]) -> tuple[str, int]:
     """Probe first, then let the coordinator confirm this is still the active launch."""
     executable = _find_cli()
+    libraries = _library_paths()
     if time.monotonic() >= startup_deadline:
         raise TimeoutError("timed out")
     child = None
     confirming = False
     until = startup_deadline + HELPER_TIMEOUT
     env = {k: v for k, v in os.environ.items() if not k.startswith(("LD_", "DYLD_"))}
+    env.update(libraries)
     env["GRAD_SDK_PENDING_SESSION"] = session
     for key in ("GRAD_SDK_SESSION", "GRADIATED_API_KEY", "GRAD_API_KEY"):
         env.pop(key, None)
