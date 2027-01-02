@@ -7,6 +7,23 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
+## [0.14.1] - 2027-01-02
+
+- Route keys:manage and service client\_credentials grants through private auth issuer ([#387](https://github.com/Gradiated/grad/pull/387))
+- \[cloud-manual\] Verify staged model downloads before releasing private response blocks ([#383](https://github.com/Gradiated/grad/pull/383))
+- \[cloud-manual\] Add opt-in trusted storage for model artifacts and checkpoints ([#381](https://github.com/Gradiated/grad/pull/381))
+- \[cloud-manual\] Bound encrypted push history reads and preserve published dataset order ([#382](https://github.com/Gradiated/grad/pull/382))
+- \[cloud-manual\] Add opt-in trusted storage for inline dataset parts ([#380](https://github.com/Gradiated/grad/pull/380))
+- \[cloud-manual\] Separate Cloud training credentials from provider imports and dataset folds ([#379](https://github.com/Gradiated/grad/pull/379))
+- \[cloud-manual\] Keep training logger credentials off Cloud GPU workers ([#378](https://github.com/Gradiated/grad/pull/378))
+- Record workspace-scoped reads and download requests without customer content ([#377](https://github.com/Gradiated/grad/pull/377))
+- \[cloud-manual\] Exchange Grad model and playground grants through private auth ([#375](https://github.com/Gradiated/grad/pull/375))
+- \[cloud-manual\] Mount the private MCP issuer public keys in Grad Cloud ([#374](https://github.com/Gradiated/grad/pull/374))
+- \[cloud-manual\] Request a dedicated member scope for playground credentials ([#372](https://github.com/Gradiated/grad/pull/372))
+- \[cloud-manual\] Verify private MCP training delegations in Grad Cloud ([#373](https://github.com/Gradiated/grad/pull/373))
+- Permanently remove eligible training data versions with an isolated S3 worker ([#370](https://github.com/Gradiated/grad/pull/370))
+- Run hyperparameter sweeps and repeat training with independent seeds ([#345](https://github.com/Gradiated/grad/pull/345))
+
 ### Breaking changes
 
 - **Cloud training loggers.** Metrics stay in Grad while W&B and MLflow export is paused to keep credentials off GPU workers. [#378](https://github.com/Gradiated/grad/pull/378)
