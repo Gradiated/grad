@@ -81,8 +81,9 @@ the push returns HTTP 422 with `encrypted_history_budget_exceeded` before
 upload. Avoid automatic retries. Shorten the active history or move the
 records to a new encrypted dataset if this persists.
 
-Before opting in a dataset with a long history, check that its active
-parts fit the 45-second allowance. A single legacy plaintext read can
+Before opting in a dataset, check that its history fits its own allowance.
+For example, 20 active parts with storage keys allow 17 seconds of history
+I/O. The 45-second cap applies from 300 such parts. A legacy plaintext read can
 use the remaining allowance, with a ten-second minimum. This can hold
 the dataset lock for up to 45 seconds on one stalled read. Encrypted
 transfers retain their ten-second limit. The history budget plus a final
@@ -92,8 +93,10 @@ encoding, upload and publication. A push can commit after the default
 
 A transfer, catalog or PostgreSQL statement timeout during history reads
 or the projected-size check returns HTTP 503 even for long histories.
-Use bounded retries with backoff. A slow operation can keep hitting its
-individual timeout before the aggregate budget runs out.
+A retryable S3 transport failure while reading a legacy part also returns
+503 on an encrypted push. Use bounded retries with backoff. A slow
+operation can keep hitting its individual timeout before the aggregate
+budget runs out.
 
 Appending neither compacts nor migrates earlier versions. Any pre-existing
 plaintext remains. New native Parquet parts keep increasing sequence numbers

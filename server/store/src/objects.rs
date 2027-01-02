@@ -215,8 +215,8 @@ fn without_gateway_notes(body: &str) -> &str {
     }
 }
 
-/// object_store keeps its HTTP error type private. Parse the 404 body with
-/// DTDs disabled.
+/// object_store exposes transport errors, but the response type carrying
+/// the S3 404 body is private. Parse the XML with DTDs disabled.
 fn s3_missing(message: &str) -> Option<Missing> {
     let (_, body) = message.split_once("404 Not Found: ")?;
     let xml = without_gateway_notes(body.trim());
@@ -266,6 +266,38 @@ fn failure(e: object_store::Error) -> Failure {
         }
     }
     Failure::Store(err(e))
+}
+
+/// Only encrypted history reads opt into retryable transport errors.
+fn history_failure(error: object_store::Error) -> Failure {
+    use object_store::client::{HttpError, HttpErrorKind};
+    use std::error::Error;
+
+    let mut cause = error.source();
+    while let Some(e) = cause {
+        // Match object_store's retryable GET failures. Before response headers
+        // its transparent retry wrapper can expose reqwest directly.
+        if let Some(http) = e.downcast_ref::<HttpError>() {
+            if matches!(
+                http.kind(),
+                HttpErrorKind::Connect
+                    | HttpErrorKind::Request
+                    | HttpErrorKind::Timeout
+                    | HttpErrorKind::Interrupted
+            ) {
+                return Failure::Store(StoreError::Unavailable);
+            }
+            break;
+        }
+        if let Some(http) = e.downcast_ref::<reqwest::Error>() {
+            if http.is_timeout() || http.is_connect() {
+                return Failure::Store(StoreError::Unavailable);
+            }
+            break;
+        }
+        cause = e.source();
+    }
+    failure(error)
 }
 
 /// One object storage call. Once it finishes, it's observed on
@@ -701,25 +733,8 @@ impl Objects {
         self.get_with(key, failure).await
     }
 
-    /// Encrypted pushes treat a legacy object's own transport timeout
-    /// the same as the history watchdog. Preserve other callers' errors.
     pub(crate) async fn get_for_history(&self, key: &str) -> Result<Vec<u8>, StoreError> {
-        use object_store::client::{HttpError, HttpErrorKind};
-        use std::error::Error;
-
-        self.get_with(key, |error| {
-            let mut cause = error.source();
-            while let Some(e) = cause {
-                if e.downcast_ref::<HttpError>()
-                    .is_some_and(|http| http.kind() == HttpErrorKind::Timeout)
-                {
-                    return Failure::Store(StoreError::Unavailable);
-                }
-                cause = e.source();
-            }
-            failure(error)
-        })
-        .await
+        self.get_with(key, history_failure).await
     }
 
     async fn get_with(
@@ -1363,6 +1378,24 @@ mod tests {
         builder
             .with_proxy_url("http://127.0.0.1:9")
             .with_proxy_excludes("127.0.0.1,localhost,::1")
+    }
+
+    #[test]
+    fn history_reads_distinguish_transport_failures_from_decode_errors() {
+        use object_store::client::{HttpError, HttpErrorKind::*};
+        let classify = |kind| {
+            history_failure(object_store::Error::Generic {
+                store: "test",
+                source: Box::new(HttpError::new(kind, std::io::Error::other("fixture"))),
+            })
+            .into_error()
+        };
+        for kind in [Connect, Request, Timeout, Interrupted] {
+            assert!(matches!(classify(kind), StoreError::Unavailable));
+        }
+        for kind in [Decode, Unknown] {
+            assert!(matches!(classify(kind), StoreError::Storage));
+        }
     }
 
     #[tokio::test]

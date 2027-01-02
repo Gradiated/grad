@@ -1491,7 +1491,7 @@ fn export_files_are_bound_to_the_workspace_job_and_attempt() {
 }
 
 #[tokio::test]
-async fn legacy_history_read_recognizes_an_s3_body_timeout() {
+async fn legacy_history_read_recognizes_s3_timeouts_even_after_retry() {
     use object_store::aws::AmazonS3Builder;
     use std::time::Duration;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -1503,10 +1503,6 @@ async fn legacy_history_read_recognizes_an_s3_body_timeout() {
         .with_region("us-east-1")
         .with_bucket_name("grad")
         .with_endpoint(format!("http://{addr}"))
-        .with_retry(object_store::RetryConfig {
-            max_retries: 0,
-            ..Default::default()
-        })
         .with_client_options(
             object_store::ClientOptions::new()
                 .with_allow_http(true)
@@ -1515,9 +1511,16 @@ async fn legacy_history_read_recognizes_an_s3_body_timeout() {
     let builder = builder
         .with_proxy_url("http://127.0.0.1:9")
         .with_proxy_excludes("127.0.0.1");
-    let objects = crate::Objects::s3(builder, None).unwrap();
-    // Keep the connection open with one byte still missing.
-    for encrypted in [true, false] {
+    for (encrypted, retries) in [(true, 0), (false, 0), (true, 1)] {
+        let objects = crate::Objects::s3(
+            builder.clone().with_retry(object_store::RetryConfig {
+                max_retries: retries,
+                ..Default::default()
+            }),
+            None,
+        )
+        .unwrap();
+        // Keep the connection open with one byte still missing.
         let serve = async {
             let (mut socket, _) = listener.accept().await.unwrap();
             let mut lines = BufReader::new(&mut socket).lines();
@@ -1537,7 +1540,14 @@ async fn legacy_history_read_recognizes_an_s3_body_timeout() {
                 )
                 .await
                 .unwrap();
-            socket
+            // Stall the retry before headers so the client's retry wrapper
+            // reports the final error instead of the original response body.
+            let retry = if retries == 1 {
+                Some(listener.accept().await.unwrap())
+            } else {
+                None
+            };
+            (socket, retry)
         };
         let mut io = AppendIo::for_mode(Append::Push, encrypted);
         let result = tokio::time::timeout(Duration::from_secs(5), async {
