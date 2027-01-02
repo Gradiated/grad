@@ -28,10 +28,18 @@ export const RunDetailPage = ({ id }: { id: string }) => {
   // the run itself is polled fast only while it waits (queue position) or the
   // stream is down.
   const polled = useResource((signal) => api.client.getRun(id, { signal }), [id], {
-    pollMs: (r) => (r && isRunStopping(r) ? 1000 : r && isTerminalRun(r) ? undefined : connected && r?.status === "running" ? 15_000 : 3000),
+    pollMs: (r) => {
+      if (r && isRunStopping(r)) return 1000;
+      // Device and registered runs can finish before their model import.
+      // Uploads are optional on devices, so slow down for older runs.
+      if (r?.status === "completed" && r.compute && r.recipeKind === "sft" && !r.artifactId && !r.error) {
+        return r.finishedAt && Date.now() - Date.parse(r.finishedAt) < 60_000 ? 5000 : 60_000;
+      }
+      if (r && isTerminalRun(r)) return undefined;
+      return connected && r?.status === "running" ? 15_000 : 3000;
+    },
     cacheKey: `run:${id}`,
   });
-  // The stream's final event is the freshest copy once the run ends.
   const newest = pickNewest(polled.data, stream.final);
   const run = newest && withLive(newest, stream);
   const artifactId = run?.artifactId ?? null;
@@ -264,6 +272,8 @@ export const withLive = (run: Run, stream: RunStreamState): Run => {
 const pickNewest = (a: Run | undefined, b: Run | null): Run | undefined => {
   if (!b) return a;
   if (!a) return b;
+  // Publication can update the run's artifact without changing the job timestamp.
+  if (a.status === "completed" && b.status === "completed" && (a.artifactId || a.error) && !b.artifactId && !b.error) return a;
   return Date.parse(b.updatedAt) >= Date.parse(a.updatedAt) ? b : a;
 };
 

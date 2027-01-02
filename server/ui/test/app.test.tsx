@@ -534,17 +534,37 @@ describe("runs", () => {
     await waitFor(() => expect(container.textContent).toContain(run.queue_message));
   });
 
-  it("shows a publication warning on a completed device run without offering a retry", async () => {
-    const run = { ...RUN, id: "run_pub", compute: "local", artifact_id: null, error: "Model publication failed (import imp_test)." };
-    const { container } = await boot(fakeServer(routes({
-      "GET /v1/runs/run_pub": run,
-      "GET /v1/runs/:id/events": () => sse(""),
+  it.each([
+    { compute: "local", artifact_id: null, error: "Model publication failed (import imp_test)." },
+    { compute: "private-gpu", artifact_id: RUN.artifact_id as string, error: null },
+  ])("refreshes model publication after $compute training completes and stops once settled", async (result) => {
+    const older = result.compute === "private-gpu";
+    const finished = new Date(Date.now() - (older ? 120_000 : 0)).toISOString();
+    const run = { ...RUN, id: "run_pub", compute: result.compute, artifact_id: null, error: null, finished_at: finished, updated_at: finished };
+    let reads = 0;
+    const server = fakeServer(routes({
+      "GET /v1/runs/run_pub": () => json(++reads === 1 ? run : { ...run, ...result }),
+      "GET /v1/runs/:id/events": () => sse(`event: completed\ndata: ${JSON.stringify({ type: "completed", seq: 1, attempt: 1, timestamp: run.finished_at, status: "completed", run })}\n\n`),
       "GET /v1/runs/:id/checkpoints": { data: [], next_cursor: null },
-    })), "/runs/run_pub");
-    await waitFor(() => expect(container.textContent).toContain(run.error));
-    expect(container.textContent).toContain("Completed");
-    expect(byText(container, ".page-header button", "Resume")).toBeUndefined();
-    expect(byText(container, ".page-header button", "Download")).toBeUndefined();
+    }));
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const { container } = await boot(server, "/runs/run_pub");
+      await waitFor(() => expect(container.textContent).toContain("Completed"));
+      expect(reads).toBe(1);
+      expect(container.textContent).not.toContain(result.error ?? result.artifact_id);
+      if (older) {
+        await act(async () => { await vi.advanceTimersByTimeAsync(55_000); });
+        expect(reads).toBe(1);
+      }
+      await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
+      await waitFor(() => expect(container.textContent).toContain(result.error ?? result.artifact_id));
+      expect(byText(container, ".page-header button", "Resume")).toBeUndefined();
+      await act(async () => { await vi.advanceTimersByTimeAsync(65_000); });
+      expect(reads).toBe(2);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("ends a stopped_balance run: resumable, not cancellable, not live", async () => {
