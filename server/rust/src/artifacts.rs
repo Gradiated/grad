@@ -151,6 +151,62 @@ impl Attachment {
     }
 }
 
+// A socket under backpressure can stop polling the body altogether. The
+// timer must run independently, without keeping a disconnected response alive.
+fn staged_body(chunks: Vec<axum::body::Bytes>) -> Body {
+    use std::{
+        io,
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
+    use tokio::time::{sleep_until, Instant};
+    use tokio_util::task::AbortOnDropHandle;
+
+    const IDLE: Duration = Duration::from_secs(30);
+    let count = chunks.len();
+    let mut deadline = Instant::now() + IDLE;
+    let pending = Arc::new(Mutex::new((deadline, chunks.into_iter())));
+    let weak = Arc::downgrade(&pending);
+    let timer = AbortOnDropHandle::new(tokio::spawn(async move {
+        loop {
+            sleep_until(deadline).await;
+            let Some(pending) = weak.upgrade() else {
+                return;
+            };
+            let mut state = pending.lock().unwrap();
+            deadline = state.0;
+            if Instant::now() >= deadline {
+                let unsent = std::mem::take(&mut state.1);
+                drop(state);
+                drop(unsent);
+                return;
+            }
+        }
+    }));
+
+    Body::from_stream(async_stream::stream! {
+        let _timer = timer;
+        for _ in 0..count {
+            let next = {
+                let mut state = pending.lock().unwrap();
+                let now = Instant::now();
+                if now >= state.0 {
+                    None
+                } else {
+                    state.0 = now + IDLE;
+                    state.1.next()
+                }
+            };
+            let Some(chunk) = next else {
+                drop(pending);
+                yield Err(io::Error::from(io::ErrorKind::TimedOut));
+                break;
+            };
+            yield Ok(chunk);
+        }
+    })
+}
+
 pub(crate) async fn stream_model(
     store: &grad_store::Store,
     meta: &Value,
@@ -168,10 +224,7 @@ pub(crate) async fn stream_model(
                 .iter()
                 .try_fold(0u64, |total, chunk| total.checked_add(chunk.len() as u64))
                 .ok_or_else(Problem::internal)?;
-            let stream = futures_util::stream::iter(
-                chunks.into_iter().map(Ok::<_, std::convert::Infallible>),
-            );
-            (size, Body::from_stream(stream))
+            (size, staged_body(chunks))
         }
     };
 
@@ -414,5 +467,33 @@ async fn staged_download_checks_the_complete_length_before_returning_headers() {
         } else {
             assert!(result.is_err());
         }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn staged_download_expires_without_a_body_poll_and_progress_resets_the_timer() {
+    use axum::body::Bytes;
+    use futures_util::StreamExt;
+    use std::{sync::Arc, time::Duration};
+
+    let store = grad_store::Store::connect_lazy("postgres://127.0.0.1:1/unused").unwrap();
+    let meta = json!({"name":"model","version":"1","sha256":"synthetic","size_bytes":3});
+    for read_first in [false, true] {
+        let last = Arc::<[u8]>::from([3]);
+        let pending = Arc::downgrade(&last);
+        let source =
+            ModelDownload::Staged(vec![Bytes::from_static(b"ab"), Bytes::from_owner(last)]);
+        let response = stream_model(&store, &meta, source).await.unwrap();
+        let mut stream = response.into_body().into_data_stream();
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        if read_first {
+            assert_eq!(stream.next().await.unwrap().unwrap(), "ab");
+            tokio::time::sleep(Duration::from_secs(15)).await;
+            assert!(pending.upgrade().is_some());
+        }
+        tokio::time::sleep(Duration::from_secs(16)).await;
+        assert!(pending.upgrade().is_none());
+        assert!(stream.next().await.unwrap().is_err());
+        assert!(stream.next().await.is_none());
     }
 }

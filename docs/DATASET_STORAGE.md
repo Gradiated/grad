@@ -221,10 +221,13 @@ per-process RAM budget before fetching. It accepts chunks up to 256 KiB and
 keeps the entire model in private memory until verification. The adapter must
 enforce the earlier grant deadline and call `commit` only on the authenticated
 data service's final publish. EOF alone discards the transfer. No HTTP body is
-available until the adapter succeeds within 60 seconds and Grad verifies the
-complete length and SHA-256. A block is cleared and its capacity returned when
-its last response slice drops. Restrict deployment to trusted hosts with swap
-and core dumps disabled. No transport is installed by default.
+available until the adapter succeeds within 45 seconds and Grad verifies the
+complete length and SHA-256. This leaves 15 seconds of the default SDK header
+timeout for other work. After 30 seconds without the HTTP transport requesting
+a block, Grad discards the unsent blocks and fails the stream on its next poll.
+Blocks already handed to the transport stay charged until their last slice
+drops. Restrict deployment to trusted hosts with swap and core dumps disabled.
+No transport is installed by default.
 
 Encrypted training checkpoint registration checks the lease before staging
 and again under the job lock before publication. The 30-second staging

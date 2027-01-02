@@ -7,7 +7,9 @@ use zeroize::Zeroizing;
 
 const BLOCK: usize = 256 * 1024;
 const BLOCKS: usize = 512 * 1024 * 1024 / BLOCK;
-const TIMEOUT: Duration = Duration::from_secs(60);
+// Leave room for authentication, catalog lookup and response headers within
+// the default 60-second SDK request budget. Earlier grant expiry still wins.
+const TIMEOUT: Duration = Duration::from_secs(45);
 
 struct Block {
     data: Zeroizing<Vec<u8>>,
