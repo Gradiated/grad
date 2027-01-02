@@ -80,6 +80,7 @@ class TokenizedExample:
     trained: np.ndarray  # bool [T]
     truncated: bool
     media: tuple[MediaItem, ...] = ()
+    trained_before_truncation: int = 0  # trainable tokens before max_len truncation
 
     @property
     def num_trained(self) -> int:
@@ -965,10 +966,16 @@ def _tokenized(rendered: RenderedChat, token_ids: Sequence[int], offsets: Sequen
         last = np.searchsorted(np.asarray(span_starts), starts, side="right") - 1
         trained = (last >= 0) & (starts < np.asarray(span_ends)[np.maximum(last, 0)])
 
+    trained_before_truncation = int(trained[1:].sum())
     truncated = max_len is not None and len(ids) > max_len
     if truncated:
         ids, trained = ids[:max_len].copy(), trained[:max_len].copy()
-    return TokenizedExample(input_ids=ids, trained=trained, truncated=truncated)
+    return TokenizedExample(
+        input_ids=ids,
+        trained=trained,
+        truncated=truncated,
+        trained_before_truncation=trained_before_truncation,
+    )
 
 
 # -- sampling: end of turn, parsing a sampled reply, continuing a rollout ---------------------
