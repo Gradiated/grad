@@ -10,6 +10,7 @@ updates the LoRA adapter with clipped PPO/GRPO policy gradients and AdamW.
 
 from __future__ import annotations
 
+import json
 import math
 from dataclasses import dataclass
 from pathlib import Path
@@ -22,7 +23,7 @@ from ..backends.torch_task import TorchTask
 from ..config import TrainSpec
 from ..engine import AdamW, LoraEngine
 from ..errors import RecipeConfigError, RecipeDataError
-from ..losses import GRPOKL, PPO, Datum
+from ..losses import FIPO, FIPOKL, GRPOKL, PPO, Datum, FIPOConfig
 from ..multimodal import _media_special_token_ids, tokenize_multimodal
 from ..runner_types import BaseArtifact
 from ..telemetry import setup_step
@@ -34,6 +35,7 @@ from .data import own_messages, prompt_messages, record_id, split_answer
 
 ADVANTAGE_METHODS: tuple[str, ...] = ("group_std", "dr_grpo", "rloo")
 ZERO_VAR_EPS = 1e-6
+FIPO_METRICS = ("fipo_future_kl_mean", "fipo_influence_weight_mean", "fipo_clip_fraction", "fipo_safety_fraction")
 
 
 @dataclass(frozen=True)
@@ -49,6 +51,24 @@ class GRPOSettings:
     clip_low: float
     clip_high: float
     skip_zero_var: bool
+    fipo: FIPOConfig | None = None
+
+
+def _parse_fipo(raw: Any) -> FIPOConfig | None:
+    if raw is None or raw is False:
+        return None
+    if raw is True:
+        return FIPOConfig()
+    if isinstance(raw, FIPOConfig):
+        return raw
+    if not isinstance(raw, dict):
+        raise RecipeConfigError("GRPO 'fipo' must be a boolean, FIPOConfig or settings object.")
+    options = raw.copy()
+    enabled = options.pop("enabled", True)
+    if not isinstance(enabled, bool):
+        raise RecipeConfigError("GRPO 'fipo.enabled' must be a boolean.")
+    config = FIPOConfig.from_dict(options)
+    return config if enabled else None
 
 
 def _check_finite(value: Any, name: str, *, low: float | None = None, high: float | None = None, strict_low: bool = False) -> float:
@@ -94,6 +114,7 @@ def resolve_grpo_settings(params: dict[str, Any]) -> tuple[GRPOSettings, Callabl
     kl_coef = _check_finite(params.get("kl_coef", 0.04), "kl_coef", low=0.0, high=10.0)
 
     loss = params.get("loss")
+    fipo = _parse_fipo(params.get("fipo"))
     loss_clip_low: Any = None
     loss_clip_high: Any = None
     if isinstance(loss, dict):
@@ -102,6 +123,11 @@ def resolve_grpo_settings(params: dict[str, Any]) -> tuple[GRPOSettings, Callabl
             raise RecipeConfigError(f"GRPORecipe trains with loss kind 'grpo', not '{loss_kind}'.")
         loss_clip_low = loss.get("clip_low")
         loss_clip_high = loss.get("clip_high")
+        if "fipo" in loss:
+            nested = _parse_fipo(loss["fipo"])
+            if "fipo" in params and nested != fipo:
+                raise RecipeConfigError("Conflicting GRPO 'fipo' and 'loss.fipo' settings.")
+            fipo = nested
 
     raw_low = loss_clip_low if loss_clip_low is not None else params.get("clip_low", 0.2)
     raw_high = loss_clip_high if loss_clip_high is not None else params.get("clip_high", 0.2)
@@ -124,6 +150,7 @@ def resolve_grpo_settings(params: dict[str, Any]) -> tuple[GRPOSettings, Callabl
         clip_low=clip_low,
         clip_high=clip_high,
         skip_zero_var=raw_skip,
+        fipo=fipo,
     )
     return settings, score_fn
 
@@ -284,6 +311,9 @@ class GRPOTask(TorchTask):
         self._last_train_reward: float | None = None
         self._kl_ref_sum = 0.0
         self._kl_ref_steps = 0
+        self._fipo_future_sum = 0.0
+        self._fipo_weight_sum = 0.0
+        self._fipo_steps = 0
         self._attempted_steps = 0
         self._optimizer_updates = 0
         self._context_skipped_prompts = 0
@@ -503,6 +533,8 @@ class GRPOTask(TorchTask):
         context_skipped = len(all_items) - len(rollouts)
         self._attempted_steps += 1
         self._context_skipped_prompts += context_skipped
+        fipo = self.settings.fipo
+        fipo_stats = dict.fromkeys(FIPO_METRICS, 0.0) if fipo is not None else {}
         if not rollouts:
             # Nothing fit the active sampler: no samples, no update. Leave the reward
             # unobserved (no key) so the last real training reward stands.
@@ -514,6 +546,7 @@ class GRPOTask(TorchTask):
                 "context_skipped": float(context_skipped),
                 "optimizer_step": 0.0,
                 "metered_tokens": 0.0,
+                **fipo_stats,
             }
 
         datums: list[Datum] = []
@@ -576,13 +609,12 @@ class GRPOTask(TorchTask):
                     )
                     for d, rlp in zip(datums, ref_lps)
                 ]
-                loss_obj: PPO = GRPOKL(
-                    clip_low=self.settings.clip_low,
-                    clip_high=self.settings.clip_high,
-                    kl_coef=self.settings.kl_coef,
-                )
+            clips = {"clip_low": self.settings.clip_low, "clip_high": self.settings.clip_high}
+            coef = self.settings.kl_coef
+            if fipo is not None:
+                loss_obj: PPO = FIPOKL(**clips, kl_coef=coef, fipo=fipo) if coef > 0 else FIPO(**clips, fipo=fipo)
             else:
-                loss_obj = PPO(clip_low=self.settings.clip_low, clip_high=self.settings.clip_high)
+                loss_obj = GRPOKL(**clips, kl_coef=coef) if coef > 0 else PPO(**clips)
 
             fb = self.engine.forward_backward(datums, loss_obj, backward=True, temperature=self.settings.temperature)
             metered_tokens += sum(len(d.tokens) for d in datums)
@@ -606,6 +638,11 @@ class GRPOTask(TorchTask):
             self._kl_ref_sum += kl_ref
             self._kl_ref_steps += 1
             self._optimizer_updates += 1
+            if fipo is not None:
+                fipo_stats = {key: float(fb[key]) for key in FIPO_METRICS}
+                self._fipo_future_sum += fipo_stats["fipo_future_kl_mean"]
+                self._fipo_weight_sum += fipo_stats["fipo_influence_weight_mean"]
+                self._fipo_steps += 1
 
         stats = {
             "loss": loss_val,
@@ -616,6 +653,7 @@ class GRPOTask(TorchTask):
             "clip_fraction": clip_fraction,
             "grad_norm": grad_norm,
             "metered_tokens": float(metered_tokens),
+            **fipo_stats,
         }
         if all_rewards:  # observations only when something was scored
             stats.update(reward=mean_reward, zero_var_skipped=skipped_groups / scored_groups, mean_tokens=mean_tokens)
@@ -664,9 +702,27 @@ class GRPOTask(TorchTask):
     def close(self) -> None:
         self.engine.close()
 
+    def snapshot(self) -> dict[str, Any]:
+        state = super().snapshot()
+        if self.settings.fipo is not None:
+            state["fipo"] = (self._fipo_future_sum, self._fipo_weight_sum, self._fipo_steps)
+        return state
+
+    def write_snapshot(self, snapshot: dict[str, Any], directory: Path, weights_dir: Path, state_dir: Path) -> None:
+        super().write_snapshot(snapshot, directory, weights_dir, state_dir)
+        if "fipo" in snapshot:
+            (state_dir / "fipo.json").write_text(json.dumps(snapshot["fipo"]))
+
+    def load_state(self, directory: Path) -> None:
+        super().load_state(directory)
+        path = directory / "fipo.json"
+        if self.settings.fipo is not None and path.is_file():
+            self._fipo_future_sum, self._fipo_weight_sum, self._fipo_steps = json.loads(path.read_text())
+
     def manifest(self) -> dict[str, Any]:
         return {
             **self.base_manifest(self.resolved),
+            **({"fipo": self.settings.fipo.to_dict()} if self.settings.fipo is not None else {}),
             "adapter": {**self.lora, "kind": "lora", "merge_on_export": False},
             "loss": {
                 "kind": "grpo",
@@ -724,7 +780,7 @@ class GRPOTask(TorchTask):
                 f"Training image prompts were skipped {self.rollout_media_skips} times because the active sampler's "
                 "context shrank below their length."
             )
-        return {
+        report: dict[str, Any] = {
             "eval_reward": None if result is None else result.score,
             "eval_pass_at_1": None if result is None else result.metrics["eval_pass_at_1"],
             "baseline_reward": self.baseline_reward,
@@ -756,6 +812,13 @@ class GRPOTask(TorchTask):
             "media_token_groups_skipped": self._media_token_groups,
             "warnings": warnings,
         }
+        if self.settings.fipo is not None:
+            report.update(
+                fipo=self.settings.fipo.to_dict(),
+                mean_fipo_future_kl=self._fipo_future_sum / max(1, self._fipo_steps),
+                mean_fipo_influence_weight=self._fipo_weight_sum / max(1, self._fipo_steps),
+            )
+        return report
 
 
 class GRPORunner(RecipeRunner):

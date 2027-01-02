@@ -30,6 +30,22 @@ through (forward, backward and optimizer steps, sampling, saved state), and `gra
 loop a `trainer` job runs: `Session.run(op, request)` without HTTP, `serve()` around it in the worker. Losses
 are strategy objects in `grad_trainer/losses.py`.
 
+## Opt-in FIPO for GRPO
+
+In Python, set `recipe_params["fipo"] = True` for [FIPO](https://arxiv.org/abs/2603.19835)
+defaults or pass a settings dictionary, for example
+`{"decay_rate": 16, "clip_low": 0.8, "clip_high": 1.2, "dual_clip": 3.0}`.
+The same option works inside `loss={"kind": "grpo", "fipo": ...}`. Omit it or set it
+to `False` to keep standard GRPO.
+
+`grad_trainer.losses.FIPO` multiplies the PPO surrogate by a detached weight computed
+from the current and future train-minus-sampler log ratios within each response.
+`FIPOConfig` defaults to a 32-token half-life, influence bounds of 1.0–1.2 and dual
+clipping at 3.0. An explicit `gamma` overrides the half-life. Masked gaps count toward
+distance. With positive `kl_coef`, GRPO uses `FIPOKL`, which adds the usual reference
+KL penalty. Both strategies are Python-only. Enabled runs report future KL, influence,
+clipping and safety rates and record the resolved settings in the artifact manifest.
+
 ## Worker seam
 
 ```python
