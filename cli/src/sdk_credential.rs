@@ -1,8 +1,10 @@
 // The SDK sends profile coordinates, never a bearer. Only return the downscoped
 // result through the pipe, outside telemetry, JSON envelopes and error output.
 use crate::{cli::Global, oauth};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde::Deserialize;
 use std::{
+    collections::HashMap,
     error::Error,
     io::{ErrorKind, IsTerminal, Read, Write},
     process::ExitCode,
@@ -14,6 +16,50 @@ use std::{
 struct Credential {
     access_token: String,
     expires_in: u64,
+}
+
+// Check what the exchange is about to disclose. The training server verifies
+// the signature, issuer, audience and lifetime when the grant is used.
+fn validate_grant_token(token: &str) -> Result<(), Failure> {
+    #[derive(Deserialize)]
+    struct Header {
+        alg: String,
+        typ: String,
+        kid: String,
+        #[serde(flatten)]
+        other: HashMap<String, serde::de::IgnoredAny>,
+    }
+
+    #[derive(Deserialize)]
+    struct Claims {
+        client_id: String,
+        scope: String,
+        #[serde(flatten)]
+        other: HashMap<String, serde::de::IgnoredAny>,
+    }
+
+    // Match the access-token size limit and compact ES256 format in auth/rust.
+    if token.len() > 8192 {
+        return Err(Refused);
+    }
+    let jwt = token.strip_prefix("grada_").ok_or(Refused)?;
+    let (header, rest) = jwt.split_once('.').ok_or(Refused)?;
+    let (payload, signature) = rest.split_once('.').ok_or(Refused)?;
+    let decode = |part: &str| URL_SAFE_NO_PAD.decode(part).map_err(|_| Refused);
+    let header: Header = serde_json::from_slice(&decode(header)?).map_err(|_| Refused)?;
+    let claims: Claims = serde_json::from_slice(&decode(payload)?).map_err(|_| Refused)?;
+    if header.alg != "ES256"
+        || header.typ != "at+jwt"
+        || header.kid.is_empty()
+        || header.other.contains_key("crit")
+        || decode(signature)?.len() != 64
+        || claims.client_id != "grad-sdk"
+        || claims.scope != "training:sdk"
+        || claims.other.contains_key("act")
+    {
+        return Err(Refused);
+    }
+    Ok(())
 }
 
 pub(crate) fn temporary_status(status: reqwest::StatusCode) -> bool {
@@ -322,11 +368,13 @@ async fn exchange(global: Global, confirm: bool) -> Result<ExitCode, Failure> {
             Err(_) => return Err(Refused),
         };
         if !(1..=300).contains(&grant.expires_in)
-            || !grant.access_token.starts_with("grada_")
             || grant.access_token == token
-            || grant.access_token == saved_access(&path, &binding)?
             || grant.access_token.chars().any(char::is_whitespace)
         {
+            return Err(Refused);
+        }
+        validate_grant_token(&grant.access_token)?;
+        if grant.access_token == saved_access(&path, &binding)? {
             return Err(Refused);
         }
         return Ok(write_grant(std::io::stdout().lock(), &grant));

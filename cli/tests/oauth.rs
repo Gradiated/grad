@@ -1842,6 +1842,19 @@ fn deploy_refresher_does_not_adopt_relogged_in_workspace_token_on_same_server() 
     );
 }
 
+fn grant_token(payload: &str) -> String {
+    let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"ES256","typ":"at+jwt","kid":"fixture"}"#);
+    let claims = URL_SAFE_NO_PAD.encode(payload);
+    let signature = URL_SAFE_NO_PAD.encode([0; 64]);
+    format!("grada_{header}.{claims}.{signature}")
+}
+
+fn sdk_token() -> String {
+    grant_token(
+        r#"{"sub":"fixture","client_id":"grad-sdk","azp":"grad-sdk","scope":"training:sdk","ws":"a"}"#,
+    )
+}
+
 #[test]
 fn sdk_credential_waits_for_confirmation_before_refresh() {
     let srv = MockServer::start(move |r: &Recorded| match r.path() {
@@ -1849,10 +1862,9 @@ fn sdk_credential_waits_for_confirmation_before_refresh() {
             200,
             json!({"access_token":"grada_rotated","refresh_token":"rt_next","expires_in":3600,"token_type":"Bearer"}),
         ),
-        "/api/auth/grad/sdk-token" => Reply::json(
-            200,
-            json!({"access_token":"grada_training","expires_in":40}),
-        ),
+        "/api/auth/grad/sdk-token" => {
+            Reply::json(200, json!({"access_token":sdk_token(),"expires_in":40}))
+        }
         _ => Reply::json(404, json!({})),
     });
     let sb = Sandbox::new("sdk-launch");
@@ -1930,6 +1942,67 @@ fn sdk_grant(sb: &Sandbox, session: &str, url: &str) -> std::process::Output {
 }
 
 #[test]
+fn sdk_credential_only_releases_downscoped_grants() {
+    let sb = Sandbox::new("sdk-claims");
+    let issue = |token: String| {
+        let srv = MockServer::start(move |_: &Recorded| {
+            Reply::json(200, json!({"access_token":token,"expires_in":300}))
+        });
+        sb.write_config(&json!({"profiles":{"work":{
+            "base_url":srv.url, "access_token":"grada_old", "oauth_session_id":"session-a"
+        }}}));
+        let out = sdk_grant(&sb, "session-a", &srv.url);
+        assert!(out.stderr.is_empty());
+        assert_eq!(srv.count("POST", "/api/auth/grad/sdk-token"), 1);
+        out
+    };
+
+    let out = issue(sdk_token());
+    assert!(out.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out.stdout).unwrap(),
+        json!({"access_token":sdk_token(),"expires_in":300})
+    );
+
+    let with_header = |header: &str| {
+        let token = sdk_token();
+        let (_, rest) = token.split_once('.').unwrap();
+        format!("grada_{}.{rest}", URL_SAFE_NO_PAD.encode(header))
+    };
+    let invalid = [
+        grant_token(r#"{"client_id":"grad-cli","scope":"training"}"#),
+        grant_token(r#"{"client_id":"grad-cli","scope":"training:sdk"}"#),
+        grant_token(r#"{"scope":"training:sdk"}"#),
+        grant_token(r#"{"client_id":"grad-sdk"}"#),
+        grant_token(r#"{"client_id":"grad-sdk","scope":"training:sdk training"}"#),
+        grant_token(r#"{"client_id":"grad-sdk","scope":"training:sdk training:sdk"}"#),
+        grant_token(r#"{"client_id":"grad-sdk","scope":["training:sdk"]}"#),
+        grant_token(
+            r#"{"client_id":"grad-sdk","scope":"training:sdk","act":{"sub":"service:api"}}"#,
+        ),
+        grant_token(r#"{"client_id":"grad-sdk","scope":"training:sdk","act":null}"#),
+        grant_token(r#"{"client_id":"grad-cli","client_id":"grad-sdk","scope":"training:sdk"}"#),
+        grant_token(r#"{"client_id":"grad-sdk","scope":"training","scope":"training:sdk"}"#),
+        grant_token(r#"["grad-sdk","training:sdk"]"#),
+        grant_token("{"),
+        with_header(r#"{"alg":"none","typ":"at+jwt","kid":"fixture"}"#),
+        with_header(r#"{"alg":"ES256","typ":"JWT","kid":"fixture"}"#),
+        with_header(r#"{"alg":"ES256","typ":"at+jwt"}"#),
+        with_header(r#"{"alg":"ES256","typ":"at+jwt","kid":"fixture","crit":["other"]}"#),
+        "grada_opaque".into(),
+        sdk_token().trim_start_matches("grada_").into(),
+        format!("{}.extra", sdk_token()),
+        format!("{}.", sdk_token().rsplit_once('.').unwrap().0),
+        format!("{}.AA", sdk_token().rsplit_once('.').unwrap().0),
+    ];
+    for (index, token) in invalid.into_iter().enumerate() {
+        let out = issue(token);
+        assert_eq!(out.status.code(), Some(1), "invalid grant case {index}");
+        assert!(out.stdout.is_empty(), "invalid grant case {index}");
+    }
+}
+
+#[test]
 fn sdk_credential_uses_the_default_owner_even_with_an_environment_override() {
     // Reject the refresh locally so no grant request reaches the default server.
     let srv = MockServer::start(|_: &Recorded| Reply::json(400, json!({"error":"invalid_grant"})));
@@ -1968,10 +2041,9 @@ fn sdk_credential_uses_the_default_owner_even_with_an_environment_override() {
 #[test]
 fn sdk_credential_matches_the_once_normalized_profile_path() {
     let srv = MockServer::start(|r: &Recorded| match r.path() {
-        "/TeamA//api/auth/grad/sdk-token" | "/TeamA/v1/api/auth/grad/sdk-token" => Reply::json(
-            200,
-            json!({"access_token":"grada_training","expires_in":40}),
-        ),
+        "/TeamA//api/auth/grad/sdk-token" | "/TeamA/v1/api/auth/grad/sdk-token" => {
+            Reply::json(200, json!({"access_token":sdk_token(),"expires_in":40}))
+        }
         _ => Reply::json(404, json!({})),
     });
     let sb = Sandbox::new("sdk-profile-path");
@@ -2127,10 +2199,7 @@ fn sdk_credential_can_exchange_existing_access_during_refresh_outage() {
     let srv = MockServer::start(move |r: &Recorded| match r.path() {
         "/oauth/token" => Reply::json(503, json!({"error":"temporarily_unavailable"})),
         "/api/auth/grad/sdk-token" if r.header("authorization") == Some("Bearer grada_old") => {
-            Reply::json(
-                200,
-                json!({"access_token":"grada_training","expires_in":40}),
-            )
+            Reply::json(200, json!({"access_token":sdk_token(),"expires_in":40}))
         }
         _ => Reply::json(401, json!({})),
     });
@@ -2146,7 +2215,7 @@ fn sdk_credential_can_exchange_existing_access_during_refresh_outage() {
     assert_eq!(srv.count("POST", "/oauth/token"), 1);
     assert_eq!(
         serde_json::from_slice::<Value>(&out.stdout).unwrap()["access_token"],
-        "grada_training"
+        sdk_token()
     );
     assert_eq!(
         sb.read_config()["profiles"]["work"]["refresh_token"],
@@ -2197,10 +2266,7 @@ fn check_sdk_session(
             "/api/auth/grad/sdk-token"
                 if r.header("authorization") == Some(format!("Bearer {expected}").as_str()) =>
             {
-                Reply::json(
-                    200,
-                    json!({"access_token":"grada_training","expires_in":40}),
-                )
+                Reply::json(200, json!({"access_token":sdk_token(),"expires_in":40}))
             }
             _ => Reply::json(403, json!({})),
         }
@@ -2242,10 +2308,9 @@ fn sdk_credential_saves_rotated_login_after_interrupt() {
                 json!({"access_token":"grada_rotated","refresh_token":"rt_next","expires_in":3600,"token_type":"Bearer"}),
             )
         }
-        "/api/auth/grad/sdk-token" => Reply::json(
-            200,
-            json!({"access_token":"grada_training","expires_in":40}),
-        ),
+        "/api/auth/grad/sdk-token" => {
+            Reply::json(200, json!({"access_token":sdk_token(),"expires_in":40}))
+        }
         _ => Reply::json(404, json!({})),
     });
     let sb = Sandbox::new("sdk-interrupt");
@@ -2331,7 +2396,7 @@ fn check_sdk_rotation_with_expiry(
             Some("Bearer grada_old") => rejection(),
             Some("Bearer grada_rotated") => Reply::json(
                 200,
-                json!({"access_token":"grada_training","expires_in":290,"extra":"private"}),
+                json!({"access_token":sdk_token(),"expires_in":290,"extra":"private"}),
             ),
             _ => Reply::json(403, json!({})),
         },
@@ -2367,7 +2432,7 @@ fn check_sdk_rotation_with_expiry(
     assert!(out.stderr.is_empty());
     assert_eq!(
         serde_json::from_slice::<Value>(&out.stdout).unwrap(),
-        json!({"access_token":"grada_training","expires_in":290})
+        json!({"access_token":sdk_token(),"expires_in":290})
     );
     let requests = srv.requests();
     assert_eq!(requests.len(), 3);
