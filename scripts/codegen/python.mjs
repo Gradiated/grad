@@ -167,11 +167,10 @@ const pyMethod = (spec, op, inlineTypes) => {
     : pyString(op.path);
   const queryArg = query.length ? `query={${query.map((q) => `${pyString(q.name)}: ${q.ident}`).join(", ")}}, ` : "";
   const headers = op.idempotent ? ['"Idempotency-Key": idempotency_key or new_idempotency_key()'] : [];
-  for (const p of hints) {
-    const id = pyIdent(p.name);
-    headers.push(`**({${pyString(p.name)}: ${id}} if ${id} is not None else {})`);
-  }
-  const bodyArg = `${op.hasBody ? "json_body=body, " : ""}${headers.length ? `headers={${headers.join(", ")}}, ` : ""}`;
+  const optionalHeader = (key, id) => `**({${pyString(key)}: ${id}} if ${id} is not None else {})`;
+  for (const p of hints) headers.push(optionalHeader(p.name, pyIdent(p.name)));
+  const headerArg = headers.length ? `headers={${headers.join(", ")}}, ` : "";
+  const bodyArg = `${op.hasBody ? "json_body=body, " : ""}${headerArg}`;
   const doc = escapePyDocstring(op.summary || op.operationId);
   const methods = [];
 
@@ -180,7 +179,7 @@ const pyMethod = (spec, op, inlineTypes) => {
       [
         `    def ${name}(${sig.join(", ")}) -> Response:`,
         `        """${doc} (streams \`${success.stream}\`; read or close the response)."""`,
-        `        return self._t.stream(${pyString(op.method)}, ${pathExpr}, ${queryArg}accept=${pyString(success.stream)}, timeout=timeout)`,
+        `        return self._t.stream(${pyString(op.method)}, ${pathExpr}, ${queryArg}${headerArg}accept=${pyString(success.stream)}, timeout=timeout)`,
       ].join("\n"),
     );
     return methods;
@@ -203,11 +202,12 @@ const pyMethod = (spec, op, inlineTypes) => {
     ].join("\n"),
   );
   if (success.sse) {
+    const streamHeaders = [...headers, optionalHeader("Last-Event-ID", "last_event_id")];
     methods.push(
       [
         `    def ${name}_stream(${[...sig, "last_event_id: str | None = None"].join(", ")}) -> Response:`,
         `        """${doc} (Server-Sent Events stream, resumed after \`last_event_id\`; read or close the response)."""`,
-        `        headers = {"Last-Event-ID": last_event_id} if last_event_id is not None else None`,
+        `        headers: dict[str, str] = {${streamHeaders.join(", ")}}`,
         `        return self._t.stream(${pyString(op.method)}, ${pathExpr}, ${queryArg}accept="text/event-stream", headers=headers, timeout=timeout)`,
       ].join("\n"),
     );
