@@ -8,7 +8,7 @@ use crate::{new_id, text, RunQuery, Store, StoreError};
 use serde_json::{json, Value};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Append {
+enum Append {
     Inline,
     Push,
     EncryptedPush,
@@ -370,13 +370,15 @@ impl Store {
         let id = text(&dataset, "id")?;
         let mut client = self.db().await?;
         let tx = client.transaction().await?;
-        let result = self
+        let (result, _) = self
             .append_in(&tx, workspace, id, records, idempotency_key)
             .await?;
         tx.commit().await?;
         Ok(result)
     }
 
+    // Callers joining a larger transaction must not set a push-specific
+    // statement timeout. Only push_with_mode handles cancellation through commit.
     pub(crate) async fn append_in(
         &self,
         tx: &Transaction<'_>,
@@ -384,18 +386,16 @@ impl Store {
         id: &str,
         records: &[Value],
         idempotency_key: Option<&str>,
-    ) -> Result<Value, StoreError> {
-        Ok(self
-            .append_batch(
-                tx,
-                workspace,
-                id,
-                records,
-                (idempotency_key, None),
-                Append::Inline,
-            )
-            .await?
-            .0)
+    ) -> Result<(Value, WriteOutcome), StoreError> {
+        self.append_batch(
+            tx,
+            workspace,
+            id,
+            records,
+            (idempotency_key, None),
+            Append::Inline,
+        )
+        .await
     }
 
     // New admissions pin the dataset. Provider follow-ups still have an
@@ -411,7 +411,7 @@ impl Store {
             .is_some())
     }
 
-    pub(crate) async fn append_batch(
+    async fn append_batch(
         &self,
         tx: &Transaction<'_>,
         workspace: &str,
@@ -1199,7 +1199,7 @@ impl Store {
             }
             value
         } else {
-            self.append_in(&tx, ws, &id, records, None).await?
+            self.append_in(&tx, ws, &id, records, None).await?.0
         };
         tx.commit().await?;
         Ok((n == 1, dataset))
@@ -1485,7 +1485,10 @@ async fn stalled_history_operation_is_retryable_even_near_the_budget_limit() {
     let mut budget = AppendIo(Some(std::time::Duration::from_millis(5)));
     assert!(matches!(
         budget
-            .wait(std::future::pending::<Result<(), StoreError>>())
+            .wait_with_timeout(
+                std::time::Duration::from_millis(10),
+                std::future::pending::<Result<(), StoreError>>(),
+            )
             .await,
         Err(StoreError::Unavailable)
     ));

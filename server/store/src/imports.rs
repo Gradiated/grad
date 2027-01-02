@@ -231,16 +231,7 @@ impl Store {
         let (id, outcome) = self.insert_import(&tx, ws, &payload, key).await?;
         let finished = if let (WriteOutcome::Created, Some(rows)) = (outcome, rows) {
             // The import job already owns the retry key.
-            let (dataset, append) = self
-                .append_batch(
-                    &tx,
-                    ws,
-                    &ds,
-                    rows,
-                    (None, None),
-                    crate::datasets::Append::Inline,
-                )
-                .await?;
+            let (dataset, append) = self.append_in(&tx, ws, &ds, rows, None).await?;
             // Wait for the matching rows, even if a newer push owns the head.
             let version = match append {
                 WriteOutcome::Created => Some(integer(&dataset, "version")?),
