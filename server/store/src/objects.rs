@@ -698,10 +698,39 @@ impl Objects {
         Ok(())
     }
     pub async fn get(&self, key: &str) -> Result<Vec<u8>, StoreError> {
+        self.get_with(key, failure).await
+    }
+
+    /// Encrypted pushes treat a legacy object's own transport timeout
+    /// the same as the history watchdog. Preserve other callers' errors.
+    pub(crate) async fn get_for_history(&self, key: &str) -> Result<Vec<u8>, StoreError> {
+        use object_store::client::{HttpError, HttpErrorKind};
+        use std::error::Error;
+
+        self.get_with(key, |error| {
+            let mut cause = error.source();
+            while let Some(e) = cause {
+                if e.downcast_ref::<HttpError>()
+                    .is_some_and(|http| http.kind() == HttpErrorKind::Timeout)
+                {
+                    return Failure::Store(StoreError::Unavailable);
+                }
+                cause = e.source();
+            }
+            failure(error)
+        })
+        .await
+    }
+
+    async fn get_with(
+        &self,
+        key: &str,
+        classify: fn(object_store::Error) -> Failure,
+    ) -> Result<Vec<u8>, StoreError> {
         let path = Self::path(key)?;
         observe("get", async {
-            let object = self.open()?.get(&path).await.map_err(failure)?;
-            Ok(object.bytes().await.map_err(failure)?.to_vec())
+            let object = self.open()?.get(&path).await.map_err(classify)?;
+            Ok(object.bytes().await.map_err(classify)?.to_vec())
         })
         .await
     }

@@ -50,6 +50,18 @@ impl AppendIo {
             .max(workspace_objects::TRANSFER_TIMEOUT)
     }
 
+    async fn legacy_part(
+        &mut self,
+        objects: &crate::Objects,
+        key: &str,
+    ) -> Result<Vec<u8>, StoreError> {
+        if self.0.is_none() {
+            return objects.get(key).await;
+        }
+        self.wait_with_timeout(self.legacy_timeout(), objects.get_for_history(key))
+            .await
+    }
+
     async fn wait_with_timeout<T, E>(
         &mut self,
         limit: std::time::Duration,
@@ -92,8 +104,8 @@ impl AppendIo {
     }
 
     fn allow_parts(&mut self, parts: impl Iterator) {
-        // Leave room inside the SDKs' 60s request timeout for one last
-        // 10s operation and 5s of non-history work and response delivery.
+        // Cap successful history I/O at 45s. CPU, locks and publication
+        // can still take the entire push past a client's request timeout.
         if let Some(left) = &mut self.0 {
             *left += std::time::Duration::from_millis(100 * parts.take(300).count() as u64);
         }
@@ -741,8 +753,7 @@ impl Store {
                         })
                         .await?
                     } else {
-                        io.wait_with_timeout(io.legacy_timeout(), self.objects()?.get(&key))
-                            .await?
+                        io.legacy_part(self.objects()?, &key).await?
                     };
                     let expected = if local { digest } else { None };
                     let (part, remaining) = segments::preview_jsonl(bytes, limit, expected).await?;
@@ -781,8 +792,7 @@ impl Store {
                         ))
                         .await?
                     } else {
-                        io.wait_with_timeout(io.legacy_timeout(), self.objects()?.get(&key))
-                            .await?
+                        io.legacy_part(self.objects()?, &key).await?
                     };
                     if let Some(left) = budget {
                         let (part, remaining) = segments::preview_rows(bytes, left).await?;
@@ -1477,6 +1487,69 @@ fn export_files_are_bound_to_the_workspace_job_and_attempt() {
             check_export_files("a", "export", 2, &files),
             Err(StoreError::InvalidRecord)
         ));
+    }
+}
+
+#[tokio::test]
+async fn legacy_history_read_recognizes_an_s3_body_timeout() {
+    use object_store::aws::AmazonS3Builder;
+    use std::time::Duration;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let builder = AmazonS3Builder::new()
+        .with_access_key_id("fixture")
+        .with_secret_access_key("fixture")
+        .with_region("us-east-1")
+        .with_bucket_name("grad")
+        .with_endpoint(format!("http://{addr}"))
+        .with_retry(object_store::RetryConfig {
+            max_retries: 0,
+            ..Default::default()
+        })
+        .with_client_options(
+            object_store::ClientOptions::new()
+                .with_allow_http(true)
+                .with_timeout(Duration::from_millis(500)),
+        );
+    let builder = builder
+        .with_proxy_url("http://127.0.0.1:9")
+        .with_proxy_excludes("127.0.0.1");
+    let objects = crate::Objects::s3(builder, None).unwrap();
+    // Keep the connection open with one byte still missing.
+    for encrypted in [true, false] {
+        let serve = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut lines = BufReader::new(&mut socket).lines();
+            while lines
+                .next_line()
+                .await
+                .unwrap()
+                .is_some_and(|s| !s.is_empty())
+            {}
+            socket
+                .write_all(
+                    concat!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nETag: \"a\"\r\n",
+                        "Last-Modified: Wed, 21 Oct 2015 07:28:00 GMT\r\n\r\nx"
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            socket
+        };
+        let mut io = AppendIo::for_mode(Append::Push, encrypted);
+        let result = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(io.legacy_part(&objects, "ws/team/data.parquet"), serve).0
+        })
+        .await
+        .unwrap();
+        if encrypted {
+            assert!(matches!(result, Err(StoreError::Unavailable)));
+        } else {
+            assert!(matches!(result, Err(StoreError::Storage)));
+        }
     }
 }
 
