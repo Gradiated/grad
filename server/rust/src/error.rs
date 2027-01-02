@@ -184,9 +184,9 @@ impl From<StoreError> for Problem {
                 "This operation does not yet support encrypted dataset parts.",
             ),
             StoreError::InvalidModelUpload => Self::invalid(StoreError::InvalidModelUpload.to_string()),
-            StoreError::EncryptedModelTooLarge => Self::new(
+            StoreError::EncryptedModelTooLarge | StoreError::StagedDownloadTooLarge => Self::new(
                 StatusCode::UNPROCESSABLE_ENTITY, "encrypted_model_too_large", "Encrypted model limit exceeded",
-                StoreError::EncryptedModelTooLarge.to_string(),
+                error.to_string(),
             ),
             StoreError::EncryptedHistoryBudget => Self::new(
                 StatusCode::UNPROCESSABLE_ENTITY, "encrypted_history_budget_exceeded", "Encrypted history read limit exceeded",
@@ -355,6 +355,15 @@ fn encrypted_dataset_requires_a_compatible_operation() {
     let model = Problem::from(StoreError::EncryptedModelTooLarge);
     assert_eq!(model.status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(model.code(), "encrypted_model_too_large");
+    let staged = Problem::from(StoreError::StagedDownloadTooLarge);
+    assert_eq!(staged.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(staged.code(), "encrypted_model_too_large");
+    assert!(!StoreError::EncryptedModelTooLarge
+        .to_string()
+        .contains("512"));
+    assert!(StoreError::StagedDownloadTooLarge
+        .to_string()
+        .contains("512"));
     let limit = Problem::from(StoreError::EncryptedAppendTooLarge);
     assert_eq!(limit.status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(limit.code(), "encrypted_dataset_too_large");

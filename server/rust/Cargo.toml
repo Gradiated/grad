@@ -47,6 +47,7 @@ tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
 grad-sdk = { path = "../../sdks/rust" }
 grad-test-stack = { path = "../../tests/harness" }
 object_store = { version = "0.12.4", features = ["aws"] }

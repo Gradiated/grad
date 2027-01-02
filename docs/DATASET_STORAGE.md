@@ -180,7 +180,7 @@ even if repacking produces different bytes. Closing the trainer makes that
 checkpoint permanent. If the save has expired, closing the trainer publishes
 a new checkpoint and leaves the old one expired. Racing uploads can leave a
 pending entry for reconciliation. The catalog digest and size describe the
-actual bundle. The port buffers whole objects. On this
+actual bundle. The writer buffers whole objects. On this
 store, worker tickets for published bundles over 64 MiB return HTTP 422.
 An interactive trainer skips an oversized autosave with a warning and keeps
 running. An oversized explicit save fails that operation. Parking and closing
@@ -207,12 +207,30 @@ writer. Legacy downloads and ordinary self-hosted writes keep streaming.
 
 Authenticated artifact downloads and owner-authorized device restores check
 the reference against the workspace, kind, digest and size before returning
-verified bytes. Each process permits four such responses at a time (up to
+verified bytes. Each process permits four inline responses at a time (up to
 256 MiB of verified payload). A slot stays occupied through the last buffer
 slice. A separate four-slot limit covers encrypted model staging from the
 first read through upload. A cancelled blocking read keeps its slot until
 it exits. Both limits reject excess requests with HTTP 503
 before fetching the object. These bounds exclude transport and adapter overhead.
+
+For larger downloads only, a trusted Cloud adapter can return a
+`StagedDownloads` implementation from `WorkspaceObjects::staged_downloads`.
+The default rejects downloads over 64 MiB before reserving any blocks.
+The optional receiver reserves the full size against a separate 512 MiB
+per-process RAM budget before fetching. It accepts chunks up to 256 KiB and
+keeps the entire model in private memory until verification. The adapter must
+enforce the earlier grant deadline and call `commit` only on the authenticated
+data service's final publish. EOF alone discards the transfer. No HTTP body is
+available until the adapter succeeds within 45 seconds and Grad verifies the
+complete length and SHA-256. This leaves 15 seconds of the default SDK header
+timeout for other work. Grad discards unsent blocks after 30 seconds without
+the HTTP transport requesting a block or ten minutes from response creation,
+whichever comes first. The next poll fails the stream. Progress can extend
+only the idle deadline.
+Blocks already handed to the transport stay charged until their last slice
+drops. Restrict deployment to trusted hosts with swap and core dumps disabled.
+No transport is installed by default.
 
 Encrypted training checkpoint registration checks the lease before staging
 and again under the job lock before publication. The 30-second staging
@@ -253,7 +271,7 @@ uploads need separate cleanup.
 
 There is no startup wiring. Upload staging and temporary files still contain
 plaintext. Before rollout, Cloud needs a service adapter, protected staging,
-streaming for larger bundles, trusted worker and serving delivery, and cleanup
+streaming uploads for larger bundles, trusted worker and serving delivery, and cleanup
 of expired, unreferenced and failed-publication versions.
 
 ## Records and the merge rule

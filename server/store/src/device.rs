@@ -411,14 +411,14 @@ impl Store {
         let meta = self.checkpoint(ws, id, None).await?;
         let key: String = row.try_get(0)?;
         let source = if key.starts_with('/') {
-            self.download_model(
-                ws,
-                ObjectKind::Checkpoint,
-                &key,
-                row.try_get(1)?,
-                row.try_get(2)?,
-            )
-            .await?
+            crate::workspace_objects::model_filename("recovery", id)?;
+            let sha: &str = row.try_get(1)?;
+            let size: i64 = row.try_get(2)?;
+            if meta["sha256"].as_str() != Some(sha) || meta["size_bytes"].as_i64() != Some(size) {
+                return Err(StoreError::Storage);
+            }
+            self.download_model(ws, ObjectKind::Checkpoint, &key, sha, size)
+                .await?
         } else {
             ModelDownload::Legacy(key)
         };
