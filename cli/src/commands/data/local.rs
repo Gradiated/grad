@@ -108,6 +108,16 @@ fn plan(records: &[Value], recipe: &str, model: Option<&str>) -> CliResult<Value
         .map_err(|e| CliError::usage(sanitize_inline_text(&e.to_string())))
 }
 
+fn split_line(split: &Value) -> Option<String> {
+    let train = split["train_records"].as_u64()?;
+    let eval = split["eval_records"].as_u64()?;
+    let strategy = split["strategy"].as_str()?;
+    let seed = split["seed"].as_i64()?;
+    Some(format!(
+        "Planned split: {train} train / {eval} eval (strategy: {strategy}, seed: {seed})"
+    ))
+}
+
 pub(super) fn validate(
     out: &Out,
     path: &Path,
@@ -139,6 +149,9 @@ pub(super) fn validate(
     } else {
         out.line(format!("All {count} records are usable by {kind}"));
     }
+    if let Some(line) = split_line(&plan["resolved_config"]["split"]) {
+        out.line(line);
+    }
     for warning in plan["warnings"]
         .as_array()
         .into_iter()
@@ -149,7 +162,7 @@ pub(super) fn validate(
     }
     out.done(
         &json!({"records":count,"valid":true,"recipe":kind,"model":plan["resolved_config"]["model"],
-        "usable_records":usable,"warnings":plan["warnings"]}),
+        "usable_records":usable,"split":plan["resolved_config"]["split"],"warnings":plan["warnings"]}),
     )
 }
 

@@ -53,6 +53,117 @@ fn sft_validation_distinguishes_eligibility_from_tokenization() {
 }
 
 #[test]
+fn sft_validation_reports_planned_train_eval_split() {
+    let home = TempDir::new().unwrap();
+    let row_hi =
+        json!({"messages":[{"role":"user","content":"Hi"},{"role":"assistant","content":"Hello"}]});
+    let row_bye = json!({"messages":[{"role":"user","content":"Bye"},{"role":"assistant","content":"Goodbye"}]});
+    std::fs::write(
+        home.path().join("demo.jsonl"),
+        format!("{row_hi}\n{row_bye}\n"),
+    )
+    .unwrap();
+
+    // Nonempty holdout (2 independent rows => 1 train / 1 eval).
+    let args = [
+        "validate",
+        "demo.jsonl",
+        "--recipe",
+        "sft",
+        "--model",
+        "test/tiny-qwen3",
+    ];
+    let result = command(&home, &args);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&result.stdout);
+    assert!(
+        stdout.contains("2 records passed SFT validation"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("1 train / 1 eval"), "{stdout}");
+    assert!(stdout.contains("by_session"), "{stdout}");
+    assert!(stdout.contains("seed: 42"), "{stdout}");
+
+    let payload = data(
+        &home,
+        &[
+            "validate",
+            "demo.jsonl",
+            "--recipe",
+            "sft",
+            "--model",
+            "test/tiny-qwen3",
+            "--json",
+        ],
+    );
+    assert_eq!(payload["records"], 2);
+    assert_eq!(payload["valid"], true);
+    assert_eq!(payload["recipe"], "sft");
+    assert_eq!(payload["usable_records"], 2);
+    assert!(payload["warnings"].is_array());
+    assert_eq!(payload["split"]["train_records"], 1);
+    assert_eq!(payload["split"]["eval_records"], 1);
+    assert_eq!(payload["split"]["strategy"], "by_session");
+    assert_eq!(payload["split"]["seed"], 42);
+    assert!(payload["split"]["eval_fraction"].is_f64());
+
+    // No held-out rows (1 row => 1 train / 0 eval, warning preserved).
+    std::fs::write(home.path().join("single.jsonl"), format!("{row_hi}\n")).unwrap();
+    let result = command(
+        &home,
+        &[
+            "validate",
+            "single.jsonl",
+            "--recipe",
+            "sft",
+            "--model",
+            "test/tiny-qwen3",
+        ],
+    );
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&result.stdout);
+    assert!(stdout.contains("1 train / 0 eval"), "{stdout}");
+    assert!(stdout.contains("by_session"), "{stdout}");
+    assert!(stdout.contains("seed: 42"), "{stdout}");
+    assert!(stdout.contains("The eval split is empty"), "{stdout}");
+
+    let payload = data(
+        &home,
+        &[
+            "validate",
+            "single.jsonl",
+            "--recipe",
+            "sft",
+            "--model",
+            "test/tiny-qwen3",
+            "--json",
+        ],
+    );
+    assert_eq!(payload["split"]["train_records"], 1);
+    assert_eq!(payload["split"]["eval_records"], 0);
+    assert_eq!(payload["split"]["strategy"], "by_session");
+    assert_eq!(payload["split"]["seed"], 42);
+    assert!(payload["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .any(|w| w.contains("The eval split is empty")));
+
+    // Schema-only validation stays unchanged (no split field).
+    let schema_only = data(&home, &["validate", "demo.jsonl", "--json"]);
+    assert_eq!(schema_only, json!({"records": 2, "valid": true}));
+}
+
+#[test]
 fn dpo_validation_explains_invalid_preference_responses() {
     let home = TempDir::new().unwrap();
     let path = home.path().join("preference.jsonl");
