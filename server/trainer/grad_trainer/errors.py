@@ -7,6 +7,10 @@ class TrainerError(Exception):
     code = "trainer_error"
 
 
+class BundleTooLarge(ValueError):
+    """A bundle over grad-server's per-upload cap; retrying can't help."""
+
+
 class RecipeConfigError(TrainerError, ValueError):
     """The resolved run config is invalid for this recipe."""
 

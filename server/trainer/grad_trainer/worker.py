@@ -52,7 +52,7 @@ from . import dataset_jobs
 from . import limits, logs, prewarm
 from . import import_runner as connector_import_runner
 from .bundles import MAX_UPLOAD_BYTES, BundleInfo, bundle_directory, extract_bundle
-from .errors import GPUOutOfMemoryError, InvalidManifestError, SourceUnavailableError
+from .errors import BundleTooLarge, GPUOutOfMemoryError, InvalidManifestError, SourceUnavailableError
 from .gpu import ALLOC_CONF, release_gpu_memory
 from .loggers import Loggers
 from .recipes import V0_RECIPES, RecipeRunner, get_recipe_runner
@@ -560,10 +560,6 @@ class _Unanswered(Exception):
 
 class _StopImport(Exception):
     pass
-
-
-class BundleTooLarge(ValueError):
-    """A bundle over grad-server's per-upload cap; retrying can't help."""
 
 
 @dataclass

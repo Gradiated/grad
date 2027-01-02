@@ -102,6 +102,10 @@ a new checkpoint and leaves the old one expired. Racing uploads can leave a
 pending entry for reconciliation. The catalog digest and size describe the
 actual bundle. The port buffers whole objects. On this
 store, worker tickets for published bundles over 64 MiB return HTTP 422.
+An interactive trainer skips an oversized autosave with a warning and keeps
+running. An oversized explicit save fails that operation. Parking and closing
+require current state, so the trainer reports failure if the required checkpoint
+exceeds the limit.
 Device checkpoints and device model archives use the same `artifact_import`
 staging ticket and execution identity check. The Rust SDK marks checkpoint
 tickets with `X-Grad-Device-Checkpoint: 1` so this store rejects oversized

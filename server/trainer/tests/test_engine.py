@@ -684,6 +684,73 @@ class SampleEdgeTests(TorchCase):
 
 
 class FailedOpTests(TorchCase):
+    def test_oversized_interactive_checkpoints(self) -> None:
+        from unittest import mock
+
+        from grad_trainer.session import Outcome, Session, _drive
+        from grad_trainer.worker import ServerError, TrainerWorker, _JobState
+
+        model = engine()
+        self.addCleanup(model.close)
+        for reason in ("park", "drain", "close", "autosave", "save_state"):
+            with self.subTest(reason=reason):
+                state = _JobState(job_id="trn_test", attempt=1, kind="trainer")
+                if reason == "drain":
+                    state.stop.set()
+                spec = {"idle_timeout_s": 0 if reason == "park" else 60, "autosave_every": 1}
+                root = self.tmpdir()
+                session = Session(model)
+                session.ready = lambda: {}
+                session.sampling = None
+                session.step = 1
+                session.prepare = lambda op: lambda: Outcome({"skipped": False}, 0)
+                worker = mock.Mock()
+                worker._until_answered.side_effect = lambda label, call: call()
+                worker._upload.side_effect = lambda *args: TrainerWorker._upload(worker, *args)
+                worker._complete.side_effect = lambda state, body: body
+                saved = []
+                results = []
+
+                def post(state, path, body, **kwargs):
+                    if path == "ops/next":
+                        seq = body["after_seq"] + 1
+                        if reason == "autosave" and seq <= 2:
+                            return {"op": {"seq": seq, "type": "optim_step", "request": {}}}
+                        if reason == "save_state" and seq == 1:
+                            return {"op": {"seq": seq, "type": "save_state", "request": {}}}
+                        return {"close": True}
+                    if path == "uploads":
+                        if worker._upload.call_count <= (2 if reason == "autosave" else 1):
+                            raise ServerError(422, "encrypted_model_too_large", "too large", "uploads")
+                        return {"url": "synthetic", "upload_id": body["sha256"]}
+                    if path == "states":
+                        saved.append(body["reason"])
+                        return {"checkpoint_id": "saved"}
+                    if path.endswith("/result"):
+                        results.append(body["status"])
+                    else:
+                        self.assertEqual(path, "ready")
+                    return {}
+
+                worker._post.side_effect = post
+                with mock.patch("grad_trainer.session.logs.log") as log:
+                    outcome = _drive(worker, state, root, spec, model.device, session)
+                worker._complete.assert_called_once()
+                self.assertEqual(list(root.glob("state-*")), [])
+                if reason in ("autosave", "save_state"):
+                    self.assertEqual(outcome["status"], "completed")
+                    self.assertEqual(saved, ["close"])
+                    if reason == "autosave":
+                        self.assertEqual(results, ["done", "done"])
+                        log.assert_called_once()
+                    else:
+                        self.assertEqual(results, ["failed"])
+                else:
+                    self.assertEqual(outcome["status"], "failed")
+                    self.assertIn("encrypted storage limit", outcome["error"])
+                    self.assertEqual(saved, [])
+                    worker.client.put_file.assert_not_called()
+
     def test_an_unexpected_error_in_an_atomic_op_fails_the_op_and_keeps_the_trainer(self) -> None:
         """Regression (r1sdk's cross-area note): a RuntimeError in forward_backward, forward,
         sample or render abandoned the session, failing the trainer, though those ops change
