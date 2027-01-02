@@ -47,10 +47,10 @@ authenticated actor after checking the required dataset scope. Enrollment
 reserves one name in one workspace identified by its canonical UUID. Choose
 a new name outside the generated training snapshot namespace (`input-`
 followed by 48 hex digits). Start with an inline records push. Existing
-legacy and pre-created empty datasets are rejected. Push by name. Using the
-canary ID as the name returns HTTP 422 to prevent creation of a separate
-unencrypted dataset. Reads by name and ID
-share a limit of four concurrent canary reads per server. Excess canary
+legacy and pre-created empty datasets are rejected. Push to the canary by
+name. Using the canary ID as a name returns HTTP 422 to prevent creation of
+a separate unencrypted dataset. Reads by name and ID share a limit of
+four concurrent canary reads per server. Excess canary
 reads return HTTP 503 before fetching parts. Retry with backoff. This leaves
 six of the ten snapshot slots available to other datasets even when the
 private service stalls.
@@ -60,9 +60,9 @@ reads and appends. Keep the binding installed. An inline push that would
 create the dataset while enrollment is paused returns HTTP 409 `conflict`.
 Wait for enrollment to resume before trying to create it. The same conflict
 applies to an existing legacy or empty dataset, which needs a different
-canary name. Empty dataset creation, staged commits, imports (by name or ID),
-source connections and views targeting the reserved name return HTTP 422
-even when enrollment is paused.
+canary name. Empty dataset creation, staged commits, imports, source
+connections and views targeting the reserved name or its dataset ID
+return HTTP 422 even when enrollment is paused.
 
 The optional `DatasetTransport` uses mutual TLS to the fixed internal data
 service with a dedicated trust root and no redirects, proxy or HTTP retries.

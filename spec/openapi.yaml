@@ -13346,8 +13346,8 @@ paths:
               schema:
                 $ref: "#/components/schemas/Problem"
         "422":
-          description: Validation failed. The configured Cloud encryption canary name is reserved for inline record pushes.
-            Creating an empty dataset with that name returns validation_error.
+          description: Validation failed. Creating an empty dataset named after the configured Cloud encryption
+            canary or its ID returns validation_error. Push inline records by name to enroll the canary.
           content:
             application/problem+json:
               schema:
@@ -14117,8 +14117,8 @@ paths:
               schema:
                 $ref: "#/components/schemas/Problem"
         "422":
-          description: Validation failed. A view targeting the configured Cloud encryption canary name returns validation_error.
-            That name is reserved for inline record pushes.
+          description: Validation failed. A view targeting the configured Cloud encryption canary name or ID
+            returns validation_error.
           content:
             application/problem+json:
               schema:
@@ -20174,7 +20174,7 @@ paths:
                 $ref: "#/components/schemas/Problem"
         "422":
           description: Validation failed. The configured Cloud encryption canary accepts only inline record pushes.
-            Connecting a source to that dataset returns validation_error.
+            Connecting a source using its name or ID returns validation_error.
           content:
             application/problem+json:
               schema:

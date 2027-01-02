@@ -69,12 +69,12 @@ impl crate::AppState {
             .filter(|c| c.workspace == workspace && c.dataset == name)
     }
 
-    pub(crate) fn require_non_canary(
+    pub(crate) async fn require_non_canary(
         &self,
         workspace: &str,
         name: &str,
     ) -> crate::error::Result<()> {
-        if self.canary_for(workspace, name).is_some() {
+        if self.canary_for(workspace, name).is_some() || self.is_canary_id(workspace, name).await? {
             return Err(crate::error::Problem::invalid(
                 "This dataset requires inline records.",
             ));

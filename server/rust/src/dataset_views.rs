@@ -254,7 +254,7 @@ pub(super) async fn filter(
     check_slug(&name)?;
     let input = Filter::parse(&body)?;
     if let Some(target) = &input.name {
-        s.require_non_canary(ws, target)?;
+        s.require_non_canary(ws, target).await?;
     }
     let ds = s
         .store
@@ -265,7 +265,7 @@ pub(super) async fn filter(
     let requested = input.name.clone();
     let (target, view, rows) = input.apply(ds, body)?;
     if requested.is_none() {
-        s.require_non_canary(ws, &target)?;
+        s.require_non_canary(ws, &target).await?;
     }
     // Hosted views created before source IDs were recorded used a different
     // generated name. Check the original publication before reusing one.

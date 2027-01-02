@@ -62,7 +62,7 @@ pub(super) async fn create(
     let body: NewDataset = serde_json::from_slice(&raw)
         .map_err(|_| Problem::invalid("Expected dataset name and optional metadata."))?;
     check_slug(&body.name)?;
-    state.require_non_canary(ws, &body.name)?;
+    state.require_non_canary(ws, &body.name).await?;
     let key = idempotency(&headers)?;
     let path = query.map(|q| format!("?{q}")).unwrap_or_default();
     let digest = hex::encode(
@@ -458,7 +458,7 @@ pub(super) async fn import(
 ) -> Result<(StatusCode, HeaderMap, Json<Value>)> {
     let ws = user.require("datasets:write")?;
     check_slug(&name)?;
-    state.require_non_canary(ws, &name)?;
+    state.require_non_canary(ws, &name).await?;
     let connector = body.connector.as_deref().unwrap_or("auto");
     let key = idempotency(&headers)?;
     if !matches!(
@@ -474,9 +474,6 @@ pub(super) async fn import(
             | "langsmith"
     ) {
         return Err(Problem::invalid("Unknown connector."));
-    }
-    if state.is_canary_id(ws, &name).await? {
-        return Err(Problem::invalid("This dataset requires inline records."));
     }
     let mut source = body.source;
     let upload = match source["kind"].as_str() {

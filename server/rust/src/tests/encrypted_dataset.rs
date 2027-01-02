@@ -150,7 +150,7 @@ async fn exercise(url: String, schema: String) {
     }
     assert_eq!(
         active
-            .api("/v1/datasets/normal-import/imports", source)
+            .api("/v1/datasets/normal-import/imports", source.clone())
             .await
             .status(),
         202
@@ -218,18 +218,39 @@ async fn exercise(url: String, schema: String) {
                 "Push records using the dataset name."
             );
         }
-        let response = app
-            .api(
-                &format!("/v1/datasets/{id}/imports"),
-                json!({"source":{"kind":"upload","upload_id":sha}}),
-            )
-            .await;
-        assert_eq!(response.status(), 422);
-        assert_eq!(
-            data(response).await["detail"],
-            "This dataset requires inline records."
-        );
+        for (path, body) in [
+            ("/v1/datasets".to_owned(), json!({"name":id})),
+            (format!("/v1/datasets/{id}/imports"), source.clone()),
+            (
+                format!("/v1/datasets/{id}/sources"),
+                json!({"provider":{"kind":"langfuse"}}),
+            ),
+            (
+                "/v1/datasets/ordinary/filter".to_owned(),
+                json!({"name":id}),
+            ),
+        ] {
+            let response = app.api(&path, body).await;
+            assert_eq!(response.status(), 422, "{path}");
+            assert_eq!(
+                data(response).await["detail"],
+                "This dataset requires inline records.",
+                "{path}"
+            );
+        }
     }
+    // Lookup by reference prefers the real ID and would hide a second dataset.
+    assert!(store
+        .client()
+        .await
+        .unwrap()
+        .query_opt(
+            "SELECT FROM grad_datasets WHERE workspace_id=$1 AND name=$2",
+            &[&WS, &id]
+        )
+        .await
+        .unwrap()
+        .is_none());
     let replay = active.send(push(PATH)).await;
     assert_eq!(replay.status(), 200);
     assert_eq!(replay.headers()["idempotent-replayed"], "true");
