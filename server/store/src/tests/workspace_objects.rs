@@ -60,6 +60,28 @@ impl WorkspaceObjects for Memory {
 }
 
 #[tokio::test]
+async fn inline_only_adapter_rejects_oversize_before_parsing_the_pin() {
+    let port = Arc::new(Memory::default());
+    let store = crate::Store::connect_lazy("postgres://127.0.0.1:1/unused")
+        .unwrap()
+        .with_workspace_objects(port.clone())
+        .unwrap();
+    assert!(matches!(
+        store
+            .download_model(
+                WS,
+                ObjectKind::Artifact,
+                "/invalid",
+                "invalid",
+                64 * 1024 * 1024 + 1
+            )
+            .await,
+        Err(StoreError::EncryptedModelTooLarge)
+    ));
+    assert_eq!(port.reads.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
 async fn auth_only_store_rejects_encrypted_storage_at_setup() {
     let store = crate::Store::connect_auth_lazy("postgres://localhost/unused", 1).unwrap();
     assert!(matches!(
@@ -1727,6 +1749,26 @@ async fn model_uploads_and_promotion_bind_each_kind_to_the_catalog() {
         let (_, source) = cloud.artifact_download(WS, name).await.unwrap().unwrap();
         assert!(matches!(source, ModelDownload::Verified(bytes) if bytes == data));
     }
+    let reads = port.reads.load(Ordering::Relaxed);
+    client
+        .execute(
+            "UPDATE grad_artifacts SET name='invalid/name' WHERE id=$1",
+            &[&release_id],
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        cloud.artifact_download(WS, release_id).await,
+        Err(StoreError::Storage)
+    ));
+    assert_eq!(port.reads.load(Ordering::Relaxed), reads);
+    client
+        .execute(
+            "UPDATE grad_artifacts SET name='promoted' WHERE id=$1",
+            &[&release_id],
+        )
+        .await
+        .unwrap();
     client
         .execute(
             "UPDATE grad_artifacts SET storage_key=$1 WHERE id=$2",

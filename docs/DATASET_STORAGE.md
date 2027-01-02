@@ -214,8 +214,9 @@ first read through upload. A cancelled blocking read keeps its slot until
 it exits. Both limits reject excess requests with HTTP 503
 before fetching the object. These bounds exclude transport and adapter overhead.
 
-For larger downloads only, a trusted Cloud adapter can implement
-`WorkspaceObjects::stage_download`. The default rejects downloads over 64 MiB.
+For larger downloads only, a trusted Cloud adapter can return a
+`StagedDownloads` implementation from `WorkspaceObjects::staged_downloads`.
+The default rejects downloads over 64 MiB before reserving any blocks.
 The optional receiver reserves the full size against a separate 512 MiB
 per-process RAM budget before fetching. It accepts chunks up to 256 KiB and
 keeps the entire model in private memory until verification. The adapter must
@@ -223,8 +224,10 @@ enforce the earlier grant deadline and call `commit` only on the authenticated
 data service's final publish. EOF alone discards the transfer. No HTTP body is
 available until the adapter succeeds within 45 seconds and Grad verifies the
 complete length and SHA-256. This leaves 15 seconds of the default SDK header
-timeout for other work. After 30 seconds without the HTTP transport requesting
-a block, Grad discards the unsent blocks and fails the stream on its next poll.
+timeout for other work. Grad discards unsent blocks after 30 seconds without
+the HTTP transport requesting a block or ten minutes from response creation,
+whichever comes first. The next poll fails the stream. Progress can extend
+only the idle deadline.
 Blocks already handed to the transport stay charged until their last slice
 drops. Restrict deployment to trusted hosts with swap and core dumps disabled.
 No transport is installed by default.

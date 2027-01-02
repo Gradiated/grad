@@ -120,6 +120,10 @@ impl Store {
         };
         let sha = text(&meta, "sha256")?;
         let source = if key.starts_with('/') {
+            crate::workspace_objects::model_filename(
+                text(&meta, "name")?,
+                text(&meta, "version")?,
+            )?;
             let size = meta["size_bytes"]
                 .as_i64()
                 .ok_or(StoreError::InvalidRecord)?;
