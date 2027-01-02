@@ -186,7 +186,8 @@ def timed_request(
 
     With an explicit ``attempt_timeout``, run a single transport attempt with that
     per-phase timeout. The deadline includes slot acquisition and there is no
-    background drain or implicit retry. The defaults below are for inference.
+    background drain or implicit retry. An admitted score POST gets at least
+    its HTTP timeout from admission. The defaults below are for inference.
     A true result from ``on_headers`` skips the body for replay.
 
     httpx timeouts bound each phase (connect, write, each read), not the whole request, so a
@@ -217,9 +218,12 @@ def timed_request(
         "abandoned": False, "killed": False, "closing": False, "done": False,
         "drain": False, "timer": None, "response": None, "pending": None,
     }
-    if deadline - time.monotonic() <= 0:
+    admitted = time.monotonic()
+    if admitted >= deadline:
         slots.release()
         raise TimeoutError("timed out")
+    if method == "POST" and attempt_timeout is not None:
+        deadline = max(deadline, admitted + attempt_timeout)
     limit = deadline + DRAIN_GRACE if attempt_timeout is None else deadline
 
     def kill() -> None:

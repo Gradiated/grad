@@ -1842,11 +1842,21 @@ fn deploy_refresher_does_not_adopt_relogged_in_workspace_token_on_same_server() 
     );
 }
 
-fn grant_token(payload: &str) -> String {
+fn raw_grant_token(payload: &str) -> String {
     let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"ES256","typ":"at+jwt","kid":"fixture"}"#);
     let claims = URL_SAFE_NO_PAD.encode(payload);
     let signature = URL_SAFE_NO_PAD.encode([0; 64]);
     format!("grada_{header}.{claims}.{signature}")
+}
+
+static GRANT_IAT: std::sync::LazyLock<u64> =
+    std::sync::LazyLock::new(|| std::time::UNIX_EPOCH.elapsed().unwrap().as_secs());
+
+fn grant_token(payload: &str) -> String {
+    // Preserve duplicate fields in malformed fixtures.
+    let fields = payload.strip_prefix('{').unwrap();
+    let iat = *GRANT_IAT;
+    raw_grant_token(&format!(r#"{{"iat":{iat},"exp":{},{fields}"#, iat + 300))
 }
 
 fn sdk_token() -> String {
@@ -1969,6 +1979,14 @@ fn sdk_credential_only_releases_downscoped_grants() {
         let (_, rest) = token.split_once('.').unwrap();
         format!("grada_{}.{rest}", URL_SAFE_NO_PAD.encode(header))
     };
+    let dated = |iat: u64, exp: u64| {
+        raw_grant_token(
+            &json!({
+                "client_id":"grad-sdk", "scope":"training:sdk", "iat":iat, "exp":exp
+            })
+            .to_string(),
+        )
+    };
     let invalid = [
         grant_token(r#"{"client_id":"grad-cli","scope":"training"}"#),
         grant_token(r#"{"client_id":"grad-cli","scope":"training:sdk"}"#),
@@ -1983,8 +2001,14 @@ fn sdk_credential_only_releases_downscoped_grants() {
         grant_token(r#"{"client_id":"grad-sdk","scope":"training:sdk","act":null}"#),
         grant_token(r#"{"client_id":"grad-cli","client_id":"grad-sdk","scope":"training:sdk"}"#),
         grant_token(r#"{"client_id":"grad-sdk","scope":"training","scope":"training:sdk"}"#),
-        grant_token(r#"["grad-sdk","training:sdk"]"#),
-        grant_token("{"),
+        raw_grant_token(r#"["grad-sdk","training:sdk"]"#),
+        raw_grant_token("{"),
+        raw_grant_token(r#"{"client_id":"grad-sdk","scope":"training:sdk"}"#),
+        dated(*GRANT_IAT, *GRANT_IAT + 299), // shorter than the advertised 300
+        dated(*GRANT_IAT, *GRANT_IAT + 301),
+        dated(*GRANT_IAT, *GRANT_IAT + 600),
+        dated(*GRANT_IAT, *GRANT_IAT),
+        dated(*GRANT_IAT, *GRANT_IAT - 1),
         with_header(r#"{"alg":"none","typ":"at+jwt","kid":"fixture"}"#),
         with_header(r#"{"alg":"ES256","typ":"JWT","kid":"fixture"}"#),
         with_header(r#"{"alg":"ES256","typ":"at+jwt"}"#),

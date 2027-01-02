@@ -15,6 +15,7 @@ from ._errors import GradConfigError, LoginUnavailable
 ERROR = "Grad login unavailable. Retry the request. If it keeps failing, check that grad is on PATH and run grad login."
 _T = TypeVar("_T")
 _RENEW_EARLY = 30
+_RENEW_COOLDOWN = 5
 _EXPIRY_GUARD = 5  # Leave time for a request to reach the server.
 _PUBLISH_GRACE = 5  # Allow cleanup and publication after the CLI returns.
 
@@ -81,6 +82,7 @@ class CliLogin:
         ]
         self._session = session
         self._grant: tuple[str, float] | None = None
+        self._renew_after = 0.0
         self._rejected: dict[str, float] = {}
         self._reset()
         _logins.add(self)
@@ -142,7 +144,10 @@ class CliLogin:
             if rejected is not None:
                 self._invalidate(rejected, pending)
             if pending is None:
-                cached = self._usable(self._grant, _RENEW_EARLY)
+                # A failed background exchange should not launch a CLI per
+                # request. Rejection and the expiry guard still take precedence.
+                margin = _EXPIRY_GUARD if now < self._renew_after else _RENEW_EARLY
+                cached = self._usable(self._grant, margin)
                 if cached is not None:
                     return cached[0]
                 owner = pending = _Renewal()
@@ -253,6 +258,7 @@ class CliLogin:
     def _save(self, grant: tuple[str, int], started: float) -> None:
         token, ttl = grant
         self._prune_rejections()
+        self._renew_after = 0.0
         self._grant = self._usable((token, started + ttl), 0)
         if self._grant is None and self._pending is not None:
             # An unusable response is not a refusal of the previous grant.
@@ -275,6 +281,8 @@ class CliLogin:
             if not pending.done():
                 if pending.transient_failure:
                     self._grant = self._usable(pending.previous, _EXPIRY_GUARD)
+                    if self._grant is not None:
+                        self._renew_after = time.monotonic() + _RENEW_COOLDOWN
                     pending.set_result(None)  # Waiters must recheck the fallback.
                 else:
                     self._grant = self._usable(self._grant, 0)

@@ -10,7 +10,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import httpx
 
-from _fakes import FakeClock, Reply, make_client, problem, timed_out
+from _fakes import FakeClock, Reply, fixture, make_client, problem, timed_out
 
 from grad._login import CliLogin
 from grad import AuthenticationError, Grad, GradConfigError, ImportFailedError, InvalidResponseError, NotFoundError, WaitTimeoutError
@@ -21,6 +21,58 @@ COMPLETED = {**RUNNING, "status": "completed", "dataset_version": 2}
 
 
 class ResourceWaitTests(unittest.TestCase):
+    def test_scheduled_sleep_allows_one_final_status_read(self) -> None:
+        pending = {"id": "ds", "name": "logs", "version": 2, "ready_version": 1}
+        for path, initial, final, wait in [
+            ("GET /v1/datasets/logs", pending, {**pending, "ready_version": 2},
+             lambda c, t: c.datasets.wait_ready("logs", timeout=t).ready_version == 2),
+            ("GET /v1/runs/run_1", fixture("python-run-queued.json"), fixture("python-run-completed.json"),
+             lambda c, t: c.runs.wait("run_1", timeout=t, progress=False).status == "completed"),
+            ("GET /v1/evals/eval_1", fixture("python-eval-queued.json"), fixture("python-eval-completed.json"),
+             lambda c, t: c.evals.wait("eval_1", timeout=t).status == "completed"),
+        ]:
+            client, sender, clock = make_client({path: [initial, final]})
+            with self.subTest(path=path), client, patch.object(sender, "handle_request", wraps=sender.handle_request) as send:
+                for timeout in (-1, 0):
+                    with self.assertRaises(WaitTimeoutError):
+                        wait(client, timeout)
+                self.assertEqual(sender.paths(), [])
+                self.assertTrue(wait(client, 0.25))
+                self.assertEqual(sender.paths(), [path, path])
+                self.assertEqual(clock.sleeps, [0.25])
+                self.assertLessEqual(send.call_args.args[0].extensions["timeout"]["read"], 1)
+
+    def test_final_read_cannot_retry(self) -> None:
+        path = "GET /v1/runs/run_1"
+        queued = fixture("python-run-queued.json")
+        for reply in (queued, problem(503, "busy"), timed_out(), problem(401, "unauthorized")):
+            client, sender, clock = make_client({path: [queued, reply, fixture("python-run-completed.json")]}, timeout=0.4)
+            login = CliLogin("https://api.test", "work", "fixture")
+            login._save(("grada_cached", 300), time.monotonic())
+            with self.subTest(reply=type(reply)), client, patch.object(
+                client._transport, "_login_for", return_value=login
+            ), patch.object(login, "_exchange") as exchange, patch.object(sender, "handle_request", wraps=sender.handle_request) as send:
+                with self.assertRaises(WaitTimeoutError) as ctx:
+                    client.runs.wait("run_1", timeout=0.25, progress=False)
+                self.assertEqual(ctx.exception.resource.status, "queued")
+                self.assertEqual(sender.paths(), [path, path])
+                self.assertEqual(clock.sleeps, [0.25])
+                self.assertLessEqual(send.call_args.args[0].extensions["timeout"]["read"], 0.4)
+                exchange.assert_not_called()
+
+    def test_final_read_cannot_start_scoring_or_fetch_an_artifact(self) -> None:
+        for path, initial, final, wait in [
+            ("GET /v1/evals/eval_1", fixture("python-eval-queued.json"), fixture("python-eval-awaiting.json"),
+             lambda c: c.evals.wait("eval_1", timeout=0.25)),
+            ("GET /v1/artifact-imports/imp_1", {**RUNNING, "name": "artifact"},
+             {**COMPLETED, "name": "artifact", "artifact_id": "art_1"}, lambda c: c.artifacts.wait_import("imp_1", timeout=0.25)),
+        ]:
+            client, sender, _ = make_client({path: [initial, final]})
+            with self.subTest(path=path), client, self.assertRaises(WaitTimeoutError) as ctx:
+                wait(client)
+            self.assertEqual(ctx.exception.resource.status, final["status"])
+            self.assertEqual(sender.paths(), [path, path])
+
     def test_outage_during_status_poll_never_renews_after_backoff_expires(self) -> None:
         for path, response, wait in [
             ("GET /v1/datasets/logs", {"id": "ds", "name": "logs", "version": 2, "ready_version": 1},

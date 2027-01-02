@@ -23,6 +23,7 @@ import {
   Unavailable,
 } from "../src/index.js";
 import { contractFromVersion } from "../src/contracts.js";
+import { CONTRACT_LOAD_TIMEOUT_MS } from "../src/deployed.js";
 import { localFingerprint } from "../src/schemas.js";
 import { FakeServer, json, makeGrad, repoRoot } from "./helpers.js";
 
@@ -234,6 +235,28 @@ describe("grad.decision().decide", () => {
     const started = Date.now();
     await expect(triage.decide(TICKET, { timeoutMs: 50 })).rejects.toThrow(DeadlineExceeded);
     expect(Date.now() - started).toBeLessThan(1_000);
+  });
+
+  it("honors the default when the first API key configuration load times out", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const server = cloud();
+    const triage = makeGrad(server).grad.decision("support-triage", { schema: Triage });
+    await triage.questions();
+    vi.useFakeTimers();
+    try {
+      const fallback = triage.decide(TICKET, { default: { escalate: false, category: "account", urgency: 1 } });
+      const strict = triage.decide(TICKET);
+      // Resume both calls after validation, then expire the timer before config resolves.
+      await Promise.resolve();
+      vi.advanceTimersByTime(CONTRACT_LOAD_TIMEOUT_MS);
+      await expect(strict).rejects.toThrow(DeadlineExceeded);
+      await expect(fallback).resolves.toMatchObject({
+        fallback: true, fallbackReason: "Timed out loading Grad credentials.", escalate: false, category: "account", urgency: 1,
+      });
+      expect(server.calls).toHaveLength(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("answers with default when the call fails", async () => {

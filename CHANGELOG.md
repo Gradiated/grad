@@ -9,7 +9,7 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ### Breaking changes
 
-- With only a CLI login, router selection in all four SDKs and Python decision calls report a missing workspace API key even when a fallback is configured. Set `GRADIATED_API_KEY` for inference.
+- With only a CLI login, all four SDKs require a workspace API key for router selection. Python and TypeScript also require it for decision calls, even with a default. Set `GRADIATED_API_KEY` for inference.
 - The TypeScript SDK now applies one `timeoutMs` budget per attempt across all redirect hops, including requests with an API key.
 - **Cloud training loggers.** Metrics stay in Grad while W&B and MLflow export is paused to keep credentials off GPU workers. [#378](https://github.com/Gradiated/grad/pull/378)
 - **Run planning.** `POST /v1/runs/plan` now checks `Idempotency-Key`. A conflicting key returns 422. Omit the header for an independent quote.

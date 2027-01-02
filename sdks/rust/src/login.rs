@@ -16,6 +16,7 @@ use tokio::{
 };
 
 const PHASE_TIMEOUT: Duration = Duration::from_secs(65);
+const PROACTIVE_RETRY_DELAY: Duration = Duration::from_secs(5);
 const MAX_GRANT_SECONDS: u64 = 300;
 pub(crate) const ERROR: &str = "Grad login unavailable. Retry the request. If it keeps failing, check grad --version, upgrade the Grad CLI on PATH if needed and run grad login.";
 
@@ -248,8 +249,8 @@ fn start(args: [String; 2], session: String, deadline: Instant) -> io::Result<Ch
 }
 
 async fn probe(child: &mut Child) -> Result<(), Reply> {
-    let stdin = child.stdin.as_mut().ok_or(Reply::Unavailable)?;
-    let stdout = child.stdout.as_mut().ok_or(Reply::Unavailable)?;
+    let stdin = child.stdin.as_mut().ok_or_else(Reply::unavailable)?;
+    let stdout = child.stdout.as_mut().ok_or_else(Reply::unavailable)?;
     // A shim or older CLI can reject the command before reading the probe.
     // Wait for its exit code so a broken pipe doesn't mask that rejection.
     let _ = stdin.write_all(b"?").await;
@@ -257,16 +258,22 @@ async fn probe(child: &mut Child) -> Result<(), Reply> {
         Ok(b'+') => Ok(()),
         Err(e) if e.kind() == ErrorKind::UnexpectedEof => match child.wait().await {
             Ok(status) if matches!(status.code(), Some(1 | 2)) => Err(Reply::NotConfigured),
-            _ => Err(Reply::Unavailable),
+            _ => Err(Reply::unavailable()),
         },
-        _ => Err(Reply::Unavailable),
+        _ => Err(Reply::unavailable()),
     }
 }
 
 enum Reply {
     Issued { token: String, expires_at: Instant },
-    Unavailable,
+    Unavailable(Instant),
     NotConfigured,
+}
+
+impl Reply {
+    fn unavailable() -> Self {
+        Self::Unavailable(Instant::now())
+    }
 }
 
 async fn exchange(
@@ -280,10 +287,10 @@ async fn exchange(
     let grant = match timeout_at(deadline.into(), probe(child)).await {
         Ok(Ok(())) if Instant::now() < deadline => timeout(exchange_limit, read_grant(child))
             .await
-            .unwrap_or(Some(Reply::Unavailable)),
+            .unwrap_or_else(|_| Some(Reply::unavailable())),
         Ok(Err(reason)) => Some(reason),
         // The helper cannot check or rotate the session before confirmation.
-        _ => Some(Reply::Unavailable),
+        _ => Some(Reply::unavailable()),
     };
     // A completed exchange already waited for the child. Stop an incomplete one.
     if child.id().is_some() {
@@ -300,7 +307,7 @@ async fn exchange(
 async fn read_grant(child: &mut Child) -> Option<Reply> {
     let confirmed = Instant::now();
     if child.stdin.take()?.write_all(b"!").await.is_err() {
-        return Some(Reply::Unavailable);
+        return Some(Reply::unavailable());
     }
     let mut output = Vec::new();
     // Even on a local pipe failure, let the CLI finish saving its session.
@@ -314,16 +321,16 @@ async fn read_grant(child: &mut Child) -> Option<Reply> {
         return None;
     }
     let Ok(status) = child.wait().await else {
-        return Some(Reply::Unavailable);
+        return Some(Reply::unavailable());
     };
     if !status.success() {
         // EX_IOERR reports a failed write of a validated grant, possibly partial.
         return (status.code() == Some(74)
             || (status.code() == Some(6) && read.is_ok() && output.is_empty()))
-        .then_some(Reply::Unavailable);
+        .then_some(Reply::unavailable());
     }
     if read.is_err() {
-        return Some(Reply::Unavailable);
+        return Some(Reply::unavailable());
     }
     let grant: Grant = serde_json::from_slice(&output).ok()?;
     ((1..=MAX_GRANT_SECONDS).contains(&grant.expires_in)
@@ -342,6 +349,7 @@ struct Cache {
     grant: Option<(String, Instant)>,
     rejected: HashMap<String, Instant>,
     pending: Option<Renewal>,
+    proactive_retry_at: Option<Instant>,
 }
 
 impl Cache {
@@ -373,8 +381,10 @@ impl Cache {
         // A dropped worker never published a refusal. Only an explicit
         // send(None) invalidates the previously issued grant.
         if !reply.has_changed() {
+            self.proactive_retry_at = Some(Instant::now() + PROACTIVE_RETRY_DELAY);
             return;
         }
+        self.proactive_retry_at = None;
         match &*reply {
             Some(Reply::Issued { token, expires_at }) => {
                 // A shared exchange can reissue a grant after a concurrent 401.
@@ -384,7 +394,11 @@ impl Cache {
                     self.grant = Some((token.clone(), *expires_at));
                 }
             }
-            Some(Reply::Unavailable | Reply::NotConfigured) => (),
+            Some(Reply::Unavailable(failed_at)) => {
+                // A background reply may sit unread until the next request.
+                self.proactive_retry_at = Some(*failed_at + PROACTIVE_RETRY_DELAY);
+            }
+            Some(Reply::NotConfigured) => (),
             None => self.grant = None,
         };
     }
@@ -392,6 +406,14 @@ impl Cache {
     fn usable(&self, margin: u64) -> Option<String> {
         let (token, expires_at) = self.grant.as_ref()?;
         (Instant::now() + Duration::from_secs(margin) < *expires_at).then(|| token.clone())
+    }
+
+    fn before_renewal(&self, force: bool) -> Option<String> {
+        let cooling_down = !force
+            && self
+                .proactive_retry_at
+                .is_some_and(|at| Instant::now() < at);
+        self.usable(if cooling_down { 5 } else { 30 })
     }
 }
 
@@ -444,10 +466,10 @@ async fn supervise(
                     ErrorKind::WouldBlock
                     | ErrorKind::Interrupted
                     | ErrorKind::TimedOut
-                    | ErrorKind::OutOfMemory => Reply::Unavailable,
+                    | ErrorKind::OutOfMemory => Reply::unavailable(),
                     _ => Reply::NotConfigured,
                 },
-                _ => Reply::Unavailable,
+                _ => Reply::unavailable(),
             };
             let _ = send.send(Some(failure));
             drop(send);
@@ -480,7 +502,7 @@ async fn wait_for_grant(
             Some(Reply::Issued { expires_at, .. }) if Instant::now() >= *expires_at => (5, false),
             Some(Reply::Issued { .. }) => (0, false),
             Some(Reply::NotConfigured) => (5, false),
-            Some(Reply::Unavailable) => (5, true),
+            Some(Reply::Unavailable(_)) => (5, true),
             None if !received => (5, true),
             None => return Err(Error::Config(ERROR.to_owned())),
         };
@@ -524,7 +546,7 @@ pub(crate) fn refresher(config: &ResolvedConfig, session: String) -> TokenRefres
                 let receive = {
                     let mut cached = cache.lock().map_err(|_| Error::Config(ERROR.to_owned()))?;
                     cached.settle();
-                    if let Some(token) = cached.usable(30) {
+                    if let Some(token) = cached.before_renewal(force) {
                         return Ok(Some(token));
                     }
                     if cached.pending.is_none() {
@@ -543,6 +565,31 @@ pub(crate) fn refresher(config: &ResolvedConfig, session: String) -> TokenRefres
             })
         }),
     }
+}
+
+#[test]
+fn temporary_failure_delays_only_proactive_renewals() {
+    let (send, receive) = watch::channel(None);
+    let mut cache = Cache {
+        grant: Some(("cached".into(), Instant::now() + Duration::from_secs(25))),
+        pending: Some(receive),
+        ..Cache::default()
+    };
+    send.send(Some(Reply::unavailable())).unwrap();
+    cache.settle();
+    assert_eq!(cache.before_renewal(false).as_deref(), Some("cached"));
+    assert!(cache.before_renewal(true).is_none());
+    cache.grant.as_mut().unwrap().1 = Instant::now() + Duration::from_secs(5);
+    assert!(cache.before_renewal(false).is_none());
+    cache.grant.as_mut().unwrap().1 = Instant::now() + Duration::from_secs(25);
+    let (send, receive) = watch::channel(None);
+    cache.pending = Some(receive);
+    send.send(Some(Reply::Unavailable(
+        Instant::now() - PROACTIVE_RETRY_DELAY,
+    )))
+    .unwrap();
+    cache.settle();
+    assert!(cache.before_renewal(false).is_none());
 }
 
 #[test]
@@ -621,7 +668,7 @@ async fn startup_retries_process_pressure_but_not_a_missing_cli() {
         supervise(startup, Instant::now() + PHASE_TIMEOUT, send).await;
         assert!(matches!(
             (kind, &*pending.borrow()),
-            (ErrorKind::WouldBlock, Some(Reply::Unavailable))
+            (ErrorKind::WouldBlock, Some(Reply::Unavailable(_)))
                 | (ErrorKind::NotFound, Some(Reply::NotConfigured))
         ));
     }
@@ -671,7 +718,7 @@ async fn timed_out_worker_keeps_its_slot_until_cleanup() {
     .unwrap();
     timeout(Duration::from_secs(5), async {
         pending.changed().await.unwrap();
-        assert!(matches!(*pending.borrow(), Some(Reply::Unavailable)));
+        assert!(matches!(*pending.borrow(), Some(Reply::Unavailable(_))));
         assert!(renew(&WORKERS, PHASE_TIMEOUT, |_| panic!("over capacity")).is_none());
         release.send(()).unwrap();
         let _available = WORKERS.acquire().await.unwrap();
@@ -699,7 +746,7 @@ async fn late_helper_is_reaped_without_confirmation() {
     timeout(Duration::from_secs(5), async {
         let owner = tokio::spawn(supervise(startup, Instant::now(), send));
         pending.changed().await.unwrap();
-        assert!(matches!(*pending.borrow(), Some(Reply::Unavailable)));
+        assert!(matches!(*pending.borrow(), Some(Reply::Unavailable(_))));
         release.send(()).unwrap();
         let pid = child_id.await.unwrap();
         owner.await.unwrap();
@@ -761,7 +808,7 @@ async fn probe_distinguishes_command_rejection_from_temporary_failures() {
                 assert!(
                     matches!(
                         (reply, retry),
-                        (Some(Reply::Unavailable), true) | (Some(Reply::NotConfigured), false)
+                        (Some(Reply::Unavailable(_)), true) | (Some(Reply::NotConfigured), false)
                     ),
                     "{script}"
                 );
@@ -817,7 +864,7 @@ async fn failed_output_delivery_preserves_grants_but_refusals_do_not() {
             .spawn()
             .unwrap();
         assert_eq!(
-            matches!(read_grant(&mut child).await, Some(Reply::Unavailable)),
+            matches!(read_grant(&mut child).await, Some(Reply::Unavailable(_))),
             temporary
         );
     }
@@ -838,7 +885,7 @@ async fn confirmed_timeout_preserves_a_usable_grant() {
         Instant::now() + Duration::from_secs(5),
         Duration::from_millis(50),
         |reply| {
-            assert!(matches!(reply, Some(Reply::Unavailable)));
+            assert!(matches!(reply, Some(Reply::Unavailable(_))));
         },
     )
     .await;

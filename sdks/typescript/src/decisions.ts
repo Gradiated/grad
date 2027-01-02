@@ -112,15 +112,15 @@ export class DecisionModel<S, T extends Record<string, unknown> = Infer<S> & Rec
     const state = stateOf(x);
     const questions = await this.#questions;
     const asked = this.asked(questions, options.only);
-    // A cold profile read must not turn a missing workspace key into a default answer.
-    const trainingOnly = await withDeadline(
-      this.core.usesCliLogin(),
-      Date.now() + CONTRACT_LOAD_TIMEOUT_MS,
-      () => new DeadlineExceeded("Timed out loading Grad credentials.", { code: "timeout" }),
-    );
-    if (trainingOnly) throw new WorkspaceKeyError();
-    const deadline = Date.now() + (options.timeoutMs ?? this.timeoutMs);
     try {
+      // Resolve credentials before starting the inference deadline, even for short calls.
+      const trainingOnly = await withDeadline(
+        this.core.usesCliLogin(),
+        Date.now() + CONTRACT_LOAD_TIMEOUT_MS,
+        () => new DeadlineExceeded("Timed out loading Grad credentials.", { code: "timeout" }),
+      );
+      if (trainingOnly) throw new WorkspaceKeyError();
+      const deadline = Date.now() + (options.timeoutMs ?? this.timeoutMs);
       const contract = await this.checkedContract(deadline);
       const body = { model: contract.servedAs, state, questions: Object.fromEntries(asked.map((q) => [q.name, this.wording(contract, q)])) };
       const { data, id, headers } = await this.post("/v1/systemone", body, deadline);

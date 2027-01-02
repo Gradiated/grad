@@ -199,6 +199,8 @@ pub(crate) struct Transport {
     pub token_refresher: Option<TokenRefresher>,
     pub timeout: Duration,
     pub max_retries: u32,
+    /// A final poll may invalidate a rejected grant but cannot replay the request.
+    pub allow_login_replay: bool,
     pub retry_base: Duration,
     /// Configuration error surfaced on the first request (from `Client::new()`).
     pub deferred: Option<String>,
@@ -707,6 +709,7 @@ impl Transport {
                     if status == StatusCode::UNAUTHORIZED
                         && req.auth
                         && !req.absolute
+                        && self.allow_login_replay
                         && !refreshed_after_401
                     {
                         if let Some(refresher) = &self.token_refresher {

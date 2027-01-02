@@ -397,13 +397,34 @@ class HelperTests(unittest.TestCase):
                     with self.assertRaises(grad.GradConfigError):
                         login.token(rejected)
 
+    def test_proactive_failure_cools_down_only_while_the_grant_is_usable(self):
+        for ttl, elapsed, rejected in ((20, 5, None), (7, 2, None), (20, 1, "grada_old")):
+            login = CliLogin("https://training.example", "work", "fixture-session")
+            start = time.monotonic()
+            login._save(("grada_old", ttl), start)
+            with self.subTest(ttl=ttl, rejected=rejected), patch(
+                "grad._login.time.monotonic", return_value=start
+            ) as now, patch.object(login, "_exchange", side_effect=[ConnectionError, ("grada_new", 300)]) as helper:
+                self.assertEqual(_renew_and_wait(login), "grada_old")
+                now.return_value = start + elapsed - 0.1
+                for _ in range(10):
+                    self.assertEqual(login.token(deadline=start + 10), "grada_old")
+                helper.assert_called_once()
+                self.assertIsNone(login._pending)
+                now.return_value = start + elapsed
+                if rejected:
+                    login.reject(rejected)
+                self.assertEqual(_renew_and_wait(login), "grada_new")
+                self.assertEqual(helper.call_count, 2)
+
     def test_delayed_waiter_uses_replacement_after_transient_failure(self):
         login = CliLogin("https://training.example", "work", "fixture-session")
         login._save(("grada_old", 300), time.monotonic() - 280)
         with patch.object(login, "_exchange", side_effect=[OSError(), ("grada_new", 300)]) as helper:
             self.assertEqual(_renew_and_wait(login), "grada_old")
             pending = helper.call_args.args[0]
-            self.assertEqual(_renew_and_wait(login), "grada_new")
+            with patch("grad._login.time.monotonic", return_value=time.monotonic() + 6):
+                self.assertEqual(_renew_and_wait(login), "grada_new")
             self.assertEqual(login._wait(pending, None), "grada_new")
             login.reject("grada_new")
             with self.assertRaises(grad.GradConfigError):
@@ -524,7 +545,9 @@ class HelperTests(unittest.TestCase):
             login._save(("grada_short", 25), time.monotonic() - 2)
             self.assertEqual(_renew_and_wait(login), "grada_short")
             popen.assert_called_once()
-            with patch("grad._login_cli._read_output", return_value=b"partial"):
+            with patch("grad._login.time.monotonic", return_value=time.monotonic() + 6), patch(
+                "grad._login_cli._read_output", return_value=b"partial"
+            ):
                 popen.return_value.returncode = 74
                 self.assertEqual(_renew_and_wait(login), "grada_short")
             popen.return_value.returncode = 6

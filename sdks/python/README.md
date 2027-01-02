@@ -256,7 +256,7 @@ Install `grad` in a trusted directory listed on PATH by absolute path. The SDK s
 
 A confirmed helper has 65 seconds to finish. Other callers can wait up to 70 seconds for startup. Once the CLI confirms, they can wait up to 65 seconds for the exchange plus five seconds for the SDK to finish cleanup and share the result. When an ordinary request runs the CLI inline, Ctrl-C or Python `SystemExit` gives it the rest of its timeout to save the login. Allow for this delay when setting a service shutdown timeout. A third Ctrl-C, another interrupt during exit, or a `SystemExit` during that save forces a stop. If that interrupts a save you may need to run `grad login` again.
 
-If a local I/O operation fails or the CLI reports a temporary outage during renewal, the SDK can reuse an existing grant until five seconds before expiry. A 401 or an explicit CLI refusal stops reuse immediately.
+If a local I/O operation fails or the CLI reports a temporary outage during renewal, the SDK can reuse an existing grant until five seconds before expiry. While the grant remains usable, the SDK waits five seconds before trying another background renewal. A 401 or an explicit CLI refusal stops reuse immediately.
 
 If the client has only a training login, `router.select()` raises `RouterError` with code `api_key_required` even when you provide a fallback. Set `GRADIATED_API_KEY` before creating the client.
 
@@ -264,7 +264,9 @@ When the router has no known fallback, its first `select()` can spend up to five
 
 `client.imports.wait(id, timeout=seconds)` shares one deadline across status requests, dataset readiness checks, retries and polling delays. A zero or negative timeout now raises `WaitTimeoutError` without making a request. Use `client.imports.get(id)` for a single status check. On timeout, `error.resource` holds the last known import job, or `None` if no status arrived.
 
-Run, eval, dataset and artifact import waits also check the deadline before starting a status request. A completed artifact import still needs a final artifact read within the same budget. If that times out, check the last import status on `error.resource` and fetch the artifact separately with `client.artifacts.get(artifact_id)`.
+Run, eval, dataset readiness, dataset export and artifact import waits allow one final status check when a scheduled polling sleep reaches the deadline. This check can take up to one extra second, capped by the client HTTP timeout. It cannot retry, start scoring or submit scores. A nonpositive timeout skips status polling. A completed artifact import still needs a separate artifact read within the original budget. If that times out, check the last import status on `error.resource` and fetch the artifact separately with `client.artifacts.get(artifact_id)`.
+
+When `evals.wait()` scores outputs locally, a score batch must acquire a request slot before the wait deadline. Once admitted, the batch gets its normal HTTP timeout. Any retry or later batch must meet the original deadline.
 
 ## Errors
 

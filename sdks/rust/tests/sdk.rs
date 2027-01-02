@@ -437,6 +437,135 @@ async fn expired_wait_does_not_start_a_status_request() {
 }
 
 #[tokio::test]
+async fn deadline_sleep_allows_one_final_status_check() {
+    let opts = WaitOptions::default().timeout(Duration::from_millis(100));
+    for last in ["completed", "running", "unavailable"] {
+        let calls = AtomicUsize::new(0);
+        let srv = MockServer::start(move |_| {
+            if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                Reply::json(200, run_json("r", "queued"))
+            } else if last == "unavailable" {
+                Reply::problem(503, "busy", "try again")
+            } else {
+                Reply::json(200, run_json("r", last))
+            }
+        });
+        let result = client(&srv.url).runs().wait("r", &opts).await;
+        match last {
+            "completed" => assert_eq!(result.unwrap().status, RunStatus::Completed),
+            "running" => assert!(
+                matches!(result, Err(Error::WaitTimeout { status, .. }) if status == "running")
+            ),
+            _ => assert!(
+                matches!(result, Err(Error::WaitTimeout { status, .. }) if status == "queued")
+            ),
+        }
+        assert_eq!(srv.count("GET", "/v1/runs/r"), 2);
+    }
+}
+
+#[tokio::test]
+async fn deadline_sleep_observes_dataset_readiness_after_import() {
+    let reads = AtomicUsize::new(0);
+    let srv = MockServer::start(move |r| match r.path() {
+        "/v1/imports/i" => Reply::json(
+            200,
+            json!({"status":"completed","dataset":"ds","dataset_version":1}),
+        ),
+        "/v1/datasets/ds" => Reply::json(
+            200,
+            json!({"ready_version": reads.fetch_add(1, Ordering::SeqCst)}),
+        ),
+        _ => Reply::problem(404, "unexpected", r.path()),
+    });
+    let opts = WaitOptions::default().timeout(Duration::from_millis(100));
+    client(&srv.url).imports().wait("i", &opts).await.unwrap();
+    assert_eq!(srv.count("GET", "/v1/imports/i"), 1);
+    assert_eq!(srv.count("GET", "/v1/datasets/ds"), 2);
+}
+
+#[tokio::test]
+async fn final_status_check_does_not_replay_a_rejected_login() {
+    let calls = AtomicUsize::new(0);
+    let srv = MockServer::start(move |_| {
+        if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            Reply::json(200, run_json("r", "queued"))
+        } else {
+            Reply::problem(401, "unauthorized", "login expired")
+        }
+    });
+    let c = Client::builder()
+        .ignore_env(true)
+        .ignore_config_file(true)
+        .base_url(&srv.url)
+        .cli_login_token("grada_old")
+        .cli_login_token_refresher(|force, _| async move {
+            Ok(Some(if force { "grada_fresh" } else { "grada_old" }.into()))
+        })
+        .build()
+        .unwrap();
+    let opts = WaitOptions::default().timeout(Duration::from_millis(100));
+    assert!(matches!(
+        c.runs().wait("r", &opts).await,
+        Err(Error::Authentication(_))
+    ));
+    assert_eq!(srv.count("GET", "/v1/runs/r"), 2);
+}
+
+#[tokio::test]
+async fn deadline_sleep_bounds_login_on_the_final_read() {
+    let calls = AtomicUsize::new(0);
+    let srv = MockServer::start(|_| Reply::json(200, json!({"status":"running"})));
+    let c = Client::builder()
+        .ignore_env(true)
+        .ignore_config_file(true)
+        .base_url(&srv.url)
+        .cli_login_token("grada_old")
+        .cli_login_token_refresher(move |_, _| {
+            let first = calls.fetch_add(1, Ordering::SeqCst) == 0;
+            async move {
+                if first {
+                    Ok(Some("grada_old".into()))
+                } else {
+                    std::future::pending().await
+                }
+            }
+        })
+        .build()
+        .unwrap();
+    let opts = WaitOptions::default().timeout(Duration::from_millis(100));
+    let evals = c.evals();
+    let result = tokio::time::timeout(Duration::from_secs(2), evals.wait("e", &opts, |_| {}))
+        .await
+        .expect("final login exceeded its budget");
+    assert!(
+        matches!(result, Err(Error::WaitTimeout { status, after, .. }) if status == "running" && after >= Duration::from_secs(1))
+    );
+    assert_eq!(srv.count("GET", "/v1/evals/e"), 1);
+}
+
+#[tokio::test]
+async fn deadline_sleep_does_not_extend_followup_fetches() {
+    let calls = AtomicUsize::new(0);
+    let srv = MockServer::start(move |_| {
+        let job = if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            artifact_import("running", json!({}))
+        } else {
+            artifact_import("completed", json!({"artifact_id": "art_1"}))
+        };
+        Reply::json(200, job)
+    });
+    let opts = WaitOptions::default().timeout(Duration::from_millis(100));
+    let result = client(&srv.url)
+        .artifacts()
+        .wait_import("imp_1", &opts)
+        .await;
+    assert!(matches!(result, Err(Error::WaitTimeout { status, .. }) if status == "completed"));
+    assert_eq!(srv.count("GET", "/v1/artifact-imports/imp_1"), 2);
+    assert_eq!(srv.count("GET", "/v1/artifacts/art_1"), 0);
+}
+
+#[tokio::test]
 async fn poll_timeouts_include_pending_login() {
     let c = Client::builder()
         .ignore_env(true)

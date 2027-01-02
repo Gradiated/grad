@@ -185,6 +185,36 @@ func TestCLILogin(t *testing.T) {
 	}
 }
 
+func TestHTTPTimeoutExcludesLogin(t *testing.T) {
+	stopped := errors.New("login finished")
+	transport, err := generated.NewTransport(generated.Config{
+		BaseURL: "https://training.example",
+		Timeout: 10 * time.Millisecond,
+		Login: func(ctx context.Context, _ string) (string, error) {
+			select {
+			case <-ctx.Done():
+				return "", ctx.Err()
+			case <-time.After(50 * time.Millisecond):
+				return "", stopped
+			}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec := generated.RequestSpec{Method: "GET", Path: "/models"}
+	for _, opts := range [][]generated.RequestOption{nil, {generated.WithRequestTimeout(time.Millisecond)}} {
+		if err := transport.DoJSON(context.Background(), spec, nil, opts...); err != stopped {
+			t.Fatalf("HTTP timeout interrupted login: %v", err)
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+	defer cancel()
+	if err := transport.DoJSON(ctx, spec, nil); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("caller deadline did not interrupt login: %v", err)
+	}
+}
+
 func TestExplicitAuthSkipsLogin(t *testing.T) {
 	var seen []string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

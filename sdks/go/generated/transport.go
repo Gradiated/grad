@@ -357,7 +357,8 @@ type Config struct {
 	RejectLogin func(string)
 	// HTTPClient is cloned; its CheckRedirect is replaced so redirects are handled by the transport.
 	HTTPClient *http.Client
-	// Timeout bounds each attempt until the response headers (and, for JSON, the body). Default 60 s.
+	// Timeout bounds each HTTP attempt after login through response headers
+	// and, for JSON, reading the body. Default 60 s. Uploads use only ctx.
 	Timeout time.Duration
 	// MaxRetries is the retry budget; nil means DefaultMaxRetries.
 	MaxRetries *int
@@ -493,7 +494,10 @@ type requestOptions struct {
 // RequestOption customizes one call.
 type RequestOption func(*requestOptions)
 
-// WithRequestTimeout overrides the per-attempt timeout for one call.
+// WithRequestTimeout overrides Config.Timeout for each HTTP attempt of one call
+// when d > 0. The timer starts after login and covers response headers and,
+// for JSON, reading the body. Use a context deadline to include login and
+// retry delays. Uploads use only the context deadline.
 func WithRequestTimeout(d time.Duration) RequestOption {
 	return func(o *requestOptions) { o.timeout = d }
 }

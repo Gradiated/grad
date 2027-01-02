@@ -6,6 +6,8 @@ import { lookupProgram } from "./lookup-program.js";
 
 const LOGIN_PHASE_MS = 65_000;
 const MAX_GRANT_SECONDS = 300;
+const RENEWAL_COOLDOWN_MS = 5_000;
+const MIN_REUSE_MS = 5_000;
 
 const unref = (child: ChildProcess) => {
   child.unref();
@@ -38,7 +40,7 @@ type ExchangeResult = string | TemporaryLoginError | undefined;
 
 /** Only the CLI can rotate a login. Concurrent requests share one exchange. */
 export class CliLogin {
-  #grant: { token: string; expiresAt: number } | undefined;
+  #grant: { token: string; expiresAt: number; renewAt: number } | undefined;
   #pending: Promise<ExchangeResult> | undefined;
   readonly #rejected = new Map<string, number>();
   #timer: NodeJS.Timeout | undefined;
@@ -68,15 +70,20 @@ export class CliLogin {
 
   async token(rejected?: string, signal?: AbortSignal): Promise<string> {
     if (rejected) this.reject(rejected);
-    if (this.#grant && performance.now() + 30_000 < this.#grant.expiresAt) return this.#grant.token;
+    const grant = this.#grant;
+    if (grant && performance.now() < grant.renewAt) return grant.token;
 
     this.#pending ??= this.exchange().finally(() => {
+      // Only a failed renewal that retained the old grant can delay another attempt.
+      if (grant && this.#grant === grant) {
+        grant.renewAt = Math.min(performance.now() + RENEWAL_COOLDOWN_MS, grant.expiresAt - MIN_REUSE_MS);
+      }
       clearTimeout(this.#timer);
       this.#timer = undefined;
       this.#pending = undefined;
     });
     // Let the shared exchange finish without spending the request's deadline.
-    if (this.#grant && performance.now() + 5_000 < this.#grant.expiresAt) return this.#grant.token;
+    if (this.#grant && performance.now() + MIN_REUSE_MS < this.#grant.expiresAt) return this.#grant.token;
 
     // Only the phase timer keeps Node alive, and only while a request needs it.
     const waiter = Symbol();
@@ -217,8 +224,9 @@ export class CliLogin {
       if (confirmedAt !== undefined && typeof token === "string" && /^grada_\S+$/.test(token) && Number.isInteger(ttl) && ttl > 0 && ttl <= MAX_GRANT_SECONDS) {
         const now = performance.now();
         this.pruneRejections(now);
-        if (this.#rejected.has(token) || confirmedAt + ttl * 1000 <= now) return undefined;
-        this.#grant = { token, expiresAt: confirmedAt + ttl * 1000 };
+        const expiresAt = confirmedAt + ttl * 1000;
+        if (this.#rejected.has(token) || expiresAt <= now) return undefined;
+        this.#grant = { token, expiresAt, renewAt: expiresAt - 30_000 };
         return token;
       }
     } catch (error) {

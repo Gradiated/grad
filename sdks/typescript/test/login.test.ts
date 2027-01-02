@@ -279,7 +279,14 @@ it("bounds a broken probe pipe without authorizing a late helper", async () => {
   }
 });
 
-it.each(["startup", "read", "broken pipe", "timeout"])("keeps a usable grant after a local %s failure", async failure => {
+it.each([
+  { failure: "startup", retry: "cooldown" },
+  { failure: "read", retry: "401" },
+  { failure: "broken pipe", retry: "expiry" },
+  { failure: "timeout", retry: "cooldown" },
+  { failure: "outage", retry: "cooldown" },
+])("keeps a usable grant after $failure and retries on $retry", async ({ failure, retry }) => {
+  const clock = vi.spyOn(performance, "now").mockReturnValue(0);
   const first = fakeChild();
   const second = fakeChild();
   const spawn = vi.fn().mockReturnValueOnce(fakeChild()).mockReturnValueOnce(first)
@@ -289,6 +296,7 @@ it.each(["startup", "read", "broken pipe", "timeout"])("keeps a usable grant aft
     Object.defineProperty(process, "platform", { value: "linux" });
     vi.doMock("node:child_process", () => ({ execFile: spawn }));
     const login = new CliLogin("https://training.example", "work", "fixture-session");
+    login["exchange"] = vi.fn(login["exchange"].bind(login));
     const request = login.token();
     await vi.waitFor(() => expect(spawn).toHaveBeenCalledTimes(1));
     spawn.mock.calls[0]?.[3](null, "/bin/grad");
@@ -300,8 +308,14 @@ it.each(["startup", "read", "broken pipe", "timeout"])("keeps a usable grant aft
     await vi.waitFor(() => expect(spawn).toHaveBeenCalledTimes(3));
     spawn.mock.calls[2]?.[3](null, "/bin/grad");
     await vi.waitFor(() => expect(spawn).toHaveBeenCalledTimes(4));
+    // The 25s grant stops being reusable at 20s, even if the failure came less than 5s ago.
+    const failedAt = retry === "expiry" ? 16_000 : 10_000;
+    clock.mockReturnValue(failedAt);
     if (failure === "startup") {
       spawn.mock.calls[3]?.[3](new Error("startup failed"), "");
+    } else if (failure === "outage") {
+      second.stdout.write("+");
+      spawn.mock.calls[3]?.[3]({ code: 6 }, "+");
     } else if (failure === "read" || failure === "broken pipe") {
       second.stdout.write("+");
       second.stdout.emit("error", new Error("pipe failed"));
@@ -319,11 +333,20 @@ it.each(["startup", "read", "broken pipe", "timeout"])("keeps a usable grant aft
       }
     }
     await new Promise((resolve) => setImmediate(resolve));
+    clock.mockReturnValue(retry === "expiry" ? 19_999 : failedAt + 4_999);
     await expect(login.token()).resolves.toBe("grada_test");
-    // That access starts a new proactive exchange. Settle its failed lookup
-    // before removing the child_process mock or starting the next fixture.
+    expect(login["exchange"]).toHaveBeenCalledTimes(2);
+
+    if (retry === "cooldown") {
+      clock.mockReturnValue(failedAt + 5_000);
+      await expect(login.token()).resolves.toBe("grada_test");
+    } else {
+      if (retry === "expiry") clock.mockReturnValue(20_000);
+      await expect(login.token(retry === "401" ? "grada_test" : undefined)).rejects.toMatchObject({ code: "login_unavailable" });
+    }
     await vi.waitFor(() => expect(spawn).toHaveBeenCalledTimes(5));
   } finally {
+    clock.mockRestore();
     Object.defineProperty(process, "platform", { value: platform });
     vi.doUnmock("node:child_process");
   }

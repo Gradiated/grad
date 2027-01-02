@@ -140,7 +140,11 @@ impl Cloud {
             && p.has_scope("training")
     }
     fn is_sdk(p: &gradiated_auth::Principal) -> bool {
-        p.is_user() && p.client_id == "grad-sdk" && p.act.is_none() && p.scopes == ["training:sdk"]
+        p.is_user()
+            && p.client_id == "grad-sdk"
+            && p.act.is_none()
+            && p.scopes == ["training:sdk"]
+            && (1..=300).contains(&(p.exp - p.iat))
     }
     /// Whether the request carries a direct login (see `is_direct`).
     pub(crate) async fn is_login(&self, headers: &HeaderMap) -> Result<bool> {
@@ -880,7 +884,7 @@ mod tests {
             act: act.map(str::to_owned),
             jti: None,
             iat: 0,
-            exp: 0,
+            exp: 300,
         };
         assert!(cloud.is_direct(&login("grad-cli", None, &["training"])));
         let sdk = login("grad-sdk", None, &["training:sdk"]);

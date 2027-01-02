@@ -1110,6 +1110,48 @@ class EvalTests(unittest.TestCase):
         self.assertEqual([call.kwargs["attempt_timeout"] for call in request.call_args_list if call.args[1] == "POST"], [15])
         self.assertEqual(sender.paths().count(f"POST /v1/evals/{eid}/scores"), 1)
 
+    def test_score_slot_admission_uses_wait_deadline_before_http_timeout(self) -> None:
+        from grad.deployed import timed_request
+
+        awaiting = fixture("python-eval-awaiting.json")
+        eid = awaiting["id"]
+        status = f"GET /v1/evals/{eid}"
+        scores = f"POST /v1/evals/{eid}/scores"
+        for queued in (0.75, 1.0, 1.25):
+            client, sender, clock = make_client({
+                status: [awaiting, awaiting, fixture("python-eval-completed.json")],
+                f"{status}/outputs": [fixture("python-eval-outputs-page.json"), {"data": []}],
+                scores: {"accepted": 1},
+            }, timeout=15)
+            slots = client._transport._poll_slots
+            acquire = slots.acquire
+
+            wait_until = clock.now + 1
+
+            def delayed_acquire(*, deadline: float) -> float:
+                self.assertEqual(deadline, wait_until)
+                clock.sleep(queued)
+                return acquire(deadline=deadline)
+
+            def request(http: Any, method: str, url: str, **kwargs: Any) -> Any:
+                if method != "POST":
+                    return timed_request(http, method, url, **kwargs)
+                with mock.patch.object(slots, "acquire", side_effect=delayed_acquire):
+                    response, until = timed_request(http, method, url, **kwargs)
+                self.assertEqual(until, clock.now + 15)
+                return response, until
+
+            with self.subTest(queued=queued), client, mock.patch("grad._transport.time", clock), mock.patch(
+                "grad.deployed.time", clock
+            ), mock.patch("grad.deployed.timed_request", side_effect=request):
+                if queued >= 1:
+                    with self.assertRaises(grad.WaitTimeoutError):
+                        client.evals.wait(eid, timeout=1, rubric=self.rubric())
+                else:
+                    self.assertEqual(client.evals.wait(eid, timeout=1, rubric=self.rubric()).status, "completed")
+                self.assertEqual(sender.paths().count(scores), int(queued < 1))
+                self.assertEqual(slots.in_use, 0)
+
     def test_eval_wait_bounds_login_renewal_while_scoring_locally(self) -> None:
         awaiting = fixture("python-eval-awaiting.json")
         eid = awaiting["id"]
@@ -1338,7 +1380,7 @@ class ParquetDatasetTests(unittest.TestCase):
                 yield self.body[5:]
 
         with tempfile.TemporaryDirectory() as tmp, mock.patch("grad._resources.httpx.stream", lambda _m, url, **_: _Resp(url)):
-            out = client.datasets.download("logs", Path(tmp) / "logs.jsonl")
+            out = client.datasets.download("logs", Path(tmp) / "logs.jsonl", timeout=0.25)
             self.assertEqual(out.read_text(), '{"id":"a"}\n{"id":"b"}\n')
             self.assertEqual(sender.sent[0].json, {"format": "jsonl"})
             gzipped = client.datasets.download("logs", Path(tmp) / "logs.jsonl.gz", version=2)

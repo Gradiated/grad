@@ -31,7 +31,8 @@ pub struct CreateOptions {
 /// Polling options for `wait` helpers.
 #[derive(Debug, Clone)]
 pub struct WaitOptions {
-    /// Give up after this long (`None` waits forever).
+    /// Poll for this long (`None` waits forever). If a poll interval reaches
+    /// the deadline, allow one final status check lasting at most one second.
     pub timeout: Option<Duration>,
     /// First poll interval (default 500 ms); doubles up to `max_interval`.
     pub interval: Duration,
@@ -65,6 +66,7 @@ struct Poller {
     delay: Duration,
     errors: u32,
     retry_after: Option<Duration>,
+    final_read: bool,
 }
 
 impl Poller {
@@ -75,6 +77,7 @@ impl Poller {
             delay: opts.interval,
             errors: 0,
             retry_after: None,
+            final_read: false,
         }
     }
 
@@ -88,6 +91,16 @@ impl Poller {
         self.remaining().is_some_and(|r| r.is_zero())
     }
 
+    fn client<'a>(&self, client: &'a Client) -> std::borrow::Cow<'a, Client> {
+        if self.final_read {
+            let mut once = client.clone().with_max_retries(0);
+            once.transport.allow_login_replay = false;
+            std::borrow::Cow::Owned(once)
+        } else {
+            std::borrow::Cow::Borrowed(client)
+        }
+    }
+
     async fn read<T>(
         &mut self,
         what: &str,
@@ -95,7 +108,12 @@ impl Poller {
         status: &str,
         request: impl std::future::Future<Output = Result<T>>,
     ) -> Result<T> {
-        let result = match self.remaining() {
+        let budget = if std::mem::take(&mut self.final_read) {
+            Some(Duration::from_secs(1))
+        } else {
+            self.remaining()
+        };
+        let result = match budget {
             Some(remaining) if remaining.is_zero() => {
                 return Err(self.timeout_error(what, id, status))
             }
@@ -127,9 +145,15 @@ impl Poller {
             .mul_f64(jitter)
             .max(self.retry_after.take().unwrap_or_default());
         if let Some(r) = self.remaining() {
+            if r.is_zero() {
+                return;
+            }
             d = d.min(r);
         }
         tokio::time::sleep(d).await;
+        // Only a regular poll interval can earn a final status check. Never
+        // retry errors past the deadline or shorten a server's Retry-After.
+        self.final_read = self.errors == 0 && self.expired();
         self.delay = (self.delay * 2).min(self.opts.max_interval);
     }
 
@@ -743,8 +767,11 @@ impl Datasets<'_> {
         opts: &WaitOptions,
         on_progress: impl FnMut(&EvalRun),
     ) -> Result<(EvalRun, Dataset)> {
-        let ev = Evals { c: self.c }.wait(id, opts, on_progress).await?;
-        let dataset = self.get(&ev.task_source.dataset).await?;
+        let mut poll = Poller::new(opts);
+        let ev = self.c.evals().poll_eval(id, &mut poll, on_progress).await?;
+        let dataset = poll
+            .read("eval", id, "completed", self.get(&ev.task_source.dataset))
+            .await?;
         Ok((ev, dataset))
     }
 
@@ -774,15 +801,33 @@ impl Datasets<'_> {
         version: i64,
         opts: &WaitOptions,
     ) -> Result<Dataset> {
-        let mut poll = Poller::new(opts);
+        self.poll_ready(
+            name,
+            version,
+            Poller::new(opts),
+            ("dataset", name, "pending"),
+        )
+        .await
+    }
+
+    async fn poll_ready(
+        &self,
+        name: &str,
+        version: i64,
+        mut poll: Poller,
+        (what, id, status): (&str, &str, &str),
+    ) -> Result<Dataset> {
         loop {
-            match poll.read("dataset", name, "pending", self.get(name)).await {
+            match poll
+                .read(what, id, status, poll.client(self.c).datasets().get(name))
+                .await
+            {
                 Ok(d) if d.ready_version >= version => return Ok(d),
                 Ok(_) => {}
                 Err(e) => poll.on_error(e)?,
             }
             if poll.expired() {
-                return Err(poll.timeout_error("dataset", name, "pending"));
+                return Err(poll.timeout_error(what, id, status));
             }
             poll.sleep().await;
         }
@@ -822,8 +867,9 @@ impl Datasets<'_> {
                 return Err(poll.timeout_error("export", &export.id, export.status.as_str()));
             }
             poll.sleep().await;
+            let client = poll.client(self.c);
             let request = get(
-                self.c,
+                &client,
                 Req::get(format!(
                     "/v1/datasets/{}/exports/{}",
                     seg(name),
@@ -1686,19 +1732,24 @@ impl Imports<'_> {
         let mut poll = Poller::new(opts);
         let mut status = String::from("unknown");
         loop {
-            match poll.read("import", id, &status, self.get(id)).await {
+            match poll
+                .read("import", id, &status, poll.client(self.c).imports().get(id))
+                .await
+            {
                 Ok(job) => match job.status {
                     ImportStatus::Completed => {
                         // Its version is readable once the dataset's fold job has run.
                         if let Some(version) = job.dataset_version {
-                            let datasets = Datasets { c: self.c };
-                            poll.read(
-                                "import",
-                                id,
-                                "completed",
-                                datasets.wait_ready(&job.dataset, version, opts),
-                            )
-                            .await?;
+                            poll.delay = opts.interval;
+                            self.c
+                                .datasets()
+                                .poll_ready(
+                                    &job.dataset,
+                                    version,
+                                    poll,
+                                    ("import", id, "completed"),
+                                )
+                                .await?;
                         }
                         return Ok(job);
                     }
@@ -2257,7 +2308,10 @@ impl Runs<'_> {
 
     async fn poll_run(&self, id: &str, mut poll: Poller, mut status: String) -> Result<Run> {
         loop {
-            match poll.read("run", id, &status, self.get(id)).await {
+            match poll
+                .read("run", id, &status, poll.client(self.c).runs().get(id))
+                .await
+            {
                 Ok(run) if run.status.is_terminal() => return finish_run(run),
                 Ok(run) => {
                     status = run.status.as_str().to_owned();
@@ -2485,7 +2539,12 @@ impl Artifacts<'_> {
         let mut status = String::from("unknown");
         loop {
             match poll
-                .read("artifact import", id, &status, self.get_import(id))
+                .read(
+                    "artifact import",
+                    id,
+                    &status,
+                    poll.client(self.c).artifacts().get_import(id),
+                )
                 .await
             {
                 Ok(job) => match (&job.status, &job.artifact_id) {
@@ -2908,12 +2967,24 @@ impl Evals<'_> {
         &self,
         id: &str,
         opts: &WaitOptions,
+        on_progress: impl FnMut(&EvalRun),
+    ) -> Result<EvalRun> {
+        self.poll_eval(id, &mut Poller::new(opts), on_progress)
+            .await
+    }
+
+    async fn poll_eval(
+        &self,
+        id: &str,
+        poll: &mut Poller,
         mut on_progress: impl FnMut(&EvalRun),
     ) -> Result<EvalRun> {
-        let mut poll = Poller::new(opts);
         let mut status = String::from("unknown");
         loop {
-            match poll.read("eval", id, &status, self.get(id)).await {
+            match poll
+                .read("eval", id, &status, poll.client(self.c).evals().get(id))
+                .await
+            {
                 Ok(ev) => {
                     on_progress(&ev);
                     match ev.status {

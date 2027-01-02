@@ -20,7 +20,7 @@ struct Credential {
 
 // Check what the exchange is about to disclose. The training server verifies
 // the signature, issuer, audience and lifetime when the grant is used.
-fn validate_grant_token(token: &str) -> Result<(), Failure> {
+fn validate_grant_token(grant: &Credential) -> Result<(), Failure> {
     #[derive(Deserialize)]
     struct Header {
         alg: String,
@@ -34,11 +34,14 @@ fn validate_grant_token(token: &str) -> Result<(), Failure> {
     struct Claims {
         client_id: String,
         scope: String,
+        iat: u64,
+        exp: u64,
         #[serde(flatten)]
         other: HashMap<String, serde::de::IgnoredAny>,
     }
 
     // Match the access-token size limit and compact ES256 format in auth/rust.
+    let token = &grant.access_token;
     if token.len() > 8192 {
         return Err(Refused);
     }
@@ -48,6 +51,7 @@ fn validate_grant_token(token: &str) -> Result<(), Failure> {
     let decode = |part: &str| URL_SAFE_NO_PAD.decode(part).map_err(|_| Refused);
     let header: Header = serde_json::from_slice(&decode(header)?).map_err(|_| Refused)?;
     let claims: Claims = serde_json::from_slice(&decode(payload)?).map_err(|_| Refused)?;
+    let lifetime = claims.exp.saturating_sub(claims.iat);
     if header.alg != "ES256"
         || header.typ != "at+jwt"
         || header.kid.is_empty()
@@ -56,6 +60,8 @@ fn validate_grant_token(token: &str) -> Result<(), Failure> {
         || claims.client_id != "grad-sdk"
         || claims.scope != "training:sdk"
         || claims.other.contains_key("act")
+        || lifetime > 300
+        || !(1..=lifetime).contains(&grant.expires_in)
     {
         return Err(Refused);
     }
@@ -367,13 +373,10 @@ async fn exchange(global: Global, confirm: bool) -> Result<ExitCode, Failure> {
             Err(err) if interrupted(&err) => return unavailable(),
             Err(_) => return Err(Refused),
         };
-        if !(1..=300).contains(&grant.expires_in)
-            || grant.access_token == token
-            || grant.access_token.chars().any(char::is_whitespace)
-        {
+        if grant.access_token == token || grant.access_token.chars().any(char::is_whitespace) {
             return Err(Refused);
         }
-        validate_grant_token(&grant.access_token)?;
+        validate_grant_token(&grant)?;
         if grant.access_token == saved_access(&path, &binding)? {
             return Err(Refused);
         }

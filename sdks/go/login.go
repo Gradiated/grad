@@ -43,7 +43,7 @@ func cachedLogin(renew func() (string, time.Time, error)) (func(context.Context,
 	var pending *exchange
 	var token string
 	denied := make(map[string]time.Time)
-	var expiresAt time.Time
+	var expiresAt, retryAfter time.Time
 	// Responses can arrive out of order. Remember each 401 for at most a grant lifetime.
 	rejectLocked := func(rejected string) {
 		if rejected == "" {
@@ -63,7 +63,9 @@ func cachedLogin(renew func() (string, time.Time, error)) (func(context.Context,
 		mu.Lock()
 		// A renewal may have repopulated the cache since the 401.
 		rejectLocked(rejected)
-		if token != "" && time.Now().Add(30*time.Second).Before(expiresAt) {
+		now := time.Now()
+		usable := token != "" && now.Add(5*time.Second).Before(expiresAt)
+		if usable && (now.Add(30*time.Second).Before(expiresAt) || now.Before(retryAfter)) {
 			cached := token
 			mu.Unlock()
 			return cached, nil
@@ -86,10 +88,13 @@ func cachedLogin(renew func() (string, time.Time, error)) (func(context.Context,
 					failure := loginError()
 					if err == errTemporaryLogin {
 						failure.Cause = errTemporaryLogin
+						// Only a usable cached grant can defer the next attempt.
+						retryAfter = now.Add(5 * time.Second)
 					}
 					flight.err = failure
 				} else {
 					token, expiresAt = fresh, expiry
+					retryAfter = time.Time{}
 					flight.err = err
 				}
 				pending = nil
@@ -97,7 +102,7 @@ func cachedLogin(renew func() (string, time.Time, error)) (func(context.Context,
 			}()
 		}
 		// Requests can use the current grant while one worker renews it.
-		if token != "" && time.Now().Add(5*time.Second).Before(expiresAt) {
+		if usable {
 			cached := token
 			mu.Unlock()
 			return cached, nil

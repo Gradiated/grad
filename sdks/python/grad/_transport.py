@@ -332,13 +332,11 @@ class Transport:
         # Score submissions are the only poll writes. Once admitted, give
         # the batch its normal HTTP timeout. Login and retries still use
         # the original wait deadline, including after a 401.
-        if method == "POST":
-            remaining = max(remaining, timeout)
         try:
             response, _ = timed_request(
                 self.http, method, url, headers=headers, content=body, stream_success=streaming,
                 deadline=started + remaining, slots=self._poll_slots,
-                attempt_timeout=min(timeout, remaining), on_headers=on_headers,
+                attempt_timeout=timeout if method == "POST" else min(timeout, remaining), on_headers=on_headers,
             )
         except (httpx.TransportError, httpx.DecodingError, TimeoutError) as exc:
             if isinstance(exc, TimeoutError) and (time.monotonic() >= started + remaining or self.clock.monotonic() >= deadline):
@@ -421,6 +419,10 @@ class Transport:
                 if resp.status_code == 401 and login:
                     if deadline is None:  # Timed polls already invalidated it on headers.
                         login.reject(token)
+                    if not retry:
+                        # Single-attempt snapshots invalidate the grant on headers.
+                        # Leave renewal to the next regular request.
+                        raise PollExpired
                     if replayable and rejected is None:
                         rejected = token
                         continue

@@ -147,7 +147,7 @@ The Grad CLI shipped in v0.14.0 and earlier cannot provide SDK login credentials
 
 Install `grad` (`grad.exe` on Windows) in a trusted directory listed on PATH by absolute path. The SDK skips the working directory, its subdirectories and links into that tree. When you run from your home directory or a local filesystem root, subdirectories are allowed unless that directory contains `.git` or `grad.toml`.
 
-When a grant has 30 seconds or less left, the next request starts a shared background renewal. Requests can keep using that grant until five seconds before expiry, including during a temporary outage. A 401 or an explicit CLI refusal stops reuse immediately. Requests without a usable grant wait for renewal.
+When a grant has 30 seconds or less left, the next request starts a shared background renewal. After a temporary failure the SDK waits five seconds before trying another background renewal. Requests can keep using the grant until five seconds before expiry. A 401 or an explicit CLI refusal stops reuse immediately. Requests without a usable grant bypass the cooldown and wait for renewal.
 
 A CLI login gives the SDK read and write access to datasets, runs and artifacts. To list data sources, use an API key with `sources:read`.
 
@@ -155,7 +155,7 @@ Explicit API keys, environment keys and saved profile keys take precedence over 
 
 The HTTP timeout starts after CLI login renewal. To bound the entire call, including login and retries, wrap the SDK future in `tokio::time::timeout`. CLI discovery and startup share a 65-second limit. After a timeout, another request can retry while the operating system finishes a stalled lookup. Each process can have up to 16 login workers, including stalled lookups. At capacity, requests can still use a valid cached grant. Requests that need a new grant fail until a worker finishes. A confirmed helper has a separate 65 seconds to save the renewed login. A shared renewal can finish after the caller times out.
 
-Polling waits use one deadline for login, status requests, backoff and any final artifact fetch. A zero timeout returns `Error::WaitTimeout` before the first request. Use `get` for a single status check. If an import finishes at the deadline, you can fetch its artifact separately.
+Polling waits use one deadline for login, status requests, backoff and any final artifact fetch. If a regular poll interval reaches the deadline, the SDK allows one last status check with up to one extra second, including login. This allowance excludes retries and follow-up fetches. A zero timeout returns `Error::WaitTimeout` before the first request. Use `get` for a single status check. If an import finishes at the deadline, you can fetch its artifact separately.
 
 Requests default to a 60 s per-attempt timeout (downloads, uploads, and SSE streams use connect/idle timeouts) and retry twice with jittered backoff on `408`, `429`, and `5xx`, reusing one `Idempotency-Key` per `POST`. A `Retry-After` over 60 s or `429 queue_limit` returns immediately.
 

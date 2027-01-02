@@ -23,6 +23,13 @@ async fn renews_sdk_grant_before_expiry_and_once_on_401() {
                 .with_header("Location", "/api/v1/credentials/current");
         }
         let auth = r.header("authorization").unwrap_or_default();
+        if r.path() == "/v1/runs/cached" {
+            assert_eq!(auth, "Bearer grada_near");
+            return Reply::json(200, json!({"id":"cached","status":"running"}));
+        }
+        if r.path() == "/v1/runs/revoked" {
+            return Reply::problem(401, "unauthorized", "revoked");
+        }
         if r.path() == "/v1/runs/run_retry" {
             assert_eq!(auth, "Bearer grada_retry");
             return Reply::json(200, json!({"id":"run_retry","status":"completed"}));
@@ -265,6 +272,15 @@ fi
 [ "$(dd bs=1 count=1 2>/dev/null)" = '?' ] || exit 1
 printf '+'
 [ "$(cat)" = '!' ] || exit 1
+if [ -f "$XDG_CONFIG_HOME/renewals" ]; then
+    if [ ! -s "$XDG_CONFIG_HOME/renewals" ]; then
+        echo issued >> "$XDG_CONFIG_HOME/renewals"
+        echo '{"access_token":"grada_near","expires_in":25}'
+        exit 0
+    fi
+    echo outage >> "$XDG_CONFIG_HOME/renewals"
+    exit 6
+fi
 if [ -f "$XDG_CONFIG_HOME/outage" ]; then
     rm "$XDG_CONFIG_HOME/outage"
     exit 6
@@ -326,6 +342,33 @@ fi
     assert_eq!(artifact.id, "art_1");
     assert_eq!(server.count("GET", "/v1/artifact-imports/imp_1"), 1);
     assert_eq!(server.count("GET", "/v1/artifacts/art_1"), 2);
+
+    let renewals = home.join("renewals");
+    fs::write(&renewals, "").unwrap();
+    let cached = Client::builder().ignore_env(true).build().unwrap();
+    cached.runs().get("cached").await.unwrap();
+    cached.runs().get("cached").await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while !fs::read_to_string(&renewals).unwrap().contains("outage") {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    for _ in 0..3 {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        cached.runs().get("cached").await.unwrap();
+    }
+    assert_eq!(fs::read_to_string(&renewals).unwrap(), "issued\noutage\n");
+    // A 401 bypasses the cooldown and must wait for another exchange.
+    assert!(matches!(
+        cached.runs().get("revoked").await,
+        Err(grad::Error::LoginUnavailable)
+    ));
+    assert_eq!(
+        fs::read_to_string(&renewals).unwrap(),
+        "issued\noutage\noutage\n"
+    );
 
     fs::remove_dir_all(home).unwrap();
     assert_eq!(

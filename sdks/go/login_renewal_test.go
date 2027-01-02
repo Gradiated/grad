@@ -192,6 +192,77 @@ func TestRenewalFallback(t *testing.T) {
 	}
 }
 
+func TestTemporaryRenewalCooldown(t *testing.T) {
+	for _, trigger := range []string{"cooldown elapsed", "401", "near expiry"} {
+		t.Run(trigger, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+			defer cancel()
+			ttl := 25 * time.Second
+			if trigger == "near expiry" {
+				ttl = 6 * time.Second
+			}
+			var calls atomic.Int32
+			failed := make(chan time.Time, 1)
+			login, reject := cachedLogin(func() (string, time.Time, error) {
+				switch calls.Add(1) {
+				case 1:
+					return "current", time.Now().Add(ttl), nil
+				case 2:
+					failed <- time.Now()
+					return "", time.Time{}, errTemporaryLogin
+				default:
+					return "renewed", time.Now().Add(time.Minute), nil
+				}
+			})
+			current := func() {
+				t.Helper()
+				if got, err := login(ctx, ""); err != nil || got != "current" {
+					t.Fatalf("expected the current grant, got %q, %v", got, err)
+				}
+			}
+			current()
+			current() // Start the proactive renewal.
+			var start time.Time
+			select {
+			case start = <-failed:
+			case <-ctx.Done():
+				t.Fatal("renewal never started")
+			}
+			for range 10 {
+				time.Sleep(10 * time.Millisecond)
+				current()
+			}
+			if calls.Load() != 2 {
+				t.Fatal("repeated requests restarted the failed renewal")
+			}
+			if trigger == "401" {
+				reject("current")
+			}
+			for {
+				got, err := login(ctx, "")
+				if err != nil || ctx.Err() != nil {
+					t.Fatalf("renewal did not recover: %v", err)
+				}
+				if got == "renewed" {
+					break
+				}
+				if trigger == "401" || got != "current" {
+					t.Fatal("reused a rejected or unexpected grant")
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			elapsed := time.Since(start)
+			if trigger == "cooldown elapsed" && elapsed < 5*time.Second {
+				t.Fatal("retried before the cooldown elapsed")
+			}
+			if trigger != "cooldown elapsed" && elapsed >= 5*time.Second {
+				t.Fatal("mandatory renewal waited for the cooldown")
+			}
+		})
+	}
+}
+
 func TestLoginFromHomeAndRoot(t *testing.T) {
 	home, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {

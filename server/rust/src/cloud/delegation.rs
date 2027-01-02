@@ -251,6 +251,10 @@ mod tests {
         sdk["azp"] = json!("grad-sdk");
         sdk["scope"] = json!("training:sdk");
         let sdk_token = sign(&product, &sdk);
+        let mut long_sdk = sdk.clone();
+        long_sdk["exp"] = json!(now + 301);
+        let mut long_login = direct.clone();
+        long_login["exp"] = json!(now + 600);
         let mut sdk_headers = HeaderMap::new();
         sdk_headers.insert(
             AUTHORIZATION,
@@ -275,6 +279,11 @@ mod tests {
                 .is_none());
             assert!(Cloud::is_sdk(&cloud.verify_user(&sdk_token).await.unwrap()));
             assert!(!cloud.is_login(&sdk_headers).await.unwrap());
+            assert!(cloud.verify_user(&sign(&product, &long_sdk)).await.is_err());
+            assert!(cloud
+                .verify_user(&sign(&product, &long_login))
+                .await
+                .is_ok());
             assert_eq!(
                 cloud.verify_user(&sign(&product, &old)).await.is_ok(),
                 mode != Some("private-only")
