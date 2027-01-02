@@ -60,9 +60,12 @@ reads and appends. Keep the binding installed. An inline push that would
 create the dataset while enrollment is paused returns HTTP 409 `conflict`.
 Wait for enrollment to resume before trying to create it. The same conflict
 applies to an existing legacy or empty dataset, which needs a different
-canary name. Empty dataset creation, staged commits, imports, source
-connections and views targeting the reserved name or its dataset ID
-return HTTP 422 even when enrollment is paused.
+canary name. Empty dataset creation, pushes with `upload_id`, imports,
+source connections and views targeting the reserved name or its current
+dataset ID return HTTP 422 even when enrollment is paused. After deletion,
+the old ID is no longer reserved. Always write to the configured name.
+Filtering, rendering and exporting encrypted parts return HTTP 409
+`encrypted_dataset` before reading the private object.
 
 The optional `DatasetTransport` uses mutual TLS to the fixed internal data
 service with a dedicated trust root and no redirects, proxy or HTTP retries.

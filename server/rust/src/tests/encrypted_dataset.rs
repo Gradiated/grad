@@ -258,6 +258,25 @@ async fn exercise(url: String, schema: String) {
     let page = data(active.api(PATH, Value::Null).await).await;
     assert_eq!(page["data"][0]["prompt"], "private");
 
+    // Only the records route may read encrypted parts. The preview store
+    // must reject them before rendering or publishing a plaintext copy.
+    for reference in ["canary", id] {
+        for operation in ["filter", "render", "exports"] {
+            let path = format!("/v1/datasets/{reference}/{operation}");
+            let response = active.api(&path, json!({})).await;
+            assert_eq!(response.status(), 409, "{path}");
+            assert_eq!(data(response).await["code"], "encrypted_dataset", "{path}");
+        }
+    }
+
+    let response = active
+        .api(
+            "/v1/datasets/ordinary/filter",
+            json!({"name":"ds_bad\0name"}),
+        )
+        .await;
+    assert_eq!(response.status(), 422);
+
     // A reserved explicit target must fail before previewing the encrypted source.
     let response = active
         .api("/v1/datasets/canary/filter", json!({"name":"canary"}))

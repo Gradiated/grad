@@ -254,6 +254,7 @@ pub(super) async fn filter(
     check_slug(&name)?;
     let input = Filter::parse(&body)?;
     if let Some(target) = &input.name {
+        check_slug(target)?;
         s.require_non_canary(ws, target).await?;
     }
     let ds = s
