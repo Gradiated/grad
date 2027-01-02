@@ -83,7 +83,7 @@ impl Download {
                     StatusCode::CONFLICT,
                     "artifact_download_url_unavailable",
                     "Download URL unavailable",
-                    "A download URL is unavailable for this artifact. Use the authenticated /download endpoint.",
+                    "A download URL is unavailable for this storage format. For encrypted releases, use the authenticated /download endpoint on a server with access to the encrypted store.",
                 ),
                 other => other.into(),
             })?

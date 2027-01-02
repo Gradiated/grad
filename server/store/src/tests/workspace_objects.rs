@@ -1753,8 +1753,11 @@ async fn device_and_registered_imports_check_the_repacked_model_size() {
         ("device", false),
         ("oversized", true),
         ("registered", false),
+        ("registered-large", true),
+        ("registered-rejected", false),
     ] {
-        if name == "registered" {
+        let run_id;
+        if name.starts_with("registered") {
             let worker = cloud
                 .register_worker(WS, "owner", "lab", "synthetic")
                 .await
@@ -1774,6 +1777,7 @@ async fn device_and_registered_imports_check_the_repacked_model_size() {
             cfg["owner"] = json!("owner");
             cfg["price_per_million_tokens"] = json!(0.0);
             let run = cloud.create_run(WS, &ds, &cfg, None, None).await.unwrap();
+            run_id = run["id"].as_str().unwrap().to_owned();
             let request = json!({"worker_id":id, "worker_key":format!("registered:{id}"),"attempt":1,"lease_seconds":120});
             cloud
                 .claim_training(&cloud.worker_claim(&request).unwrap())
@@ -1794,6 +1798,7 @@ async fn device_and_registered_imports_check_the_repacked_model_size() {
             } else {
                 "run_012345678901234567890123"
             };
+            run_id = run.to_owned();
             let config = json!({
                 "name": name, "recipe_kind": "sft", "model": "tiny", "adapter": {"kind":"lora"}
             });
@@ -1825,6 +1830,18 @@ async fn device_and_registered_imports_check_the_repacked_model_size() {
         "upload_id":sha,"manifest":{"format":"peft_lora","base_model":"tiny"}});
         let job = cloud.claim_import(&req).await.unwrap().unwrap();
         let job = job["id"].as_str().unwrap();
+        if name == "registered-rejected" {
+            // An importer can hit the ticket limit before staging any bytes.
+            let mut failed = req.clone();
+            failed["status"] = json!("failed");
+            failed["error_code"] = json!("invalid_artifact");
+            failed["error"] = json!("synthetic worker detail");
+            cloud.import_complete(job, &failed).await.unwrap();
+            let parent = cloud.run(WS, &run_id).await.unwrap().unwrap();
+            let message = parent["error"].as_str().unwrap();
+            assert!(message.contains(job) && !message.contains("synthetic worker detail"));
+            continue;
+        }
         let key = crate::queue::job_blob(WS, job, 1, &sha);
         cloud
             .objects()
@@ -1843,9 +1860,17 @@ async fn device_and_registered_imports_check_the_repacked_model_size() {
             assert_eq!(result["status"], "failed");
             assert_eq!(result["artifact_import"]["error_code"], "invalid_artifact");
             assert!(result["artifact"].is_null());
+            let parent = cloud.run(WS, &run_id).await.unwrap().unwrap();
+            assert_eq!(parent["status"], "completed");
+            assert!(parent["artifact_id"].is_null());
+            let message = parent["error"].as_str().unwrap();
+            assert!(message.contains(job) && message.contains("64 MiB"));
             continue;
         }
         cloud.import_complete(job, &req).await.unwrap();
+        let parent = cloud.run(WS, &run_id).await.unwrap().unwrap();
+        assert!(parent["artifact_id"].is_string());
+        assert!(parent["error"].is_null());
         let (_, source) = cloud.artifact_download(WS, name).await.unwrap().unwrap();
         assert!(matches!(source, ModelDownload::Verified(bytes) if bytes.as_ref() == data));
     }
@@ -2463,6 +2488,10 @@ async fn oversized_training_and_import_results_are_terminal_without_publication(
         .unwrap();
     let large = 64 * 1024 * 1024 + 1;
     db.store.check_model_upload_size(large).unwrap();
+    assert!(matches!(
+        store.check_model_upload_size(0),
+        Err(StoreError::InvalidModelUpload)
+    ));
     store.check_model_upload_size(large - 1).unwrap();
     assert!(matches!(
         store.check_model_upload_size(large),

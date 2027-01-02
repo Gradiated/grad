@@ -62,8 +62,9 @@ impl Store {
             };
             if tx
                 .query_opt(
-                    "SELECT FROM grad_trainers WHERE id=$1 FOR UPDATE SKIP LOCKED",
-                    &[&id],
+                    "SELECT FROM grad_trainers WHERE id=$1 AND ($2 OR task<>'embedding')
+                     FOR UPDATE SKIP LOCKED",
+                    &[&id, &request.capabilities.encoder_trainer],
                 )
                 .await?
                 .is_none()
@@ -94,9 +95,6 @@ impl Store {
             // Leave the active attempt and its original deadline intact.
             tx.control("ROLLBACK TO SAVEPOINT replay_lease").await?;
             outcomes::commit(tx, done).await?;
-            return Ok(None);
-        }
-        if downgraded {
             return Ok(None);
         }
         let reason = if private {

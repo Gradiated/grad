@@ -39,13 +39,26 @@ async fn encrypted_resume_preserves_the_latest_step_and_releases_the_queue() {
     s.interrupt_training(id, &req).await.unwrap();
     assert!(s.claim_training(&claim).await.unwrap().is_none());
     let row=c.query_one("SELECT j.status,j.last_error,a.final FROM grad_jobs j JOIN grad_artifacts a ON a.run_id=j.id WHERE j.id=$1 AND a.id='latest'", &[&id]).await.unwrap();
-    assert_eq!(row.get::<_, &str>(0), "failed");
+    assert_eq!(row.get::<_, &str>(0), "queued");
     assert!(row.get::<_, &str>(1).contains("latest checkpoint"));
     assert!(row.get::<_, bool>(2));
-    assert!(matches!(
-        s.resume_training("a", id, None).await,
-        Err(StoreError::Unsupported)
-    ));
+    let waiting = s.resume_training("a", id, None).await.unwrap();
+    assert_eq!(waiting["status"], "queued");
+    assert_eq!(waiting["attempt"], 1);
+    assert!(!s.needs_worker().await.unwrap());
+    assert!(s.claim_run("local").await.unwrap().is_none());
+    let snapshot = s.metrics_snapshot(false).await.unwrap();
+    assert_eq!(snapshot.kinds["train"].jobs["blocked"], 1);
+    assert_eq!(snapshot.kinds["train"].open, 0);
+    // A previous replica may already have queued the run without the hold.
+    c.execute(
+        "UPDATE grad_jobs SET payload=payload-'encrypted_resume' WHERE id=$1",
+        &[&id],
+    )
+    .await
+    .unwrap();
+    assert!(s.claim_training(&claim).await.unwrap().is_none());
+    assert_eq!(s.run("a", id).await.unwrap().unwrap()["attempt"], 1);
     let next = s
         .create_run("a", &ds, &plan("next"), None, None)
         .await
@@ -53,6 +66,26 @@ async fn encrypted_resume_preserves_the_latest_step_and_releases_the_queue() {
     assert_eq!(
         s.claim_training(&claim).await.unwrap().unwrap()["id"],
         next["id"]
+    );
+    // Expired leases follow the same path, without consuming another attempt.
+    let second = next["id"].as_str().unwrap();
+    c.execute("INSERT INTO grad_artifacts(id,workspace_id,kind,run_id,attempt,step,base_model,recipe_kind,storage_key,sha256,size_bytes,created_at)
+        VALUES ('expired-lease','a','checkpoint',$1,1,1,'tiny','sft','/encrypted/v1/sample','digest',1,now())", &[&second]).await.unwrap();
+    c.execute(
+        "UPDATE grad_jobs SET lease_expires_at=now()-interval '1 second' WHERE id=$1",
+        &[&second],
+    )
+    .await
+    .unwrap();
+    assert!(s.claim_run("local").await.unwrap().is_none());
+    assert!(s.claim_training(&claim).await.unwrap().is_none());
+    let waiting = s.run("a", second).await.unwrap().unwrap();
+    assert_eq!(waiting["status"], "queued");
+    assert_eq!(waiting["attempt"], 1);
+    assert_eq!(waiting["last_interruption"]["reason"], "lease_lost");
+    assert_eq!(
+        s.cancel_run("a", id).await.unwrap().unwrap()["status"],
+        "cancelled"
     );
     drop(c);
     db.cleanup().await;

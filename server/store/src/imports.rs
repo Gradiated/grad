@@ -915,6 +915,27 @@ impl Store {
             .await?
             .ok_or(StoreError::Conflict)?;
         }
+        // A registered or device run finishes before its repack. Report a
+        // failed publication without rewriting the training outcome. Only
+        // server-generated validation details belong on the parent run.
+        if artifact && status == "failed" && self.model_writer().is_some() {
+            if let Some(run) = payload["device_run"].as_str() {
+                let reason = if req["status"] == "completed" {
+                    error.unwrap_or("Artifact validation failed.")
+                } else {
+                    "See the artifact import for details."
+                };
+                let message = format!("Model publication failed (import {id}). {reason}");
+                tx.execute(
+                    "UPDATE grad_jobs j SET last_error=$3,updated_at=now() FROM grad_runs r
+                     WHERE j.id=$1 AND j.workspace_id=$2 AND j.kind='train' AND j.status='completed'
+                       AND j.payload->>'executor' IN ('device','registered')
+                       AND r.id=j.id AND r.artifact_id IS NULL",
+                    &[&run, &ws, &message],
+                )
+                .await?;
+            }
+        }
         // Attempt numbers fence stale workers and their staged uploads.
         // Extend the retry ceiling instead of reusing a reclaimed attempt.
         let finished = tx.query(&format!("UPDATE grad_jobs SET status=$2,payload=$3,last_error=$4,worker_id=NULL,worker_key=NULL,lease_expires_at=NULL,

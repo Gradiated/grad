@@ -9,6 +9,13 @@ FROM grad_jobs j LEFT JOIN active a USING (workspace_id)
 LEFT JOIN grad_trainers t ON j.kind='trainer' AND t.id=j.id
 WHERE ($8::bool OR t.task IS DISTINCT FROM 'embedding')
   AND j.payload->>'executor' IS DISTINCT FROM 'registered'
+  AND (j.kind<>'train' OR NOT (j.payload ? 'encrypted_resume'))
+  -- Local retries bypass remote lease recovery and restart at step zero.
+  AND (NOT $5 OR j.attempt=0 OR NOT coalesce((
+      SELECT starts_with(storage_key,'/') FROM grad_artifacts
+      WHERE run_id=j.id AND kind='checkpoint' AND expired_at IS NULL
+        AND (expires_at IS NULL OR expires_at>now())
+      ORDER BY step DESC,attempt DESC LIMIT 1), false))
   AND j.kind=$1 AND j.waiting_on IS NULL AND coalesce(a.n,0)<$2::int
   AND (j.status='queued' OR (
       j.status='running' AND j.lease_expires_at<=now() AND j.kind<>'trainer'

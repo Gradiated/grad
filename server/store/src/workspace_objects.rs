@@ -313,7 +313,7 @@ pub(crate) fn model_size(bytes: i64) -> Result<usize, StoreError> {
         return Err(StoreError::EncryptedModelTooLarge);
     }
     if bytes <= 0 {
-        return Err(StoreError::InvalidFilter);
+        return Err(StoreError::InvalidModelUpload);
     }
     Ok(bytes as usize)
 }

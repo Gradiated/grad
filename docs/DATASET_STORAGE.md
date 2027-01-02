@@ -194,8 +194,11 @@ file. Older clients or servers can still stage the file before rejection.
 Checkpoint publication checks the staged size before reading the bytes.
 For both device and registered worker results, the 64 MiB limit applies
 to the repacked model. The importer can remove files from the original archive.
-Oversized results fail completed training jobs, exports and artifact imports
-without retrying. A budget or balance stop retains its status and reason
+An oversized repacked model fails the import. The device or registered run
+keeps its completed training status and reports the publication failure and
+import ID in its error field. For managed runs, an oversized required final
+bundle fails the run. Oversized exports and imports fail without retrying.
+A budget or balance stop retains its status and reason
 when the optional final bundle is too large. A staged size or digest mismatch
 fails an artifact import with `invalid_artifact`. For checkpoints it returns
 HTTP 422 so workers can distinguish bad data from a lost lease. The same
@@ -228,9 +231,14 @@ worker URLs, including resume and base-model downloads. Continued training
 rejects an encrypted base at planning and enqueue time. If the base becomes
 unsupported later, the claim fails that run so the next poll can advance.
 An active attempt can keep running after saving an encrypted checkpoint.
-A new attempt that requires encrypted state fails explicitly and preserves
-the latest checkpoint. It cannot rewind to an older plaintext checkpoint.
-This is a release blocker for enabling the writer.
+If a preemption or lost lease leaves retries, the run stays queued with
+the latest encrypted checkpoint pinned. The scheduler skips the run and
+counts it as blocked. It can be cancelled and does not request another GPU
+or rewind to an older plaintext checkpoint. Repeated resume requests leave
+the hold intact. Authenticated checkpoint delivery and releasing these holds
+are required before enabling the writer. For interactive trainers, an older
+autosave cannot replace current state on drain because acknowledged updates
+may be missing.
 
 Checkpoint expiry records immutable references for trusted reconciliation.
 On versioned stores, published encrypted run and interactive trainer

@@ -508,7 +508,7 @@ impl Store {
         let (rows, taken)=budget.run(session, session.query_typed("WITH jobs AS (
             SELECT j.kind AS pool, CASE WHEN j.kind='import' AND j.payload->'source' ? 'source_id' THEN 'sync' ELSE j.kind END AS kind,
               CASE WHEN j.status='running' AND j.lease_expires_at<=now() THEN 'queued'
-                   WHEN j.status='queued' AND j.waiting_on IS NOT NULL THEN 'blocked'
+                   WHEN j.status='queued' AND (j.waiting_on IS NOT NULL OR j.payload ? 'encrypted_resume') THEN 'blocked'
                    WHEN j.status='queued' AND j.kind='eval'
                      AND (j.payload->>'eval_retry_at')::timestamptz>now() THEN 'rate_limited'
                    WHEN j.status='queued' AND p.phase='waiting_for_compute' THEN 'waiting_for_compute' ELSE j.status END AS state,

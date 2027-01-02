@@ -165,8 +165,6 @@ impl Store {
                     outcomes::commit(tx, done).await?;
                     return Ok(None);
                 }
-                // Rejecting a replay must not undo recovery of unrelated jobs.
-                tx.control("SAVEPOINT replay_lease").await?;
                 id
             }
             None => {
@@ -181,6 +179,9 @@ impl Store {
                 id
             }
         };
+        // Undo only the attempted claim if the latest state cannot be delivered.
+        // Keep unrelated lease recovery and the candidate row lock.
+        tx.control("SAVEPOINT training_claim").await?;
         let row = tx
             .query_one(CLAIM.as_str(), &[&worker, &key, &seconds, &id, &replay])
             .await?;
@@ -193,18 +194,19 @@ impl Store {
         // A private reference must never reach URL signing. Keep the newest
         // checkpoint intact instead of silently resuming at an older step.
         let base = &job["run"]["resolved_config"]["base_artifact"];
-        let reason = if job["resume"]["storage_key"]
+        if job["resume"]["storage_key"]
             .as_str()
             .is_some_and(|k| k.starts_with('/'))
         {
-            if replay {
-                // Leave the active attempt and its original deadline intact.
-                tx.control("ROLLBACK TO SAVEPOINT replay_lease").await?;
-                outcomes::commit(tx, done).await?;
-                return Ok(None);
+            tx.control("ROLLBACK TO SAVEPOINT training_claim").await?;
+            if !replay {
+                // A job requeued by an older replica may lack the hold.
+                hold_for_checkpoint(&tx, &id).await?;
             }
-            Some("The latest checkpoint cannot be delivered to a training worker.")
-        } else if !base.is_null() {
+            outcomes::commit(tx, done).await?;
+            return Ok(None);
+        }
+        let reason = if !base.is_null() {
             let ws = text(&job["run"], "workspace_id")?;
             let sha = text(base, "sha256")?;
             let key = row
@@ -452,7 +454,7 @@ impl Store {
             }
             tx.execute("UPDATE grad_runs SET max_cost_usd=$2,billed_tokens=billed_tokens+attempt_tokens,attempt_tokens=0 WHERE id=$1",&[&id,&cap]).await?;
             tx.execute(&format!("UPDATE grad_jobs SET status='queued',worker_id=NULL,worker_key=NULL,lease_expires_at=NULL,finished_at=NULL,
-                last_error=NULL,failed_attempts=0,preemptions=0,updated_at=now(),payload=payload||{} WHERE id=$1",
+                last_error=NULL,failed_attempts=0,preemptions=0,updated_at=now(),payload=(payload-'encrypted_resume')||{} WHERE id=$1",
                 timing::CLAIMABLE),&[&id]).await?;
             self.check_admission(&tx, ws, "train").await?;
         }
@@ -638,10 +640,24 @@ impl Store {
     /// Avoid provisioning the local ML environment just to browse the dashboard.
     pub async fn needs_worker(&self) -> Result<bool, StoreError> {
         Ok(self.db().await?.query_one("SELECT EXISTS(SELECT 1 FROM grad_jobs WHERE kind IN ('train','trainer','import','dataset')
-            AND payload->>'executor' IS DISTINCT FROM 'registered' AND waiting_on IS NULL AND (status='queued' OR (status='running' AND lease_expires_at<=now()))
+            AND payload->>'executor' IS DISTINCT FROM 'registered' AND waiting_on IS NULL AND NOT (payload ? 'encrypted_resume') AND (status='queued' OR (status='running' AND lease_expires_at<=now()))
             AND (kind<>'dataset' OR (payload->>'op'='fold' AND (payload->>'retry_at' IS NULL
               OR (payload->>'retry_at')::timestamptz<=now()) AND (status='queued' OR attempt<max_attempts))))",&[]).await?.get(0))
     }
+}
+
+// Only authenticated checkpoint delivery can lift this hold. Keep the
+// job cancellable and the newest checkpoint pinned while it waits.
+async fn hold_for_checkpoint(tx: &Transaction<'_>, id: &str) -> Result<(), StoreError> {
+    crate::checkpoints::pin(tx, id).await?;
+    tx.execute(
+        "UPDATE grad_jobs SET payload=payload || jsonb_build_object('encrypted_resume',true),
+         last_error='Waiting for secure delivery of the latest checkpoint.',updated_at=now()
+         WHERE id=$1 AND status='queued'",
+        &[&id],
+    )
+    .await?;
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -673,11 +689,15 @@ async fn interrupt(
     };
     let row = tx.query_one(
         "SELECT j.attempt, j.max_attempts, j.failed_attempts, j.preemptions, r.current_step,
-          (SELECT max(step) FROM grad_artifacts WHERE kind='checkpoint' AND run_id=j.id
-            AND expired_at IS NULL AND (expires_at IS NULL OR expires_at>now())),
+          latest.step,
           EXISTS(SELECT FROM grad_artifacts WHERE kind='checkpoint' AND run_id=j.id AND attempt=j.attempt
-            AND expired_at IS NULL AND (expires_at IS NULL OR expires_at>now())), r.attempt_tokens
-         FROM grad_jobs j JOIN grad_runs r USING(id) WHERE j.id=$1", &[&id]).await?;
+            AND expired_at IS NULL AND (expires_at IS NULL OR expires_at>now())), r.attempt_tokens,
+          coalesce(latest.private,false)
+         FROM grad_jobs j JOIN grad_runs r USING(id)
+         LEFT JOIN LATERAL (SELECT step, starts_with(storage_key,'/') AS private
+            FROM grad_artifacts WHERE kind='checkpoint' AND run_id=j.id
+            AND expired_at IS NULL AND (expires_at IS NULL OR expires_at>now())
+            ORDER BY step DESC,attempt DESC LIMIT 1) latest ON true WHERE j.id=$1", &[&id]).await?;
     let attempt: i32 = row.try_get(0)?;
     let max_attempts: i32 = row.try_get(1)?;
     let mut failures: i32 = row.try_get(2)?;
@@ -726,6 +746,9 @@ async fn interrupt(
         payload["message"] = json!(format!("{message} No attempts remain."));
         event(tx, id, attempt, "attempt", "gave_up", step, &payload).await?;
     } else {
+        if row.try_get(8)? {
+            hold_for_checkpoint(tx, id).await?;
+        }
         event(
             tx,
             id,
