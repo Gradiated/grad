@@ -5,7 +5,7 @@ import sys
 
 from .errors import SourceUnavailableError
 from .import_runner import parse_row
-from .sources import hf_rows
+from .sources import hf_rows, ignored_columns_note
 
 
 def _has_turn_content(turn: dict) -> bool:
@@ -54,8 +54,11 @@ def _matches_text_prompt(explicit: object, prompt: str, messages: list[dict]) ->
 
 def main() -> None:
     source = json.load(sys.stdin)
+    ignored_columns: set[str] = set()
     try:
-        for index, (location, row, _) in enumerate(hf_rows(source, scope_ids_by_config=True)):
+        for index, (location, row, _) in enumerate(
+            hf_rows(source, scope_ids_by_config=True, ignored_columns=ignored_columns)
+        ):
             if index >= 200_000:
                 raise SourceUnavailableError("Local imports support 200,000 records. Use --limit to import fewer.")
             record, reason = parse_row(row, "grad_trajectories")
@@ -93,3 +96,6 @@ def main() -> None:
     except SourceUnavailableError as exc:
         print("ERROR " + json.dumps(str(exc)[:1024]))
         raise SystemExit(1) from None
+    if ignored_columns:
+        # Tagged like a fatal error, so it isn't counted as a skipped row.
+        print("WARNING " + json.dumps(ignored_columns_note(ignored_columns)[:1024]))

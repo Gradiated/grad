@@ -161,7 +161,7 @@ class HubScopeTests(TempDirCase):
         self.assertEqual(set(self.tokens), {False}, "no secret: never the worker's own HF login")
         self.assertEqual(self.touched_outside(), [])
 
-    def test_local_reader_uses_public_hub_mapping_and_discards_extra_columns(self) -> None:
+    def test_local_reader_uses_public_hub_mapping_and_reports_discarded_columns(self) -> None:
         messages = [{"role": "user", "content": "Hello"}, {"role": "assistant", "content": "Hi"}]
         row = json.dumps({"messages": messages, "category": "greeting"}) + "\n"
         self.hub("org/chat", {"train.jsonl": row * 2})
@@ -169,7 +169,9 @@ class HubScopeTests(TempDirCase):
         output = io.StringIO()
         with mock.patch("sys.stdin", io.StringIO(json.dumps(source))), mock.patch("sys.stdout", output):
             local_hf.main()
-        self.assertEqual(json.loads(output.getvalue()), {"id": "org/chat:train:0", "messages": messages})
+        record, warning = output.getvalue().splitlines()
+        self.assertEqual(json.loads(record), {"id": "org/chat:train:0", "messages": messages})
+        self.assertEqual(warning, "WARNING " + json.dumps(sources.ignored_columns_note({"category"})))
         self.assertEqual(set(self.tokens), {False})
 
     def test_local_reader_normalizes_scores_and_preserves_explicit_ids(self) -> None:

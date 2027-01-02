@@ -257,7 +257,7 @@ async fn read(s: &Workspace, source: &Value) -> Result<ImportRows> {
         ));
     }
     if !reader.0.wait().await.map_err(failed)?.success() {
-        let detail = fatal_diagnostic(&bytes);
+        let detail = diagnostic(&bytes, b"ERROR ");
         return Err(Problem::invalid(detail.unwrap_or_else(|| {
             "Hugging Face import failed. Check the public dataset, split and workspace log.".into()
         })));
@@ -265,17 +265,23 @@ async fn read(s: &Workspace, source: &Value) -> Result<ImportRows> {
     decode_import(bytes).await
 }
 
-fn fatal_diagnostic(bytes: &[u8]) -> Option<String> {
+/// The reader's last line, when it is tagged `ERROR ` or `WARNING ` instead of holding a row.
+fn diagnostic(bytes: &[u8], tag: &[u8]) -> Option<String> {
     let line = bytes
         .split(|&b| b == b'\n')
         .rfind(|line| !line.is_empty())?;
-    serde_json::from_slice(line.strip_prefix(b"ERROR ")?).ok()
+    serde_json::from_slice(line.strip_prefix(tag)?).ok()
 }
 
-async fn decode_import(bytes: Vec<u8>) -> Result<ImportRows> {
+async fn decode_import(mut bytes: Vec<u8>) -> Result<ImportRows> {
     tokio::task::spawn_blocking(move || {
-        let mut records = uploads::decode(bytes, "jsonl")?;
         let mut reasons = Vec::new();
+        if let Some(warning) = diagnostic(&bytes, b"WARNING ") {
+            let rows = bytes.trim_ascii_end().iter().rposition(|&b| b == b'\n');
+            bytes.truncate(rows.map_or(0, |end| end + 1));
+            reasons.push(warning);
+        }
+        let mut records = uploads::decode(bytes, "jsonl")?;
         let mut dropped = 0;
         for (index, row) in records.iter_mut().enumerate() {
             if let Some(reason) = row.as_str() {
@@ -308,9 +314,9 @@ mod tests {
 
     #[test]
     fn only_a_tagged_fatal_diagnostic_explains_a_reader_failure() {
-        assert_eq!(fatal_diagnostic(br#""row 0: no_messages""#), None);
+        assert_eq!(diagnostic(br#""row 0: no_messages""#, b"ERROR "), None);
         assert_eq!(
-            fatal_diagnostic(br#"ERROR "row 1: cannot encode""#).as_deref(),
+            diagnostic(br#"ERROR "row 1: cannot encode""#, b"ERROR ").as_deref(),
             Some("row 1: cannot encode")
         );
     }
@@ -323,6 +329,21 @@ mod tests {
 "#;
         let error = decode_import(payload.to_vec()).await.err().unwrap();
         assert!(error.detail().contains("Hugging Face row 2:"));
+    }
+
+    #[tokio::test]
+    async fn a_tagged_warning_is_reported_without_dropping_a_row() {
+        let payload = br#"{"prompt":"Hi"}
+"row 1: no_messages"
+WARNING "ignored columns: 'context'"
+"#;
+        let batch = decode_import(payload.to_vec()).await.unwrap();
+        assert_eq!(batch.records, [json!({"prompt":"Hi"})]);
+        assert_eq!(batch.dropped, 1);
+        assert_eq!(
+            batch.reasons,
+            ["ignored columns: 'context'", "row 1: no_messages"]
+        );
     }
 
     #[tokio::test]

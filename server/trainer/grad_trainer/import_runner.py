@@ -15,7 +15,7 @@
 
 For files and HF, ``connector`` forces one parser (``None`` auto-detects per row). Bad rows are
 skipped and reported in ``errors`` (capped), never fatal; an unreadable source raises a
-``SourceUnavailableError`` subclass.
+``SourceUnavailableError`` subclass. ``errors`` also names the HF columns auto-detection ignored.
 """
 
 from __future__ import annotations
@@ -32,7 +32,7 @@ from .providers.langfuse_manifest import LangfuseManifestProvider
 from .providers.merge_sync import Lookup, MergeSync
 from .records import is_score_update, is_usable
 from .runner_types import ImportSummary
-from .sources import file_rows, hf_rows
+from .sources import file_rows, hf_rows, ignored_columns_note
 
 DEFAULT_BATCH_SIZE = 500
 #: A batch of JSONL file rows is also emitted once the lines it was parsed from reach this (a
@@ -178,13 +178,17 @@ def run(
         rows = file_rows(Path(source["path"]), str(source.get("format") or "auto"), count=count)
         batch_size = max(1, int(source.get("batch_size", DEFAULT_BATCH_SIZE)))
         return emit_rows(rows, connector, emit_batch=emit_batch, batch_size=batch_size, input_bytes=lambda: read)
+    ignored_columns: set[str] = set()
     if kind in ("hf", "huggingface"):
-        rows = hf_rows(source)
+        rows = hf_rows(source, ignored_columns=ignored_columns)
     else:
         raise SourceUnavailableError(f"Unknown import source type '{kind}' (file, hf or provider).")
 
     batch_size = max(1, int(source.get("batch_size", DEFAULT_BATCH_SIZE)))
-    return emit_rows(rows, connector, emit_batch=emit_batch, batch_size=batch_size)
+    summary = emit_rows(rows, connector, emit_batch=emit_batch, batch_size=batch_size)
+    if ignored_columns:
+        summary.errors.insert(0, ignored_columns_note(ignored_columns))
+    return summary
 
 
 def emit_rows(

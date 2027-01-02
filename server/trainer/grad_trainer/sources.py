@@ -490,7 +490,18 @@ def _json_safe(value: Any) -> Any:
     return value
 
 
-def hf_rows(source: dict[str, Any], *, scope_ids_by_config: bool = False) -> Iterator[Row]:
+def ignored_columns_note(columns: Iterable[str]) -> str:
+    # Any --column turns auto-detection off. Names go last, so a long list doesn't cut off the options.
+    return (
+        "non-empty columns ignored by auto-detection (keep them with --keep-extra-metadata, or map every "
+        f"column you need with --column): {', '.join(map(repr, sorted(columns)))}"
+    )
+
+
+def hf_rows(
+    source: dict[str, Any], *, scope_ids_by_config: bool = False, ignored_columns: set[str] | None = None
+) -> Iterator[Row]:
+    """``ignored_columns`` collects the non-empty columns that auto-detection leaves out, as rows are read."""
     repo = source.get("repo") or source.get("dataset") or source.get("path")
     if not repo:
         raise SourceUnavailableError("Hugging Face source needs 'repo' (for example 'HuggingFaceH4/ultrachat_200k').")
@@ -524,6 +535,7 @@ def hf_rows(source: dict[str, Any], *, scope_ids_by_config: bool = False) -> Ite
         meta_columns = {str(c): _validate_column_path(str(c)) for c in raw_meta_cols}
     else:
         meta_columns = {}
+    used_columns = {root for c in meta_columns.values() for root in (c, c.split(".", 1)[0])}
     keep_extra_metadata = bool(source.get("keep_extra_metadata", False))
     limit = source.get("limit")
     try:
@@ -565,9 +577,14 @@ def hf_rows(source: dict[str, Any], *, scope_ids_by_config: bool = False) -> Ite
                     if k not in record and k not in consumed and row.get(k) is not None:
                         record[k] = row[k]
                 mapped_roots = consumed | (set(record) & set(row))
+                used_columns |= mapped_roots
             else:
                 record = {k: v for k, v in row.items() if k in NATIVE_FIELDS}
                 mapped_roots = set(NATIVE_FIELDS)
+            if ignored_columns is not None and not keep_extra_metadata:
+                ignored_columns.update(k for k, v in row.items() if k not in mapped_roots and v not in (None, "", [], {}))
+                # A row with a blank answer matches no layout, but the others still used its question.
+                ignored_columns -= used_columns
         if meta_columns or keep_extra_metadata:
             existing_meta = record.get("metadata")
             meta: dict[str, Any] = dict(existing_meta) if isinstance(existing_meta, dict) else {}
